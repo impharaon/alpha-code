@@ -8,6 +8,7 @@ mod composer;
 mod dock;
 mod elicitation;
 mod facts;
+mod helpers;
 mod media_prefetch;
 mod model;
 mod on_its_way;

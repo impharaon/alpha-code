@@ -34,7 +34,9 @@ use crate::catalog::{LiveModelsFileAdapter, RegistersFor};
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
 use crate::connection::directories::same_directory;
-use crate::connection::history::{EngineReadError, find_in_folder, read, read_helpers, read_inbox, read_since};
+use crate::connection::history::{
+    EngineReadError, find_in_folder, read, read_helpers, read_helpers_at_work, read_inbox, read_since,
+};
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
 
@@ -76,6 +78,16 @@ impl Effect {
     fn question_over(status: u16, tag: Option<&str>) -> bool {
         Self::session_missing(status, tag)
             || matches!((status, tag), (404, Some("FormNotFoundError")) | (409, Some("FormAlreadySettledError")))
+    }
+
+    /// The effect that was not tried because the engine did not say what there is to do.
+    const fn unread(error: EngineReadError) -> Self {
+        match error {
+            EngineReadError::Unavailable(ExchangeFailure::NotSent(reason)) => Self::NotSent(reason),
+            EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause)) => Self::Unconfirmed(cause),
+            EngineReadError::SessionNotFound => Self::Refused { status: 404, tag: None },
+            _ => Self::Refused { status: 0, tag: None },
+        }
     }
 
     /// What it means for a control, whose answer has nothing to say but that it was done.
@@ -616,16 +628,64 @@ impl EngineConnectionHandle {
         self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "interrupt"], &json!({})))
     }
 
+    /// Ends the turn of `session` and the work of its subagents, which go on after the turn that sent them out.
+    fn stop_work(&self, session: &SessionId) -> Effect {
+        match self.interrupt(session) {
+            Effect::Done(done) => self.stop_helpers(session).err().unwrap_or(Effect::Done(done)),
+            failure => failure,
+        }
+    }
+
+    /// Ends the subagents that work for `session` and those that work for them. What else goes on in the
+    /// background stays: the user stops an answer, not a server it started.
+    ///
+    /// The engine tells whoever a subagent worked for that it was ended, also when it is asked not to, and wakes
+    /// them for that (`packages/core/src/session/execution/subagent-report.ts`). So the last ones end first, and
+    /// the session is stopped right after each of its own: a turn that begins with nothing but such a word waits
+    /// for that before it asks the model anything (`packages/ext/src/stopped-subagents.ts`).
+    fn stop_helpers(&self, session: &SessionId) -> Result<(), Effect> {
+        let done = |effect: Effect| if let Effect::Done(_) = effect { Ok(()) } else { Err(effect) };
+        let until = Instant::now() + ENDS_WITHIN;
+        let mut was_any = false;
+        loop {
+            let at_work = read_helpers_at_work(self, session).map_err(Effect::unread)?;
+            if at_work.is_empty() {
+                // One may have said its last word after the stop that followed its end.
+                return if was_any { done(self.interrupt(session)) } else { Ok(()) };
+            }
+            if Instant::now() >= until {
+                return Err(Effect::Unconfirmed(AmbiguousCause::Timeout));
+            }
+            was_any = true;
+            for helper in at_work {
+                let route = ["api", "experimental", "job", helper.session.as_str(), "cancel"];
+                done(if helper.has_job {
+                    self.effect(&EngineRequest::post(&route, &json!({})).query("quiet", "true"))
+                } else {
+                    self.interrupt(&helper.session)
+                })?;
+                if helper.is_direct {
+                    done(self.interrupt(session))?;
+                }
+            }
+            thread::sleep(ENDS_POLL);
+        }
+    }
+
     /// Ends the command that went out as `message`. The engine drops what one works on, or waits for, as its
     /// connection ends, and is told to stop the turn it may have begun by then.
     fn stop_command(&self, session: &SessionId, message: &MessageId) -> Effect {
         self.end(message.as_str());
-        gone_is_done(self.interrupt(session))
+        gone_is_done(self.stop_work(session))
     }
 
     /// Takes the session back to before `message`. One that works is stopped for it and asked again until its
-    /// turn is over: the engine's answer to a stop is that it heard of it.
+    /// turn is over: the engine's answer to a stop is that it heard of it. Its subagents are stopped before, or
+    /// they would go on with what was taken back.
     fn revert(&self, session: &SessionId, message: &MessageId) -> Effect {
+        if let Err(failure) = self.stop_helpers(session) {
+            return failure;
+        }
         let route = ["api", "session", session.as_str(), "revert", "stage"];
         let stage = EngineRequest::post(&route, &json!({ "messageID": message.as_str() }));
         let is_busy =
@@ -718,7 +778,7 @@ fn gone_is_done(effect: Effect) -> Effect {
 impl EngineControlPort for EngineConnectionHandle {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         let effect = match request {
-            EngineControl::Interrupt { session, .. } => self.interrupt(session),
+            EngineControl::Interrupt { session, .. } => self.stop_work(session),
             EngineControl::StopCommand { session, message } => self.stop_command(session, message),
             EngineControl::SendNow(request) => self.send_now(request),
             EngineControl::CancelQueued { session, item } => self.cancel_item(session, item.as_str()),

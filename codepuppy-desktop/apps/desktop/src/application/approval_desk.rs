@@ -341,11 +341,6 @@ impl ApprovalDesk {
         self.journal().unreadable
     }
 
-    /// The oldest request of `session` waiting for the user.
-    pub fn first_for(&self, session: &SessionId) -> Option<&PendingApproval> {
-        self.pending.iter().find(|pending| &pending.session == session)
-    }
-
     /// The pending request `request`.
     pub fn get(&self, request: &ApprovalRequestId) -> Option<&PendingApproval> {
         self.pending.iter().find(|pending| &pending.request == request)

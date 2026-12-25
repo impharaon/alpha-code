@@ -110,8 +110,7 @@ impl HostCore {
         self.submit(Job::on(LaneName::Host, tell)).is_ok()
     }
 
-    /// Whether the user looks at a window that has what `target` is about. Of what no window had, as of a chat that
-    /// works for another one, any window may.
+    /// Whether the user looks at a window that has what `target` is about. Of what no window had any window may.
     fn is_seen(&self, target: &NotificationTarget) -> bool {
         let has_it = match target {
             NotificationTarget::Chat { session, .. } => self.windows_with(session),
@@ -145,6 +144,8 @@ impl HostCore {
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
         let chats = self.conversation.snapshot();
         let Some(folder) = chats.own_chat_folder(session).cloned() else { return };
+        // Its subagents go on, and wake it with what they found: the answer is not there yet.
+        let goes_on = chats.helpers_at_work(session).next().is_some();
         let timeline = chats.timeline(session);
         let is_cut_off = timeline.is_some_and(|timeline| *timeline.status() == ExecutionStatus::CutOff);
         let last = timeline.and_then(|timeline| timeline.messages().last()).filter(|_| !is_cut_off);
@@ -157,6 +158,7 @@ impl HostCore {
         let failure = is_cut_off.then(|| self.said(Message::ConversationCutOff)).or(failure);
         let (kind, title) = match failure {
             Some(_) => (AlertKind::Errors, Message::AlertFailed),
+            None if goes_on => return,
             None => (AlertKind::Agent, Message::AlertAnswered),
         };
         let notice = Notice {
@@ -187,14 +189,17 @@ impl HostCore {
         self.system.alerts.approvals.retain(|request| !server.is_settled(request));
         for card in waiting.into_iter().filter(|card| !answered.contains(&card.request)) {
             self.system.alerts.approvals.insert(card.request.clone());
-            let folder = self.conversation.snapshot().chat_folder(&card.session).cloned();
+            // What a subagent waits for is answered in the chat it works for.
+            let chats = self.conversation.snapshot();
+            let chat = chats.chat_of(&card.session).clone();
+            let folder = chats.chat_folder(&chat).cloned();
             let notice = Notice {
                 id: card.request.as_str().to_owned(),
                 title: self.said(Message::AlertWaits),
                 body: self.said(asks_to(&card.facts.action)),
-                group: Some(card.session.as_str().to_owned()),
+                group: Some(chat.as_str().to_owned()),
                 sound: false,
-                target: NotificationTarget::Chat { session: card.session, folder },
+                target: NotificationTarget::Chat { session: chat, folder },
             };
             self.tell_user(Alert { kind: AlertKind::Permissions, notice, is_always_shown: false });
         }

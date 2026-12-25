@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
-use codepuppy_ui::components::{AnswerFoot, menu_item_key, overlay_layer, popup_key, queued_menu_key};
+use codepuppy_ui::components::{AnswerFoot, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
     DesktopTheme, NativeSlots, RenderContext, ThemeChoice, WindowParts, approval_part_key, render_node_in,
@@ -158,6 +158,7 @@ fn waiting_for_approval() -> ViewProps {
         ],
         approval: Some(InlineApprovalView {
             title: text("运行 rm -rf build/"),
+            source: None,
             scope_detail: String::new(),
             risk: RiskClassification::High,
             allow_always: true,
@@ -438,6 +439,7 @@ fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
     // What it calls asks the user before the chat has anything of it.
     let approval = InlineApprovalView {
         title: text("运行 rm -rf build/"),
+        source: None,
         scope_detail: String::new(),
         risk: RiskClassification::Mid,
         allow_always: true,
@@ -603,6 +605,7 @@ fn what_goes_on_says_since_when_and_only_while_its_turn_does() {
     // The user is waited for, not the call.
     let asks = InlineApprovalView {
         title: text("运行 bun test"),
+        source: None,
         scope_detail: String::new(),
         risk: RiskClassification::Mid,
         allow_always: true,
@@ -1008,6 +1011,7 @@ fn an_approval_says_what_is_to_be_done_and_who_asks() {
     let about = |subject: Option<ApprovalSubjectView>| {
         let approval = InlineApprovalView {
             title: text("安装 excel 1.2.0"),
+            source: None,
             scope_detail: text("会添加两个工具"),
             risk: RiskClassification::Mid,
             allow_always: false,
@@ -1561,6 +1565,7 @@ fn question() -> ElicitationView {
     fields[0].help = Some(text("周报给谁看？"));
     ElicitationView {
         title: text("Questions"),
+        source: None,
         is_question: true,
         fields,
         is_supported: true,
@@ -1716,4 +1721,62 @@ fn a_form_is_filled_in_and_says_what_it_lacks_once_it_is_sent() {
     let rt = runtime(&settling);
     assert!([elicitation_input(2), ELICITATION_CANCEL].iter().all(|key| element(&rt, key).disabled));
     assert!(shows(&runtime(&late), "提问已超时") && shows(&runtime(&late), "部署到哪里？"));
+}
+
+// ── subagents ───────────────────────────────────────────────────────────────────────────────
+
+/// The turn is over and two subagents go on. The page says so and a stop ends them, once; each can be opened, and
+/// what one of them asks says whose it is.
+#[test]
+fn subagents_at_work_are_named_opened_and_stopped() {
+    let session = |id: &str| SessionId::new(id).unwrap();
+    let helper =
+        |id: &str, title: &str, is_stopping| HelperView { session: session(id), title: text(title), is_stopping };
+    let mut asked = waiting_for_approval();
+    asked.approval.as_mut().unwrap().source = Some(text("子会话 · 核对数字"));
+    let props = ViewProps {
+        execution: ExecutionView::Idle,
+        queued: Vec::new(),
+        draft: String::new(),
+        elicitation: Some(ElicitationView { source: Some(text("子会话 · 排班")), ..question() }),
+        helpers: vec![helper("ses_a", "核对数字", false), helper("ses_b", "", true)],
+        ..asked
+    };
+    assert_eq!(view(&props).validate(), Ok(()));
+    let mut rt = runtime(&props);
+    let line = |rt: &Runtime<Window>, id| label(rt, &fold_key(&helper_key(&session(id))));
+    assert_eq!((line(&rt, "ses_a").as_str(), line(&rt, "ses_b").trim()), ("子会话 核对数字", "子会话"));
+    assert_eq!(label(&rt, &approval_part_key(APPROVAL, "source")), "子会话 · 核对数字");
+    assert_eq!(label(&rt, ELICITATION_SOURCE), "子会话 · 排班");
+    // Also a connector's form, and a question nobody answered in time.
+    let connector = runtime(&asked_with(form(), |asked| asked.source = Some(text("子会话 · 部署"))));
+    assert_eq!(label(&connector, ELICITATION_SOURCE), "子会话 · 部署");
+    let late = |asked: &mut ElicitationView| {
+        (asked.source, asked.status) = (Some(text("子会话 · 排班")), ElicitationStatus::TimedOut);
+    };
+    assert!(shows(&runtime(&asked_with(question(), late)), "子会话 · 排班"));
+
+    assert_eq!(press(&mut rt, &fold_key(&helper_key(&session("ses_b")))), None);
+    let opens = format!("{}:open", helper_key(&session("ses_b")));
+    assert_eq!(does(&mut rt, &props, &opens), Some(FeatureAction::OpenChat(session("ses_b"))));
+
+    assert_eq!((label(&rt, STOP).as_str(), does(&mut rt, &props, STOP)), ("停止生成", Some(FeatureAction::Stop)));
+    // What is written meanwhile can be sent as before: the turn is over.
+    let typed = ViewProps { draft: text("顺便看看库存"), ..props.clone() };
+    let mut sends = runtime(&typed);
+    assert!(find(&sends, STOP).is_none());
+    assert_eq!(does(&mut sends, &typed, SEND), Some(FeatureAction::Send));
+    assert_eq!(intent_action(&typed, HALT), Some(FeatureAction::Stop), "its shortcut still ends them");
+
+    let stopped = ViewProps { helpers: vec![helper("ses_b", "", true)], ..props };
+    assert_eq!((find(&runtime(&stopped), STOP).is_none(), intent_action(&stopped, HALT)), (true, None));
+    let alone = ViewProps { helpers: Vec::new(), ..stopped };
+    assert!(find(&runtime(&alone), TO_PARENT).is_none());
+
+    // In the chat of a subagent there is a way back.
+    let parent = Some(ParentView { session: session("ses_1"), title: text("月度核对") });
+    let of_a_helper = ViewProps { parent, ..alone };
+    let mut rt = runtime(&of_a_helper);
+    assert!(shows(&rt, "月度核对"));
+    assert_eq!(does(&mut rt, &of_a_helper, TO_PARENT), Some(FeatureAction::OpenChat(session("ses_1"))));
 }

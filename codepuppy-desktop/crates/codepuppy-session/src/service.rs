@@ -32,7 +32,7 @@ use crate::comments::{Claim, OpenClaims, without_comments};
 use crate::composer::{
     CallKind, ENGINE_AGENT, Mentioned, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts, slash_call,
 };
-use crate::dock::{CancelQueuedRequest, SendNow, request_stop};
+use crate::dock::{CancelQueuedRequest, SendNow};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
@@ -404,13 +404,14 @@ impl SessionService {
                 }
             }
             Command::RequestStop { session } => {
-                let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
-                if let Some(effect) = request_stop(&session, timeline.status_mut()).map_err(DomainError::Dock)? {
-                    self.effects.push(SessionEffect::Dock(effect));
-                }
+                self.effects.extend(self.snapshot.request_stop(&session)?.map(SessionEffect::Dock));
             }
             Command::ChatsListed(listing) => self.snapshot.chats_listed(listing),
-            Command::ChatRenamed { session, name } => self.snapshot.chat_renamed(&session, name),
+            Command::ChatRenamed { session, name } => {
+                self.snapshot.helper_renamed(&session, &name);
+                self.snapshot.chat_renamed(&session, name);
+            }
+            Command::HelperFound(helper) => self.snapshot.helper_found(helper),
             Command::ChatGone { session, is_deleted } => {
                 self.snapshot.chat_gone(&session);
                 if is_deleted {

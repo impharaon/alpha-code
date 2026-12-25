@@ -48,7 +48,7 @@ pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInRefusal, SignInState,
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
-pub use self::history::EngineReadError;
+pub use self::history::{EngineReadError, SessionLine};
 pub use self::tool_rules::{ToolRulesError, ToolRulesOf};
 
 /// Everything that identifies one connection (RT-07).
@@ -295,6 +295,11 @@ impl EngineConnectionHandle {
     /// The approvals a session waits for, as after events were missed.
     pub fn fetch_pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         history::fetch_approvals(self, session)
+    }
+
+    /// The sessions that run now and those of `asked`, each with whom it works for, as after events were missed.
+    pub fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
+        history::lines(self, asked)
     }
 
     /// The questions that wait for an answer in `directory`, as after events were missed.

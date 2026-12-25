@@ -11,7 +11,9 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind, ElicitationPrompt, ElicitationTextFormat};
+use codepuppy_contracts::session::{
+    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat,
+};
 use codepuppy_models::{ModelChoice, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
@@ -28,8 +30,8 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, OnItsWay, ScrollAnchor, Snapshot as SessionSnapshot,
-    TranscriptPrefetchState, ViewportKey,
+    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, OnItsWay, ScrollAnchor,
+    Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
@@ -37,10 +39,10 @@ use codepuppy_ui::{I18nCatalog, IconName, Message};
 use feature_conversation::{
     AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
-    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, InlineApprovalView, ModelListView,
-    ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ProviderView, QueuedPromptView,
-    SendingView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll,
-    ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps,
+    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
+    ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
+    ProviderView, QueuedPromptView, SendingView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView,
+    TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps,
 };
 use feature_models::ByokProviderRow;
 
@@ -579,6 +581,7 @@ fn elicitation(asked: &Elicitation) -> ElicitationView {
     let answer = asked.answer();
     ElicitationView {
         title: asked.prompt.title.clone(),
+        source: None,
         is_question,
         fields: fields.collect(),
         is_supported: asked.is_supported(),
@@ -676,6 +679,7 @@ pub fn props(
     props.approval = approval.map(|pending| InlineApprovalView {
         title: pending.title.clone(),
         scope_detail: String::new(),
+        source: None,
         risk: classify_risk(&pending.facts),
         // "Always" is offered only where it can be remembered without widening it.
         allow_always: can_remember(&pending.facts),
@@ -685,6 +689,53 @@ pub fn props(
         approval_subject(&pending.facts, chat.and_then(|chat| own_part(chat, &pending.facts.canonical_tool_id)))
     });
     props
+}
+
+/// What the subagent `helper` is called: that it is one, and what it was sent out to do.
+fn helper_name(helper: &Helper, catalog: &I18nCatalog) -> String {
+    let kind = catalog.text(Message::SubSession);
+    match helper.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("{kind} · {title}"),
+        None => kind.to_owned(),
+    }
+}
+
+/// The subagents at work for the chat of `props`, and on the card of what one of them asks for whose it is.
+/// `approval` is the request the page shows.
+pub fn show_helpers(
+    props: &mut ViewProps,
+    session: &SessionSnapshot,
+    approval: Option<&PendingApproval>,
+    catalog: &I18nCatalog,
+) {
+    let Some(chat) = props.session.clone() else { return };
+    let source = |asked: &SessionId| {
+        let helper = session.helper(asked).filter(|_| *asked != chat);
+        helper.map(|helper| helper_name(helper, catalog))
+    };
+    if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval) {
+        card.source = source(&asked.session);
+    }
+    if let (Some(card), Some(asked)) = (props.elicitation.as_mut(), session.elicitation_in(Some(&chat)))
+        && let ElicitationOwner::Session(asked) = &asked.prompt.owner
+    {
+        card.source = source(asked);
+    }
+    props.helpers = helpers(session, &chat);
+    props.parent = session.helper(&chat).map(|helper| ParentView {
+        session: helper.works_for.clone(),
+        title: session.chat_name(&helper.works_for).unwrap_or_default(),
+    });
+}
+
+/// The subagents at work for `chat`.
+pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
+    let view = |helper: &Helper| HelperView {
+        session: helper.session.clone(),
+        title: helper.title.clone().unwrap_or_default(),
+        is_stopping: !session.timeline(&helper.session).is_some_and(SessionTimeline::is_running),
+    };
+    session.helpers_at_work(chat).map(view).collect()
 }
 
 /// The files of `draft`, each with what `status` says about the one at an address.

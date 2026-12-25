@@ -16,6 +16,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::EpochFence;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
+use codepuppy_session::Helper;
 use codepuppy_session::timeline::LiveEvent;
 
 use crate::client::wire::lock;
@@ -288,6 +289,8 @@ pub enum EngineLiveNotification {
     ModelsChanged,
     /// A conversation or a project came or went that no event here describes: they are to be listed again.
     ChatsChanged,
+    /// The engine made a session that works for another one.
+    HelperStarted(Helper),
     /// The conversation `session` is called `name` from now on.
     ChatRenamed {
         session: SessionId,

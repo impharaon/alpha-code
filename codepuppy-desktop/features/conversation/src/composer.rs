@@ -216,12 +216,15 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
     })
 }
 
-/// The round button: it sends, and while an answer is written it ends that.
+/// The round button: it sends, and while an answer is written it ends that. While only subagents work it ends them,
+/// unless there is something to send.
 fn send(props: &ViewProps) -> SendButton {
     let stops = |state, words| SendButton::new(STOP, words, state).press(Command::ConversationStop);
     match (props.execution, props.submission) {
         (ExecutionView::Stopping, _) => stops(SendState::Stopping, Message::ComposerStopping),
-        _ if props.can_stop() => stops(SendState::Running, Message::ComposerStop),
+        _ if props.can_stop() && (props.running() || props.waits() || !props.can_send()) => {
+            stops(SendState::Running, Message::ComposerStop)
+        }
         (_, SubmissionState::Reconciling) => SendButton::new(SEND, Message::ComposerVerifying, SendState::Checking),
         _ => {
             let state = if props.can_send() { SendState::Ready } else { SendState::Empty };

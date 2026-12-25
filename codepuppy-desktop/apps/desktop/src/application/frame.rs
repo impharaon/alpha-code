@@ -211,11 +211,8 @@ impl DesktopHost {
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
-        let approval = core
-            .windows
-            .get(&window)
-            .and_then(|state| core.approvals.view().shown_in(state))
-            .map(PendingApproval::presented);
+        let approval =
+            core.windows.get(&window).and_then(|state| core.shown_approval(state)).map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
         let offers = core.open_offers(window).map(|open| open.lines());
         let draft = core.draft_key(window);

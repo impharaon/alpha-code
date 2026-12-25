@@ -40,7 +40,7 @@ use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
-    LiveModelsFileAdapter, RegistersFor, Restarts, UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, Restarts, SessionLine, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
@@ -50,7 +50,7 @@ use codepuppy_platform::package_managers::Destination;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
+    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, Helper,
     PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
@@ -153,6 +153,11 @@ pub trait EngineLivePort: Send + Sync {
     fn lineage(&self, session: &SessionId, directory: &CanonicalDirectory) -> Option<Vec<SessionId>> {
         let connection = self.connection()?;
         connection.session_lineage(session, &connection.directories().to_engine(directory).ok()?)
+    }
+    /// The sessions that run now and those of `asked`, each with whom it works for. Waits for the engine, so never
+    /// on the UI thread.
+    fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.session_lines(asked)
     }
     /// Whether the engine reported ready with the desktop's own extension active in it.
     fn extension_active(&self) -> bool {
@@ -1654,6 +1659,7 @@ impl LazyEngine {
         let session = match &said {
             EngineLiveNotification::SessionEvent { session, .. }
             | EngineLiveNotification::HistoryRequired { session }
+            | EngineLiveNotification::HelperStarted(Helper { works_for: session, .. })
             | EngineLiveNotification::ApprovalSettled { session, .. } => session,
             EngineLiveNotification::ApprovalAsked(asked) => &asked.session,
             EngineLiveNotification::ElicitationAsked(EngineElicitation {
@@ -1700,6 +1706,23 @@ impl LazyEngine {
             directory.filter(|_| !unattended.is_empty()).and_then(|directory| live.lineage(session, directory));
         unattended.contains_key(session)
             || lineage.is_some_and(|all| all.iter().any(|one| unattended.contains_key(one)))
+    }
+
+    /// The sessions the engine of `generation` runs now and those of `asked`, each with whom it works for; `None`
+    /// once that engine is gone. A run nobody attends is not among them, nor what works for one. Never on the UI
+    /// thread.
+    pub fn session_lines(
+        &self,
+        asked: &BTreeSet<SessionId>,
+        generation: EngineGeneration,
+    ) -> Option<Result<Vec<SessionLine>, EngineReadError>> {
+        let lines = self.on_live_of(generation, "conversation.subagents", |live| live.session_lines(asked))?;
+        let unattended = self.unattended().clone();
+        let is_of_a_run = |line: &SessionLine| {
+            let works_for = line.line.iter().map(|helper| &helper.works_for);
+            std::iter::once(&line.session).chain(works_for).any(|session| unattended.contains_key(session))
+        };
+        Some(lines.map(|lines| lines.into_iter().filter(|line| !is_of_a_run(line)).collect()))
     }
 
     /// Reads what the engine of `generation` holds of `session`; `None` once that engine is gone. What

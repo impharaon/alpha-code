@@ -807,7 +807,10 @@ fn what_changes_the_list_of_conversations_is_reported_and_the_work_of_others_is_
     };
     let changed = [EngineLiveNotification::ChatsChanged];
     assert_eq!(said("session.created", of(json!({}))), changed);
-    assert_eq!(said("session.created", of(json!({ "parentID": "ses_0" }))), [], "a subagent");
+    let works_for = SessionId::new("ses_0").unwrap();
+    let helper = Helper { session: session.clone(), works_for, title: Some(String::from("Checks the figures")) };
+    let started = [EngineLiveNotification::HelperStarted(helper)];
+    assert_eq!(said("session.created", of(json!({ "parentID": "ses_0", "title": "Checks the figures" }))), started);
     assert_eq!(said("session.created", of(json!({ "metadata": { "codepuppyAutomationRunId": "run_1" } }))), []);
     assert_eq!(said("session.unarchived", of(json!({}))), changed);
     assert_eq!(said("project.updated", json!({ "id": "prj_a" })), changed);

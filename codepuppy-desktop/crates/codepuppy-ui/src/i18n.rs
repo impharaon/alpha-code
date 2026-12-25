@@ -2273,6 +2273,9 @@ messages! {
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."
     }
     ConversationTimelineLabel = "conversation.timeline.label" { zh: "对话记录", en: "Conversation" }
+    SubSession = "conversation.sub-session" { zh: "子会话", en: "Sub-session" }
+    SubSessionOpen = "conversation.sub-session.open" { zh: "打开子对话", en: "Open sub-session" }
+    SubSessionBack = "conversation.sub-session.back" { zh: "返回父会话", en: "Back to parent session" }
     ConversationEditResend = "conversation.edit" { zh: "编辑重发", en: "Edit and resend" }
     ConversationEditFailed = "conversation.edit.failed" {
         zh: "无法载入这条消息进行编辑",

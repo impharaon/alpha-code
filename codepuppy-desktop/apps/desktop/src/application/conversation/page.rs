@@ -111,7 +111,7 @@ impl HostCore {
         let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
         let chat = state.chat.as_ref()?;
         let session = &self.conversation.chat_of(self.draft_key(window)?)?;
-        let asks = self.approvals.view().pending.iter().any(|pending| pending.session == *session);
+        let asks = self.approvals.view().of_chat(snapshot, session).next().is_some();
         let is_asked = || snapshot.elicitation_in(Some(session)).is_some_and(|asked| asked.is_open());
         let waits = if asks { Some(WaitsFor::Approval) } else { is_asked().then_some(WaitsFor::Answer) };
         let is_called = snapshot.call_in(session).is_some();

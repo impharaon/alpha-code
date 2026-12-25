@@ -325,14 +325,18 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-permissions/src/lib.rs",
         "codepuppy-desktop/apps/desktop/src/application/approvals.rs",
-        "codepuppy-desktop/features/conversation/src/lib.rs"
+        "codepuppy-desktop/features/conversation/src/lib.rs",
+        "codepuppy-desktop/crates/codepuppy-session/src/helpers.rs"
       ],
-      "requiredSymbols": ["submit_approval", "InlineApprovalView", "PermissionFingerprint"],
+      "requiredSymbols": ["submit_approval", "InlineApprovalView", "PermissionFingerprint", "is_in_chat"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
-        "codepuppy-desktop/features/conversation/src/tests.rs::an_approval_stands_over_the_composer_and_holds_nothing_up"
+        "codepuppy-desktop/features/conversation/src/tests.rs::an_approval_stands_over_the_composer_and_holds_nothing_up",
+        "codepuppy-desktop/tests/scenarios/conversation_subagents.rs::what_a_subagent_asks_stands_in_the_chat_it_works_for",
+        "codepuppy-desktop/tests/scenarios/conversation_subagents.rs::a_subagent_of_a_subagent_asks_in_the_chat_of_the_user",
+        "codepuppy-desktop/tests/scenarios/conversation_subagents.rs::two_subagents_that_ask_at_once_are_answered_one_after_the_other"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
@@ -809,7 +813,9 @@
         "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_sent_again",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::files_come_from_the_dialog_and_from_the_clipboard",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_document_and_a_long_clip_are_read_on_this_computer",
-        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_waits_for_the_answer_or_steers_it"
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_waits_for_the_answer_or_steers_it",
+        "codepuppy-desktop/tests/scenarios/conversation_subagents.rs::a_stop_in_the_chat_reaches_its_subagents",
+        "codepuppy-desktop/tests/scenarios/conversation_subagents.rs::a_chat_that_is_taken_back_ends_its_subagents"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
@@ -837,7 +843,8 @@
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_is_answered_once_and_one_that_is_over_leaves_the_page",
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none",
         "codepuppy-desktop/features/conversation/src/tests.rs::what_the_assistant_asks_is_answered_while_the_chat_stays_usable",
-        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_question_opens_the_page_it_points_to"
+        "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_question_opens_the_page_it_points_to",
+        "codepuppy-desktop/tests/scenarios/conversation_subagents.rs::a_question_of_a_subagent_stands_in_the_chat_it_works_for"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
@@ -920,7 +927,10 @@
         "codepuppy-desktop/tests/scenarios/tool_rules.rs::no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
         "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::what_an_account_allowed_counts_for_no_other_and_no_longer_than_it_is_listed",
-        "codepuppy-desktop/apps/desktop/src/application/approvals.rs::a_rule_that_is_taken_back_is_gone_under_every_name_of_the_project_at_once"
+        "codepuppy-desktop/apps/desktop/src/application/approvals.rs::a_rule_that_is_taken_back_is_gone_under_every_name_of_the_project_at_once",
+        "codepuppy-desktop/tests/scenarios/conversation_subagents.rs::a_subagent_keeps_the_tier_it_was_sent_out_in",
+        "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::what_a_subagent_asks_finds_its_chat_also_when_nobody_heard_of_the_subagent",
+        "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_subagent_of_a_run_nobody_attends_is_in_no_chat"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
@@ -1159,11 +1169,7 @@
         "open-path",
         "open-link"
       ],
-      "unservedChannels": [
-        "workspace-file-stat",
-        "check-app-exists",
-        "resolve-app-path"
-      ],
+      "unservedChannels": ["workspace-file-stat", "check-app-exists", "resolve-app-path"],
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/filesystem.rs",
@@ -2913,7 +2919,8 @@
         "codepuppy-desktop/tests/scenarios/own_notices.rs::a_click_opens_what_the_notice_is_about",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::the_end_of_a_job_is_told_once_and_a_click_leads_to_where_the_cloud_is",
         "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::every_built_in_sound_is_offered_and_choosing_one_saves_it",
-        "codepuppy-desktop/apps/desktop/src/application/automation.rs::the_end_of_a_run_is_told_with_a_sound_and_a_click_on_it_opens_the_run"
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::the_end_of_a_run_is_told_with_a_sound_and_a_click_on_it_opens_the_run",
+        "codepuppy-desktop/tests/scenarios/own_notices.rs::a_subagent_is_told_of_as_the_chat_it_works_for"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/own_notices.rs::an_answer_a_failure_and_an_approval_are_told_as_the_switches_say",
       "evidenceLevel": "④",

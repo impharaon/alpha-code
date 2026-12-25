@@ -9,6 +9,7 @@
 mod comments;
 mod composer;
 mod elicitation;
+mod helpers;
 mod models;
 mod record;
 mod steps;
@@ -33,10 +34,11 @@ use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Locale, Message,
 
 pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
-    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
-    ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView, elicitation_field,
-    elicitation_input, elicitation_options, elicitation_page,
+    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SOURCE, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT,
+    ElicitationControl, ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView,
+    elicitation_field, elicitation_input, elicitation_options, elicitation_page,
 };
+pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
 pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
     ProviderView,
@@ -396,6 +398,8 @@ pub struct CheckpointView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineApprovalView {
     pub title: String,
+    /// Which subagent asks; `None` for the chat itself.
+    pub source: Option<String>,
     pub scope_detail: String,
     pub risk: RiskClassification,
     pub allow_always: bool,
@@ -608,6 +612,10 @@ pub struct ViewProps {
     pub chat_query: String,
     /// The question that waits for the user, or waited too long.
     pub elicitation: Option<ElicitationView>,
+    /// The subagents at work for this chat, also after the turn that sent them out.
+    pub helpers: Vec<HelperView>,
+    /// Whom this chat works for, when it is a subagent's.
+    pub parent: Option<ParentView>,
     /// What the user configured has no effect.
     pub is_unconfigured: bool,
 }
@@ -655,6 +663,8 @@ impl ViewProps {
             chats_loading: false,
             chat_query: String::new(),
             elicitation: None,
+            helpers: Vec::new(),
+            parent: None,
             is_unconfigured: false,
         }
     }
@@ -665,9 +675,9 @@ impl ViewProps {
         (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
-    /// Whether there is a running answer to end, or a message that waits to take back.
+    /// Whether there is a running answer or a subagent to end, or a message that waits to take back.
     fn can_stop(&self) -> bool {
-        self.running() || self.waits()
+        self.running() || self.waits() || self.helpers.iter().any(|helper| !helper.is_stopping)
     }
 
     /// Whether a message waits to be sent.
@@ -880,12 +890,12 @@ fn approval_card(
             AskerView::ThirdParty => (Message::StepFromThirdParty.into(), IconName::Plug),
             AskerView::Unknown => (Message::ApprovalAskerUnknown.into(), IconName::Info),
         };
-        ApprovalProvenance::new(part("from"), words).mark(mark)
+        ApprovalProvenance::new(part("from"), words).mark(mark).into()
     });
     let card = card
         .risk(approval.risk)
         .children(about)
-        .provenance(from.into_iter().map(Node::from).collect())
+        .provenance(helpers::source(part("source"), approval.source.as_ref()).into_iter().chain(from).collect())
         .deny(Command::ApprovalDeny)
         .allow_once(Command::ApprovalAllowOnce)
         .first();
@@ -934,7 +944,8 @@ pub fn view(props: &ViewProps) -> Node {
     let approval = props.approval.as_ref();
     let approval = approval.map(|asked| approval_card(asked, props.approval_subject.as_ref(), &catalog).into());
     let checkpoint = props.checkpoint.as_ref().map(|checkpoint| checkpoint_line(checkpoint, props.moving).into());
-    let cards: Vec<Node> = [approval, question, checkpoint].into_iter().flatten().collect();
+    let asked = [approval, question, checkpoint].into_iter().flatten();
+    let cards: Vec<Node> = helpers::nodes(&props.helpers, props.parent.as_ref()).into_iter().chain(asked).collect();
     if props.is_first() {
         let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);
         return if props.is_unconfigured { page.notice(nodes![unconfigured()]).into() } else { page.into() };
@@ -958,6 +969,9 @@ pub fn view(props: &ViewProps) -> Node {
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     if let Some(action) = props.elicitation.as_ref().and_then(|asked| elicitation::intent_action(asked, intent)) {
+        return Some(action);
+    }
+    if let Some(action) = helpers::intent_action(&props.helpers, props.parent.as_ref(), intent) {
         return Some(action);
     }
     if let Some(action) = page_action(props, intent) {

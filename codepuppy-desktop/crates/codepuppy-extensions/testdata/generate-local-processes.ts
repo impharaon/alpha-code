@@ -92,6 +92,13 @@ record("a variable without a default", { entry: stdio({ command: [["one"], [{ en
 record("variables that are passed on", { entry: stdio({ command: [["one"]], forwardEnvironment: [{ name: "HOME", source: "local" }, { name: "NOWHERE", source: "local" }], environment: { HOME: ["/its/own"] } }), variables: { HOME: "/home/me" } })
 record("variables of another computer", { entry: stdio({ command: [["one"]], forwardEnvironment: [{ name: "HOME", source: "remote" }] }), variables: { HOME: "/home/me" } })
 
+// The host runs the image itself, and tells the engine of it as of any other command.
+const image = "docker.io/notes/mcp@sha256:" + "a".repeat(64)
+const container = stdio({ container: { image }, command: [["docker"], [image], ["--project"], [{ binding: "projectDir" }]], environment: { NOTES_KEY: [{ secret: "key" }] } })
+record("an image", { entry: container, secrets: [need("key")], credentials: { key: "FAKE-key" } })
+record("an image whose credential nobody entered", { entry: container, secrets: [need("key")] })
+record("an application of this computer", { entry: stdio({ command: [["uvx"], ["blender-mcp==1.2.0"]], localApp: { bundleId: "org.blenderfoundation.blender" } }) })
+
 const floating = (runner: string, token: string) => stdio({ command: [[runner], ["-y"], [token]], floatingVersion: { commandIndex: 2, token } })
 for (const [runner, token] of [["npx", "@notes/server"], ["npx", "@notes/server@latest"], ["npx", "server@1.x"], ["npx", "server"], ["uvx", "server==1"], ["uvx", "server"]] as const)
   record(`a chosen version: ${runner} ${token}`, { entry: floating(runner, token), version: "2.0.1" })

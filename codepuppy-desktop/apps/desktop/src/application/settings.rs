@@ -416,7 +416,7 @@ impl Own<'_, SettingsScope> {
             if let Some(row) = row {
                 let refused = match &effect {
                     WriteEffect::Refused(reason) => Some(reason.clone()),
-                    WriteEffect::Committed { .. } | WriteEffect::Read => None,
+                    WriteEffect::Committed { .. } | WriteEffect::Read { .. } => None,
                 };
                 let is_refused = refused.is_some();
                 part.rows.settle(row, seq, refused, now);
@@ -436,7 +436,7 @@ impl Own<'_, SettingsScope> {
                     self.settings_shown(window, &published.ui);
                 }
                 // What is published says how that went.
-                WriteEffect::Read => {}
+                WriteEffect::Read { .. } => {}
                 // The page says it beside the control, once: the scheme holds for this window, unsaved.
                 WriteEffect::Refused(_) if published.ui.is_none() && picked.is_some() => {
                     part.unsaved_scheme = picked;
@@ -630,8 +630,17 @@ impl HostCore {
         }
     }
 
-    /// `window` went to the settings page: it shows what is there now of what is looked up for its section.
+    /// The user is back in the application, in `window`: what they wrote with another one into the files of the settings
+    /// counts from here on.
+    pub(super) fn look_at_own_files(&mut self, window: WindowId) {
+        self.settings.writer.read_again(window);
+        self.observe_capability();
+        self.look_at_endpoints();
+    }
+
+    /// `window` went to the settings page: it shows what is there now, and of what is looked up for its section.
     pub(super) fn settings_page_opened(&mut self, window: WindowId) {
+        self.settings.writer.read_again(window);
         let section = self.windows.get(&window).map(|state| state.parts.settings().section);
         if section == Some(SettingsSectionTab::General) {
             self.look_for_editors();
@@ -664,9 +673,12 @@ impl HostCore {
         }
         let published = self.settings.shared_snapshot();
         let now = self.kernel.clock.monotonic();
+        let has_news = ready.iter().any(|done| done.effect != WriteEffect::Read { changed: false });
         self.own::<SettingsScope>().writes_ended(ready, &published, now);
-        self.sync_preference(&published);
-        self.kernel.redraw();
+        if has_news {
+            self.sync_preference(&published);
+            self.kernel.redraw();
+        }
         true
     }
 
@@ -1632,7 +1644,7 @@ mod tests {
         assert_eq!(save(&host, window, "{ \"model\": \"a/one\" }"), None);
         assert_eq!((says(), asked()), (ONCE_IDLE, 1));
         comes_to(HandOver::Same);
-        host.window_focused();
+        host.window_focused(window);
         host.flush_background();
         assert_eq!((says(), asked()), (ONCE_IDLE, 1), "it was asked already");
         typed(&host, window, "{ \"model\": ");
@@ -1646,7 +1658,7 @@ mod tests {
         assert_eq!(save(&host, window, "{ \"model\": \"b/two\" }"), None);
         assert_eq!((says(), asked()), (NEXT_START, 1));
         comes_to(HandOver::Same);
-        host.window_focused();
+        host.window_focused(window);
         host.flush_background();
         assert_eq!((says(), asked()), (ONCE_IDLE, 2));
         assert!(loaded(2));
@@ -1654,7 +1666,7 @@ mod tests {
         // What the user breaks in another application is not handed over: the page says that it has no effect.
         comes_to(HandOver::Changed);
         root.0.capability_config.commit_config(b"[").unwrap();
-        host.window_focused();
+        host.window_focused(window);
         host.flush_background();
         assert_eq!((says(), asked()), ("", 2));
         assert!(node(&host, window, "settings/capability-problem").is_some());

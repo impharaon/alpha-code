@@ -235,6 +235,8 @@ const fn models_error(error: &ModelsError) -> Message {
             CustomProviderError::NotLoaded => Message::AppBusy,
             CustomProviderError::Unreadable => Message::ModelsCustomUnreadable,
             CustomProviderError::Damaged => Message::ModelsCustomDamaged,
+            CustomProviderError::Changed(clash) if clash.stored.is_none() => Message::ModelsCustomGone,
+            CustomProviderError::Changed(_) => Message::ModelsCustomClash,
             CustomProviderError::InvalidId
             | CustomProviderError::ReservedId(_)
             | CustomProviderError::MissingName

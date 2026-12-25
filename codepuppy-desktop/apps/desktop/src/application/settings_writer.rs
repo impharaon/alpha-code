@@ -254,6 +254,16 @@ impl SettingsWriter {
         edit.1
     }
 
+    /// Has the settings read once more behind the edits before it: another program may have written them. A full or
+    /// stopped writer leaves what is known. `window` is where the user is.
+    pub fn read_again(&mut self, window: WindowId) {
+        let state = Arc::clone(&self.state);
+        let job = WriteJob { window, base: None, edit: SettingsEdit::Page(SettingsAction::Reload) };
+        let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
+        let look = (window, self.number_edit(), None);
+        self.lane.submit(look, run).ok();
+    }
+
     /// What `ended` and the refusals since the last drain did, in the order the edits were made.
     fn settled(&mut self, ended: Vec<LaneOutcome<SettingsEffect, Edit>>) -> Vec<WriteDone> {
         let mut ready = std::mem::take(&mut self.local);

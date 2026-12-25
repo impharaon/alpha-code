@@ -45,7 +45,7 @@ pub use domain_stores::{
 };
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
 pub use engine_paths::{EngineStorageError, EngineStorageInput, resolve_engine_storage_paths};
-pub use io::{WriteHardening, classify, read_raw, write_durable, written_at};
+pub use io::{FileMark, WriteHardening, classify, read_raw, write_durable, written_at};
 pub use layout::{cloud_state_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path};
 pub use memory_store::{MemoryFileStore, data_root_memory_dir, user_memory_dir};
 pub use packages_db::{

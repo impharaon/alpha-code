@@ -132,22 +132,19 @@ pub fn comments(text: &str) -> Vec<&str> {
     found
 }
 
-/// Whether two values say the same in the same order, however each is laid out.
-pub fn says_the_same(one: &str, other: &str) -> Result<bool, JsoncError> {
-    let said = |text: &str| -> Result<Vec<u8>, JsoncError> {
-        let strict = to_strict(text)?.into_bytes();
-        let (mut said, mut index) = (Vec::with_capacity(strict.len()), 0);
-        while index < strict.len() {
-            let end = if strict[index] == b'"' { skip_string(&strict, index) } else { Some(index + 1) };
-            let part = &strict[index..end.ok_or(JsoncError::Malformed)?];
-            if !part[0].is_ascii_whitespace() {
-                said.extend_from_slice(part);
-            }
-            index += part.len();
+/// What a value says, however it is laid out: equal for two that say the same in the same order.
+pub fn said(value: &str) -> Result<Vec<u8>, JsoncError> {
+    let strict = to_strict(value)?.into_bytes();
+    let (mut said, mut index) = (Vec::with_capacity(strict.len()), 0);
+    while index < strict.len() {
+        let end = if strict[index] == b'"' { skip_string(&strict, index) } else { Some(index + 1) };
+        let part = &strict[index..end.ok_or(JsoncError::Malformed)?];
+        if !part[0].is_ascii_whitespace() {
+            said.extend_from_slice(part);
         }
-        Ok(said)
-    };
-    Ok(one == other || said(one)? == said(other)?)
+        index += part.len();
+    }
+    Ok(said)
 }
 
 /// Index just past the value that starts at `start`.
@@ -498,9 +495,9 @@ mod tests {
     fn comments_are_told_from_what_a_document_says() {
         let text = "{ // one\r\n  \"url\": \"http://x/*no*/\", /* two\n lines */ \"a\": [1, 2,] // three";
         assert_eq!(comments(text), ["// one", "/* two\n lines */", "// three"]);
-        assert_eq!(says_the_same("{ \"a\": [1, 2,] /* x */ }", "{\"a\":[1,2]}"), Ok(true));
-        assert_eq!(says_the_same("{\"a\": 1, \"b\": 2}", "{\"b\": 2, \"a\": 1}"), Ok(false), "the order counts");
-        assert_eq!(says_the_same("\"a b\"", "\"ab\""), Ok(false));
+        assert_eq!(said("{ \"a\": [1, 2,] /* x */ }"), said("{\"a\":[1,2]}"));
+        assert_ne!(said("{\"a\": 1, \"b\": 2}"), said("{\"b\": 2, \"a\": 1}"), "the order counts");
+        assert_ne!(said("\"a b\""), said("\"ab\""));
     }
 
     #[test]

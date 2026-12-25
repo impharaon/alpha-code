@@ -468,6 +468,33 @@ fn settings_that_are_not_read_are_read_again_on_request() {
     assert_eq!((says(&rt, "settings/health"), value(&rt, "settings/font-size").as_str()), (None, "17"));
 }
 
+/// What another program writes into the settings counts once the user is back in the application, or looks at the
+/// settings, and a change they make then leaves it as it is.
+#[test]
+fn what_another_program_wrote_into_the_settings_counts_when_the_user_looks() {
+    let world = World::new("rows-elsewhere");
+    let path = world.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
+    let host = start(&world, &Editors::of(&[]));
+    let mut rt = window(&host);
+    let size = |rt: &mut Runtime<WindowShell>| {
+        settle_writes(rt);
+        value(rt, "settings/font-size")
+    };
+    assert_ne!(size(&mut rt), "17");
+    write(&path, br#"{"v":1,"ui":{"appearance":{"fontSize":17}}}"#);
+    rt.window_focus(false);
+    rt.window_focus(true);
+    assert_eq!(size(&mut rt), "17");
+    press(&mut rt, "settings/followup#1");
+    let ui = settings(&host);
+    assert_eq!((ui.appearance.font_size, ui.general.followup), (17, PromptDelivery::Steer));
+
+    go(&mut rt, Surface::Conversation);
+    write(&path, br#"{"v":1,"ui":{"appearance":{"fontSize":18}}}"#);
+    go(&mut rt, Surface::Settings);
+    assert_eq!(size(&mut rt), "18");
+}
+
 // ── editors and sounds ──────────────────────────────────────────────────────────────────────
 
 /// The list has the editors that are here, looked for again whenever the page is shown; the one that is chosen

@@ -81,8 +81,8 @@ use codepuppy_session::{
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
 use codepuppy_storage::{
-    ExtensionRuntimeSnapshotStore, PolicyJsonStores, ProjectsFileStore, read_raw, relative_path, resolve_data_layout,
-    write_durable,
+    ExtensionRuntimeSnapshotStore, FileMark, PolicyJsonStores, ProjectsFileStore, read_raw, relative_path,
+    resolve_data_layout, write_durable,
 };
 use codepuppy_ui::system::show_screen_access;
 use serde::Serialize;
@@ -447,6 +447,8 @@ struct KnownEngine {
     recovering: AtomicBool,
     /// The last change of the packages it works by, as [`EngineDesk::changes`] counts them.
     loaded: AtomicU64,
+    /// The user's own endpoints as they were before it started, which is when it reads them.
+    endpoints: FileMark,
     /// It had nothing to do when it was asked to take up a change that only another engine does.
     waits_for_another: AtomicBool,
     /// It could not load its configuration again the last time it was to.
@@ -1860,6 +1862,7 @@ impl ManagedEngineActivator {
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
+            endpoints: FileMark::of(self.layout.path(LayoutKey::CustomProviders)),
             waits_for_another: AtomicBool::new(false),
             failed_to_load: AtomicBool::new(false),
             gone: AtomicBool::new(false),
@@ -2221,8 +2224,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.hand_over_user_config(live_packages(&self.layout).skills, builtin).unwrap_or(HandOver::Failed)
     }
 
-    fn has_earlier_configuration(&self, _: EngineInstanceId) -> bool {
+    fn has_earlier_configuration(&self, instance: EngineInstanceId) -> bool {
+        let endpoints = lock(&self.running).get(&instance).map(|engine| engine.known.endpoints);
         self.user_config.is_written_since()
+            || endpoints.is_some_and(|read| read != FileMark::of(self.layout.path(LayoutKey::CustomProviders)))
     }
 
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
@@ -2357,6 +2362,7 @@ pub(crate) mod tests {
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
+            endpoints: FileMark::of(Path::new("")),
             waits_for_another: AtomicBool::new(false),
             failed_to_load: AtomicBool::new(false),
             gone: AtomicBool::new(false),

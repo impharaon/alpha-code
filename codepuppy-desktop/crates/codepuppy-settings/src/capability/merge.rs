@@ -4,7 +4,9 @@
 //!
 //! The order of permission rules is part of what they say, so such a section is one place.
 
-use crate::jsonc::{EditError, JsoncError, comments, members, says_the_same, write_at};
+use codepuppy_contracts::storage::joined;
+
+use crate::jsonc::{EditError, JsoncError, comments, members, said, write_at};
 
 /// A place of the document that was changed in two ways.
 #[derive(Clone, PartialEq, Eq)]
@@ -107,29 +109,22 @@ fn compare<'a>(
     path: &mut Vec<String>,
     changes: &mut Vec<Change<'a>>,
 ) -> Result<(), EditError> {
-    if is_same(typed, stored)? {
+    let says = |value: Option<&str>| value.map(said).transpose();
+    let [was_said, typed_says, stored_says] = [says(base)?, says(typed)?, says(stored)?];
+    if typed_says == stored_says {
         return Ok(());
     }
     let is_ordered = path.last().is_some_and(|key| matches!(key.as_str(), "permission" | "tools"));
     if !is_ordered && let (Some(typed), Some(stored)) = (object(typed)?, object(stored)?) {
         return compare_members([&object(base)?.unwrap_or_default(), &typed, &stored], path, changes);
     }
-    let by = if is_same(typed, base)? {
-        ChangedBy::Stored
-    } else if is_same(stored, base)? {
-        ChangedBy::Typed
-    } else {
-        ChangedBy::Both
+    let by = match joined(&was_said, &typed_says, &stored_says) {
+        Some(kept) if *kept == typed_says => ChangedBy::Typed,
+        Some(_) => ChangedBy::Stored,
+        None => ChangedBy::Both,
     };
     changes.push(Change { path: path.clone(), typed, stored, by });
     Ok(())
-}
-
-fn is_same(one: Option<&str>, other: Option<&str>) -> Result<bool, JsoncError> {
-    match (one, other) {
-        (Some(one), Some(other)) => says_the_same(one, other),
-        (one, other) => Ok(one.is_none() && other.is_none()),
-    }
 }
 
 /// Its members; `None` when it is no object.

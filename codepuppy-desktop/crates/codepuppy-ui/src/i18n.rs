@@ -249,6 +249,15 @@ messages! {
         zh: "自定义节点文件已损坏，没有改动。修复会先备份原文件，再重新开始",
         en: "The endpoint file is damaged and was left as it was. Repair backs up the file first, then starts a new one."
     }
+    ModelsCustomClash = "models.custom.clash" {
+        zh: "同一处已在别处改动，没有保存。再次保存会用你填的",
+        en: "The same part was changed elsewhere, so nothing was saved. Saving again stores yours."
+    }
+    ModelsCustomGone = "models.custom.gone" {
+        zh: "这个服务商已在别处移除，没有保存。再次保存会重新添加",
+        en: "This provider was removed elsewhere, so nothing was saved. Saving again adds it."
+    }
+    ModelsCustomElsewhere = "models.custom.elsewhere" { zh: "已在别处改为 {}", en: "Changed elsewhere to {}" }
     ModelsCustomRepair = "models.custom.repair" { zh: "修复节点文件", en: "Repair endpoint file" }
     ModelsByokLabel = "models.byok.label" { zh: "内置服务商密钥", en: "Built-in provider keys" }
     ModelsByokConfigured = "models.byok.configured" { zh: "已配置", en: "Configured" }

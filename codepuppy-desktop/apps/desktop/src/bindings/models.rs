@@ -12,7 +12,8 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_models::Snapshot as ModelsSnapshot;
 use codepuppy_models::catalog_wire::ProviderProtocol;
 use codepuppy_models::custom_providers::{
-    CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError, CustomProvidersV1,
+    CustomModelEntryV1, CustomProviderEntryV1, CustomProviderError, CustomProvidersV1, EndpointClash, EndpointPart,
+    validate_entry,
 };
 use codepuppy_models::recovery::RecoveryPage;
 use codepuppy_models::{BYOK_ADAPTERS, keyed_byok_providers};
@@ -23,7 +24,7 @@ use codepuppy_storage::{CustomProviderCompat, CustomProviderRecordV1, CustomProv
 use codepuppy_ui::components::Checked;
 use feature_models::{
     ByokProviderRow, CustomProviderField, CustomProviderForm, EndpointProtocol, ModelRow, Readiness, RecoveryLink,
-    SendNotice, ViewProps,
+    SendNotice, StoredPart, ViewProps,
 };
 
 /// Whether there are models to show: those of an earlier run are, before any engine said what it has.
@@ -195,10 +196,7 @@ pub fn form_of(entry: &CustomProviderEntryV1) -> CustomProviderForm {
         editing: Some(entry.provider_id.clone()),
         id: entry.provider_id.as_str().to_owned(),
         name: entry.display_name.clone(),
-        protocol: match entry.protocol {
-            ProviderProtocol::OpenAiCompatible => EndpointProtocol::OpenAi,
-            ProviderProtocol::AnthropicCompatible => EndpointProtocol::Anthropic,
-        },
+        protocol: typed_protocol(entry.protocol),
         base_url: entry.base_url.clone(),
         model: models.join(", "),
         images: match entry.models.iter().filter(|model| model.image_input).count() {
@@ -225,7 +223,8 @@ const fn refused_field(error: &CustomProviderError) -> CustomProviderField {
         | CustomProviderError::UnknownProvider(_)
         | CustomProviderError::NotLoaded
         | CustomProviderError::Unreadable
-        | CustomProviderError::Damaged => CustomProviderField::Id,
+        | CustomProviderError::Damaged
+        | CustomProviderError::Changed(_) => CustomProviderField::Id,
         CustomProviderError::MissingName => CustomProviderField::Name,
         CustomProviderError::BaseUrl(_) => CustomProviderField::BaseUrl,
         CustomProviderError::NoModels | CustomProviderError::DuplicateModel(_) => CustomProviderField::Model,
@@ -237,31 +236,34 @@ pub fn typed_models(form: &CustomProviderForm) -> impl Iterator<Item = &str> {
     form.model.split(|c: char| matches!(c, ',' | '，') || c.is_whitespace()).filter(|id| !id.is_empty())
 }
 
-/// `list` with what `form` holds, and the endpoint it is about; or the field that is not admitted. A new
-/// endpoint without an id gets one from its name. What the form does not change stays as it is stored: the
-/// switch, the key and, while only some of the models take images, which of them do.
-pub fn list_with(
+/// The endpoint `form` holds, typed over `read` or as a new one; or the field that is not admitted. A new one without
+/// an id gets one from its name that nothing in `list` has. What the form does not say stays as it was read: the switch,
+/// the key and, while only some of the models take images, which of them do.
+pub fn endpoint_in(
     list: &CustomProvidersV1,
+    read: Option<&CustomProviderEntryV1>,
     form: &CustomProviderForm,
-) -> Result<(ProviderId, CustomProvidersV1), CustomProviderField> {
-    let provider_id = match form.id.trim() {
-        "" => ProviderId::new(list.new_id(&form.name)),
-        id => ProviderId::new(id),
+) -> Result<CustomProviderEntryV1, CustomProviderField> {
+    let provider_id = match (&form.editing, form.id.trim()) {
+        (Some(editing), _) => editing.clone(),
+        (None, "") => ProviderId::new(list.new_id(&form.name)).map_err(|_| CustomProviderField::Id)?,
+        (None, id) => ProviderId::new(id).map_err(|_| CustomProviderField::Id)?,
     };
-    let provider_id = provider_id.map_err(|_| CustomProviderField::Id)?;
-    let stored = form.editing.as_ref().and_then(|editing| list.get(editing));
+    if form.editing.is_none() && list.contains(&provider_id) {
+        return Err(CustomProviderField::Id);
+    }
     let mut models = Vec::new();
     for id in typed_models(form) {
         let id = ModelId::new(id).map_err(|_| CustomProviderField::Model)?;
         let image_input = match form.images {
             Checked::On => true,
             Checked::Off => false,
-            Checked::Mixed => stored.and_then(|entry| entry.model(&id)).is_some_and(|model| model.image_input),
+            Checked::Mixed => read.and_then(|entry| entry.model(&id)).is_some_and(|model| model.image_input),
         };
         models.push(CustomModelEntryV1 { id, image_input });
     }
     let entry = CustomProviderEntryV1 {
-        provider_id: provider_id.clone(),
+        provider_id,
         display_name: form.name.trim().to_owned(),
         protocol: match form.protocol {
             EndpointProtocol::OpenAi => ProviderProtocol::OpenAiCompatible,
@@ -269,11 +271,33 @@ pub fn list_with(
         },
         base_url: form.base_url.trim().to_owned(),
         models,
-        enabled: stored.is_none_or(|entry| entry.enabled),
-        has_credential: stored.is_some_and(|entry| entry.has_credential),
+        enabled: read.is_none_or(|entry| entry.enabled),
+        has_credential: read.is_some_and(|entry| entry.has_credential),
     };
-    let edit = if stored.is_some() { CustomProviderEdit::Replace(entry) } else { CustomProviderEdit::Add(entry) };
-    list.apply(edit).map(|next| (provider_id, next)).map_err(|error| refused_field(&error))
+    validate_entry(&entry).map_err(|error| refused_field(&error))?;
+    Ok(entry)
+}
+
+const fn typed_protocol(protocol: ProviderProtocol) -> EndpointProtocol {
+    match protocol {
+        ProviderProtocol::OpenAiCompatible => EndpointProtocol::OpenAi,
+        ProviderProtocol::AnthropicCompatible => EndpointProtocol::Anthropic,
+    }
+}
+
+/// What is stored of the parts of an endpoint that were changed elsewhere as well; nothing of one that is gone.
+pub fn changed_elsewhere(clash: &EndpointClash) -> Vec<StoredPart> {
+    let Some(stored) = &clash.stored else { return Vec::new() };
+    let form = form_of(stored);
+    let seeing = stored.models.iter().filter(|model| model.image_input).map(|model| model.id.as_str());
+    let part = |part: &EndpointPart| match part {
+        EndpointPart::Name => StoredPart::Name(form.name.clone()),
+        EndpointPart::Protocol => StoredPart::Protocol(form.protocol),
+        EndpointPart::BaseUrl => StoredPart::BaseUrl(form.base_url.clone()),
+        EndpointPart::Models => StoredPart::Models(form.model.clone()),
+        EndpointPart::Images => StoredPart::Images(seeing.clone().collect::<Vec<_>>().join(", ")),
+    };
+    clash.parts.iter().map(part).collect()
 }
 
 /// Why a stored custom endpoint document cannot become the models domain's list.
@@ -358,6 +382,7 @@ pub fn document_of(list: &CustomProvidersV1) -> CustomProvidersDocumentV1 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use codepuppy_models::custom_providers::CustomProviderEdit;
 
     fn stored() -> CustomProvidersDocumentV1 {
         CustomProvidersDocumentV1 {
@@ -370,6 +395,16 @@ mod tests {
                 image_input: vec![String::from("vision")],
             }],
         }
+    }
+
+    /// `list` once `form` is saved, and the endpoint it is about.
+    fn list_with(
+        list: &CustomProvidersV1,
+        form: &CustomProviderForm,
+    ) -> Result<(ProviderId, CustomProvidersV1), CustomProviderField> {
+        let read = form.editing.as_ref().and_then(|editing| list.get(editing));
+        let typed = endpoint_in(list, read, form)?;
+        Ok((typed.provider_id.clone(), list.with(read, typed).unwrap()))
     }
 
     #[test]

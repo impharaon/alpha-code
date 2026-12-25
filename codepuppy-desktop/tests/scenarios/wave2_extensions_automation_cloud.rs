@@ -1480,12 +1480,13 @@ mod with_the_engine_of_this_repository {
         until_within(rt, Duration::from_secs(8), what, done);
     }
 
-    /// Sends `text`, and waits until the turn ended with `answer`.
+    /// Sends `text`, and waits until the turn ended with `answer`. An engine may have to start for it first.
     fn asks(rt: &mut Runtime<WindowShell>, text: &str, answer: &str) {
         go(rt, Surface::Conversation);
         fill(rt, COMPOSER, text);
         press_only(rt, "conversation/send");
-        wait(rt, answer, |rt| shows(rt, answer) && node(rt, "conversation/stop").is_none());
+        let is_answered = |rt: &Runtime<WindowShell>| shows(rt, answer) && node(rt, "conversation/stop").is_none();
+        until_within(rt, ENGINE_PATIENCE, answer, is_answered);
     }
 
     #[test]
@@ -1692,6 +1693,20 @@ mod with_the_engine_of_this_repository {
         write(&file, document("search").as_bytes());
         let heard = uses(&mut rt, "search");
         assert!(heard.contains("the note says search with 8 letters"), "{heard}");
+
+        // An engine reads the user's own endpoints as it starts: what begins now gets one that has them as they are.
+        let endpoints = machine.world.root.compose().layout.path(LayoutKey::CustomProviders).to_path_buf();
+        let lab = json!({
+            "id": "lab", "name": "Lab", "compat": "openai", "baseURL": "https://lab.example.com/v1", "models": ["one"],
+        });
+        let engines = machine.engine_processes();
+        write(&endpoints, json!({ "v": 1, "providers": [lab] }).to_string().as_bytes());
+        uses(&mut rt, "search");
+        let replaced = machine.engine_processes();
+        assert_eq!(replaced.len(), engines.len(), "{replaced:?}");
+        assert!(replaced.iter().all(|engine| !engines.contains(engine)), "{replaced:?} after {engines:?}");
+        uses(&mut rt, "search");
+        assert_eq!(machine.engine_processes(), replaced, "once is enough");
         let report = host.shutdown(PATIENCE);
         drop((rt, host));
         assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");

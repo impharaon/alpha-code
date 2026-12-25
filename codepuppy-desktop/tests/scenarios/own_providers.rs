@@ -444,3 +444,126 @@ fn a_newer_list_of_the_providers_is_taken_and_kept() {
     assert!(is_offered(&mut rt, "Newer DeepSeek"));
     world.nothing_left_this_computer();
 }
+
+fn write_endpoints(world: &World, endpoints: &Value) {
+    let path = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders));
+    write(&path, json!({ "v": 1, "providers": endpoints }).to_string().as_bytes());
+}
+
+fn endpoint(id: &str, name: &str, address: &str) -> Value {
+    json!({ "id": id, "name": name, "compat": "openai", "baseURL": address, "models": ["gpt-5-mini"] })
+}
+
+/// Types `text` in the place of what `field` holds.
+fn retypes(rt: &mut Runtime<WindowShell>, field: &str, text: &str) {
+    empty(rt, field);
+    fill(rt, field, text);
+}
+
+/// Another program wrote into the file of the endpoints while the dialog was open: what it wrote stays, and of
+/// one endpoint both changes as long as they are of different parts.
+#[test]
+fn what_is_stored_since_an_endpoint_was_opened_stays_when_it_is_saved() {
+    let world = World::new("providers-both");
+    let host = world.start();
+    write_endpoints(&world, &json!([endpoint("lab", "Lab", "https://lab.example.com/v1")]));
+    let mut rt = window(&host);
+    more(&mut rt, "lab", 0);
+    let shop = endpoint("shop", "Shop", "https://shop.example.com/v1");
+    write_endpoints(&world, &json!([endpoint("lab", "Lab", "https://moved.example.com/v1"), shop]));
+    retypes(&mut rt, "models/custom-name", "My lab");
+    saves(&mut rt);
+    let both = json!([endpoint("lab", "My lab", "https://moved.example.com/v1"), shop]);
+    assert_eq!(stored(&world)["providers"], both);
+    assert!(says_now(&rt, "moved.example.com") && says_now(&rt, "Shop"), "{}", page(&rt));
+
+    // One that is removed here takes nothing else along.
+    let third = endpoint("third", "Third", "https://third.example.com/v1");
+    write_endpoints(&world, &json!([both[0], shop, third]));
+    more(&mut rt, "shop", 2);
+    until(&mut rt, "the removal", |rt| !says_now(rt, "Shop"));
+    assert_eq!(stored(&world)["providers"], json!([both[0], third]));
+    world.nothing_left_this_computer();
+}
+
+/// Both changed the same part: nothing is stored, the dialog has what was typed and says what is stored, and
+/// who saves again means it.
+#[test]
+fn the_same_part_changed_elsewhere_is_shown_beside_what_was_typed() {
+    let world = World::new("providers-clash");
+    let host = world.start();
+    write_endpoints(&world, &json!([endpoint("lab", "Lab", "https://lab.example.com/v1")]));
+    let mut rt = window(&host);
+    more(&mut rt, "lab", 0);
+    let elsewhere = json!([endpoint("lab", "Their lab", "https://moved.example.com/v1")]);
+    write_endpoints(&world, &elsewhere);
+    retypes(&mut rt, "models/custom-name", "My lab");
+    press(&mut rt, SAVE);
+    until_says(&mut rt, "Their lab");
+    assert_eq!(stored(&world)["providers"], elsewhere, "nobody's change is lost");
+    assert_eq!(value(&rt, "models/custom-name"), "My lab");
+    assert_eq!(value(&rt, "models/custom-url"), "https://moved.example.com/v1", "nothing else was typed there");
+    saves(&mut rt);
+    let mine = json!([endpoint("lab", "My lab", "https://moved.example.com/v1")]);
+    assert_eq!(stored(&world)["providers"], mine);
+
+    // It was removed elsewhere. Who saves it all the same has it again.
+    more(&mut rt, "lab", 0);
+    write_endpoints(&world, &json!([]));
+    retypes(&mut rt, "models/custom-model", "gpt-5");
+    press(&mut rt, SAVE);
+    until_says(&mut rt, text(Message::ModelsCustomGone));
+    assert_eq!(stored(&world)["providers"], json!([]));
+    fill(&mut rt, TYPED_KEY, KEY);
+    saves(&mut rt);
+    assert_eq!(stored(&world)["providers"][0]["models"], json!(["gpt-5"]));
+    world.nothing_left_this_computer();
+}
+
+/// A new endpoint is called by its name. When another program took that for one of its own while the dialog was
+/// open, both are kept.
+#[test]
+fn a_new_endpoint_takes_the_place_of_none_that_was_written_meanwhile() {
+    let world = World::new("providers-same-name");
+    let host = world.start();
+    let mut rt = window(&host);
+    host.run_command(id_of(&rt), Command::ModelsCustomAdd).unwrap();
+    refresh(&mut rt);
+    for (field, typed) in [
+        ("models/custom-name", "Lab"),
+        ("models/custom-url", "https://mine.example.com/v1"),
+        ("models/custom-model", "gpt-5-mini"),
+        (TYPED_KEY, KEY),
+    ] {
+        fill(&mut rt, field, typed);
+    }
+    let theirs = endpoint("lab", "Lab", "https://theirs.example.com/v1");
+    write_endpoints(&world, &json!([theirs]));
+    saves(&mut rt);
+    let mine = endpoint("lab-2", "Lab", "https://mine.example.com/v1");
+    assert_eq!(stored(&world)["providers"], json!([theirs, mine]));
+    assert_eq!((key_of(&host, "lab-2").as_deref(), key_of(&host, "lab")), (Some(KEY), None));
+    world.nothing_left_this_computer();
+}
+
+/// Whoever comes back to the page finds what another program wrote into the file, and what it broke is not
+/// written over.
+#[test]
+fn what_another_program_wrote_into_the_endpoints_is_there_when_the_page_is_opened() {
+    let world = World::new("providers-elsewhere");
+    let host = world.start();
+    let mut rt = window(&host);
+    assert!(says_now(&rt, text(Message::ProvidersEmpty)));
+    press(&mut rt, "settings/tab-general");
+    write_endpoints(&world, &json!([endpoint("lab", "Lab", "https://lab.example.com/v1")]));
+    show_providers(&mut rt);
+    until_says(&mut rt, "lab.example.com");
+
+    let path = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders));
+    let broken = "{ \"v\": 1, \"providers\": [ ";
+    std::fs::write(&path, broken).unwrap();
+    more(&mut rt, "lab", 2);
+    until(&mut rt, "what is wrong", |rt| says_now(rt, text(Message::ModelsCustomDamaged)));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    world.nothing_left_this_computer();
+}

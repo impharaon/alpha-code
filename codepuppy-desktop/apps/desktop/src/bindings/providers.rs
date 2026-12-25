@@ -17,7 +17,7 @@ use feature_models::providers::{
     KeyView, ListTrouble, NewChatOption, NewChatView, PlatformModelRow, PlatformProps, PriceView, ProviderDialog,
     ProviderKind, ProviderName, ProviderRow, ProvidersProps, TestView,
 };
-use feature_models::{CustomProviderForm, EndpointProtocol};
+use feature_models::{CustomProviderForm, EndpointProtocol, FormProblem, StoredPart};
 
 use super::models::typed_models;
 use super::wall_time::WallTime;
@@ -25,6 +25,9 @@ use crate::application::ServiceTest;
 
 /// The end of the id the engine has for a provider whose key the user brought.
 const BYOK_SUFFIX: &str = "-byok";
+
+/// What is said of a list with nothing in it.
+const NOTHING: &str = "—";
 
 /// Why it is not known whether a provider answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,7 +279,22 @@ pub fn dialog(
     });
     let listed = facts.byok().into_iter().flat_map(|list| &list.providers);
     let providers = listed.map(|listed| ProviderName { id: listed.id.clone(), name: listed.name.clone() });
-    ProviderDialog { form, title, providers: providers.collect(), test }
+    let elsewhere = match &form.problem {
+        Some(FormProblem::Changed(parts)) => parts.iter().map(|part| elsewhere(part, catalog)).collect(),
+        _ => Vec::new(),
+    };
+    ProviderDialog { form, title, providers: providers.collect(), test, elsewhere }
+}
+
+/// The field `part` is in, and what it says of the change that was made elsewhere.
+fn elsewhere(part: &StoredPart, catalog: &I18nCatalog) -> (&'static str, String) {
+    let stored = match part {
+        StoredPart::Name(text) | StoredPart::BaseUrl(text) | StoredPart::Models(text) => text.as_str(),
+        StoredPart::Protocol(protocol) => catalog.text(protocol.label()),
+        StoredPart::Images(models) if models.is_empty() => NOTHING,
+        StoredPart::Images(models) => models.as_str(),
+    };
+    (part.field(), catalog.filled(Message::ModelsCustomElsewhere, stored))
 }
 
 #[cfg(test)]

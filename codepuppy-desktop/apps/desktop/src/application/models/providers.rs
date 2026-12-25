@@ -278,6 +278,7 @@ impl HostCore {
         if let Some(part) = self.own::<ModelsScope>().window(window) {
             part.providers.is_shown = true;
         }
+        self.look_at_endpoints();
         self.windows.redraw(window);
     }
 

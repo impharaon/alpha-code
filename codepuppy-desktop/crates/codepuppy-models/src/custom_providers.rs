@@ -19,6 +19,10 @@ use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher};
 
 use crate::catalog_wire::{BYOK_ADAPTERS, ProviderProtocol};
 
+mod change;
+
+pub use change::{EndpointClash, EndpointPart};
+
 /// The request protocol a custom endpoint speaks.
 pub type CustomProviderProtocol = ProviderProtocol;
 
@@ -126,6 +130,8 @@ pub enum CustomProviderError {
     /// Reading them again changes nothing; they have to be set aside first.
     #[error("the stored custom providers are damaged")]
     Damaged,
+    #[error("the provider was changed in the same parts since it was read")]
+    Changed(Box<EndpointClash>),
 }
 
 /// The digest of everything the engine projection reads from custom providers. Equal digests mean

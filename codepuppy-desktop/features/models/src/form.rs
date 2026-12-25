@@ -17,6 +17,9 @@ pub const SAVE_BYOK_KEY_COMMAND: &str = "models.byok.save";
 
 const FORM_KEY: &str = "models/custom-form";
 const PROTOCOL_KEY: &str = "models/custom-protocol";
+/// Keys of two fields of the dialog: which interface the endpoint has, and whether its models read images.
+pub(crate) const DIALOG_PROTOCOL_KEY: &str = "models/provider-protocol";
+pub(crate) const IMAGES_KEY: &str = "models/custom-images-field";
 const PROTOCOL_OPTION_KEY: &str = "models/custom-protocol-option";
 const PROBLEM_KEY: &str = "models/custom-problem";
 const BUTTONS_KEY: &str = "models/custom-buttons";
@@ -83,7 +86,7 @@ pub enum EndpointProtocol {
 impl EndpointProtocol {
     pub const ALL: [EndpointProtocol; 2] = [Self::OpenAi, Self::Anthropic];
 
-    pub(crate) const fn label(self) -> Message {
+    pub const fn label(self) -> Message {
         match self {
             Self::OpenAi => Message::ModelsCustomProtocolOpenAi,
             Self::Anthropic => Message::ModelsCustomProtocolAnthropic,
@@ -91,8 +94,32 @@ impl EndpointProtocol {
     }
 }
 
+/// What is stored of a part of the form that was changed elsewhere as well.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredPart {
+    Name(String),
+    Protocol(EndpointProtocol),
+    BaseUrl(String),
+    Models(String),
+    /// Those of the models that read images.
+    Images(String),
+}
+
+impl StoredPart {
+    /// Key of the field it is in.
+    pub const fn field(&self) -> &'static str {
+        match self {
+            Self::Name(_) => CustomProviderField::Name.key(),
+            Self::Protocol(_) => DIALOG_PROTOCOL_KEY,
+            Self::BaseUrl(_) => CustomProviderField::BaseUrl.key(),
+            Self::Models(_) => CustomProviderField::Model.key(),
+            Self::Images(_) => IMAGES_KEY,
+        }
+    }
+}
+
 /// Why the last save of the form did not work. What was typed stays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormProblem {
     /// The models domain does not admit what this field holds.
     Refused(CustomProviderField),
@@ -100,6 +127,16 @@ pub enum FormProblem {
     NotSaved(Message),
     /// The endpoint may be stored; the list shows whether it is.
     Unconfirmed,
+    /// These parts were changed elsewhere as well, so nothing was stored; none of them when the endpoint was removed.
+    /// The next save is of what the form says.
+    Changed(Vec<StoredPart>),
+}
+
+impl FormProblem {
+    /// What is said of a change that was made elsewhere.
+    pub(crate) const fn changed(elsewhere: &[StoredPart]) -> Message {
+        if elsewhere.is_empty() { Message::ModelsCustomGone } else { Message::ModelsCustomClash }
+    }
 }
 
 /// What a window typed into the open form and has not saved.
@@ -168,13 +205,13 @@ impl CustomProviderForm {
         self.built_in.as_ref() == built_in && self.saving == Some(seq)
     }
 
-    pub const fn set_protocol(&mut self, protocol: EndpointProtocol) {
+    pub fn set_protocol(&mut self, protocol: EndpointProtocol) {
         self.protocol = protocol;
         self.changed();
     }
 
     /// The models read images, or none of them does.
-    pub const fn set_images(&mut self, on: bool) {
+    pub fn set_images(&mut self, on: bool) {
         self.images = if on { Checked::On } else { Checked::Off };
         self.changed();
     }
@@ -200,7 +237,7 @@ impl CustomProviderForm {
         endpoint.chain(key).find(|(field, _)| is_blank(*field)).map(|(_, words)| words)
     }
 
-    const fn changed(&mut self) {
+    fn changed(&mut self) {
         self.saving = None;
         self.problem = None;
     }
@@ -249,10 +286,11 @@ fn view_key_form(form: &CustomProviderForm, provider: &ProviderId) -> Node {
             preedit: None,
         },
     ];
-    children.extend(form.problem.map(|problem| match problem {
+    children.extend(form.problem.as_ref().map(|problem| match problem {
         FormProblem::Refused(_) => problem_node(Message::SettingsErrorInvalidInput),
-        FormProblem::NotSaved(reason) => problem_node(reason),
+        FormProblem::NotSaved(reason) => problem_node(*reason),
         FormProblem::Unconfirmed => problem_node(Message::AppOperationUnconfirmed),
+        FormProblem::Changed(elsewhere) => problem_node(FormProblem::changed(elsewhere)),
     }));
     children.push(Node::Row {
         key: BYOK_BUTTONS_KEY,
@@ -279,9 +317,10 @@ pub(crate) fn view_form(form: &CustomProviderForm) -> Node {
             children.push(protocol_node(form.protocol));
         }
     }
-    match form.problem {
-        Some(FormProblem::NotSaved(reason)) => children.push(problem_node(reason)),
+    match &form.problem {
+        Some(FormProblem::NotSaved(reason)) => children.push(problem_node(*reason)),
         Some(FormProblem::Unconfirmed) => children.push(problem_node(Message::ModelsCustomUnconfirmed)),
+        Some(FormProblem::Changed(elsewhere)) => children.push(problem_node(FormProblem::changed(elsewhere))),
         Some(FormProblem::Refused(_)) | None => {}
     }
     children.push(Node::Row {

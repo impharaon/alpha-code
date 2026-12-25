@@ -50,8 +50,9 @@ pub type DesktopSettings = SettingsService<SettingsPortsBox>;
 pub enum SettingsEffect {
     /// The domain accepted the request (`changed` is false when the value was already current).
     Committed { changed: bool },
-    /// The document was read again. What is published says what came of it.
-    Read,
+    /// The document was read again (`changed` is false when it says what was known). What is published says what came of
+    /// it.
+    Read { changed: bool },
     /// It was not made; the page shows the reason.
     Refused(HostError),
 }
@@ -251,9 +252,10 @@ pub fn apply(
     match action {
         SettingsAction::Repair => committed(service.repair(None)),
         SettingsAction::Reload => {
+            let before = service.shared_snapshot();
             // One that cannot be read is published as that.
             service.reload().ok();
-            (SettingsEffect::Read, None)
+            (SettingsEffect::Read { changed: service.shared_snapshot() != before }, None)
         }
         _ => {
             let published = service.shared_snapshot();

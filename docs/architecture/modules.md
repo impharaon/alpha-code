@@ -25,7 +25,7 @@ review_after: 2027-06-22
 
 按需执行 `bun scripts/native-architecture/impact.ts --module codepuppy-session --compact`。改变端口时检查调用与实现，跟踪未解析项。跨域判断回到[权威登记](codepuppy-authority-registry.json)、[工程约束](constraints.md)与[原生门禁总表](../../scripts/native-architecture/README.md)；双端替换就绪度与能力对照见 [T22/T24/T25/T26 评估](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md)。
 
-**模块内修改。** 先找[写入者和端口](../decisions/ADR-060-native-desktop-boundaries.md#模块内聚与最小接口)，再按[作用域与用例](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/design.md#614-模块内部结构与接口分工)定位本次涉及的局部命令、只读快照、实际实现与结清路径。变更草稿先查 session，计划摘要查 automation，快照发布查 extensions 和 storage，配置实际生效查 engine。跨域路径由 application 衔接。按[回执边界](../decisions/ADR-059-native-runtime-lifecycle.md#回执失效后的责任)补独立反例。
+**模块内修改。** 先找[写入者和端口](../decisions/ADR-060-native-desktop-boundaries.md#模块内聚与最小接口)，再按联合升级设计 §6.14 的作用域与用例定位本次涉及的局部命令、只读快照、实际实现与结清路径。变更草稿先查 session，计划摘要查 automation，快照发布查 extensions 和 storage，配置实际生效查 engine。跨域路径由 application 衔接。按[回执边界](../decisions/ADR-059-native-runtime-lifecycle.md#回执失效后的责任)补独立反例。
 
 ## 同仓包与旧端实现参考
 
@@ -69,7 +69,7 @@ review_after: 2027-06-22
 | `packages/server/` | 新引擎服务入口 | `core`, `protocol` | 见架构约束 | [入口](../../packages/server/package.json) |
 | `packages/session-ui/` | 上游会话组件 | `client`, `core`, `ui` | 见架构约束 | `git show 51a1d4930370e373177e32b86cf51d0ceb415c15:packages/session-ui/package.json` |
 | `packages/slack/` | 上游 Slack 集成 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 97ccafce3bc294cc6b8f43e628acfc4e9c62f273:packages/slack/package.json` |
-| `packages/stats/` | 上游统计工具 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/stats/) |
+| `packages/stats/` | 上游统计工具 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 51a1d4930370e373177e32b86cf51d0ceb415c15:packages/stats` |
 | `packages/storybook/` | 上游 UI 展示 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 767de0de2eecf33b2b76ac18a03e22a52395d9d1:packages/storybook/package.json` |
 | `packages/tui/` | 上游终端界面 | `core`, `plugin`, `ui` | 见架构约束 | [入口](../../packages/tui/package.json) |
 | `packages/ui-mac/` | Code Puppy Electron 宿主、桌面 IPC 和产品界面；`resources/video-mcp/` 为独立 Node 本机媒体服务，组件与身份消费启动器 authority；`scripts/build-video-runtime.ts` / `build-video-components.ts` 拥有随包两平台 native/helper 与 codec/source 产物，`pinned-files.json` 是运行期固定文件数据；`src/main/codepuppy-video-cloud.ts` 拥有平台视频在途恢复、范围拆分及结果缓存，二进制上传复用 `codepuppy-upload.ts` 的同意状态；`src/shared/project-artifact-path.ts` 拥有产物路径/命名，`project-directory-identity.ts` 拥有 ext 与媒体服务复用的只读项目身份；桌面操控：`packages/ext/host/shared/computer-use-service.ts` 是工具分类、宿主协议与模型可见提示的唯一声明，`scripts/build-cua-runtime.ts` 拥有随包 `cua-driver` 的钉住获取、打包核对与签名封口（`native/cua-driver/build/`），`resources/cua-mcp/` 为引擎拉起的桥接服务（只答静态清单、调用转给 main），`src/main/cua-daemon-host.ts` 在 main 托管驱动进程与启动令牌 | `codepuppy-contracts-consumer`；本机服务仅消费共享路径与准备后的组件，不能依赖 main | 渲染进程不得直接依赖 main 私有模块 | [入口](../../packages/ui-mac/package.json) |

@@ -187,6 +187,8 @@ pub(crate) struct NewTask {
     pub(super) model: Option<(String, ModelSaid)>,
     /// The sentence a model reads now.
     pub(super) question: Option<Asked>,
+    /// What was chosen by hand since a model was asked, which its answer leaves alone.
+    pub(super) chosen: Vec<PlanPart>,
     pub(crate) plan: Plan,
     pub(crate) in_cloud: bool,
     /// `None` is the folder of the window's chat.
@@ -221,6 +223,7 @@ impl Default for NewTask {
             heard: None,
             model: None,
             question: None,
+            chosen: Vec::new(),
             plan: Plan::default(),
             in_cloud: false,
             project: None,
@@ -381,6 +384,20 @@ fn planned(plan: &Plan, part: PlanPart, index: usize) -> Option<Plan> {
 /// Why something was not done, for the place it was asked for.
 pub(super) fn words(error: &HostError) -> ChoiceLabel {
     status_binding::window_error(error).into()
+}
+
+/// `plan`, where `parts` are as in `own`.
+pub(super) fn with_own(mut plan: Plan, own: &Plan, parts: &[PlanPart]) -> Plan {
+    for part in parts {
+        match part {
+            PlanPart::Repeat => (plan.repeat, plan.other) = (own.repeat, own.other.clone().or(plan.other)),
+            PlanPart::Weekday => plan.weekday = own.weekday,
+            PlanPart::Day => plan.day = own.day,
+            PlanPart::Every => plan.minutes = own.minutes,
+            PlanPart::Clock => plan.clock = own.clock,
+        }
+    }
+    plan
 }
 
 impl Own<'_, AutomationScope> {
@@ -670,7 +687,8 @@ impl HostCore {
                 let new = part.new_task();
                 match setting {
                     Setting::When(part, index) => {
-                        new.plan = planned(&new.plan, part, index).unwrap_or(new.plan.clone())
+                        new.plan = planned(&new.plan, part, index).unwrap_or(new.plan.clone());
+                        new.chosen.push(part);
                     }
                     Setting::InCloud(in_cloud) => new.in_cloud = in_cloud,
                     Setting::Notify(notify) => new.notify = notify,

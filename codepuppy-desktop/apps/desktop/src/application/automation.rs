@@ -2688,6 +2688,40 @@ mod tests {
         assert_eq!(task.schedule, ScheduleSpec::cron("30 11 * * *").unwrap());
     }
 
+    /// The answer comes late. What the user chose while the model read stays, and it fills in the rest; what they
+    /// had chosen before they asked is what they asked about.
+    #[test]
+    fn what_is_chosen_while_a_model_reads_stays_and_the_answer_fills_in_the_rest() {
+        for (at, (before, meanwhile, plan)) in
+            [(None, Some((15, 0)), "0 15 * * 1"), (Some((18, 0)), None, "30 11 * * 1")].into_iter().enumerate()
+        {
+            let world = World::new(&format!("model-late-{at}"));
+            let host = world.start();
+            let (window, mut rt) = unclear(&host);
+            let new = || host.core.borrow().windows.get(&window).unwrap().parts.automation().new.clone().unwrap();
+            let choose_clock = |rt: &mut Runtime<crate::WindowShell>, clock: Option<(u8, u8)>| {
+                if let Some(at) = clock.and_then(|chosen| new().plan.clocks().iter().position(|clock| *clock == chosen))
+                {
+                    select(rt, "automation/clock", at);
+                }
+            };
+            choose_clock(&mut rt, before);
+            press(&mut rt, ASK);
+            rest(&host);
+            choose_clock(&mut rt, meanwhile);
+            world.engines.inbox.say(
+                "{\"name\":\"检查部署\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"30 11 * * 1\"},\"prompt\":\"检查部署是否正常\"}",
+            );
+            answers(&world, &host, done());
+            assert_eq!(new().plan.schedule(), Some(ScheduleSpec::cron(plan).unwrap()), "{at}");
+            press(&mut rt, "automation/new-create");
+            rest(&host);
+            let task = tasks(&host).remove(0);
+            assert_eq!((task.name.as_str(), task.schedule), ("检查部署", ScheduleSpec::cron(plan).unwrap()));
+            host.shutdown(PATIENCE);
+        }
+    }
+
     /// Whatever goes wrong is said where the user asked, and they can ask again or choose by hand.
     #[test]
     fn a_model_that_makes_nothing_of_it_is_said_and_can_be_asked_again() {

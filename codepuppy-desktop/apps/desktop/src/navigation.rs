@@ -66,7 +66,7 @@ impl Surface {
     pub const fn label(self) -> Message {
         match self {
             Self::Conversation => Message::NavConversation,
-            Self::Models => Message::NavModels,
+            Self::Models => Message::SettingsTabModels,
             Self::Workspace => Message::NavWorkspace,
             Self::Customization => Message::NavCustomization,
             Self::Automations => Message::NavAutomations,
@@ -143,30 +143,31 @@ impl<T: PartialEq + Clone> Trail<T> {
     }
 }
 
-/// Settings tab a deep-link section opens. Sections the page does not have land on the tab
-/// whose content they belong to.
-pub const fn settings_tab(section: SettingsSectionId) -> SettingsSectionTab {
-    match section {
-        SettingsSectionId::General | SettingsSectionId::Diagnostics | SettingsSectionId::Runtimes => {
-            SettingsSectionTab::General
-        }
+/// The page a section named by a deep link is, with the section of the settings when it is one of theirs.
+pub const fn settings_landing(section: SettingsSectionId) -> (Surface, Option<SettingsSectionTab>) {
+    let tab = match section {
+        SettingsSectionId::Account => return (Surface::Account, None),
+        SettingsSectionId::Models => return (Surface::Models, None),
+        SettingsSectionId::General => SettingsSectionTab::General,
         SettingsSectionId::Appearance => SettingsSectionTab::Appearance,
         SettingsSectionId::Notifications => SettingsSectionTab::Notifications,
         SettingsSectionId::Shortcuts => SettingsSectionTab::Keybinds,
-        SettingsSectionId::Account | SettingsSectionId::ToolsNetwork => SettingsSectionTab::Endpoints,
-        SettingsSectionId::Models => SettingsSectionTab::Models,
+        SettingsSectionId::ToolsNetwork => SettingsSectionTab::Tools,
         SettingsSectionId::Memory => SettingsSectionTab::Memory,
-    }
+        SettingsSectionId::Runtimes => SettingsSectionTab::Runtimes,
+        SettingsSectionId::Diagnostics => SettingsSectionTab::Diagnostics,
+    };
+    (Surface::Settings, Some(tab))
 }
 
 /// Where a delivered deep link takes the window, or `None` when its domain is not connected in
 /// this build (the link is still consumed: it is never replayed). Every route has a page now: a
 /// chat link opens the conversation, an extensions link the Customization Center, an automations
-/// link the automations page and a settings link the settings page.
+/// link the automations page and a settings link the page of its section.
 pub fn landing(route: &DeepLinkRoute) -> Option<(Surface, Option<SettingsSectionTab>)> {
     match route {
         DeepLinkRoute::OpenChat { .. } => Some((Surface::Conversation, None)),
-        DeepLinkRoute::OpenSettings { section } => Some((Surface::Settings, section.map(settings_tab))),
+        DeepLinkRoute::OpenSettings { section } => Some(section.map_or((Surface::Settings, None), settings_landing)),
         DeepLinkRoute::OpenExtensions { .. } => Some((Surface::Customization, None)),
         DeepLinkRoute::OpenAutomations { .. } => Some((Surface::Automations, None)),
         // The account flow takes the callback before any window sees it.
@@ -250,9 +251,24 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_link_lands_on_the_tab_its_section_belongs_to() {
-        let route = DeepLinkRoute::OpenSettings { section: Some(SettingsSectionId::Shortcuts) };
-        assert_eq!(landing(&route), Some((Surface::Settings, Some(SettingsSectionTab::Keybinds))));
+    fn a_settings_link_lands_on_the_page_of_its_section() {
+        use SettingsSectionTab as Tab;
+        let to = |section| landing(&DeepLinkRoute::OpenSettings { section });
+        assert_eq!(to(None), Some((Surface::Settings, None)));
+        for (section, surface, tab) in [
+            (SettingsSectionId::General, Surface::Settings, Some(Tab::General)),
+            (SettingsSectionId::Appearance, Surface::Settings, Some(Tab::Appearance)),
+            (SettingsSectionId::Notifications, Surface::Settings, Some(Tab::Notifications)),
+            (SettingsSectionId::Shortcuts, Surface::Settings, Some(Tab::Keybinds)),
+            (SettingsSectionId::Account, Surface::Account, None),
+            (SettingsSectionId::Models, Surface::Models, None),
+            (SettingsSectionId::ToolsNetwork, Surface::Settings, Some(Tab::Tools)),
+            (SettingsSectionId::Memory, Surface::Settings, Some(Tab::Memory)),
+            (SettingsSectionId::Runtimes, Surface::Settings, Some(Tab::Runtimes)),
+            (SettingsSectionId::Diagnostics, Surface::Settings, Some(Tab::Diagnostics)),
+        ] {
+            assert_eq!(to(Some(section)), Some((surface, tab)), "{section:?}");
+        }
         let chat = DeepLinkRoute::OpenChat { directory: None, session_id: None, prompt: None };
         assert_eq!(landing(&chat), Some((Surface::Conversation, None)));
     }

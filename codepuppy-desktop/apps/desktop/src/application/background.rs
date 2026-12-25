@@ -69,6 +69,7 @@ impl HostCore {
             LaneName::Engine => &mut self.kernel.lanes.engine,
             LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
             LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
+            LaneName::Models => &mut self.kernel.lanes.models,
             LaneName::Update => &mut self.kernel.lanes.update,
         }
     }
@@ -80,9 +81,12 @@ impl HostCore {
     }
 
     /// Whether a lane has work that may write something. A look-up does not, however long it takes, nor does
-    /// what draws the screens of the terminals, and an update writes nowhere near the data root.
+    /// what draws the screens of the terminals or asks a provider of models, and an update writes nowhere near the
+    /// data root.
     pub(super) fn has_writes(&mut self) -> bool {
-        let writes = |lane: &LaneName| !matches!(lane, LaneName::Request(_) | LaneName::Terminal | LaneName::Update);
+        let writes = |lane: &LaneName| {
+            !matches!(lane, LaneName::Request(_) | LaneName::Terminal | LaneName::Models | LaneName::Update)
+        };
         LaneName::ALL.into_iter().filter(writes).any(|lane| self.lane(lane).pending() > 0)
     }
 
@@ -182,6 +186,7 @@ impl DesktopHost {
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
             core.wipe_ended_epochs();
+            core.follow_lists();
             core.follow_renewal();
             for window in core.windows.ids() {
                 if core.windows.get(&window).is_some_and(|state| state.links_ready) {
@@ -208,6 +213,7 @@ impl DesktopHost {
         core.tell_of_approvals();
         core.tell_of_jobs();
         core.forget_outcomes();
+        changed |= core.follow_runtimes();
         core.follow_palette();
         core.follow_preview_views();
         core.store_unsent();
@@ -279,6 +285,7 @@ impl DesktopHost {
             &core.kernel.lanes.terminal,
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
+            &core.kernel.lanes.models,
             &core.kernel.lanes.update,
         ];
         let several = core.kernel.lanes.command.iter().chain(&core.kernel.lanes.request);

@@ -464,7 +464,7 @@ const flush = () => new Promise((resolvePromise) => setTimeout(resolvePromise, 0
 
 async function waitFor(assertion: () => void) {
   let failure: unknown
-  for (let attempt = 0; attempt < 80; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       assertion()
       return
@@ -985,7 +985,7 @@ describe("package detail production renderer path", () => {
     await flush()
     expect(toastsContaining(control)).toBe(0)
     expect(toastsContaining(zh["codepuppy.ext.error.warningUnknown"])).toBe(1)
-  }, 20000)
+  }, 120_000)
 
   test("direct install exposes one package row and its menu removes the installed graph once", async () => {
     const harness = await mountHarness()

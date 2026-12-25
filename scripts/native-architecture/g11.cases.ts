@@ -183,9 +183,10 @@ test("G11: citations of clauses in force pass, whatever scope they name", () => 
   }
 })
 
-test("G11: every gate, script and case is read but its own cases and the samples taken from others", () => {
+test("G11: every gate, script and case is read but its own cases, the samples taken from others and the signed catalog", () => {
   const folder = "scripts/native-architecture/"
-  const sample = "codepuppy-desktop/tests/samples/catalog-v2/snapshot.json"
-  const files = Object.fromEntries([sample, ...["g11.cases.ts", "g11-checkout.cases.ts", "g11.ts", "g10.cases.ts", "gates.fast.test.ts", "more/g11.cases.ts"].map((name) => folder + name)].map((file) => [file, ""]))
-  expect([...g11FilesOf(new Map(Object.entries(files)), decisionRegistry).keys()]).toEqual(["g11.ts", "g10.cases.ts", "gates.fast.test.ts", "more/g11.cases.ts"].map((name) => folder + name))
+  const others = ["codepuppy-desktop/tests/samples/catalog-v2/snapshot.json", "codepuppy-desktop/apps/desktop/assets/catalog.json"]
+  const read = "codepuppy-desktop/apps/desktop/assets/other.json"
+  const files = Object.fromEntries([...others, read, ...["g11.cases.ts", "g11-checkout.cases.ts", "g11.ts", "g10.cases.ts", "gates.fast.test.ts", "more/g11.cases.ts"].map((name) => folder + name)].map((file) => [file, ""]))
+  expect([...g11FilesOf(new Map(Object.entries(files)), decisionRegistry).keys()]).toEqual([read, ...["g11.ts", "g10.cases.ts", "gates.fast.test.ts", "more/g11.cases.ts"].map((name) => folder + name)])
 })

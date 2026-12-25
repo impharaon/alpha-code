@@ -20,6 +20,8 @@ use codepuppy_contracts::session::{
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_platform::network::cloud::attachment::attachment_path;
+use codepuppy_session::composer::ENGINE_AGENT;
+use codepuppy_session::prompt::agent_to_select;
 use codepuppy_session::{
     CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
     PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
@@ -197,6 +199,17 @@ impl EngineConnectionHandle {
         directory: Option<&str>,
         run: Option<&str>,
     ) -> Result<Value, SessionRefusal> {
+        self.create_session_with(session, directory, run, &[])
+    }
+
+    /// [`Self::create_session`] with `more` members of what the engine takes for one.
+    fn create_session_with(
+        &self,
+        session: &SessionId,
+        directory: Option<&str>,
+        run: Option<&str>,
+        more: &[(&str, Value)],
+    ) -> Result<Value, SessionRefusal> {
         let mut body = json!({ "id": session.as_str() });
         if let Some(directory) = directory {
             body["location"] = json!({ "directory": directory });
@@ -204,6 +217,9 @@ impl EngineConnectionHandle {
         if let Some(run) = run {
             body["metadata"] = json!({ RUN_METADATA_KEY: run });
             body["agent"] = json!(AUTOMATIC_AGENT);
+        }
+        for (member, value) in more {
+            body[*member] = value.clone();
         }
         match self.effect(&EngineRequest::post(&["api", "session"], &body)) {
             Effect::Done(answer) => {
@@ -249,13 +265,15 @@ impl EngineConnectionHandle {
         }
     }
 
-    /// Puts the agent and model of a submission in force, unless they are already.
+    /// Puts the model and the agent of a submission in force, unless they are already. The agent comes last, for
+    /// it says what the session may do: with a model that is refused nothing of that changes. Says whether the
+    /// session got another agent.
     fn select(
         &self,
         session: &SessionId,
         info: &Value,
         submission: &PromptSubmissionSnapshot,
-    ) -> Result<(), DefiniteSendError> {
+    ) -> Result<bool, DefiniteSendError> {
         let apply = |route: &str, body: Value| match self
             .effect(&EngineRequest::post(&["api", "session", session.as_str(), route], &body))
         {
@@ -266,9 +284,6 @@ impl EngineConnectionHandle {
             // The prompt was not sent, whatever became of the selection.
             _ => Err(DefiniteSendError::SelectionFailed),
         };
-        if let Some(agent) = submission.agent.as_deref().filter(|agent| text(info, "agent") != Some(agent)) {
-            apply("agent", json!({ "agent": agent }))?;
-        }
         if let Some(model) = &submission.model {
             let mut wanted = json!({ "id": model.model_id.as_str(), "providerID": model.provider_id.as_str() });
             if let Some(variant) = &submission.variant {
@@ -278,7 +293,16 @@ impl EngineConnectionHandle {
                 apply("model", json!({ "model": wanted }))?;
             }
         }
-        Ok(())
+        let agent = agent_to_select(submission, text(info, "agent"));
+        agent.map_or(Ok(()), |agent| apply("agent", json!({ "agent": agent })))?;
+        Ok(agent.is_some())
+    }
+
+    /// The prompt `session` was given another agent for was refused: what goes on there goes on as before. Says
+    /// nothing when that fails, for the next prompt looks at the agent again.
+    fn take_back_agent(&self, session: &SessionId, info: &Value) {
+        let before = json!({ "agent": text(info, "agent").unwrap_or(ENGINE_AGENT) });
+        self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "agent"], &before));
     }
 
     /// The prompt body: text parts follow the user's text, files keep their order. Of a `call` it has what is
@@ -457,14 +481,19 @@ impl EngineConnectionHandle {
                     SendFailure::Ambiguous { correlation_id: submission.message_id.as_str().to_owned(), cause }
                 }
             })?;
-            self.select(session, &info, submission).map_err(definite)?;
+            let is_switched = self.select(session, &info, submission).map_err(definite)?;
             let sent = if is_command {
                 self.run_command(session, submission, &body)
             } else {
                 self.post_prompt(session, &body)
             };
             sent.map_err(|failure| match failure {
-                MutationFailure::Definite { error } => definite(error.into()),
+                MutationFailure::Definite { error } => {
+                    if is_switched {
+                        self.take_back_agent(session, &info);
+                    }
+                    definite(error.into())
+                }
                 MutationFailure::Ambiguous { correlation_id, cause } => {
                     SendFailure::Ambiguous { correlation_id, cause }
                 }

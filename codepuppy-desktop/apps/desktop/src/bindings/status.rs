@@ -25,7 +25,7 @@ use codepuppy_session::FileRefusal;
 use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
-use codepuppy_ui::components::{InlineNotice, Toast, ToastLook, Toasts};
+use codepuppy_ui::components::{Banner, Button, InlineNotice, Toast, ToastLook, Toasts};
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
@@ -72,6 +72,21 @@ pub fn done(message: Message) -> Toast {
 /// [`done`] in the corner of the window.
 pub fn toasts(message: Message) -> Node {
     Toasts::new("app/toasts", vec![done(message)]).into()
+}
+
+/// Says on home that the configuration of the user has no effect.
+pub const CONFIGURATION_KEY: &str = "home/configuration";
+/// Opens the file of that configuration.
+pub const OPEN_CONFIGURATION: &str = "home.configuration.open";
+
+/// `page` with a line at its top that says so, and the way to the file.
+pub fn unconfigured(mut page: Node) -> Node {
+    if let Node::Column { children, .. } = &mut page {
+        let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(OPEN_CONFIGURATION);
+        let said = Banner::new(CONFIGURATION_KEY, Tone::Warning, Message::ConfigurationNotInEffect);
+        children.insert(0, said.actions(vec![open.into()]).into());
+    }
+    page
 }
 
 /// What home asks above the chat nothing was said in yet.
@@ -170,6 +185,7 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
         | CapabilityEditError::AmbiguousKey { .. } => Message::SettingsCapabilityInvalid,
         CapabilityEditError::PluginAdditionRefused { .. } => Message::SettingsCapabilityNoPlugins,
         CapabilityEditError::RevisionConflict { .. } => Message::SettingsErrorRevisionConflict,
+        CapabilityEditError::Clash(_) => Message::SettingsCapabilityClash,
         CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
         CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
     }
@@ -357,6 +373,7 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
         | ClearAbortReason::QuiesceTimedOut { .. }
         | ClearAbortReason::Cancelled => Message::SettingsClearNotStarted,
         ClearAbortReason::WipeFailed => Message::SettingsClearIncomplete,
+        ClearAbortReason::WakesLeft => Message::SettingsClearWakesLeft,
     }
 }
 
@@ -563,6 +580,7 @@ mod tests {
                 git(GitError::Refused),
                 git(GitError::TimedOut),
                 git(GitError::TooLarge),
+                git(GitError::Changed),
                 WorkspaceError::TerminalNotStarted.into(),
                 WorkspaceError::UnknownLease.into(),
                 WorkspaceError::ReleaseFailed.into(),
@@ -628,6 +646,7 @@ mod tests {
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),
                 HostError::OperationRefused(clear_error(&ClearAbortReason::WipeFailed)),
+                HostError::OperationRefused(clear_error(&ClearAbortReason::WakesLeft)),
                 ClearError::AlreadyRunning.into(),
             ],
             vec![DeepLinkError::QueueFull.into(), DeepLinkError::UnknownRoute.into()],

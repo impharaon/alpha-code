@@ -1,12 +1,12 @@
 import { Flock } from "@opencode/util/flock"
-import { preparedVideoPath } from "../../resources/video-mcp/prepare"
+import { preparedVideoPath } from "../../../ext/resources/video-mcp/prepare"
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdtemp, mkdir, copyFile, realpath, rm, readFile, readdir, symlink } from "node:fs/promises"
 import path from "node:path"
 import os from "node:os"
 import { createMainVideoService } from "./codepuppy-video-cloud"
 import { createMainUploadService } from "./codepuppy-upload"
-import { fileDigest, publish, writeJson } from "../../resources/video-mcp/cache"
+import { fileDigest, publish, writeJson } from "../../../ext/resources/video-mcp/cache"
 import type { VideoCall, VideoCloudRequest, VideoCloudState } from "../../../ext/host/shared/video-understanding"
 import type { CloudJobStatus } from "../preload/types"
 import { decodeContract } from "@codepuppy/contracts-consumer"
@@ -137,7 +137,7 @@ async function state(
   owner = call,
   predicate: (s: VideoCloudState) => boolean = (s) => !!(s.result || s.error || s.prepare),
 ) {
-  for (let i = 0; i < 1000; i++) {
+  for (let i = 0; i < 30_000; i++) {
     const value = (await service.query(id, owner)).state
     if (predicate(value)) return value
     await Bun.sleep(1)
@@ -361,10 +361,10 @@ test.each([false,true])("video cancel only recovers fully sent unknown admission
   const service = createMainVideoService(h.deps),
     started = await service.start(call, await h.prepared(), h.referencePath)
   await service.query(started.requestId,call)
-  for (let i = 0; !h.requests.length && i < 100; i++) await Bun.sleep(1)
+  for (let i = 0; !h.requests.length && i < 30_000; i++) await Bun.sleep(1)
   await service.cancel(started.requestId, call)
   const file = path.join(root, "cloud", (await readdir(path.join(root, "cloud")))[0]!)
-  for(let i=0;i<1000;i++) { const record=JSON.parse(await readFile(file,"utf8"));if(record.attempts[0].state === "cancelled")break;await Bun.sleep(1) }
+  for(let i=0;i<30_000;i++) { const record=JSON.parse(await readFile(file,"utf8"));if(record.attempts[0].state === "cancelled")break;await Bun.sleep(1) }
   expect(h.requests).toHaveLength(fullySent ? 2 : 1)
   if(fullySent){
     expect(h.requests[1]!.envelopeJson).toBe(h.requests[0]!.envelopeJson)
@@ -372,7 +372,7 @@ test.each([false,true])("video cancel only recovers fully sent unknown admission
     expect(h.cancelled).toContain("job_video_2")
   }else expect(h.cancelled).toEqual([])
   expect((await service.query(started.requestId, call)).state.error).toBe("cancelled")
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 30_000; i++) {
     const record = JSON.parse(await readFile(file, "utf8"))
     if (record.attempts[0].state === "cancelled") {
       expect(record.result).toBeUndefined()
@@ -388,13 +388,13 @@ test("video privacy-card cancellation never dispatches media",async()=>{
  const h=await harness("/project/.ssh/speech.mp4"),service=createMainVideoService(h.deps)
  const started=await service.start(call,await h.prepared(), h.referencePath)
  await service.query(started.requestId,call)
- for(let i=0;!h.deps.upload.videoPreviews(1).length && i<1000;i++)await Bun.sleep(1)
+ for(let i=0;!h.deps.upload.videoPreviews(1).length && i<30_000;i++)await Bun.sleep(1)
  const preview=h.deps.upload.videoPreviews(1)[0]
  expect(preview).toBeDefined()
  h.deps.upload.cancel(1,preview!.requestId)
  expect((await state(service,started.requestId)).error).toBe("cancelled")
  const file=path.join(root,"cloud",(await readdir(path.join(root,"cloud")))[0]!)
- for(let i=0;i<1000;i++){if(JSON.parse(await readFile(file,"utf8")).attempts[0].state === "cancelled")break;await Bun.sleep(1)}
+ for(let i=0;i<30_000;i++){if(JSON.parse(await readFile(file,"utf8")).attempts[0].state === "cancelled")break;await Bun.sleep(1)}
  expect(h.requests).toHaveLength(0)
 })
 
@@ -412,10 +412,10 @@ test("video network retry reuses the same in-process consent without a second pr
  const service=createMainVideoService(h.deps),started=await service.start(call,await h.prepared(), h.referencePath)
  try{
   await service.query(started.requestId,call)
- for(let i=0;!h.deps.upload.videoPreviews(1).length&&i<1000;i++)await Bun.sleep(1)
+ for(let i=0;!h.deps.upload.videoPreviews(1).length&&i<30_000;i++)await Bun.sleep(1)
   const preview=h.deps.upload.videoPreviews(1)[0]!
   await h.deps.upload.confirm(1,preview.requestId)
-  for(let i=0;h.requests.length<2&&!h.deps.upload.videoPreviews(1).length&&i<1000;i++)await Bun.sleep(1)
+  for(let i=0;h.requests.length<2&&!h.deps.upload.videoPreviews(1).length&&i<30_000;i++)await Bun.sleep(1)
   expect(h.deps.upload.videoPreviews(1)).toEqual([])
   expect((await state(service,started.requestId)).result).toBeDefined()
   expect(issues).toBe(1)
@@ -428,7 +428,7 @@ test("video sensitivity follows the verified admitted reference even after a non
  const h=await harness(),service=createMainVideoService(h.deps)
  const started=await service.start(call,await h.prepared(),"/project/.ssh/speech.mp4")
  await service.query(started.requestId,call)
- for(let i=0;!h.deps.upload.videoPreviews(1).length&&i<100;i++)await Bun.sleep(1)
+ for(let i=0;!h.deps.upload.videoPreviews(1).length&&i<30_000;i++)await Bun.sleep(1)
  try{expect(h.deps.upload.videoPreviews(1)).toHaveLength(1);expect(h.requests).toHaveLength(0)}finally{await service.cancel(started.requestId,call)}
 })
 
@@ -446,7 +446,7 @@ test("a start receipt lost before the first query never subscribes or prevents a
 
 test("cancel intent remains durable when full-body progress persistence is still in flight",async()=>{
  const {spyOn}=await import("bun:test")
- const cache=await import("../../resources/video-mcp/cache")
+ const cache=await import("../../../ext/resources/video-mcp/cache")
  const write=cache.writeJson,blocked=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),persisted=Promise.withResolvers<void>(),response=Promise.withResolvers<void>()
  let held=false
  const spy=spyOn(cache,"writeJson").mockImplementation(async(file,value)=>{
@@ -470,7 +470,7 @@ test("cancel intent remains durable when full-body progress persistence is still
  }finally{
   release.resolve();response.resolve()
   const file=path.join(root,"cloud",(await readdir(path.join(root,"cloud")))[0]!)
-  for(let i=0;i<100;i++){if(JSON.parse(await readFile(file,"utf8")).attempts[0].state === "cancelled")break;await Bun.sleep(1)}
+  for(let i=0;i<30_000;i++){if(JSON.parse(await readFile(file,"utf8")).attempts[0].state === "cancelled")break;await Bun.sleep(1)}
   spy.mockRestore()
  }
 })

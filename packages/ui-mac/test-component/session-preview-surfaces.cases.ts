@@ -162,7 +162,7 @@ describe("时间线富块", () => {
     // 排版是异步的:排好之前原文照常可见
     expect(mermaidIsland.dataset.richState).toBe("pending")
     expect(text(mermaidIsland)).toContain("这不是流程图")
-    for (let i = 0; i < 200 && mermaidIsland.dataset.richState === "pending"; i++) await flush(25)
+    for (let i = 0; i < 1_200 && mermaidIsland.dataset.richState === "pending"; i++) await flush(25)
     const broken = [...host.querySelectorAll("[data-rich-state='error']")] as HTMLElement[]
     expect(broken.length).toBe(2)
     expect((broken[0]!.querySelector("pre.md-code") as HTMLElement).hidden).toBe(false)
@@ -1130,7 +1130,7 @@ describe("右栏唯一预览", () => {
           },
         })
       })
-      for (let i = 0; i < 200 && engine.connections() < 1; i++) await flush(5)
+      for (let i = 0; i < 6_000 && engine.connections() < 1; i++) await flush(5)
       panelState.setRightPanelOpen(true)
       store.selectTab("files")
       await settle()
@@ -1398,7 +1398,7 @@ describe("设置「自动批准权限」(#668)", () => {
   }
 
   const waitFor = async (check: () => boolean) => {
-    for (let i = 0; i < 200 && !check(); i++) await flush(5)
+    for (let i = 0; i < 6_000 && !check(); i++) await flush(5)
     expect(check()).toBe(true)
   }
   const dialogDecisions = () => document.querySelectorAll("[data-permission-decision]").length

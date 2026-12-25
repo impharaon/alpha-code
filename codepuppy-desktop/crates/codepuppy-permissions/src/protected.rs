@@ -110,6 +110,22 @@ impl ProtectedRoots {
         self
     }
 
+    /// The same with the files of this application in the user's `home` whose paths below it begin like one of
+    /// `own`, where their folder `is_there`: the jobs by which the system starts it outside of every fence. A
+    /// fence keeps the folders above what it protects from being made as well, and others keep theirs in it.
+    #[must_use]
+    pub fn with_own_files(
+        mut self,
+        home: &CanonicalDirectory,
+        own: &[String],
+        is_there: impl Fn(&str) -> bool,
+    ) -> Self {
+        let files = own.iter().map(|name| below(home, name));
+        let kept = files.filter(|file| file.rsplit_once('/').is_some_and(|(folder, _)| is_there(folder)));
+        self.configuration.extend(kept.map(ProtectedLocation::NamePrefix));
+        self
+    }
+
     /// The same with `folder`, which keeps credentials outside of every data root.
     #[must_use]
     pub fn with_credentials(mut self, folder: &CanonicalDirectory) -> Self {
@@ -216,8 +232,15 @@ impl ProtectedRoots {
     /// Whether `place`, a real place of the tools of the user whose real home is `home`, may be open without a
     /// question: one that a link led to the home, to a data root or to what is protected is not.
     pub fn may_be_free(&self, place: &OpenPlace, home: &str) -> bool {
-        let holds_data = self.data_roots.iter().any(|root| path_within(root.as_str(), place.path()));
-        self.may_open(place.path()) && !path_within(home, place.path()) && !holds_data
+        self.may_be_project(place.path(), home)
+    }
+
+    /// Whether the folder `dir`, a real path, is open for writing because the user, whose real home is `home`,
+    /// opened it as a project. The home itself, a data root and whatever holds one of them are not, nor is what
+    /// is protected (`child-process-write-fence` BR-06): there each folder is asked about.
+    pub fn may_be_project(&self, dir: &str, home: &str) -> bool {
+        let holds_data = self.data_roots.iter().any(|root| path_within(root.as_str(), dir));
+        self.may_open(dir) && !path_within(home, dir) && !holds_data
     }
 
     /// Whether `directory` is a protected location or lies in one.

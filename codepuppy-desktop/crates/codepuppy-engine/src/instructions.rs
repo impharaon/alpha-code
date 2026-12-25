@@ -1,9 +1,13 @@
 //! The instruction files the host writes for its engines before it starts one: what product the
-//! model works in and what that can do now, and how to answer (ADR-015#prompts, T11).
+//! model works in and what that can do now, and how to answer (ADR-015#prompts, T11). And what the
+//! commands of the engine say in this application.
 //!
-//! The wording is the one of `codepuppy-identity.ts` and `codepuppy-behavior.ts` in
-//! `packages/ui-mac/src/main`; the tests hold the bytes equal. [`crate::PerceptionFiles`] writes
-//! them: the engine only reads its data root, so a file that is not there stays missing for it.
+//! The wording is the one of `codepuppy-identity.ts` and `codepuppy-behavior.ts` in `packages/ext/host/main`
+//! and of `codepuppy-prompts.ts` in `packages/ext/src`; the tests hold the bytes equal.
+//! [`crate::PerceptionFiles`] writes the files: the engine only reads its data root, so a file that is not
+//! there stays missing for it.
+
+use serde_json::{Map, Value, json};
 
 use crate::perception::{
     CapabilitySummary, CloudCapability, EndpointRouteMode, PerceptionBudgets, PerceptionError, PerceptionInputs,
@@ -12,6 +16,21 @@ use crate::perception::{
 
 /// How to answer. The same for every engine.
 const BEHAVIOR: &str = include_str!("../assets/response-guidance.md");
+
+/// The commands the engine brings (`applyPromptTakeover`), as its configuration has them. A review is the work of an
+/// agent of its own.
+pub fn factory_commands() -> Map<String, Value> {
+    let init = json!({
+        "template": include_str!("../assets/command-init.md"),
+        "description": "guided AGENTS.md setup",
+    });
+    let review = json!({
+        "template": include_str!("../assets/command-review.md"),
+        "description": "review changes [commit|branch|pr], defaults to uncommitted",
+        "subagent": true,
+    });
+    [("init", init), ("review", review)].map(|(name, command)| (name.to_owned(), command)).into_iter().collect()
+}
 
 /// Room for the texts as they are with something to spare: both are read at the start of every
 /// conversation.
@@ -124,6 +143,18 @@ mod tests {
             .expect("the published sources need Bun");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    #[test]
+    fn the_commands_say_what_the_published_sources_have_them_say() {
+        let published = published(
+            "import { applyPromptTakeover } from './src/codepuppy-prompts'
+             const takeover = {}
+             applyPromptTakeover(takeover)
+             console.log(JSON.stringify(Object.fromEntries(Object.entries(takeover.command).map(
+               ([name, { subtask, ...command }]) => [name, { ...command, ...(subtask ? { subagent: true } : {}) }]))))",
+        );
+        assert_eq!(Value::Object(factory_commands()), published);
     }
 
     #[test]

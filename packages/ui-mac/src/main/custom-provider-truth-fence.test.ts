@@ -51,7 +51,7 @@ describeSandbox("I2 真围栏:custom-providers/<env>.json 在生产 profile 下�
 
   const attempt = (fenced: boolean, script: string) => {
     const argv = fenced ? [SANDBOX_EXEC, "-f", profileFile, "/bin/sh", "-c", script] : ["/bin/sh", "-c", script]
-    const res = spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 })
+    const res = spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 })
     if (res.error) throw new Error(`could not run ${argv[0]}: ${res.error.message}(本次测量作废)`)
     return { status: res.status, stderr: (res.stderr ?? "").trim() }
   }

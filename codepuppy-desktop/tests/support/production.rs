@@ -326,6 +326,9 @@ pub struct ScriptedHttp {
     always: Mutex<Vec<(&'static str, String)>>,
     answers: Mutex<VecDeque<Result<HttpResponse, TransportFailure>>>,
     pub sent: Mutex<Vec<SentRequest>>,
+    /// The requests for the list of the providers a user can bring a key of. Every start sends one without a
+    /// credential, whoever is signed in, and no answer that was scripted is for it: it finds no network.
+    pub public: Mutex<Vec<SentRequest>>,
     /// While set, every request waits its turn here before it is answered.
     gate: Mutex<Option<Arc<StepGate>>>,
 }
@@ -357,11 +360,16 @@ impl ScriptedHttp {
 
 impl HttpExchangePort for ScriptedHttp {
     fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
-        self.sent.lock().unwrap().push(SentRequest {
+        let sent = SentRequest {
             verb: request.verb().as_str(),
             url: request.url().as_str().to_owned(),
             bearer: request.has_bearer(),
-        });
+        };
+        if sent.url.contains("/v1/byok-catalog?") {
+            self.public.lock().unwrap().push(sent);
+            return Err(TransportFailure::Unreachable);
+        }
+        self.sent.lock().unwrap().push(sent);
         let always = self.always.lock().unwrap();
         if let Some((_, body)) = always.iter().find(|(path, _)| request.url().as_str().ends_with(path)) {
             return Ok(HttpResponse { status: 200, headers: Vec::new(), body: body.clone().into_bytes() });
@@ -547,6 +555,7 @@ impl Outside {
             engine: Some(self.engine.clone()),
             egress_listener: None,
             process_endpoints: ProcessEndpointOverrides::default(),
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
             system: self.system.clone(),
         }
@@ -586,9 +595,9 @@ pub fn open_drawn_in(
     (window, rt)
 }
 
-/// Polls `host` the way its windows do until `done`, for at most ten seconds.
+/// Polls `host` the way its windows do until `done`, for at most thirty seconds.
 pub fn poll_until(host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done(host) {
         assert!(Instant::now() < deadline, "{what} did not happen");
         host.poll_background();

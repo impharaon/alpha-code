@@ -26,7 +26,8 @@ use codepuppy_contracts::settings::EndpointOverridesV1;
 use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialGeneration, CredentialRevision,
-    CredentialTable, EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope, TokenPurpose,
+    CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource, PkceChallengeState,
+    PlatformPurposeScope, TokenPurpose,
 };
 use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
@@ -199,6 +200,8 @@ struct State {
     /// cleared them itself. Until then an empty table says nothing about the stored one.
     byok_known: bool,
     env_secrets: AllowedEnvSecrets,
+    /// Under which names of the environment the key of a provider may stand.
+    environment_keys: Vec<EnvironmentKey>,
     status: Option<AccountStatusV1>,
     renewals: BTreeMap<(AccountEpoch, TokenPurpose), RenewalSlot>,
     /// Tickets displaced from their slot by a failure on a newer generation, with their epoch.
@@ -241,6 +244,31 @@ impl State {
         }
     }
 
+    /// Makes `secrets` those of the environment file. One no provider is called with changes nothing for models.
+    fn take_env_secrets(&mut self, secrets: AllowedEnvSecrets) {
+        let before = std::mem::replace(&mut self.env_secrets, secrets);
+        let mut names = self.environment_keys.iter().map(|named| &named.name);
+        if names.any(|name| before.value(name) != self.env_secrets.value(name)) {
+            self.revision = self.revision.next();
+        }
+    }
+
+    /// The key of every provider that has one. A saved one goes before one of the environment.
+    fn provider_keys(&self) -> BTreeMap<ProviderId, (KeySource, &Redacted<String>)> {
+        let of_environment = self.environment_keys.iter().filter_map(|named| {
+            let key = named.exported.as_ref().or_else(|| self.env_secrets.value(&named.name))?;
+            let is_there = !key.expose_secret().trim().is_empty();
+            is_there.then(|| (named.provider.clone(), (KeySource::Environment, key)))
+        });
+        let mut keys: BTreeMap<_, _> = of_environment.collect();
+        let saved = self.byok.configured_providers().into_iter();
+        keys.extend(saved.filter_map(|provider| {
+            let key = self.byok.key(&provider)?;
+            Some((provider, (KeySource::Saved, key)))
+        }));
+        keys
+    }
+
     fn snapshot(&self, other_edition: Edition) -> Snapshot {
         let auth_mode = if self.auth == AuthState::SignedIn && self.credentials.holds_platform_access() {
             CloudAuthMode::PlatformAccess
@@ -256,7 +284,7 @@ impl State {
             edition: self.edition,
             credential_generation: self.generation,
             configured_purposes: self.credentials.purposes(),
-            byok_providers: self.byok.configured_providers(),
+            byok_providers: self.provider_keys().into_keys().collect(),
             env_variable_names: self.env_secrets.names(),
             summary: self
                 .identity
@@ -341,6 +369,7 @@ impl AccountService {
                 byok: ByokKeyTable::default(),
                 byok_known: false,
                 env_secrets: AllowedEnvSecrets::default(),
+                environment_keys: Vec::new(),
                 status: None,
                 renewals: BTreeMap::new(),
                 retired: BTreeMap::new(),
@@ -384,6 +413,11 @@ impl AccountService {
         self.stored_keys.set(reader).ok();
     }
 
+    /// Says under which names of the environment the keys of providers may stand.
+    pub fn look_for_keys_in(&self, environment: Vec<EnvironmentKey>) {
+        self.state().environment_keys = environment;
+    }
+
     /// Restores what a previous run stored, once at a cold start. Only state this process has not
     /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
     /// A restored identity continues under the newer of its stored epoch and the current one.
@@ -407,7 +441,7 @@ impl AccountService {
         }
         state.take_stored_keys(byok);
         if state.env_secrets.names().is_empty() {
-            state.env_secrets = env_secrets;
+            state.take_env_secrets(env_secrets);
         }
         if state.discovery.is_none() {
             state.discovery = discovery;
@@ -786,19 +820,22 @@ impl AccountService {
         let mut next = state.env_secrets.clone();
         edit(&mut next);
         self.ports.store(CredentialRecord::EnvAllowlist(&next)).map_err(DomainError::CredentialStore)?;
-        state.env_secrets = next;
+        state.take_env_secrets(next);
         Ok(self.applied(&state, Ok(())))
     }
 
     /// Which providers have a key now, for whoever shows or judges that without the keys.
     pub fn byok_status(&self) -> ByokKeyStatus {
         let state = self.state();
-        ByokKeyStatus { revision: state.revision, configured: state.byok.configured_providers().into_iter().collect() }
+        let keys = state.provider_keys().into_iter();
+        let marks: BTreeMap<_, _> =
+            keys.map(|(provider, (source, key))| (provider, KeyMark::of(source, key))).collect();
+        ByokKeyStatus { revision: state.revision, configured: marks.keys().cloned().collect(), marks }
     }
 
     /// The configured key of a BYOK provider, for the adapter that sends it.
     pub fn byok_key(&self, provider: &ProviderId) -> Option<Redacted<String>> {
-        self.state().byok.key(provider).cloned()
+        self.state().provider_keys().get(provider).map(|(_, key)| (*key).clone())
     }
 
     /// The value of an allowlisted environment secret, for the adapter that injects it.
@@ -852,8 +889,7 @@ impl AccountService {
             base_url: route.model_route().base_url,
             credential: token.access_token.clone(),
         });
-        let keyed = state.byok.configured_providers().into_iter();
-        let provider_keys = keyed.filter_map(|provider| state.byok.key(&provider).cloned().map(|key| (provider, key)));
-        Ok(ModelAccess { platform, provider_keys: provider_keys.collect() })
+        let keyed = state.provider_keys().into_iter();
+        Ok(ModelAccess { platform, provider_keys: keyed.map(|(provider, (_, key))| (provider, key.clone())).collect() })
     }
 }

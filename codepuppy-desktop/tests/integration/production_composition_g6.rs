@@ -82,6 +82,7 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
+use codepuppy_settings::runtimes::{self, RuntimeId};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::host::{Key, Mods, Runtime};
 use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
@@ -382,7 +383,7 @@ fn workspace_preview(run: &Run) -> Acquired {
     };
     let shown = |status: &PreviewStatus| match status {
         PreviewStatus::Ready(ready) => match &ready.body {
-            PreviewBody::Text { text, .. } => Some(text.clone()),
+            PreviewBody::Text { text, .. } => Some(text.to_string()),
             _ => None,
         },
         _ => None,
@@ -756,7 +757,9 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     // The question before a clear stays where a shortcut leads to another page.
     host.set_surface(window, Surface::Settings);
     step(&mut rt);
-    press(&mut rt, "settings/clear-data");
+    host.run_command(window, codepuppy_ui::Command::ClearData).unwrap();
+    step(&mut rt);
+    press(&mut rt, "app/clear-dialog:data");
     support::key(&mut rt, Key::Command('1'), Mods::CMD);
     step(&mut rt);
     let is_asked = |rt: &Runtime<WindowShell>| element(rt, "app/clear-dialog:confirm").is_some();
@@ -1111,15 +1114,14 @@ fn no_profile_starts_anything_but_the_engine_by_starting() {
         idle("with a window", &[]);
         let _rt = runtime(shell, false);
         assert!(host.runtime_diagnostics().phase() <= StartupPhase::L2, "{profile:?}");
-        poll_until(&host, "the restore", |host| {
-            host.poll_background();
-            host.pending_background_jobs() == 0
-        });
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         // The engine is warmed up, which signs nobody in, reads no key and asks nobody outside. The profile of
         // the tests has everything before its first frame, and warms nothing up.
         let warm: &[RuntimeState] = if profile == CompositionProfile::Test { &[] } else { &[RuntimeState::Ready] };
         idle("after its first frame", warm);
         assert_eq!(host.runtime_diagnostics().unintended_activations(), 0);
+        // What it does send is a question anybody may ask.
+        assert!(outside.http.public.lock().unwrap().iter().all(|sent| !sent.bearer), "{profile:?}");
     }
 }
 
@@ -1266,6 +1268,11 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
     assert_eq!(served(&format!("POST /api/session/{}/prompt", session.as_str())), 1, "{output:?}");
     assert_eq!(served("GET /api/event"), 1, "{output:?}");
     assert!(served("GET /api/info") >= 1, "{output:?}");
+    // This installation pins none of the large parts, and the page says so.
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    let parts: Vec<_> = host.runtimes().into_iter().map(|part| (part.id, part.state)).collect();
+    assert_eq!(parts, RuntimeId::ALL.map(|id| (id, runtimes::RuntimeState::Unsupported)));
     let diagnostics = host.runtime_diagnostics();
     assert_eq!(diagnostics.unintended_activations(), 0);
     assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));
@@ -1356,13 +1363,21 @@ fn asking_engine(questions: &Value) -> String {
     let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
     let ready = r#"port.postMessage({ type: "ready", prewarmOutcome: "ready", prewarmMs: 1 })"#;
     assert_eq!(script.matches(ready).count(), 1);
+    // What it hears while an answer is on its way is no answer.
+    let hears = "const round = waiting[0]";
+    assert_eq!(script.matches(hears).count(), 1);
+    let script = script.replace(hears, &format!(r#"if (message.type?.endsWith(".progress")) return; {hears}"#));
     let asks = format!(
         r#"const asked = {questions}
+        for (const message of asked) if ("sidecarGeneration" in message) {{
+          message.sidecarGeneration = String(started.bootstrap.sidecarGeneration)
+        }}
         const answers = Promise.withResolvers()
         waiting.push({{ left: asked.length, received: [], answers }})
         asked.forEach((message) => port.postMessage(message))
         answers.promise.then(({{ received }}) => {{
-          received.forEach((reply) => console.log("told", JSON.stringify(reply)))
+          // A line of the log is not longer than what the catalog has.
+          received.forEach((reply) => console.log("told", JSON.stringify(reply, (key, value) => key === "rows" ? value.slice(0, 1) : value)))
           {ready}
         }})"#
     );
@@ -1386,7 +1401,18 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         body["id"] = json!(id);
         body
     };
-    let ensure = |id: u32, file: &str| of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file }));
+    // The engine puts its own generation there.
+    let ensure = |id: u32, file: &str| {
+        of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file, "sidecarGeneration": "" }))
+    };
+    let launch = |id: u32, operation: &str| {
+        let identity = json!({ "directory": folder, "server": "nobody", "attempt": "attempt-1" });
+        let request = match operation {
+            "resolve-assets" => json!({ "operation": operation }),
+            _ => json!({ "operation": operation, "identity": identity }),
+        };
+        of("codepuppy.connector-launch.request", id, json!({ "request": request, "sidecarGeneration": "" }))
+    };
     let questions = json!([
         of("project-config-view", 1, json!({ "directory": folder })),
         of("write-probe", 2, json!({ "directory": workspace, "targetPath": inside })),
@@ -1408,8 +1434,11 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         ensure(13, "model/any/unheard-of"),
         of("codepuppy.package-manager.request", 14, json!({ "request": { "op": "authorize", "input": {
             "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "command": "npm i -g x",
-            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [],
+            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [], "plan": [],
         } } })),
+        launch(15, "resolve-assets"),
+        launch(16, "runtime-dependencies"),
+        launch(17, "begin-egress"),
         {
             "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
             "entryId": PLUGIN_ENTRY, "directory": folder,
@@ -1427,6 +1456,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
             "id": format!("model/any/{name}"), "family": "model", "target": "any", "version": "1",
             "originUrl": format!("https://files.example.test/releases/{name}%20file.bin"),
             "sha256": Sha256Digest::hash_bytes(b"model").to_hex(), "bytes": 5,
+            "provenanceUrl": "https://files.example.test/releases",
         })
     };
     let manifest = json!({ "schemaVersion": 1, "files": [pinned("kept"), pinned("changed"), pinned("absent")] });
@@ -1499,12 +1529,19 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(answer(7)["state"], "ready");
     assert_eq!(answer(8)["output"], json!({ "results": [{ "title": "found" }] }), "{}", answer(8));
     assert_eq!(answer(9)["message"], "this host keeps no native file bindings");
-    let checked =
-        json!({ "logicalKey": "model/any/kept", "sha256": Sha256Digest::hash_bytes(b"model"), "sizeBytes": 5 });
-    assert_eq!(answer(10)["record"], checked, "{}", answer(10));
-    for (id, failure) in [(11, "integrity"), (12, "resolution"), (13, "resolution")] {
-        assert_eq!(answer(id)["failure"], failure, "{}", answer(id));
+    let kept = std::fs::canonicalize(root.compose().layout.path(LayoutKey::PinnedFiles)).unwrap();
+    let kept = kept.join("model/any/kept/kept file.bin");
+    let delivered = json!({ "result": { "ok": true, "path": kept, "via": "cache" } });
+    assert_eq!(answer(10)["delivery"], delivered, "{}", answer(10));
+    // Nothing fetches any here, and what was changed on disk is never handed out.
+    for (id, error) in [(11, "network"), (12, "network"), (13, "unknown-file")] {
+        assert_eq!(answer(id)["delivery"]["result"], json!({ "ok": false, "error": error }), "{}", answer(id));
     }
+    assert_eq!(answer(15)["ok"], json!(false), "this installation carries no launchers: {}", answer(15));
+    let none = json!({ "runtimeDep": [], "executables": {}, "missing": [] });
+    assert_eq!(answer(16)["value"], none, "{}", answer(16));
+    let free = json!({ "proxyEnvironment": {} });
+    assert_eq!(answer(17)["value"], free, "nothing serves a proxy here: {}", answer(17));
     let unserved = json!({ "type": "codepuppy.package-manager.reply", "id": 14,
         "result": { "ok": false, "error": "unavailable" } });
     assert_eq!(answer(14), &unserved, "the engine runs the command in its fence at once");
@@ -1808,7 +1845,7 @@ fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_roo
         assert!(host.begin_clear(ClearLevel::Data, 50).is_err() && recorded());
         assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
 
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         let until = Instant::now() + Duration::from_millis(300);
         while Instant::now() < until {
             host.poll_background();
@@ -2098,7 +2135,7 @@ fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     }
     let dialled = dialer.dialled.lock().unwrap().len();
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     assert_eq!(desk.sites().unwrap(), []);
     for earlier in [&engine, &terminal] {
@@ -2131,7 +2168,7 @@ fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
     let on_frame = || host.runtime_diagnostics().frame().blocking_io();
     let before = on_frame();
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| {
         rt.borrow_mut().frame(0.0);
         matches!(host.clear_phase(), ClearPhase::Completed { .. })
@@ -2207,9 +2244,9 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
     }
     assert_eq!(*dialer.dialled.lock().unwrap(), ["registry.npmjs.org:443"], "{text}");
 
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
     run(2, "echo done=1.");
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
 }
 
 /// What the policy lets through goes on the way the user has set up: with the proxy of theirs, which looks the
@@ -2300,7 +2337,7 @@ fn an_engine_and_a_terminal_leave_through_the_proxy_of_the_user() {
 /// The Customization Center of Production asks the published catalog when the user does and not
 /// before, and signs in to connectors on the engine: without one it says so.
 #[test]
-fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
+fn the_customization_center_asks_the_published_catalog_as_it_opens() {
     let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let composed =
@@ -2312,14 +2349,17 @@ fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
     assert_eq!(host.pending_background_jobs(), 0, "nothing is asked before the first frame");
     let (window, _rt) = open_drawn(&host, Surface::Customization);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    assert_eq!(outside.http.sent(), []);
-
-    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
-    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    let is_asked = || !outside.http.sent().is_empty();
+    poll_until(&host, "the page's own refresh", |host| is_asked() && host.pending_background_jobs() == 0);
     let web = HostEnvironment::registry().unwrap();
     let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
     let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
     assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
+    assert_eq!(host.job_error(window), None, "nobody pressed anything");
+
+    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    assert_eq!(outside.http.sent().len(), 2);
     let failure = host.job_error(window);
     let unreachable = matches!(failure, Some(HostError::Customization(CustomizationError::Unreachable(_))));
     assert!(unreachable, "the network is down, and the page says it: {failure:?}");

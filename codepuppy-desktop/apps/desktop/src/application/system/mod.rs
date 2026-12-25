@@ -91,6 +91,10 @@ impl SystemScope {
     pub(super) const fn news(&self) -> &News {
         &self.news
     }
+
+    pub(super) const fn diagnosis(&self) -> &Diagnosis {
+        &self.diagnosis
+    }
 }
 
 /// What a window keeps of it.

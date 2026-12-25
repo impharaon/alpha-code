@@ -6,6 +6,7 @@ use rune::{Env, Runtime, row};
 use super::*;
 
 const LINES_AND_BRANDS: &str = include_str!("../../../../tests/samples/look/design-system/icon-paths.ts");
+const HUB: &str = include_str!("../../../../tests/samples/look/extensions/hub-icons.tsx");
 const VENDORS: &str = include_str!("../../../../tests/samples/look/design-system/provider-marks.ts");
 
 /// The entries `"name": …"drawing"` of the table `name`, with their quotes taken off.
@@ -19,6 +20,14 @@ fn table(source: &str, name: &str) -> Vec<(String, String)> {
     };
     let entries = body.lines().filter(|line| line.trim_start().starts_with('"'));
     entries.map(|line| entry(line).expect(line)).collect()
+}
+
+/// The drawing `name` of the customize centre, without the element that only holds it together.
+fn of_hub(name: &str) -> String {
+    let named = [format!("\n  {name}: () => (\n"), format!("\n  \"{name}\": () => (\n")];
+    let after = named.iter().find_map(|start| HUB.split_once(start.as_str())).unwrap().1;
+    let lines = after.split_once("\n  ),").unwrap().0.lines().map(str::trim);
+    lines.filter(|line| !matches!(*line, "<>" | "</>")).collect()
 }
 
 /// The elements of a drawing: the name of each and its attributes, in their order.
@@ -92,7 +101,13 @@ fn drawn(layers: &[Layer]) -> Vec<(Ink, String)> {
 fn every_icon_and_mark_is_the_one_of_the_released_client() {
     let lines: Vec<(String, String)> =
         IconName::ALL.iter().map(|icon| (icon.id().to_owned(), icon.body().to_owned())).collect();
-    assert_eq!(lines, table(LINES_AND_BRANDS, "ICON_PATHS"));
+    let paths = table(LINES_AND_BRANDS, "ICON_PATHS");
+    let (lines, own) = lines.split_at(paths.len());
+    assert_eq!(lines, paths);
+    assert_eq!(own.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["window", "file-search", "bug"]);
+    for (id, drawing) in own {
+        assert_eq!(elements(drawing), elements(&of_hub(id)), "{id}");
+    }
 
     let ids = |entries: &[(String, String)]| entries.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
     let brands = table(LINES_AND_BRANDS, "BRAND_PATHS");

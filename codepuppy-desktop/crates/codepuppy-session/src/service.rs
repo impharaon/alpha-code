@@ -22,10 +22,11 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{IdMintPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
-    AmbiguousSendCause, DefiniteSendError, ElicitationOwner, PromptAdmission, PromptPartSnapshotV1,
+    AmbiguousSendCause, CommentedLine, DefiniteSendError, ElicitationOwner, PromptAdmission, PromptPartSnapshotV1,
     PromptSubmissionSnapshot, SendFailure,
 };
 
+use crate::comments::{Claim, OpenClaims, without_comments};
 use crate::composer::{CallKind, ENGINE_AGENT, Picked, SentCommand, SlashCall, Then, mention_parts, slash_call};
 use crate::dock::{CancelQueuedRequest, request_stop};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
@@ -37,7 +38,7 @@ use crate::timeline::{
     HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
-use crate::unsent::{ShownChats, TypedTexts};
+use crate::unsent::{ShownChats, TypedTexts, UnsentText};
 use crate::{
     AttachmentRef, CallsUnread, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports,
     PromptReconcilePort, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
@@ -77,6 +78,8 @@ pub struct PreparedPrompt {
     command: Option<SentCommand>,
     /// Which text of the chat it was made from.
     typed: Option<u64>,
+    /// The comments on lines it takes along.
+    comments: Claim,
 }
 
 impl PreparedPrompt {
@@ -137,28 +140,30 @@ pub struct PromptReceipt {
     pub probed: Option<ReconcileOutcome>,
     /// The command it went out as.
     pub command: Option<SentCommand>,
+    /// Whether it went out as something it calls; `None` while nobody knows.
+    pub called: Option<bool>,
     /// Nothing was sent, and why.
     pub held_back: Option<HeldBack>,
 }
 
 impl From<PromptAdmission> for PromptReceipt {
     fn from(admission: PromptAdmission) -> Self {
-        Self { admission, probed: None, command: None, held_back: None }
+        Self { admission, probed: None, command: None, called: None, held_back: None }
     }
 }
 
 impl PromptReceipt {
     /// The send ended without an answer: it may have reached the engine or not.
-    pub const fn unanswered() -> Self {
+    pub fn unanswered() -> Self {
         let failure =
             SendFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousSendCause::DurabilityUnconfirmed };
-        Self { admission: PromptAdmission::Rejected { failure }, probed: None, command: None, held_back: None }
+        Self::from(PromptAdmission::Rejected { failure })
     }
 
     /// Nothing was sent, because of `why`.
-    pub const fn held_back(why: HeldBack) -> Self {
+    pub fn held_back(why: HeldBack) -> Self {
         let failure = SendFailure::Definite { error: DefiniteSendError::Conflict };
-        Self { admission: PromptAdmission::Rejected { failure }, probed: None, command: None, held_back: Some(why) }
+        Self { held_back: Some(why), ..Self::from(PromptAdmission::Rejected { failure }) }
     }
 
     /// Whether the engine definitely refused it: certain, whoever asks and whenever.
@@ -180,13 +185,13 @@ pub fn send_prepared(
     earlier: Option<&SentCommand>,
 ) -> PromptReceipt {
     let Some((name, said)) = slash_call(&submission.text) else {
-        return looked_up(ports, submission, None, ports.submit(submission));
+        return looked_up(ports, submission, None, ports.submit(submission), false);
     };
     if let Some(earlier) = earlier {
         let found = probe_submission(ports, submission, Some(earlier));
         if found != ReconcileOutcome::Absent {
             let command = Some(earlier.clone());
-            return PromptReceipt { probed: Some(found), command, ..PromptReceipt::unanswered() };
+            return PromptReceipt { probed: Some(found), command, called: Some(true), ..PromptReceipt::unanswered() };
         }
     }
     let kind = match earlier {
@@ -196,7 +201,7 @@ pub fn send_prepared(
             Err(CallsUnread) => return PromptReceipt::held_back(HeldBack::CommandUnread),
         },
     };
-    let Some(kind) = kind else { return looked_up(ports, submission, None, ports.submit(submission)) };
+    let Some(kind) = kind else { return looked_up(ports, submission, None, ports.submit(submission), false) };
     let command = match kind {
         CallKind::Skill => None,
         CallKind::Command => match earlier.cloned().or_else(|| ports.before_command(submission, name)) {
@@ -204,20 +209,22 @@ pub fn send_prepared(
             command => command,
         },
     };
-    let admission = ports.call(submission, &SlashCall { kind, name, said });
-    looked_up(ports, submission, command, admission)
+    let admission = ports.call(&without_comments(submission), &SlashCall { kind, name, said });
+    looked_up(ports, submission, command, admission, true)
 }
 
-/// The receipt of `submission`, which went out as `command` and came back with `admission`.
+/// The receipt of `submission`, which went out as `command` and came back with `admission`. `called`: it went to
+/// something it calls.
 fn looked_up(
     ports: &dyn Ports,
     submission: &PromptSubmissionSnapshot,
     command: Option<SentCommand>,
     admission: PromptAdmission,
+    called: bool,
 ) -> PromptReceipt {
     let ambiguous = matches!(admission, PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } });
     let probed = ambiguous.then(|| probe_submission(ports, submission, command.as_ref()));
-    PromptReceipt { probed, command, ..PromptReceipt::from(admission) }
+    PromptReceipt { probed, command, called: Some(called), ..PromptReceipt::from(admission) }
 }
 
 /// Read-only check of a sent submission, which went out as `command` if it is one. One without a session id
@@ -237,12 +244,15 @@ pub fn probe_submission(
 /// Owns the session drafts, submission state and timelines for one application instance.
 #[derive(Debug, Default)]
 pub struct SessionService {
-    snapshot: Snapshot,
+    pub(crate) snapshot: Snapshot,
     trusted: TrustedBindingSet,
     effects: Vec<SessionEffect>,
     started: Vec<StartedChat>,
     shown: ShownChats,
     typed: TypedTexts,
+    /// How many comments were written on lines.
+    pub(crate) comments_written: u64,
+    pub(crate) open_claims: OpenClaims,
 }
 
 impl SessionService {
@@ -285,14 +295,17 @@ impl SessionService {
             }
             Command::DiscardDraft { key } => {
                 self.snapshot.drafts.remove(&key);
+                self.snapshot.comments.remove(&key);
                 self.typed.discarded(&key);
                 self.release_attachments(&key);
             }
             Command::UnsentRead { texts } => self.snapshot.unsent_read(texts, &mut self.shown),
             Command::ChatShown { key } => {
-                if let Some(text) = self.snapshot.unsent_for(&key, &mut self.shown) {
+                if let Some(UnsentText { text, mentions }) = self.snapshot.unsent_for(&key, &mut self.shown) {
                     // It is the text that was typed there, and no newer one.
-                    self.snapshot.drafts.entry(key.clone()).or_default().text = text;
+                    let draft = self.snapshot.drafts.entry(key.clone()).or_default();
+                    draft.text = text;
+                    mentions.into_iter().for_each(|mention| draft.mention(mention));
                     self.typed.given(key);
                 }
             }
@@ -457,12 +470,12 @@ impl SessionService {
         origin: PromptOrigin,
         ids: &dyn IdMintPort,
     ) -> Result<PreparedPrompt, DomainError> {
-        self.prepare_after(None, key, directory, origin, ids)
+        self.prepare_after(None, key, directory, origin, ids, &|_| false)
     }
 
     /// [`Self::prepare_prompt_submission`] while `waiting`, the last one prepared for `key`, still waits to be
     /// sent. It is the same message as long as nothing was changed, and one more message of the same chat
-    /// otherwise.
+    /// otherwise. `is_outdated` says of a commented line whether its turn or its file changed since.
     pub fn prepare_after(
         &self,
         waiting: Option<&PreparedPrompt>,
@@ -470,17 +483,23 @@ impl SessionService {
         directory: CanonicalDirectory,
         origin: PromptOrigin,
         ids: &dyn IdMintPort,
+        is_outdated: &dyn Fn(&CommentedLine) -> bool,
     ) -> Result<PreparedPrompt, DomainError> {
-        let draft = self.snapshot.drafts.get(key).cloned().ok_or(DomainError::NoDraft)?;
+        let has_comments = !self.snapshot.comments_of(key).is_empty();
+        let draft = self.snapshot.drafts.get(key).cloned().or_else(|| has_comments.then(Draft::default));
+        let draft = draft.ok_or(DomainError::NoDraft)?;
         let latest = self.snapshot.latest_submission(key);
         let previous = waiting.map(PreparedPrompt::submission).or(latest.map(|record| &record.submission));
+        let parts = self.prompt_parts(key, &draft, previous);
+        let (parts, comments) = self.snapshot.with_comments(key, &draft.text, parts, is_outdated);
         let input = PromptInput {
             directory,
             session_id: key.session.clone(),
             origin,
             text: draft.text.clone(),
-            parts: self.prompt_parts(key, &draft, previous),
+            parts,
             agent: self.agent_to_name(key, &draft),
+            tier: self.snapshot.tier(key),
             model: draft.model.clone(),
             variant: draft.variant.clone(),
         };
@@ -494,7 +513,7 @@ impl SessionService {
         let command = latest.filter(|record| is_same(&record.submission)).and_then(|record| record.command.clone());
         let starts_chat = key.session.is_none();
         let typed = self.typed.of(key);
-        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat, command, typed })
+        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat, command, typed, comments })
     }
 
     /// `prepared` runs on `model`, which was not known yet as it was prepared. The draft it is of says so too
@@ -531,17 +550,13 @@ impl SessionService {
                     draft.attachments.push(file);
                 }
             }
-            for mention in mentions {
-                if !draft.mentions.contains(&mention) {
-                    draft.mentions.push(mention);
-                }
-            }
+            mentions.into_iter().for_each(|mention| draft.mention(mention));
         });
     }
 
     /// Records that `prepared` is on its way to the engine. Its draft stays until it is settled.
     pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
-        let PreparedPrompt { key, submission, confirmed, starts_chat, command, typed } = prepared;
+        let PreparedPrompt { key, submission, confirmed, starts_chat, command, typed, comments } = prepared;
         let message_id = submission.message_id.clone();
         self.supersede_latest(&key, &message_id);
         self.snapshot.forget_timed_out(&ElicitationOwner::Global);
@@ -566,15 +581,16 @@ impl SessionService {
         let state = SubmissionState::Sending;
         let chat = key.session.clone();
         let is_stopped = false;
-        let record = SubmissionRecord { key, submission, confirmed, state, unconfirmed, command, typed, is_stopped };
+        let record =
+            SubmissionRecord { key, submission, confirmed, state, unconfirmed, command, typed, is_stopped, comments };
         self.snapshot.submissions.insert(message_id, record);
-        self.snapshot.keep_text(&chat, typed, "", &mut self.typed);
+        self.snapshot.keep_text(&chat, typed, &Draft::default(), &mut self.typed);
     }
 
     /// The text of a message sent from the draft of `key` that did not arrive, as far as anybody knows, is unsent
     /// again.
-    fn keep_unsent_again(&mut self, key: &DraftKey, text: &str, typed: Option<u64>) {
-        self.snapshot.keep_text(&key.session, typed, text, &mut self.typed);
+    fn keep_unsent_again(&mut self, key: &DraftKey, sent: &Draft, typed: Option<u64>) {
+        self.snapshot.keep_text(&key.session, typed, sent, &mut self.typed);
         self.snapshot.keep_unsent(key, &mut self.typed);
     }
 
@@ -586,7 +602,7 @@ impl SessionService {
         if record.state != SubmissionState::Sending {
             return;
         }
-        let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
+        let (key, sent, typed) = (record.key.clone(), record.confirmed.clone(), record.typed);
         match record.unconfirmed {
             Some(cause) => record.state = SubmissionState::Unconfirmed { cause },
             None => {
@@ -598,7 +614,7 @@ impl SessionService {
                 }
             }
         }
-        self.keep_unsent_again(&key, &text, typed);
+        self.keep_unsent_again(&key, &sent, typed);
     }
 
     /// The user stops what a message on its way to `session` calls. `None` when there is none, or it was stopped
@@ -636,6 +652,7 @@ impl SessionService {
             let before = (session.clone(), command.messages.clone());
             self.snapshot.commands.insert(message_id.clone(), before);
         }
+        self.message_called(message_id, receipt.called);
         if self.snapshot.is_admitted(message_id) {
             return self.settle_admitted(message_id);
         }
@@ -657,7 +674,7 @@ impl SessionService {
                 record.state = SubmissionState::Unconfirmed { cause };
                 record.command = command.or(record.command.take());
                 // The files may have reached the engine.
-                self.keep_unsent_again(&key, &confirmed.text, typed);
+                self.keep_unsent_again(&key, &confirmed, typed);
                 self.mark_files_sent(&key, &message_id, &confirmed);
                 return Ok(SubmitOutcome::Unconfirmed { message_id, cause, recovery: ambiguous_recovery(cause) });
             }
@@ -669,7 +686,7 @@ impl SessionService {
         if self.snapshot.latest.get(&key) != Some(&message_id) {
             self.snapshot.submissions.remove(&message_id);
         }
-        self.keep_unsent_again(&key, &confirmed.text, typed);
+        self.keep_unsent_again(&key, &confirmed, typed);
         Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
     }
 
@@ -776,7 +793,7 @@ impl SessionService {
         if let Some(pick) = self.snapshot.picked_models.remove(from) {
             self.snapshot.picked_models.entry(to.clone()).or_insert(pick);
         }
-        if !self.snapshot.drafts.contains_key(to)
+        if self.snapshot.drafts.get(to).is_none_or(Draft::is_blank)
             && let Some(draft) = self.snapshot.drafts.remove(from)
         {
             self.snapshot.media.rebind(from, to);
@@ -838,17 +855,14 @@ impl SessionService {
                         had.attachments.push(file);
                     }
                 }
-                for mention in draft.mentions {
-                    if !had.mentions.contains(&mention) {
-                        had.mentions.push(mention);
-                    }
-                }
+                draft.mentions.into_iter().for_each(|mention| had.mention(mention));
                 had.agent = draft.agent.or(had.agent.take());
                 if draft.model.is_some() {
                     (had.model, had.variant) = (draft.model, draft.variant);
                 }
             });
         }
+        self.comments_join(since.comments);
         let cancelled = self.snapshot.media.go_on_after(since.media);
         self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch).chain(effects));
         self.snapshot.picked_models.extend(since.picked_models);
@@ -863,10 +877,6 @@ impl SessionService {
         let before = draft.text.clone();
         edit(&mut draft);
         let is_typed = draft.text != before;
-        if is_typed {
-            let Draft { text, mentions, .. } = &mut draft;
-            mentions.retain(|mention| text.contains(&mention.written));
-        }
         if draft != Draft::default() {
             self.snapshot.drafts.insert(key.clone(), draft);
         }
@@ -882,8 +892,8 @@ impl SessionService {
         let Picked { text, mention, then } = picked;
         self.edit_draft(key, |draft| {
             draft.text = text;
-            if let Some(mention) = mention.filter(|mention| !draft.mentions.contains(mention)) {
-                draft.mentions.push(mention);
+            if let Some(mention) = mention {
+                draft.mention(mention);
             }
             if let Then::WorkAs(agent) = then {
                 draft.agent = Some(agent);
@@ -1046,8 +1056,8 @@ impl SessionService {
             PromptAdmission::Rejected { failure: SendFailure::Definite { error } } => {
                 let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
                 record.state = SubmissionState::Rejected { error };
-                let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
-                self.keep_unsent_again(&key, &text, typed);
+                let (key, sent, typed) = (record.key.clone(), record.confirmed.clone(), record.typed);
+                self.keep_unsent_again(&key, &sent, typed);
             }
             PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } } => {
                 if !self.snapshot.submissions.contains_key(message_id) {
@@ -1127,10 +1137,10 @@ impl SessionService {
     }
 
     /// Records the admitted message once in the session projection and clears the draft it was sent
-    /// from only if that still equals it. Other windows are never touched. The first message of a new
-    /// chat makes it a session.
+    /// from only while that still is the one it was: the same words typed again are another. Other windows are
+    /// never touched. The first message of a new chat makes it a session.
     fn record_admitted(&mut self, admitted: &SubmissionRecord) -> bool {
-        let SubmissionRecord { key, submission, confirmed, typed, .. } = admitted;
+        let SubmissionRecord { key, submission, confirmed, typed, comments, .. } = admitted;
         let message_id = &submission.message_id;
         if let Some(session) = &submission.session_id {
             let admitted = self.snapshot.admitted.entry(session.clone()).or_default();
@@ -1155,8 +1165,9 @@ impl SessionService {
             self.snapshot.latest.remove(key);
         }
         self.mark_files_sent(key, message_id, confirmed);
-        self.snapshot.keep_text(&key.session, *typed, "", &mut self.typed);
-        let cleared = self.snapshot.drafts.get(key) == Some(confirmed);
+        self.comments_sent(message_id, key, comments.clone());
+        self.snapshot.keep_text(&key.session, *typed, &Draft::default(), &mut self.typed);
+        let cleared = self.typed.of(key) == *typed && self.snapshot.drafts.get(key) == Some(confirmed);
         if cleared {
             self.snapshot.drafts.remove(key);
             self.release_attachments(key);

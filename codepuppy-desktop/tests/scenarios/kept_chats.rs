@@ -28,6 +28,7 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostConfig, HostError, Notices, Surface, UserFiles, WindowShell,
 };
+use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_ui::host::{FileDialogKind, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
@@ -51,6 +52,10 @@ fn own(handed: Handed<'_>) -> PathBuf {
 }
 
 impl SystemFilesPort for Folders {
+    fn editors(&self) -> Vec<InstalledEditor> {
+        Vec::new()
+    }
+
     fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure> {
         assert_eq!(with, None);
         let before = self.before_opening.lock().unwrap().take();
@@ -275,7 +280,7 @@ fn a_copy_that_is_not_whole_is_not_kept_and_said() {
 fn the_menu_leads_to_where_data_is_cleared() {
     let mut desktop = Desktop::new("chats-clear");
     desktop.runs(Command::ClearData);
-    for button in ["settings/clear-credentials", "settings/clear-data"] {
+    for button in ["app/clear-dialog:credentials", "app/clear-dialog:data"] {
         assert!(desktop.rt.find(button).is_some(), "{button} is not there");
     }
     assert!(desktop.root.path.exists());

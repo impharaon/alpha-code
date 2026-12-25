@@ -3,6 +3,7 @@
 //! workspace comes only from an explicit choice: `--workspace <absolute dir>`, a `codepuppy://chat`
 //! link or a later choice in a window.
 
+use std::cell::OnceCell;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,20 +15,21 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_engine::sidecar_wire::EngineRuntime;
 use codepuppy_models::{AccountFacts, CatalogFacts};
-use codepuppy_platform::packaging::installed_program;
+use codepuppy_platform::system::scheduled_wake::{WAKE_LINK, step_out_of_job, wake_launch};
 use codepuppy_platform::system::sound_player::SoundPlayer;
 use codepuppy_platform::{
     ArrivedLaunch, DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, LaunchReceipt, RootOwnership,
     RootPreparationError, RunningInstance, claim_instance, claim_root, directory_identity, host_target,
-    native_data_dir, own_executable, prepare_channel_root,
+    installed_program, native_data_dir, own_executable, prepare_channel_root,
 };
 use codepuppy_storage::resolve_data_layout;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
 
-use crate::application::DesktopHost;
+use crate::application::automation_wakes::ScheduledWakes;
 use crate::application::notices::Notices;
+use crate::application::{DesktopHost, Woken};
 use crate::composition::chats::ChatsOfThisStart;
 use crate::composition::engine::{EngineActivatorPort, EngineStart};
 use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_left_behind};
@@ -79,6 +81,9 @@ const DEEP_LINK_SCHEME: &str = "codepuppy:";
 /// to quit.
 const HANDED_OVER_WITHIN: Duration = Duration::from_secs(15);
 
+/// How long a process without a window has to end once everything that was due has.
+const WOKEN_ENDS_WITHIN: Duration = Duration::from_secs(10);
+
 /// How the process runs its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -86,6 +91,9 @@ pub enum LaunchMode {
     Window,
     /// One headless frame, then exit; no operating-system window is created.
     HeadlessSmoke,
+    /// Something is due and the system started the program for that: it is done by the process that runs
+    /// already, or here without a window.
+    Wake,
     /// The engine of this installation is started, asked for its version and ended, then exit; no
     /// window, account or model is involved.
     EngineSmoke,
@@ -105,6 +113,8 @@ pub enum LaunchError {
     EngineSilent,
     #[error("the engine of this installation was not confirmed gone")]
     EngineLeft,
+    #[error("the program did not start again beside the job of the system: {0}")]
+    Wake(io::Error),
     #[error("{0}")]
     Arguments(#[from] ArgumentError),
     /// The directory cannot be told from another, so nobody knows whether another process runs on it.
@@ -186,8 +196,8 @@ impl PathFlag {
 }
 
 /// Parses the arguments after the program name: `--headless-smoke`, `--engine-smoke`,
-/// `--data-root <path>` (or `--data-root=<path>`), `--workspace <path>` (or `--workspace=<path>`) and
-/// `codepuppy://` links.
+/// `--data-root <path>` (or `--data-root=<path>`), `--workspace <path>` (or `--workspace=<path>`), the
+/// [`WAKE_LINK`] of the system's jobs and `codepuppy://` links.
 /// Anything else is refused rather than guessed. A link is collected as given; the host's link
 /// parser decides whether it is valid.
 pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<LaunchOptions, ArgumentError> {
@@ -206,6 +216,10 @@ pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<La
             }
             "--data-root" => (PathFlag::DataRoot, arguments.next().ok_or(ArgumentError::DataRootMissing)?),
             "--workspace" => (PathFlag::Workspace, arguments.next().ok_or(ArgumentError::WorkspaceMissing)?),
+            WAKE_LINK => {
+                options.mode = LaunchMode::Wake;
+                continue;
+            }
             link if is_deep_link(link) => {
                 options.deep_links.push(argument);
                 continue;
@@ -258,6 +272,9 @@ impl From<HandedLaunch> for LaterLaunch {
 
 /// What `options` ask of the process that runs already.
 fn handed_launch(options: &LaunchOptions) -> HandedLaunch {
+    if options.mode == LaunchMode::Wake {
+        return wake_launch();
+    }
     let workspace = options.workspace.as_deref().map(|path| path.to_string_lossy().into_owned());
     HandedLaunch { workspace, deep_links: options.deep_links.clone() }
 }
@@ -367,8 +384,13 @@ pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> R
     let mut seams = HostSeams::system(&layout, engine, |_| None)?;
     seams.user_files.default_folder = user_folder(process_variable);
     let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance)?;
-    let host = composed.desktop_host(launch_config(workspace)?);
-    if own_executable().and_then(|program| installed_program(program, &layout)).is_some() {
+    let languages = codepuppy_ui::host::system_languages();
+    let locale = Locale::of_system(languages.iter().map(String::as_str));
+    let host = composed.desktop_host(HostConfig { locale, ..launch_config(workspace)? });
+    if let Some(program) = own_executable().and_then(|program| installed_program(program, &layout)) {
+        if let Some(wakes) = ScheduledWakes::installed(&layout, program) {
+            host.wake_by(wakes);
+        }
         if let Some(notices) = Notices::installed(&layout) {
             host.notify_by(notices);
         }
@@ -376,8 +398,17 @@ pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> R
         if let Some(player) = folder.and_then(SoundPlayer::of_this_system) {
             host.connect_sounds(Arc::new(player));
         }
+        host.start_at_login_by(Arc::new(codepuppy_ui::system::SystemLoginItem));
     }
     Ok(host)
+}
+
+/// Keeps the place of `instance` until this process has ended. Quitting leaves behind what does not end in
+/// time, and that may still write.
+fn stay(instance: &RunningInstance) -> RootOwnership {
+    let ownership = instance.ownership().clone();
+    std::mem::forget(ownership.clone());
+    ownership
 }
 
 /// Where the user works while they have no project: `code-puppy` in their home folder, unless a variable
@@ -394,30 +425,77 @@ pub(crate) fn application(
     later: &[String],
     instance: RunningInstance,
 ) -> Result<App<WindowShell>, LaunchError> {
-    // Quitting leaves behind what does not end in time, and that may still write. The place is free when
-    // this process has ended, not before.
-    let ownership = instance.ownership().clone();
-    std::mem::forget(ownership.clone());
+    let ownership = stay(&instance);
     let host = production_host(options.workspace.as_deref(), instance)?;
     log_panics(&host.runtime_diagnostics());
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
+    Ok(window_of(&host, ownership))
+}
+
+/// The application of the first window of `host`.
+fn window_of(host: &DesktopHost, ownership: RootOwnership) -> App<WindowShell> {
     let mut window = host.open_window(FIRST_PAGE);
     // Nobody waits for it: a start of an engine tries again.
     window.once_drawn(move || {
         end_engines_left_behind(&ownership);
     });
-    Ok(window.app(WINDOW_TITLE))
+    window.app(WINDOW_TITLE)
+}
+
+/// Does what is due, for a process the system started for that: it goes to the process that has the data root
+/// of `options`, or this process becomes that one, without a window, as the host `compose` makes. Returns that
+/// host when the user started the application meanwhile, which then opens its window here: there is never a
+/// second one. Chats that are the user's to decide on are left as they are; what is due is made up for once the
+/// application was opened on them.
+pub fn wake(
+    options: &LaunchOptions,
+    compose: impl FnOnce(RunningInstance) -> Result<DesktopHost, LaunchError>,
+) -> Result<Option<DesktopHost>, LaunchError> {
+    if step_out_of_job().map_err(LaunchError::Wake)? {
+        return Ok(None);
+    }
+    let instance = match claim_data_root(options)? {
+        InstanceClaim::First(instance) => instance,
+        InstanceClaim::HandedOver => return Ok(None),
+        // It hangs. What is due is made up for by whoever comes next.
+        InstanceClaim::Unanswered(_) => return Err(LaunchError::DataRootInUse),
+    };
+    let (_, trouble) = chats_found(&claimed_layout(instance.ownership())?, &instance)?;
+    if trouble.is_some() {
+        return Ok(None);
+    }
+    let host = compose(instance)?;
+    match host.run_woken() {
+        Woken::WindowAsked => Ok(Some(host)),
+        Woken::Done => {
+            host.shutdown(WOKEN_ENDS_WITHIN);
+            Ok(None)
+        }
+    }
 }
 
 /// What a start opens first: the application, or the window that says why that cannot be opened yet or at all.
 pub type FirstWindow = Result<App<WindowShell>, Box<RecoveryWindow>>;
 
-/// The first window of this process as the one of its data root. Chats that are damaged or that a newer application
-/// wrote are the user's to decide on before anything opens them, and a start that fails says why.
+/// The chats a start of `instance` finds below `layout`. Those that are damaged or that a newer application wrote are
+/// the user's to decide on before anything opens them: that is their trouble, which the log names.
+fn chats_found(
+    layout: &DataRootLayout,
+    instance: &RunningInstance,
+) -> Result<(ChatsOfThisStart, Option<Trouble>), CompositionError> {
+    let chats = ChatsOfThisStart::new(layout, &EngineStorageRoots::IsolatedUnderDataRoot, instance.ownership())?;
+    let trouble = Trouble::of(chats.standing(), chats.newest_backup().is_some());
+    if let Some(trouble) = &trouble {
+        log_failed_start(layout, &format!("the application asks before it opens the chats: {trouble:?}"));
+    }
+    Ok((chats, trouble))
+}
+
+/// The first window of this process as the one of its data root. The user decides on chats that are in trouble before
+/// anything opens them, and a start that fails says why.
 pub fn first_window(options: &LaunchOptions, later: &[String], instance: RunningInstance) -> FirstWindow {
-    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let layout = claimed_layout(instance.ownership());
     let failed = |error: &LaunchError| {
         if let Ok(layout) = &layout {
@@ -425,25 +503,22 @@ pub fn first_window(options: &LaunchOptions, later: &[String], instance: Running
         }
         Box::new(RecoveryWindow::not_opened(error))
     };
-    let found = layout.clone().and_then(|layout| ChatsOfThisStart::new(&layout, &roots, instance.ownership()));
-    let chats = match found {
-        Ok(chats) => Arc::new(chats),
+    let (chats, trouble) = match layout.clone().and_then(|layout| chats_found(&layout, &instance)) {
+        Ok(found) => found,
         Err(error) => return Err(failed(&error.into())),
     };
-    if let Some(trouble) = Trouble::of(chats.standing(), chats.newest_backup().is_some()) {
-        if let Ok(layout) = &layout {
-            log_failed_start(layout, &format!("the application asks before it opens the chats: {trouble:?}"));
-        }
+    if let Some(trouble) = trouble {
         let (options, later) = (options.clone(), later.to_vec());
         let opens = move || application(&options, &later, instance);
-        return Err(Box::new(RecoveryWindow::of_chats(trouble, chats, Box::new(opens))));
+        return Err(Box::new(RecoveryWindow::of_chats(trouble, Arc::new(chats), Box::new(opens))));
     }
     application(options, later, instance).map_err(|error| failed(&error))
 }
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the
 /// data root is never used as a project) and the signed-out facts of the first epoch until the
-/// account domain restores or publishes real ones.
+/// account domain restores or publishes real ones. It speaks Chinese, on whichever computer; a real window has
+/// the language of the system.
 pub fn launch_config(workspace: Option<&Path>) -> Result<HostConfig, LaunchError> {
     let workspace = workspace.map(chosen_folder).transpose()?;
     let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
@@ -603,6 +678,19 @@ pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
                     let launch = handed_launch(options);
                     WaitingWindow::new(data_root, launch, pending, Box::new(opens)).run(WINDOW_TITLE)?;
                 }
+            }
+            Ok(())
+        }
+        LaunchMode::Wake => {
+            let place = OnceCell::new();
+            let compose = |instance: RunningInstance| {
+                place.get_or_init(|| stay(&instance));
+                let host = production_host(options.workspace.as_deref(), instance)?;
+                log_panics(&host.runtime_diagnostics());
+                Ok(host)
+            };
+            if let (Some(host), Some(ownership)) = (wake(options, compose)?, place.into_inner()) {
+                window_of(&host, ownership).run();
             }
             Ok(())
         }

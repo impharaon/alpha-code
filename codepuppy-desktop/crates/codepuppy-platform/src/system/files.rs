@@ -5,7 +5,7 @@
 //! A file of a workspace goes through the guard of the released client: anybody may have written it.
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf, absolute};
 use std::process::{Child, Command, Stdio};
@@ -13,6 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::SystemFailure;
+use super::editors::{InstalledEditor, installed};
 use super::new_file::{put_in_place, put_where_free};
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target};
@@ -31,11 +32,11 @@ pub enum Handed<'a> {
     Own(&'a Path),
 }
 
-/// Where the user wants a copy, as it was there when they chose.
+/// Where the user wants a file, as it was there when they chose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyPlace {
     path: PathBuf,
-    /// Something was there, and the dialog of the system has asked whether the copy may replace it.
+    /// Something was there, and the dialog of the system has asked whether it may be replaced.
     was_taken: bool,
 }
 
@@ -69,6 +70,8 @@ pub trait SystemFilesPort: Send + Sync {
     /// Copies the file `from` to `to`, in the place of what was there. `Taken`: something came there since the
     /// user chose, and stays.
     fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure>;
+    /// The editors [`Self::open`] can name, in the order they are offered in.
+    fn editors(&self) -> Vec<InstalledEditor>;
 }
 
 impl Handed<'_> {
@@ -190,17 +193,18 @@ impl SystemFilesPort for SystemFiles {
     fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
         Ok(copy_to(&from.path()?, to)?)
     }
+
+    fn editors(&self) -> Vec<InstalledEditor> {
+        installed()
+    }
 }
 
-/// Writes `text` to `to`, in the place of what is there: the dialog of the system has asked. Used on a lane.
-pub fn save_text(text: &str, to: &Path) -> Result<(), SystemFailure> {
-    let there = fs::canonicalize(to).ok();
-    let to = there.as_deref().unwrap_or(to);
-    match put_in_place(to, |_, mut file| file.write_all(text.as_bytes())) {
-        // The user chose this one place, and beside it the system may let us write nothing.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(fs::write(to, text)?),
-        written => Ok(written?),
-    }
+/// Writes `text` to `to` under the same terms as [`SystemFilesPort::save_copy`]. Used on a lane.
+pub fn save_text(text: &str, to: &CopyPlace) -> Result<(), SystemFailure> {
+    Ok(put_at(to, |_, mut file| {
+        file.set_len(0)?;
+        file.write_all(text.as_bytes())
+    })?)
 }
 
 /// Makes the folder at `path`, with those above it. One that is there stays as it is; anything else in its
@@ -209,40 +213,47 @@ pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
     Ok(fs::create_dir_all(path)?)
 }
 
-/// Beside `to` first, so that what is there stays until the copy is whole. A link in that place stays one:
-/// what it leads to is replaced.
 pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> io::Result<()> {
     let source = fs::canonicalize(from)?;
+    if to.was_taken && fs::canonicalize(&to.path).is_ok_and(|there| there == source) {
+        return Ok(());
+    }
+    put_at(to, |path, _| fs::copy(&source, path).map(drop))
+}
+
+/// Has `write` fill the file at `to`: beside it first, so that what is there stays until the new one is whole.
+/// A link in that place stays one: what it leads to is replaced.
+fn put_at(to: &CopyPlace, write: impl Fn(&Path, File) -> io::Result<()>) -> io::Result<()> {
     let CopyPlace { path: to, was_taken } = to;
     if !was_taken {
-        return match put_where_free(to, |beside, _| fs::copy(&source, beside).map(drop)) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => copy_straight_to(&source, to, false),
-            copied => copied,
+        return match put_where_free(to, &write) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => put_straight_to(to, false, write),
+            written => written,
         };
     }
     let there = fs::canonicalize(to).ok();
-    if there.as_ref() == Some(&source) {
-        return Ok(());
-    }
     let to = there.as_deref().unwrap_or(to);
-    match put_in_place(to, |beside, _| fs::copy(&source, beside).map(drop)) {
+    match put_in_place(to, &write) {
         // The user chose this one place, and beside it the system may let us write nothing.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => copy_straight_to(&source, to, true),
-        copied => copied,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => put_straight_to(to, true, write),
+        written => written,
     }
 }
 
-/// What was begun in an empty place and could not be finished is taken away again.
-fn copy_straight_to(source: &Path, to: &Path, replaces: bool) -> io::Result<()> {
-    let is_new = match OpenOptions::new().write(true).create_new(true).open(to) {
-        Err(error) if replaces && error.kind() == io::ErrorKind::AlreadyExists => false,
-        opened => opened.map(|_| true)?,
+/// `write` gets what is there as it is. What was begun in an empty place and could not be finished is taken away
+/// again.
+fn put_straight_to(to: &Path, replaces: bool, write: impl Fn(&Path, File) -> io::Result<()>) -> io::Result<()> {
+    let (file, is_new) = match OpenOptions::new().write(true).create_new(true).open(to) {
+        Err(error) if replaces && error.kind() == io::ErrorKind::AlreadyExists => {
+            (OpenOptions::new().write(true).open(to)?, false)
+        }
+        opened => (opened?, true),
     };
-    let copied = fs::copy(source, to).map(drop);
-    if copied.is_err() && is_new {
+    let written = write(to, file);
+    if written.is_err() && is_new {
         fs::remove_file(to).ok();
     }
-    copied
+    written
 }
 
 #[cfg(test)]
@@ -308,29 +319,41 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
-    /// Two copies to one place that is still empty: the one that fails takes nothing away but what it began.
-    #[cfg(unix)]
     #[test]
     fn words_are_written_where_the_user_chose_and_a_refusal_leaves_what_there_was() {
         let folder = folder("words");
         let to = folder.join("账单.csv");
         fs::write(&to, "older and longer").unwrap();
-        save_text("时间,内容", &to).unwrap();
+        save_text("时间,内容", &now(&to)).unwrap();
         assert_eq!(fs::read_to_string(&to).unwrap(), "时间,内容");
-        assert_eq!(save_text("new", &folder.join("missing/words.csv")), Err(SystemFailure::Gone));
+        assert_eq!(save_text("new", &now(&folder.join("missing/words.csv"))), Err(SystemFailure::Gone));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&to, fs::Permissions::from_mode(0o400)).unwrap();
             fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
-            let refused = save_text("newer", &to);
+            let refused = save_text("newer", &now(&to));
             fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(refused, Err(SystemFailure::NotPermitted));
+            // A file of a folder that takes no other one: nothing of the longer words is left after the new ones.
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&to, "older and longer").unwrap();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+            let written = save_text("时间,内容", &now(&to));
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(written, Ok(()));
         }
         assert_eq!(fs::read_to_string(&to).unwrap(), "时间,内容");
+        // Something came to a free place after the user had chosen it.
+        let free = now(&folder.join("free.csv"));
+        fs::write(folder.join("free.csv"), "theirs").unwrap();
+        assert_eq!(save_text("ours", &free), Err(SystemFailure::Taken));
+        assert_eq!(fs::read_to_string(folder.join("free.csv")).unwrap(), "theirs");
         fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// Two copies to one place that is still empty: the one that fails takes nothing away but what it began.
+    #[cfg(unix)]
     #[test]
     fn a_copy_that_fails_leaves_what_another_one_wrote_meanwhile() {
         let folder = folder("two");

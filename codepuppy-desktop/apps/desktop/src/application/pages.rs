@@ -2,13 +2,15 @@
 //! what a place shows now and [`DesktopHost::take`] where a press on it goes; the window frame draws every
 //! place that has something and needs no change for it (`apps/desktop/README.md`).
 
-use super::*;
+use codepuppy_ui::components::Stack;
 use feature_conversation::SubmissionState;
 
+use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
+use crate::bindings::problems as problems_binding;
 use crate::bindings::updates::{self as updates_binding, UpdatePress};
 use crate::bindings::{about as about_binding, broken, gone};
-use crate::windows::PresentedWorkspace;
+use crate::windows::{PresentedPage, PresentedWorkspace};
 
 /// A place of the window frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -59,14 +61,16 @@ pub(super) struct Drawing<'a> {
     pub(super) page: Option<&'a PresentedPage>,
     /// Where the sidebar leads.
     pub(super) sidebar: &'a Sidebar,
+    /// What does not work.
+    pub(super) problems: &'a [ProblemView],
 }
 
 impl HostCore {
     /// What `place` shows under `settings`; `None` leaves it out of the window.
     pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {
-            Place::Page => self.draw_page(drawing.state.summary.surface, drawing, settings),
-            Place::Rail => self.draw_page(Surface::Workspace, drawing, settings),
+            Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
+            Place::Rail => self.draw_page(Surface::Workspace, drawing),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Account => Some(feature_account::menu::view(&self.account_menu(drawing.state, settings))),
             Place::Notices => {
@@ -95,25 +99,38 @@ impl HostCore {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
                 let (updates, listens) = (self.system.updates().state(), drawing.state.parts.system().listens());
                 let news = || Some(updates_binding::news(self.system.news().offered()?, &catalog));
-                updates_binding::update(updates, listens, &catalog).or_else(news)
+                let update = updates_binding::update(updates, listens, &catalog).or_else(news);
+                let problems = problems_binding::title_bar(drawing.problems, &catalog);
+                // The problems keep a little away from what comes after them, and so does the list that hangs there.
+                let end = if problems.is_some() { 4 } else { 0 };
+                let tools: Vec<Node> = update.into_iter().chain(problems).collect();
+                let row = Stack::row("app/tools").gap(8).one_line().padding([0, end, 0, 0]);
+                (!tools.is_empty()).then(|| row.children(tools).into())
             }
         }
     }
 
     /// The page `surface`.
-    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
+    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
         let Drawing { window, state, page, .. } = *drawing;
         Some(match surface {
             Surface::Conversation if state.misses_chat() => gone::view(),
             Surface::Conversation => {
-                let props = self.conversation_props(window, state, settings);
+                let props = self.conversation_props(window, state);
                 let is_home = props.session.is_none()
                     && props.total_rows == 0
                     && matches!(props.submission, SubmissionState::Idle | SubmissionState::Refused);
                 let page = feature_conversation::view(&props);
-                if is_home { status_binding::greeted(page) } else { page }
+                if !is_home {
+                    return Some(page);
+                }
+                let page = status_binding::greeted(page);
+                if self.is_configuration_broken() { status_binding::unconfigured(page) } else { page }
             }
-            Surface::Models => feature_models::view(page?.models()?),
+            Surface::Models => match page? {
+                PresentedPage::Providers(props) => feature_models::providers::view(props),
+                page => feature_models::view(page.models()?),
+            },
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(page?.customization()?),
             Surface::Automations => feature_automation::view(page?.automations()?),
@@ -162,8 +179,8 @@ impl DesktopHost {
             UiIntent::Placed { region: feature_workspace::TURN_KEY, width, .. } => {
                 return self.place_changes(window, width);
             }
-            UiIntent::Placed { x, y, width, height, .. } => {
-                if place == Place::Rail {
+            UiIntent::Placed { region, x, y, width, height } => {
+                if place == Place::Rail && region == feature_workspace::PREVIEW_SURFACE_KEY {
                     self.place_preview(window, NativeBounds { x, y, width, height });
                 }
                 return;
@@ -177,13 +194,17 @@ impl DesktopHost {
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
             Place::Account => self.account_menu_intent(window, intent),
-            Place::Tools => self.update_intent(window, intent),
+            Place::Tools => match problems_binding::press(intent) {
+                Some(index) => self.solve_listed(window, index),
+                None => self.update_intent(window, intent),
+            },
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog if about_binding::leaves(intent) => self.core.borrow_mut().show_about(window, false),
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
-                Some(DialogPress::Clear(level)) => self.core.borrow_mut().clear_as_asked(window, level),
+                Some(DialogPress::AskToClear(level)) => self.core.borrow_mut().ask_to_clear(window, level),
+                Some(DialogPress::Clear(level)) => self.clear_as_asked(window, level),
                 Some(DialogPress::ClearNothing) => self.core.borrow_mut().clear_nothing(window),
                 None => Ok(()),
             },
@@ -210,6 +231,9 @@ impl DesktopHost {
     /// Takes a press on the page `surface`.
     fn take_on_page(&self, window: WindowId, surface: Surface, intent: UiIntent) -> Result<(), HostError> {
         match surface {
+            Surface::Conversation if intent == UiIntent::Command(status_binding::OPEN_CONFIGURATION) => {
+                self.core.borrow_mut().open_configuration(window)
+            }
             Surface::Conversation if gone::is_of(&intent) => self.gone_intent(window, intent),
             Surface::Conversation => self.conversation_intent(window, intent),
             Surface::Models => self.models_intent(window, intent),

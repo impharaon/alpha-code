@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::admission::InstallRefusal;
 use crate::decoder::integer;
 use crate::definition::PackageDefinition;
+use crate::facts::PackageFacts;
 use crate::package_validator::{KERNEL_REVISION, package_id_form};
 
 const CATALOG_SCHEMA: &str = "codepuppy.plugin-catalog.v2";
@@ -46,6 +47,8 @@ pub struct CatalogPackage {
     pub definition: PackageDefinition,
     /// `None` for a package without files to fetch.
     pub payload: Option<PayloadRef>,
+    /// What its definition tells of it and its parts.
+    pub facts: PackageFacts,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,7 +145,7 @@ fn package(envelope: EnvelopeWire, needed: u64) -> Result<CatalogPackage, Instal
         }),
         _ => return Err(unreadable("payload")),
     };
-    Ok(CatalogPackage { definition, payload })
+    Ok(CatalogPackage { definition, payload, facts: PackageFacts::of(&envelope.manifest) })
 }
 
 #[cfg(test)]

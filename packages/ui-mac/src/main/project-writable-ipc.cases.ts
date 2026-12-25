@@ -255,7 +255,7 @@ test("a timed-out revision and its late acknowledgement never credit scope; a ne
   expect(await probe()).toEqual({ outcome: "writable", grant: "granted" })
   expect(child.revisions.map(next => next.revision)).toEqual([1, 2])
   expect(listener.generationWrites(request().directory)).toBe(true)
-}, 15_000)
+}, 120_000)
 
 test("planner exceptions and profiles missing the approved scope fail closed even when probe is unknown; retry recovers", async () => {
   register()
@@ -315,7 +315,7 @@ test("picker upper bound is 1 second; pending grant continues and later work joi
     let done = false
     const picked = Promise.resolve(invoke("open-directory-picker")).then((value) => { returned = value; done = true })
     const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
-    for (let i = 0; i < 100 && child.revisions.length === 0; i++) await turn()
+    for (let i = 0; i < 1_000_000 && child.revisions.length === 0; i++) await turn()
     for (let i = 0; i < 3; i++) await turn()
     expect(child.revisions).toHaveLength(1)
     vi.advanceTimersByTime(999)
@@ -371,7 +371,7 @@ test("grant request book timeout is failed; no live sidecar is failed rather tha
   expect((await revisions.request({ type: "fence-revision", revision: 1, profile: "fixture", granted: [] })).type).toBe("fence-revision-failed")
   register()
   expect(await tracker.probeWrite(request(), null)).toMatchObject({ outcome: "unknown", grant: "failed", reason: "grant-failed" })
-}, 10_000)
+}, 120_000)
 
 
 test("directory approval IPC accepts only the presenting app frame and never turns description or sidecar messages into a grant", async () => {

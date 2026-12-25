@@ -33,9 +33,9 @@ use codepuppy_contracts::entities::{InstallScope, SessionId};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{CloudCallReply, CloudCallTool};
-use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::host::{A11yRole, Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key, list_item_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{ATTACH, ATTACHMENT_INPUT, COMPOSER};
 use packages::{pid, repo};
@@ -78,8 +78,8 @@ fn project(world: &World) {
 fn a_setting_outlives_the_first_start(world: &World) {
     let host = world.compose().desktop_host(world.config(None));
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-appearance");
-    assert_text_fields(&rt, "settings/font-size");
+    let size = a11y_node(&rt, "settings/font-size").unwrap();
+    assert_eq!((size.role(), size.numeric_value()), (A11yRole::SpinButton, Some(14.0)));
     type_font_size(&mut rt, 17);
     refresh(&mut rt);
     assert_eq!(host.presented(id_of(&rt)).unwrap().font_size, 17);
@@ -122,19 +122,18 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     let pages = a11y_node(rt, "workspace/preview-pages").unwrap();
     assert!(pages.value().is_some_and(|text| text.contains("First bold & plain text")), "{pages:?}");
     rail::enter(rt, "chart.png");
-    until(rt, "the picture", |rt| node(rt, "workspace/preview-image").is_some());
-    let facts = text_of(rt, "workspace/preview-image").unwrap();
+    until(rt, "the picture", |rt| node(rt, feature_workspace::PICTURE_KEY).is_some());
+    let facts = label_of(rt, feature_workspace::PICTURE_KEY).unwrap();
     assert!(facts.starts_with("image/png · 48 × 32 · "), "{facts}");
 
     rail::enter(rt, "long");
     let more = format!("… +{}", FILES - BATCH);
     rail::finds(rt, &more);
     let last = format!("f{:04}.txt", FILES - 1);
-    assert_eq!(offers(rt, "workspace/file", &last), None, "not all of them are listed");
+    assert!(!rail::lists(rt, &last), "not all of them are listed");
     // That row is far below the window; the keyboard gets there from the end of the list.
-    let row = offers(rt, "workspace/file", &more).unwrap();
-    let first = offers(rt, "workspace/file", "f0000.txt").unwrap();
-    tab_to(rt, &first);
+    let row = rail::file(&more);
+    tab_to(rt, &rail::file("f0000.txt"));
     key(rt, Key::End, Mods::NONE);
     for _ in 0..10 {
         if focused(rt).as_ref() == Some(&row) {
@@ -144,7 +143,7 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     }
     assert_eq!(focused(rt), Some(row));
     key(rt, Key::Enter, Mods::NONE);
-    until(rt, "the other files", |rt| offers(rt, "workspace/file", &last).is_some());
+    until(rt, "the other files", |rt| rail::lists(rt, &last));
     // The way back stands above the list, which is scrolled to its end.
     tab_to(rt, &list_item_key(feature_workspace::WAY_KEY, 0));
     key(rt, Key::Enter, Mods::NONE);
@@ -269,39 +268,38 @@ fn a_chat_about_a_clip_that_may_use_the_computer(world: &World, rt: &mut Runtime
 /// A package of the catalog, whose connector is really disconnected when nobody uses it and connected
 /// again by the next use.
 fn a_connector_is_let_go_and_comes_back(world: &World, rt: &mut Runtime<WindowShell>) {
-    go(rt, Surface::Customization);
-    press(rt, "customization/tab-connectors");
     world.platform.state().offline = true;
-    press(rt, "customization/refresh");
-    assert!(alert(rt), "no catalog could be had");
+    go(rt, Surface::Customization);
+    show_catalog(rt);
+    let install = install_key(rt, "Audio and video");
+    press(rt, &install);
+    assert!(alert(rt), "no package could be had");
     world.platform.state().offline = false;
-    press(rt, "customization/refresh");
-    assert!(!alert(rt));
     install_offered(rt, "Audio and video", &pid("package:video"));
+    assert!(!alert(rt));
     world.engine.offers_local("codepuppy-video");
     let asked = |what: &str| world.engine.asked(&format!("POST /api/experimental/mcp/codepuppy-video/{what}"));
-    let healthy = Some(Message::CustomizationConnectorHealthy.key());
-    press(rt, "customization/detail-test");
-    assert_eq!((says(rt, "customization/notice"), asked("connect"), asked("disconnect")), (healthy, 1, 0));
+    let healthy = Some(Message::CustomizationConnectorHealthy.key().to_owned());
+    choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    assert_eq!((page_says(rt), asked("connect"), asked("disconnect")), (healthy.clone(), 1, 0));
     world.clock.advance_millis(300_000);
     until(rt, "the end of the idle connector", |_| {
         world.clock.advance_millis(1_000);
         asked("disconnect") == 1
     });
     assert_eq!(world.engine.state().connectors["codepuppy-video"], "disabled");
-    press(rt, "customization/detail-test");
-    assert_eq!((says(rt, "customization/notice"), asked("connect")), (healthy, 2));
+    choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    assert_eq!((page_says(rt), asked("connect")), (healthy, 2));
 }
 
 /// The first task, written on the page itself.
 fn a_first_task_is_made_on_its_page(rt: &mut Runtime<WindowShell>) {
     go(rt, Surface::Automations);
-    assert_text_fields(rt, "automation/new-instructions");
-    compose(rt, "automation/new-instructions", "xun jian xiang mu", "巡检项目");
-    press(rt, "automation/new-schedule-choice#0");
+    assert_text_fields(rt, "automation/sentence");
+    compose(rt, "automation/sentence", "mei xiao shi xun jian xiang mu", "每小时巡检项目");
     press(rt, "automation/new-create");
-    until(rt, "the task", |rt| offers(rt, "automation/task", "巡检项目").is_some());
-    assert_eq!(value(rt, "automation/new-instructions"), "", "what was typed became the task");
+    until(rt, "the task", |rt| automation_row(rt, "巡检项目").is_some());
+    assert!(element(rt, "automation/sentence").is_none(), "what was typed became the task");
     assert_eq!(host_of(rt).window(id_of(rt)).unwrap().surface, Surface::Automations, "the page was never left");
 }
 
@@ -334,12 +332,12 @@ fn the_task_runs_and_shows_its_report(world: &World, host: &DesktopHost, rt: &mu
     world.engine.end_turn(session);
     keep_going(world, host, "the end of the run", |host| has_ended(host, 0));
     go(rt, Surface::Automations);
-    choose(rt, "automation/task", "巡检项目");
-    assert_eq!(badge(rt, "automation/last-run"), Some(Message::AutomationRunSucceeded.key()));
-    press(rt, "automation/view-report");
-    until(rt, "the report", |rt| node(rt, "workspace/preview-text").is_some());
+    show_automation(rt, "巡检项目");
+    assert_eq!(text_of(rt, "automation/run-0-status"), Some(said(rt, Message::AutomationRunSucceeded)));
+    press(rt, "automation/result#0");
+    until(rt, "the report", |rt| rail::reads(rt).is_some());
     assert!(host.shows(id_of(rt), Surface::Workspace), "the window goes where the report is");
-    assert_eq!(value(rt, "workspace/preview-text"), "一切正常");
+    assert_eq!(rail::reads(rt).as_deref(), Some("一切正常"));
     assert_eq!((world.engine.prompts_of("巡检项目"), runs_of(host).len()), (1, 1), "nothing ran twice");
 }
 
@@ -359,10 +357,7 @@ fn a_clear_waits_for_the_cloud_and_leaves_a_first_start(
         let review = r#"{"kind":"code-review"}"#;
         let late = scope.spawn(move || cloud_tool(&answers, epoch, session, CloudCallTool::CloudDispatch, review));
         held.wait_entered(1);
-        go(rt, Surface::Settings);
-        press(rt, "settings/tab-general");
-        press_only(rt, "settings/clear-data");
-        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        ask_to_clear(rt, ClearLevel::Data);
         press_only(rt, "app/clear-dialog:confirm");
         // The answer is all it can wait for once the last engine has ended.
         until(rt, "the end of the engines", |_| world.engine.state().open.is_empty());

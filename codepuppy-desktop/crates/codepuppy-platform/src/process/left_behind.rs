@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{REAP_TIMEOUT, SIGNAL_TIMEOUT, TreeSignal, signal_group, signal_tool, signal_windows_tree};
+use super::{REAP_TIMEOUT, SIGNAL_TIMEOUT, TreeSignal, group_is_left, signal_group, signal_windows_tree};
 use crate::subprocess::{RunOutput, ToolRun, run, windows_system_tool};
 
 /// Between two looks whether they have gone.
@@ -46,8 +46,7 @@ impl StartedProcess {
 
     /// Whether there is no process group of this id.
     fn leads_nothing(&self) -> bool {
-        let args = ["-0", "--", &format!("-{}", self.pid)].map(OsString::from).to_vec();
-        signal_tool(Path::new("/bin/kill"), args, SIGNAL_TIMEOUT).is_some_and(|code| code != 0)
+        !group_is_left(self.pid, SIGNAL_TIMEOUT)
     }
 
     fn signal(&self, force: bool) -> TreeSignal {

@@ -102,6 +102,10 @@ name = "data_clear"
 path = "../../tests/scenarios/data_clear.rs"
 
 [[test]]
+name = "settings_rows"
+path = "../../tests/scenarios/settings_rows.rs"
+
+[[test]]
 name = "failure_reasons"
 path = "../../tests/scenarios/failure_reasons.rs"
 
@@ -140,6 +144,10 @@ path = "../../tests/scenarios/recovery_window.rs"
 [[test]]
 name = "wallet_window"
 path = "../../tests/scenarios/wallet_window.rs"
+
+[[test]]
+name = "own_providers"
+path = "../../tests/scenarios/own_providers.rs"
 
 [[test]]
 name = "model_choice"
@@ -251,6 +259,10 @@ name = "engine_connectors"
 path = "../../tests/integration/engine_connectors.rs"
 
 [[test]]
+name = "cloud_schedules"
+path = "../../tests/scenarios/cloud_schedules.rs"
+
+[[test]]
 name = "hc05_full_journey"
 path = "../../tests/scenarios/hc05_full_journey.rs"
 
@@ -264,3 +276,7 @@ path = "../../tests/scenarios/candidate_core_journey.rs"
 [[test]]
 name = "candidate_runtime_benchmarks"
 path = "../../tests/scenarios/candidate_runtime_benchmarks.rs"
+
+[[test]]
+name = "packaged_services"
+path = "../../tests/scenarios/packaged_services.rs"

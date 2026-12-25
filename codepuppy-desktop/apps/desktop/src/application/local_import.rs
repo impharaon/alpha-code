@@ -7,7 +7,7 @@ use codepuppy_engine::jsonc::parse_jsonc;
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_extensions::conversion::local::{LocalFile, LocalFileRefusal, convert};
 use codepuppy_platform::directory_identity;
-use codepuppy_platform::filesystem::{read_folder, read_named_file};
+use codepuppy_platform::filesystem::{FolderFiles, read_folder, read_named_file};
 
 use super::extensions_host::CustomizationError;
 
@@ -26,7 +26,9 @@ pub(super) fn read_import(path: &Path) -> Result<ConvertedPlugin, CustomizationE
     let is = |ending: &str| real.extension().is_some_and(|own| own.eq_ignore_ascii_case(ending));
     let file = if real.file_name().is_some_and(|name| name == SKILL) {
         let folder = real.parent().unwrap_or(&real);
-        LocalFile::Skill(read_folder(folder, SKILL_ENTRIES, SKILL_CAP).map_err(CustomizationError::ImportUnread)?)
+        let FolderFiles { files, programs } =
+            read_folder(folder, SKILL_ENTRIES, SKILL_CAP).map_err(CustomizationError::ImportUnread)?;
+        LocalFile::Skill { files, programs }
     } else if is("md") {
         LocalFile::Agent(content)
     } else {

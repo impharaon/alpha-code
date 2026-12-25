@@ -24,6 +24,8 @@ pub enum CommandRoute {
     Conversation(ConversationAction),
     Models(ModelsAction),
     Picker(PickerAction),
+    /// Go to the page of the providers with the dialog that adds an endpoint of the user.
+    AddEndpoint,
     Settings(SettingsAction),
     Workspace(WorkspaceAction),
     Customization(CustomizationAction),
@@ -56,7 +58,7 @@ pub enum CommandRoute {
     BackUpChats,
     ExportChats,
     OpenBackups,
-    /// Go to where the user clears what this computer keeps.
+    /// Ask how much of what this computer keeps is to be cleared.
     ClearData,
     /// Read how the application is removed.
     UninstallHelp,
@@ -86,7 +88,7 @@ pub const fn route(command: Command) -> CommandRoute {
         }
         Command::ApprovalDeny => CommandRoute::Conversation(ConversationAction::AnswerApproval(ApprovalAnswer::Deny)),
         Command::AutomationRunNow => CommandRoute::RunSelectedAutomation,
-        Command::ModelsCustomAdd => CommandRoute::Picker(PickerAction::AddCustomProvider),
+        Command::ModelsCustomAdd => CommandRoute::AddEndpoint,
         Command::ThemeToggle => CommandRoute::ToggleTheme,
         Command::ModelPickerToggle => CommandRoute::Models(ModelsAction::TogglePicker),
         Command::ConversationSend => CommandRoute::Models(ModelsAction::Send),

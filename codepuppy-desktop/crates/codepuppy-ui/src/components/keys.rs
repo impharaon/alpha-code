@@ -19,7 +19,7 @@ const MODIFIERS: [(&[&str], &str, &str); 4] = [
 ];
 
 /// Keys whose cap is not their name.
-const NAMED: [(&[&str], &str); 15] = [
+const NAMED: [(&[&str], &str); 16] = [
     (&["enter", "return"], "↵"),
     (&["escape", "esc"], "Esc"),
     (&["backspace"], "⌫"),
@@ -31,6 +31,7 @@ const NAMED: [(&[&str], &str); 15] = [
     (&["arrowright", "right"], "→"),
     (&["space", " "], "Space"),
     (&["comma"], ","),
+    (&["plus"], "+"),
     (&["period"], "."),
     (&["slash"], "/"),
     (&["minus"], "-"),
@@ -271,6 +272,7 @@ mod tests {
         assert_eq!(mac("cmd+comma"), ["⌘", ","]);
         assert_eq!(mac("⌘⇧N"), ["⌘", "⇧", "N"]);
         assert_eq!(mac("Mod++"), ["⌘", "+"]);
+        assert_eq!(mac("mod+plus"), ["⌘", "+"]);
         assert_eq!(mac("Mod+Enter"), ["⌘", "↵"]);
         assert_eq!(mac("Escape"), ["Esc"]);
         assert_eq!(mac("F2"), ["F2"]);

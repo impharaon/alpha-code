@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use codepuppy_account::{EnvironmentTier, GatewayError, ProcessEndpointOverrides};
+use codepuppy_account::{EnvironmentKey, EnvironmentTier, GatewayError, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
 use codepuppy_cloud::CloudTransportPort;
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
@@ -26,6 +26,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::UserProxyDialer;
 use codepuppy_platform::system::SystemFailure;
+use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
 use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, PageEvents, PreviewSurfaces, SurfaceBounds, ViewContainer, WebsiteSession,
@@ -35,12 +36,13 @@ use codepuppy_platform::{
     EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier,
     MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
     PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
-    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, SignInClient, SystemBrowserOpener,
-    SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError,
-    WebSurfaceHandle, own_executable, packaged_resources,
+    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, ServiceProbe, SignInClient,
+    SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier,
+    WebSurfaceError, WebSurfaceHandle, own_executable, packaged_resources,
 };
-use codepuppy_preview::{OfficeFormat, PreviewReadPort, Snapshot};
+use codepuppy_preview::{PageFormat, PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
     CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, relative_path, resolve_data_layout,
 };
@@ -63,13 +65,15 @@ use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
 use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};
-use crate::bindings::account::{AccountGateway, process_endpoints};
+use crate::bindings::account::{AccountGateway, environment_keys, process_endpoints};
 use crate::runtime::RuntimeDiagnostics;
 use crate::runtime::resource_registry::DataRootKey;
 
 /// The engine generation and account epoch a host starts at; a restored sign-in moves the epoch on.
 const FIRST_GENERATION: EngineGeneration = EngineGeneration::new(1);
 const FIRST_EPOCH: AccountEpoch = AccountEpoch::new(1);
+/// The publication of the plugin catalog this version comes with, as `sync-catalog-snapshot.mjs` took it.
+const SHIPPED_CATALOG: &[u8] = include_bytes!("../../assets/catalog.json");
 
 // ── what lies outside ────────────────────────────────────────────────────────────────────────
 
@@ -89,6 +93,8 @@ pub struct HostSeams {
     /// without a network.
     pub egress_listener: Option<Arc<dyn EgressListener>>,
     pub process_endpoints: ProcessEndpointOverrides,
+    /// The names the keys of providers have in the environment, with what this process found there.
+    pub environment_keys: Vec<EnvironmentKey>,
     /// The user's folders and the applications that open their files.
     pub user_files: UserFiles,
     /// The release that runs, and what the application does for itself.
@@ -104,7 +110,8 @@ impl HostSeams {
         engine: Arc<dyn EngineActivatorPort>,
         read_variable: impl Fn(&str) -> Option<String>,
     ) -> Result<HostSeams, CompositionError> {
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn ClockPort> =
+            Arc::new(SystemClock::new().on_a_wall(codepuppy_ui::system::local_offset_seconds));
         let ids: Arc<dyn IdMintPort> = Arc::new(boot_id_mint(clock.as_ref()));
         let resolved = resolve_data_layout(layout)?;
         let sealed_key = resolved.path(LayoutKey::Credentials).to_path_buf();
@@ -125,7 +132,8 @@ impl HostSeams {
             browser: Arc::new(SystemBrowserOpener::default()),
             engine: Some(engine),
             egress_listener: Some(egress),
-            process_endpoints: process_endpoints(read_variable),
+            process_endpoints: process_endpoints(&read_variable),
+            environment_keys: environment_keys(&read_variable),
             user_files: UserFiles { system: Some(Arc::new(SystemFiles::default())), default_folder: None },
             system,
         })
@@ -191,6 +199,11 @@ impl SystemFilesPort for Watched<dyn SystemFilesPort> {
     fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
         self.diagnostics.frame().note_blocking();
         self.seam.save_copy(from, to)
+    }
+
+    fn editors(&self) -> Vec<InstalledEditor> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.editors()
     }
 }
 
@@ -300,6 +313,8 @@ pub struct ProductionPorts {
     pub workspace_fs: Option<Wired<dyn WorkspaceFsPorts>>,
     pub preview_reader: Option<Wired<dyn PreviewReadPort>>,
     pub cloud_transport: Option<Wired<dyn CloudTransportPort>>,
+    /// The large parts the installation of the engine fetches.
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
 }
 
 /// What one capability runs on in Production.
@@ -435,6 +450,7 @@ impl HostEnvironment {
             preview_reader: ports.preview_reader.map(Wired::into_port),
             preview_views: Some(Arc::new(previews)),
             account_link: Some(ports.account_link),
+            runtimes: ports.runtimes,
             diagnostics: ports.diagnostics,
             start: StartOrder::AfterFirstFrame,
         })
@@ -498,8 +514,8 @@ impl PreviewViewsPort for PaneViews {
         self.carrier.backend().serve_documents(source);
     }
 
-    fn laid_out_formats(&self) -> Vec<OfficeFormat> {
-        OfficeFormat::ALL.into_iter().filter(|format| self.carrier.backend().lays_out(*format)).collect()
+    fn laid_out_formats(&self) -> Vec<PageFormat> {
+        PageFormat::all().filter(|format| self.carrier.backend().lays_out(*format)).collect()
     }
 
     fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -523,7 +539,8 @@ impl PreviewViewsPort for PaneViews {
 /// The page that lays out Office documents, which is packaged with the application around `executable`. A
 /// package without it shows their text.
 fn office_page(executable: &Path) -> Option<PathBuf> {
-    let page = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes)).join("office-preview");
+    let runtimes = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes));
+    let page = runtimes.join("engine").join("office-page");
     page.join("host.html").is_file().then_some(page)
 }
 
@@ -776,6 +793,7 @@ pub fn production_ports(
         engine,
         egress_listener,
         process_endpoints,
+        environment_keys,
         user_files,
         system,
     } = seams;
@@ -784,12 +802,13 @@ pub fn production_ports(
     let system = system.watched(&diagnostics);
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
     let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
-    let link = Arc::new(AccountLink::default());
+    let link = Arc::new(AccountLink::with_keys_in(environment_keys));
     let sign_in = Arc::new(SignInEndpoints(Arc::clone(&link)));
     let gateway = PlatformAccountGateway::new(Arc::clone(&http), Arc::clone(&browser), sign_in, sign_in_client());
     let routes = CloudRouteTable::desktop_baseline();
     let uploads = Arc::new(UploadShelf::default());
     let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
+    let services = ServiceProbe::new(Arc::clone(&http));
     let cloud = PlatformCloudTransport::new(Arc::clone(&http), link.clone(), link.clone(), routes, uploads.clone());
     // The one engine there is, for conversations and automation runs alike, leaves through one proxy.
     let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
@@ -831,17 +850,23 @@ pub fn production_ports(
     let web = HostEnvironment::registry()
         .and_then(|registry| Some(registry.entry(EnvironmentTier::Prod).ok()?.direct.web.as_str().to_owned()));
     let wallet = web.as_deref().and_then(|origin| WebOrigin::parse(origin).ok());
+    let preinstalled = engine.as_ref().and_then(|engine| engine.preinstalled_packages());
+    let runtimes = engine.as_ref().and_then(|engine| engine.runtimes());
+    let runtimes =
+        runtimes.map(|seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn RuntimesPort>);
     let connectors = engine.clone().map(|engine| {
         Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), composition.runtime_snapshot.clone()))
     });
     let customization = CustomizationServices {
         http,
         catalog: web.and_then(|origin| {
-            CatalogSource::published(&origin, Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier))))
+            let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier)));
+            Some(CatalogSource::published(&origin, verifier)?.shipping(SHIPPED_CATALOG))
         }),
         authorizer: connectors.clone().map(|connectors| connectors as Arc<dyn ConnectorSignIns>),
         launcher: connectors
             .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
+        preinstalled,
     };
     let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
     let web_views = PlatformWebSurfaceBackend::new(partitions);
@@ -859,11 +884,12 @@ pub fn production_ports(
         diagnostics,
         web_surfaces: Arc::new(web_surfaces),
         browser,
-        catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
+        catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link), services }),
         uploads,
         pty: Arc::new(terminals(
             composition.layout.clone(),
             composition.policy.clone(),
+            composition.projects.clone(),
             Arc::clone(&link),
             Arc::clone(&egress),
         )),
@@ -884,6 +910,7 @@ pub fn production_ports(
         workspace_fs: Some(Wired::<dyn WorkspaceFsPorts>::of(Arc::new(PlatformWorkspaceFs))),
         preview_reader: Some(Wired::<dyn PreviewReadPort>::of(Arc::new(workspace_file_reader()))),
         cloud_transport: Some(Wired::<dyn CloudTransportPort>::of(Arc::new(cloud))),
+        runtimes,
     }
 }
 

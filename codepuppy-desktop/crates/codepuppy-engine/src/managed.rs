@@ -45,6 +45,7 @@ mod environment;
 mod link;
 mod tool_policy;
 
+pub use self::environment::{OutsideVariables, outside_variables};
 pub use self::link::{
     EngineStreamChannel, PendingReply, PublishedUnattended, PushedRevision, RevisionDelivery, SidecarCall,
     SidecarReply, StreamEnded, UnattendedDelivery,

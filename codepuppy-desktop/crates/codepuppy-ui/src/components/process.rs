@@ -216,6 +216,7 @@ pub struct CollapsibleGroup {
     pub detail: Option<ChoiceLabel>,
     pub note: Option<ChoiceLabel>,
     pub is_open_at_first: bool,
+    pub is_section: bool,
     pub places: Places<2>,
 }
 
@@ -224,7 +225,16 @@ impl CollapsibleGroup {
         let key = key.into();
         let places = Places::new(&key);
         let title = title.into();
-        CollapsibleGroup { key, title, icon: None, detail: None, note: None, is_open_at_first: false, places }
+        CollapsibleGroup {
+            key,
+            title,
+            icon: None,
+            detail: None,
+            note: None,
+            is_open_at_first: false,
+            is_section: false,
+            places,
+        }
     }
 
     with! {
@@ -235,6 +245,8 @@ impl CollapsibleGroup {
         fn note(words: impl Into<OptionalLabel>) => note = words.into().0;
         /// Unfolded until the user folds it.
         fn open_at_first() => is_open_at_first = true;
+        /// A part of a page: its head is small and quiet, and what is under it is as wide as the page.
+        fn section() => is_section = true;
     }
     places! {
         /// What is folded.
@@ -278,24 +290,34 @@ impl Part for CollapsibleGroup {
         let detail = self.detail.as_ref().map(|detail| draw.say(detail));
         let lit = |part: El| part.group_color(palette.text_primary.color());
         // With something after it the title is the name of a thing, and stands out.
-        let weight = if detail.is_some() { Weight::Strong } else { Weight::Regular };
+        let (size, weight, ink) = match (self.is_section, detail.is_some()) {
+            (true, _) => (TextSize::Caption, Weight::Medium, palette.text_muted),
+            (false, true) => (TextSize::Label, Weight::Strong, palette.text_secondary),
+            (false, false) => (TextSize::Label, Weight::Regular, palette.text_secondary),
+        };
         let mark = self.icon.map(|name| lit(icon(name, 14.0, palette.text_secondary)));
-        let words = lit(draw.label(title.clone(), TextSize::Label, weight, palette.text_secondary));
+        let words = lit(draw.label(title.clone(), size, weight, palette.text_secondary));
         let rest_of_it = detail.clone().map(|detail| {
-            let line = draw.line(detail.clone(), TextSize::Label, Weight::Regular, palette.text_secondary);
+            let line = draw.line(detail.clone(), size, Weight::Regular, ink);
             lit(line).help_when_truncated(detail)
         });
         let note = self
             .note
             .as_ref()
             .map(|note| draw.label(draw.say(note), TextSize::Label, Weight::Regular, palette.text_muted));
-        let line = row().px(8.0).py(draw.inset(32.0, TextSize::Label));
-        let inside = mark.into_iter().chain([words]).chain(rest_of_it).chain([rest(6.0)]).chain(note);
+        let line = if self.is_section {
+            row().self_start().pr(6.0).py(draw.inset(28.0, size))
+        } else {
+            row().px(8.0).py(draw.inset(32.0, size))
+        };
+        let gap = (!self.is_section).then(|| rest(6.0));
+        let inside = mark.into_iter().chain([words]).chain(rest_of_it).chain(gap).chain(note);
         let inside = inside.chain(draw.nodes(self.places.at(1))).collect();
         let name = detail.map_or_else(|| title.clone(), |detail| format!("{title} {detail}"));
         let line = fold.drawn(draw, line, inside).label(name);
         let body = fold.is_open.then(|| {
-            let body = col().key(fold.body_key()).pt(4.0).pr(8.0).pb(8.0).pl(28.0).gap(8.0);
+            let body = col().key(fold.body_key()).pt(4.0).gap(8.0);
+            let body = if self.is_section { body } else { body.pr(8.0).pb(8.0).pl(28.0) };
             body.children(draw.in_column(self.places.at(0)))
         });
         col().key(&*self.key).radius(radius::MD).child(line).children(body)

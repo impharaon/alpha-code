@@ -88,7 +88,7 @@ use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
-use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
+use feature_settings::FeatureAction as SettingsAction;
 use production::*;
 use serde_json::{Value, json};
 use sockets::*;
@@ -733,14 +733,6 @@ impl Desk {
         assert!(!self.drawn(window, choice), "the selector closes with the choice");
     }
 
-    /// The key of the option of the list `key` that `window` shows as `text`.
-    fn option(&self, window: usize, key: &str, text: &str) -> String {
-        let options = self.windows[window].1.elements().into_iter();
-        let options = options.filter(|info| info.key.as_deref().is_some_and(|own| own.split('#').next() == Some(key)));
-        let mut said = options.filter(|info| [&info.text, &info.label].into_iter().flatten().any(|said| said == text));
-        said.next().and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"))
-    }
-
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
     /// conversation. Nothing of this needs an engine where it is known which models one has.
     fn begin_chat(&mut self, machine: &Machine, window: usize) {
@@ -859,9 +851,8 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
 
     // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
     // largest one. A press waits for no file, and no size is one the window cannot leave again.
-    desk.press(settings, "settings/followup-steer");
-    desk.press(settings, "settings/tab-appearance");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    desk.press(settings, "settings/followup#1");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
     for size in [8, 72, 17] {
         scroll_to(desk.rt(settings), "settings/font-size");
         type_font_size(desk.rt(settings), size);
@@ -870,8 +861,8 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         desk.turn();
         assert_eq!(shown_settings(&desk, settings).2, size);
     }
-    scroll_to(desk.rt(settings), "settings/font-size-decrease");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    scroll_to(desk.rt(settings), "settings/font-size:less");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
 
     let mut expected = CodePuppySettings::default();
     expected.general.followup = PromptDelivery::Steer;
@@ -894,6 +885,11 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         let presented = desk.host.presented(desk.id(window)).unwrap();
         assert_eq!(presented.theme.tokens.body_font_size, 17, "window {window}");
     }
+    let says_saved = |drawn: &Drawn| drawn.text.as_deref() == Some("Saved");
+    machine.outside.clock.advance_millis(2_000);
+    desk.until("the end of what the rows say about their change", |desk| {
+        !rendered(&desk.windows[settings].1).iter().any(says_saved)
+    });
     let pages = preference_pages(&mut desk, settings);
 
     // What was a window's own still is.
@@ -1191,8 +1187,12 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
     let window = desk.open(Surface::Models);
     desk.settle();
     let platform_at = |desk: &mut Desk, model: &Model| {
-        let action = SettingsAction::SetEndpoint(EndpointKind::Platform, Some(model.origin()));
-        desk.host.settings_action(desk.id(window), action).unwrap();
+        let settings = machine.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
+        let stored = std::fs::read(&settings).ok().map(|stored| serde_json::from_slice(&stored).unwrap());
+        let mut document: serde_json::Value = stored.unwrap_or_else(|| json!({ "v": 1, "ui": {} }));
+        document["endpoints"] = json!({ "platform": model.origin() });
+        write(&settings, document.to_string().as_bytes());
+        desk.host.settings_action(desk.id(window), SettingsAction::Reload).unwrap();
         desk.until("the endpoint", |desk| desk.host.pending_settings_writes() == 0);
         assert_eq!(desk.host.resolve_endpoints().unwrap().preferred.platform.as_str(), model.origin());
     };
@@ -1296,8 +1296,13 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
     assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);
 
     // One item at most: the project's own comes first.
-    let one = desk.option(settings, "settings/memory-max-items-option", "1");
-    desk.set(settings, "settings/tab-memory", &one);
+    desk.press(settings, "settings/memory-max-items");
+    for key in [Key::Backspace, Key::Text("1".into()), Key::Enter] {
+        desk.rt(settings).key(KeyEvent { key, mods: Mods::NONE });
+        desk.turn();
+    }
+    desk.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
+    desk.turn();
     assert_eq!(desk.host.settings_snapshot().ui.unwrap().value.memory.max_items, 1);
     assert_eq!(told(&mut desk, "three", "reply-three"), [PROJECT_MEMORY]);
 
@@ -1413,7 +1418,6 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
 /// very conversation that runs. The settings page has no switch for it.
 #[test]
 fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer() {
-    const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
     let machine = Machine::new("c5-switches");
     machine.ran_before();
     let layout = machine.root.compose().layout;
@@ -1423,21 +1427,18 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     let mut desk = Desk::new(host, &machine);
     let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
     desk.settle();
-    desk.press(settings, "settings/tab-permissions");
+    desk.press(settings, "settings/tab-tools");
     assert!(!desk.drawn(settings, "settings/auto-approve"), "the retired switch is on no page");
     desk.begin_chat(&machine, chat);
     let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
 
-    // Reasoning: the engine reports it either way, the page shows it while the switch is on.
+    // What the model thinks is shown beside what it says. The settings have no switch for that.
     machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
     desk.send(chat, "think");
     desk.replied(chat, "reply-thought");
-    let reasoning = |desk: &Desk| (shown(desk, "weighing it up"), shown(desk, "reply-thought"));
-    assert_eq!(reasoning(&desk), (false, true));
-    for on in [true, false] {
-        desk.set(settings, REASONING.0, REASONING.1);
-        assert_eq!(reasoning(&desk), (on, true));
-    }
+    assert!(shown(&desk, "weighing it up") && shown(&desk, "reply-thought"));
+    desk.press(settings, "settings/tab-general");
+    assert!(!desk.drawn(settings, "settings/show-reasoning-summaries"), "the retired switch is on no page");
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
 
     let card = |part: &str| approval_part_key("conversation/approval", part);
@@ -1783,7 +1784,7 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
 
     git(&["remote", "add", "origin", "git@github.com:owner/repo.git"]);
     let settings = desk.open(Surface::Settings);
-    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Permissions);
+    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Tools);
     desk.host.settings_action(desk.id(settings), page).unwrap();
     let listed = |desk: &Desk| match desk.host.page(desk.id(settings)).unwrap().find(feature_settings::SAVED_RULES) {
         Some(codepuppy_ui::Node::ActionList { entries, .. }) => entries.clone(),

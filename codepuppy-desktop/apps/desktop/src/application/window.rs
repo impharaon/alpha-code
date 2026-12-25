@@ -22,17 +22,33 @@ impl HostCore {
             surface
         };
         state.summary.surface = surface;
+        if before == Surface::Models {
+            self.providers_left(window);
+        }
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
+            self.observe_home(window);
         }
         if surface == Surface::Account && before != surface {
             self.account_page_opened();
+        }
+        if surface == Surface::Settings && before != surface {
+            self.settings_page_opened(window);
         }
         self.windows.redraw(window);
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
             self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        }
+    }
+
+    /// Switches `window` to the page that an entry of the sidebar or a link names `surface`. Of the models that is
+    /// the page of the settings; the one with the picker has a command of its own.
+    pub(super) fn enter_page(&mut self, window: WindowId, surface: Surface) {
+        match surface {
+            Surface::Models => self.show_providers(window),
+            surface => self.switch_surface(window, surface),
         }
     }
 }
@@ -77,9 +93,6 @@ impl HostCore {
     }
 }
 
-/// The section of the settings where the user clears what this computer keeps.
-const CLEARS_DATA: SettingsSectionTab = SettingsSectionTab::General;
-
 impl DesktopHost {
     /// Opens a window on `surface` in the host's locale and the look of the settings.
     pub fn open_window(&self, surface: Surface) -> WindowShell {
@@ -91,22 +104,23 @@ impl DesktopHost {
     pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: Option<ThemeChoice>) -> WindowShell {
         // A new window composes in the workspace named on the command line; without one it begins in the
         // default folder once it is polled (`begin_in_a_folder`). The data root is never a workspace.
-        let folder = self.core.borrow().workspace.default_directory().cloned();
+        let folder = self.core.borrow().workspace.first_folder();
         self.add_window(surface, locale, theme, folder)
     }
 
     /// Opens a window that composes in `folder`, whatever the others are in.
     pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
         let locale = self.core.borrow().kernel.locale;
-        self.add_window(FIRST_PAGE, locale, None, Some(folder))
+        self.add_window(FIRST_PAGE, locale, None, Some((folder, true)))
     }
 
+    /// Opens a window in `folder`, and whether the user named that.
     fn add_window(
         &self,
         surface: Surface,
         locale: Locale,
         theme: Option<ThemeChoice>,
-        folder: Option<CanonicalDirectory>,
+        folder: Option<(CanonicalDirectory, bool)>,
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
         let window = core.kernel.ids.mint_window_id();
@@ -117,10 +131,10 @@ impl DesktopHost {
             chosen => (chosen, None),
         };
         let chat = now
-            .and_then(|directory| core.attach(&directory, window).ok())
+            .and_then(|(directory, by_user)| core.attach(&directory, window, by_user).ok())
             .map(|(workspace, directory)| ChatSlot { workspace, directory, session: None });
         let mut state = WindowState::new(summary, chat);
-        state.opening.extend(later.map(Opening::Folder));
+        state.opening.extend(later.map(|(directory, by_user)| Opening::Folder { directory, by_user }));
         arrange_columns(core.shell.layout(), &mut state.columns);
         core.windows.insert(window, state);
         core.show_unsent(window);
@@ -257,15 +271,12 @@ impl DesktopHost {
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
+            CommandRoute::AddEndpoint => return self.add_endpoint(window),
             CommandRoute::Settings(action) => self.settings_action(window, action)?,
             CommandRoute::Workspace(action) => return self.workspace_action(window, action),
             CommandRoute::Customization(action) => return self.customization_action(window, action),
             CommandRoute::RunSelectedAutomation => {
-                let selected = {
-                    let core = self.core.borrow();
-                    let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-                    core.automation_props(state).selected
-                };
+                let selected = self.core.borrow().shown_automation(window);
                 let id =
                     selected.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
                 return self.automation_action(window, AutomationAction::RunNow(id));
@@ -310,10 +321,7 @@ impl DesktopHost {
             CommandRoute::UninstallHelp => self.core.borrow_mut().open_uninstall_help(window),
             CommandRoute::Licences => return self.core.borrow_mut().open_licences(window),
             CommandRoute::About => return self.core.borrow_mut().show_about(window, true),
-            CommandRoute::ClearData => {
-                self.set_surface(window, Surface::Settings);
-                self.settings_action(window, SettingsAction::SelectSection(CLEARS_DATA))?;
-            }
+            CommandRoute::ClearData => return self.core.borrow_mut().ask_what_to_clear(window),
         }
         Ok(())
     }

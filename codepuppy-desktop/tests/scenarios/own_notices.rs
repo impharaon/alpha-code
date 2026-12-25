@@ -32,7 +32,7 @@ use codepuppy_session::timeline::{
 };
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::Runtime;
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::*;
 use support::*;
@@ -220,8 +220,19 @@ fn what_the_user_sees_or_did_themselves_is_not_told() {
     let session = chat.session.as_str().to_owned();
     chat.says(&session, TimelineEvent::ExecutionStarted { turn_id: None });
     chat.says(&session, TimelineEvent::ExecutionInterrupted);
-    chat.says("ses_of_a_subagent", TimelineEvent::ExecutionStarted { turn_id: None });
-    chat.says("ses_of_a_subagent", TimelineEvent::ExecutionIdle);
+    let of_a_run = SessionId::new("ses_of_a_run").unwrap();
+    chat.says(of_a_run.as_str(), TimelineEvent::ExecutionStarted { turn_id: None });
+    chat.says(of_a_run.as_str(), TimelineEvent::ExecutionIdle);
+    assert_eq!(chat.hears(), (vec![], vec![]));
+
+    // Nor once they looked into it: whoever it works for tells how it ended.
+    let folder = chat.outside.config().workspace;
+    chat.clicks.on(&NotificationTarget::Chat { session: of_a_run.clone(), folder });
+    chat.redraw();
+    chat.settles();
+    assert_eq!(chat.host.chat(chat.window).unwrap().session, Some(of_a_run.clone()));
+    chat.says(of_a_run.as_str(), TimelineEvent::ExecutionStarted { turn_id: None });
+    chat.says(of_a_run.as_str(), TimelineEvent::ExecutionIdle);
     assert_eq!(chat.hears(), (vec![], vec![]));
 }
 
@@ -281,7 +292,7 @@ fn a_window_in_front_is_so_after_the_data_was_cleared() {
     };
     chat.looks(true);
     assert_eq!(tell(&chat), 0);
-    chat.host.settings_action(chat.window, SettingsAction::ClearData).unwrap();
+    chat.host.clear_as_asked(chat.window, ClearLevel::Data).unwrap();
     let is_over = |host: &DesktopHost| matches!(host.clear_phase(), ClearPhase::Completed { .. });
     poll_until(&chat.host, "the clear", is_over);
     assert_eq!(tell(&chat), 0);

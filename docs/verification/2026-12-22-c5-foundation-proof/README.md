@@ -141,7 +141,7 @@ macOS arm64、Bun 1.4.4。11 个用例全部通过，约 20 秒（2026-12-22 时
 | `echo c5-ask` | `ask` | 出卡片，等满 0.5 秒仍在，按「允许一次」后执行 |
 | `echo c5-deny` | `deny` | 引擎直接拒绝，没有执行，也没有询问 |
 
-询问与拒绝都由引擎按用户的规则作出，桌面不再有代答工具请求的开关。旧版本在 `settings.json` 里留下的 `permissions.autoApprove: true` 仍能读出、照原样保留，但不参与任何判定（`application/engine_events.rs` 的 `what_an_earlier_version_approved_automatically_waits_for_the_user`）。
+询问与拒绝都由引擎按用户的规则作出，桌面不再有代答工具请求的开关。旧版本在 `settings.json` 里留下的 `permissions.autoApprove: true` 被忽略，引擎来问的都等用户回答（`application/engine_events.rs` 的 `whatever_the_engine_asks_waits_for_the_user`）。
 
 始终允许：账户已登录，`shell` 逐次询问，三次运行同一条命令。
 
@@ -157,6 +157,8 @@ macOS arm64、Bun 1.4.4。11 个用例全部通过，约 20 秒（2026-12-22 时
 
 ## 设置字段消费表
 
+这张表是 2026-12-22 的读数。12-24 起设置文件不再有 `autoSave`、`showFileTree`、`showNavigation`、`showSearch`、`showStatus`、`showTerminal`、`showReasoningSummaries`、`shellToolPartsExpanded`、`editToolPartsExpanded`、`showSessionProgressBar`、`mobileTitlebarPosition`、`shouldDisplayTabsToast`、`mono`、`sans`、`terminal` 和 `permissions.autoApprove`：旧文件里有也忽略，下次保存不再写出。
+
 从 `U/settings.json`（`UserSettingsV1`）查到用它的代码。「只存」表示值能改、能存、能在重开后保留，但原生桌面没有代码按它行事。
 
 | 字段 | 使用方 | 结论 | 证据 |
@@ -169,7 +171,7 @@ macOS arm64、Bun 1.4.4。11 个用例全部通过，约 20 秒（2026-12-22 时
 | `ui.appearance.fontSize` | `application/frame.rs` → `DesktopTheme` | 生效 | 路径 A |
 | `ui.appearance.sans`、`mono`、`terminal` | `DesktopTheme::with_fonts` → 界面、代码与终端的字体，没装的字体用默认值 | 生效（#2062 接通） | `application/input.rs` 的 `a_font_set_in_the_settings_is_the_one_the_window_draws_with` |
 | `ui.keybinds` | `application/input.rs` → `CommandRegistry` | 生效 | `wave1_settings_memory_deeplink` |
-| `ui.permissions.autoApprove` | 无。界面开关已按 U-27 退役，判定代码已移除 | 只读兼容：旧文件里的值能读、能保留，不参与判定。要不要询问由输入框旁的权限档决定 | 路径 C 的「四档权限」；`what_an_earlier_version_approved_automatically_waits_for_the_user` |
+| `ui.permissions.autoApprove` | 无。界面开关已按 U-27 退役，判定代码已移除 | 不参与判定。要不要询问由输入框旁的权限档决定 | 路径 C 的「四档权限」；`whatever_the_engine_asks_waits_for_the_user` |
 | `ui.memory.inject`、`maxItems` | `composition/local.rs` 的 `MemoryContext` → `memory-context/` → 引擎每次请求现读 | 生效（本次接通） | 路径 C |
 | `ui.models.newChat` | `application/mod.rs` 的 `sync_preference` → 模型域 | 生效 | `codepuppy-models` 的 `issue_2000_*` |
 | `ui.notifications.agent`、`permissions`、`errors` | 无。原生桌面没有系统通知适配器 | 只存。V1 有 | 查代码 |

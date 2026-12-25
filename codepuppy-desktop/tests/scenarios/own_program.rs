@@ -26,6 +26,7 @@ use codepuppy_desktop::application::system::command_line::CommandLineEntry;
 use codepuppy_desktop::bindings::about::{ABOUT_DIALOG, VERSION_KEY};
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostError, Surface, UserFiles, WindowShell};
 use codepuppy_platform::system::command_line::{COMMAND, CommandLineState, CommandLineTool};
+use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_platform::system::relaunch::RelaunchPort;
 use codepuppy_ui::host::Runtime;
@@ -55,6 +56,10 @@ impl RelaunchPort for Again {
 struct Opened(Mutex<Vec<PathBuf>>);
 
 impl SystemFilesPort for Opened {
+    fn editors(&self) -> Vec<InstalledEditor> {
+        Vec::new()
+    }
+
     fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure> {
         let (Handed::Own(file), None) = (handed, with) else { panic!("{handed:?} with {with:?}") };
         if !file.is_file() {

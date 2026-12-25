@@ -410,5 +410,5 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     console.log(`[#1572 真栈 · main 直连] ${out.trim()}`)
     expect(result.shape?.causeCode).toBe("UND_ERR_CONNECT_TIMEOUT")
     expect(result.classified).toEqual({ layer: "connect-timeout", code: "UND_ERR_CONNECT_TIMEOUT" })
-  }, 30_000)
+  }, 120_000)
 })

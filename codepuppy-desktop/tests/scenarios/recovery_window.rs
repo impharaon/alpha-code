@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-use codepuppy_desktop::bootstrap::{FirstWindow, first_window};
+use codepuppy_desktop::bootstrap::{FirstWindow, first_window, wake};
 use codepuppy_desktop::composition::chats::ChatsOfThisStart;
 use codepuppy_desktop::recovery::{
     REASON_KEY, RECOVERY_SIZE, RecoveryAction, RecoveryWindow, SMALLEST_RECOVERY, Trouble,
@@ -262,6 +262,19 @@ fn a_start_on_chats_it_cannot_use_opens_this_window_and_nothing_else() {
     let Err(window) = newer.opens() else { panic!("it opened the chats of a newer application") };
     assert_eq!(*window.trouble(), Trouble::ChatsNewer);
     assert_eq!(fs::read(&database).unwrap(), before);
+}
+
+/// A process the system started for what is due has nobody to ask: the chats stay as they are, and the next start asks.
+#[test]
+fn a_start_without_a_window_leaves_such_chats_to_the_user() {
+    let (root, _) = Root::new(&no_database(), false);
+    let (mode, data_root) = (LaunchMode::Wake, Some(root.0.clone()));
+    let options = LaunchOptions { mode, data_root, workspace: None, deep_links: Vec::new() };
+    let woken = wake(&options, |_| panic!("nothing is composed on them"));
+    assert!(matches!(woken, Ok(None)));
+    assert!(root.log().contains("the application asks before it opens the chats"));
+    assert_eq!(fs::read_to_string(root.chats().join("opencode.db")).unwrap(), no_database());
+    assert!(root.opens().is_err());
 }
 
 /// What the window says of a start that failed is in the log as well: the user can hand that on.

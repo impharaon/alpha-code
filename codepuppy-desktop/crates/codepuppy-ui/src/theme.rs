@@ -3,7 +3,6 @@
 //! the design tokens in [`crate::tokens`].
 
 use codepuppy_contracts::entities::RiskClassification;
-use codepuppy_contracts::settings::AppearanceSettings;
 use rune::{Cursor, Cx, Env, Family, HelpLook, Side};
 
 pub use crate::tokens::{Palette, Shadows, Swatch, ToneColors};
@@ -128,16 +127,6 @@ const MONO: Family = Family::Named("SF Mono, JetBrains Mono, Menlo, ui-monospace
 /// PingFang brings a table of wider spacing. macOS leaves it alone, Rune would follow it.
 pub(crate) const PINGFANG: [&str; 2] = ["PingFang SC", "'trak' 0"];
 
-/// The font the user named, before `design` for what it lacks or when it is not installed. No name is
-/// `design`.
-fn chosen(name: &str, design: Family) -> Family {
-    match (name.trim(), design) {
-        ("", _) => design,
-        (name, Family::Named(rest)) => Family::try_intern(&format!("{name}, {rest}")).unwrap_or(design),
-        (name, _) => Family::try_intern(&format!("{name}, ui-monospace")).unwrap_or(design),
-    }
-}
-
 impl Typography {
     /// The scale for a user-chosen body size, in the default fonts; out-of-range values are clamped.
     pub fn for_font_size(font_size: u32) -> Typography {
@@ -224,15 +213,6 @@ impl DesktopTheme {
     /// [`Self::resolve`] with the appearance Rune reports for the window.
     pub fn for_env(choice: ThemeChoice, env: Env, font_size: u32) -> DesktopTheme {
         Self::resolve(choice, env.system_dark, font_size)
-    }
-
-    /// This theme in the fonts the user chose. A font without a name is the default one, and so is one
-    /// that is not installed.
-    pub fn with_fonts(mut self, fonts: &AppearanceSettings) -> DesktopTheme {
-        self.typography.sans = chosen(&fonts.sans, SANS);
-        self.typography.mono = chosen(&fonts.mono, MONO);
-        self.typography.terminal = chosen(&fonts.terminal, Family::Mono);
-        self
     }
 
     /// Spacing in points for `steps` of the base spacing unit.
@@ -365,39 +345,5 @@ mod tests {
         for (info, (words, style, wide)) in drawn.iter().zip(set_words()) {
             assert!((info.rect[2] - wide).abs() < 0.3, "{words} at {}: {}, not {wide}", style.size, info.rect[2]);
         }
-    }
-
-    #[test]
-    fn the_fonts_of_the_settings_are_the_fonts_of_every_text_style() {
-        let fonts = |sans: &str, mono: &str, terminal: &str| {
-            let [sans, mono, terminal] = [sans, mono, terminal].map(str::to_owned);
-            AppearanceSettings { font_size: 18, sans, mono, terminal, color_scheme: ThemeChoice::System }
-        };
-        let families = |theme: DesktopTheme| {
-            let scale = theme.typography;
-            [scale.regular(scale.body), scale.strong(scale.title), scale.code(scale.body), scale.terminal(scale.label)]
-                .map(|style| style.family)
-        };
-        let plain = DesktopTheme::resolve(ThemeChoice::Dark, false, 18);
-        let defaults = [SANS, SANS, MONO, Family::Mono];
-        assert_eq!(families(plain), defaults);
-        assert_eq!(plain.with_fonts(&fonts("", "  ", "")), plain, "no name is the default font");
-
-        let chosen = plain.with_fonts(&fonts("苹方-简", " Iosevka ", "Menlo"));
-        let named = Family::Named;
-        assert_eq!(
-            families(chosen),
-            [
-                named("苹方-简, System Font, PingFang SC"),
-                named("苹方-简, System Font, PingFang SC"),
-                named("Iosevka, SF Mono, JetBrains Mono, Menlo, ui-monospace, PingFang SC"),
-                named("Menlo, ui-monospace")
-            ]
-        );
-        let size = chosen.typography.code(chosen.typography.body).size;
-        assert_eq!((size, chosen.palette), (18.0, plain.palette), "only the fonts change");
-        assert_eq!(families(chosen.with_fonts(&fonts("", "", ""))), defaults, "and they go back");
-        // More text than any font name has is refused by Rune and leaves the default.
-        assert_eq!(families(plain.with_fonts(&fonts(&"x".repeat(1 << 20), "", ""))), defaults);
     }
 }

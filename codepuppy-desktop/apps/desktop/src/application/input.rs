@@ -6,17 +6,38 @@ use std::path::PathBuf;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::host::{ClipboardContent, Mods};
 use codepuppy_ui::{EditChord, Message};
+use feature_automation::TextInput;
 
 use super::conversation::Export;
 use super::*;
 use crate::shell::{DropInbox, DropTarget, DroppedPaths, EditOrigin, EditedField, TextEditing};
 use codepuppy_session::ElicitationEdit;
 
-use crate::windows::{PageComposition, PageTextField, dots};
+use crate::windows::{PageComposition, PageTextField, TextOwner, dots};
 
 /// Text arriving in a single-line field: it takes no line breaks.
 pub(super) fn single_line(typed: &str) -> String {
     typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+}
+
+/// `current` with what was typed or pasted into `field`.
+pub(super) fn typed_in(field: PageTextField, current: String, typed: &str) -> String {
+    current + &if field.is_multiline() { typed.to_owned() } else { single_line(typed) }
+}
+
+impl HostCore {
+    /// What the text keyed `key` on the page of `window` is of, where others have theirs under the same key.
+    fn text_owner(&self, window: WindowId, key: &str) -> Option<TextOwner> {
+        let automation = || match TextInput::from_key(key)? {
+            TextInput::Name | TextInput::Prompt => self.shown_automation(window).map(TextOwner::Automation),
+            TextInput::Sentence => None,
+        };
+        let dialog = || {
+            let (shown, dialog) = self.windows.get(&window)?.parts.extensions().dialog_of(key)?;
+            Some(TextOwner::Dialog(shown.clone(), dialog))
+        };
+        self.question_at(window, key).map(TextOwner::Question).or_else(automation).or_else(dialog)
+    }
 }
 
 impl DesktopHost {
@@ -290,7 +311,7 @@ impl DesktopHost {
     }
 
     /// Replaces the text of a settings field with what the user typed: the memory editor's text
-    /// is the window's memory draft, every other field's is the window's text draft.
+    /// is the window's memory draft, the other one's is the window's text draft.
     pub(super) fn edit_settings_field(&self, window: WindowId, field: SettingsTextField, text: String) {
         if field == SettingsTextField::Memory {
             // A memory that cannot be read takes no typing; the key is still consumed.
@@ -300,16 +321,11 @@ impl DesktopHost {
         self.core.borrow_mut().type_setting(window, field, text);
     }
 
-    /// Text arriving in a settings field: a single-line field takes no line breaks.
-    pub(super) fn typed_into(field: SettingsTextField, current: &str, typed: &str) -> String {
-        let typed = if field.multiline() { typed.to_owned() } else { single_line(typed) };
-        format!("{current}{typed}")
-    }
-
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
-        if let Some(asked) = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?)) {
+        let asked = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?));
+        if let Some(asked) = asked.or_else(|| core.automation_text(window, focused?)) {
             return Some(asked);
         }
         let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
@@ -321,14 +337,18 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         match field {
             PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
+            PageTextField::PlatformSearch => core.search_platform(window, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
+            PageTextField::LineComment => core.type_comment(window, text),
             PageTextField::Attachment => core.type_attachment(window, text),
-            PageTextField::AutomationPrompt => core.type_automation(window, text),
+            PageTextField::Automation(input) => core.type_automation(window, input, text),
             PageTextField::ChatSearch => core.type_chat_search(window, text),
             PageTextField::Elicitation(asked) => {
                 core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
             }
             PageTextField::Import => core.type_import(window, text),
+            PageTextField::Builtin => core.type_builtin(window, text),
+            PageTextField::PackageSearch => core.type_package_search(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),
@@ -348,9 +368,9 @@ impl DesktopHost {
         let shown = if secret { dots(composition) } else { composition.to_owned() };
         let mut core = self.core.borrow_mut();
         core.drop_composition(window);
-        let asked = core.question_at(window, field);
+        let owner = core.text_owner(window, field);
         if let Some(state) = core.windows.get_mut(&window) {
-            state.page_composing = (!shown.is_empty()).then_some(PageComposition { field, shown, asked });
+            state.page_composing = (!shown.is_empty()).then_some(PageComposition { field, shown, owner });
         }
         core.windows.redraw(window);
         true
@@ -387,15 +407,15 @@ impl DesktopHost {
             let current = core.setting_text(window, field);
             drop(core);
             if let Some(current) = current {
-                self.edit_settings_field(window, field, Self::typed_into(field, &current, &text));
+                self.edit_settings_field(window, field, current + &text);
             }
             return false;
         }
         // A program of the terminal hears only what is committed.
         let is_typed = is_there && (now.is_some() || core.typed_terminal(window, focused).is_some());
-        let asked = core.question_at(window, at);
+        let owner = core.text_owner(window, at);
         let composing = core.windows.get_mut(&window).map(|state| &mut state.page_composing);
-        let left = composing.and_then(|open| open.take_if(|open| !is_typed || open.asked != asked));
+        let left = composing.and_then(|open| open.take_if(|open| !is_typed || open.owner != owner));
         drop(core);
         let Some(open) = left else { return false };
         self.keep_page_text(window, open);
@@ -406,20 +426,25 @@ impl DesktopHost {
     fn keep_page_text(&self, window: WindowId, open: PageComposition) {
         let mut core = self.core.borrow_mut();
         core.windows.redraw(window);
-        if let Some(asked) = open.asked {
-            return core.type_answer(asked, open.field, &open.shown);
+        match open.owner {
+            Some(TextOwner::Question(asked)) => return core.type_answer(asked, open.field, &open.shown),
+            Some(TextOwner::Automation(id)) => return core.finish_automation_text(window, id, open.field, &open.shown),
+            // What was typed in a dialog went with it.
+            Some(TextOwner::Dialog(..)) if core.text_owner(window, open.field) != open.owner => return,
+            Some(TextOwner::Dialog(..)) | None => {}
         }
-        let option = core.option_text(window, open.field);
+        let option = core.kept_option_text(window, open.field);
+        let automation = || core.kept_automation_text(window, open.field);
         let kept = || {
             let (field, text) = core.windows.get(&window)?.kept_text(open.field)?;
             Some((field, text.to_owned()))
         };
-        let left = option.or_else(kept);
+        let left = option.or_else(automation).or_else(kept);
         drop(core);
         match left {
             // Its dots are not what was typed.
             Some((field, _)) if field.is_secret() => {}
-            Some((field, text)) => self.edit_page_text(window, field, text + &single_line(&open.shown)),
+            Some((field, text)) => self.edit_page_text(window, field, typed_in(field, text, &open.shown)),
             None if open.field == feature_models::SEARCH_KEY => {
                 self.edit_search(window, SearchEdit::Append(open.shown));
             }
@@ -479,7 +504,7 @@ impl DesktopHost {
             core.compose_setting(window, composing);
             drop(core);
             if let Ime::Commit(text) = event {
-                self.edit_settings_field(window, field, Self::typed_into(field, &current, text));
+                self.edit_settings_field(window, field, current + text);
             }
             return true;
         }
@@ -493,7 +518,7 @@ impl DesktopHost {
         if let Some((field, current)) = self.focused_page_text(window, focused) {
             let taken = self.compose_in_page(window, field.key(), field.is_secret(), event);
             if let Ime::Commit(text) = event {
-                self.edit_page_text(window, field, current + &single_line(text));
+                self.edit_page_text(window, field, typed_in(field, current, text));
             }
             return taken;
         }
@@ -513,8 +538,7 @@ impl DesktopHost {
         true
     }
 
-    /// Routes a key typed into a settings text field: text and backspace edit the field, Return
-    /// starts a new line in the memory editor and applies a single-line field.
+    /// Routes a key typed into a text of the settings: text and backspace edit it, Return starts a new line.
     pub(super) fn handle_settings_key(
         &self,
         window: WindowId,
@@ -523,21 +547,14 @@ impl DesktopHost {
         key: &Key,
     ) -> bool {
         match key {
-            Key::Text(typed) => self.edit_settings_field(window, field, Self::typed_into(field, &current, typed)),
+            Key::Text(typed) => self.edit_settings_field(window, field, current + typed),
             Key::Backspace => {
                 let mut text = current;
                 if text.pop().is_some() {
                     self.edit_settings_field(window, field, text);
                 }
             }
-            Key::Enter if field.multiline() => self.edit_settings_field(window, field, format!("{current}\n")),
-            Key::Enter => {
-                if let Some(action) = field.apply(current) {
-                    // A refused apply is shown in the window; the key is still consumed.
-                    let taken = self.settings_action(window, action);
-                    self.record_intent_result(window, taken);
-                }
-            }
+            Key::Enter => self.edit_settings_field(window, field, format!("{current}\n")),
             _ => return false,
         }
         true
@@ -546,6 +563,9 @@ impl DesktopHost {
     /// Takes a key for the text that has the focus: typed text and backspace edit the draft, settings text
     /// field, picker search or page text field. Any other key is left to [`Self::run_key`].
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
+        if focused == Some(feature_workspace::TURN_COMMENT_KEY) && self.comment_key(window, event) {
+            return true;
+        }
         let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
         if plain
             && let Some((field, current)) = self.focused_settings_field(window, focused)
@@ -564,9 +584,14 @@ impl DesktopHost {
                 return true;
             }
         }
-        if plain && let Some((field, current)) = self.focused_page_text(window, focused) {
+        // Return begins a line with ⌥ as well.
+        let is_return = event.key == Key::Enter && !(event.mods.cmd || event.mods.ctrl || event.mods.logo);
+        if (plain || is_return)
+            && let Some((field, current)) = self.focused_page_text(window, focused)
+        {
             let edited = match &event.key {
-                Key::Text(typed) => Some(current + &single_line(typed)),
+                Key::Text(typed) => Some(typed_in(field, current, typed)),
+                Key::Enter if field.is_multiline() => Some(current + "\n"),
                 Key::Backspace => {
                     let mut text = current;
                     text.pop();
@@ -619,8 +644,7 @@ pub(super) mod tests {
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_platform::{ManagedChild, ProcessSpec};
-    use codepuppy_ui::host::{A11yRole, Runtime};
-    use feature_automation::INSTRUCTIONS_INPUT_KEY;
+    use codepuppy_ui::host::{A11yRole, Mods, Runtime};
     use feature_conversation::{ATTACHMENT_INPUT, CHAT_SEARCH, COMPOSER, elicitation_input};
     use feature_models::CustomProviderField;
     use feature_workspace::FOLDER_INPUT_KEY;
@@ -673,7 +697,7 @@ pub(super) mod tests {
     fn composition(host: &DesktopHost, window: WindowId, key: &str) -> Option<String> {
         match host.page(window)?.find(key)? {
             Node::Textbox { preedit, .. } => preedit.clone(),
-            _ => None,
+            field => <&codepuppy_ui::components::TextArea>::try_from(field).ok()?.preedit.clone(),
         }
     }
 
@@ -693,7 +717,7 @@ pub(super) mod tests {
             (Surface::Conversation, ATTACHMENT_INPUT, "yan"),
             (Surface::Conversation, CHAT_SEARCH, "yan"),
             (Surface::Conversation, elicitation_input(0), "yan"),
-            (Surface::Automations, INSTRUCTIONS_INPUT_KEY, "yan"),
+            (Surface::Automations, feature_automation::TextInput::Sentence.key(), "yan"),
             (Surface::Models, feature_models::SEARCH_KEY, "yan"),
             (Surface::Models, name, "yan"),
             // An API key is never on screen, not even while it is composed.
@@ -836,7 +860,7 @@ pub(super) mod tests {
     }
 
     /// Whether the window had the system end what it composes. It says so then, as macOS does.
-    fn system_ended(rt: &mut Runtime<WindowShell>) -> bool {
+    pub(in crate::application) fn system_ended(rt: &mut Runtime<WindowShell>) -> bool {
         // Once for what the window asks, once for where the keyboard goes.
         rt.frame(0.0);
         rt.frame(0.0);
@@ -1028,27 +1052,6 @@ pub(super) mod tests {
             release(&mut rt);
             assert_eq!(drawn(&mut rt), plain);
         }
-    }
-
-    #[test]
-    fn a_font_set_in_the_settings_is_the_one_the_window_draws_with() {
-        let folder = Folder::new("fonts");
-        let host = host_at(folder.0.clone());
-        let mut rt = live(&host, Surface::Settings);
-        let window = rt.state.window();
-        let drawn = |rt: &Runtime<WindowShell>| {
-            let fonts = rt.elements().into_iter().filter_map(|info| info.text_style?.family);
-            fonts.collect::<BTreeSet<_>>()
-        };
-        let before = drawn(&rt);
-        let field = SettingsTextField::from_key("settings/font-sans").unwrap();
-        let apply = field.apply(String::from("ui-monospace, Inter")).unwrap();
-        host.settings_action(window, apply).unwrap();
-        host.flush_background();
-        rt.frame(0.0);
-        let after = drawn(&rt);
-        // What neither font has, such as Chinese, is drawn in another one before and after.
-        assert!(before.contains("System Font") && !after.contains("System Font"), "{before:?} and {after:?}");
     }
 
     #[test]
@@ -1351,16 +1354,17 @@ pub(super) mod tests {
             assert!(system_ended(&mut rt), "{field}: the system goes on with it");
         };
         leaves(Surface::Conversation, ATTACHMENT_INPUT, Surface::Settings);
-        let appearance = SettingsSectionTab::Appearance;
-        host.settings_action(window, feature_settings::FeatureAction::SelectSection(appearance)).unwrap();
-        let font = SettingsTextField::from_key("settings/font-sans").unwrap();
-        let before = host.focused_settings_field(window, Some(font.key())).unwrap().1;
-        leaves(Surface::Settings, font.key(), Surface::Models);
+        let tools = SettingsSectionTab::Tools;
+        host.settings_action(window, feature_settings::FeatureAction::SelectSection(tools)).unwrap();
+        host.flush_background();
+        let capability = SettingsTextField::Capability;
+        let before = host.focused_settings_field(window, Some(capability.key())).unwrap().1;
+        leaves(Surface::Settings, capability.key(), Surface::Models);
         host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
         let form = [CustomProviderField::Name, CustomProviderField::ApiKey];
         form.iter().for_each(|field| leaves(Surface::Models, field.key(), Surface::Settings));
 
-        let after = host.focused_settings_field(window, Some(font.key())).unwrap().1;
+        let after = host.focused_settings_field(window, Some(capability.key())).unwrap().1;
         assert_eq!(after, format!("{before}zi ti"));
         assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "zi ti");
         let filled = |field| read(&host, window, |state| state.parts.models().form().unwrap().text(field).to_owned());

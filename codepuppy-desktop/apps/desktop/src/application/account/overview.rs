@@ -16,6 +16,7 @@ use feature_account::AccountRead;
 
 use super::*;
 use crate::application::cloud::{CloudDesk, cloud_job};
+use crate::bindings::wall_time::offset_at;
 
 /// How many lines of the ledger are asked for. What the last days cost is read off them.
 const LEDGER_LINES: usize = 200;
@@ -174,7 +175,7 @@ fn ask<T>(
     });
     // Nothing was sent for an account that is gone.
     let what = answer.unwrap_or(Err(ReadFailure::NoAnswer))?;
-    Ok(Said { what, at, offset: desk.clock.read_local_offset().unwrap_or_default() })
+    Ok(Said { what, at, offset: offset_at(desk.clock.as_ref(), at) })
 }
 
 impl HostCore {
@@ -198,7 +199,7 @@ impl HostCore {
         }
         self.kernel.redraw();
         let epoch = self.account.epoch();
-        let asked = self.account_desk().map_err(drop).and_then(|desk| {
+        let asked = self.free_cloud_desk().map_err(drop).and_then(|desk| {
             let ask = move |desk: &CloudDesk| AccountAnswer::to(what, desk);
             let job = cloud_job(None, desk, ask, move |_: &mut Own<'_, AccountScope>, effects, answer| {
                 effects.settle(AccountEffect::Said { epoch, answer });
@@ -277,6 +278,9 @@ impl HostCore {
 impl DesktopHost {
     /// The user comes back to a window.
     pub(crate) fn window_focused(&self) {
-        self.core.borrow_mut().account_seen_again();
+        let mut core = self.core.borrow_mut();
+        core.account_seen_again();
+        // They may have edited its document in another application.
+        core.observe_capability();
     }
 }

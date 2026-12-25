@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_desktop::{Composition, HostEnvironment, Presented, Surface};
 use codepuppy_engine::ReplayRegistrationSource;
@@ -56,11 +56,11 @@ fn journey(
     let mut models_rt = runtime(models_window, false);
     let mut settings_rt = runtime(settings_window, true);
 
-    press(&mut settings_rt, "settings/followup-steer");
-    press(&mut settings_rt, "settings/tab-appearance");
+    press(&mut settings_rt, "settings/followup#1");
     type_font_size(&mut settings_rt, 16);
-    press(&mut settings_rt, "settings/tab-models");
-    press(&mut settings_rt, "settings/new-chat-option#2");
+    press(&mut settings_rt, Surface::Models.tab_key());
+    press(&mut settings_rt, "models/new-chat");
+    press(&mut settings_rt, "models/new-chat#2");
     refresh(&mut models_rt);
     press(&mut models_rt, "models/picker");
     press(&mut models_rt, "models/picker-option-byok");
@@ -265,6 +265,15 @@ impl FileReplacePort for MemoryFolder {
     }
 }
 
+impl MemoryFolder {
+    /// What is at `path`, if it is what was `seen` there.
+    fn as_seen(&self, path: &str, seen: Option<&RevisionToken>) -> Result<Option<Vec<u8>>, GitError> {
+        let now = Folder::read(self, path);
+        let is_as_seen = now.as_deref().map(RevisionToken::of_bytes).as_ref() == seen;
+        is_as_seen.then_some(now).ok_or(GitError::Changed)
+    }
+}
+
 impl FolderGitPort for MemoryFolder {
     fn changes(&self, _: &CanonicalDirectory) -> Result<Vec<GitChange>, GitError> {
         let (files, staged) = (self.files.lock().unwrap(), self.staged.lock().unwrap());
@@ -281,7 +290,13 @@ impl FolderGitPort for MemoryFolder {
             let lines =
                 |bytes: Option<&Vec<u8>>| bytes.map_or(0, |bytes| String::from_utf8_lossy(bytes).lines().count());
             let (additions, deletions) = (lines(now) as u32, lines(then) as u32);
-            Some(GitChange { path: path.clone(), kind, additions, deletions })
+            Some(GitChange {
+                path: path.clone(),
+                kind,
+                additions,
+                deletions,
+                seen: now.map(|now| RevisionToken::of_bytes(now)),
+            })
         };
         Ok(paths.into_iter().filter_map(change).collect())
     }
@@ -290,8 +305,8 @@ impl FolderGitPort for MemoryFolder {
         Ok(Vec::new())
     }
 
-    fn stage(&self, _: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
-        let now = Folder::read(self, path);
+    fn stage(&self, _: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        let now = self.as_seen(path, seen)?;
         let mut staged = self.staged.lock().unwrap();
         match now {
             Some(bytes) => staged.insert(path.to_owned(), bytes),
@@ -300,7 +315,8 @@ impl FolderGitPort for MemoryFolder {
         Ok(())
     }
 
-    fn revert(&self, _: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
+    fn revert(&self, _: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        self.as_seen(path, seen)?;
         let staged = self.staged.lock().unwrap().get(path).cloned();
         self.put(path, &staged.ok_or(GitError::Refused)?);
         Ok(())
@@ -452,7 +468,7 @@ impl Replay<'_> {
         let outcome = self.disk.save(&save, &closes);
         let error = self.work.settle_save(save, outcome);
         let next = error.map(|error| (error, error.recovery().as_str()));
-        let versions = self.work.drafts[&key].changed_lines(9);
+        let versions = self.work.drafts[&key].changed_parts();
         self.answer(if knowingly { "write over" } else { "save" }, path, (next, self.work.save, versions));
     }
 
@@ -469,13 +485,14 @@ fn edits(disk: FolderDisk, folder: &dyn Folder) -> Vec<String> {
     }
     let root = folder.root();
     let mut replay = Replay { disk, folder, work: WindowWork::default(), answers: Vec::new() };
+    let seen = |path: &str| folder.read(path).as_deref().map(RevisionToken::of_bytes);
     let limits = TreeLimits { folders: BTreeMap::new(), rows: TREE_ROWS };
     let expanded = ["docs", "kept"].map(str::to_owned).into();
     let tree = replay.disk.tree(&root, &expanded, &limits, &replay.closes()).unwrap();
     replay.answers.push(format!("{:?}", tree.rows.iter().map(|row| (&row.path, row.kind)).collect::<Vec<_>>()));
     replay.answers.push(format!("{:?}", tree.protected));
     for path in ["a.txt", "docs/b.txt", "kept/c.txt", "image.bin"] {
-        replay.disk.git.stage(&root, path).unwrap();
+        replay.disk.git.stage(&root, path, seen(path).as_ref()).unwrap();
     }
 
     // What is not edited here, each for its own reason.
@@ -513,10 +530,17 @@ fn edits(disk: FolderDisk, folder: &dyn Folder) -> Vec<String> {
     folder.put("new.txt", b"new\n");
     replay.changes();
     for path in ["a.txt", "new.txt"] {
-        let reverted = replay.disk.git.revert(&root, path);
+        let drawn = seen(path);
+        let reverted = replay.disk.git.revert(&root, path, drawn.as_ref());
         replay.answer("revert", path, reverted);
     }
-    let staged = replay.disk.git.stage(&root, "new.txt");
+    // Not either one that somebody else wrote since it was seen.
+    let drawn = seen("new.txt");
+    folder.put("new.txt", b"theirs\n");
+    let staged = replay.disk.git.stage(&root, "new.txt", drawn.as_ref());
+    assert_eq!(staged, Err(GitError::Changed));
+    replay.answer("stage", "new.txt", staged);
+    let staged = replay.disk.git.stage(&root, "new.txt", seen("new.txt").as_ref());
     replay.answer("stage", "new.txt", staged);
     replay.changes();
     replay.answers

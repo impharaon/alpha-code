@@ -10,11 +10,12 @@ import { createPinnedFileMainBridge } from "./connector-launch-host"
 import { createPinnedFileRequester } from "../../../util/src/codepuppy-connector-launch"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
-import pins from "../../resources/pinned-files.json"
+import pins from "../../../ext/resources/pinned-files.json"
 import type { LauncherPlatform, ManagedFirstPartyBinding, PinnedEntryRecipe, PinnedPreparationProgress } from "../../../util/src/codepuppy-connector-launch"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
-import { checkLauncherBundle, connectorNodeSigningOptions, createLauncherAssetAuthority, describeLauncherEnvironment, extractLauncherArchive, finalizeLauncherSignatures, hostLauncherPlatform, launcherBundleDirectory, launcherFileDigest, launcherPinSet, writeLauncherInventory } from "./connector-launchers"
-import { buildConnectorLaunchers } from "../../scripts/build-connector-launchers"
+import { checkLauncherBundle, connectorNodeSigningOptions, createLauncherAssetAuthority, describeLauncherEnvironment, finalizeLauncherSignatures, hostLauncherPlatform, launcherBundleDirectory, launcherFileDigest, launcherPinSet } from "./connector-launchers"
+import { extractLauncherArchive, writeLauncherInventory } from "../../../ext/host/main/connector-launcher-tree"
+import { buildConnectorLaunchers } from "../../../ext/scripts/build-connector-launchers"
 import { launcherFixtureSamples, launcherHeader, writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
 
 // Actual original executable headers and npm files; provenance beside the fixtures.
@@ -182,7 +183,7 @@ async function managedAsset(archive: PinnedEntryRecipe["archive"] = "file", payl
   const id = "speech-model/any/owned-fixture" as const
   const source = join(f.root, "source")
   await mkdir(join(source, "model"), { recursive: true })
-  await writeFile(join(source, "model/data.json"), await readFile(new URL("../../resources/pinned-files.json", import.meta.url)))
+  await writeFile(join(source, "model/data.json"), await readFile(new URL("../../../ext/resources/pinned-files.json", import.meta.url)))
   await symlink("data.json", join(source, "model/internal.json"))
   await symlink(".", join(source, "self"))
   if (archive !== "file") {
@@ -264,7 +265,7 @@ test("managed archive preparation preserves internal links and coalesces concurr
   if (!first.ok) throw Error(first.error)
   const directory = first.files[0]!.path
   expect(await realpath(join(directory, "internal.json"))).toBe(join(directory, "data.json"))
-  expect(await readFile(join(directory, "data.json"))).toEqual(await readFile(new URL("../../resources/pinned-files.json", import.meta.url)))
+  expect(await readFile(join(directory, "data.json"))).toEqual(await readFile(new URL("../../../ext/resources/pinned-files.json", import.meta.url)))
   expect(f.downloads()).toBe(1)
   expect((await readdir(dirname(directory))).sort()).toEqual(["model", "ready.json", "self"])
 })
@@ -290,7 +291,7 @@ for (const archive of ["zip", "tar.bz2", "tar.xz"] as const)
     const f = await managedAsset(archive)
     const result = await f.run()
     if (!result.ok) throw Error(result.error)
-    expect(await readFile(join(result.files[0]!.path, "data.json"))).toEqual(await readFile(new URL("../../resources/pinned-files.json", import.meta.url)))
+    expect(await readFile(join(result.files[0]!.path, "data.json"))).toEqual(await readFile(new URL("../../../ext/resources/pinned-files.json", import.meta.url)))
     expect(await realpath(join(dirname(result.files[0]!.path), "self"))).toBe(dirname(result.files[0]!.path))
   })
 
@@ -346,7 +347,7 @@ test("entryFor bridge returns verified recipe paths and forwards preparation fac
     if (!first.result.ok) throw Error(first.result.error)
     expect(first.result.via).toBe("relay")
     expect(first.result.path).not.toBe(f.context.files.targetPath(f.recipe.id))
-    expect(await readFile(join(first.result.path, "data.json"))).toEqual(await readFile(new URL("../../resources/pinned-files.json", import.meta.url)))
+    expect(await readFile(join(first.result.path, "data.json"))).toEqual(await readFile(new URL("../../../ext/resources/pinned-files.json", import.meta.url)))
     expect(progress.map((update) => update.phase)).toEqual(expect.arrayContaining(["download", "unpack", "verify", "ready"]))
     expect(progress.at(-1)).toMatchObject({ id: f.recipe.id, phase: "ready" })
     const cached = await requester.prepareFiles({ binding: f.binding, ids: [f.recipe.id, f.recipe.id] }, new AbortController().signal, () => {})
@@ -405,7 +406,7 @@ test("entryFor validates the protected recipe against the master pins before the
 
 test("Python mirror stages the authority's decoded filename and repairs corrupt cached bytes without downloading again", async () => {
   const f = await fixture()
-  const bytes = await readFile(new URL("../../resources/pinned-files.json", import.meta.url))
+  const bytes = await readFile(new URL("../../../ext/resources/pinned-files.json", import.meta.url))
   const selected = f.input.pins.files.find((file) => file.id === "python/darwin-arm64/3.12.16-20261124")!
   const manifest: PinnedFiles = { schemaVersion: 1, files: [{ ...selected, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }] }
   let downloads = 0
@@ -430,7 +431,7 @@ test("Python mirror stages the authority's decoded filename and repairs corrupt 
 test("the launcher bundle directory follows the packager's copy source in dev and its destination when packaged", async () => {
   const { getConfig } = await import("../../electron-builder.config")
   const config = getConfig("prod")
-  const root = "/repo/packages/ui-mac/resources"
+  const root = "/repo/packages/ext/resources"
   for (const [platform, section] of [["darwin-arm64", config.mac?.extraResources], ["win32-x64", config.win?.extraResources]] as const) {
     const entry = Array.isArray(section) ? section.find((item) => typeof item !== "string" && item.to === "connector-launchers/") : undefined
     if (!entry || typeof entry === "string") throw Error("launchers are not packaged")

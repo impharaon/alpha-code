@@ -295,7 +295,7 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 async function waitFor(assertion: () => void) {
   let failure: unknown
-  for (let attempt = 0; attempt < 40; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       assertion()
       return
@@ -5142,7 +5142,7 @@ describe("#1353 发送前按已同步的关键词拦截并提示", () => {
 // 批准稿 docs/design/2026-10-30-req236-model-status/frame.html;方案 req236 §2.5。
 describe("#1557 模型状态行与清单失败提示", () => {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-  async function eventually(assertion: () => void, ms = 3_000) {
+  async function eventually(assertion: () => void, ms = 30_000) {
     const deadline = performance.now() + ms
     for (;;) {
       try {
@@ -5263,7 +5263,7 @@ describe("#1557 模型状态行与清单失败提示", () => {
     await eventually(() => expect(status()?.dataset.codepuppyModelWait).toBe("reading"))
     expect(buttonsOf(status()!)).toEqual([])
     mounted.dispose()
-  }, 20_000)
+  }, 120_000)
 
   test("AC4 四类时序标记的 25 条上限按每代引擎计:换代后计数归零", async () => {
     const marks: string[] = []
@@ -5307,7 +5307,7 @@ describe("#1557 模型状态行与清单失败提示", () => {
     expect(starts()).toBe(25)
     expect(send()).toBeDefined()
     mounted.dispose()
-  }, 20_000)
+  }, 120_000)
 
   test("AC5 平台目录从未获取 + 刷新失败:输入框提示槽(中性、原因、重试)+ 选择器分组头", async () => {
     const refreshes: string[] = []

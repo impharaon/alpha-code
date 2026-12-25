@@ -1,0 +1,529 @@
+//! A small installation, a data root and a project on disk. The engine is played by whoever gets the notices, and the
+//! office program is a file that nobody runs.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::process::{self, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
+use codepuppy_engine::sidecar_wire::{
+    CheckAdmission, CheckRecord, ConnectorLaunchFailure, DeferredCheckState, DocumentArtifact, DocumentCheckReport,
+    DocumentIssue, DocumentKind, DocumentRenderRequest, OfficeTrial, OfficeTrialFault, OfficeTrialOutcome,
+    OfficeTrialReceipt, PinnedFileKey, UninspectedPage,
+};
+use codepuppy_storage::resolve_data_layout;
+use serde_json::json;
+
+use super::super::pinned_files::PINNED_FILES_MANIFEST;
+use super::*;
+
+const PIN: &str = "libreoffice/darwin-arm64/26.8.3";
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn write(path: &Path, content: impl AsRef<[u8]>) -> Sha256Digest {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content.as_ref()).unwrap();
+    Sha256Digest::hash_bytes(content.as_ref())
+}
+
+fn json_at(path: impl AsRef<Path>) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+struct Bench {
+    root: PathBuf,
+    in_use: Arc<InUse>,
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).ok();
+    }
+}
+
+impl Bench {
+    /// With the packages of an application that was opened once, and `image` as what the office program comes on.
+    fn new(image: &[u8]) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("cp-documents-{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(root.join("project")).unwrap();
+        let bench = Self { root: fs::canonicalize(root).unwrap(), in_use: Arc::default() };
+        let listed = json!([{ "path": "templates/a.docx", "sha256": bench.asset("templates/a.docx", "a template") }]);
+        let templates = json!({ "docx": listed[0] });
+        let list = json!({ "schemaVersion": 1, "files": listed, "templates": templates });
+        write(&bench.root.join("app/document-assets/assets.json"), list.to_string());
+        write(&bench.root.join("app/document-runtime/recalculate.xba"), "calculates");
+        write(&bench.root.join("app/office-runtime/bin/python3"), "python");
+        let sha256 = write(&bench.data("pinned-files").join(PIN).join("office.dmg"), image);
+        let pin = json!({
+            "id": PIN, "family": "libreoffice", "target": "darwin-arm64", "version": "26.8.3", "bytes": image.len(),
+            "originUrl": "https://example.test/office.dmg", "sha256": sha256, "provenanceUrl": "https://example.test/",
+        });
+        let manifest = json!({ "schemaVersion": 1, "files": [pin] });
+        write(&bench.root.join("app").join(PINNED_FILES_MANIFEST), manifest.to_string());
+        write(&bench.root.join("package/skills/docs/SKILL.md"), "leads to the others");
+        bench.installs(true);
+        bench
+    }
+
+    fn asset(&self, name: &str, content: &str) -> Sha256Digest {
+        write(&self.root.join("app/document-assets").join(name), content)
+    }
+
+    fn data(&self, runtime: &str) -> PathBuf {
+        self.root.join("data/runtimes").join(runtime)
+    }
+
+    fn installs(&self, is_on: bool) {
+        let skill = json!({ "kind": "skill", "sourceName": "office-docs", "directory": "skills/docs" });
+        let package = json!({
+            "packageId": "package:office", "scope": "global", "packageRoot": self.root.join("package"),
+            "entries": [{ "enabled": is_on, "tripped": false, "entry": skill }],
+        });
+        write(&self.packages(), json!({ "packages": [package] }).to_string());
+    }
+
+    fn packages(&self) -> PathBuf {
+        self.root.join("packages.json")
+    }
+
+    fn kit(&self) -> DocumentKit {
+        let layout = DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(self.root.join("data").to_str().unwrap()).unwrap(),
+        };
+        let layout = resolve_data_layout(&layout).unwrap();
+        let app = self.root.join("app");
+        let files = Arc::new(PinnedFiles::new(app.join(PINNED_FILES_MANIFEST), &layout, None));
+        let [assets, scripts, python] = [ASSETS, SCRIPTS, OFFICE_PYTHON].map(|name| app.join(name));
+        let root = self.data("document-runtime");
+        fs::create_dir_all(&root).unwrap();
+        DocumentKit {
+            bootstrap: DocumentBootstrap::new(&python, &assets, &scripts, &root, Vec::new()).unwrap(),
+            node: String::from("/app/node"),
+            python,
+            assets,
+            scripts,
+            office: files.named(&PinnedFileKey::new(PIN).unwrap()).unwrap(),
+            files,
+            root,
+            packages: self.packages(),
+            home: self.root.join("home"),
+            template: OnceLock::new(),
+        }
+    }
+
+    /// An engine that listens, with the project open.
+    fn engine(&self, generation: u64) -> Engine {
+        let documents = Documents::new(self.kit(), EngineGeneration::new(generation), Arc::clone(&self.in_use));
+        let (tells, told) = mpsc::channel();
+        documents.speak_by(Box::new(move |notice| tells.send(notice).unwrap()));
+        let engine = Engine { documents: Arc::new(documents), told };
+        engine.opens(&self.place("project"), "first");
+        engine
+    }
+
+    fn place(&self, folder: &str) -> DocumentPlace {
+        let directory = self.root.join(folder);
+        fs::create_dir_all(&directory).unwrap();
+        DocumentPlace { directory: directory.to_str().unwrap().to_owned(), workspace: None }
+    }
+
+    fn caller(&self) -> DocumentCaller {
+        DocumentCaller { location: self.place("project"), session: String::from("ses_1") }
+    }
+
+    /// The office program as an engine before this one left it.
+    fn has_office(&self) -> PathBuf {
+        let place = self.kit().root.join(PIN);
+        write(&place.join("LibreOffice/Contents/MacOS/soffice"), "office");
+        let pin = self.kit().office;
+        let record = json!({ "pinId": PIN, "pinSha256": pin.sha256, "version": pin.version });
+        write(&place.join("document-runtime.json"), record.to_string());
+        place
+    }
+}
+
+struct Engine {
+    documents: Arc<Documents>,
+    told: Receiver<DocumentNotice>,
+}
+
+impl Engine {
+    fn opens(&self, location: &DocumentPlace, name: &str) {
+        let (location, registration_id) = (location.clone(), name.to_owned());
+        let asked = DocumentRequest::VerifyRegister { location, registration_id };
+        assert_eq!(self.documents.at_once(&asked), Some(DocumentAnswer::Done));
+    }
+
+    fn closes(&self, location: &DocumentPlace, name: &str) {
+        let (location, registration_id) = (location.clone(), name.to_owned());
+        let asked = DocumentRequest::VerifyUnregister { location, registration_id };
+        assert_eq!(self.documents.at_once(&asked), Some(DocumentAnswer::Done));
+    }
+
+    fn asks(&self, asked: &DocumentRequest) -> DocumentAnswer {
+        self.documents.answer(asked, &Asking { may_write: &|_| true, user_files: &|_| Ok(Vec::new()) })
+    }
+
+    fn environment(&self, caller: DocumentCaller) -> Result<DocumentEnvironment, String> {
+        match self.asks(&DocumentRequest::Environment { caller }) {
+            DocumentAnswer::Environment(environment) => Ok(*environment),
+            DocumentAnswer::Failed(why) => Err(why),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What it is told next, but for how far a download is.
+    fn hears(&self) -> DocumentNotice {
+        loop {
+            let notice = self.told.recv_timeout(PATIENCE).unwrap();
+            let download = DocumentRuntimeStage::Download;
+            let is_progress = matches!(&notice, DocumentNotice::RuntimeChanged {
+                state: DocumentRuntimeState::Preparing { stage, .. }, ..
+            } if *stage == download);
+            if !is_progress {
+                return notice;
+            }
+        }
+    }
+
+    fn hears_state(&self) -> DocumentRuntimeState {
+        match self.hears() {
+            DocumentNotice::RuntimeChanged { state, .. } => state,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn is_to_try(&self) -> OfficeTrial {
+        match self.hears() {
+            DocumentNotice::Verify(trial) => trial,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Says that the program made a document of `pdf`.
+    fn tried(&self, trial: &OfficeTrial, pdf: &str) {
+        let at = Path::new(&trial.job_root).join("verify-output/control.pdf");
+        let outcome = OfficeTrialOutcome::Completed {
+            version: String::from("26.8.3"),
+            pdf_sha256: write(&at, pdf),
+            pdf_path: at.to_str().unwrap().to_owned(),
+            page_count: 1,
+        };
+        self.documents.tried(OfficeTrialReceipt { reference: trial.reference.clone(), outcome });
+    }
+
+    fn failed(&self, trial: &OfficeTrial) {
+        let (detail, stderr) = (String::from("it broke"), String::from("why"));
+        let outcome =
+            OfficeTrialOutcome::Failed { reason: OfficeTrialFault::Conversion, detail, exit_code: Some(1), stderr };
+        self.documents.tried(OfficeTrialReceipt { reference: trial.reference.clone(), outcome });
+    }
+}
+
+const EXTRACT: DocumentRuntimeState = DocumentRuntimeState::preparing(DocumentRuntimeStage::Extract);
+const VERIFY: DocumentRuntimeState = DocumentRuntimeState::preparing(DocumentRuntimeStage::Verify);
+
+fn ready(place: &Path) -> DocumentRuntimeState {
+    let executable = place.join("LibreOffice/Contents/MacOS/soffice").to_str().unwrap().to_owned();
+    DocumentRuntimeState::Ready { version: String::from("26.8.3"), executable }
+}
+
+/// The names in `folder`.
+fn names(folder: &Path) -> Vec<String> {
+    let entries = fs::read_dir(folder).unwrap();
+    entries.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
+}
+
+#[test]
+fn the_office_program_is_tried_out_by_the_engine_before_anybody_hears_of_it() {
+    let made = Bench::new(b"");
+    write(&made.root.join("image/LibreOffice.app/Contents/MacOS/soffice"), "office");
+    let image = made.root.join("office.dmg");
+    let create = ["create", "-quiet", "-fs", "HFS+", "-volname", "cp-documents-test", "-srcfolder"];
+    let hdiutil = Command::new("/usr/bin/hdiutil").args(create).arg(made.root.join("image")).arg(&image).status();
+    assert!(hdiutil.unwrap().success());
+    let bench = Bench::new(&fs::read(&image).unwrap());
+
+    let engine = bench.engine(7);
+    let environment = engine.environment(bench.caller()).unwrap();
+    assert!(matches!(environment.render_state, DocumentRuntimeState::Preparing { .. }), "{environment:?}");
+    assert_eq!(environment.skills, bench.root.join("package/skills/docs").to_str().unwrap());
+    let work = bench.root.join("project/.document-output");
+    assert_eq!((environment.work_root.as_str(), names(&work)), (work.to_str().unwrap(), vec![".gitignore".to_owned()]));
+    assert_eq!(engine.hears_state(), EXTRACT);
+    assert_eq!(engine.hears_state(), VERIFY);
+    let host = json_at(&environment.python_environment.host);
+    assert_eq!((&host["runtime"], &host["pinId"]), (&json!({ "phase": "preparing", "stage": "verify" }), &json!(PIN)));
+
+    let trial = engine.is_to_try();
+    let (runtime, job) = (Path::new(&trial.runtime_root), PathBuf::from(&trial.job_root));
+    assert!(runtime.join("LibreOffice/Contents/MacOS/soffice").is_file() && !runtime.ends_with("26.8.3"));
+    assert_eq!(json_at(job.join("verify.json"))["templateSha256"], json!(Sha256Digest::hash_bytes(b"a template")));
+    assert!(job.join("fonts.conf").is_file() && job.join("profile/user/registrymodifications.xcu").is_file());
+    // The word of another trial says nothing of this one.
+    let mut other = trial.clone();
+    other.reference.task_id = String::from("other");
+    engine.failed(&other);
+    engine.tried(&trial, "%PDF-1.7");
+    let place = bench.data("document-runtime").join(PIN);
+    assert_eq!(engine.hears_state(), ready(&place));
+    assert!(!runtime.exists() && !job.exists(), "nothing of the trial stays");
+    let later = json_at(&environment.python_environment.host);
+    assert_eq!(later["runtime"]["phase"], "ready");
+    assert!(later["sequence"].as_u64() > host["sequence"].as_u64());
+    assert_eq!(engine.environment(bench.caller()).unwrap().render_state, ready(&place));
+
+    // Another engine tries what is there, and has it unpacked again when it is damaged.
+    let second = bench.engine(8);
+    second.environment(bench.caller()).unwrap();
+    assert_eq!([second.hears_state(), second.hears_state()], [EXTRACT, VERIFY]);
+    let trial = second.is_to_try();
+    assert_eq!(Path::new(&trial.runtime_root), place);
+    second.failed(&trial);
+    assert_eq!(second.hears_state(), VERIFY);
+    let trial = second.is_to_try();
+    assert_ne!(Path::new(&trial.runtime_root), place);
+    // A document that is none is no proof.
+    second.tried(&trial, "no document");
+    let state = second.hears_state();
+    let detail = String::from("LibreOffice verification PDF identity mismatch");
+    assert_eq!(state, DocumentRuntimeState::Failed { failure: ConnectorLaunchFailure::Unknown { detail } });
+    assert_eq!(names(&bench.data("document-runtime").join("libreoffice")), ["darwin-arm64"]);
+}
+
+#[test]
+fn a_folder_that_closes_leaves_the_trial_to_another() {
+    let bench = Bench::new(b"image");
+    let place = bench.has_office();
+    let engine = bench.engine(7);
+    let (project, other) = (bench.place("project"), bench.place("other"));
+    let host = engine.environment(bench.caller()).unwrap().python_environment.host;
+    assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
+    let trial = engine.is_to_try();
+    assert_eq!(trial.reference.location, project);
+    engine.opens(&other, "second");
+    engine.environment(DocumentCaller { location: other.clone(), session: String::from("ses_2") }).unwrap();
+    // The name it had before is not the one it has now.
+    engine.closes(&project, "older");
+    assert_eq!(json_at(&host)["status"], "active");
+    engine.closes(&project, "first");
+    let said = json_at(&host);
+    assert_eq!((&said["status"], &said["reason"]), (&json!("invalidated"), &json!("location-disposed")));
+    assert_eq!(engine.hears(), DocumentNotice::VerifyCancelled(trial.reference));
+    let trial = engine.is_to_try();
+    assert_eq!(trial.reference.location, other);
+    engine.tried(&trial, "%PDF-1.7");
+    assert_eq!(engine.hears_state(), ready(&place));
+
+    let refused = engine.asks(&DocumentRequest::PythonEnvironment { location: project });
+    assert_eq!(
+        refused,
+        DocumentAnswer::Failed(String::from("document Python environment requires a live Location registration"))
+    );
+}
+
+#[test]
+fn nothing_goes_on_for_an_engine_that_is_gone() {
+    let bench = Bench::new(b"image");
+    bench.has_office();
+    let engine = bench.engine(7);
+    let host = PathBuf::from(engine.environment(bench.caller()).unwrap().python_environment.host);
+    assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
+    let job = PathBuf::from(engine.is_to_try().job_root);
+    assert!(host.exists() && job.exists());
+    engine.documents.close();
+    assert!(!host.exists() && !job.exists());
+    assert!(engine.told.try_recv().is_err());
+    assert!(engine.environment(bench.caller()).is_err());
+    // What an application that broke left behind goes with the next one.
+    let left = bench.data("document-runtime").join("python-host/3/x/host.json");
+    write(&left, "{}");
+    bench.engine(9).environment(bench.caller()).unwrap();
+    assert!(!left.exists());
+}
+
+#[test]
+fn a_chat_is_told_why_it_makes_no_documents() {
+    let bench = Bench::new(b"image");
+    let engine = bench.engine(7);
+    let caller = || DocumentRequest::Environment { caller: bench.caller() };
+    let closed = Asking { may_write: &|path| !path.ends_with(".document-output"), user_files: &|_| Ok(Vec::new()) };
+    let refused = engine.documents.answer(&caller(), &closed);
+    assert_eq!(refused, DocumentAnswer::Failed(String::from("document work root is a protected location")));
+    assert_eq!(names(&bench.root.join("project")), Vec::<String>::new());
+
+    let work = bench.root.join("project/.document-output");
+    symlink(&bench.root, &work).unwrap();
+    let refused = engine.environment(bench.caller()).unwrap_err();
+    assert_eq!(refused, ".document-output is not a folder of its own");
+    assert!(!bench.root.join(".gitignore").exists());
+    fs::remove_file(&work).unwrap();
+
+    bench.installs(false);
+    let refused = engine.environment(bench.caller()).unwrap_err();
+    assert_eq!(
+        refused,
+        "document environment unavailable: the Office documents plugin is turned off; install or turn it on in the \
+         Customization Center"
+    );
+    write(&bench.packages(), json!({ "packages": [] }).to_string());
+    assert!(engine.environment(bench.caller()).unwrap_err().contains("is not installed"));
+
+    // The same installation with a file that is not the one that was packed.
+    bench.installs(true);
+    bench.asset("templates/a.docx", "another");
+    let refused = bench.engine(8).environment(bench.caller()).unwrap_err();
+    assert_eq!(refused, "the bundled document files are not what was packed");
+}
+
+/// A document of the project with one page drawn of it, as the tools of the engine leave them.
+struct Drawn {
+    artifact: DocumentArtifact,
+    request: DocumentRenderRequest,
+    job: PathBuf,
+}
+
+fn drawn(bench: &Bench) -> Drawn {
+    let source = bench.root.join("project/a.docx");
+    let source_sha256 = write(&source, "a document");
+    let archive = bench.root.join("project/.document-output/check_1");
+    let job = archive.join("0/render_1");
+    let page = job.join("page-1.png");
+    let pdf = job.join("a.pdf");
+    let path = source.to_str().unwrap().to_owned();
+    let artifact = DocumentArtifact {
+        check_id: String::from("check_1"),
+        kind: DocumentKind::Docx,
+        source_path: path.clone(),
+        source_sha256,
+        artifact_path: pdf.to_str().unwrap().to_owned(),
+        artifact_sha256: write(&pdf, "%PDF-"),
+    };
+    let request = DocumentRenderRequest {
+        kind: DocumentKind::Docx,
+        path,
+        output_path: None,
+        dpi: None,
+        viewport: None,
+        template_path: None,
+    };
+    let page = json!({ "number": 1, "path": page, "sha256": write(&page, "a page"), "width": 1, "height": 1 });
+    let mut receipt = serde_json::to_value(&artifact).unwrap();
+    for (name, value) in
+        [("id", json!("render_1")), ("revision", json!(0)), ("pageCount", json!(1)), ("pages", json!([page]))]
+    {
+        receipt[name] = value;
+    }
+    write(&job.join("receipt.json"), receipt.to_string());
+    let identity = json!({ "caller": bench.caller(), "request": request });
+    write(&archive.join("identity.json"), identity.to_string());
+    let view = json!({ "page": 1, "path": page["path"], "sha256": page["sha256"], "inspected": true });
+    write(&job.join("read-evidence.json"), json!({ "sessionID": "ses_1", "views": [view] }).to_string());
+    Drawn { artifact, request, job }
+}
+
+#[test]
+fn a_check_that_waited_goes_on_in_its_chat_once() {
+    let bench = Bench::new(b"image");
+    let place = bench.has_office();
+    let Drawn { artifact, request, .. } = drawn(&bench);
+    let check = DeferredDocumentCheck {
+        id: String::from("check_1"),
+        location: bench.place("project"),
+        session: String::from("ses_1"),
+        notification: String::from("msg_1"),
+        source_sha256: artifact.source_sha256,
+        request,
+        artifact,
+        revision: 0,
+        state: DeferredCheckState::Admitted,
+        report: None,
+    };
+    let defer = |engine: &Engine, check: &DeferredDocumentCheck| {
+        engine.asks(&DocumentRequest::Defer { input: Box::new(check.clone()) })
+    };
+    let kept = || json_at(bench.data("document-runtime").join("checks/check_1.json"));
+    let engine = bench.engine(7);
+    let of_another = DeferredDocumentCheck { session: String::from("ses_2"), ..check.clone() };
+    assert!(matches!(defer(&engine, &of_another), DocumentAnswer::Failed(_)), "it is not the check of that chat");
+    assert_eq!(defer(&engine, &check), DocumentAnswer::Done);
+    assert_eq!(kept()["state"], "waiting-runtime");
+    // Nobody goes on with it here, and the application ends.
+    engine.documents.close();
+
+    let engine = bench.engine(8);
+    let ready_for = |location: &DocumentPlace| DocumentRequest::ReadyRegister { location: location.clone() };
+    engine.documents.at_once(&ready_for(&check.location));
+    engine.documents.go_on_with_checks();
+    assert_eq!([engine.hears_state(), engine.hears_state()], [EXTRACT, VERIFY]);
+    engine.tried(&engine.is_to_try(), "%PDF-1.7");
+    assert_eq!(engine.hears_state(), ready(&place));
+    let told = DeferredDocumentCheck { state: DeferredCheckState::Admitting, ..check.clone() };
+    assert_eq!(engine.hears(), DocumentNotice::CheckReady(Box::new(told.clone())));
+    // It is told again only to a folder that was opened again.
+    engine.documents.go_on_with_checks();
+    assert!(engine.told.try_recv().is_err());
+    engine.documents.at_once(&DocumentRequest::ReadyUnregister { location: check.location.clone() });
+    engine.documents.at_once(&ready_for(&check.location));
+    engine.documents.go_on_with_checks();
+    assert_eq!(engine.hears(), DocumentNotice::CheckReady(Box::new(told)));
+    let admitted = |notification: &str| CheckAdmission::Admitted {
+        check: check.id.clone(),
+        notification: notification.to_owned(),
+    };
+    engine.documents.admitted(&check.location, &admitted("msg_1"));
+    assert_eq!(kept()["state"], "admitted");
+    engine.documents.go_on_with_checks();
+    assert!(engine.told.try_recv().is_err());
+}
+
+#[test]
+fn what_the_model_saw_counts_for_the_pages_it_was_shown() {
+    let bench = Bench::new(b"image");
+    let engine = bench.engine(7);
+    let Drawn { artifact, job, .. } = drawn(&bench);
+    let report = DocumentCheckReport {
+        check_id: String::from("check_1"),
+        render_id: String::from("render_1"),
+        revision: 0,
+        is_final: true,
+        inspected_pages: vec![1],
+        uninspected: Vec::new(),
+        observations: vec![DocumentIssue { page: 1, detail: String::from("fine") }],
+        fixes: Vec::new(),
+        remaining: Vec::new(),
+        formula_check: None,
+    };
+    let record = |report: &DocumentCheckReport| {
+        let (check_id, report) = (String::from("check_1"), report.clone());
+        let input = CheckRecord { caller: bench.caller(), check_id, report };
+        match engine.asks(&DocumentRequest::RecordCheck { input: Box::new(input) }) {
+            DocumentAnswer::Done => String::from("kept"),
+            DocumentAnswer::Failed(why) => why,
+            other => panic!("{other:?}"),
+        }
+    };
+    let twice = UninspectedPage { page: 1, reason: String::from("again") };
+    let twice = DocumentCheckReport { uninspected: vec![twice], ..report.clone() };
+    assert_eq!(record(&twice), "document check must account for each rendered page exactly once");
+    let evidence = fs::read(job.join("read-evidence.json")).unwrap();
+    let unread = String::from_utf8(evidence.clone()).unwrap().replace(r#""inspected":true"#, r#""inspected":false"#);
+    write(&job.join("read-evidence.json"), unread);
+    assert_eq!(record(&report), "document inspection has no successful visual evidence");
+    write(&job.join("read-evidence.json"), evidence);
+    write(&job.join("page-1.png"), "another page");
+    assert_eq!(record(&report), "document page changed since rendering");
+    write(&job.join("page-1.png"), "a page");
+    write(Path::new(&artifact.source_path), "changed");
+    assert_eq!(record(&report), "document source changed since rendering");
+    write(Path::new(&artifact.source_path), "a document");
+    assert!(!job.join("check.json").exists());
+    assert_eq!(record(&report), "kept");
+    assert_eq!(json_at(job.join("check.json")), serde_json::to_value(&report).unwrap());
+}

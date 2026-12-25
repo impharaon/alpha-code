@@ -11,6 +11,7 @@ use codepuppy_contracts::entities::ReleaseChannel;
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStoragePaths, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_platform::login_shell::search_path;
 use codepuppy_platform::release_manifest::ReleaseVersion;
 use codepuppy_platform::system::app_update::{
     AppUpdatePort, AppUpdates, FailedInstallation, OfferedRelease, ReleaseSource, UpdateFailure,
@@ -18,7 +19,6 @@ use codepuppy_platform::system::app_update::{
 use codepuppy_platform::system::command_line::{CommandLinePort, CommandLineTool};
 use codepuppy_platform::system::files::CopyPlace;
 use codepuppy_platform::system::log_files::{LogFiles, LogPort};
-use codepuppy_platform::system::login_shell::search_path;
 use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, SystemLogArchive};
 use codepuppy_platform::system::relaunch::SystemRelaunch;
 use codepuppy_platform::{
@@ -69,7 +69,8 @@ impl SystemPorts {
             diagnostics.write_to(Arc::clone(&logs.log));
             logs.folders.push(("server-1", engine_logs(storage)));
         }
-        diagnostics.note(|| format!("{} starts", crate::bindings::account::build_line(codepuppy_ui::Locale::EnUs)));
+        diagnostics
+            .note(|| format!("{} starts", crate::bindings::build_identity::build_line(codepuppy_ui::Locale::EnUs)));
         self
     }
 
@@ -108,8 +109,9 @@ fn started_with() -> Vec<OsString> {
 
 /// The command in a terminal that opens `program`. Only macOS has one.
 fn command_line(program: &Path) -> Option<Arc<dyn CommandLinePort>> {
-    let folder = user_home().ok().filter(|_| host_target() == HostTarget::MacOs)?.join(".local").join("bin");
-    Some(Arc::new(CommandLineTool::new(program, folder, || search_path().unwrap_or_default())))
+    let home = user_home().ok().filter(|_| host_target() == HostTarget::MacOs)?;
+    let folder = home.join(".local").join("bin");
+    Some(Arc::new(CommandLineTool::new(program, folder, move || search_path(&home).unwrap_or_default())))
 }
 
 fn downloads() -> Option<PathBuf> {

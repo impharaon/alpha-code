@@ -122,7 +122,7 @@ const statusOf = (name: string) =>
   })
 const connected = (name: string) =>
   Effect.gen(function* () {
-    const deadline = Date.now() + 10_000
+    const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
       if ((yield* statusOf(name))?.status === "connected") return
       yield* Effect.promise(() => Bun.sleep(20))

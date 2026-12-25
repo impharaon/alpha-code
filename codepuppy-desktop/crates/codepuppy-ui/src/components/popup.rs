@@ -285,7 +285,7 @@ impl Part for Popover {
         let name = draw.say(self.title.as_ref().unwrap_or(self.trigger.label()));
         let title = self.title.as_ref().map(|title| {
             let words = draw.label(draw.say(title), TextSize::Caption, Weight::Medium, palette.text_muted);
-            row().pt(6.0).pr(8.0).pb(4.0).pl(8.0).child(words)
+            row().my(10.0).pt(6.0).pr(8.0).pb(4.0).pl(8.0).child(words)
         });
         let children = if self.closes_on_press && self.is_open.is_none() {
             crate::render::in_column(&self.children, |node| draw.host.node_in_popup(node, key)).collect()

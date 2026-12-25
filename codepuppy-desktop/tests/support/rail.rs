@@ -2,13 +2,14 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_desktop::WindowShell;
-use codepuppy_ui::components::{menu_item_key, popup_key};
+use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_ui::components::{CodeView, Tree, menu_item_key, popup_key, tree_row_key};
 use codepuppy_ui::host::{Key, Mods, Runtime};
-use codepuppy_ui::{I18nCatalog, Locale, Message};
-use feature_workspace::{FILE_MENU_KEY, FILE_OPTION_KEY, FOLDER_MENU_KEY, WAY_KEY, WorkspaceTab};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message};
+use feature_workspace::{FILE_MENU_KEY, FILES_KEY, FOLDER_MENU_KEY, MARKDOWN_KEY, WAY_KEY, WorkspaceTab};
 
-use crate::entrypoints::{choose, drawn, offers, until};
-use crate::support::{a11y_node, element, key, label_of, press};
+use crate::entrypoints::{drawn, id_of, node, until};
+use crate::support::{a11y_node, element, host_of, key, label_of, press, refresh};
 
 /// Shows the page under `tab`.
 pub fn turn_to(rt: &mut Runtime<WindowShell>, tab: WorkspaceTab) {
@@ -19,7 +20,10 @@ pub fn turn_to(rt: &mut Runtime<WindowShell>, tab: WorkspaceTab) {
 
 /// Whether the folder the window is in lists `name`.
 pub fn lists(rt: &Runtime<WindowShell>, name: &str) -> bool {
-    offers(rt, FILE_OPTION_KEY, name).is_some()
+    let page = node(rt, FILES_KEY);
+    let list = page.as_ref().and_then(|node| <&Tree>::try_from(node).ok());
+    let is_it = |label: &ChoiceLabel| matches!(label, ChoiceLabel::Text(label) if label == name);
+    list.is_some_and(|list| list.rows.iter().any(|row| is_it(&row.label)))
 }
 
 /// Goes to the files and waits until `name` is among them.
@@ -31,7 +35,22 @@ pub fn finds(rt: &mut Runtime<WindowShell>, name: &str) {
 /// Opens the file or folder `name` of the folder the window is in.
 pub fn enter(rt: &mut Runtime<WindowShell>, name: &str) {
     finds(rt, name);
-    choose(rt, FILE_OPTION_KEY, name);
+    press(rt, &file(name));
+}
+
+/// The key of `name` in the list of the folder the window is in.
+pub fn file(name: &str) -> String {
+    tree_row_key(FILES_KEY, name)
+}
+
+/// What the text says that is open: as it is written, or one in Markdown as it reads.
+pub fn reads(rt: &Runtime<WindowShell>) -> Option<String> {
+    if let Some(page) = node(rt, "workspace/preview-text") {
+        return Some(<&CodeView>::try_from(&page).unwrap().code.to_string());
+    }
+    node(rt, MARKDOWN_KEY)?;
+    let PreviewStatus::Ready(shown) = host_of(rt).preview_pane(id_of(rt))?.status else { return None };
+    if let PreviewBody::Text { text, .. } = shown.body { Some(text.to_string()) } else { None }
 }
 
 /// Goes back to the folder that is open.
@@ -42,6 +61,8 @@ pub fn back_to_the_first(rt: &mut Runtime<WindowShell>) {
 
 /// The entries of the menu keyed `menu`, which this opens: the words and the key of each that can be pressed.
 fn entries(rt: &mut Runtime<WindowShell>, menu: &str) -> Vec<(String, String)> {
+    // What the last wait saw may not be on the window yet, and a press is about what was drawn.
+    refresh(rt);
     if menu == FOLDER_MENU_KEY {
         if element(rt, menu).is_none() {
             turn_to(rt, WorkspaceTab::Files);
@@ -55,7 +76,11 @@ fn entries(rt: &mut Runtime<WindowShell>, menu: &str) -> Vec<(String, String)> {
     } else {
         press(rt, menu);
     }
-    assert!(element(rt, &popup_key(menu)).is_some() || element(rt, &menu_item_key(menu, 0)).is_some(), "{menu}");
+    assert!(
+        element(rt, &popup_key(menu)).is_some() || element(rt, &menu_item_key(menu, 0)).is_some(),
+        "{menu}: {:?}",
+        drawn(rt)
+    );
     let keys = (0..20).map(|index| menu_item_key(menu, index));
     let keys = keys.filter(|key| element(rt, key).is_some_and(|entry| !entry.disabled));
     // A line between two groups has no words.

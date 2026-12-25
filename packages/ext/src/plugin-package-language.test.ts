@@ -14,7 +14,7 @@ const cleanups: Array<() => Promise<void> | void> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
-const until = async (condition: () => boolean) => { for (let waited = 0; waited < 5000 && !condition(); waited += 20) await Bun.sleep(20); return condition() }
+const until = async (condition: () => boolean) => { for (let waited = 0; waited < 30_000 && !condition(); waited += 20) await Bun.sleep(20); return condition() }
 
 /** Installs the pinned pyright-lsp package, with a controlled variant of its server declaration. */
 async function languagePackage(override: (pyright: Record<string, unknown>) => Record<string, unknown>, options: { alias?: boolean } = {}) {

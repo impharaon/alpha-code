@@ -34,13 +34,13 @@ pub use claims::{
 };
 pub use credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
-    CredentialRevision, CredentialTable, EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope,
-    TokenPurpose,
+    CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource,
+    PkceChallengeState, PlatformPurposeScope, TokenPurpose,
 };
 pub use environments::{
     DiscoveredEndpoints, Edition, EndpointError, EndpointInputs, EndpointKey, EndpointSet, EndpointSource, EndpointUrl,
-    EnvironmentTier, EnvironmentsError, EnvironmentsV1, ModelRoute, ProcessEndpointOverrides, RegistryPolicy,
-    RouteMode, RouteSelection,
+    EnvironmentTier, EnvironmentsError, EnvironmentsV1, GITHUB_RELAY_HOST, ModelRoute, ProcessEndpointOverrides,
+    RegistryPolicy, RouteMode, RouteSelection,
 };
 pub use gateway::{
     AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, WalletSession, base64url,

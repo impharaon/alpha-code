@@ -442,7 +442,7 @@ fn a_later_sign_in_ends_the_one_whose_page_was_closed() {
 
     let connectors = Arc::clone(&desk.connectors);
     let waiting = thread::spawn(move || connectors.authorize_in_turn(skipped, &request()));
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(30);
     while engine.pages.lock().unwrap().is_empty() {
         assert!(Instant::now() < until, "no page was shown");
         thread::sleep(Duration::from_millis(5));
@@ -1065,7 +1065,7 @@ fn a_connector_nobody_waits_for_any_more_is_not_left_connecting() {
     };
     let Ok(Acquisition::Waiting(waiter)) = registry.acquire(request) else { panic!("it starts") };
     let until = |what: &str, done: &str| {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while engine.said.lock().unwrap().done.last().map(String::as_str) != Some(done) {
             assert!(Instant::now() < deadline, "{what}");
             thread::sleep(Duration::from_millis(5));

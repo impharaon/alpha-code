@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR, documentBootstrap, documentResources, documentRuntimeResources, officePythonPath, readDocumentAssets } from "./document-resources"
 import { readPinnedFiles } from "./pinned-files"
-import { checkOfficeRuntime } from "../../scripts/target-arch"
+import { checkOfficeRuntime } from "../../../ext/scripts/program-artifacts"
 
 const temporary: string[] = []
 afterEach(() => {
@@ -23,7 +23,7 @@ describe("document resources", () => {
     cpSync(join(import.meta.dir, "../..", entry.from), join(root, entry.to), { recursive: true })
     const result = documentRuntimeResources(root)
     expect(readFileSync(result.verify, "utf8")).toContain("pypdfium2.PdfDocument")
-    expect(readFileSync(result.render, "utf8")).toEqual(readFileSync(join(import.meta.dir, "../../resources/document-runtime/render_document.py"), "utf8"))
+    expect(readFileSync(result.render, "utf8")).toEqual(readFileSync(join(import.meta.dir, "../../../ext/resources/document-runtime/render_document.py"), "utf8"))
     expect(readFileSync(result.updateFields, "utf8")).toContain("getDocumentIndexes()")
     rmSync(result.verify)
     expect(() => documentRuntimeResources(root)).toThrow()
@@ -88,7 +88,7 @@ describe("document resources", () => {
     const entries = getConfig("prod").extraResources
     if (!Array.isArray(entries)) throw Error("missing resources")
     const source = join(import.meta.dir, "../../../ext/test-fixtures/document-assets")
-    const matchers = entries.flatMap((entry) => typeof entry !== "string" && entry.from.startsWith(DOCUMENT_ASSET_BUILD_DIR + "/") ? [new copier.FileMatcher(join(source, entry.from.slice(DOCUMENT_ASSET_BUILD_DIR.length)), join(root, entry.to), (value: string) => value, entry.filter)] : [])
+    const matchers = entries.flatMap((entry) => typeof entry !== "string" && entry.from.startsWith(`../ext/${DOCUMENT_ASSET_BUILD_DIR}/`) ? [new copier.FileMatcher(join(source, entry.from.slice(`../ext/${DOCUMENT_ASSET_BUILD_DIR}`.length)), join(root, entry.to), (value: string) => value, entry.filter)] : [])
     await copier.copyFiles(matchers)
     expect(readDocumentAssets(join(root, "document-assets")).files.length).toBeGreaterThan(0)
     expect(readFileSync(join(root, "document-assets/node_modules/docx/LICENSE"))).toEqual(readFileSync(join(source, "node_modules/docx/LICENSE")))
@@ -106,7 +106,7 @@ describe("document resources", () => {
     const { getConfig } = await import("../../electron-builder.config")
     const entries = getConfig("prod").extraResources
     if (!Array.isArray(entries)) throw new Error("missing resources")
-    expect(entries.filter((entry) => typeof entry !== "string" && entry.to === "document-assets/")).toEqual([{ from: `${DOCUMENT_ASSET_BUILD_DIR}/`, to: "document-assets/" }])
+    expect(entries.filter((entry) => typeof entry !== "string" && entry.to === "document-assets/")).toEqual([{ from: `../ext/${DOCUMENT_ASSET_BUILD_DIR}/`, to: "document-assets/" }])
     const mac = getConfig("prod").mac?.extraResources
     expect([...entries, ...(Array.isArray(mac) ? mac : [])].filter((entry) => typeof entry !== "string" && entry.to === "office-runtime/")).toHaveLength(1)
   })
@@ -138,7 +138,7 @@ test("factory-skills is retired: not in resources/, not declared for packaging, 
 // Integration layer: the bootstrap projection ext registers with is the host's own resolution, not a second path convention.
 test("the document bootstrap projection carries the host's resolved paths and only the trusted LibreOffice pins", () => {
   const input = fixture(true)
-  cpSync(join(import.meta.dir, "../../resources/document-runtime"), join(input.resourcesRoot, "document-runtime"), { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/resources/document-runtime"), join(input.resourcesRoot, "document-runtime"), { recursive: true })
   const manifest = readPinnedFiles()
   const userData = realpathSync(mkdtempSync(join(tmpdir(), "document-bootstrap-user-"))); temporary.push(userData)
   const projection = documentBootstrap({ ...input, userData, manifest })
@@ -172,7 +172,7 @@ test("Office runtime copy sources follow the packaging target, including Windows
   const { getConfig } = await import("../../electron-builder.config")
   const config = getConfig("prod")
   const windows = config.win?.extraResources
-  expect(Array.isArray(windows) && windows.filter((entry) => typeof entry !== "string" && entry.to === "office-runtime/")).toEqual([expect.objectContaining({ from: `${OFFICE_RUNTIME_BUILD_DIR}/win32-x64/`, to: "office-runtime/" })])
+  expect(Array.isArray(windows) && windows.filter((entry) => typeof entry !== "string" && entry.to === "office-runtime/")).toEqual([expect.objectContaining({ from: `../ext/${OFFICE_RUNTIME_BUILD_DIR}/win32-x64/`, to: "office-runtime/" })])
   const mac = config.mac?.extraResources
   expect(Array.isArray(mac) && mac.some((entry) => typeof entry !== "string" && entry.to === "office-runtime/" && !entry.from.includes("win32"))).toBe(true)
   expect(Array.isArray(config.extraResources) && config.extraResources.some((entry) => typeof entry !== "string" && entry.to === "office-runtime/")).toBe(false)

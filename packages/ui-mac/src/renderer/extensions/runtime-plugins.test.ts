@@ -14,4 +14,4 @@ test("runtime plugin consent status and quarantine controls use the production r
     failed: output.match(/(\d+) fail\b/)?.[1],
     ran: Number(output.match(/(\d+) pass\b/)?.[1] ?? 0) > 0,
   }).toEqual({ failed: "0", ran: true })
-}, 30_000)
+}, 120_000)

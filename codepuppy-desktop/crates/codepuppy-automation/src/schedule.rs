@@ -1,10 +1,10 @@
 //! Deterministic schedules and the sleep/wake catch-up evaluator (writer `local-schedule`).
 //!
-//! Every computation is pure over UTC instants supplied by the caller's [`ClockPort`]; a
-//! fixed offset stands for the user's time zone. A schedule yields *slots*: the exact instants
-//! it is due. A run is identified by its automation and slot, so a timer that fires twice for
-//! one slot cannot start two runs. After the machine sleeps through several slots, catch-up
-//! fires at most once ([`CatchUpPolicy::RunOnceOnWake`]) or not at all
+//! Every computation is pure over UTC instants supplied by the caller's [`ClockPort`] and the
+//! [`LocalZone`] read from it: a time of the day is one of the clock on the user's wall, wherever that
+//! hangs. A schedule yields *slots*: the exact instants it is due. A run is identified by its automation
+//! and slot, so a timer that fires twice for one slot cannot start two runs. After the machine sleeps
+//! through several slots, catch-up fires at most once ([`CatchUpPolicy::RunOnceOnWake`]) or not at all
 //! ([`CatchUpPolicy::SkipMissed`]).
 //!
 //! [`ClockPort`]: codepuppy_contracts::ports::ClockPort
@@ -14,21 +14,21 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::DomainError;
+use crate::cron::Cron;
+use crate::local_time::{DAY_MS, LocalZone, MINUTE_MS};
 
-const MINUTE_MS: i64 = 60_000;
-const HOUR_MS: i64 = 60 * MINUTE_MS;
-const DAY_MS: i64 = 24 * HOUR_MS;
-/// Shortest interval; protects the machine from a busy loop of runs (ADR-022).
-pub const MIN_INTERVAL_MINUTES: u32 = 5;
+/// Shortest interval.
+pub const MIN_INTERVAL_MINUTES: u32 = 1;
 /// A slot fired within this long after it was due counts as on time, not as missed.
 pub const ON_TIME_GRACE_MS: i64 = 2 * MINUTE_MS;
-/// Largest UTC offset a time zone uses, in minutes.
-pub const MAX_TZ_OFFSET_MINUTES: i16 = 14 * 60;
 /// Upper bound on slots counted for one catch-up; the count saturates beyond it.
 const MAX_COUNTED_SLOTS: u32 = 100_000;
+/// How far ahead the next time of a cron expression is looked for. One that does not come by then, like
+/// the thirtieth of February, never does.
+const SEARCH_LIMIT_MS: i64 = 400 * DAY_MS;
 
 /// When an automation is due.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ScheduleSpec {
     /// Every `every_minutes`, aligned to the task's anchor so the beat never drifts.
@@ -36,50 +36,38 @@ pub enum ScheduleSpec {
         #[serde(rename = "everyMinutes")]
         every_minutes: u32,
     },
-    /// Every day at `hour:minute` in the zone `tz_offset_minutes` east of UTC.
-    DailyAt {
-        hour: u8,
-        minute: u8,
-        #[serde(rename = "tzOffsetMinutes")]
-        tz_offset_minutes: i16,
-    },
-    /// On the weekdays of `weekdays_mask` (bit 0 Monday … bit 6 Sunday) at `hour:minute`.
-    Weekly {
-        #[serde(rename = "weekdaysMask")]
-        weekdays_mask: u8,
-        hour: u8,
-        minute: u8,
-        #[serde(rename = "tzOffsetMinutes")]
-        tz_offset_minutes: i16,
-    },
+    /// At the times of the clock on the wall that `expr` names.
+    Cron { expr: Cron },
     /// Once, at this instant.
     OnceAt { at: UtcTimestamp },
 }
 
 impl ScheduleSpec {
-    /// Refuses intervals under five minutes, impossible clock times, empty weekday sets and
-    /// offsets no time zone uses.
+    /// The schedule of a cron expression.
+    pub fn cron(expression: &str) -> Result<Self, DomainError> {
+        Ok(Self::Cron { expr: Cron::parse(expression)? })
+    }
+
+    /// Refuses an interval that is none.
     pub fn validate(&self) -> Result<(), DomainError> {
-        let clock_ok =
-            |hour: u8, minute: u8, offset: i16| hour < 24 && minute < 60 && offset.abs() <= MAX_TZ_OFFSET_MINUTES;
-        let valid = match *self {
-            Self::Interval { every_minutes } => every_minutes >= MIN_INTERVAL_MINUTES,
-            Self::DailyAt { hour, minute, tz_offset_minutes } => clock_ok(hour, minute, tz_offset_minutes),
-            Self::Weekly { weekdays_mask, hour, minute, tz_offset_minutes } => {
-                weekdays_mask != 0 && weekdays_mask < 0x80 && clock_ok(hour, minute, tz_offset_minutes)
+        match self {
+            Self::Interval { every_minutes } if *every_minutes < MIN_INTERVAL_MINUTES => {
+                Err(DomainError::InvalidSchedule)
             }
-            Self::OnceAt { .. } => true,
-        };
-        if valid { Ok(()) } else { Err(DomainError::InvalidSchedule) }
+            _ => Ok(()),
+        }
     }
 
     /// The first slot strictly after `after`. `anchor` aligns intervals (the task's creation
     /// instant). `None` when the schedule never fires again.
-    pub fn next_after(&self, after: UtcTimestamp, anchor: UtcTimestamp) -> Option<UtcTimestamp> {
+    ///
+    /// A time of the day that `zone` skips when the clock is put forward does not come that day, and one
+    /// it has twice when the clock is put back comes twice.
+    pub fn next_after(&self, after: UtcTimestamp, anchor: UtcTimestamp, zone: &LocalZone) -> Option<UtcTimestamp> {
         let after_ms = after.epoch_millis();
-        match *self {
+        match self {
             Self::Interval { every_minutes } => {
-                let step = i64::from(every_minutes.max(1)).checked_mul(MINUTE_MS)?;
+                let step = i64::from((*every_minutes).max(1)).checked_mul(MINUTE_MS)?;
                 let base = anchor.epoch_millis();
                 if base > after_ms {
                     return Some(anchor);
@@ -87,15 +75,8 @@ impl ScheduleSpec {
                 let periods = after_ms.checked_sub(base)?.div_euclid(step).checked_add(1)?;
                 base.checked_add(periods.checked_mul(step)?).map(UtcTimestamp::from_epoch_millis)
             }
-            Self::DailyAt { hour, minute, tz_offset_minutes } => {
-                next_local_time(after_ms, hour, minute, tz_offset_minutes, |_| true)
-            }
-            Self::Weekly { weekdays_mask, hour, minute, tz_offset_minutes } => {
-                next_local_time(after_ms, hour, minute, tz_offset_minutes, |weekday| {
-                    weekdays_mask & (1 << weekday) != 0
-                })
-            }
-            Self::OnceAt { at } => (at > after).then_some(at),
+            Self::Cron { expr } => next_on_the_wall(expr, after_ms, zone).map(UtcTimestamp::from_epoch_millis),
+            Self::OnceAt { at } => (*at > after).then_some(*at),
         }
     }
 
@@ -105,17 +86,18 @@ impl ScheduleSpec {
         from: UtcTimestamp,
         to: UtcTimestamp,
         anchor: UtcTimestamp,
+        zone: &LocalZone,
     ) -> (u32, Option<UtcTimestamp>) {
         if from > to {
             return (0, None);
         }
         let Some(first) = from.epoch_millis().checked_sub(1).and_then(|before| {
-            self.next_after(UtcTimestamp::from_epoch_millis(before), anchor).filter(|slot| *slot <= to)
+            self.next_after(UtcTimestamp::from_epoch_millis(before), anchor, zone).filter(|slot| *slot <= to)
         }) else {
             return (0, None);
         };
-        if let Self::Interval { every_minutes } = *self {
-            let step = i64::from(every_minutes.max(1)) * MINUTE_MS;
+        if let Self::Interval { every_minutes } = self {
+            let step = i64::from((*every_minutes).max(1)) * MINUTE_MS;
             let extra = (to.epoch_millis() - first.epoch_millis()).div_euclid(step);
             let count = u32::try_from(extra.saturating_add(1)).unwrap_or(u32::MAX).min(MAX_COUNTED_SLOTS);
             let last = first.checked_add_millis(extra.saturating_mul(step));
@@ -124,7 +106,7 @@ impl ScheduleSpec {
         let mut count = 1u32;
         let mut last = first;
         while count < MAX_COUNTED_SLOTS {
-            match self.next_after(last, anchor) {
+            match self.next_after(last, anchor, zone) {
                 Some(slot) if slot <= to => {
                     count += 1;
                     last = slot;
@@ -136,29 +118,20 @@ impl ScheduleSpec {
     }
 }
 
-/// ISO weekday (0 Monday … 6 Sunday) of the local day starting at `local_day_ms`.
-fn weekday(local_day_ms: i64) -> u32 {
-    // 1970-01-01 was a Thursday (ISO weekday index 3).
-    u32::try_from(local_day_ms.div_euclid(DAY_MS).checked_add(3).unwrap_or(0).rem_euclid(7)).unwrap_or(0)
-}
-
-/// The first local `hour:minute` after `after_ms` on a day whose weekday `admits`.
-fn next_local_time(
-    after_ms: i64,
-    hour: u8,
-    minute: u8,
-    offset_minutes: i16,
-    admits: impl Fn(u32) -> bool,
-) -> Option<UtcTimestamp> {
-    let offset = i64::from(offset_minutes) * MINUTE_MS;
-    let local = after_ms.checked_add(offset)?;
-    let day = local.div_euclid(DAY_MS).checked_mul(DAY_MS)?;
-    let time = i64::from(hour) * HOUR_MS + i64::from(minute) * MINUTE_MS;
-    (0..=7).find_map(|days| {
-        let start = day.checked_add(DAY_MS.checked_mul(days)?)?;
-        let candidate = start.checked_add(time)?;
-        (candidate > local && admits(weekday(start))).then(|| UtcTimestamp::from_epoch_millis(candidate - offset))
-    })
+/// The first whole minute after `after_ms` at which the clock on the wall shows a time of `cron`. Between
+/// two changes of the zone's offset, that clock runs as UTC does.
+fn next_on_the_wall(cron: &Cron, after_ms: i64, zone: &LocalZone) -> Option<i64> {
+    let mut from = after_ms.div_euclid(MINUTE_MS).checked_add(1)?.checked_mul(MINUTE_MS)?;
+    let limit = from.checked_add(SEARCH_LIMIT_MS)?;
+    while from < limit {
+        let (offset, changes) = zone.span(from);
+        let until = changes.map_or(limit, |changes| changes.min(limit));
+        if let Some(local) = cron.first_within(from.checked_add(offset)?, until.checked_add(offset)?) {
+            return Some(local - offset);
+        }
+        from = until;
+    }
+    None
 }
 
 /// What to do when a slot comes due while a run of the same automation is still active.
@@ -177,9 +150,9 @@ pub enum OverlapPolicy {
 #[serde(rename_all = "kebab-case")]
 pub enum CatchUpPolicy {
     /// Skip missed slots and wait for the next one.
-    #[default]
     SkipMissed,
     /// Run once for all missed slots together.
+    #[default]
     RunOnceOnWake,
 }
 
@@ -225,11 +198,11 @@ pub struct DueDecision {
 }
 
 /// The schedule facts the evaluator reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScheduleState<'a> {
     pub automation: &'a AutomationId,
     pub enabled: bool,
-    pub spec: ScheduleSpec,
+    pub spec: &'a ScheduleSpec,
     pub overlap: OverlapPolicy,
     pub catch_up: CatchUpPolicy,
     pub anchor: UtcTimestamp,
@@ -239,15 +212,15 @@ pub struct ScheduleState<'a> {
 /// Decides what is due at `now`. A wakeup at most [`ON_TIME_GRACE_MS`] after a single slot
 /// fires it; anything later is catch-up and follows the catch-up policy, firing at most once
 /// for the latest missed slot.
-pub fn evaluate(state: &ScheduleState<'_>, now: UtcTimestamp, busy: Busy) -> DueDecision {
+pub fn evaluate(state: &ScheduleState<'_>, now: UtcTimestamp, zone: &LocalZone, busy: Busy) -> DueDecision {
     let Some(due) = state.next_due.filter(|_| state.enabled) else {
         return DueDecision { action: DueAction::Wait, next_due: state.next_due };
     };
     if due > now {
         return DueDecision { action: DueAction::Wait, next_due: Some(due) };
     }
-    let next_due = state.spec.next_after(now, state.anchor);
-    let (count, latest) = state.spec.slots_within(due, now, state.anchor);
+    let next_due = state.spec.next_after(now, state.anchor, zone);
+    let (count, latest) = state.spec.slots_within(due, now, state.anchor, zone);
     let latest = latest.unwrap_or(due);
     let on_time = count <= 1 && now.epoch_millis().saturating_sub(due.epoch_millis()) <= ON_TIME_GRACE_MS;
     let slot = match (on_time, state.catch_up) {

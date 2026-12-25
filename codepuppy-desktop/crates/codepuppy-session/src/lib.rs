@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chats;
+pub mod comments;
 pub mod composer;
 pub mod dock;
 pub mod elicitation;
@@ -36,6 +37,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
+pub use comments::ReviewComment;
 pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
@@ -83,11 +85,24 @@ pub struct Draft {
     pub agent: Option<String>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
-    /// What was picked from the list for the text. It goes along while the text still says it.
+    /// What was picked from the list for the text, the last pick at the end. It goes along where the text says it,
+    /// so what the user takes out and brings back goes along again.
     pub mentions: Vec<composer::Mention>,
 }
 
 impl Draft {
+    /// Whether the user sees nothing in it that they wrote or chose.
+    pub fn is_blank(&self) -> bool {
+        let Self { text, attachments, agent, model, variant, mentions: _ } = self;
+        text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
+    }
+
+    /// `mention` was picked.
+    pub(crate) fn mention(&mut self, mention: composer::Mention) {
+        self.mentions.retain(|known| *known != mention);
+        self.mentions.push(mention);
+    }
+
     /// The attachments as submission file parts, in draft order.
     pub fn parts(&self) -> Vec<PromptPartSnapshotV1> {
         self.attachments
@@ -128,6 +143,8 @@ pub struct SubmissionRecord {
     typed: Option<u64>,
     /// The user stopped it while it was on its way.
     pub is_stopped: bool,
+    /// The comments on lines that went along.
+    comments: comments::Claim,
 }
 
 impl SubmissionRecord {
@@ -186,6 +203,8 @@ pub struct MovingChat {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub drafts: BTreeMap<DraftKey, Draft>,
+    /// What was written on lines of the changes and goes along with the next message, by the draft of that.
+    comments: BTreeMap<DraftKey, Vec<ReviewComment>>,
     /// What was typed in each chat and is not sent, as it outlives the application.
     pub unsent: UnsentTexts,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.

@@ -11,7 +11,6 @@ use std::path::Path;
 
 use codepuppy_cloud::{FirstPartyCloudTool, JobPhase, RunPhase};
 use codepuppy_contracts::entities::CloudJobId;
-use codepuppy_contracts::settings::{NotificationSettings, SoundSettings};
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
 use codepuppy_platform::system::sounds::SoundPort;
@@ -19,25 +18,6 @@ use codepuppy_session::timeline::PartContent;
 use feature_settings::AlertKind;
 
 use super::*;
-
-/// Whether the user wants a notice of `kind`.
-const fn is_shown(kind: AlertKind, notices: &NotificationSettings) -> bool {
-    match kind {
-        AlertKind::Agent => notices.agent,
-        AlertKind::Permissions => notices.permissions,
-        AlertKind::Errors => notices.errors,
-    }
-}
-
-/// The sound the user wants to hear for `kind`.
-fn sound_of(kind: AlertKind, sounds: &SoundSettings) -> Option<&str> {
-    let (is_heard, sound) = match kind {
-        AlertKind::Agent => (sounds.agent_enabled, &sounds.agent),
-        AlertKind::Permissions => (sounds.permissions_enabled, &sounds.permissions),
-        AlertKind::Errors => (sounds.errors_enabled, &sounds.errors),
-    };
-    is_heard.then_some(sound)
-}
 
 /// Something the user is told of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +72,11 @@ impl SystemScope {
     pub(in crate::application) const fn notices(&self) -> Option<&Notices> {
         self.alerts.notices.as_ref()
     }
+
+    /// What plays the sounds of the application, where something does.
+    pub(in crate::application) fn sounds(&self) -> Option<Arc<dyn SoundPort>> {
+        self.alerts.sounds.clone()
+    }
 }
 
 /// What an approval is asked for, in a word.
@@ -112,19 +97,20 @@ impl HostCore {
         codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(message).to_owned()
     }
 
-    /// Tells the user of `alert`, as far as they want that.
-    pub(in crate::application) fn tell_user(&mut self, alert: Alert) {
+    /// Tells the user of `alert`, as far as they want that. Whether there was anything to tell them.
+    pub(in crate::application) fn tell_user(&mut self, alert: Alert) -> bool {
         let Alert { kind, mut notice, is_always_shown } = alert;
         let settings = self.settings.shared_snapshot();
         let ui = settings.ui.as_ref().map(|ui| &ui.value);
-        let sound = ui.and_then(|ui| sound_of(kind, &ui.sounds)).map(str::to_owned);
-        let is_wanted = || ui.is_some_and(|ui| is_shown(kind, &ui.notifications)) && !self.is_seen(&notice.target);
+        let sounds = ui.map(|ui| &ui.sounds).filter(|sounds| kind.sound_enabled(sounds));
+        let sound = sounds.map(|sounds| kind.sound(sounds).to_owned());
+        let is_wanted = || ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !self.is_seen(&notice.target);
         let is_shown = is_always_shown || is_wanted();
         notice.sound = sound.is_some() && self.system.alerts.sounds.is_none();
         let played = self.system.alerts.sounds.clone().zip(sound);
         let notices = self.system.alerts.notices.clone().filter(|_| is_shown);
         if notices.is_none() && played.is_none() {
-            return;
+            return false;
         }
         let tell = move || -> Settle<SystemScope> {
             // It is only an addition: one that is not heard is no failure.
@@ -136,7 +122,7 @@ impl HostCore {
             }
             Box::new(|_, _, _| None)
         };
-        self.submit(Job::on(LaneName::Host, tell)).ok();
+        self.submit(Job::on(LaneName::Host, tell)).is_ok()
     }
 
     /// Whether the user looks at a window that has what `target` is about. Of what no window had, as of a chat that
@@ -173,7 +159,7 @@ impl HostCore {
     /// is none of those the user knows: whoever it works for has something to tell.
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
         let chats = self.conversation.snapshot();
-        let Some(folder) = chats.chat_folder(session).cloned() else { return };
+        let Some(folder) = chats.own_chat_folder(session).cloned() else { return };
         let last = chats.timeline(session).and_then(|timeline| timeline.messages().last());
         let failure = last.and_then(|message| {
             message.parts.iter().find_map(|part| match &part.content {
@@ -274,9 +260,11 @@ impl DesktopHost {
         self.core.borrow_mut().system.alerts.notices = Some(notices);
     }
 
-    /// Has `player` play the sounds the user chose.
+    /// Has `player` play the sounds the user chose. Until then none can be tried.
     pub fn connect_sounds(&self, player: Arc<dyn SoundPort>) {
-        self.core.borrow_mut().system.alerts.sounds = Some(player);
+        let mut core = self.core.borrow_mut();
+        core.system.alerts.sounds = Some(player);
+        core.kernel.redraw();
     }
 
     /// Tells the user of `alert`, as far as they want that.

@@ -1,6 +1,6 @@
 //! What the last turn of a chat changed, as the user reads it on the workspace page: file by file, folded
-//! and unfolded, from block to block, on one side and on two. The engine compares; here it speaks its own
-//! protocol and says what a test had a turn change.
+//! and unfolded, from block to block, on one side and on two, and what is written about their lines. The
+//! engine compares; here it speaks its own protocol and says what a test had a turn change.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/entrypoints.rs"]
@@ -21,10 +21,13 @@ mod wave2;
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::session::ChangeSide;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::components::{ChangesHead, all_files_key};
+use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{DiffPress, Message, diff_part_key, list_item_key};
-use feature_workspace::{TURN_KEY, WorkspaceTab};
+use feature_conversation::COMMENTS;
+use feature_workspace::{TURN_COMMENT_KEY, TURN_COMMENTS_KEY, TURN_KEY, TURN_LAYOUT_KEY, WorkspaceTab};
 use serde_json::{Value, json};
 
 use crate::entrypoints::*;
@@ -132,7 +135,9 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     world.engine.state().chats.get_mut(&session).unwrap().changed = changed();
     world.engine.end_turn(&session);
     until(&mut rt, "the files", |rt| !rows(rt).is_empty());
-    assert_eq!(text_of(&rt, "workspace/turn-summary").as_deref(), Some("Files: 5 · +5 −4"));
+    let head = node(&rt, "workspace/turn-head").unwrap();
+    let head = <&ChangesHead>::try_from(&head).unwrap();
+    assert_eq!((head.files, head.additions, head.deletions), (5, 5, 4));
     assert_eq!(texts(&rt), FILES);
     refresh(&mut rt);
     let asked = world.engine.asked(&format!("GET /api/session/{session}/diff"));
@@ -183,21 +188,22 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     assert_eq!(texts(&rt)[..9], opened);
 
     // Two sides, as long as there is room for them.
-    press(&mut rt, "workspace/turn-split");
+    let sides = |split: usize| list_item_key(TURN_LAYOUT_KEY, split);
+    press(&mut rt, &sides(1));
     assert_eq!(texts(&rt)[3..5], ["2 two 2 zwei", "3 drei"]);
     rt.set_viewport(NARROW, 2.0);
     refresh(&mut rt);
     refresh(&mut rt);
-    assert!(element(&rt, "workspace/turn-split").unwrap().disabled);
+    assert!(element(&rt, &sides(1)).unwrap().disabled);
     assert_eq!(texts(&rt)[3..5], ["2 − two", "2 + zwei"]);
     rt.set_viewport(WIDE, 2.0);
     refresh(&mut rt);
     refresh(&mut rt);
     assert_eq!(texts(&rt)[3], "2 two 2 zwei");
-    press(&mut rt, "workspace/turn-unified");
+    press(&mut rt, &sides(0));
 
     // All of them at once: the picture has no lines.
-    press(&mut rt, "workspace/turn-all");
+    press(&mut rt, &all_files_key("workspace/turn-head"));
     let all = texts(&rt);
     assert_eq!(
         all[9..],
@@ -217,9 +223,9 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     let whole: Vec<usize> = (0..18).filter(|row| element(&rt, &part(*row, DiffPress::Whole)).is_some()).collect();
     assert_eq!(whole, [0, 9, 13]);
     press(&mut rt, &part(9, DiffPress::Whole));
-    until(&mut rt, "the file", |rt| text_of(rt, "workspace/preview-text").as_deref() == Some("# 新\n"));
+    until(&mut rt, "the file", |rt| rail::reads(rt).as_deref() == Some("# 新\n"));
     rail::turn_to(&mut rt, WorkspaceTab::Review);
-    press(&mut rt, "workspace/turn-all");
+    press(&mut rt, &all_files_key("workspace/turn-head"));
     assert_eq!(texts(&rt), FILES);
 
     // The next turn has changes of its own.
@@ -263,7 +269,6 @@ fn what_keeps_the_changes_from_the_page_is_said_and_read_again_works() {
     until(&mut rt, "that there is no repository", |rt| {
         says(rt, "workspace/turn-state") == Some(Message::WorkspaceTurnNoRepository.key())
     });
-    assert_eq!(says(&rt, "workspace/turn-next"), Some(Message::WorkspaceTurnNoRepositoryNext.key()));
 
     repository(&world.folder.path, &[("a.rs", "b\n")]);
     world.engine.state().compares_nothing = true;
@@ -298,4 +303,178 @@ fn what_keeps_the_changes_from_the_page_is_said_and_read_again_works() {
     press(&mut rt, "workspace/turn-read");
     until(&mut rt, "the file", |rt| texts(rt) == ["▸ a.rs +1 −1"]);
     assert!(world.engine.start_count() > starts);
+}
+
+const SAVE: &str = "workspace/turn-comment-save";
+
+/// The way to a comment on the line in `row`.
+fn way(row: usize, side: ChangeSide) -> String {
+    part(row, DiffPress::Comment(side))
+}
+
+/// The comments over the composer, each as it is called there and with whether it is of an older version.
+fn chips(rt: &Runtime<WindowShell>) -> Vec<(String, bool)> {
+    let chip = |at: usize| {
+        let old = element(rt, &format!("{COMMENTS}-{at}:outdated")).is_some();
+        Some((label_of(rt, &format!("{COMMENTS}-{at}:open"))?, old))
+    };
+    (0..).map_while(chip).collect()
+}
+
+/// The text of the message the engine got last.
+fn posted(world: &World) -> String {
+    world.engine.state().posted.last().unwrap()["text"].as_str().unwrap().to_owned()
+}
+
+/// A chat whose last turn changed files, with the first of them open.
+fn reviewed(world: &World, rt: &mut Runtime<WindowShell>, subject: &str) -> String {
+    ready_to_chat(world, rt, subject);
+    let session = send(world, rt, "change the site");
+    world.engine.state().chats.get_mut(&session).unwrap().changed = changed();
+    world.engine.end_turn(&session);
+    look(rt);
+    until(rt, "the files", |rt| !rows(rt).is_empty());
+    press(rt, &part(0, DiffPress::Open));
+    session
+}
+
+/// The user writes on lines of the changes, and the next message takes that along as the released client sends it.
+/// A message that may not go leaves it where it is.
+#[test]
+fn what_is_written_on_a_line_goes_with_the_next_message() {
+    let world = World::new("review-comments");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    reviewed(&world, &mut rt, "acct_review_comments");
+
+    // The way there leads into the field. Return begins a line there, and with the command key it is written.
+    assert_eq!(texts(&rt)[4], "2 + zwei");
+    press(&mut rt, &way(4, ChangeSide::New));
+    until(&mut rt, "the field", |rt| focused(rt).as_deref() == Some(TURN_COMMENT_KEY));
+    assert!(element(&rt, SAVE).unwrap().disabled, "there is nothing to say yet");
+    type_text(&mut rt, "为什么是 zwei？");
+    key(&mut rt, Key::Enter, Mods::NONE);
+    type_text(&mut rt, "还要 drei 吗");
+    assert_eq!(value(&rt, TURN_COMMENT_KEY), "为什么是 zwei？\n还要 drei 吗");
+    key(&mut rt, Key::Enter, Mods::CMD);
+    assert_eq!(texts(&rt)[5], "为什么是 zwei？\n还要 drei 吗");
+    assert!(element(&rt, TURN_COMMENT_KEY).is_none());
+    until(&mut rt, "the way there again", |rt| focused(rt) == Some(way(4, ChangeSide::New)));
+    let first = (String::from("main.rs:2 · \"为什么是 zwei？ 还要 drei 吗\""), false);
+    assert_eq!(chips(&rt), std::slice::from_ref(&first));
+    assert_accessible(&rt);
+
+    // Escape gives one up; what was there before stays as it was.
+    press(&mut rt, &way(4, ChangeSide::New));
+    fill(&mut rt, TURN_COMMENT_KEY, "nothing");
+    key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!((element(&rt, TURN_COMMENT_KEY).is_none(), chips(&rt).len()), (true, 1));
+
+    // A word that may not be sent keeps the whole message back, and nothing of it is lost.
+    press(&mut rt, &way(3, ChangeSide::Old));
+    fill(&mut rt, TURN_COMMENT_KEY, "一个合成词");
+    press(&mut rt, SAVE);
+    let second = |words: &str| (format!("main.rs:2 · \"{words}\""), false);
+    assert_eq!(chips(&rt), [first.clone(), second("一个合成词")]);
+    let sent = world.engine.prompts();
+    press(&mut rt, "conversation/send");
+    refresh(&mut rt);
+    assert_eq!((world.engine.prompts(), chips(&rt).len()), (sent, 2));
+    press(&mut rt, &format!("{TURN_COMMENTS_KEY}-2:edit"));
+    empty(&mut rt, TURN_COMMENT_KEY);
+    fill(&mut rt, TURN_COMMENT_KEY, "two 还在用");
+    press(&mut rt, SAVE);
+    assert_eq!(chips(&rt), [first, second("two 还在用")]);
+
+    // The comments alone are a message, and gone once the engine has it.
+    press(&mut rt, feature_conversation::COMPOSER);
+    key(&mut rt, Key::Enter, Mods::NONE);
+    until(&mut rt, "the message", |_| world.engine.prompts() > sent);
+    until(&mut rt, "that it has them", |rt| chips(rt).is_empty());
+    let excerpt = [
+        "  hunk:",
+        "  ```diff",
+        "  @@ -1,5 +1,6 @@",
+        "   one",
+        "  -two",
+        "  +zwei",
+        "  +drei",
+        "   same 3",
+        "   same 4",
+        "   same 5",
+        "  ```",
+    ]
+    .join("\n");
+    let block = [
+        "<review-comments>\n- src/main.rs:2 (new, add)\n  > zwei",
+        &excerpt,
+        "  note: 为什么是 zwei？\n    还要 drei 吗\n- src/main.rs:2 (old, del)\n  > two",
+        &excerpt,
+        "  note: two 还在用\n</review-comments>",
+    ];
+    assert_eq!(posted(&world), block.join("\n"));
+    assert!(!texts(&rt).iter().any(|text| text.contains("zwei？")));
+}
+
+/// A comment leads back to its line, however far down it is and whatever the rail shows. When its file changed
+/// since, it says so, leads to the file, and tells the model.
+#[test]
+fn a_comment_leads_to_its_line_and_says_when_that_is_not_as_it_was() {
+    let world = World::new("review-jump");
+    repository(&world.folder.path, &[("site/src/main.rs", "one\nzwei\n")]);
+    let (_host, mut rt) = window(&world, Some("site"));
+    let session = reviewed(&world, &mut rt, "acct_review_jump");
+    press(&mut rt, &part(6, DiffPress::Open));
+    press(&mut rt, &part(1, DiffPress::NextBlock));
+    until(&mut rt, "the last lines", |rt| rows(rt).contains(&(405, String::from("403 same 402"))));
+    press(&mut rt, &way(405, ChangeSide::New));
+    until(&mut rt, "the whole field", |rt| out_of_view(rt, &[TURN_COMMENT_KEY, SAVE]).is_empty());
+    fill(&mut rt, TURN_COMMENT_KEY, "这里");
+    press(&mut rt, SAVE);
+    assert_eq!(chips(&rt), [(String::from("main.rs:403 · \"这里\""), false)]);
+
+    // The file is closed, another page is shown, and then the rail is closed.
+    scroll_to_top(&mut rt);
+    press(&mut rt, &part(0, DiffPress::Open));
+    assert_eq!(texts(&rt), FILES);
+    rail::turn_to(&mut rt, WorkspaceTab::Files);
+    key(&mut rt, Key::Text(String::from("b")), Mods { shift: true, ..Mods::CMD });
+    assert!(element(&rt, WorkspaceTab::Files.key()).is_none(), "the rail is closed");
+    let chip = format!("{COMMENTS}-0:open");
+    press(&mut rt, &chip);
+    let line = list_item_key(TURN_KEY, 405);
+    until(&mut rt, "the line", |rt| focused(rt).as_deref() == Some(line.as_str()));
+    assert!(rows(&rt).contains(&(406, String::from("这里"))));
+    let [_, y, ..] = element(&rt, &line).unwrap().rect;
+    assert!((250.0..750.0).contains(&y), "in the middle: {y}");
+    fill(&mut rt, feature_conversation::COMPOSER, "more");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "that it has them", |rt| chips(rt).is_empty() && node(rt, "conversation/stop").is_some());
+    assert!(posted(&world).starts_with("more\n<review-comments>\n- src/main.rs:403 (new, context)"));
+
+    // The file changes once more after something was written about it.
+    let again = |line: &str| {
+        let patch = format!("@@ -1,1 +1,2 @@\n one\n+{line}\n");
+        world.engine.state().chats.get_mut(&session).unwrap().changed =
+            vec![file("site/src/main.rs", "modified", (1, 0), &patch)];
+        world.engine.say(&session, "done");
+    };
+    again("uno");
+    until(&mut rt, "the new changes", |rt| texts(rt) == ["▾ src/main.rs +1", "Show 1 unchanged lines", "2 + uno"]);
+    press(&mut rt, &way(2, ChangeSide::New));
+    fill(&mut rt, TURN_COMMENT_KEY, "uno?");
+    press(&mut rt, SAVE);
+    assert_eq!(chips(&rt), [(String::from("main.rs:2 · \"uno?\""), false)]);
+    again("due");
+    until(&mut rt, "that it is old", |rt| chips(rt) == [(String::from("main.rs:2 · \"uno?\""), true)]);
+    assert!(!texts(&rt).iter().any(|text| text == "uno?"), "it is under no line that is not its own");
+    press(&mut rt, &chip);
+    until(&mut rt, "the file", |rt| focused(rt) == Some(part(0, DiffPress::Open)));
+    world.engine.end_turn(&session);
+    let before = world.engine.prompts();
+    until(&mut rt, "the end of the turn", |rt| node(rt, "conversation/stop").is_none());
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message", |_| world.engine.prompts() > before);
+    let begins = "<review-comments>\n- src/main.rs:2 (new, add, outdated)\n  > uno\n";
+    assert!(posted(&world).starts_with(begins), "{}", posted(&world));
 }

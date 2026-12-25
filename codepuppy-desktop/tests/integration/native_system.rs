@@ -129,7 +129,8 @@ fn an_application_is_turned_on_and_off_again() {
 /// The application writes down what it is asked to open.
 #[test]
 fn a_file_is_opened_with_the_application_that_was_chosen() {
-    const IDENTIFIER: &str = "com.tide.codepuppy.adapter-check.opens";
+    // Of this run alone: a copy that lies about from another one would be asked instead.
+    let identifier = format!("com.tide.codepuppy.adapter-check.opens.{}", std::process::id());
     let bundle = Bundle::new("opens");
     let opened = bundle.root.join("opened");
     let script = format!(
@@ -141,7 +142,7 @@ fn a_file_is_opened_with_the_application_that_was_chosen() {
     fs::write(&source, script).unwrap();
     tool("/usr/bin/osacompile", &["-o"], &[&bundle.app, &source]);
     let plist = bundle.app.join("Contents/Info.plist");
-    tool("/usr/bin/plutil", &["-replace", "CFBundleIdentifier", "-string", IDENTIFIER], &[&plist]);
+    tool("/usr/bin/plutil", &["-replace", "CFBundleIdentifier", "-string", &identifier], &[&plist]);
     tool("/usr/bin/plutil", &["-replace", "LSBackgroundOnly", "-bool", "YES"], &[&plist]);
     // Else the system would offer it for every file.
     tool("/usr/bin/plutil", &["-remove", "CFBundleDocumentTypes"], &[&plist]);
@@ -150,7 +151,7 @@ fn a_file_is_opened_with_the_application_that_was_chosen() {
 
     let file = bundle.root.join("报告 1.txt");
     fs::write(&file, "x").unwrap();
-    SystemFiles::default().open(Handed::Own(&file), Some(IDENTIFIER)).unwrap();
+    SystemFiles::default().open(Handed::Own(&file), Some(&identifier)).unwrap();
     let until = Instant::now() + PATIENCE;
     while !opened.exists() && Instant::now() < until {
         thread::sleep(Duration::from_millis(50));

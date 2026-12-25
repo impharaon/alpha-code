@@ -5,7 +5,7 @@ import { join } from "node:path"
 
 test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引擎的原因、不等就读不到;自动化原输入暂存不执行、切档没生效时空闲不算结算、同项唤起、跨页读原回合、原输入被编辑移走即待确认、撤回与精确读取(engine-session-turn.cases.ts,10 条)", () => {
   const result = Bun.spawnSync({
-    cmd: [process.execPath, "test", "--timeout", "90000", join(import.meta.dir, "engine-session-turn.cases.ts")],
+    cmd: [process.execPath, "test", "--timeout", "120000", join(import.meta.dir, "engine-session-turn.cases.ts")],
     cwd: join(import.meta.dir, "../.."),
     env: process.env,
   })

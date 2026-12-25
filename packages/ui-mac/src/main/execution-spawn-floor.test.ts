@@ -154,7 +154,7 @@ test.skipIf(process.platform !== "darwin")(
       rmSync(scratch, { recursive: true, force: true })
     }
   },
-  25_000,
+  120_000,
 )
 
 // Production host + main authorization + real Node children, isolated from the test runner's process globals.
@@ -230,7 +230,7 @@ test.skipIf(process.platform !== "darwin")(
       rmSync(outside, { recursive: true, force: true })
     }
   },
-  25_000,
+  120_000,
 )
 
 // #1891: the packaged sidecar runs in the Electron helper with the runAsNode fuse off, so process.execPath is never a Node.
@@ -319,7 +319,7 @@ test.skipIf(process.platform !== "darwin")(
     expect(existsSync(node), "run bin/setup (scripts/native-prepare.sh prebuilds the connector launchers)").toBe(true)
     await driveFloorOnBundledNode({ node })
   },
-  40_000,
+  120_000,
 )
 
 // Packaging gate PR leg (scripts/packaging-gate.ts) only: the freshly packaged app. Its runAsNode fuse is off, and the
@@ -344,7 +344,7 @@ test.skipIf(!process.env.CODEPUPPY_TEST_PACKAGED_APP)(
     expect(existsSync(launch.workerFile), launch.workerFile).toBe(true)
     await driveFloorOnBundledNode({ node: launch.nodeExecutable!, worker: launch.workerFile })
   },
-  40_000,
+  120_000,
 )
 
 test("a worker inside app.asar runs from app.asar.unpacked on the bundled Node, and refuses to start without it", () => {

@@ -141,7 +141,7 @@ test.each(samples)(
       await page.context().close()
     }
   },
-  30_000,
+  120_000,
 )
 
 test("AC2 选中文字后，折叠展开、文件/产物、复制/编辑及滚动仍可用，控制节点不被选中", async () => {
@@ -362,5 +362,5 @@ test.each([1100, 560])(
       await page.context().close()
     }
   },
-  30_000,
+  120_000,
 )

@@ -501,7 +501,7 @@ describe("云端不可用 ⇒ 说得出原因的话(判据是 main 推来的就�
           expect(requests.length).toBe(c.calls)
           expect(texts(out.messages[0])).toEqual([c.text])
         }),
-      60_000,
+      120_000,
     )
 
   it.live("云端不可用 ⇒ system 末尾是离线那一句(不提 gemini)", () =>

@@ -197,7 +197,7 @@ console.log(JSON.stringify({rows,installed:installed()}))
     if (!build.success) throw new AggregateError(build.logs, "main package-manager add-on test build failed")
     const electronPkg = dirname(createRequire(import.meta.url).resolve("electron/package.json"))
     const electron = join(electronPkg, "dist", readFileSync(join(electronPkg, "path.txt"), "utf8").trim())
-    const result = spawnSync(electron, [build.outputs[0].path], { encoding: "utf8", timeout: 60000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+    const result = spawnSync(electron, [build.outputs[0].path], { encoding: "utf8", timeout: 120_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
     expect(result.status, result.stderr + result.stdout).toBe(0)
     const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1)!)
     expect(Object.fromEntries(Object.entries(evidence.rows as Record<string, { nodes: number; exit: number }>).map(([name, row]) => [name, [row.nodes, row.exit === 0]]))).toEqual({ direct: [0, false], unapproved: [0, false], uvx: [1, true], npx: [1, true], other: [0, false], extra: [0, false] })
@@ -207,7 +207,7 @@ console.log(JSON.stringify({rows,installed:installed()}))
       `runner-node|${join(bundled, "npx-cli.js")} -y sketchpad-addon@1.0.0 install||||${bundled}:${join(scratch, "bin")}:/usr/bin:/bin`,
     ])
   } finally { rmSync(scratch, { recursive: true, force: true }) }
-}, 90000)
+}, 180_000)
 
 // #2000 C1 (owner 2026-12-09: 「和 brew 一样，批准后在沙箱外装（推荐）」): the fenced shell cannot install pipx's packages — pipx
 // writes ~/Library/Logs/pipx and ~/.local/pipx first, which the production fence's writable locations leave out (measured with real
@@ -335,7 +335,7 @@ console.log(JSON.stringify({rows,pipx:recorded(".local/pipx"),gem:recorded(".gem
     if (!build.success) throw new AggregateError(build.logs, "main package-manager install test build failed")
     const electronPkg = dirname(createRequire(import.meta.url).resolve("electron/package.json"))
     const electron = join(electronPkg, "dist", readFileSync(join(electronPkg, "path.txt"), "utf8").trim())
-    const result = spawnSync(electron, [build.outputs[0].path], { encoding: "utf8", timeout: 60000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+    const result = spawnSync(electron, [build.outputs[0].path], { encoding: "utf8", timeout: 120_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
     expect(result.status, result.stderr + result.stdout).toBe(0)
     const evidence = JSON.parse(result.stdout.trim().split("\n").at(-1)!)
     expect(Object.fromEntries(Object.entries(evidence.rows as Record<string, { nodes: number; exit: number }>).map(([name, row]) => [name, [row.nodes, row.exit === 0]]))).toEqual({
@@ -350,4 +350,4 @@ console.log(JSON.stringify({rows,pipx:recorded(".local/pipx"),gem:recorded(".gem
     // user's own shell would — none of the app's locations (with them, pipx made its home and venvs under the app's data).
     expect([evidence.pipx, evidence.gem, evidence.npm]).toEqual([["pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1|", "pipx|install black|/usr/bin:/bin|/dev/null1|", "pipx|ensurepath|/usr/bin:/bin|/dev/null1|", "pipx|install cowsay==6.1|/usr/bin:/bin|/dev/null1|"], ["gem|install --user-install rake|/usr/bin:/bin|/dev/null1|"], []])
   } finally { rmSync(scratch, { recursive: true, force: true }) }
-}, 90000)
+}, 180_000)

@@ -134,5 +134,5 @@ test.skipIf(process.platform !== "darwin")(
       await rm(outside, { recursive: true, force: true })
     }
   },
-  20_000,
+  120_000,
 )

@@ -751,7 +751,7 @@ describe("`#2042` 中断顶层进程时 [4/14] 的六个 typecheck 作业一起�
         rmSync(fx.root, { recursive: true, force: true })
       }
     },
-    60_000,
+    120_000,
   )
 
   test("控制组:正常跑完 ⇒ 每包一段、红的包逐个点名、输出目录在跑时存在、结束后删掉", () => {

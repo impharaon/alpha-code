@@ -490,7 +490,9 @@ fn managers_in(computer: &Computer, tools: &Path, runtime: &Path) -> Vec<&'stati
         if of_this_computer(name).is_none() {
             continue;
         }
-        let own = did(Command::new(name).args(asked));
+        // Go notes at every start how it is used, in the home it is started with.
+        let mut asks = Command::new(name);
+        let own = did(if name == "go" { home::live_in(&mut asks, &computer.home()) } else { &mut asks }.args(asked));
         std::os::unix::fs::symlink(own.trim(), tools.join(name)).unwrap();
         there.push(if name == "rustc" { "cargo" } else { name });
     }

@@ -13,7 +13,7 @@ last_reviewed: 2026-12-25
 
 日期 2026-12-24 至 25，Refs impharaon/alpha-work#366。判据是 alpha-work `docs/specs/codepuppy-native-upgrade/execution-permissions.md`「权限生命周期」与「软件安装的两项验收」、同目录 `assets/permission-acceptance.json` 的场景编号，以及 `docs/specs/child-process-write-fence/spec.md` BR-07 至 BR-11。不以正式版的做法为准。
 
-覆盖 brew、npm、pnpm、yarn、bun、pip、pipx、uv、cargo、go、gem，以及 nvm、fnm、volta、asdf、mise 管理的 Node。port 和 mas 本机没有，标为待证。扩展声明的附加安装等应用自带的 `npx`、`uvx` 合入本分支后再验。
+覆盖 brew、npm、pnpm、yarn、bun、pip、pipx、uv、cargo、go、gem，以及 nvm、fnm、volta、asdf、mise 管理的 Node。port 和 mas 本机没有，标为待证。扩展声明的附加安装由应用自带的 `npx`、`uvx` 执行，已是安装器表里的一行，用真实扩展走一遍仍待证。
 
 ## 怎样测的
 
@@ -21,7 +21,7 @@ last_reviewed: 2026-12-25
 - 每条用例有自己的主目录（`HOME`、`CFFIXED_USER_HOME`），放在 `/Users/Shared` 下。临时目录围栏本来就放行，放在那里会掩盖拒绝。
 - 应用以系统图标启动时的环境启动：`PATH` 只有系统目录，用户的设置只在 `.zprofile`、`.npmrc` 和 `brew.env` 里。
 - 包管理器都是本机真实程序的副本，放在用例自己的目录里。brew 的配方在本机 tap，npm、pnpm、yarn、bun 的包来自本机的注册表（`tests/support/registry.mjs`），pip、uv、pipx、cargo、go、gem 从用例写出的源码安装。不联网，不花钱。
-- 应用与安装器只得到用例写给它们的环境变量，运行用例的人自己的变量不带进去。卡片上出现用例目录以外的主目录、`/opt/homebrew` 或 `/usr/local` 时，用例停下，不点批准。
+- 应用与安装器只得到用例写给它们的环境变量，运行用例的人自己的变量不带进去。应用启动之前先核对环境变量、用户登录 shell 看到的变量与包管理器、以及各包管理器的配置文件，有一处指向用例目录以外的主目录、`/opt/homebrew` 或 `/usr/local` 就停下，什么都不启动；卡片上出现这样的目录时也停下，不点批准。
 - 每轮前后比对本机的全局安装目录和主目录里各工具的目录，并查找 `/opt/homebrew` 与 `/usr/local` 下新写的文件。
 
 没有设 `CODEPUPPY_CANDIDATE_APP` 时这些用例不运行，只打印一行说明。
@@ -86,7 +86,7 @@ last_reviewed: 2026-12-25
 | --- | --- |
 | 同一对话的下一条命令、新对话、应用内终端、用户自己的终端 | brew 与 npm 都能按名字调用。目录在安装前不存在时也一样 |
 | 目录不在用户 `PATH` | 对话里照样能调用，并请模型告诉用户完整路径 |
-| 项目内 `npm install` 接 `npx` | 安装本身不弹卡，在沙盒内完成。这条分支上项目自己的文件夹还会先问一次，那是 4-01，由 WORK 修 |
+| 项目内 `npm install` 接 `npx` | 安装本身不弹卡，在沙盒内完成。用户打开的项目直接可写，写相对路径和完整路径都是 0 次询问（4-01） |
 | 一次性 `npx -y` | 不弹卡，在沙盒内完成 |
 | `brew upgrade`、`brew uninstall` | 与现行范围一致，不弹卡 |
 | 装的过程中点停止 | 它启动的进程全部结束，下一次安装不受影响 |
@@ -154,9 +154,9 @@ last_reviewed: 2026-12-25
 
 下面几项没有改动。
 
-1. **pyenv、conda 里的 `pip install x` 装到了别处。** 围栏里 pip 写不进这个 Python 自己的目录，改装到 `~/.local`，程序不在 `PATH` 上，对话和用户的终端都叫不出名字。在用户自己的终端里装，两处都能用。要装对地方，得像 `npm i -g` 一样在运行前问这个目录，比今天多一次询问。
+1. **pyenv、conda 里的 `pip install x` 装到了别处。** 围栏里 pip 写不进这个 Python 自己的目录，改装到 `~/.local`，程序不在 `PATH` 上，对话和用户的终端都叫不出名字。在用户自己的终端里装，两处都能用。已定：正确的目录写在安装的同一张卡上，批准即放开，不多问一次；运行前问不出目录时照旧，装完说明叫不出名字及原因。待做。
 2. **port、mas 待证**，本机没有装。conda 同样没有装，上一条只在 pyenv 上测过。
-3. **yarn 第一次联网多一张网络卡。** `registry.yarnpkg.com` 不在随应用发布的已知站点里，`registry.npmjs.org` 在。
+3. **yarn 第一次联网多一张网络卡。** `registry.yarnpkg.com` 不在随应用发布的已知站点里，`registry.npmjs.org` 在。卡片可以记住，是否列入由 owner 决定。
 4. **cargo 配置文件里的 `install.root` 没有读**，写在那里的目录仍是失败一次再弹目录卡。
 5. **三种情况没有测，待证。** 用户的系统代理指向一个关掉的端口（宿主读的是本机网络设置，用例不改它）；应用自己在安装中途崩溃；没有装苹果开发者工具的 Mac。
-6. **候选检查还不跑这些用例。** 需要在 `scripts/native-package/verify-t22-t25.ts` 里带上 `CODEPUPPY_CANDIDATE_APP` 调用 `real_installs`。
+6. **候选检查还不跑这些用例。** 已定由候选证据那条线接入，用 `CODEPUPPY_CANDIDATE_APP` 调用 `real_installs`。

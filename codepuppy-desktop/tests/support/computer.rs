@@ -40,6 +40,20 @@ pub const ANOTHER: &str = "acct_another";
 const REGISTRY: &str = include_str!("registry.mjs");
 /// What an application has that is opened from its folder. Nothing of whoever runs this is on it.
 pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// What is of whoever runs this, or of everybody at this computer.
+const OF_OTHERS: [&str; 3] = ["/Users/", "/opt/homebrew", "/usr/local"];
+/// Where a manager reads in the home of its user where to install.
+const SETTINGS: [&str; 9] = [
+    ".zprofile",
+    ".zshrc",
+    ".npmrc",
+    ".yarnrc",
+    ".bunfig.toml",
+    ".homebrew/brew.env",
+    ".cargo/config.toml",
+    ".config/uv/uv.toml",
+    "Library/Preferences/pnpm/rc",
+];
 /// The parts of a card.
 pub const ONCE: &str = "allow-once";
 pub const ALWAYS: &str = "allow-always";
@@ -98,6 +112,38 @@ impl Computer {
         machine.homebrew.push(self.brew());
         machine.asks_login_shell = true;
         machine
+    }
+
+    /// What in `text` leads out of this computer, to a folder of whoever runs this.
+    fn leads_out<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let own = self.folder.to_str().unwrap();
+        let is_foreign = |line: &&str| {
+            let mut at = OF_OTHERS.iter().flat_map(|of| line.match_indices(of));
+            at.any(|(at, _)| !line[at..].starts_with(own))
+        };
+        text.lines().find(is_foreign)
+    }
+
+    /// Stops before the application starts when an installation could land with whoever runs this: by a variable, by a
+    /// file a manager reads, or because the manager is theirs. No manager is asked: some write as soon as they run.
+    fn stands_alone(&self) {
+        for name in ["HOME", "CFFIXED_USER_HOME"] {
+            assert_eq!(std::env::var_os(name).map(PathBuf::from), Some(self.home()), "{name} is not of this computer");
+        }
+        let told = std::env::vars().filter(|(name, _)| ![CHILD, CANDIDATE_APP].contains(&name.as_str()));
+        let told: String = told.map(|(name, value)| format!("{name}={value}\n")).collect();
+        assert_eq!(self.leads_out(&told), None, "the application would be told of a folder of whoever runs this");
+        let (_, theirs) = self.own(
+            "/usr/bin/env; for name in brew npm pnpm yarn bun pip3 pipx uv cargo go gem; do command -v $name; done",
+        );
+        assert_eq!(self.leads_out(&theirs), None, "a terminal of the user would lead to whoever runs this");
+        // The npm of Homebrew brings a file that names its prefix.
+        let npm = theirs.lines().find(|line| line.starts_with('/') && line.ends_with("/bin/npm"));
+        let brings = npm.map(|npm| Path::new(npm).ancestors().nth(2).unwrap().join("lib/node_modules/npm/npmrc"));
+        for file in SETTINGS.iter().map(|name| self.home().join(name)).chain(brings) {
+            let says = std::fs::read_to_string(&file).unwrap_or_default();
+            assert_eq!(self.leads_out(&says), None, "{} leads to whoever runs this", file.display());
+        }
     }
 
     /// `program` as this user starts it. It is told nothing by whoever runs this: one variable of theirs that names a
@@ -466,6 +512,7 @@ pub fn on_a_computer_again_and_again(name: &str, sets_up: impl FnOnce(&Computer,
 }
 
 fn in_the_application(computer: &Computer, starts: Vec<Start<'_>>) {
+    computer.stands_alone();
     let (machine, mut calls) = (computer.machine(), 0);
     for (subject, uses) in starts {
         let (host, engines) = machine.start_in(Locale::ZhCn);
@@ -700,16 +747,15 @@ impl Run<'_> {
 
     /// Nobody allows what a card names among the folders of whoever runs this.
     fn is_about_this_computer(&self, card: &str) {
-        let own = self.computer.folder.to_str().unwrap();
-        let is_foreign = |of: &str| card.match_indices(of).any(|(at, _)| !card[at..].starts_with(own));
-        let foreign = ["/Users/", "/opt/homebrew", "/usr/local"].into_iter().find(|of| is_foreign(of));
-        assert_eq!(foreign, None, "it leaves the computer of the test: {card}");
+        assert_eq!(self.computer.leads_out(card), None, "it leaves the computer of the test: {card}");
     }
 
-    /// The folder of the project itself may still be asked for, once (4-01 of the review of inherited behaviour).
+    /// The user opened the project themselves, so nobody asks for it, by whichever name a command calls it (4-01 of the
+    /// review of inherited behaviour).
     pub fn writes_in_the_project(&mut self) {
-        let begun = format!("touch '{}'", self.computer.project().join("begun").display());
-        assert!(self.command(&begun, ONCE).cards.iter().all(|card| card.contains("/work/*")));
+        let project = self.computer.project();
+        self.command(&format!("touch begun && touch '{}'", project.join("again").display()), DENY).is(0, &[]);
+        assert!(["begun", "again"].iter().all(|name| project.join(name).is_file()));
     }
 
     /// Runs `command`, which the user allows, until `goes`, a process of it, is there and `ends` ends it. Nothing of it
@@ -793,5 +839,23 @@ impl Run<'_> {
         assert_eq!(self.computer.own(program), (0, format!("{version}\n")));
         self.begins_a_chat();
         self.command(program, DENY).is(0, &[&version]);
+    }
+}
+
+#[test]
+fn what_leads_to_whoever_runs_this_is_found_and_what_is_of_this_computer_is_not() {
+    let computer = Computer {
+        folder: PathBuf::from("/Users/Shared/cp-test"),
+        platform: String::new(),
+        gateway: 0,
+        script: String::new(),
+        registry: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        proxy: 0,
+    };
+    let own =
+        "HOME=/Users/Shared/cp-test/home\nPATH=/Users/Shared/cp-test/brew/bin:/usr/bin:/bin\nTMPDIR=/var/folders/x/T/";
+    assert_eq!(computer.leads_out(own), None);
+    for foreign in ["BUN_INSTALL=/Users/somebody/.bun", "prefix = /opt/homebrew", "PATH=/usr/bin:/usr/local/bin"] {
+        assert_eq!(computer.leads_out(&format!("{own}\n{foreign}")), Some(foreign));
     }
 }

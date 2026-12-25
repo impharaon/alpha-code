@@ -801,6 +801,8 @@ fn goes_with_the_clear(
             load.is_held || load.held() == 0
         });
     }
+    // A page that shows the models asks an engine for them again once the clear is over, and what that says is kept.
+    let starts = outside.engine.hold_starts();
     wipe.send(()).unwrap();
     poll_until(&host, "the clear", is_over);
     assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{name}: {:?}", host.clear_phase());
@@ -816,7 +818,7 @@ fn goes_with_the_clear(
         }
         _ => assert!(is_empty(&root) && text.is_empty(), "{name}: {left:?}"),
     }
-    // A page that shows the models asks an engine for them again once the clear is over.
+    starts.release(usize::MAX);
     poll_until(&host, "the engine that was asked for", |host| {
         !host.resource_states(ResourceKind::Engine).contains(&RuntimeState::Starting)
     });

@@ -668,7 +668,8 @@ pub struct EngineState {
     pub models: Vec<(String, String)>,
     /// It does not read out what was said in a session.
     pub mute: bool,
-    /// The next command that is run falls silent about it: its answer is lost, and it is [`Self::mute`] from then on.
+    /// The next command that is run falls silent about it: every stream breaks before it says that the message is
+    /// there, the answer is lost, and it is [`Self::mute`] from then on.
     pub falls_silent: bool,
     /// It does not say which commands there are.
     pub hides_commands: bool,
@@ -782,6 +783,9 @@ impl EngineState {
             "payload": { "text": text }, "delivery": body["delivery"],
         });
         let queued = json!({ "sessionID": id, "inboxID": item["id"], "item": item });
+        if self.falls_silent {
+            self.streams.clear();
+        }
         self.chats.get_mut(id).unwrap().inbox.push(item.clone());
         self.publish("session.inbox.enqueued", &queued, id);
         self.deliver(id, &item);

@@ -1,6 +1,8 @@
-//! Owner-only permissions, directory durability, and platform file-exchange primitives (E2, R4, I-45).
+//! Owner-only permissions, directory durability, extended-attribute preservation, and platform
+//! file-exchange primitives (E2, R4, I-45).
 
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
@@ -31,8 +33,7 @@ pub const fn windows_replace_flags() -> u32 {
 }
 
 /// Sibling backup path given to Windows `ReplaceFileW` so it never drops the displaced target and
-/// hands us the exact replaced bytes to inspect. Derived deterministically from `replacement` so
-/// crash recovery finds and reclaims it if the process dies between `ReplaceFileW` and backup rename.
+/// hands us the exact replaced bytes to inspect. Derived deterministically from `replacement`.
 pub fn windows_backup_path(replacement: &Path) -> Option<PathBuf> {
     let name = replacement.file_name()?.to_str()?;
     Some(replacement.parent()?.join(format!("{COMMIT_WINBAK_PREFIX}{name}")))
@@ -56,15 +57,10 @@ pub enum WindowsReplaceError {
 /// Classifies a Win32 `GetLastError()` code from `ReplaceFileW`. Built on every target for testing.
 pub const fn classify_windows_replace_error(code: u32) -> WindowsReplaceError {
     match code {
-        // ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND
         2 | 3 => WindowsReplaceError::TargetMissing,
-        // ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_CALL_NOT_IMPLEMENTED
         1 | 50 | 120 => WindowsReplaceError::Unsupported,
-        // ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
         5 | 32 | 33 => WindowsReplaceError::Occupied,
-        // ERROR_UNABLE_TO_REMOVE_REPLACED | ERROR_UNABLE_TO_MOVE_REPLACEMENT
         1175 | 1176 => WindowsReplaceError::UnchangedFailure,
-        // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2
         1177 => WindowsReplaceError::MovedToBackupOnly,
         _ => WindowsReplaceError::Other,
     }
@@ -147,42 +143,48 @@ fn apply_windows_owner_only(path: &Path) -> io::Result<()> {
     if status.success() { Ok(()) } else { Err(io::Error::from(ErrorKind::PermissionDenied)) }
 }
 
+/// Creates an empty regular file exclusively at `path` (`O_CREAT | O_EXCL`), never overwriting an
+/// existing entry (`AlreadyExists`).
+pub(crate) fn create_empty_exclusive(path: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).create_new(true).open(path).map(drop)
+}
+
+/// Copies extended attributes (including Darwin resource forks `com.apple.ResourceFork`) from `from`
+/// to `to` without altering `to`'s data or following symlinks. Unsupported volumes are ignored.
+pub(crate) fn copy_extended_attributes(from: &Path, to: &Path) {
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    {
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::os::unix::ffi::OsStrExt;
+
+        // Darwin `<copyfile.h>`: COPYFILE_XATTR (1<<2) | COPYFILE_NOFOLLOW_SRC (1<<18) | COPYFILE_NOFOLLOW_DST (1<<19).
+        const COPYFILE_XATTR: u32 = 1 << 2;
+        const COPYFILE_NOFOLLOW: u32 = (1 << 18) | (1 << 19);
+
+        unsafe extern "C" {
+            fn copyfile(from: *const c_char, to: *const c_char, state: *mut c_void, flags: u32) -> c_int;
+        }
+        let (Ok(from_c), Ok(to_c)) =
+            (CString::new(from.as_os_str().as_bytes()), CString::new(to.as_os_str().as_bytes()))
+        else {
+            return;
+        };
+        // SAFETY: both pointers are NUL-terminated POSIX path strings; `state` may be null per copyfile(3).
+        let _ = unsafe {
+            copyfile(from_c.as_ptr(), to_c.as_ptr(), std::ptr::null_mut(), COPYFILE_XATTR | COPYFILE_NOFOLLOW)
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (from, to);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn is_macos_rename_unsupported(error: &io::Error) -> bool {
     // Darwin `<sys/errno.h>`: EINVAL=22, ENOTSUP=45, ENOSYS=78, EOPNOTSUPP=102.
     matches!(error.raw_os_error(), Some(22 | 45 | 78 | 102))
-}
-
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn macos_rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    use std::ffi::{CString, c_char, c_int, c_uint};
-    use std::os::unix::ffi::OsStrExt;
-
-    /// `<stdio.h>` on Darwin: fail with `EEXIST` if destination already exists.
-    const RENAME_EXCL: c_uint = 0x0000_0004;
-    const EEXIST: i32 = 17;
-
-    unsafe extern "C" {
-        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
-    }
-
-    let from_c = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "source path contains NUL"))?;
-    let to_c = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "destination path contains NUL"))?;
-    // SAFETY: both `from_c` and `to_c` are valid NUL-terminated POSIX path strings.
-    if unsafe { renamex_np(from_c.as_ptr(), to_c.as_ptr(), RENAME_EXCL) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(EEXIST) {
-        return Err(io::Error::new(ErrorKind::AlreadyExists, error));
-    }
-    if is_macos_rename_unsupported(&error) {
-        return Err(io::Error::new(ErrorKind::Unsupported, error));
-    }
-    Err(error)
 }
 
 #[cfg(windows)]
@@ -212,22 +214,16 @@ mod windows_replace {
             lp_reserved: *const c_void,
         ) -> i32;
         fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
-        fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain([0]).collect()
     }
 
-    /// Moves `from` to `to` only when nothing currently exists at `to` (`MoveFileExW` with flags = 0).
-    pub(super) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
-        let from_w = wide(from);
-        let to_w = wide(to);
+    fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+        let (from_w, to_w) = (wide(from), wide(to));
         // SAFETY: both pointers are NUL-terminated UTF-16 strings; flags=0 refuses to overwrite `to`.
-        let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) };
-        if ok != 0 {
+        if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } != 0 {
             return Ok(());
         }
         let error = io::Error::last_os_error();
@@ -237,14 +233,10 @@ mod windows_replace {
         Err(error)
     }
 
-    /// Replaces `other` with `one` via `ReplaceFileW` using a sibling backup name, then moves the
-    /// displaced backup into `one` so caller receives the exact displaced bytes at `one`.
     pub(super) fn exchange(one: &Path, other: &Path) -> io::Result<()> {
         let backup = windows_backup_path(one)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "replacement path has no parent or UTF-8 name"))?;
-        let other_w = wide(other);
-        let one_w = wide(one);
-        let backup_w = wide(&backup);
+        let (other_w, one_w, backup_w) = (wide(other), wide(one), wide(&backup));
         // SAFETY: all three path pointers are NUL-terminated UTF-16 strings; excluded/reserved are null.
         let ok = unsafe {
             ReplaceFileW(
@@ -259,7 +251,7 @@ mod windows_replace {
         if ok != 0 {
             let mut last_error = io::Error::other("replace backup retry exhausted");
             for attempt in 0..8 {
-                match rename_exclusive(&backup, one) {
+                match move_exclusive(&backup, one) {
                     Ok(()) => return Ok(()),
                     Err(error)
                         if attempt < 7
@@ -292,7 +284,7 @@ mod windows_replace {
                 let _ = std::fs::remove_file(&backup);
                 Err(error)
             }
-            WindowsReplaceError::MovedToBackupOnly => match rename_exclusive(&backup, other) {
+            WindowsReplaceError::MovedToBackupOnly => match move_exclusive(&backup, other) {
                 Ok(()) => Err(error),
                 Err(restore_err) if restore_err.kind() == ErrorKind::AlreadyExists => {
                     let _ = std::fs::remove_file(&backup);
@@ -305,32 +297,13 @@ mod windows_replace {
             WindowsReplaceError::Other => Err(error),
         }
     }
-
-    pub(super) fn is_process_alive(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        const STILL_ACTIVE: u32 = 259;
-        // SAFETY: Win32 handle queried and immediately closed when non-null.
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return false;
-        }
-        let mut code: u32 = 0;
-        // SAFETY: `handle` is live and `code` is a valid writable `u32`.
-        let queried = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
-        // SAFETY: closing the owned handle returned by `OpenProcess`.
-        unsafe { CloseHandle(handle) };
-        queried && code == STILL_ACTIVE
-    }
 }
 
-/// Has the files `one` and `other` of one volume change places in one step, so that whoever takes one's place holds
-/// what it had until then. Not every file system can; unsupported volumes return [`ErrorKind::Unsupported`].
+/// Has the files `one` and `other` of one volume change places in one step, so that whoever takes
+/// one's place holds what it had until then. Unsupported volumes return [`ErrorKind::Unsupported`].
 ///
 /// - macOS: `renamex_np(RENAME_SWAP)`.
-/// - Windows: `ReplaceFileW` with a sibling backup name moved into `one` (not run on Windows in this repo).
+/// - Windows: `ReplaceFileW` with sibling backup moved into `one` (not run on Windows in this repo).
 pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -348,56 +321,6 @@ pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
     {
         let _ = (one, other);
         Err(io::Error::from(ErrorKind::Unsupported))
-    }
-}
-
-/// Atomically moves `from` to `to` only when nothing exists at `to` (`AlreadyExists` if taken;
-/// `Unsupported` when the volume does not support exclusive rename).
-pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_rename_exclusive(from, to)
-    }
-    #[cfg(windows)]
-    {
-        windows_replace::rename_exclusive(from, to)
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = (from, to);
-        Err(io::Error::from(ErrorKind::Unsupported))
-    }
-}
-
-/// Whether OS process `pid` is currently running on this host.
-pub(crate) fn is_process_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        use std::ffi::c_int;
-        const EPERM: i32 = 1;
-        #[allow(unsafe_code)]
-        unsafe extern "C" {
-            fn kill(pid: c_int, sig: c_int) -> c_int;
-        }
-        let Ok(raw) = c_int::try_from(pid) else {
-            return false;
-        };
-        if raw <= 0 {
-            return false;
-        }
-        // SAFETY: `kill(pid, 0)` sends no signal and only probes process existence.
-        #[allow(unsafe_code)]
-        let rc = unsafe { kill(raw, 0) };
-        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(EPERM)
-    }
-    #[cfg(windows)]
-    {
-        windows_replace::is_process_alive(pid)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pid;
-        false
     }
 }
 
@@ -486,13 +409,11 @@ mod tests {
             exchange(&path, &other).unwrap();
             let now = [&path, &other].map(|file| std::fs::read_to_string(file).unwrap());
             assert_eq!(now, ["other", ""], "they have changed places");
-            assert_eq!(rename_exclusive(&path, &other).unwrap_err().kind(), ErrorKind::AlreadyExists);
+            assert_eq!(create_empty_exclusive(&other).unwrap_err().kind(), ErrorKind::AlreadyExists);
             let free = dir.join("free.tmp");
-            rename_exclusive(&path, &free).unwrap();
-            assert_eq!(std::fs::read_to_string(&free).unwrap(), "other");
+            create_empty_exclusive(&free).unwrap();
+            assert_eq!(std::fs::metadata(&free).unwrap().len(), 0);
         }
-        assert!(is_process_alive(std::process::id()));
-        assert!(!is_process_alive(0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

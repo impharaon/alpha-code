@@ -396,6 +396,97 @@ fn repository(tag: &str, files: &[(&str, &str)]) -> (Scratch, WorkspaceGit) {
     (scratch, git)
 }
 
+/// Minimal `FileReplacePort` stub for `codepuppy-platform` unit tests: exercises `WorkspaceGit::revert_with`'s
+/// `WriteToPath` callback and `ExpectedTarget` contract without duplicating `codepuppy-storage`'s executor.
+struct TestGitStore;
+
+impl FileReplacePort for TestGitStore {
+    fn replace(
+        &self,
+        _: &CanonicalDirectory,
+        _: &str,
+        _: Option<&[u8]>,
+        _: &[u8],
+    ) -> Result<(), codepuppy_contracts::primitives::MutationFailure<FileFailure>> {
+        Ok(())
+    }
+
+    fn commit_file(&self, request: &mut FileCommitRequest<'_>, files: &dyn FolderFilesPort) -> CommitOutcome {
+        let CommitSource::WriteToPath(writer) = &mut request.source else {
+            return CommitOutcome::Failed(FileFailure::Device);
+        };
+        let target = Path::new(request.root.as_str()).join(request.place);
+        let Some(parent) = target.parent() else { return CommitOutcome::Failed(FileFailure::Outside) };
+        if !parent.exists() {
+            if !matches!(request.expected, ExpectedTarget::Absent) {
+                return CommitOutcome::Changed {
+                    match_kind: codepuppy_workspace::TargetMatch::Absent,
+                    unproven: Vec::new(),
+                };
+            }
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                return CommitOutcome::Failed(failure_of(err.kind()));
+            }
+        }
+        let staged = parent.join(format!(".test-git-stage-{}", std::process::id()));
+        let _ = std::fs::remove_file(&staged);
+        if let Err(err) = std::fs::File::create(&staged) {
+            return CommitOutcome::Failed(failure_of(err.kind()));
+        }
+        if let Err(err) = writer(&staged) {
+            let _ = std::fs::remove_file(&staged);
+            return CommitOutcome::Failed(err);
+        }
+        let observed = match std::fs::symlink_metadata(&target) {
+            Err(err) if err.kind() == ErrorKind::NotFound => codepuppy_workspace::TargetState::Absent,
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged);
+                return CommitOutcome::Failed(failure_of(err.kind()));
+            }
+            Ok(meta) if meta.is_dir() => codepuppy_workspace::TargetState::OtherObject {
+                kind: ObjectKind::Directory,
+                version: Some(FileVersion::Digest(RevisionToken::of_bytes(b"a folder"))),
+            },
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&target).unwrap();
+                let bytes = link.into_os_string().into_encoded_bytes();
+                codepuppy_workspace::TargetState::OtherObject {
+                    kind: ObjectKind::Symlink,
+                    version: Some(FileVersion::Digest(RevisionToken::of_bytes(&[b"a link to ", &*bytes].concat()))),
+                }
+            }
+            Ok(meta) => {
+                let stamp = files.git_stamp(&target, &target);
+                let digest = (meta.len() <= SEEN_BYTES)
+                    .then(|| std::fs::read(&target).ok().map(|b| RevisionToken::of_bytes(&b)))
+                    .flatten();
+                codepuppy_workspace::TargetState::RegularFile {
+                    identity: files.object_facts(&target).and_then(|f| f.identity),
+                    bytes: meta.len(),
+                    digest,
+                    stamp,
+                }
+            }
+        };
+        let m = codepuppy_workspace::compare_target(&request.expected, &observed);
+        if m.is_conflict() {
+            let _ = std::fs::remove_file(&staged);
+            return CommitOutcome::Changed { match_kind: m, unproven: Vec::new() };
+        }
+        match std::fs::rename(&staged, &target) {
+            Ok(()) => CommitOutcome::Saved { new_identity: None, unproven: Vec::new() },
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged);
+                CommitOutcome::Failed(failure_of(err.kind()))
+            }
+        }
+    }
+}
+
+fn git_revert(git: &WorkspaceGit, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+    git.revert_with(path, seen, &TestGitStore, &PlatformWorkspaceFs)
+}
+
 /// Does this to the file at `path` as the list shows it now.
 fn act(
     git: &WorkspaceGit,
@@ -447,17 +538,17 @@ fn changes_are_listed_shown_staged_and_reverted_one_file_at_a_time() {
     assert_eq!(git.hunks("old.txt").unwrap()[0].lines, [(GitLineKind::Removed, String::from("old"))]);
 
     // `[1]` is a name here, not a pattern that would also reach `1.md`.
-    act(&git, WorkspaceGit::revert, "报告 [1].md").unwrap();
+    act(&git, git_revert, "报告 [1].md").unwrap();
     assert_eq!(std::fs::read_to_string(scratch.path().join("报告 [1].md")).unwrap(), "甲\n");
     act(&git, WorkspaceGit::stage, "src/lib.rs").unwrap();
     act(&git, WorkspaceGit::stage, "old.txt").unwrap();
     assert_eq!(listed(&git), all[..1], "what is staged differs from the working tree no more");
     // Reverting puts back what was staged, not the last commit.
     put(&scratch, "src/lib.rs", "gone\n");
-    act(&git, WorkspaceGit::revert, "src/lib.rs").unwrap();
+    act(&git, git_revert, "src/lib.rs").unwrap();
     assert_eq!(std::fs::read_to_string(scratch.path().join("src/lib.rs")).unwrap(), "one\n2\nthree\nfour\n");
 
-    assert_eq!(act(&git, WorkspaceGit::revert, "new/file.txt"), Err(GitError::Refused));
+    assert_eq!(act(&git, git_revert, "new/file.txt"), Err(GitError::Refused));
     assert!(scratch.path().join("new/file.txt").exists(), "reverting a new file never deletes it");
 }
 
@@ -472,7 +563,7 @@ fn what_was_saved_since_a_change_was_listed_is_neither_put_back_nor_staged() {
     let drawn = seen("a.txt");
     // As long as before.
     put(&scratch, "a.txt", "ours\n");
-    assert_eq!(git.revert("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "a.txt", drawn.as_ref()), Err(GitError::Changed));
     assert_eq!(git.stage("a.txt", drawn.as_ref()), Err(GitError::Changed));
     assert_eq!((read("a.txt").as_str(), &*staged("a.txt")), ("ours\n", &b"a\n"[..]));
     // Written again as it was, it is what was seen.
@@ -484,10 +575,10 @@ fn what_was_saved_since_a_change_was_listed_is_neither_put_back_nor_staged() {
     std::fs::remove_file(scratch.path().join("gone.txt")).unwrap();
     assert_eq!(seen("gone.txt"), None);
     put(&scratch, "gone.txt", "new\n");
-    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "gone.txt", None), Err(GitError::Changed));
     std::fs::remove_file(scratch.path().join("gone.txt")).unwrap();
     put(&scratch, "gone.txt/kept", "kept\n");
-    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "gone.txt", None), Err(GitError::Changed));
     assert_eq!(read("gone.txt/kept"), "kept\n");
     git.stage("gone.txt", None).unwrap();
 
@@ -501,7 +592,7 @@ fn what_was_saved_since_a_change_was_listed_is_neither_put_back_nor_staged() {
     let drawn = seen("large.bin");
     large(2);
     assert_eq!(git.stage("large.bin", drawn.as_ref()), Err(GitError::Changed));
-    git.revert("large.bin", seen("large.bin").as_ref()).unwrap();
+    git_revert(&git, "large.bin", seen("large.bin").as_ref()).unwrap();
     assert_eq!(read("large.bin"), "large\n");
 }
 
@@ -521,11 +612,11 @@ fn what_is_saved_while_git_works_on_a_file_stays() {
     put(&scratch, "a.txt", "mine\n");
     let drawn = seen("a.txt");
     saves("smudge", "a.txt");
-    assert_eq!(git.revert("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "a.txt", drawn.as_ref()), Err(GitError::Changed));
     assert_eq!(read("a.txt"), "theirs\n");
     std::fs::remove_file(place("gone.txt")).unwrap();
     saves("smudge", "gone.txt");
-    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "gone.txt", None), Err(GitError::Changed));
     assert_eq!(read("gone.txt"), "theirs\n");
     put(&scratch, "a.txt", "mine\n");
     saves("clean", "a.txt");
@@ -555,7 +646,7 @@ fn a_file_that_is_put_back_is_as_git_has_it() {
     put(&scratch, "a.txt", "mine\n");
     std::fs::remove_dir_all(place("deep")).unwrap();
     for path in ["run.sh", "a.txt", "deep/er/gone.txt"] {
-        act(&git, WorkspaceGit::revert, path).unwrap();
+        act(&git, git_revert, path).unwrap();
     }
     assert_eq!((is_run("run.sh"), is_run("a.txt")), (true, false));
     assert_eq!(std::fs::read(place("a.txt")).unwrap(), b"a\r\n");
@@ -574,7 +665,7 @@ fn git_never_reaches_outside_the_workspace_or_into_its_own_storage() {
     assert_eq!(listed(&inner), [(String::from("a.txt"), GitChangeKind::Modified, 1, 1)]);
     assert_eq!((git.prefix(), inner.prefix()), (Ok(String::new()), Ok(String::from("inner/"))));
     for path in ["../b.txt", "/etc/hosts", ".git/config", "sub/.GIT/config", "", "."] {
-        for refused in [inner.stage(path, None), inner.revert(path, None), inner.hunks(path).map(drop)] {
+        for refused in [inner.stage(path, None), git_revert(&inner, path, None), inner.hunks(path).map(drop)] {
             assert_eq!(refused, Err(GitError::Outside), "{path}");
         }
     }
@@ -596,7 +687,7 @@ fn a_file_behind_a_link_out_of_the_workspace_is_neither_staged_nor_reverted() {
     std::fs::remove_dir_all(scratch.path().join("folder")).unwrap();
     std::os::unix::fs::symlink(away.path(), scratch.path().join("folder")).unwrap();
     assert_eq!(git.stage("folder/a.txt", None), Err(GitError::Outside));
-    assert_eq!(git.revert("folder/a.txt", None), Err(GitError::Outside));
+    assert_eq!(git_revert(&git, "folder/a.txt", None), Err(GitError::Outside));
     assert_eq!(std::fs::read_to_string(away.path().join("a.txt")).unwrap(), "theirs\n");
 }
 
@@ -650,120 +741,6 @@ fn a_file_closed_to_the_user_is_told_from_one_that_cannot_be_read() {
     assert_eq!(read().unwrap().concat(), b"note");
 }
 
-#[cfg(target_os = "macos")]
-struct ExfatVolume {
-    scratch: Scratch,
-    dmg: PathBuf,
-    mount: PathBuf,
-}
-
-#[cfg(target_os = "macos")]
-impl ExfatVolume {
-    fn new(tag: &str) -> Self {
-        let scratch = Scratch::new(tag);
-        let mount = scratch.path().join("mnt");
-        let dmg = scratch.path().join("disk.dmg");
-        std::fs::create_dir_all(&mount).unwrap();
-        let created = std::process::Command::new("/usr/bin/hdiutil")
-            .args(["create", "-quiet", "-size", "8m", "-fs", "ExFAT", "-volname", "CPGITEXFAT", "-ov"])
-            .arg(&dmg)
-            .status()
-            .unwrap();
-        assert!(created.success(), "hdiutil create exfat failed");
-        let attached = std::process::Command::new("/usr/bin/hdiutil")
-            .args(["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint"])
-            .arg(&mount)
-            .arg(&dmg)
-            .status()
-            .unwrap();
-        assert!(attached.success(), "hdiutil attach exfat failed");
-        Self { scratch, dmg, mount }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for ExfatVolume {
-    fn drop(&mut self) {
-        for force in [false, true] {
-            let mut cmd = std::process::Command::new("/usr/bin/hdiutil");
-            cmd.args(["detach", "-quiet"]);
-            if force {
-                cmd.arg("-force");
-            }
-            if cmd.arg(&self.mount).status().is_ok_and(|s| s.success()) {
-                break;
-            }
-        }
-        let _ = std::fs::remove_file(&self.dmg);
-        let _ = &self.scratch;
-    }
-}
-
-/// (b) On a real exFAT volume where exchange returns ENOTSUP, `git revert` must not fall back to `git checkout`
-/// and overwrite a write that arrives while git is running.
-#[cfg(target_os = "macos")]
-#[test]
-fn repro_b_git_revert_on_real_exfat_does_not_run_blind_checkout() {
-    let volume = ExfatVolume::new("git-repro-b");
-    let repo_dir = volume.mount.join("repo");
-    std::fs::create_dir_all(&repo_dir).unwrap();
-    std::fs::write(repo_dir.join("a.txt"), "staged\n").unwrap();
-    std::fs::write(repo_dir.join(".gitattributes"), "*.txt filter=slow\n").unwrap();
-    let git = WorkspaceGit::new(CanonicalDirectory::new(repo_dir.to_str().unwrap()).unwrap()).unwrap();
-    let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false"];
-    for args in [&["init", "-q"][..], &["add", "-A"], &[&identity[..], &["commit", "-qm", "first"]].concat()] {
-        assert!(git.run(args, GIT_WRITE_TIMEOUT).unwrap().0.success(), "{args:?}");
-    }
-    std::fs::write(repo_dir.join("a.txt"), "mine\n").unwrap();
-    let seen = git.changes().unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
-    // First filter run (cat-file) leaves a.txt alone; a second run (only happens if put_back falls back to checkout!)
-    // writes "theirs\n" right while checkout runs.
-    let marker = volume.scratch.path().join("filter-calls");
-    let filter =
-        format!("if [ -f '{m}' ]; then printf 'theirs\\n' > a.txt; else touch '{m}'; fi; cat", m = marker.display());
-    assert!(git.run(&["config", "filter.slow.smudge", &filter], GIT_READ_TIMEOUT).unwrap().0.success());
-    let result = git.revert("a.txt", seen.as_ref());
-    // If put_back fell back to `git checkout`, the filter ran twice and checkout overwrote "theirs\n" with "staged\n"!
-    assert_eq!(result, Ok(()), "single cat-file pass should commit without running git checkout");
-    assert_eq!(std::fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "staged\n");
-    // Now verify that when a concurrent writer DOES modify a.txt during the first (and only) cat-file pass on exFAT,
-    // it is NOT overwritten!
-    std::fs::write(repo_dir.join("a.txt"), "mine2\n").unwrap();
-    let seen2 = git.changes().unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
-    let overwrite_during_cat = "printf 'theirs-exfat\\n' > a.txt; cat";
-    assert!(git.run(&["config", "filter.slow.smudge", overwrite_during_cat], GIT_READ_TIMEOUT).unwrap().0.success());
-    assert_eq!(git.revert("a.txt", seen2.as_ref()), Err(GitError::Changed));
-    assert_eq!(std::fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "theirs-exfat\n");
-}
-
-/// (b2) Second part of (b) for git revert on exFAT: even if fallback runs `checkout`, a concurrent writer
-/// between `is_as_seen` and `checkout` is overwritten today.
-#[cfg(target_os = "macos")]
-#[test]
-fn repro_b_git_revert_on_real_exfat_loses_write_during_checkout_fallback() {
-    let volume = ExfatVolume::new("git-repro-b2");
-    let repo_dir = volume.mount.join("repo");
-    std::fs::create_dir_all(&repo_dir).unwrap();
-    std::fs::write(repo_dir.join("a.txt"), "staged\n").unwrap();
-    std::fs::write(repo_dir.join(".gitattributes"), "*.txt filter=slow\n").unwrap();
-    let git = WorkspaceGit::new(CanonicalDirectory::new(repo_dir.to_str().unwrap()).unwrap()).unwrap();
-    let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false"];
-    for args in [&["init", "-q"][..], &["add", "-A"], &[&identity[..], &["commit", "-qm", "first"]].concat()] {
-        assert!(git.run(args, GIT_WRITE_TIMEOUT).unwrap().0.success(), "{args:?}");
-    }
-    std::fs::write(repo_dir.join("a.txt"), "mine\n").unwrap();
-    let seen = git.changes().unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
-    let count = volume.scratch.path().join("count");
-    let filter = format!(
-        "printf x >> '{c}'; if [ \"$(wc -c < '{c}')\" -ge 2 ]; then printf 'theirs-lost-to-checkout\\n' > a.txt; fi; cat",
-        c = count.display()
-    );
-    assert!(git.run(&["config", "filter.slow.smudge", &filter], GIT_READ_TIMEOUT).unwrap().0.success());
-    let result = git.revert("a.txt", seen.as_ref());
-    let runs = std::fs::read_to_string(&count).unwrap_or_default().len();
-    assert_eq!(runs, 1, "git checkout fallback must not run on exFAT (filter ran {runs} times, result={result:?})");
-}
-
 /// (d) Dangling symlink: place_below must resolve the symlink target (rejecting escapes, pointing inside for interior).
 #[cfg(unix)]
 #[test]
@@ -783,97 +760,28 @@ fn repro_d_dangling_symlink_place_resolves_target_and_blocks_escape() {
     );
 }
 
-/// (a) A third program writes to `a.txt` between `exchange` and rollback in `WorkspaceGit::revert`:
-/// guarded rollback through `CommitMachine` must preserve the third writer (never clobber with `rename`).
 #[cfg(target_os = "macos")]
 #[test]
-fn repro_a_git_revert_third_writer_between_exchange_and_rollback_is_lost_today() {
-    let (scratch, git) = repository("git-repro-a", &[("a.txt", "staged\n")]);
-    let place = scratch.path().join("a.txt");
-    std::fs::write(&place, "mine\n").unwrap();
-    let seen = git.changes().unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
-
-    // Simulate Program B writing "theirs-1\n" immediately before exchange, and Program C writing "theirs-2\n"
-    // immediately after exchange (before rollback inspects `Target`).
-    let calls = std::sync::atomic::AtomicUsize::new(0);
-    let result = git.put_back_with("a.txt", seen.as_ref(), false, |one, other| {
-        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-            let tmp = other.with_file_name(".prog-b");
-            std::fs::write(&tmp, "theirs-1\n")?;
-            std::fs::rename(&tmp, other)?;
-            exchange(one, other)?;
-            let tmp2 = other.with_file_name(".prog-c");
-            std::fs::write(&tmp2, "theirs-2\n")?;
-            std::fs::rename(&tmp2, other)?;
-            return Ok(());
-        }
-        exchange(one, other)
-    });
-    assert_eq!(result, Err(GitError::Changed));
-    assert_eq!(std::fs::read_to_string(&place).unwrap(), "theirs-2\n", "third writer must not be lost");
-    let left: Vec<_> = std::fs::read_dir(scratch.path())
-        .unwrap()
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with(codepuppy_workspace::COMMIT_TEMP_PREFIX))
-        .collect();
-    assert!(left.is_empty(), "no temp files may remain: {left:?}");
-
-    // Also test a third writer racing in at the exact moment of the rollback exchange itself!
-    std::fs::write(&place, "mine-again\n").unwrap();
-    let seen2 = git.changes().unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
-    let calls2 = std::sync::atomic::AtomicUsize::new(0);
-    let result2 = git.put_back_with("a.txt", seen2.as_ref(), false, |one, other| {
-        let n = calls2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if n == 0 {
-            std::fs::write(other, "theirs-1\n")?;
-        } else if n == 1 {
-            std::fs::write(other, "theirs-2\n")?;
-        }
-        exchange(one, other)
-    });
-    assert_eq!(result2, Err(GitError::Changed));
-    assert_eq!(std::fs::read_to_string(&place).unwrap(), "theirs-2\n");
-    assert_eq!(calls2.load(std::sync::atomic::Ordering::SeqCst), 3, "bounced theirs-2 back cleanly");
-}
-
-/// (8) Large file (50 MB) and permissions, extended attributes, and resource fork behavior on macOS APFS.
-#[cfg(target_os = "macos")]
-#[test]
-fn large_file_and_metadata_behavior_through_platform_fs_and_git() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (scratch, git) = repository("meta-and-50mb", &[("script.sh", "echo old\n"), ("big.bin", "small\n")]);
-    let script = scratch.path().join("script.sh");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
-    let xattr_ok = std::process::Command::new("/usr/bin/xattr")
-        .args(["-w", "user.codepuppy.test", "kept"])
-        .arg(&script)
-        .status()
-        .unwrap()
-        .success();
-    assert!(xattr_ok);
-    let rsrc_path = format!("{}/..namedfork/rsrc", script.display());
-    std::fs::write(&rsrc_path, b"rsrc-payload").unwrap();
-
-    // Permissions are preserved by `keep_permissions` on replace (same as baseline); xattrs/rsrc follow
-    // the new inode on temp-file swap (same as baseline).
+fn copy_attributes_preserves_xattr_and_resource_fork_without_touching_data() {
+    let scratch = Scratch::new("xattr-rsrc");
+    let orig = scratch.path().join("orig.sh");
     let copy = scratch.path().join("copy.sh");
-    std::fs::write(&copy, "echo new\n").unwrap();
-    crate::pty::keep_permissions(&script, &copy).unwrap();
-    assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o750);
-    std::fs::remove_file(&copy).unwrap();
-
-    // 50 MB file revert via Git uses streaming hash + real APFS renamex_swap cleanly.
-    let big = scratch.path().join("big.bin");
-    std::fs::write(&big, vec![b'X'; 50 * 1024 * 1024]).unwrap();
-    let seen = git.changes().unwrap().into_iter().find(|c| c.path == "big.bin").unwrap().seen;
-    assert!(seen.is_some());
-    git.revert("big.bin", seen.as_ref()).unwrap();
-    assert_eq!(std::fs::read(&big).unwrap(), b"small\n");
-    let left: Vec<_> = std::fs::read_dir(scratch.path())
-        .unwrap()
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with(codepuppy_workspace::COMMIT_TEMP_PREFIX))
-        .collect();
-    assert!(left.is_empty(), "no temp files left after 50 MB revert: {left:?}");
+    std::fs::write(&orig, "old\n").unwrap();
+    std::fs::write(&copy, "new\n").unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "user.codepuppy.test", "kept"])
+            .arg(&orig)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(format!("{}/..namedfork/rsrc", orig.display()), b"rsrc-payload").unwrap();
+    PlatformWorkspaceFs.copy_attributes(&orig, &copy);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "new\n");
+    let xval =
+        std::process::Command::new("/usr/bin/xattr").args(["-p", "user.codepuppy.test"]).arg(&copy).output().unwrap();
+    assert!(xval.status.success());
+    assert_eq!(String::from_utf8_lossy(&xval.stdout).trim(), "kept");
+    assert_eq!(std::fs::read(format!("{}/..namedfork/rsrc", copy.display())).unwrap(), b"rsrc-payload");
 }

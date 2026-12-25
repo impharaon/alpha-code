@@ -126,6 +126,8 @@ use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionVal
 use serde_json::{Map, Value, json};
 
 mod connectors;
+mod hub;
+mod plugin_code;
 mod project_plugins;
 mod project_trust;
 
@@ -1449,30 +1451,6 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoot
     })
 }
 
-/// The ledger's name for a supervisor trip.
-const fn ledger_reason(reason: TripReason) -> HostCodeTripReason {
-    match reason {
-        TripReason::ImportCrash => HostCodeTripReason::LoadFailed,
-        TripReason::HandshakeTimeout => HostCodeTripReason::StartupStall,
-        TripReason::HeartbeatStall => HostCodeTripReason::HeartbeatLost,
-        TripReason::UncaughtException | TripReason::SidecarUnexpectedExit | TripReason::RepeatedCrashThreshold => {
-            HostCodeTripReason::EngineExit
-        }
-    }
-}
-
-/// The supervisor's name for a trip the ledger recorded.
-const fn supervisor_reason(reason: HostCodeTripReason) -> TripReason {
-    match reason {
-        HostCodeTripReason::LoadFailed | HostCodeTripReason::IncompleteStart | HostCodeTripReason::ReservedId => {
-            TripReason::ImportCrash
-        }
-        HostCodeTripReason::StartupStall => TripReason::HandshakeTimeout,
-        HostCodeTripReason::HeartbeatLost => TripReason::HeartbeatStall,
-        HostCodeTripReason::EngineExit => TripReason::SidecarUnexpectedExit,
-    }
-}
-
 impl ExtensionsHost {
     /// Opens the ledger's runtime view: interrupted transactions are rolled back, quarantines the
     /// ledger recorded are restored, and every committed transaction republishes the runtime
@@ -1862,7 +1840,7 @@ impl ExtensionsHost {
         if startup {
             let restored = quarantined.into_iter().map(|quarantined| {
                 let state = QuarantineState::Tripped {
-                    reason: supervisor_reason(quarantined.reason),
+                    reason: plugin_code::supervisor_reason(quarantined.reason),
                     tripped_at: quarantined.tripped_at,
                     attempts: quarantined.crash_count,
                 };
@@ -2068,16 +2046,6 @@ impl ExtensionsHost {
         Ok(())
     }
 
-    /// Records the quarantines the ledger does not hold yet, republishing after each.
-    fn save_quarantines(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
-        while let Some(quarantine) = self.unsaved.first().cloned() {
-            let committed = self.db(at)?.record_host_code_quarantine_tx(&quarantine)?;
-            self.unsaved.remove(0);
-            self.settle(committed, at)?;
-        }
-        Ok(())
-    }
-
     /// Installs (or updates) one package in a single transaction. The package is admitted first:
     /// its definition must pass `PluginPackageV2` admission and the row is derived from it, so a
     /// refused package never reaches, or creates, the ledger.
@@ -2221,133 +2189,6 @@ impl ExtensionsHost {
         *self.removals.entry(key.clone()).or_default() += 1;
         self.end_connectors(|own, _| own == key);
         self.settle(committed, at)
-    }
-
-    /// Starts one host-code load attempt of a package.
-    pub fn begin_host_code(&mut self, attempt: BeginAttempt) -> Result<(), CustomizationError> {
-        self.observe(attempt.started_at);
-        Ok(self.supervisor.begin_attempt(attempt)?)
-    }
-
-    /// Committed rows of `package` that carry host code, the rows a quarantine applies to.
-    fn host_code_keys(&self, package: &PackageId) -> Vec<PackageKey> {
-        self.committed
-            .packages
-            .iter()
-            .filter(|row| {
-                &row.key.id == package
-                    && row.components.iter().any(|component| component.kind == LedgerComponentKind::HostPlugin)
-            })
-            .map(|row| row.key.clone())
-            .collect()
-    }
-
-    /// A host-code crash the engine adapter observed; repeated crashes quarantine the package. A
-    /// quarantine is recorded in the ledger and the snapshot republished at once, so the engine
-    /// stops loading the package now and after a restart.
-    pub fn host_code_crashed(&mut self, report: &CrashReport, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
-        self.record_crash(report, clock, None)
-    }
-
-    /// The computer goes to sleep: the code of a package is not held to what it does not do meanwhile.
-    pub fn system_sleeps(&mut self) {
-        self.supervisor.notify_system_sleep();
-    }
-
-    /// The computer woke, and the code of the packages has some time to find its feet.
-    pub fn system_woke(&mut self, clock: &dyn ClockPort) {
-        self.supervisor.notify_system_wake(clock);
-    }
-
-    /// What the supervisor makes of the code of the packages in `engines`, those that run, each with how often it
-    /// gave a sign of life so far. It is for [`Self::record`] to keep, which needs the disk.
-    pub(super) fn look_at_code(
-        &mut self,
-        engines: &BTreeMap<EngineGeneration, u64>,
-        clock: &dyn ClockPort,
-    ) -> Vec<SupervisorEvent> {
-        self.supervisor.look(engines, clock)
-    }
-
-    /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
-    fn record_crash(
-        &mut self,
-        report: &CrashReport,
-        clock: &dyn ClockPort,
-        reason_given: Option<HostCodeTripReason>,
-    ) -> Vec<SupervisorEvent> {
-        let events = self.supervisor.report_crash(report, clock);
-        self.record(&events, clock.now_utc(), reason_given);
-        events
-    }
-
-    /// Records what the supervisor found `at` that time.
-    pub(super) fn record(
-        &mut self,
-        events: &[SupervisorEvent],
-        at: UtcTimestamp,
-        reason_given: Option<HostCodeTripReason>,
-    ) {
-        self.observe(at);
-        for event in events {
-            match event {
-                SupervisorEvent::AttemptFailed { attempt, .. } => {
-                    self.record_phase(attempt, HostCodePhase::Failed).ok();
-                }
-                SupervisorEvent::AttemptHealthy { attempt } => {
-                    self.record_phase(attempt, HostCodePhase::Healthy).ok();
-                }
-                _ => {}
-            }
-        }
-        for event in events {
-            let SupervisorEvent::PackageQuarantined {
-                package,
-                state: QuarantineState::Tripped { reason, tripped_at, .. },
-            } = event
-            else {
-                continue;
-            };
-            let attempts: Vec<HostCodeAttemptId> = events
-                .iter()
-                .filter_map(|event| match event {
-                    SupervisorEvent::AttemptFailed { attempt, package: failed, .. } if failed == package => {
-                        Some(attempt.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            self.end_connectors(|key, _| key.id == *package);
-            for key in self.host_code_keys(package) {
-                self.unsaved.push(HostCodeQuarantine {
-                    package: key,
-                    reason: reason_given.unwrap_or(ledger_reason(*reason)),
-                    attempts: attempts.clone(),
-                    at: *tripped_at,
-                });
-            }
-        }
-        // A quarantine the ledger refuses now stays queued and is retried before the next change. It counts
-        // all the same.
-        self.save_quarantines(at).ok();
-        self.note_turned();
-    }
-
-    /// Lets a quarantined package load again: the ledger clears the trip and the engine reads the
-    /// package from the snapshot republished with it.
-    pub fn reset_quarantine(&mut self, id: &PackageId) -> Result<(), CustomizationError> {
-        if !matches!(self.supervisor.quarantine_state(id), QuarantineState::Tripped { .. }) {
-            return Err(SupervisorError::NotQuarantined.into());
-        }
-        let at = self.last_seen;
-        self.unsaved.retain(|quarantine| &quarantine.package.id != id);
-        for key in self.host_code_keys(id) {
-            let committed = self.db(at)?.clear_host_code_quarantine_tx(&key, at)?;
-            self.settle(committed, at)?;
-        }
-        self.supervisor.reenable(id)?;
-        self.note_turned();
-        Ok(())
     }
 
     /// Every engine that runs works by the packages as they were with `change`. Returns whether one waited for
@@ -2871,144 +2712,6 @@ impl ExtensionsHost {
 
     // ── what the engine asks ─────────────────────────────────────────────────────────────────
 
-    /// Admits one load of a package's host code, or says why not, and records the attempt so a crash
-    /// can be put down to it.
-    pub fn host_code_begin(
-        &mut self,
-        generation: EngineGeneration,
-        request: &HostCodeBeginRequest,
-        at: UtcTimestamp,
-    ) -> HostCodeBeginReply {
-        self.observe(at);
-        match self.admit_host_code(generation, request, at) {
-            Ok(attempt) => HostCodeBeginReply::admitted(attempt),
-            Err(reason) => HostCodeBeginReply::refused(reason),
-        }
-    }
-
-    fn admit_host_code(
-        &mut self,
-        generation: EngineGeneration,
-        request: &HostCodeBeginRequest,
-        at: UtcTimestamp,
-    ) -> Result<HostCodeAttemptId, HostCodeError> {
-        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
-        let named = |package: &&RuntimePackage| {
-            package.package_id == request.package_id.as_str() && package.scope.engine_key() == request.scope_key
-        };
-        // Only code the user granted for the installed definition is in the snapshot at all.
-        let package = packages.into_iter().find(named).ok_or(HostCodeError::ConsentRequired)?;
-        let key = key_of(package).ok_or(HostCodeError::ConsentRequired)?;
-        let entry = package
-            .entries
-            .iter()
-            .find(|entry| entry.entry.get("id").and_then(Value::as_str) == Some(request.entry_id.as_str()))
-            .ok_or(HostCodeError::ConsentRequired)?;
-        let binding = entry.host_code.as_ref().ok_or(HostCodeError::ConsentRequired)?;
-        if entry.tripped || matches!(self.supervisor.quarantine_state(&key.id), QuarantineState::Tripped { .. }) {
-            return Err(HostCodeError::Quarantined);
-        }
-        if !entry.enabled {
-            return Err(HostCodeError::ConsentRequired);
-        }
-        if let RuntimeScope::Project { project_path, .. } = &package.scope
-            && (project_path != request.directory.as_str() || !self.trusts(project_path))
-        {
-            return Err(HostCodeError::ProjectUntrusted);
-        }
-        let runtime = match (binding, &request.digest) {
-            (
-                HostCodeBinding::Copy { runtime_digest, load_target, .. },
-                HostCodeDigest::Pinned { runtime_digest: asked },
-            ) if runtime_digest == asked
-                && matches!(read_raw(&Path::new(load_target).join(LOAD_SHIM)), Ok(RawReadOutcome::Bytes(_))) =>
-            {
-                *asked
-            }
-            (HostCodeBinding::Copy { .. }, _) => return Err(HostCodeError::IntegrityMismatch),
-            (HostCodeBinding::Link { .. }, HostCodeDigest::Observed { entry_digest }) => *entry_digest,
-            (HostCodeBinding::Link { .. }, HostCodeDigest::Pinned { .. }) => return Err(HostCodeError::SourceChanged),
-        };
-        let identity = json!([
-            generation.get(),
-            request.request_id.as_str(),
-            request.package_id.as_str(),
-            request.scope_key,
-            request.entry_id,
-            at.epoch_millis()
-        ]);
-        let attempt = format!("hca_{}", Sha256Digest::hash_bytes(identity.to_string().as_bytes()).to_hex());
-        let attempt = HostCodeAttemptId::new(attempt).map_err(|_| HostCodeError::RuntimeUnavailable)?;
-        let record = HostCodeAttemptRecord {
-            attempt: attempt.clone(),
-            package: key.clone(),
-            entry_id: request.entry_id.clone(),
-            directory: request.directory.clone(),
-            generation,
-            runtime: ContentDigest::new(runtime),
-            started_at: at,
-            phase: HostCodePhase::Importing,
-        };
-        self.save_quarantines(at).ok();
-        let db = self.db(at).map_err(|_| HostCodeError::TransactionFailed)?;
-        db.record_host_code_attempt_tx(&record).map_err(|_| HostCodeError::TransactionFailed)?;
-        self.attempts.insert(attempt.clone(), record);
-        let begun = BeginAttempt { attempt_id: attempt.clone(), package_id: key.id, generation, started_at: at };
-        if let Err(refused) = self.supervisor.begin_attempt(begun) {
-            self.record_phase(&attempt, HostCodePhase::PlannedStop).ok();
-            return Err(match refused {
-                SupervisorError::Quarantined => HostCodeError::Quarantined,
-                _ => HostCodeError::RuntimeUnavailable,
-            });
-        }
-        Ok(attempt)
-    }
-
-    /// Records the next phase of an attempt the engine asked for.
-    fn record_phase(&mut self, attempt: &HostCodeAttemptId, phase: HostCodePhase) -> Result<(), CustomizationError> {
-        let Some(mut record) = self.attempts.get(attempt).cloned() else { return Ok(()) };
-        record.phase = phase;
-        let at = self.last_seen;
-        self.db(at)?.record_host_code_attempt_tx(&record)?;
-        if matches!(phase, HostCodePhase::Failed | HostCodePhase::PlannedStop) {
-            self.attempts.remove(attempt);
-        } else {
-            self.attempts.insert(attempt.clone(), record);
-        }
-        Ok(())
-    }
-
-    /// How a load ended, as the engine reports it. A load that failed quarantines the package at
-    /// once; `ok` is whether the outcome was taken.
-    pub fn host_code_settle(
-        &mut self,
-        generation: EngineGeneration,
-        request: &HostCodeSettleRequest,
-        clock: &dyn ClockPort,
-    ) -> HostCodeSettleReply {
-        self.observe(clock.now_utc());
-        let attempt = &request.attempt_id;
-        if self.attempts.get(attempt).is_none_or(|record| record.generation != generation) {
-            return HostCodeSettleReply { ok: false };
-        }
-        let ok = match &request.outcome {
-            HostCodeOutcome::SetupComplete => {
-                self.supervisor.import_settled(attempt, clock).is_ok()
-                    && self.record_phase(attempt, HostCodePhase::Active).is_ok()
-            }
-            HostCodeOutcome::LoadFailed { reason, .. } => {
-                let reason = match reason {
-                    HostCodeLoadFailure::LoadFailed => HostCodeTripReason::LoadFailed,
-                    HostCodeLoadFailure::ReservedId => HostCodeTripReason::ReservedId,
-                };
-                let report =
-                    CrashReport { generation, attempt: Some(attempt.clone()), reason: TripReason::ImportCrash };
-                !self.record_crash(&report, clock, Some(reason)).is_empty() && self.unsaved.is_empty()
-            }
-        };
-        HostCodeSettleReply { ok }
-    }
-
     /// The texts of an installed package, as its definition has them.
     fn texts(&self, package: &LedgerPackage, language: &str) -> (String, String) {
         if let Some(texts) = &package.texts {
@@ -3017,134 +2720,6 @@ impl ExtensionsHost {
         }
         let name = self.runtime_package(&package.key).map_or(package.key.id.as_str(), |package| &package.name);
         (name.to_owned(), String::new())
-    }
-
-    /// `none`, or the names of the secrets a package's connectors take, never their values.
-    fn authorization_word(connectors: &[ConnectorDefinition]) -> String {
-        let names: BTreeSet<&str> =
-            connectors.iter().flat_map(|connector| &connector.needs.secrets).map(String::as_str).collect();
-        if names.is_empty() {
-            return String::from("none");
-        }
-        format!("secret:{}", names.into_iter().collect::<Vec<_>>().join(","))
-    }
-
-    /// What is installed and what can be, as the engine's own tools list it for `request`.
-    pub fn hub_view(&self, request: &HubViewRequest, language: &str) -> HubViewReply {
-        let mut warnings = Vec::new();
-        if let Ledger::Unavailable(error) = &self.ledger {
-            warnings.push(format!("package ledger unreadable: {error}"));
-        }
-        if self.shelf.packages.is_empty() {
-            warnings.push(String::from("catalog unavailable: it was not refreshed since the app started"));
-        }
-        let view = self.view();
-        let reason = |code, detail: Option<&str>| Some(HubStateReason { code, detail: detail.map(str::to_owned) });
-        let installed = view.packages.iter().map(|row| {
-            let package = &row.package;
-            let elsewhere = package.project_path.as_ref().is_some_and(|path| path.as_str() != request.directory);
-            let (state, state_reason) = match row.state {
-                PackageRuntimeState::Disabled => (HubStateWord::Installed, reason(HubReasonCode::Disabled, None)),
-                _ if elsewhere => (
-                    HubStateWord::Installed,
-                    reason(HubReasonCode::NotLoaded, Some("This package applies to another project")),
-                ),
-                PackageRuntimeState::Active => (HubStateWord::Available, None),
-                PackageRuntimeState::PendingReload => {
-                    let why =
-                        if row.failed_to_load { HubReasonCode::ReloadFailed } else { HubReasonCode::ReloadWaiting };
-                    (HubStateWord::ReloadPending, reason(why, None))
-                }
-                PackageRuntimeState::NeedsAuth => {
-                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("needs authorization")))
-                }
-                PackageRuntimeState::NeedsConsent => {
-                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("needs the user's consent")))
-                }
-                PackageRuntimeState::Quarantined(_) => {
-                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("stopped after crashes")))
-                }
-            };
-            let (display_name, description) = self.texts(package, language);
-            let connectors = self.runtime_package(&package.key).map(connectors_of).unwrap_or_default();
-            HubViewRow {
-                id: package.key.id.as_str().to_owned(),
-                scope: Some(match package.key.scope {
-                    InstallScope::Global => HubRowScope::Global,
-                    InstallScope::Project { .. } => HubRowScope::Project,
-                }),
-                name: package.key.id.as_str().to_owned(),
-                kind: String::from("package"),
-                display_name,
-                description,
-                installed: true,
-                enabled: package.enabled,
-                state,
-                state_reason,
-                authorization: Self::authorization_word(&connectors),
-                price_note: None,
-                agent_note: None,
-            }
-        });
-        let present = |id: &PackageId| view.packages.iter().any(|row| &row.package.key.id == id);
-        let offered = view.catalog.iter().filter(|offer| !present(&offer.definition.id)).map(|offer| {
-            let text = offer.definition.text(language);
-            HubViewRow {
-                id: offer.definition.id.as_str().to_owned(),
-                scope: None,
-                name: offer.definition.id.as_str().to_owned(),
-                kind: String::from("package"),
-                display_name: text.name.clone(),
-                description: text.description.clone(),
-                installed: false,
-                enabled: false,
-                state: HubStateWord::NotInstalled,
-                state_reason: None,
-                authorization: Self::authorization_word(&offer.definition.connectors),
-                price_note: None,
-                agent_note: None,
-            }
-        });
-        let query = request.query.as_deref().map(|query| query.trim().to_lowercase()).unwrap_or_default();
-        let matches = |row: &HubViewRow| {
-            [&row.id, &row.name, &row.display_name, &row.description]
-                .into_iter()
-                .any(|text| text.to_lowercase().contains(&query))
-        };
-        let rows = installed.chain(offered).filter(matches).collect();
-        HubViewReply::View { view: HubView { directory: request.directory.clone(), rows, warnings } }
-    }
-
-    /// The state and next actions of the packages that apply at `request.directory`, in the words of
-    /// `extension-status-projection.ts`.
-    pub fn hub_status(&self, request: &HubStatusRequest, language: &str) -> HubStatusReply {
-        if let Ledger::Unavailable(error) = &self.ledger {
-            return HubStatusReply::Failed { error: format!("package ledger unreadable: {error}") };
-        }
-        let asked = |row: &&PackageView| {
-            let package = &row.package;
-            let id = request.package_id.as_deref();
-            let kind = request.kind.as_deref();
-            package.project_path.as_ref().is_none_or(|path| path.as_str() == request.directory)
-                && id.is_none_or(|id| {
-                    package.key.id.as_str() == id || package.components.iter().any(|component| component.entry_id == id)
-                })
-                && kind.is_none_or(|kind| package.components.iter().any(|component| kind_word(component.kind) == kind))
-        };
-        let view = self.view();
-        let items = view.packages.iter().filter(asked).map(|row| {
-            let (state, actions) = self.status_words(row);
-            HubStatusItem {
-                package_id: row.package.key.id.as_str().to_owned(),
-                scope_key: scope_key(&row.package.key.scope).to_owned(),
-                name: Some(self.texts(&row.package, language).0),
-                state: state.to_owned(),
-                actions: actions.iter().map(|action| (*action).to_owned()).collect(),
-                operation: String::from("idle"),
-                observation: StatusObservation::Current,
-            }
-        });
-        HubStatusReply::Items { items: items.collect() }
     }
 
     /// What keeps the package `key` in `state` from working, with a connector that is as `connector` says.
@@ -3167,45 +2742,6 @@ impl ExtensionsHost {
             }
             PackageRuntimeState::Active | PackageRuntimeState::Disabled | PackageRuntimeState::PendingReload => None,
         }
-    }
-
-    fn status_words(&self, row: &PackageView) -> (&'static str, &'static [&'static str]) {
-        let authorized = !self.connections_of(&row.package.key).is_empty();
-        match row.state {
-            PackageRuntimeState::Disabled => ("disabled", &["details"]),
-            PackageRuntimeState::Quarantined(_) => ("startup_isolated", &["details", "retry"]),
-            PackageRuntimeState::NeedsConsent => ("error", &["details", "retry"]),
-            PackageRuntimeState::NeedsAuth if row.trouble == Some(PackageTrouble::NeedsKey) => {
-                ("needs_config", &["configure", "get_api_key"])
-            }
-            PackageRuntimeState::NeedsAuth => ("needs_auth", &["authorize"]),
-            PackageRuntimeState::PendingReload => ("unknown", &["details"]),
-            PackageRuntimeState::Active => match (row.connector, authorized) {
-                (Some(ConnectorHealth::Failed), true) => ("authorized_disconnected", &["reconnect", "reauthorize"]),
-                (Some(ConnectorHealth::Failed), false) => ("error", &["reconnect", "details"]),
-                (Some(ConnectorHealth::Starting), _) => ("connecting", &["details"]),
-                (Some(ConnectorHealth::Connected), true) => ("enabled", &["reconnect", "reauthorize", "details"]),
-                (Some(ConnectorHealth::Connected), false) => ("enabled", &["reconnect", "details"]),
-                (_, true) => ("enabled", &["reauthorize", "details"]),
-                (_, false) => ("enabled", &["details"]),
-            },
-        }
-    }
-
-    /// The plan an install card shows. The wire has no shape for one yet, so a known package is told
-    /// it is unavailable rather than unknown.
-    pub fn hub_install_subject(&self, request: &HubInstallSubjectRequest) -> HubInstallSubjectReply {
-        let known = match &request.subject {
-            InstallSubjectRef::Reference(id) => {
-                self.shelf.packages.iter().any(|offer| offer.definition.id.as_str() == id)
-            }
-            InstallSubjectRef::Created(_) => true,
-        };
-        HubInstallSubjectReply::failed(if known {
-            InstallSubjectFailure::Unavailable
-        } else {
-            InstallSubjectFailure::UnknownEntry
-        })
     }
 
     /// Answers what an engine asks about the consent to a skill of a connector (ADR-054#mcp). Only the
@@ -3433,22 +2969,6 @@ const fn entry_kind(kind: LedgerComponentKind) -> LedgerEntryKind {
         LedgerComponentKind::OutputStyle => LedgerEntryKind::OutputStyle,
         LedgerComponentKind::HostPlugin => LedgerEntryKind::HostPlugin,
         LedgerComponentKind::Cloud => LedgerEntryKind::Cloud,
-    }
-}
-
-/// The kernel's word for a component kind.
-const fn kind_word(kind: LedgerComponentKind) -> &'static str {
-    match kind {
-        LedgerComponentKind::Skill => "skill",
-        LedgerComponentKind::Agent => "agent",
-        LedgerComponentKind::Command => "command",
-        LedgerComponentKind::Mcp => "mcp",
-        LedgerComponentKind::Hook => "hook",
-        LedgerComponentKind::Lsp => "lsp",
-        LedgerComponentKind::Monitor => "monitor",
-        LedgerComponentKind::OutputStyle => "output-style",
-        LedgerComponentKind::HostPlugin => "opencode-plugin",
-        LedgerComponentKind::Cloud => "cloud",
     }
 }
 

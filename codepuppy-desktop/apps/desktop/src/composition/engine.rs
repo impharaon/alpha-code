@@ -40,6 +40,7 @@ use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, UnattendedDelivery,
 };
+use codepuppy_extensions::process::AppPlaces;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
@@ -276,6 +277,11 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Whether the engine still has a folder of that kind open.
     fn has_a_folder_taken_back(&self, _instance: EngineInstanceId) -> bool {
         false
+    }
+    /// What the installation of the engine has for `connector`. An activator that runs no installation of its
+    /// own has nothing.
+    fn app_places(&self, _instance: EngineInstanceId, _connector: &str) -> AppPlaces {
+        AppPlaces::default()
     }
 }
 
@@ -987,6 +993,12 @@ impl LazyEngine {
     pub(crate) fn has_a_folder_taken_back_in(&self, generation: EngineGeneration) -> bool {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
         engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine))
+    }
+
+    /// What the installation the engine of `generation` runs from has for `connector`.
+    pub(crate) fn app_places_in(&self, generation: EngineGeneration, connector: &str) -> AppPlaces {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.map(|engine| self.activator.app_places(engine, connector)).unwrap_or_default()
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, or write where the

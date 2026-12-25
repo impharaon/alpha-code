@@ -393,9 +393,9 @@ fn new_tx_id(transaction: &Transaction<'_>) -> Result<TxId, PackagesDbError> {
     TxId::parse(transaction.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?)
 }
 
-fn package_row(transaction: &Transaction<'_>, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
+fn package_row(connection: &Connection, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
     let (scope, scope_key) = scope_columns(&key.scope);
-    Ok(transaction
+    Ok(connection
         .query_row(
             "SELECT pkg, preinstalled FROM packages WHERE package_id = ?1 AND scope = ?2 AND scope_key = ?3",
             params![key.id.as_str(), scope, scope_key],
@@ -1232,6 +1232,17 @@ impl PackagesDb {
     /// Whether the user removed the preinstalled package `id`.
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, PackagesDbError> {
         tombstoned(&self.lock(), id)
+    }
+
+    /// The programs of the user the installed `package` says it needs. None for one that is not installed.
+    pub fn programs_needed_by(&self, package: &PackageKey) -> Result<Vec<String>, PackagesDbError> {
+        let connection = self.lock();
+        let Some((pkg, _)) = package_row(&connection, package)? else { return Ok(Vec::new()) };
+        let named = "SELECT json_extract(manifest_json, '$.presentation.runtimeDep') FROM packages WHERE pkg = ?1";
+        let named: Option<String> = connection.query_row(named, params![pkg], |row| row.get(0))?;
+        let named = named.unwrap_or_default();
+        let programs = named.split(|c: char| c == ',' || c.is_whitespace()).filter(|program| !program.is_empty());
+        Ok(programs.map(str::to_owned).collect())
     }
 
     /// The recorded decision about a project's own extensions.

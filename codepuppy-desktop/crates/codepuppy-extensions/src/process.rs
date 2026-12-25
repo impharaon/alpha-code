@@ -32,6 +32,17 @@ pub struct ProcessPackage<'a> {
     pub needs: &'a [Value],
 }
 
+/// What this app has itself for the connectors it starts. An installation may carry none of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppPlaces {
+    pub node: Option<String>,
+    pub office_python: Option<String>,
+    /// Told to the packages of the app alone, as the next one is.
+    pub resources: Option<String>,
+    /// Where the connector at hand keeps what it can fetch again.
+    pub cache_root: Option<String>,
+}
+
 /// What a process is started from besides its package.
 pub struct Surroundings<'a> {
     /// The project folder it works in.
@@ -42,6 +53,7 @@ pub struct Surroundings<'a> {
     pub credentials: &'a BTreeMap<String, Redacted<String>>,
     /// The variables of this process.
     pub variable: &'a dyn Fn(&str) -> Option<String>,
+    pub app: &'a AppPlaces,
 }
 
 /// How long the parts of a connection may take. What is not said is left to whoever starts it.
@@ -247,7 +259,13 @@ impl Fill<'_> {
             }
             return self.text(default);
         }
+        let (app, is_bundled) = (self.around.app, self.package.is_bundled);
+        let of_the_app = |name: &str, place: &Option<String>| place.clone().ok_or_else(|| not_here(name));
         match named("binding") {
+            Some(name @ "bundledNode") => of_the_app(name, &app.node),
+            Some(name @ "bundledOfficePython") => of_the_app(name, &app.office_python),
+            Some(name @ "appResources") if is_bundled => of_the_app(name, &app.resources),
+            Some(name @ "firstPartyCacheRoot") if is_bundled => of_the_app(name, &app.cache_root),
             Some("pluginRoot") => Ok(self.package.root.to_owned()),
             Some("projectDir") => Ok(self.around.project.to_owned()),
             Some("pluginData") => Ok(self.package.data.to_owned()),
@@ -327,11 +345,19 @@ mod tests {
                 options: &options,
                 needs: case.get("secrets").and_then(Value::as_array).map_or(&[], Vec::as_slice),
             };
+            let of_app = |field: &str| case.get("app")?.get(field)?.as_str().map(str::to_owned);
+            let app = AppPlaces {
+                node: of_app("node"),
+                office_python: of_app("resources").map(|resources| resources + "/office-runtime/bin/python3"),
+                resources: of_app("resources"),
+                cache_root: of_app("cacheRoot"),
+            };
             let around = Surroundings {
                 project: place("project"),
                 version: case.get("version").and_then(Value::as_str),
                 credentials: &credentials,
                 variable: &|name| variables.get(name).cloned(),
+                app: &app,
             };
             let told = match local_process(&case["entry"], package, &around) {
                 Err(refusal) => json!({ "refused": refusal.to_string() }),
@@ -373,7 +399,13 @@ mod tests {
             options: &options,
             needs: &[],
         };
-        let around = Surroundings { project: "/work", version: None, credentials: &credentials, variable: &|_| None };
+        let around = Surroundings {
+            project: "/work",
+            version: None,
+            credentials: &credentials,
+            variable: &|_| None,
+            app: &AppPlaces::default(),
+        };
         let start = |entry: Value| local_process(&entry, package, &around);
         for entry in [
             json!({ "url": ["https://a.example/mcp"] }),

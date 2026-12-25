@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use codepuppy_contracts::entities::AccountEpoch;
 
+pub mod assets;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
@@ -19,6 +20,7 @@ mod local_time;
 pub mod network;
 pub mod packaging;
 pub mod process;
+pub mod programs;
 pub mod proxy;
 pub mod pty;
 pub mod redaction;
@@ -60,9 +62,10 @@ pub use hardening::{
 };
 pub use network::{
     BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
-    CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
-    LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
-    SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort, user_proxy,
+    CurlFileFetcher, CurlHttpsClient, EndpointSource, FileFetch, FileFetchFailure, FileFetchPort, HttpExchangePort,
+    HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport,
+    PlatformModelCatalog, ReconcileEndpoint, SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure,
+    UploadSourcePort, user_proxy,
 };
 pub use packaging::{
     LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
@@ -71,8 +74,8 @@ pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
 };
 pub use proxy::{
-    EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
-    PluginMcpConnector, ProxyFence, parse_request_head,
+    EgressDecision, EgressDecisionPort, EgressOutcome, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict,
+    LoopbackEndpoint, PluginMcpConnector, ProxyFence, parse_request_head,
 };
 pub use pty::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 pub use release_manifest::{

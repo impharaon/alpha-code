@@ -55,11 +55,13 @@ pub mod connectors;
 pub mod egress;
 pub mod engine;
 mod free_places;
+mod launches;
 pub mod local;
 pub mod managed_engine;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
+mod services;
 mod terminals;
 pub mod uploads;
 

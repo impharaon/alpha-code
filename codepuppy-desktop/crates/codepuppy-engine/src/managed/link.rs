@@ -27,9 +27,9 @@ use crate::multiplexer::{
 };
 use crate::sidecar_wire::{
     CredentialsReply, CredentialsSnapshot, EngineHeartbeat, EngineRuntime, FatalStartupError, FenceRevision,
-    HostNotice, HostReply, InboundRequestLedger, PermissionStep, ReplyTicket, SidecarInbound, SidecarReady,
-    StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
-    decode_permission_step, kind, send_reply,
+    HostNotice, HostReply, InboundRequestLedger, PermissionStep, PinnedFileProgress, ReplyTicket, SidecarInbound,
+    SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
+    decode_permission_step, kind, send_progress, send_reply,
 };
 
 use super::SidecarHost;
@@ -65,6 +65,20 @@ impl std::fmt::Debug for SidecarReply {
 }
 
 impl SidecarReply {
+    /// The id of the request, by which the engine takes it back.
+    pub const fn request(&self) -> u64 {
+        self.ticket.request_id()
+    }
+
+    /// Tells the engine how its request for a file goes on. The answer is still to come.
+    pub fn progress(&self, progress: &PinnedFileProgress) -> Result<(), WireError> {
+        let mut state = self.shared.state();
+        let State { mux, ledger, .. } = &mut *state;
+        let frame = send_progress(mux, ledger, &self.ticket, progress)?;
+        state.queue(&frame);
+        Ok(())
+    }
+
     /// Refused when the answer is of another kind than the request, or the engine that asked is
     /// gone.
     pub fn send(self, reply: &HostReply) -> Result<(), WireError> {

@@ -1609,6 +1609,12 @@ impl ExtensionsHost {
         self.connectors_on().map(|(package, connector)| self.launch_of(package, connector, None)).collect()
     }
 
+    /// The programs of the user the installed `package` says it needs.
+    pub fn programs_needed_by(&self, package: &RuntimePackage) -> Vec<String> {
+        let read = |key| self.existing().ok()??.programs_needed_by(&key).ok();
+        key_of(package).and_then(read).unwrap_or_default()
+    }
+
     fn launch_of(
         &self,
         package: &RuntimePackage,

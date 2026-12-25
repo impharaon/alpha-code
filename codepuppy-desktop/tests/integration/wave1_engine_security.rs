@@ -1830,6 +1830,13 @@ mod launch_inputs {
         }
         let storage = root.join("opencode/data/opencode");
         assert!(writes(&storage.join("opencode.db")), "the engine's own storage");
+        // Connectors are prepared, run and keep their things in there. What the host delivers is only read.
+        for open in ["connector-runtime/python/x", "document-runtime/jobs/x"] {
+            assert!(writes(&root.join("runtimes").join(open)), "{open}");
+        }
+        for closed in ["pinned-files/x", "document-runtime/libreoffice/x", "engine/x"] {
+            assert!(!writes(&root.join("runtimes").join(closed)), "{closed}");
+        }
         let in_home = [
             ".config/opencode/opencode.json",
             "dotfiles/opencode/opencode.json",
@@ -1867,7 +1874,7 @@ mod launch_inputs {
         let below = |key| root.join(below(&layout, layout.path(key)));
         assert!(!writes(&storage.join("codepuppy-tool-policy/x.json")), "the tool policy in that storage");
         assert!(!writes(&below(LayoutKey::EngineGlobal).join("opencode.json")));
-        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+        let stores = [LayoutKey::Credentials, LayoutKey::Crashpad, LayoutKey::Partitions];
         for store in stores.map(below) {
             std::fs::create_dir_all(&store).unwrap();
             std::fs::write(store.join("token"), "c5-secret").unwrap();

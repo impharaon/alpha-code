@@ -1752,9 +1752,21 @@ mod tests {
     struct Signatures;
 
     impl ManifestSignatureVerifier for Signatures {
-        fn verify_ed25519(&self, _key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-            decode_base64(&signature_of(message)).as_deref() == Some(signature)
+        fn verify_ed25519(&self, key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+            // Whoever signed a document says so in it.
+            let signer = serde_json::from_slice::<Value>(message).unwrap()["keyId"].take();
+            let is_signer = [BUILTIN_CATALOG_KEY, NEXT_CATALOG_KEY].into_iter().any(|own| {
+                decode_base64(own).unwrap().ends_with(key) && signer.as_str().is_none_or(|id| id == key_id(own))
+            });
+            is_signer && decode_base64(&signature_of(message)).as_deref() == Some(signature)
         }
+    }
+
+    /// A key the published trust names beside the one the app knows.
+    const NEXT_CATALOG_KEY: &str = "MCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn key_id(key: &str) -> String {
+        TrustRoot::from_spki_base64(key).unwrap().key_id.as_str().to_owned()
     }
 
     /// One published package: its definition and its ZIP.
@@ -1863,6 +1875,8 @@ mod tests {
         once: Mutex<HashMap<String, Vec<u8>>>,
         /// The catalogs, by sequence, that the trust document takes back.
         revoked: Mutex<Vec<u32>>,
+        /// Whether [`NEXT_CATALOG_KEY`] signs what is published.
+        signs_with_next: std::sync::atomic::AtomicBool,
     }
 
     impl Web {
@@ -1904,7 +1918,8 @@ mod tests {
         /// Publishes the `sequence`-th catalog the way alpha-web does (`catalog-channels.ts`).
         fn publish(&self, sequence: u32, offers: &[Offer]) {
             let base = format!("{ORIGIN}/catalog/v2");
-            let key = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY).unwrap().key_id;
+            let is_next = self.signs_with_next.load(Ordering::SeqCst);
+            let key = key_id(if is_next { NEXT_CATALOG_KEY } else { BUILTIN_CATALOG_KEY });
             let iso = |millis| format_iso_utc(UtcTimestamp::from_epoch_millis(millis));
             let version = format!("2025-12-06.{sequence}");
             for offer in offers {
@@ -1924,12 +1939,14 @@ mod tests {
                 document.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
                 document.to_string().into_bytes()
             };
-            let trusted = json!({
-                "keyId": key.as_str(),
-                "publicKey": BUILTIN_CATALOG_KEY,
-                "status": "active",
-                "notBefore": iso(NOW - DAY),
-                "notAfter": iso(NOW + 300 * DAY),
+            let trusted = [BUILTIN_CATALOG_KEY, NEXT_CATALOG_KEY].map(|public| {
+                json!({
+                    "keyId": key_id(public),
+                    "publicKey": public,
+                    "status": "active",
+                    "notBefore": iso(NOW - DAY),
+                    "notAfter": iso(NOW + 300 * DAY),
+                })
             });
             let revoked = self.revoked.lock().unwrap();
             let revoked = revoked.iter().map(|sequence| {
@@ -1937,7 +1954,7 @@ mod tests {
                 json!({ "sha256": sha256, "reason": "published by mistake", "revokedAt": iso(NOW) })
             });
             let revoked: Vec<_> = revoked.collect();
-            let trust = document("trust", json!({ "keys": [trusted], "revokedTargets": revoked }));
+            let trust = document("trust", json!({ "keys": trusted, "revokedTargets": revoked }));
             let advisories = document("advisories", json!({ "records": [] }));
             let target = json!({
                 "catalogVersion": version,
@@ -2549,6 +2566,37 @@ mod tests {
         assert_eq!(offered(&rt).len(), 1, "the last good one is there after a start too");
         refresh(&mut rt);
         assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
+    }
+
+    /// The key the app knows signs the trust that names another one, and that one all that follows.
+    #[test]
+    fn the_last_good_catalog_is_there_after_a_start_also_when_a_key_signed_it_that_came_later() {
+        let desk = Desk::new("rotated");
+        let offers = [Offer::connector(false), Offer::with_code()];
+        desk.web.publish(3, &offers[..1]);
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
+        desk.web.signs_with_next.store(true, Ordering::SeqCst);
+        for (sequence, count) in [(4, 2), (5, 1)] {
+            desk.web.publish(sequence, &offers[..count]);
+            refresh(&mut rt);
+            assert_eq!((error(&rt), offered(&rt).len()), (None, count));
+        }
+        // Twice: what is kept of a kept one is no less.
+        for _ in 0..2 {
+            drop(rt);
+            rt = desk.start();
+            press(&mut rt, "app/customize-packages");
+            assert_eq!(offered(&rt).len(), 1);
+        }
+        desk.web.publish(6, &offers);
+        refresh(&mut rt);
+        drop(rt);
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        assert_eq!(offered(&rt).len(), 2);
     }
 
     #[test]

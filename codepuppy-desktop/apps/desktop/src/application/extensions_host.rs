@@ -86,7 +86,7 @@ use codepuppy_extensions::governance::{
     ProjectTrustState, decide_install, project_runtime,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
-use codepuppy_extensions::kept_catalog;
+use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::probe::{INITIALIZE_HEADERS, ProbeAnswer, initialize_request, read_initialize_answer};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
@@ -2378,10 +2378,10 @@ impl ExtensionsHost {
             Ok(RawReadOutcome::Missing) | Err(_) => None,
         };
         let kept = self.roots.as_ref().and_then(|roots| read(&roots.catalog));
-        for candidate in source.shipped.and_then(kept_catalog::read).into_iter().chain(kept) {
+        for KeptCatalog { publication, anchor } in source.shipped.and_then(kept_catalog::read).into_iter().chain(kept) {
             let Some(mut trust) = self.shelf.trust.clone() else { return };
             // One that does not hold leaves the shelf as it is: the refresh brings another.
-            if let Ok(set) = trust.restore(&candidate, self.last_seen, source.verifier.as_ref())
+            if let Ok(set) = trust.restore(&publication, anchor.as_ref(), self.last_seen, source.verifier.as_ref())
                 && !self.is_behind(&trust, &set)
                 && self.fill_shelf(set).is_ok()
             {
@@ -2456,6 +2456,7 @@ impl ExtensionsHost {
         let marks = LedgerMarks { db: self.db(at)?, at, refused: Mutex::new(None) };
         let set = trust.advance(candidate, clock, source.verifier.as_ref(), &marks);
         let refused = *lock(&marks.refused);
+        let anchor = trust.anchor().cloned();
         self.shelf.trust = Some(trust);
         if self.shelf.set.as_ref().is_some_and(|set| self.is_taken_back(set, at)) {
             self.shelf.set = None;
@@ -2464,7 +2465,7 @@ impl ExtensionsHost {
         let set = set.map_err(|error| refused.map_or(CustomizationError::CatalogUntrusted(error), Into::into))?;
         self.fill_shelf(set)?;
         // Without the copy the next start offers what the app came with until it refreshed.
-        if let (Some(roots), Some(file)) = (&self.roots, kept_catalog::write(candidate)) {
+        if let (Some(roots), Some(file)) = (&self.roots, kept_catalog::write(candidate, anchor.as_ref())) {
             write_durable(&roots.catalog, &file, Confidentiality::Ordinary, &PlatformWriteHardening).ok();
         }
         Ok(())

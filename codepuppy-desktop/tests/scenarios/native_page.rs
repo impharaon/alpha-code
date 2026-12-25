@@ -574,8 +574,7 @@ impl App<'_> {
 
     /// The page of the models and providers. The keys are typed in, as a user would.
     fn brings_providers(&mut self, page: &str) {
-        go(&mut self.rt, Surface::Settings);
-        self.press("settings/tab-models");
+        show_providers(&mut self.rt);
         if KEYED.contains(&page) {
             self.press("models/providers-add");
             fill(&mut self.rt, "models/custom-key", DEEPSEEK.1);

@@ -331,7 +331,7 @@ const SETTINGS: [(&str, Message, &[SidebarTarget]); 4] = [
     (
         "settings/nav-account",
         Message::SettingsGroupAccount,
-        &[SidebarTarget::Page(Surface::Account), SidebarTarget::Section(SettingsSectionTab::Models)],
+        &[SidebarTarget::Page(Surface::Account), SidebarTarget::Page(Surface::Models)],
     ),
     ("settings/nav-safety", Message::SettingsGroupSafety, &[SidebarTarget::Section(SettingsSectionTab::Tools)]),
     (
@@ -389,7 +389,6 @@ const fn section_icon(section: SettingsSectionTab) -> IconName {
     match section {
         SettingsSectionTab::General => IconName::Settings,
         SettingsSectionTab::Appearance => IconName::Sun,
-        SettingsSectionTab::Models => IconName::Cpu,
         SettingsSectionTab::Notifications => IconName::Bell,
         SettingsSectionTab::Keybinds => IconName::Keyboard,
         SettingsSectionTab::Tools => IconName::Wrench,

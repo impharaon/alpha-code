@@ -5,8 +5,7 @@
 use codepuppy_models::{ListFailure, ListRefresh, byok_adapter, decode_byok_catalog_v2};
 use codepuppy_platform::ProbeTarget;
 use codepuppy_ui::I18nCatalog;
-use feature_models::providers::{self, ProvidersAction, ProvidersProps};
-use feature_settings::SettingsSectionTab;
+use feature_models::providers::{ProvidersAction, ProvidersProps};
 
 use super::*;
 use crate::bindings::providers::{self as providers_binding, ProvidersFacts, ServiceAnswer, ServiceTrouble};
@@ -54,6 +53,8 @@ enum Asked {
 /// What a window keeps of the page while it shows it.
 #[derive(Default)]
 pub(super) struct ProvidersWindow {
+    /// The page of the models is this one, and not the one with the picker.
+    is_shown: bool,
     /// What it typed into the search over the models of the platform.
     query: String,
     tests: BTreeMap<ProviderId, ServiceTest>,
@@ -62,6 +63,11 @@ pub(super) struct ProvidersWindow {
 }
 
 impl ProvidersWindow {
+    /// The page it is on, and nothing that was typed or answered there.
+    pub(super) fn emptied(&self) -> Self {
+        Self { is_shown: self.is_shown, ..Self::default() }
+    }
+
     /// The dialog says something else than what was tested.
     pub(super) fn dialog_changed(&mut self) {
         self.typed = None;
@@ -85,6 +91,11 @@ impl ProvidersWindow {
 }
 
 impl ModelsWindow {
+    /// Whether the page of the models is 「模型与服务商」.
+    pub(crate) const fn shows_providers(&self) -> bool {
+        self.providers.is_shown
+    }
+
     /// What the window typed into the search over the models of the platform.
     pub(crate) const fn platform_query(&self) -> &str {
         self.providers.query.as_str()
@@ -231,9 +242,21 @@ impl HostCore {
         self.submit(Job::on(LaneName::Host, keep).within(&[Scope::Root]).lost_untold()).ok();
     }
 
+    /// Shows the page 「模型与服务商」 in `window`.
+    pub(in crate::application) fn show_providers(&mut self, window: WindowId) {
+        if self.windows.get(&window).is_some_and(|state| !state.shows(Surface::Models)) {
+            self.switch_surface(window, Surface::Models);
+        }
+        if let Some(part) = self.own::<ModelsScope>().window(window) {
+            part.providers.is_shown = true;
+        }
+        self.windows.redraw(window);
+    }
+
     /// `window` shows another page now. The next time nothing was searched or tested on this one yet.
     pub(in crate::application) fn providers_left(&mut self, window: WindowId) {
         if let Some(part) = self.own::<ModelsScope>().window(window) {
+            part.providers.is_shown = false;
             part.providers.query.clear();
             part.providers.tests.clear();
         }
@@ -372,34 +395,11 @@ impl HostCore {
 }
 
 impl DesktopHost {
-    /// A press on the page 「模型与服务商」; `None` when `window` was not on it, or the press is not one of it.
-    pub(in crate::application) fn providers_intent(
-        &self,
-        window: WindowId,
-        intent: UiIntent,
-    ) -> Option<Result<(), HostError>> {
-        let action = {
-            let core = self.core.borrow();
-            let state = core.windows.get(&window)?;
-            match state.pressed(|drawn| drawn.page.as_ref()?.providers()) {
-                Some(drawn) => providers::intent_action(drawn, intent),
-                None if state.parts.settings().section() == SettingsSectionTab::Models => {
-                    let settings = core.settings.shared_snapshot();
-                    let models = core.window_models(window, &settings);
-                    providers::intent_action(&core.providers_props(state, &settings, &models), intent)
-                }
-                None => None,
-            }
-        };
-        action.map(|action| self.models_action(window, action))
-    }
-
     /// Shows the page 「模型与服务商」 in `window` with the dialog that adds an endpoint. One that is open
     /// already keeps what was typed.
     pub(in crate::application) fn add_endpoint(&self, window: WindowId) -> Result<(), HostError> {
-        self.set_surface(window, Surface::Settings);
-        self.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Models))?;
         let mut core = self.core.borrow_mut();
+        core.show_providers(window);
         let mut own = core.own::<ModelsScope>();
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         if part.form().is_none_or(|form| form.built_in.is_some()) {

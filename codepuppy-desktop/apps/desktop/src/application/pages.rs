@@ -101,14 +101,14 @@ impl HostCore {
                 let page = feature_conversation::view(&props);
                 if is_home { status_binding::greeted(page) } else { page }
             }
-            Surface::Models => feature_models::view(page?.models()?),
+            Surface::Models => match page? {
+                PresentedPage::Providers(props) => feature_models::providers::view(props),
+                page => feature_models::view(page.models()?),
+            },
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(page?.customization()?),
             Surface::Automations => feature_automation::view(page?.automations()?),
-            Surface::Settings => match page? {
-                PresentedPage::Providers(props) => feature_models::providers::view(props),
-                page => feature_settings::view(&page.settings()?.props),
-            },
+            Surface::Settings => feature_settings::view(&page?.settings()?.props),
             Surface::Account => feature_account::view(&self.account_page(window)),
         })
     }
@@ -188,9 +188,7 @@ impl DesktopHost {
             Surface::Workspace => self.workspace_intent(window, intent),
             Surface::Customization => self.customization_intent(window, intent),
             Surface::Automations => self.automation_intent(window, intent),
-            Surface::Settings => {
-                self.providers_intent(window, intent).unwrap_or_else(|| self.settings_intent(window, intent))
-            }
+            Surface::Settings => self.settings_intent(window, intent),
             Surface::Account => self.account_intent(window, intent),
         }
     }

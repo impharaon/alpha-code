@@ -54,8 +54,7 @@ fn sent_on(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> (String,
 
 /// Saves `name` as the model of new chats and goes back to the chat.
 fn save_default(rt: &mut Runtime<WindowShell>, name: &str) {
-    go(rt, Surface::Settings);
-    press(rt, "settings/tab-models");
+    show_providers(rt);
     pick_option(rt, NEW_CHAT_MODEL, name);
     go(rt, Surface::Conversation);
 }
@@ -266,7 +265,7 @@ fn a_default_that_could_not_be_saved_changes_no_chat() {
     let allow = |mode| std::fs::set_permissions(&world.root.path, std::fs::Permissions::from_mode(mode)).unwrap();
     allow(0o500);
     save_default(&mut rt, FLASH_NAME);
-    go(&mut rt, Surface::Settings);
+    show_providers(&mut rt);
     let refused = I18nCatalog::new(Locale::EnUs).text(Message::AppDataNoPermission);
     until(&mut rt, "the refusal", |rt| rt.elements().iter().any(|info| info.text.as_deref() == Some(refused)));
     allow(0o700);

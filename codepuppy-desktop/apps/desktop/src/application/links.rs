@@ -71,7 +71,7 @@ impl HostCore {
             DeepLinkRoute::OpenAutomations { automation_id } => self.select_automation(window, automation_id.clone()),
             DeepLinkRoute::OpenSettings { .. } | DeepLinkRoute::AuthCallback { .. } => {}
         }
-        self.switch_surface(window, surface);
+        self.enter_page(window, surface);
         if let Some(section) = section {
             self.open_section(window, section);
         }

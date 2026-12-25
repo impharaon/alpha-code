@@ -1,4 +1,4 @@
-//! The page 「模型与服务商」 of the settings: the model new chats start on, the providers the user has a key of
+//! The page 「模型与服务商」, one of the pages of the settings: the model new chats start on, the providers the user has a key of
 //! or an endpoint at, and what the platform offers. It shows what the models and account domains decided. Of
 //! a stored key it only ever has the last characters.
 
@@ -312,6 +312,11 @@ fn parts(props: &ProvidersProps) -> Vec<Node> {
     parts.push(props.platform.view());
     parts.extend(props.dialog.as_ref().map(ProviderDialog::view));
     nodes![Stack::column("models/providers-parts").gap(24).children(parts)]
+}
+
+/// What can be set on the page, for a search to find it by.
+pub fn contents() -> Vec<Message> {
+    vec![Message::SettingsNewChatModelLabel, Message::ProvidersOwnKeys, Message::ProvidersPlatform]
 }
 
 pub fn view(props: &ProvidersProps) -> Node {

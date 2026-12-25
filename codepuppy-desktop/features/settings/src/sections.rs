@@ -45,12 +45,10 @@ pub enum SettingsSectionTab {
     Memory,
     Runtimes,
     Diagnostics,
-    /// A page of its own, which the models feature draws (`feature_models::providers`).
-    Models,
 }
 
 impl SettingsSectionTab {
-    pub const ALL: [SettingsSectionTab; 9] = [
+    pub const ALL: [SettingsSectionTab; 8] = [
         SettingsSectionTab::General,
         SettingsSectionTab::Appearance,
         SettingsSectionTab::Notifications,
@@ -59,7 +57,6 @@ impl SettingsSectionTab {
         SettingsSectionTab::Memory,
         SettingsSectionTab::Runtimes,
         SettingsSectionTab::Diagnostics,
-        SettingsSectionTab::Models,
     ];
 
     /// The name of the page.
@@ -73,7 +70,6 @@ impl SettingsSectionTab {
             Self::Memory => Message::SettingsTabMemory,
             Self::Runtimes => Message::SettingsTabRuntimes,
             Self::Diagnostics => Message::SettingsTabDiagnostics,
-            Self::Models => Message::SettingsTabModels,
         }
     }
 
@@ -88,7 +84,6 @@ impl SettingsSectionTab {
             Self::Memory => memory::contents(),
             Self::Runtimes => runtimes::contents(),
             Self::Diagnostics => diagnostics::contents(),
-            Self::Models => Vec::new(),
         }
     }
 
@@ -109,7 +104,6 @@ impl SettingsSectionTab {
             Self::Memory => "settings/tab-memory",
             Self::Runtimes => "settings/tab-runtimes",
             Self::Diagnostics => "settings/tab-diagnostics",
-            Self::Models => "settings/tab-models",
         }
     }
 
@@ -124,7 +118,6 @@ impl SettingsSectionTab {
             Self::Memory => "settings/section-memory",
             Self::Runtimes => "settings/section-runtimes",
             Self::Diagnostics => "settings/section-diagnostics",
-            Self::Models => "settings/section-models",
         }
     }
 
@@ -147,7 +140,6 @@ impl SettingsSectionTab {
             Self::Memory => memory::cards(props),
             Self::Runtimes => runtimes::cards(props),
             Self::Diagnostics => diagnostics::cards(props),
-            Self::Models => Vec::new(),
         }
     }
 
@@ -161,7 +153,7 @@ impl SettingsSectionTab {
             Self::Keybinds => shortcuts::command(props, id),
             Self::Tools => tools::command(props, id),
             Self::Memory => memory::command(props, id),
-            Self::Runtimes | Self::Models => None,
+            Self::Runtimes => None,
             Self::Diagnostics => diagnostics::command(props, id),
         }
     }
@@ -174,7 +166,7 @@ impl SettingsSectionTab {
             Self::Notifications => notifications::choose(props, list, index),
             Self::Tools => tools::choose(props, list, index),
             Self::Memory => memory::choose(props, list, index),
-            Self::Keybinds | Self::Runtimes | Self::Diagnostics | Self::Models => None,
+            Self::Keybinds | Self::Runtimes | Self::Diagnostics => None,
         }
     }
 }

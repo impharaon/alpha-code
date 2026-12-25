@@ -85,7 +85,7 @@ impl DesktopHost {
     /// Does what `target` names.
     pub(super) fn go_to_target(&self, window: WindowId, target: SidebarTarget) -> Result<(), HostError> {
         match target {
-            SidebarTarget::Page(surface) => self.set_surface(window, surface),
+            SidebarTarget::Page(surface) => self.core.borrow_mut().enter_page(window, surface),
             SidebarTarget::Section(section) => {
                 self.set_surface(window, Surface::Settings);
                 return self.settings_intent(window, section.intent());

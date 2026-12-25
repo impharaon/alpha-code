@@ -112,7 +112,7 @@ pub enum FeatureAction {
     Reconcile,
     /// What a control of the open searchable picker asks for.
     Picker(PickerAction),
-    /// What a control of the page 「模型与服务商」 in the settings asks for.
+    /// What a control of the page 「模型与服务商」 asks for.
     Providers(providers::ProvidersAction),
 }
 

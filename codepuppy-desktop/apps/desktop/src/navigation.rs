@@ -66,7 +66,7 @@ impl Surface {
     pub const fn label(self) -> Message {
         match self {
             Self::Conversation => Message::NavConversation,
-            Self::Models => Message::NavModels,
+            Self::Models => Message::SettingsTabModels,
             Self::Workspace => Message::NavWorkspace,
             Self::Customization => Message::NavCustomization,
             Self::Automations => Message::NavAutomations,

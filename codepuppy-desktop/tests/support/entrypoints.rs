@@ -1564,7 +1564,7 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
 pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
     let shown = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), surface);
     match surface {
-        // Its command leads there, and no entry.
+        // The page with the picker: its command leads there, and no entry.
         Surface::Models => return show_models(rt),
         // A page of the settings: its entry is in the sidebar there.
         Surface::Account if element(rt, surface.tab_key()).is_none() => {
@@ -1578,6 +1578,15 @@ pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
         press(rt, surface.tab_key());
     }
     assert!(shown(rt), "{surface:?}");
+}
+
+/// Shows the page 「模型与服务商」, whose entry is in the sidebar of the settings.
+pub fn show_providers(rt: &mut Runtime<WindowShell>) {
+    let entry = Surface::Models.tab_key();
+    if element(rt, entry).is_none() {
+        press(rt, Surface::Settings.tab_key());
+    }
+    press(rt, entry);
 }
 
 /// Clicks into `field` and types `text` with the keyboard.

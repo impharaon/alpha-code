@@ -360,8 +360,7 @@ impl<'a> Run<'a> {
 
     /// Saves `name` as the model of new chats.
     fn saves_model(&mut self, name: &str) {
-        go(&mut self.rt, Surface::Settings);
-        press(&mut self.rt, "settings/tab-models");
+        show_providers(&mut self.rt);
         pick_option(&mut self.rt, NEW_CHAT_MODEL, name);
     }
 

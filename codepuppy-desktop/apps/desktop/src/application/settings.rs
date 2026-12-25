@@ -354,10 +354,8 @@ impl HostCore {
 
     /// The settings page of `window` is at `section`, which shows what it reads as that is now.
     pub(super) fn open_section(&mut self, window: WindowId, section: SettingsSectionTab) {
-        let mut own = self.own::<SettingsScope>();
-        let before = own.window(window).map(|part| std::mem::replace(&mut part.section, section));
-        if before == Some(SettingsSectionTab::Models) && section != SettingsSectionTab::Models {
-            self.providers_left(window);
+        if let Some(part) = self.own::<SettingsScope>().window(window) {
+            part.section = section;
         }
         match section {
             SettingsSectionTab::Memory => self.observe_memory(Some(window)),

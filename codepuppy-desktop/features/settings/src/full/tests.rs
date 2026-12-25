@@ -303,8 +303,7 @@ const INTERACTIVE: [&str; 8] = ["button", "switch", "tab", "option", "textbox", 
 
 #[test]
 fn every_section_validates_resolves_and_renders_accessibly() {
-    // The models have a page of their own in `feature-models`, with cases of its own.
-    for tab in SettingsSectionTab::ALL.into_iter().filter(|tab| *tab != SettingsSectionTab::Models) {
+    for tab in SettingsSectionTab::ALL {
         let tree = view(&props(tab));
         assert_eq!(tree.validate(), Ok(()), "{tab:?}");
         for locale in Locale::ALL {

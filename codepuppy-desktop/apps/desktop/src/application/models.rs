@@ -36,6 +36,7 @@ use super::workspace::store_app_state;
 use super::*;
 use crate::composition::PlatformWriteHardening;
 use crate::composition::engine::EngineDemand;
+use crate::windows::PresentedPage;
 
 mod providers;
 
@@ -138,6 +139,12 @@ pub(crate) struct ModelsWindow {
 }
 
 impl WindowPart for ModelsWindow {
+    /// The window stays on its page.
+    fn forget(&mut self) -> Self {
+        let kept = Self { providers: self.providers.emptied(), ..Self::default() };
+        std::mem::replace(self, kept)
+    }
+
     fn take_back(&mut self, left: Self, _: bool) {
         self.early_pick = self.early_pick.take().or(left.early_pick);
         self.form = self.form.take().or(left.form);
@@ -1375,16 +1382,21 @@ impl DesktopHost {
         Ok(core.models.service.snapshot().clone())
     }
 
-    /// A press on the models page, its open picker included.
+    /// A press on the page 「模型与服务商」, or on the one with the picker, its open picker included.
     pub fn models_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.models());
-            match drawn {
-                Some(drawn) => feature_models::intent_action(drawn, intent),
-                None => {
+            match state.pressed(|drawn| drawn.page.as_ref()) {
+                Some(PresentedPage::Providers(drawn)) => feature_models::providers::intent_action(drawn, intent),
+                Some(PresentedPage::Models(drawn)) => feature_models::intent_action(drawn, intent),
+                _ if state.parts.models().shows_providers() => {
+                    let models = core.window_models(window, &settings);
+                    let props = core.providers_props(state, &settings, &models);
+                    feature_models::providers::intent_action(&props, intent)
+                }
+                _ => {
                     let models = core.window_models(window, &settings);
                     feature_models::intent_action(&core.models_props(window, state, &settings, &models), intent)
                 }
@@ -1903,6 +1915,21 @@ mod tests {
         rt: Runtime<WindowShell>,
         /// Everything any frame said, to look for what must never be drawn.
         said: String,
+    }
+
+    /// Nothing that was typed or answered there survives a clear of the data, and the window stays where it is.
+    #[test]
+    fn a_clear_leaves_a_window_on_the_page_of_the_providers() {
+        let root = Root::new();
+        let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        let mut core = host.core.borrow_mut();
+        core.show_providers(window);
+        core.search_platform(window, "flash".to_owned());
+        drop(core.own::<ModelsScope>().window(window).unwrap().forget());
+        let page = core.windows.get(&window).unwrap().parts.models();
+        assert_eq!((page.shows_providers(), page.platform_query()), (true, ""));
     }
 
     impl Page {

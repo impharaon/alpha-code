@@ -88,8 +88,9 @@ impl LaneName {
         [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
 
     /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page,
-    /// asks a provider or draws a screen does not, nor does a look-up, which a drive that is gone may keep for ever: no clear
-    /// waits for that. On the engine lane a clear itself is done, so nothing else is there meanwhile.
+    /// asks a provider or draws a screen does not, nor does a look-up, which a drive that is gone may keep for
+    /// ever: no clear waits for that. On the engine lane a clear itself is done, so nothing else is there
+    /// meanwhile.
     const fn may_write(self) -> bool {
         !matches!(self, Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_))
     }

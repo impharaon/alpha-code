@@ -54,9 +54,6 @@ export const PRODUCT_ENTRIES = {
 
 type Area = keyof typeof PRODUCT_ENTRIES
 const AREAS = Object.keys(PRODUCT_ENTRIES) as Area[]
-/** The place of a page that stands on the surface of another one, as in the released client: the models and their keys
- *  are a page of the settings. */
-const GUESTS: ReadonlyArray<{ area: Area; module: string; on: Area }> = [{ area: "models", module: "providers", on: "settings" }]
 const ACTION = "FeatureAction"
 /** The actions no control and no key asks for: they are left of an older page and only tests send them. One that is
  *  asked for again has to go from this list. */
@@ -626,13 +623,11 @@ export function collectG8Violations(
   // ── each page on its own surface ──
   const drawn = new Map<Area, "own" | "other">()
   const pressed = new Map<Area, "own" | "other">()
-  const seated = new Set<(typeof GUESTS)[number]>()
-  const isPart = (module: string, of: string) => module === of || module.startsWith(of + "::")
   const areaOf = (surface: string) => AREAS.find(area => PRODUCT_ENTRIES[area] === surface)
   const featureOf = (file: string, offset: number, path: string[]) => {
     const found = resolve(file, offset, path)
     const area = AREAS.find(area => rustIdent("feature-" + area) === found?.[0])
-    return area && { area, module: found!.slice(1, -1).join("::"), name: found!.at(-1)! }
+    return area && { area, name: found!.at(-1)! }
   }
   for (const one of appFunctions) {
     const { file } = one.node
@@ -652,11 +647,6 @@ export function collectG8Violations(
       for (const expr of below(arm.body)) {
         const found = expr.kind === "path" ? featureOf(file, expr.offset, expr.segments) : undefined
         const pressing = expr.kind === "method" ? AREAS.find(area => expr.name === area + "_intent") : undefined
-        const guest = found && GUESTS.find(guest => guest.area === found.area && isPart(found.module, guest.module) && areas.every(area => area === guest.on))
-        if (guest) {
-          if (found.name === "view") seated.add(guest)
-          continue
-        }
         if (found?.name === "view") mark(drawn, found.area)
         if (pressing) mark(pressed, pressing)
         const other = found?.area ?? pressing
@@ -681,12 +671,6 @@ export function collectG8Violations(
     const surface = "Surface::" + PRODUCT_ENTRIES[area]
     if (!drawn.has(area)) report("surface-route", area + "/view", app.root.file, "no window draws " + surface + " with the view of feature-" + area)
     if (!pressed.has(area)) report("surface-route", area + "/" + area + "_intent", app.root.file, "no window hands the presses of " + surface + " to " + area + "_intent")
-  }
-  for (const guest of GUESTS) {
-    const root = crates.get("feature-" + guest.area)?.root
-    if (seated.has(guest) || !root || !walkModules(root).some(node => node.path.join("::") === guest.module)) continue
-    report("surface-route", guest.area + "/" + guest.module, app.root.file,
-      "no window draws " + guest.module + " of feature-" + guest.area + " on Surface::" + PRODUCT_ENTRIES[guest.on])
   }
 
   // ── a text box to a screen reader ──

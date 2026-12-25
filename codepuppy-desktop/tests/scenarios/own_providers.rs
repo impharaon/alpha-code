@@ -52,7 +52,7 @@ fn row(provider: &str, part: &str) -> String {
 /// A window on the page, in the language of the test.
 fn window(host: &DesktopHost) -> Runtime<WindowShell> {
     let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
-    press(&mut rt, "settings/tab-models");
+    show_providers(&mut rt);
     rt
 }
 
@@ -190,7 +190,7 @@ fn a_key_is_tested_saved_replaced_and_removed() {
 
     // Who comes back to the page finds what is stored, and no old answer.
     press(&mut rt, "settings/tab-general");
-    press(&mut rt, "settings/tab-models");
+    show_providers(&mut rt);
     assert!(says_now(&rt, "••••••••0002") && !says_now(&rt, "Works · "));
 
     more(&mut rt, "deepseek", 1);
@@ -364,7 +364,7 @@ fn a_list_of_the_platform_that_does_not_come_is_told_with_a_way_to_ask_again() {
     assert!(says_now(&rt, text(Message::ProvidersNoPrices)), "nobody is signed in: there are no prices");
     go(&mut rt, Surface::Account);
     sign_in(&world, &mut rt, "account/sign-in", "acct_a");
-    press(&mut rt, "settings/tab-models");
+    show_providers(&mut rt);
     let failed = text(Message::ProvidersPlatformFailed);
     for (asked, wait) in [(1, 3_000), (2, 10_000), (3, 30_000)] {
         until(&mut rt, "the question", |rt| {

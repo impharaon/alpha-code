@@ -267,8 +267,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro.clone()));
     // Another account has another engine, which the open picker has just started.
     until(&mut rt, "the models of its engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
-    go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-models");
+    show_providers(&mut rt);
     pick_option(&mut rt, NEW_CHAT_MODEL, "DeepSeek V4 Pro");
     world.platform.state().models.retain(|model| model != "deepseek-v4-pro");
     world.engine.state().platform.retain(|(_, model)| model != "deepseek-v4-pro");
@@ -280,7 +279,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     assert_eq!(host.window_models(id_of(&rt)).executable_target, None, "nothing takes its place");
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("codepuppy/deepseek-v4-pro"));
     assert_blocked(&mut rt, gone, "say hello");
-    go(&mut rt, Surface::Settings);
+    show_providers(&mut rt);
     let kept = rt.elements().into_iter().any(|info| info.text.as_deref() == Some("deepseek-v4-pro"));
     assert!(kept, "the settings keep it for new chats too");
 
@@ -293,7 +292,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     // To look at the account has it asked what it may use.
     go(&mut rt, Surface::Account);
     let credit = SelectedInvalidReason::NeedsCredit;
-    go(&mut rt, Surface::Settings);
+    show_providers(&mut rt);
     let reason = I18nCatalog::new(Locale::EnUs).text(Message::selected_invalid(credit));
     let said = rt.elements().into_iter().filter(|info| info.text.as_deref() == Some(reason)).count();
     assert_eq!(said, 2, "over the page, and at the model that is saved for new chats");

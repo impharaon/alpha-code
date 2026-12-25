@@ -111,16 +111,15 @@ fn a_window_has_its_modes_at_the_left_then_the_sidebar_and_the_page() {
     assert!(element(&rt, "account/menu-settings").is_none(), "it closes with what was asked for");
 }
 
-/// The sections of the settings and the account are entries of one sidebar. The picker page of the models is not
-/// among them, and its command still leads there.
+/// Every section of the settings, the account and the models are entries of one sidebar. The page with the picker
+/// of the models is not among them, and its command still leads there.
 #[test]
 fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_is() {
     let world = World::new("shell-settings");
     let host = world.start();
     let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
     let mut ways: Vec<&str> = SettingsSectionTab::ALL.map(SettingsSectionTab::tab_key).to_vec();
-    ways.push(Surface::Account.tab_key());
-    assert!(element(&rt, Surface::Models.tab_key()).is_none());
+    ways.extend([Surface::Account.tab_key(), Surface::Models.tab_key()]);
     for way in &ways {
         press(&mut rt, way);
         for other in &ways {
@@ -133,8 +132,20 @@ fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_
     press(&mut rt, SettingsSectionTab::Memory.tab_key());
     assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Memory));
     assert!(host.shows(id_of(&rt), Surface::Settings), "a section is on the settings page");
+    let shown =
+        |rt: &Runtime<WindowShell>| ["models/providers-add", "models/picker"].map(|key| element(rt, key).is_some());
     show_models(&mut rt);
-    assert!(host.shows(id_of(&rt), Surface::Models));
+    assert_eq!(shown(&rt), [false, true], "the page with the picker");
+    press(&mut rt, Surface::Models.tab_key());
+    assert_eq!(shown(&rt), [true, false], "its entry leads to the page of the settings");
+    show_models(&mut rt);
+    host.ingest_deep_link("codepuppy://settings?section=models").unwrap();
+    refresh(&mut rt);
+    refresh(&mut rt);
+    assert_eq!(shown(&rt), [true, false], "and so does a link");
+    go(&mut rt, Surface::Conversation);
+    press(&mut rt, Surface::Settings.tab_key());
+    assert!(host.shows(id_of(&rt), Surface::Settings));
 }
 
 /// The workspace opens beside the chat, and both take what is typed into them. A press on the same button

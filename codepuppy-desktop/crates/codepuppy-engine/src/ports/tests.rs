@@ -9,6 +9,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::ReasoningVariantId;
+use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, UNSANDBOXED_AGENT};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_models::RegisteredFor;
 use codepuppy_session::{HeldBack, MediaKind, PrefetchKey};
@@ -88,6 +89,7 @@ fn submission() -> PromptSubmissionSnapshot {
         text: String::from("fix it"),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -195,15 +197,15 @@ fn a_new_session_is_created_and_configured_before_its_one_prompt() {
         [
             "GET /api/session/ses_1",
             "POST /api/session",
-            "POST /api/session/ses_1/agent",
             "POST /api/session/ses_1/model",
+            "POST /api/session/ses_1/agent",
             "POST /api/session/ses_1/prompt",
         ]
     );
     assert_eq!(requests[1].json(), json!({ "id": "ses_1", "location": { "directory": "/work/repo" } }));
-    assert_eq!(requests[2].json(), json!({ "agent": "plan" }));
     let model = json!({ "providerID": "codepuppy", "id": "claude-opus-5-5", "variant": "high" });
-    assert_eq!(requests[3].json(), json!({ "model": model }));
+    assert_eq!(requests[2].json(), json!({ "model": model }));
+    assert_eq!(requests[3].json(), json!({ "agent": "plan" }));
     assert_eq!(
         requests[4].json(),
         json!({ "id": "msg_1", "text": "fix it\ntranscript", "delivery": "steer",
@@ -275,6 +277,65 @@ fn a_selection_already_in_force_is_not_repeated_and_a_failed_one_sends_no_prompt
         });
         assert_eq!(external(&server).submit(&selected), definite(expected), "{reply}");
         assert_eq!(count(&server, "POST /api/session/ses_1/prompt"), 0);
+    }
+}
+
+/// An engine whose `ses_1` works as `agent` and answers a new model and a prompt with these statuses. What it
+/// works as in the end is left in the first of what comes back.
+fn working_as(agent: Value, model: u16, prompt: u16) -> (Arc<Mutex<Value>>, LoopbackServer) {
+    let works_as = Arc::new(Mutex::new(agent));
+    let held = Arc::clone(&works_as);
+    let server = LoopbackServer::start(move |request| match (request.line().as_str(), model, prompt) {
+        ("GET /api/session/ses_1", ..) => ok(json!({ "id": "ses_1", "agent": *held.lock().unwrap() })),
+        ("POST /api/session/ses_1/agent", ..) => {
+            *held.lock().unwrap() = request.json()["agent"].clone();
+            no_content()
+        }
+        ("POST /api/session/ses_1/model", 204, _) => no_content(),
+        ("POST /api/session/ses_1/prompt", _, 200) => admitted(request),
+        (_, model, 200) => error(model, "InvalidRequestError"),
+        (_, _, prompt) => error(prompt, "ConflictError"),
+    });
+    (works_as, server)
+}
+
+/// What the user sees as the tier of a chat is what their message runs in, whatever the session was left with. A
+/// session that has the engine's own agent, or whose tier nobody knows, is not touched.
+#[test]
+fn a_message_runs_in_the_tier_its_chat_shows() {
+    let of = |tier| PromptSubmissionSnapshot { tier, ..submission() };
+    let others = json!(UNSANDBOXED_AGENT);
+    for (tier, had, works_as) in [
+        (Some(PermissionTier::Auto), others.clone(), json!("build")),
+        (Some(PermissionTier::Auto), json!("build"), json!("build")),
+        (Some(PermissionTier::Auto), Value::Null, Value::Null),
+        (Some(PermissionTier::Ask), others.clone(), json!(ASK_AGENT)),
+        (None, others.clone(), others),
+    ] {
+        let (agent, server) = working_as(had.clone(), 204, 200);
+        assert_eq!(external(&server).submit(&of(tier)), PromptAdmission::Admitted);
+        assert_eq!(*agent.lock().unwrap(), works_as, "{tier:?} {had}");
+        let switches = usize::from(had != works_as);
+        assert_eq!(count(&server, "POST /api/session/ses_1/agent"), switches, "{tier:?} {had}");
+    }
+}
+
+/// A message that does not go out changes nothing of what the session may do: neither where its model is refused
+/// nor where it is refused itself.
+#[test]
+fn a_message_that_did_not_go_out_leaves_the_tier_of_the_session() {
+    let model = EngineModelRef { provider_id: ProviderId::new("p").unwrap(), model_id: ModelId::new("m").unwrap() };
+    let agent = Some(UNSANDBOXED_AGENT.to_owned());
+    let message = PromptSubmissionSnapshot { agent, model: Some(model), ..submission() };
+    for (model, prompt, refused) in
+        [(400, 200, DefiniteSendError::SelectionFailed), (204, 409, DefiniteSendError::Conflict)]
+    {
+        for before in [json!(ASK_AGENT), Value::Null] {
+            let (agent, server) = working_as(before.clone(), model, prompt);
+            assert_eq!(external(&server).submit(&message), definite(refused));
+            let after = agent.lock().unwrap().clone();
+            assert!(after == before || (before.is_null() && after == "build"), "{before}: {after}");
+        }
     }
 }
 

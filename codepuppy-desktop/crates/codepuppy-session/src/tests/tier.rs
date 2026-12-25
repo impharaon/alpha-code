@@ -65,6 +65,22 @@ fn a_chat_goes_on_in_the_tier_of_its_last_message_in_every_window_and_no_other_c
     assert_eq!(send(&mut sessions, &elsewhere, "three", &engine, &ids).as_deref(), Some(ASK_AGENT));
 }
 
+/// Whoever puts the agent of a prompt in force has to know which tier the chat showed: the session may have been
+/// left with another one.
+#[test]
+fn a_prompt_says_which_tier_its_chat_showed() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let shown = |engine: &ScriptedEngine| engine.sent.lock().unwrap().last().unwrap().tier;
+    let (new, unknown) = (key(1, None), key(1, Some("ses_9")));
+    send(&mut sessions, &new, "hi", &engine, &ids);
+    assert_eq!(shown(&engine), Some(PermissionTier::Auto));
+    send(&mut sessions, &unknown, "hi", &engine, &ids);
+    assert_eq!(shown(&engine), None);
+    choose(&mut sessions, &unknown, PermissionTier::Ask);
+    send(&mut sessions, &unknown, "hi", &engine, &ids);
+    assert_eq!(shown(&engine), Some(PermissionTier::Ask));
+}
+
 /// The engine keeps the agent of a chat until a prompt names another one, so going back to automatic
 /// names one.
 #[test]

@@ -825,6 +825,10 @@ messages! {
         zh: "这个文件不在工作目录内，不能编辑",
         en: "This file is outside the open folder and can’t be edited."
     }
+    WorkspaceFileIncomparable = "workspace.file.incomparable" {
+        zh: "磁盘上的文件已不是文本，无法比较",
+        en: "The file on disk is no longer text, so the two versions can’t be compared."
+    }
     WorkspaceFileElsewhere = "workspace.file.elsewhere" {
         zh: "修改还在，可以放弃修改或选择其他文件",
         en: "Your changes are still here. Discard them or choose another file."

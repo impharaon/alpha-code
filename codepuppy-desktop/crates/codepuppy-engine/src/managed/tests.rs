@@ -266,6 +266,7 @@ fn submission(id: &str, text: &str) -> PromptSubmissionSnapshot {
         text: text.to_owned(),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }

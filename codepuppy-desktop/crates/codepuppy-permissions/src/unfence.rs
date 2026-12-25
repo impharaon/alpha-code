@@ -12,10 +12,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{MessageId, SessionId};
-use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT};
 
 /// The agent of a chat the user took out of the fence (`UNSANDBOXED_AGENT` of `permission-tier.ts`).
 pub const UNSANDBOXED_AGENT: &str = "codepuppy-unsandboxed";
+
+/// The built-in engine agent that stands for [`PermissionTier::Auto`].
+const AUTO_AGENT: &str = "build";
+
+/// The tier an explicit tier-carrying agent stands for (`permission-tier.ts` and `build`).
+/// Any other agent name (an extension's, a command's, a subagent's, or empty) carries no tier of its own.
+fn explicit_tier(agent: &str) -> Option<PermissionTier> {
+    match agent {
+        READONLY_AGENT => Some(PermissionTier::ReadOnly),
+        ASK_AGENT => Some(PermissionTier::Ask),
+        AUTO_AGENT => Some(PermissionTier::Auto),
+        UNSANDBOXED_AGENT => Some(PermissionTier::FullUnsandboxed),
+        _ => None,
+    }
+}
 
 /// The built-in tools that work on files and commands (`SESSION_TOOL_NAMES` of
 /// `codepuppy-execution.ts`). No other tool ever leaves the fence.
@@ -72,10 +87,17 @@ impl EngineSessions {
     /// The user sends a prompt to `session`, for `agent` to work on: `message`, unless the engine is the one to
     /// name it. `true` when the turn it asks for is the only one of that session by now.
     pub fn prompted(&mut self, session: &SessionId, agent: Option<&str>, message: Option<&MessageId>) -> bool {
-        let tier = PermissionTier::from_agent_name(agent);
+        let tier = match agent {
+            None => Some(PermissionTier::Auto),
+            Some(name) => explicit_tier(name),
+        };
         let chosen = self.tiers.entry(session.clone()).or_default();
-        chosen.retain(|earlier| *earlier != tier);
-        chosen.push(tier);
+        if let Some(tier) = tier {
+            chosen.retain(|earlier| *earlier != tier);
+            chosen.push(tier);
+        } else if chosen.is_empty() {
+            chosen.push(PermissionTier::Ask);
+        }
         let is_first = self.at_work.insert(session.clone());
         if agent == Some(UNSANDBOXED_AGENT) {
             self.outside.insert(session.clone(), Choice::Outside);
@@ -142,15 +164,18 @@ impl EngineSessions {
 
     /// The tier the work of `origin` is done in: that of the step it goes back to, whatever was chosen for the chat
     /// since. One that lets work go on without asking counts only where the user chose it for that chat. Any other
-    /// agent, as a command may bring along, goes by what they chose last.
+    /// agent (one of an extension, of a command, a subagent, or empty) carries no tier of its own and goes by what
+    /// the chat chose last, or [`PermissionTier::Ask`] when unknown — never [`PermissionTier::Auto`].
     pub fn tier_of(&self, origin: &WorkOrigin) -> Option<PermissionTier> {
         if origin.lineage.iter().any(|session| self.unattended.contains(session)) {
             return Some(PermissionTier::Auto);
         }
-        let of_step = PermissionTier::from_agent_name(Some(&origin.agent));
-        let asks = matches!(of_step, PermissionTier::ReadOnly | PermissionTier::Ask);
         let chosen = self.chosen(&origin.lineage)?;
-        if asks || chosen.contains(&of_step) { Some(of_step) } else { chosen.last().copied() }
+        match explicit_tier(&origin.agent) {
+            Some(of_step @ (PermissionTier::ReadOnly | PermissionTier::Ask)) => Some(of_step),
+            Some(of_step) if chosen.contains(&of_step) => Some(of_step),
+            _ => Some(chosen.last().copied().unwrap_or(PermissionTier::Ask)),
+        }
     }
 
     /// Whether one call of `tool` that goes back to `origin` may leave the fence: the chat is out of it, and the
@@ -298,7 +323,8 @@ mod tests {
         assert_eq!(sessions.tier(&lineage), None);
         for (agent, tier) in [
             (Some("codepuppy-ask"), PermissionTier::Ask),
-            (Some("reviewer"), PermissionTier::Auto),
+            (Some("reviewer"), PermissionTier::Ask),
+            (Some("build"), PermissionTier::Auto),
             (Some(UNSANDBOXED_AGENT), PermissionTier::FullUnsandboxed),
             (Some("codepuppy-readonly"), PermissionTier::ReadOnly),
         ] {
@@ -372,6 +398,98 @@ mod tests {
         assert_eq!(tier(&sessions, "codepuppy-ask"), Some(PermissionTier::Ask));
         sessions.set_unattended([chat.clone()]);
         assert_eq!(tier(&sessions, "codepuppy-ask"), Some(PermissionTier::Auto));
+    }
+
+    /// `steps`, `sameRoot`, `driven`, `subcommand`: an extension agent, a command and a subagent carry no tier
+    /// of their own. Downgrading `Auto -> Ask -> ReadOnly` keeps them at the downgraded tier, never back at `Auto`,
+    /// an unknown chat asks instead of running as `Auto`, and none of them may write or run a command outside the fence.
+    #[test]
+    fn non_tier_agents_follow_downgrades_from_auto_to_ask_and_read_only_and_never_escalate() {
+        use crate::egress_documents::EgressSessionRef;
+        use crate::network_activity::{EngineWork, RunningWork, WorkKind, WorkReport};
+        use codepuppy_contracts::entities::CanonicalDirectory;
+
+        let chat = session("ses_chat");
+        let cmd = session("ses_cmd");
+        let sub = session("ses_sub");
+        let fresh = session("ses_fresh");
+        let dir = CanonicalDirectory::new("/w").unwrap();
+
+        let kinds = [
+            ("extension", WorkOrigin { lineage: vec![chat.clone()], agent: "reviewer".into(), is_driven: true }),
+            (
+                "command",
+                WorkOrigin { lineage: vec![cmd.clone(), chat.clone()], agent: "review".into(), is_driven: false },
+            ),
+            (
+                "subagent",
+                WorkOrigin { lineage: vec![sub.clone(), chat.clone()], agent: "general".into(), is_driven: true },
+            ),
+        ];
+
+        // Unknown / brand-new chat prompted with a non-tier agent must ask, never Auto.
+        let mut unknown = EngineSessions::default();
+        unknown.prompted(&fresh, Some("reviewer"), Some(&message("msg_unknown")));
+        let unknown_origin = WorkOrigin { lineage: vec![fresh.clone()], agent: "reviewer".into(), is_driven: true };
+        assert_eq!(unknown.tier(&[fresh.clone()]), Some(PermissionTier::Ask));
+        assert_eq!(unknown.tier_of(&unknown_origin), Some(PermissionTier::Ask));
+        assert_eq!(unknown.may_step_leave_fence("write", &unknown_origin), Err(UnfenceRefusal::Undeclared));
+        assert_eq!(unknown.may_step_leave_fence("shell", &unknown_origin), Err(UnfenceRefusal::Undeclared));
+
+        let mut sessions = EngineSessions::default();
+        // Step 1: Automatic.
+        sessions.prompted(&chat, None, Some(&message("msg_auto")));
+        for (kind, origin) in &kinds {
+            assert_eq!(sessions.tier_of(origin), Some(PermissionTier::Auto), "auto/{kind}");
+            assert_eq!(sessions.may_step_leave_fence("write", origin), Err(UnfenceRefusal::Undeclared), "auto/{kind}");
+            assert_eq!(sessions.may_step_leave_fence("shell", origin), Err(UnfenceRefusal::Undeclared), "auto/{kind}");
+        }
+
+        // Step 2: Downgrade Auto -> Ask, then Step 3: Downgrade Ask -> ReadOnly.
+        for (label, tier_agent, expected) in [
+            ("ask", "codepuppy-ask", PermissionTier::Ask),
+            ("readonly", "codepuppy-readonly", PermissionTier::ReadOnly),
+        ] {
+            sessions.prompted(&chat, Some(tier_agent), Some(&message(&format!("msg_{label}"))));
+            for (kind, origin) in &kinds {
+                assert_eq!(sessions.tier_of(origin), Some(expected), "{label}/{kind} before non-tier prompt");
+                // Sending a prompt that names a non-tier agent must not overwrite the downgraded tier with Auto.
+                sessions.prompted(&chat, Some(&origin.agent), Some(&message(&format!("msg_{label}_{kind}"))));
+                assert_eq!(sessions.tier_of(origin), Some(expected), "{label}/{kind} after non-tier prompt");
+                assert_eq!(
+                    sessions.may_step_leave_fence("write", origin),
+                    Err(UnfenceRefusal::Undeclared),
+                    "{label}/{kind} write"
+                );
+                assert_eq!(
+                    sessions.may_step_leave_fence("shell", origin),
+                    Err(UnfenceRefusal::Undeclared),
+                    "{label}/{kind} shell"
+                );
+
+                let mut work = EngineWork::default();
+                let running = RunningWork {
+                    kind: WorkKind::Tool {
+                        invocation: format!("inv_{label}_{kind}"),
+                        message: message("msg_call"),
+                        call: "call_1".into(),
+                        tool: "shell".into(),
+                    },
+                    session: EgressSessionRef {
+                        generation: 1,
+                        session: origin.lineage[0].clone(),
+                        directory: dir.clone(),
+                    },
+                    origin: Some(origin.clone()),
+                };
+                assert!(work.take(1, 1, WorkReport::All(vec![running])));
+                assert_eq!(
+                    work.basis_by_step(&sessions),
+                    None,
+                    "{label}/{kind} must ask for network connections, not auto-allow"
+                );
+            }
+        }
     }
 
     #[test]

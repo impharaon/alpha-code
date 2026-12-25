@@ -107,12 +107,26 @@ fn overview(said: &Said<AccountOverview>, locale: Locale) -> OverviewView {
     OverviewView { balance: format_money(&said.what.balance), plan: plan.map(|plan| plan_view(plan, said, locale)) }
 }
 
+/// When the seven days of `plan` begin anew, as the account service said it at `at`.
+fn resets_at(plan: &ActivePlan, at: UtcTimestamp) -> UtcTimestamp {
+    let in_millis = plan.week.resets_in_min.saturating_mul(60_000);
+    UtcTimestamp::from_epoch_millis(at.epoch_millis().saturating_add_unsigned(in_millis))
+}
+
+/// The moments the page tells of what an account has, which was said at `at`.
+pub(crate) fn moments_of_overview(overview: &AccountOverview, at: UtcTimestamp) -> Vec<UtcTimestamp> {
+    overview.plan.iter().map(|plan| resets_at(plan, at)).collect()
+}
+
+/// Those it tells of the bills.
+pub(crate) fn moments_of_bills(ledger: &[LedgerTransaction]) -> Vec<UtcTimestamp> {
+    ledger.iter().take(BILL_LINES).map(|entry| entry.created_at).collect()
+}
+
 fn plan_view(plan: &ActivePlan, said: &Said<AccountOverview>, locale: Locale) -> PlanView {
     let week = &plan.week;
     let left = grouped(week.left());
-    let resets_at = said.at.epoch_millis().saturating_add_unsigned(week.resets_in_min.saturating_mul(60_000));
-    let WallTime { month, day, hour, minute, .. } =
-        WallTime::at(UtcTimestamp::from_epoch_millis(resets_at), said.offset);
+    let WallTime { month, day, hour, minute, .. } = said.clock.at(resets_at(plan, said.at));
     let is_within_a_day = week.resets_in_min < 24 * 60;
     let (left, reset) = match locale {
         Locale::ZhCn if is_within_a_day => (format!("剩余 {left} 额度"), format!("{hour:02}:{minute:02} 重置")),
@@ -175,7 +189,7 @@ const fn kind_name(kind: LedgerKind) -> Message {
 fn bills(said: &Said<Vec<LedgerTransaction>>, locale: Locale) -> Vec<BillView> {
     let lines = said.what.iter().zip(spend_sources(&said.what)).take(BILL_LINES);
     let bill = |(entry, source): (&LedgerTransaction, Option<SpendSource>)| {
-        let WallTime { year, month, day, hour, minute, second } = WallTime::at(entry.created_at, said.offset);
+        let WallTime { year, month, day, hour, minute, second } = said.clock.at(entry.created_at);
         let kind = kind_name(entry.kind);
         BillView {
             at: entry.created_at.epoch_millis(),

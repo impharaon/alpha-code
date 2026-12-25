@@ -2,6 +2,7 @@
 //! environment or home directory; the composition root injects these ports.
 
 use std::sync::atomic::{AtomicI16, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::entities::{IdError, MessageId, PartId, RequestId, SessionId, WindowId};
 use crate::primitives::{LeaseId, UtcTimestamp};
@@ -34,6 +35,12 @@ pub trait ClockPort: Send + Sync {
     fn read_local_offset(&self) -> Option<i16> {
         None
     }
+
+    /// The same for each of `moments`: a country that turns its clocks twice a year has two answers. Without
+    /// more to go by it is that of now.
+    fn read_local_offsets(&self, moments: &[UtcTimestamp]) -> Option<Vec<i16>> {
+        self.read_local_offset().map(|offset| vec![offset; moments.len()])
+    }
 }
 
 /// Mints identifiers in the formats the owning systems require.
@@ -52,6 +59,8 @@ pub struct ManualClock {
     wall_millis: AtomicI64,
     monotonic_nanos: AtomicU64,
     local_offset: AtomicI16,
+    /// The moments the clock on the wall is turned at, in their order, and how far ahead of UTC it is from then on.
+    turned: Mutex<Vec<(UtcTimestamp, i16)>>,
 }
 
 impl ManualClock {
@@ -69,6 +78,17 @@ impl ManualClock {
     pub fn move_to_offset(&self, minutes: i16) {
         self.local_offset.store(minutes, Ordering::SeqCst);
     }
+
+    /// Has the clock on the wall turned at `moment`, after those before: from then on it is `minutes` ahead of UTC.
+    pub fn turn_at(&self, moment: UtcTimestamp, minutes: i16) {
+        self.turned.lock().unwrap_or_else(PoisonError::into_inner).push((moment, minutes));
+    }
+
+    fn offset_at(&self, moment: UtcTimestamp) -> i16 {
+        let turned = self.turned.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = turned.iter().rfind(|(at, _)| *at <= moment);
+        last.map_or_else(|| self.local_offset.load(Ordering::SeqCst), |(_, minutes)| *minutes)
+    }
 }
 
 impl ClockPort for ManualClock {
@@ -81,7 +101,11 @@ impl ClockPort for ManualClock {
     }
 
     fn read_local_offset(&self) -> Option<i16> {
-        Some(self.local_offset.load(Ordering::SeqCst))
+        Some(self.offset_at(self.now_utc()))
+    }
+
+    fn read_local_offsets(&self, moments: &[UtcTimestamp]) -> Option<Vec<i16>> {
+        Some(moments.iter().map(|moment| self.offset_at(*moment)).collect())
     }
 }
 

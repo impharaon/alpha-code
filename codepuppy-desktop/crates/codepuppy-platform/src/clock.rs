@@ -40,6 +40,10 @@ impl ClockPort for SystemClock {
     fn read_local_offset(&self) -> Option<i16> {
         crate::local_time::local_offset_minutes()
     }
+
+    fn read_local_offsets(&self, moments: &[UtcTimestamp]) -> Option<Vec<i16>> {
+        crate::local_time::local_offsets_at(moments)
+    }
 }
 
 #[cfg(test)]

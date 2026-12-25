@@ -19,6 +19,7 @@ mod wave2;
 
 use std::path::Path;
 
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_ui::Message;
@@ -136,6 +137,43 @@ fn the_page_shows_what_the_account_has_and_paid_for_and_saves_the_bills() {
     assert_eq!(lines[1], "2026-12-22 12:00:00,Chat,Usage,-12.5");
     assert_eq!(lines[4], "2026-12-18 12:00:00,Top-up,—,200");
     world.nothing_left_this_computer();
+}
+
+/// The costs of today are those of the day the answer came on, and what is shown of a moment is what the clock
+/// on the wall showed then, on whichever side of a day it is turned on.
+#[test]
+fn the_day_is_that_of_the_answer_and_every_moment_has_the_clock_of_its_own() {
+    let world = world("account-midnight");
+    let midnight = (NOW / DAY_MS + 1) * DAY_MS;
+    let moment = |at: i64| UtcTimestamp::from_epoch_millis(at);
+    world.clock.move_to_offset(420);
+    world.clock.turn_at(moment(midnight - 2 * DAY_MS), 480);
+    world.clock.turn_at(moment(midnight + 2 * DAY_MS), 180);
+    world.clock.advance_millis(u32::try_from(midnight - NOW - 1_000).unwrap());
+    let mut late = line(10, "usage_settled", ("wallet", -700), 0, Some("model.invoke.chat"));
+    late["created_at"] = json!(midnight + 1_000);
+    world.platform.state().ledger["transactions"].as_array_mut().unwrap().insert(0, late);
+    world.platform.state().account_errors.insert(LEDGER.to_owned(), 403);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    // 5,520 minutes from now the clock has been turned back.
+    assert!(says(&rt, "· resets on 12-26"), "{:?}", drawn(&rt));
+
+    // The day ends while the question is on its way.
+    let gate = std::sync::Arc::new(StepGate::default());
+    world.platform.state().account_errors.clear();
+    world.platform.state().account_reads = Some(gate.clone());
+    press_only(&mut rt, "account/bills:retry");
+    until(&mut rt, "the question", |_| gate.entered() == 1);
+    world.clock.advance_millis(2_000);
+    gate.open();
+    refresh(&mut rt);
+    for words in ["Today:¥7.00(Chat ¥7.00)", "12-22:¥12.50(Chat ¥12.50)", "12-23 08:00", "12-22 12:00", "12-18 11:00"]
+    {
+        assert!(says(&rt, words), "{words} in {:?}", drawn(&rt));
+    }
+    assert_eq!(gate.overstayed(), 0);
 }
 
 #[test]

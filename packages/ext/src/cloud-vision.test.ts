@@ -730,3 +730,96 @@ describe("#1897 原生 cloud_vision(模型追问)", () => {
     expect(JSON.parse(unreachableBody!)).toEqual({ ok: false, code: "cloud-bridge-unavailable", message: "sidecar bridge closed", next: "none" })
   })
 })
+
+describe("I-46 — automatic picture reading pays at most once per picture and turn", () => {
+  it.live("lost answer (server runs effect=1 then returns 500) ⇒ next context preparation in same turn or later turn makes 0 extra paid calls and leaves picture out with its reason", () =>
+    Effect.gen(function* () {
+      let effects = 0
+      reply = () => {
+        effects += 1
+        return { status: 500, body: { error: { code: "internal_error", message: "lost after billing" } } }
+      }
+      const hooks = yield* load
+      const turn1User = Message.user([TextPart.make("看下这张"), image(screenshot, "bill.png")])
+      const step1 = yield* contextOf(hooks, "ses_i46_lost", GLM, [turn1User])
+      expect([requests.length, effects]).toEqual([1, 1])
+      expect(texts(step1.messages[0])).toEqual(["看下这张", "〔图片 #1 bill.png 未能识别:云端识图服务暂时故障,请稍后再试〕"])
+
+      // Next step of the same turn (tool result appended) and a later text turn: server would succeed if called again,
+      // but automatic vision MUST NOT start a second paid call for the same picture & turn.
+      reply = () => {
+        effects += 1
+        return ok()
+      }
+      const step2 = yield* contextOf(hooks, "ses_i46_lost", GLM, [
+        turn1User,
+        Message.assistant([TextPart.make("checking")]),
+      ])
+      const turn2 = yield* contextOf(hooks, "ses_i46_lost", GLM, [
+        turn1User,
+        Message.assistant([TextPart.make("checking")]),
+        Message.user([TextPart.make("继续说")]),
+      ])
+      expect([requests.length, effects]).toEqual([1, 1])
+      expect(texts(step2.messages[0])[1]).toBe("〔图片 #1 bill.png 未能识别:云端识图服务暂时故障,请稍后再试〕")
+      expect(texts(turn2.messages[0])[1]).toBe("〔图片 #1 bill.png 未能识别:云端识图服务暂时故障,请稍后再试〕")
+    }),
+  )
+
+  it.live("double wake, bridge timeout/cancel, and account change never start a second paid automatic reading for an unresolved turn picture", () =>
+    Effect.gen(function* () {
+      let effects = 0
+      let releaseFirst!: () => void
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve
+      })
+      let callCount = 0
+      const hooks = createCloudVisionHooks({
+        directory: root,
+        seesImages: async () => false,
+        isVideoFrames: async () => false,
+        bridge: {
+          cloudAccess: () => ({ state: accessState }),
+          cloudCall: async (req) => {
+            callCount += 1
+            effects += 1
+            if (callCount === 1) {
+              await firstGate
+              return { ok: false, reason: "timeout", detail: "bridge timed out after server billed" }
+            }
+            // Account B's brand-new picture in Turn 2
+            return { type: "codepuppy.cloud.call.reply", id: 2, ok: true, output: { text: CLOUD_TEXT, model: "qwen", fallback_used: false } }
+          },
+        },
+      })
+
+      const msg1 = Message.user([TextPart.make("t1"), image(screenshot, "first.png")])
+      const p1 = hooks.context({ sessionID: "ses_i46_multi", model: GLM, system: [], messages: [msg1] })
+      const p2 = hooks.context({ sessionID: "ses_i46_multi", model: GLM, system: [], messages: [msg1] })
+      releaseFirst()
+      yield* Effect.promise(() => Promise.all([p1, p2]))
+      expect([callCount, effects]).toEqual([1, 1])
+
+      // Subsequent wake after timeout/cancel still pays 0 extra
+      const afterTimeout = { sessionID: "ses_i46_multi", model: GLM, system: [] as Array<{ type: "text"; text: string }>, messages: [msg1] }
+      yield* Effect.promise(() => hooks.context(afterTimeout))
+      expect([callCount, effects]).toEqual([1, 1])
+      expect(texts(afterTimeout.messages[0])[1]).toBe("〔图片 #1 first.png 未能识别:连不上云端识图服务,请检查网络〕")
+
+      // Account switches A -> logged-out -> B (ready): A's turn-1 picture stays frozen (0 calls under B),
+      // while a brand-new picture in Turn 2 works normally for B.
+      accessState = "logged-out"
+      yield* Effect.promise(() => hooks.context({ sessionID: "ses_i46_multi", model: GLM, system: [], messages: [msg1] }))
+      expect([callCount, effects]).toEqual([1, 1])
+
+      accessState = "ready"
+      const secondBytes = yield* Effect.promise(() => syntheticScreenshot(96, 64))
+      const msg2 = Message.user([TextPart.make("t2"), image(secondBytes, "second.png")])
+      const afterSwitch = { sessionID: "ses_i46_multi", model: GLM, system: [] as Array<{ type: "text"; text: string }>, messages: [msg1, msg2] }
+      yield* Effect.promise(() => hooks.context(afterSwitch))
+      expect([callCount, effects]).toEqual([2, 2])
+      expect(texts(afterSwitch.messages[0])[1]).toBe("〔图片 #1 first.png 未能识别:连不上云端识图服务,请检查网络〕")
+      expect(texts(afterSwitch.messages[1])[1]).toBe(transcript("#2 second.png", CLOUD_TEXT))
+    }),
+  )
+})

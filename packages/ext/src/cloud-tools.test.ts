@@ -120,6 +120,82 @@ describe("failures stay CloudToolFailureV1", () => {
       expect(cloudToolError(failure).message.split("\n")).toEqual([line, JSON.stringify(failure)])
     }
   })
+
+  test("I-46: paid-unsaved, ran-result-lost, outcome-unknown and account-changed never claim 'did not run', and retryable never invents 'retry once'", async () => {
+    const paidUnsaved: CloudToolFailureV1 = {
+      ok: false,
+      code: "disk",
+      message: "the image was generated and charged, but not saved: disk full; the cloud keeps it as art_1",
+      retryable: false,
+      request_id: "req_img_1",
+      next: "none",
+    }
+    const resultLost: CloudToolFailureV1 = {
+      ok: false,
+      code: "result-lost",
+      message: "the cloud ran this call, but its answer was lost",
+      retryable: false,
+      request_id: "req_search_1",
+      next: "none",
+    }
+    const outcomeUnknown: CloudToolFailureV1 = {
+      ok: false,
+      code: "outcome-unknown",
+      message: "the cloud did not answer and may have run and charged this call. Its outcome cannot be looked up and it is not sent again; ask the user to check the account's usage before asking for it anew",
+      retryable: false,
+      request_id: "req_dec_1",
+      next: "none",
+    }
+    const accountChanged: CloudToolFailureV1 = {
+      ok: false,
+      code: "account-changed",
+      message: "the account changed while the call was on its way",
+      retryable: false,
+      request_id: "req_acct_1",
+      next: "codepuppy_access",
+    }
+    const bridgeTimeout: CloudToolFailureV1 = {
+      ok: false,
+      code: "cloud-bridge-timeout",
+      message: "timed out waiting for main",
+      next: "none",
+    }
+
+    for (const failure of [paidUnsaved, resultLost, outcomeUnknown, accountChanged, bridgeTimeout]) {
+      const line = cloudFailureGuidance(failure)
+      expect(line, failure.code).not.toContain("did not run this call")
+      expect(line, failure.code).toContain("Do not retry it unchanged")
+      expect(line, failure.code).not.toContain("{")
+    }
+    expect(cloudFailureGuidance(paidUnsaved)).toContain("already ran and charged")
+    expect(cloudFailureGuidance(paidUnsaved)).toContain("not saved")
+    expect(cloudFailureGuidance(resultLost)).toContain("already ran")
+    expect(cloudFailureGuidance(resultLost)).toContain("answer was lost")
+    expect(cloudFailureGuidance(outcomeUnknown)).toContain("unknown")
+    expect(cloudFailureGuidance(bridgeTimeout)).toContain("unknown")
+    expect(cloudFailureGuidance(accountChanged)).toContain("unknown")
+    expect(cloudFailureGuidance(accountChanged)).toContain("codepuppy_access")
+
+    const temporary = cloudFailureGuidance({ ok: false, code: "rate-limited", message: "slow down", retryable: true, next: "none" })
+    expect(temporary).not.toContain("retry once")
+    expect(temporary).toContain("not in a loop")
+    expect(temporary).toContain("tell the user")
+
+    // End-to-end tool call counting requests & effects when paid-unsaved or result-lost returns from main
+    main = installFakeCloudMain("ready")
+    let effects = 0
+    main.answer(() => {
+      effects += 1
+      return { ok: false, failure: paidUnsaved }
+    })
+    const err = await Promise.resolve(byName("cloud_image_generate").execute({ prompt: "a cat" }, ctx())).then(
+      () => undefined,
+      (cause: unknown) => cause as { message: string },
+    )
+    expect([main.calls.length, effects]).toEqual([1, 1])
+    expect(err?.message.split("\n")[0]).not.toContain("did not run this call")
+    expect(err?.message.split("\n")[0]).toContain("already ran and charged")
+  })
 })
 
 describe("AC-02 N5 — run return into the originating session", () => {

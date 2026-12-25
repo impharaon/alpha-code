@@ -44,18 +44,39 @@ export const NOT_AUTHENTICATED: CloudToolFailureV1 = {
   next: "codepuppy_access",
 }
 
+const CHARGED_UNSAVED_MESSAGE =
+  /generated and charged, but not saved|generated image could not be saved|while the image was being generated|charged.*not saved/i
+const UNKNOWN_OUTCOME_CODES: ReadonlySet<string> = new Set([
+  "outcome-unknown",
+  "cloud-bridge-timeout",
+  "cloud-bridge-unavailable",
+  "account-changed",
+])
+
 /**
- * 第 3 层(ADR-005,`#1897`):模型读到的那一句 —— 点名边界(云端没有执行这次调用,以及为什么)、不要原样重试、下一步调什么。
+ * 第 3 层(ADR-005,`#1897`,I-46):模型读到的那一句 —— 按失败体的真实确定性说话(已收费未保存 / 已执行回执丢失 /
+ * 结果未知 / 明确未执行),不虚报「云端未执行」,也不由适配器私造重试次数。
  * 不含「{」:时间线与生图卡从失败正文的第一个「{」读 JSON(timeline-model.ts `cloudErrorBodyOf`)。
  */
 export function cloudFailureGuidance(failure: CloudToolFailureV1): string {
+  if (CHARGED_UNSAVED_MESSAGE.test(failure.message)) {
+    return `The Code Puppy cloud already ran and charged this call (${failure.code}), but its result was not saved locally. Do not retry it unchanged: tell the user what happened and share the failure details.`
+  }
+  if (failure.code === "result-lost") {
+    return `The Code Puppy cloud already ran this call (${failure.code}), but its answer was lost. Do not retry it unchanged: tell the user what happened before asking for it again.`
+  }
+  if (UNKNOWN_OUTCOME_CODES.has(failure.code)) {
+    if (failure.next === "codepuppy_access")
+      return `The outcome of this Code Puppy cloud call is unknown (${failure.code}); it may already have run or been charged under the previous account. Do not retry it unchanged: call codepuppy_access, then check with the user before sending it again.`
+    return `The outcome of this Code Puppy cloud call is unknown (${failure.code}); it may already have run or been charged. Do not retry it unchanged: follow the failure message and check with the user before sending it again.`
+  }
   const boundary = `The Code Puppy cloud did not run this call (${failure.code}).`
   if (failure.next === "codepuppy_access")
     return `${boundary} Cloud tools need a signed-in Code Puppy account. Do not retry it unchanged: call codepuppy_access, then ask the user to sign in to Code Puppy if it says so.`
   if (failure.next === "cloud_account_status")
     return `${boundary} The signed-in account cannot pay for it now; this is not a fault in your request. Do not retry it unchanged: call cloud_account_status for the allowance and wallet, then tell the user.`
   return failure.retryable === true
-    ? `${boundary} This failure is temporary: you may retry once after a short wait, not in a loop. If it fails again, tell the user.`
+    ? `${boundary} The cloud marked this failure temporary; follow the cloud's message, not in a loop, and tell the user if it persists.`
     : `${boundary} Do not retry it unchanged: correct the input if the message points at it, otherwise tell the user what failed.`
 }
 

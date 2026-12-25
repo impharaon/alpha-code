@@ -1118,9 +1118,9 @@ export const CALLBACKS: Record<string, Binding> = {
   "sleep-wake": {
     action: "WakeDetector",
     proof: { says: ["world.clock.sleep_millis(HOUR / 2);", 'drive(&host, "the end", has_ended);'] },
-    seen: ["CatchUpPolicy", "catch_up", "notify_system_wake", "PowerChange::", "AwakePorts", "PowerEvent::"],
+    seen: ["CatchUpPolicy", "catch_up", "notify_system_wake", "PowerChange::", "PowerEvent::"],
     absent: ["SMAppService", "schtasks", "LaunchdWakes::new"],
-    says: { gap: "电脑不会自己睡着" },
+    says: { gap: "睡过去的时间" },
     published: /^power:/,
   },
   "shutdown-drain": {

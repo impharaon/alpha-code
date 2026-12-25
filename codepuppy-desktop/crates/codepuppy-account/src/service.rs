@@ -20,7 +20,7 @@ use std::time::Duration;
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, UtcTimestamp};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 
 use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
@@ -33,6 +33,7 @@ use crate::environments::{
     ProcessEndpointOverrides, RouteSelection,
 };
 use crate::gateway::{AccountGateway, GatewayError, WalletSession};
+use crate::renewal::RenewalPlan;
 use crate::{AuthState, Command, CredentialRecord, CredentialSlot, DomainError, Persisted, Ports, Snapshot};
 
 /// Longest wait for a renewal another caller runs. Its request has a shorter deadline.
@@ -204,6 +205,8 @@ struct State {
     /// Their adapter call is still in flight; settling one only ever reports `Superseded`.
     retired: BTreeMap<RenewalTicketId, AccountEpoch>,
     next_ticket: u64,
+    /// When the credentials are renewed although nobody was refused.
+    plan: RenewalPlan,
 }
 
 impl State {
@@ -217,6 +220,14 @@ impl State {
         self.status = None;
         self.renewals.clear();
         self.retired.clear();
+        self.plan = RenewalPlan::default();
+    }
+
+    /// Holds the credentials of `table`, issued at `now`.
+    fn hold(&mut self, table: CredentialTable, now: UtcTimestamp) {
+        self.plan.issued(now, table.platform_ends_at());
+        self.credentials = table;
+        self.generation = self.generation.next();
     }
 
     /// Takes over the provider keys read from storage. They may have been read before an edit or a clear of
@@ -334,6 +345,7 @@ impl AccountService {
                 renewals: BTreeMap::new(),
                 retired: BTreeMap::new(),
                 next_ticket: 0,
+                plan: RenewalPlan::default(),
             }),
             settled: Condvar::new(),
         }
@@ -500,8 +512,7 @@ impl AccountService {
         state.identity = Some(grant.identity);
         state.auth = AuthState::SignedIn;
         state.edition = grant.edition;
-        state.credentials = table;
-        state.generation = state.generation.next();
+        state.hold(table, self.clock.now_utc());
         self.accept_discovery(&mut state, grant.discovery);
         let persisted = self.store_auth(&state);
         Ok(self.applied(&state, persisted))
@@ -577,6 +588,7 @@ impl AccountService {
         state.next_ticket = state.next_ticket.saturating_add(1);
         let ticket_id = RenewalTicketId(state.next_ticket);
         state.renewals.insert((epoch, purpose), RenewalSlot { ticket: ticket_id, target_generation: current });
+        state.plan.asked(self.clock.now_utc());
         Ok(RenewalAction::Initiate { ticket_id, refresh_token })
     }
 
@@ -615,9 +627,8 @@ impl AccountService {
         }
         match outcome {
             RenewalOutcome::Renewed { credentials, discovery } => {
-                let table = CredentialTable::from_issued(credentials)?;
-                state.credentials = table;
-                state.generation = state.generation.next();
+                let table = CredentialTable::from_issued(credentials).inspect_err(|_| state.plan.was_useless())?;
+                state.hold(table, self.clock.now_utc());
                 state.revision = state.revision.next();
                 self.accept_discovery(&mut state, discovery);
                 let persisted = self.store_auth(&state);
@@ -629,10 +640,11 @@ impl AccountService {
                 let persisted = self.ports.clear(CredentialSlot::Auth);
                 Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })
             }
-            RenewalOutcome::Failed(
-                MutationFailure::Definite { error: RefreshFailure::UnusableResponse }
-                | MutationFailure::Ambiguous { .. },
-            ) => Ok(RenewalSettlement::Retained),
+            RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::UnusableResponse }) => {
+                state.plan.was_useless();
+                Ok(RenewalSettlement::Retained)
+            }
+            RenewalOutcome::Failed(MutationFailure::Ambiguous { .. }) => Ok(RenewalSettlement::Retained),
         }
     }
 
@@ -662,6 +674,17 @@ impl AccountService {
             RenewalSettlement::Retained => Err(DomainError::RenewalFailed),
             RenewalSettlement::ReauthRequired { .. } => Err(DomainError::ReauthRequired),
         }
+    }
+
+    /// What [`Self::renew`] is asked with as soon as the credentials that are held are to be renewed ahead of
+    /// their end; `None` until then, and while somebody renews them already.
+    pub fn renewal_due(&self) -> Option<(AccountEpoch, CredentialGeneration)> {
+        let now = self.clock.now_utc();
+        let state = self.state();
+        let ends_at = state.credentials.platform_ends_at()?;
+        let can_renew = state.auth == AuthState::SignedIn && state.credentials.refresh_token().is_some();
+        let is_due = can_renew && state.renewals.is_empty() && state.plan.is_due(now, ends_at);
+        is_due.then_some((state.epoch, state.generation))
     }
 
     /// Waits until the renewal `ticket` of `epoch` ended.

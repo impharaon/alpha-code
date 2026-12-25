@@ -662,7 +662,7 @@ fn window_about(_: &mut WindowShell, _: &mut Tx) {
     about_panel().show().ok();
 }
 
-/// The computer sleeps or wakes, or its screen is locked. Every window hears of it.
+/// The computer sleeps or wakes. Every window hears of it.
 fn window_power(shell: &mut WindowShell, event: PowerEvent, _: &mut Tx) {
     if let Some(change) = power_change(event) {
         shell.host.power_changed(change);

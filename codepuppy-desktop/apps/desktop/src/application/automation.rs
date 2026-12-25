@@ -1972,9 +1972,8 @@ mod tests {
         rest(&host);
         host.power_changed(PowerChange::WillSleep);
         world.clock.advance_millis(HOUR);
-        assert_eq!(host.pending_background_jobs(), 0);
         host.power_changed(PowerChange::Woke { for_user: false });
-        assert!(host.pending_background_jobs() > 0, "it is on its way");
+        assert!(!host.on_system_wake(), "it is on its way already");
         drive(&host, "the run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
     }

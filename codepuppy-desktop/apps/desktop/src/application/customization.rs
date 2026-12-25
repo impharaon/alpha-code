@@ -16,6 +16,7 @@ use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
+use codepuppy_ui::system::PowerChange;
 use feature_customization::{
     CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, SkillRef, option_field,
 };
@@ -747,6 +748,20 @@ impl HostCore {
         result
     }
 
+    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke, in that order.
+    pub(super) fn tell_supervisor(&mut self, change: PowerChange) {
+        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.kernel.clock));
+        let tell = move || {
+            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+            match change {
+                PowerChange::WillSleep => host.system_sleeps(),
+                PowerChange::Woke { .. } => host.system_woke(clock.as_ref()),
+            }
+            nothing::<ExtensionsScope>()
+        };
+        self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place()).ok();
+    }
+
     /// Queues a ledger change of `window`'s press on the background lane; a lane that cannot take
     /// it refuses the press by name. `removing` is the entry the change takes off the page.
     fn extensions_job(
@@ -1267,7 +1282,7 @@ mod tests {
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
-    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
+    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
@@ -2165,6 +2180,35 @@ mod tests {
         assert_eq!(turn(), [(String::from("supabase"), false)]);
         assert_eq!((host.pending_approvals().len(), turn()), (0, Vec::new()));
         assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
+    }
+
+    /// The code of a package that is being loaded as the lid closes is not held to the hours it slept through.
+    #[test]
+    fn the_supervisor_of_the_code_of_packages_hears_of_the_sleep_and_of_the_wake() {
+        let desk = Desk::new("told-of-the-sleep");
+        let rt = desk.start();
+        let host = host(&rt);
+        host.begin_host_code(BeginAttempt {
+            attempt_id: HostCodeAttemptId::new("hca_1").unwrap(),
+            package_id: PackageId::new("superpowers").unwrap(),
+            generation: GENERATION,
+            started_at: desk.clock.now_utc(),
+        })
+        .unwrap();
+        let judged = || {
+            host.flush_background();
+            host.core.borrow_mut().extensions_inline(|host, clock| host.judge_attempts(clock))
+        };
+        host.power_changed(PowerChange::WillSleep);
+        desk.clock.advance_millis(3_600_000);
+        assert_eq!(judged(), [], "nothing is judged while the computer sleeps");
+        host.power_changed(PowerChange::Woke { for_user: true });
+        assert_eq!(judged(), [], "nor by the hour that went by");
+        desk.clock.advance_millis(59_000);
+        assert_eq!(judged(), []);
+        desk.clock.advance_millis(1_000);
+        let failed = SupervisorEvent::GenerationFailed { generation: GENERATION, reason: TripReason::HandshakeTimeout };
+        assert!(judged().contains(&failed), "it has the time it is given at any other start");
     }
 
     /// The connector `notes` of a file of another tool: a process that is given a key.

@@ -17,10 +17,9 @@ mod wave2;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use codepuppy_account::Command as AccountCommand;
+use codepuppy_account::{Command as AccountCommand, PlatformPurposeScope, TokenPurpose};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId,
@@ -32,8 +31,6 @@ use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner, Redacted};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
-use codepuppy_desktop::application::system::SystemPorts;
-use codepuppy_desktop::application::system::awake::{AwakePorts, Hold};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
@@ -58,7 +55,7 @@ use codepuppy_session::timeline::{
     TimelineMessage,
 };
 use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort};
-use codepuppy_ui::host::Runtime;
+use codepuppy_ui::host::{Env, PowerEvent, Runtime};
 use codepuppy_ui::{Message, Node};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
@@ -278,57 +275,53 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     assert!(starts[1].generation > starts[0].generation, "every engine has a generation of its own");
 }
 
-/// A turn that runs needs its connection to the model, so the computer does not go to sleep by itself: it is held
-/// awake once, however many turns run, and let go when the last one has ended.
+/// The platform takes no credential that has ended, and an automation at night has nobody who signs in again.
 #[test]
-fn the_computer_is_held_awake_while_a_turn_runs_and_no_longer() {
-    /// Counts what is held.
-    struct Held(Arc<AtomicUsize>);
-    impl Drop for Held {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    let root = TempRoot::new("awake", BuildChannel::Dev);
-    let mut outside = Outside::new(CountingEngine::managed());
-    let (held, asked) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
-    let hold = {
-        let (held, asked) = (held.clone(), asked.clone());
-        move || {
-            asked.fetch_add(1, Ordering::SeqCst);
-            held.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(Held(held.clone())) as Hold)
-        }
-    };
-    let awake = AwakePorts { hold: Some(Arc::new(hold)), ..AwakePorts::default() };
-    outside.system = SystemPorts { awake, ..SystemPorts::default() };
-    let (host, first, _rt) = signed_in_host(&root, &outside);
-    let (second, _rt2) = open_drawn(&host, Surface::Models);
-    pick_platform_model(&host, second);
-    host.poll_background();
-    host.flush_background();
-    let counted = || (held.load(Ordering::SeqCst), asked.load(Ordering::SeqCst));
-    assert_eq!(counted(), (0, 0), "nothing runs");
-
-    press_send(&host, first, "one");
-    press_send(&host, second, "two");
-    poll_until(&host, "both prompts", |_| outside.engine.prompts.submitted().len() == 2);
-    poll_until(&host, "the hold", |_| counted().0 > 0);
-    let sessions: Vec<_> =
-        outside.engine.prompts.submitted().iter().map(|prompt| prompt.session_id.clone().unwrap()).collect();
-    let generation = outside.engine.started()[0].generation;
-    let ends = |session: &SessionId| {
-        let event = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
-        host.session_live_event(session.clone(), event);
+fn credentials_are_renewed_before_they_end_and_at_once_after_a_sleep_past_their_end() {
+    const MINUTE: u32 = 60_000;
+    let root = TempRoot::new("renewed-ahead", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, _window, _rt) = signed_in_host(&root, &outside);
+    let asked = || outside.http.sent().iter().filter(|sent| sent.url.ends_with("/auth/token")).count();
+    let calls_models = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+    let are_good = || host.account_service().unwrap().credential_for(calls_models).is_ok();
+    let renews = || outside.http.answer(200, &token_response_at(SUBJECT, outside.clock.now_utc().epoch_millis()));
+    let rests = || {
         for _ in 0..3 {
             host.poll_background();
             host.flush_background();
         }
     };
-    ends(&sessions[0]);
-    assert_eq!(counted(), (1, 1), "the other one still runs");
-    ends(&sessions[1]);
-    assert_eq!(counted(), (0, 1), "the computer may sleep again");
+    // Nobody does anything. These are good for the first hour of the test.
+    let until = i64::from(54 * MINUTE) - (outside.clock.now_utc().epoch_millis() - clock().now_utc().epoch_millis());
+    outside.clock.advance_millis(until.try_into().unwrap());
+    rests();
+    assert_eq!(asked(), 1, "the sign-in");
+    outside.clock.advance_millis(MINUTE);
+    renews();
+    rests();
+    assert_eq!(asked(), 2, "once, five minutes ahead");
+    outside.clock.advance_millis(6 * MINUTE);
+    assert!(are_good(), "the first ones ended a minute ago");
+
+    let app = host.open_window(Surface::Conversation).app("Code Puppy (test)");
+    let hears = app.on_power.unwrap();
+    let mut rt = app.headless_runtime((1200.0, 800.0), Env::new(false, 2.0));
+    rests();
+    rt.update(|shell, tx| hears(shell, PowerEvent::WillSleep, tx));
+    outside.clock.advance_millis(8 * 60 * MINUTE);
+    assert!(!are_good());
+    renews();
+    rt.update(|shell, tx| hears(shell, PowerEvent::DidWake { user: true }, tx));
+    // The host does not look at its clock here.
+    let until = Instant::now() + Duration::from_secs(20);
+    while asked() < 3 {
+        assert!(Instant::now() < until, "nobody renews them");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rests();
+    assert!(are_good());
+    assert_eq!((asked(), account_of(&host).as_deref()), (3, Some(SUBJECT)));
 }
 
 /// ADR-059#runtime: the engine hears every few minutes that a window has a folder open, which keeps the

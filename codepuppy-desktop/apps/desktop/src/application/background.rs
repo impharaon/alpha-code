@@ -182,6 +182,7 @@ impl DesktopHost {
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
             core.wipe_ended_epochs();
+            core.follow_renewal();
             for window in core.windows.ids() {
                 if core.windows.get(&window).is_some_and(|state| state.links_ready) {
                     core.open_waiting(window);
@@ -201,7 +202,6 @@ impl DesktopHost {
         changed |= core.follow_engine();
         changed |= core.follow_shell();
         changed |= core.follow_updates();
-        core.follow_work();
         core.tell_of_approvals();
         core.tell_of_jobs();
         core.forget_outcomes();

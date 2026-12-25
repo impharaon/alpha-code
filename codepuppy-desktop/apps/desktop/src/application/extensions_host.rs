@@ -2058,6 +2058,22 @@ impl ExtensionsHost {
         self.record_crash(report, clock, None)
     }
 
+    /// The computer goes to sleep: the code of a package is not held to what it does not do meanwhile.
+    pub fn system_sleeps(&mut self) {
+        self.supervisor.notify_system_sleep();
+    }
+
+    /// The computer woke, and the code of the packages has some time to find its feet.
+    pub fn system_woke(&mut self, clock: &dyn ClockPort) {
+        self.supervisor.notify_system_wake(clock);
+    }
+
+    /// What the supervisor makes of the attempts now.
+    #[cfg(test)]
+    pub(super) fn judge_attempts(&mut self, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
+        self.supervisor.tick(clock)
+    }
+
     /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
     fn record_crash(
         &mut self,

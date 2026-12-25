@@ -45,12 +45,12 @@ use codepuppy_engine::sidecar_wire::{
     WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
-    ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
-    EngineLiveNotification, EngineLost, EngineReadError, HostReply, LiveEngineRegistrationSource, ManagedEngineProcess,
-    ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, PerceptionFiles, ProjectionOutcome,
-    SessionCapabilities, SidecarCall, SidecarHost, SidecarInbound, SidecarReply, StartError, StartedEngine,
-    UnattendedDelivery, plan_instructions, prepare_engine_directory, project_user_engine_config,
-    resolve_engine_storage,
+    ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
+    EngineEventStream, EngineLiveNotification, EngineLost, EngineReadError, HostReply, LiveEngineRegistrationSource,
+    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime,
+    PerceptionFiles, ProjectionOutcome, SessionCapabilities, SidecarCall, SidecarHost, SidecarInbound, SidecarReply,
+    StartError, StartedEngine, UnattendedDelivery, factory_commands, plan_instructions, prepare_engine_directory,
+    project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package};
 use codepuppy_extensions::encoding::format_iso_utc;
@@ -1396,10 +1396,10 @@ impl ManagedEngineActivator {
         self.instructions.materialize(&plan, None).map(drop).map_err(|_| unwritten())
     }
 
-    /// Hands the user's own configuration to the engine, which reads a copy of it: with the skills it
-    /// comes with and `installed` too, and with what of `builtin` the user's own does not say otherwise.
-    /// Without one the copy names nothing else; one that is broken leaves the copy of the last one that
-    /// was not.
+    /// Hands the user's own configuration to the engine, which reads a copy of it: with the skills and the
+    /// commands the application comes with and the skills in `installed` below it, and `builtin` above it,
+    /// which is what the user decided on the pages. One that is broken leaves what the last one that was not
+    /// said.
     fn hand_over_user_config(
         &self,
         installed: BTreeSet<String>,
@@ -1408,13 +1408,23 @@ impl ManagedEngineActivator {
         let factory = self.config.install.factory_skills().iter().map(|skills| text(skills)).collect::<Vec<_>>();
         let factory = factory.into_iter().collect::<Result<Vec<_>, _>>()?;
         let skills: Vec<_> = factory.into_iter().chain(installed).chain([PROJECT_SKILLS.to_owned()]).collect();
-        let mut overlay = builtin;
-        overlay.insert(String::from("skills"), Value::from(skills));
-        match project_user_engine_config(&self.user_config, Some(&overlay)).outcome {
+        let commands = Value::Object(factory_commands());
+        let below = [(String::from("skills"), Value::from(skills)), (String::from("commands"), commands)];
+        let layers = ConfigLayers { below: below.into_iter().collect(), above: builtin };
+        match project_user_engine_config(&self.user_config, Some(&layers)).outcome {
             ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
             ProjectionOutcome::Written | ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => {
                 Ok(())
             }
+        }
+    }
+
+    /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
+    /// engine would take up the one it has and call that a success.
+    fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<(), StartFailure>) {
+        match handed {
+            Ok(()) => engine.load_packages(change),
+            Err(_) => self.desk.not_loaded(engine, change),
         }
     }
 
@@ -1795,8 +1805,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let changed = self.desk.changes.load(Ordering::SeqCst);
         if changed > changes {
             // While it started, so what it read may be older.
-            self.hand_over_user_config(self.live_packages().skills, self.desk.builtin_config()).ok();
-            known.load_packages(changed);
+            self.have_loaded(
+                &known,
+                changed,
+                &self.hand_over_user_config(self.live_packages().skills, self.desk.builtin_config()),
+            );
         }
         self.desk.tell_loaded();
         let clock = Arc::clone(&self.clock);
@@ -1932,9 +1945,8 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if engines.is_empty() {
             return None;
         }
-        // What of it is in the packages themselves an engine loads all the same.
-        self.hand_over_user_config(self.live_packages().skills, builtin).ok();
-        engines.iter().for_each(|engine| engine.load_packages(change));
+        let handed = self.hand_over_user_config(self.live_packages().skills, builtin);
+        engines.iter().for_each(|engine| self.have_loaded(engine, change, &handed));
         Some(change)
     }
 

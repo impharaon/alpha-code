@@ -20,6 +20,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 
 use candidate::*;
@@ -481,6 +482,64 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
     choose_in(&mut run.rt, "customization/builtin/agent:explore:menu", Message::CustomizationBan);
     go(&mut run.rt, Surface::Conversation);
     offers(&mut run, "@explore", false);
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// The commands say what this application has them say, and then what the user wrote on the page: whatever is in the
+/// file of the user, and also when that cannot be read. What did not reach the engine is said.
+#[test]
+fn a_command_says_what_the_user_wrote_on_the_page_whatever_is_in_their_file() {
+    let machine = machine("chat-commands");
+    let layout = machine.world.root.compose().layout;
+    let (file, copy) = (layout.path(LayoutKey::Config), layout.path(LayoutKey::EngineConfig));
+    let mut run = Run::start(&machine);
+    run.begins();
+    let last = || machine.gateway.turns().last().unwrap().texts("user").join("\n");
+    run.asks("/init", "written");
+    assert!(last().contains("helps future coding-agent sessions in Code Puppy avoid mistakes"), "{}", last());
+
+    let rewrites = |run: &mut Run, command: &str, edit: Message, text: &str| {
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-skills");
+        choose_in(&mut run.rt, &format!("customization/builtin/command:{command}:menu"), edit);
+        empty(&mut run.rt, BUILTIN_TEXT_KEY);
+        fill(&mut run.rt, BUILTIN_TEXT_KEY, text);
+        press(&mut run.rt, BUILTIN_SAVE_KEY);
+        assert_eq!(page_says(&run.rt).as_deref(), Some(Message::CustomizationBuiltinSaved.key()));
+    };
+    let says = |run: &mut Run, text: &str| {
+        go(&mut run.rt, Surface::Conversation);
+        run.asks("/init", &format!("done: {text}"));
+        assert!(last().ends_with(&format!("\n{text}")), "{text}: {}", last());
+    };
+    write(file, br#"{ "commands": { "init": { "template": "From the file." } } }"#);
+    rewrites(&mut run, "init", Message::CustomizationRewrite, "Count the files.");
+    says(&mut run, "Count the files.");
+    write(file, br#"{ "commands": "#);
+    rewrites(&mut run, "init", Message::CustomizationRewriteAgain, "Count them twice.");
+    says(&mut run, "Count them twice.");
+
+    // The copy the engine reads cannot be written, and it goes on with the one there is.
+    let is_said = |rt: &Runtime<WindowShell>| node(rt, "customization/not-loaded").is_some();
+    let lets_write = |mode| std::fs::set_permissions(copy.parent().unwrap(), std::fs::Permissions::from_mode(mode));
+    lets_write(0o500).unwrap();
+    assert!(!is_said(&run.rt));
+    rewrites(&mut run, "init", Message::CustomizationRewriteAgain, "Count them all.");
+    run.wait("that it does not count yet", is_said);
+    lets_write(0o700).unwrap();
+    says(&mut run, "Count them all.");
+    go(&mut run.rt, Surface::Customization);
+    assert!(!is_said(&run.rt));
+
+    // A review is the work of an agent of its own, also with another text.
+    rewrites(&mut run, "review", Message::CustomizationRewrite, "Look at the difference.");
+    go(&mut run.rt, Surface::Conversation);
+    machine.gateway.says_next("nothing to report");
+    run.send("/review", SEND);
+    let told = "You are a subagent spawned by another session.\nLook at the difference.";
+    run.wait("the review", |_| machine.gateway.turns().iter().any(|turn| turn.texts("user").join("\n").contains(told)));
+    run.wait("its end", |rt| node(rt, STOP).is_none());
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }

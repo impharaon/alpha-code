@@ -318,6 +318,9 @@ pub struct RunRecord {
     /// An engine was asked to take it. One that nobody was asked for has neither a chat nor a time it took.
     #[serde(default)]
     pub was_sent: bool,
+    /// The project it worked in, which its task may have left since; `None` for the engine's own folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<CanonicalDirectory>,
     pub staged: StagedPromptRef,
     pub phase: RunPhase,
     pub started_at: UtcTimestamp,
@@ -797,6 +800,7 @@ impl AutomationService {
                 phase: RunPhase::Failed { reason },
                 waited_for_engine: false,
                 was_sent: false,
+                project: None,
                 started_at: at,
                 updated_at: at,
                 cloud_jobs: Vec::new(),
@@ -837,6 +841,7 @@ impl AutomationService {
             catch_up: slot.catch_up,
             waited_for_engine: waits,
             was_sent: false,
+            project: None,
             staged,
             phase: match (refused, waits) {
                 (true, _) => RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused },
@@ -892,13 +897,13 @@ impl AutomationService {
             resume: false,
         };
         let mut unattended = self.unattended();
-        unattended.push(UnattendedRun { staged: run.staged.clone(), workspace_directory });
+        unattended.push(UnattendedRun { staged: run.staged.clone(), workspace_directory: workspace_directory.clone() });
         let Some(engine) = ctx.unattended.confirm(&unattended) else {
             self.tell_unattended(ctx);
             return Err(DomainError::UnattendedUnconfirmed);
         };
         let now = ctx.clock.now_utc();
-        (run.started_at, run.updated_at, run.was_sent) = (now, now, true);
+        (run.started_at, run.updated_at, run.was_sent, run.project) = (now, now, true, workspace_directory);
         if let Err(error) = self.record(run, ctx) {
             self.tell_unattended(ctx);
             return Err(error);
@@ -1052,11 +1057,9 @@ impl AutomationService {
     /// The runs that were sent and have not ended, as the engine has to know them.
     pub fn unattended(&self) -> Vec<UnattendedRun> {
         let unfinished = self.document.runs.iter().filter(|run| run.phase.is_sent());
-        let of_task = |run: &RunRecord| UnattendedRun {
-            staged: run.staged.clone(),
-            workspace_directory: self.workspace_directory(&run.automation).cloned(),
-        };
-        unfinished.map(of_task).collect()
+        let known =
+            |run: &RunRecord| UnattendedRun { staged: run.staged.clone(), workspace_directory: run.project.clone() };
+        unfinished.map(known).collect()
     }
 
     fn tell_unattended(&self, ctx: &AutomationContext<'_>) {
@@ -1136,6 +1139,12 @@ impl AutomationService {
             RunPhase::Succeeded { report } => Ok(report),
             _ => Err(DomainError::NoReport),
         }
+    }
+
+    /// The run that ended with `report`.
+    pub fn run_of_report(&self, report: &PreviewResourceRef) -> Option<&RunRecord> {
+        let ended_with = |run: &&RunRecord| matches!(&run.phase, RunPhase::Succeeded { report: own } if own == report);
+        self.document.runs.iter().find(ended_with)
     }
 
     /// Writes an unsaved state again.

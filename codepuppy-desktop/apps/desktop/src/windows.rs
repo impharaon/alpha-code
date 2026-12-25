@@ -141,6 +141,11 @@ pub(crate) enum Opening {
     /// The folder the window starts in.
     Folder(CanonicalDirectory),
     Link(DeepLinkRoute),
+    /// The file at `path` of `folder`, which the window goes to work in.
+    File {
+        folder: CanonicalDirectory,
+        path: String,
+    },
 }
 
 /// What is shown of `typed` in a field for a key: a dot for each character.

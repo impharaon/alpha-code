@@ -188,8 +188,6 @@ pub(crate) struct AutomationWindow {
     selected: Option<AutomationId>,
     /// The run it was asked to show before the automations were read.
     awaited_run: Option<AutomationRunId>,
-    /// The file it opens as soon as it is in its folder.
-    awaited_file: Option<String>,
     filter: TaskFilter,
     new: Option<NewTask>,
     page: TaskPage,
@@ -205,7 +203,6 @@ impl WindowPart for AutomationWindow {
     fn take_back(&mut self, left: Self, _: bool) {
         self.selected = self.selected.take().or(left.selected);
         self.awaited_run = self.awaited_run.take().or(left.awaited_run);
-        self.awaited_file = self.awaited_file.take().or(left.awaited_file);
         if self.filter == TaskFilter::default() {
             self.filter = left.filter;
         }

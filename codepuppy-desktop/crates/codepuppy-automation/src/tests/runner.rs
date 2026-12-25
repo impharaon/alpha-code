@@ -907,11 +907,18 @@ fn a_run_works_in_the_project_its_task_was_made_in_and_the_engine_hears_where_be
     let staged: Vec<_> =
         harness.engine.stages.lock().unwrap().iter().map(|request| request.workspace_directory.clone()).collect();
     assert_eq!(staged, [Some(project.clone()), None]);
-    assert_eq!(harness.engine.projects(), [Some(project), None]);
+    assert_eq!(harness.engine.projects(), [Some(project.clone()), None]);
 
     let kept: serde_json::Value = serde_json::from_slice(&harness.storage.get().unwrap()).unwrap();
     let named: Vec<_> = kept["tasks"].as_array().unwrap().iter().map(|task| task.get("workspaceDirectory")).collect();
     assert_eq!(named, [None, Some(&serde_json::json!("/work/project-b"))]);
+
+    // The run goes on where it began, whatever project its task is given meanwhile.
+    let moved = TaskEdit { project: Some(CanonicalDirectory::new("/work/project-c").unwrap()), ..TaskEdit::default() };
+    service.update_task(&automation("auto_brief"), moved, &harness.ctx()).unwrap();
+    let service = AutomationService::load(&harness.storage).unwrap();
+    let at_work: Vec<_> = service.unattended().into_iter().map(|run| run.workspace_directory).collect();
+    assert_eq!(at_work, [Some(project), None]);
 }
 
 #[test]

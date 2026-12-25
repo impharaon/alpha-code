@@ -127,6 +127,7 @@ fn look(
             automation: task.automation.clone(),
             at,
             state: CloudJobState::Queued,
+            project: task.project.clone(),
             files: Vec::new(),
             missing: 0,
         };
@@ -136,24 +137,20 @@ fn look(
             Err(CloudError::Refused(CloudFailure::NotFound)) => CloudJobState::Failed,
             Err(_) => CloudJobState::Queued,
         };
-        runs.push(if state == CloudJobState::Completed {
-            save_files(desk, run, task.project.as_ref())
-        } else {
-            CloudRun { state, ..run }
-        });
+        runs.push(if state == CloudJobState::Completed { save_files(desk, run) } else { CloudRun { state, ..run } });
     }
     Ok(News { places: kept.iter().map(place_of).collect(), runs })
 }
 
 /// Saves the files `run` made in its project. Without an answer the run has not ended for this computer, so it
 /// is asked about again.
-fn save_files(desk: &CloudDesk, run: CloudRun, project: Option<&CanonicalDirectory>) -> CloudRun {
+fn save_files(desk: &CloudDesk, run: CloudRun) -> CloudRun {
     let listed = match desk.run(|jobs, plan, ctx| jobs.job_files(&run.job, plan, ctx)) {
         Ok(listed) => listed,
         Err(CloudError::Refused(_)) => Vec::new(),
         Err(_) => return CloudRun { state: CloudJobState::Running, ..run },
     };
-    let folder = project.and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
+    let folder = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
     let (mut files, mut missing) = (Vec::new(), 0);
     for (index, JobFile { name, artifact }) in listed.iter().enumerate() {
         let named = file_name(name).unwrap_or_else(|| artifact.id().to_owned());
@@ -545,15 +542,10 @@ impl HostCore {
         let service = self.automations().service();
         let known = service.and_then(|service| {
             let run = service.cloud_run(job)?;
-            Some((service.workspace_directory(&run.automation)?.clone(), run.files.first()?.clone()))
+            Some((run.project.clone()?, run.files.first()?.clone()))
         });
         let (project, file) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::NoReport))?;
-        if self.chat_folder(window) == Some(&project) {
-            self.show_project_file(window, file);
-            return Ok(());
-        }
-        self.on_automation_page(window, |part| part.awaited_file = Some(file));
-        self.go_to_folder(window, project, None);
+        self.show_file_of(window, project, file);
         Ok(())
     }
 }

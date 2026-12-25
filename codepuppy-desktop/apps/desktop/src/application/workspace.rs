@@ -914,8 +914,15 @@ impl HostCore {
         {
             let Some(next) = state.opening.front() else { return };
             let Some(directory) = next.folder().filter(|_| staged) else {
-                if let Some(Opening::Link(route)) = state.opening.pop_front() {
-                    self.land(window, &route);
+                match state.opening.pop_front() {
+                    Some(Opening::Link(route)) => {
+                        self.land(window, &route);
+                    }
+                    Some(Opening::File { folder, path }) => {
+                        let found = self.attach(&folder, window);
+                        self.file_folder_found(window, path, found);
+                    }
+                    Some(Opening::Folder(_)) | None => {}
                 }
                 continue;
             };
@@ -963,6 +970,7 @@ impl HostCore {
             (Some(Opening::Link(route)), Ok(folder)) => {
                 self.arrive(window, &route, Some(folder));
             }
+            (Some(Opening::File { path, .. }), found) => self.file_folder_found(window, path, found),
             // Nothing was waiting for the answer of a link any more, so the window says it.
             (Some(Opening::Link(_)), Err(error)) => {
                 self.windows.tell(window, error);
@@ -1944,7 +1952,7 @@ impl Opening {
     /// The folder that has to be looked up before this can be opened.
     pub(super) fn folder(&self) -> Option<CanonicalDirectory> {
         match self {
-            Self::Folder(directory) => Some(directory.clone()),
+            Self::Folder(directory) | Self::File { folder: directory, .. } => Some(directory.clone()),
             Self::Link(DeepLinkRoute::OpenChat { directory, .. }) => {
                 CanonicalDirectory::new(directory.as_deref()?).ok()
             }

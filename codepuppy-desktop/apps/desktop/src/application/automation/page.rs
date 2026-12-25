@@ -774,7 +774,7 @@ impl HostCore {
         let service = self.automations().service();
         let known = service.and_then(|service| {
             let record = service.run(run)?;
-            Some((record.staged.session_id.clone(), service.workspace_directory(&record.automation)?.clone()))
+            Some((record.staged.session_id.clone(), record.project.clone()?))
         });
         let (session, project) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownRun))?;
         self.go_to_folder(window, project, Some(session));
@@ -792,37 +792,21 @@ impl HostCore {
     }
 
     /// Has the windows that show automations drawn again when a run went on for another second or a row was
-    /// saved a while ago, and opens the file one was waiting for its folder with.
+    /// saved a while ago.
     pub(super) fn keep_automations_current(&mut self) {
         let (now, utc) = (self.kernel.clock.monotonic(), self.kernel.clock.now_utc());
         let counts = self.automations().has_unfinished().then(|| utc.epoch_millis() / 1000);
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let is_shown = state.shows(Surface::Automations);
-            let has_arrived = state.opening.is_empty() && !state.looking_up;
             let mut own = self.own::<AutomationScope>();
             let Some(part) = own.window(window) else { continue };
-            if has_arrived && let Some(file) = part.awaited_file.take() {
-                self.show_project_file(window, file);
-                continue;
-            }
             let rows = part.page.rows.len();
             part.page.rows.retain(|_, edit| !edit.is_over(now));
             let counted = std::mem::replace(&mut part.counted, counts);
             if is_shown && (counted != counts || part.page.rows.len() != rows) {
                 self.windows.redraw(window);
             }
-        }
-    }
-
-    /// Opens the file at `path` of the folder `window` is in.
-    pub(super) fn show_project_file(&mut self, window: WindowId, path: String) {
-        let chat = self.windows.get(&window).and_then(|state| state.chat.as_ref());
-        let Some(workspace_id) = chat.map(|chat| chat.workspace.clone()) else { return };
-        let resource = PreviewResourceRef::WorkspaceFile { workspace_id, relative_path: path };
-        match self.preview(codepuppy_preview::Command::Open { window, resource }) {
-            Ok(_) => self.switch_surface(window, Surface::Workspace),
-            Err(error) => self.windows.tell(window, error),
         }
     }
 }

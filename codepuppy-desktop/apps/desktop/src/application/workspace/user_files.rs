@@ -251,9 +251,16 @@ impl HostCore {
         self.follow_link_from(window, link, "")
     }
 
-    /// [`Self::follow_link`] in the file the preview of `window` shows.
+    /// [`Self::follow_link`] in what the preview of `window` shows: a file, or the report of a run, which names
+    /// files of the project the run worked in.
     pub(super) fn follow_link_of_file(&mut self, window: WindowId, link: &str) -> Result<(), HostError> {
         let shown = self.shown_resource(window);
+        let run = shown.as_ref().and_then(|shown| self.automations().service()?.run_of_report(shown));
+        if let Some(project) = run.map(|run| run.project.clone()) {
+            return self.go_to(window, link_target(link, project.as_ref(), ""), |core, path| {
+                project.map(|project| core.show_file_of(window, project, path)).ok_or(HostError::NoWorkspace)
+            });
+        }
         let folder = match &shown {
             Some(PreviewResourceRef::WorkspaceFile { relative_path, .. }) => relative_path.rsplit_once('/'),
             _ => None,
@@ -264,19 +271,54 @@ impl HostCore {
     /// Opens what a link names that is relative to `folder` of the open one.
     fn follow_link_from(&mut self, window: WindowId, link: &str, folder: &str) -> Result<(), HostError> {
         let chat = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.chat.clone();
-        match link_target(link, chat.as_ref().map(|chat| &chat.directory), folder) {
+        self.go_to(window, link_target(link, chat.as_ref().map(|chat| &chat.directory), folder), |core, path| {
+            let workspace = chat.ok_or(HostError::NoWorkspace)?.workspace;
+            core.switch_surface(window, Surface::Workspace);
+            core.show_file(window, workspace, path)
+        })
+    }
+
+    /// Goes where a link leads; `show` shows a file.
+    fn go_to(
+        &mut self,
+        window: WindowId,
+        target: LinkTarget,
+        show: impl FnOnce(&mut Self, String) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        match target {
             LinkTarget::Address(address) => self.windows.ask_system(window, SystemAsk::OpenLink(address)),
             LinkTarget::Place => {}
-            LinkTarget::File(path) => {
-                let workspace = chat.ok_or(HostError::NoWorkspace)?.workspace;
-                self.switch_surface(window, Surface::Workspace);
-                self.show_file(window, workspace, path)?;
-            }
+            LinkTarget::File(path) => show(self, path)?,
             LinkTarget::Outside => {
                 return Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceLinkOutside));
             }
         }
         Ok(())
+    }
+
+    /// Shows the file at `path` of `folder` in `window`, which goes to work there. When that folder is gone the
+    /// window says so and stays where it is.
+    pub(in crate::application) fn show_file_of(&mut self, window: WindowId, folder: CanonicalDirectory, path: String) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.opening.push_back(Opening::File { folder, path });
+        }
+        self.open_waiting(window);
+    }
+
+    /// The folder of the file at `path` that `window` opens was looked up.
+    pub(super) fn file_folder_found(&mut self, window: WindowId, path: String, found: FolderFound) {
+        let shown = found.and_then(|(workspace, directory)| {
+            // It keeps the chat it is in there.
+            if self.chat_folder(window) != Some(&directory) {
+                self.leave_started_chat(window, workspace.clone());
+                self.enter_chat(window, workspace.clone(), directory, None);
+            }
+            self.switch_surface(window, Surface::Workspace);
+            self.show_file(window, workspace, path)
+        });
+        if let Err(error) = shown {
+            self.windows.tell(window, error);
+        }
     }
 }
 

@@ -103,7 +103,7 @@ impl HostCore {
             }
             _ => match link {
                 Opening::Link(route) => self.land(window, &route),
-                Opening::Folder(_) => LinkOutcome::Refused(window),
+                Opening::Folder(_) | Opening::File { .. } => LinkOutcome::Refused(window),
             },
         }
     }

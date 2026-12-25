@@ -33,7 +33,10 @@ pub struct CloudRun {
     pub automation: AutomationId,
     pub at: UtcTimestamp,
     pub state: CloudJobState,
-    /// The files it made, as paths below the project of its task.
+    /// The project its files were saved in, which its task may have left since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<CanonicalDirectory>,
+    /// The files it made, as paths below that project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
     /// How many of its files could not be saved.

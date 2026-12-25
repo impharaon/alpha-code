@@ -11,6 +11,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -350,6 +352,55 @@ fn what_the_cloud_ran_is_on_the_page_once_with_its_files_in_the_project() {
     assert_eq!(ran(), known);
     assert_eq!((read_once, world.platform.count("GET /v1/cloud/artifacts/art_report/content")), (1, 1));
     world.nothing_left_this_computer();
+}
+
+/// The files of a run lie in the project it had then. A window in another folder goes there; once that folder is
+/// gone it says so and shows no file of its own folder in the place of it.
+#[test]
+fn a_file_the_cloud_made_is_opened_in_its_own_project_or_not_at_all() {
+    let world = World::new("cloud-ran-elsewhere");
+    let here = std::fs::canonicalize(&world.folder.path).unwrap();
+    let project = here.join("reports");
+    let below = ".codepuppy/runs/job_1/artifacts/report.md";
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(here.join(below).parent().unwrap()).unwrap();
+    std::fs::write(here.join(below), "# 这里").unwrap();
+    let (host, mut rt) = opened_on(&world);
+    let go_to = |rt: &mut Runtime<WindowShell>, folder: &std::path::Path| {
+        let link = format!("codepuppy://chat?directory={}", folder.to_str().unwrap().replace('/', "%2F"));
+        host_of(rt).ingest_deep_link(&link).unwrap();
+        until(rt, "the folder", |rt| is_in(rt, folder));
+        go(rt, Surface::Automations);
+    };
+    go_to(&mut rt, &project);
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+    }
+    pass(&world, &mut rt, 120_000);
+    go_to(&mut rt, &here);
+    let reads_file = |rt: &Runtime<WindowShell>| rail::reads(rt);
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "the file", |rt| reads_file(rt).is_some());
+    assert_eq!(reads_file(&rt).as_deref(), std::str::from_utf8(REPORT).ok());
+    assert!(is_in(&rt, &project));
+
+    go_to(&mut rt, &here);
+    std::fs::rename(&project, here.join("gone")).unwrap();
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "that it is gone", |rt| host_of(rt).job_error(id_of(rt)).is_some());
+    host.run_due_work();
+    settled(&mut rt);
+    refresh(&mut rt);
+    assert!(is_in(&rt, &here));
+    assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Automations, "{:?}", reads_file(&rt));
+}
+
+fn is_in(rt: &Runtime<WindowShell>, folder: &std::path::Path) -> bool {
+    host_of(rt).chat(id_of(rt)).is_some_and(|chat| std::path::Path::new(chat.directory.as_str()) == folder)
 }
 
 /// One that was ended elsewhere says so, and is made again when the user switches it on.

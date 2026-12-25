@@ -28,6 +28,7 @@ fn run(job: &str, millis: i64, state: CloudJobState) -> CloudRun {
         automation: automation("auto_1"),
         at: at(millis),
         state,
+        project: None,
         files: Vec::new(),
         missing: 0,
     }

@@ -617,7 +617,7 @@ export const IPC: Record<string, Binding> = {
       says: [
         'press(&mut run.rt, "customization/refresh");',
         'run.wait("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());',
-        'installed(machine) == ["package:dev-kit"]',
+        'installed(machine) == with_the_kit',
       ],
     },
     seen: ["customization/request", "CatalogSource"],
@@ -633,7 +633,7 @@ export const IPC: Record<string, Binding> = {
       says: [
         'fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());',
         'press(&mut run.rt, "customization/import-start");',
-        'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
+        'imported(machine).is_some_and(|id| offers(rt, "customization/installed-item", &id).is_some())',
       ],
     },
     seen: ["import_file", "IMPORT_KEY"],
@@ -1687,7 +1687,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       says: [
         '("call_install", "codepuppy_hub_install", install)',
         'press_only(&mut run.rt, "customization/request-confirm");',
-        'installed(machine) == ["package:dev-kit"]',
+        'installed(machine) == with_the_kit',
       ],
     },
     seen: ["customization/request"],
@@ -1767,7 +1767,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "a_connector_is_imported",
       says: [
         'let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });',
-        'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
+        'imported(machine).is_some_and(|id| offers(rt, "customization/installed-item", &id).is_some())',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },

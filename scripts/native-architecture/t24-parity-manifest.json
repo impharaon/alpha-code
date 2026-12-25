@@ -3888,8 +3888,8 @@
       "class": "previously-gapped",
       "proofSide": "engine-ts",
       "evidenceLevel": "②",
-      "closure": "没有关闭。候选包随带 Office 连接器，`office-mcp/tools.json` 里有它的工具清单，但原生上没有用例核对过工具在连接之前就已列出。",
-      "gap": "要在候选包的引擎上核对：Office 连接器还在启动时，它的工具已经可以选用。"
+      "closure": "候选包随带的连接器按 `office-mcp/tools.json` 列出工具，不用先启动。候选包用例 `the_connectors_of_the_application_run_once_they_are_used` 核对过：六个都可以选用时一个也没有运行，调用 Excel 只启动 Excel。",
+      "gap": "这条用例要有候选包才能运行，由 `verify-services.ts` 执行，本清单还没有引用它的记录。Office 连接器启动后列出的工具与清单不同时怎样处理，只有引擎侧用例。"
     },
     {
       "id": "mcp-generation-changed-call",

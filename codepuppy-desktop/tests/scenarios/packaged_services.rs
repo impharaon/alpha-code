@@ -446,6 +446,44 @@ def main():
 
 // ── the services of the application ─────────────────────────────────────────────────────────
 
+/// The connectors the application brings are offered with a folder, and none of them runs before it is used. The
+/// engine starts four at a time, so a connector of the user would wait for them and miss the prompt at hand.
+#[test]
+#[ignore = "needs a packaged application and the files it pins"]
+fn the_connectors_of_the_application_run_once_they_are_used() {
+    const NAMES: [&str; 6] = [
+        "codepuppy-word",
+        "codepuppy-excel",
+        "codepuppy-powerpoint",
+        "codepuppy-pdf",
+        "codepuppy-video",
+        "codepuppy-computer-use",
+    ];
+    let bench = Bench::new("first-use");
+    let programs = bench.machine.install.entry.parent().unwrap().to_owned();
+    let running = || {
+        let listed = String::from_utf8(done(Command::new("/bin/ps").args(["-axww", "-o", "command="]))).unwrap();
+        let is_one = |line: &str| {
+            let of = |service: &str| line.contains(programs.join(service).to_str().unwrap());
+            of("office-mcp/server.py") || of("video-mcp/server.js") || of("cua-mcp/server.js")
+        };
+        listed.lines().filter(|line| is_one(line)).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let mut run = Run::start(&bench.machine);
+    run.sends("hi", "hello");
+    for name in NAMES {
+        run.knows_the_tools_of(name);
+    }
+    assert_eq!(running(), Vec::<String>::new(), "nobody used one");
+    let book = bench.project().join("plan.xlsx");
+    let told = run.calls("codepuppy-excel", "read_xlsx", &json!({ "path": book }));
+    println!("excel: {told}");
+    let started = running();
+    assert!(started.len() == 1 && started[0].contains(" excel "), "{started:#?}");
+    run.quits();
+    assert_eq!(running(), Vec::<String>::new());
+}
+
 /// A document another program made is read, and a workbook is changed and read again.
 #[test]
 #[ignore = "needs a packaged application and the files it pins"]

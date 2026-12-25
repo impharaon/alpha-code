@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, MessageId, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, InstallScope, MessageId, PackageId, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, EngineStoragePaths, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::permissions::PermissionTier;
@@ -69,7 +69,7 @@ use feature_conversation::{
     elicitation_input,
 };
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
-use production::{CountingKeys, account_of};
+use production::{CountingKeys, account_of, poll_until};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sockets::*;
@@ -190,8 +190,19 @@ fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// The packages the application on `machine` brings along, which its first start installs. Only a packaged one has any.
+fn shipped(machine: &Machine) -> BTreeSet<String> {
+    let all = ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"];
+    all.into_iter().filter(|_| machine.source == "candidate").map(str::to_owned).collect()
+}
+
+/// The connector the user took over from another tool last, as the page lists it.
+fn imported(machine: &Machine) -> Option<String> {
+    installed(machine).into_iter().find(|id| id.starts_with("local:"))
+}
+
 /// The packages the ledger of `machine` has, by their ids.
-fn installed(machine: &Machine) -> Vec<String> {
+fn installed(machine: &Machine) -> BTreeSet<String> {
     let layout = machine.world.root.compose().layout;
     let ledger = PackagesDb::open_existing(&layout, Arc::new(PlatformWriteHardening)).unwrap();
     let packages = ledger.map(|ledger| ledger.installed_packages().unwrap()).unwrap_or_default();
@@ -606,27 +617,33 @@ fn what_is_planted_in_the_engine_allows_nothing(run: &mut Run) {
 }
 
 /// The model asks for an extension of the published catalog. The user lets it ask in the chat, agrees to
-/// the package on the page of the extensions, and the ledger has it.
+/// the package on the page of the extensions, and the ledger has it. Where the application brought it along, the
+/// user removed it before.
 fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "customization/refresh");
     run.wait("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
+    let machine = run.machine;
+    let kit = BTreeSet::from(["package:dev-kit".to_owned()]);
+    let (without, with_the_kit) = (&installed(machine) - &kit, &installed(machine) | &kit);
+    if installed(machine) == with_the_kit {
+        press(&mut run.rt, "customization/tab-packages");
+        choose(&mut run.rt, "customization/installed-item", "package:dev-kit");
+        press(&mut run.rt, "customization/detail-uninstall");
+        run.wait("the end of the package", |_| installed(machine) == without);
+    }
     go(&mut run.rt, Surface::Conversation);
-    assert_eq!(installed(run.machine), Vec::<String>::new());
 
     let install = json!({ "id": "package:dev-kit" });
     run.asks_for("install the kit", ("call_install", "codepuppy_hub_install", install), "answer to the install");
     let asked = run.card();
-    assert_eq!(installed(run.machine), Vec::<String>::new());
+    assert_eq!(installed(machine), without);
     press(&mut run.rt, &card("allow-once"));
     go(&mut run.rt, Surface::Customization);
     run.wait("the request", |rt| element(rt, "customization/request-confirm").is_some());
     assert_eq!(text_of(&run.rt, "customization/request-package").as_deref(), Some("package:dev-kit"));
     press_only(&mut run.rt, "customization/request-confirm");
-    let machine = run.machine;
-    run.wait("the package", |rt| {
-        element(rt, "customization/request").is_none() && installed(machine) == ["package:dev-kit"]
-    });
+    run.wait("the package", |rt| element(rt, "customization/request").is_none() && installed(machine) == with_the_kit);
     go(&mut run.rt, Surface::Conversation);
     // The engine goes on to ask how it went (`codepuppy.hub.request.request`). The application does not
     // know that question, so the model hears twenty seconds later that the install was submitted.
@@ -655,9 +672,11 @@ fn a_connector_is_imported(run: &mut Run, shared: &Shared, call: &str) {
     press(&mut run.rt, "customization/import-start");
     run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
     press(&mut run.rt, "customization/consent-allow");
-    run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());
-    let imported = installed(run.machine).into_iter().find(|id| id.starts_with("local:"));
-    trace("a connector of another tool", &json!({ "package": imported.expect("it is on record") }));
+    let machine = run.machine;
+    run.wait("the connector", |rt| {
+        imported(machine).is_some_and(|id| offers(rt, "customization/installed-item", &id).is_some())
+    });
+    trace("a connector of another tool", &json!({ "package": imported(machine).expect("it is on record") }));
     a_connector_asks_the_user(run, call);
     assert!(run.told().contains("the user said friday"), "it is the imported one that asked");
 }
@@ -670,6 +689,8 @@ fn a_connector_asks_the_user(run: &mut Run, call: &str) {
     }
     let (code, reply) = ("return await tools.calendar.ask_day({})", format!("answer to {call}"));
     run.asks_for("ask me for a day", (call, "execute", json!({ "code": code })), &reply);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some() || shows(rt, &reply));
+    assert!(!shows(&run.rt, &reply), "nobody was asked: {}", run.told());
     let asked = run.card();
     press(&mut run.rt, &card("allow-once"));
     run.wait("the question", |rt| element(rt, elicitation_input(0)).is_some());
@@ -684,7 +705,8 @@ fn a_connector_asks_the_user(run: &mut Run, call: &str) {
 fn on_the_page_of_the_connector(run: &mut Run, control: &str) {
     go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "customization/tab-connectors");
-    press(&mut run.rt, "customization/installed-item");
+    let connector = imported(run.machine).expect("it is on record");
+    choose(&mut run.rt, "customization/installed-item", &connector);
     press(&mut run.rt, control);
 }
 
@@ -866,8 +888,9 @@ fn a_stream_is_shown_and_stopped(run: &mut Run) {
     write(restored.path(LayoutKey::PackagesDb), &std::fs::read(&copy).unwrap());
     let ledger = PackagesDb::open_existing(&restored, Arc::new(PlatformWriteHardening)).unwrap().unwrap();
     let packages = ledger.installed_packages().unwrap();
-    let packages: Vec<_> = packages.iter().map(|package| package.key.id.as_str().to_owned()).collect();
-    let all = if run.machine.source == "candidate" { 3 } else { 2 };
+    let packages: BTreeSet<_> = packages.iter().map(|package| package.key.id.as_str().to_owned()).collect();
+    // Those the application brought along, the kit among them, and the two connectors of other tools.
+    let all = if run.machine.source == "candidate" { 7 } else { 2 };
     assert_eq!((packages.len(), packages), (all, installed(run.machine)), "the copy has what is installed");
 
     press_only(&mut run.rt, "conversation/stop");
@@ -973,7 +996,14 @@ fn the_application_ends(run: Run) {
 fn the_first_start(machine: &Machine, shared: &Shared) {
     let (host, activator) = machine.start();
     the_first_frame_needs_nothing(machine, &host, &activator);
-    assert_eq!(host.back_up_ledger().unwrap(), None, "there is no ledger to back up yet");
+    // Another reader has to keep off the ledger while it is made.
+    let is_there = |host: &DesktopHost, id: &str| {
+        host.package_state(&PackageId::new(id).unwrap(), &InstallScope::Global).is_some()
+    };
+    poll_until(&host, "the packages it came with", |host| shipped(machine).iter().all(|id| is_there(host, id)));
+    assert_eq!(installed(machine), shipped(machine));
+    let copy = host.back_up_ledger().unwrap();
+    assert_eq!(copy.is_some(), !shipped(machine).is_empty(), "there is a ledger as soon as it has something");
     let rt = window(&host, Surface::Settings);
     let mut run = Run { machine, host, activator, rt };
     a_larger_font(&mut run);
@@ -1130,7 +1160,7 @@ fn a_connector_is_there_for_the_first_prompt_of_a_start(machine: &Machine) {
     a_connector_asks_the_user(&mut run, "call_first");
 
     on_the_page_of_the_connector(&mut run, "customization/detail-uninstall");
-    run.wait("the end of the connector", |rt| element(rt, "customization/installed-item").is_none());
+    run.wait("the end of the connector", |_| imported(machine).is_none());
     go(&mut run.rt, Surface::Conversation);
     run.machine.gateway.says_next("answer without it");
     run.send("and now?");

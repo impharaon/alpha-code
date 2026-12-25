@@ -16,6 +16,8 @@ const DOCK: &str = "conversation/elicitation-dock";
 pub const ELICITATION_SUBMIT: &str = "conversation/elicitation-submit";
 /// The button that takes the question back unanswered.
 pub const ELICITATION_CANCEL: &str = "conversation/elicitation-cancel";
+/// Says which subagent asks.
+pub const ELICITATION_SOURCE: &str = "conversation/elicitation-source";
 /// Says that nobody answered in time.
 pub const ELICITATION_TIMED_OUT: &str = "conversation/elicitation-timed-out";
 /// Says that the engine did not take the answer.
@@ -123,6 +125,8 @@ pub struct ElicitationFieldView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElicitationView {
     pub title: String,
+    /// Which subagent asks; `None` for the chat itself and for whoever works for no chat.
+    pub source: Option<String>,
     pub fields: Vec<ElicitationFieldView>,
     /// Whether what is filled in can be sent.
     pub complete: bool,
@@ -182,6 +186,7 @@ fn field_nodes(field: &ElicitationFieldView, open: bool) -> Vec<Node> {
 
 pub(crate) fn node(asked: &ElicitationView) -> Node {
     let mut children = vec![Node::Text { key: TITLE, text: asked.title.clone() }];
+    children.extend(asked.source.iter().map(|source| Node::Text { key: ELICITATION_SOURCE, text: source.clone() }));
     if asked.status == ElicitationStatus::TimedOut {
         children.push(Node::Notice { key: ELICITATION_TIMED_OUT, message: Message::ElicitationTimedOut.key() });
         return Node::Column { key: CARD, children };

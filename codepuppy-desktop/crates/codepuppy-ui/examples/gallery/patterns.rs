@@ -492,6 +492,7 @@ pub fn plain(chosen: usize, is_on: bool) -> Vec<Node> {
         Node::ApprovalBanner {
             key: "gallery/plain-approval",
             title: "运行命令：cargo test".to_owned(),
+            source: None,
             scope_detail: "在当前工作区内执行".to_owned(),
             risk: RiskClassification::Mid,
             allow_once_cmd: "approval.allow-once",

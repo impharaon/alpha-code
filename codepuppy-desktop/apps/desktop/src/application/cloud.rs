@@ -1370,7 +1370,16 @@ impl HostCore {
             Locale::EnUs => format!("Upload {name} to the cloud to make its transcript? It counts as account usage."),
         };
         let scope_detail = attachment_path(url).map_or_else(|| url.to_owned(), |path| path.display().to_string());
-        Some((key, InlineApprovalView { title, scope_detail, risk: RiskClassification::Mid, allow_always: false }))
+        Some((
+            key,
+            InlineApprovalView {
+                title,
+                source: None,
+                scope_detail,
+                risk: RiskClassification::Mid,
+                allow_always: false,
+            },
+        ))
     }
 
     /// The user answered [`Self::upload_card`]. Agreeing covers this file and nothing else, for the

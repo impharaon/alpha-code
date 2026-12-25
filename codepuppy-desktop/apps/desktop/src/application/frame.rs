@@ -191,13 +191,12 @@ impl DesktopHost {
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
-        let approval = core
-            .windows
-            .get(&window)
-            .and_then(|state| core.approvals.view().shown_in(state))
-            .map(PendingApproval::presented);
+        let approval =
+            core.windows.get(&window).and_then(|state| core.shown_approval(state)).map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
         let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
+        let session = core.chat_session(window);
+        let helpers = session.map(|chat| conversation_binding::helpers(core.conversation.snapshot(), &chat));
         let offers = core.open_offers(window).map(|open| open.lines());
         let draft = core.draft_key(window);
         let (Some(state), Some(places)) = (core.windows.get_mut(&window), places) else {
@@ -223,6 +222,7 @@ impl DesktopHost {
             approval,
             elicitation,
             chats,
+            helpers: helpers.unwrap_or_default(),
             draft,
             sidebar: places.sidebar,
             problems: places.problems,

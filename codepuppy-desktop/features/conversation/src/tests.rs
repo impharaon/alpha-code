@@ -5,6 +5,7 @@ use codepuppy_contracts::entities::{
     ArtifactId, CloudJobId, InboxItemId, PartId, PreviewResourceRef, RiskClassification,
 };
 use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_ui::components::fold_key;
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
 use codepuppy_ui::{
     DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ThemeChoice, UiIntent, action_list_key, approval_part_key,
@@ -100,6 +101,7 @@ fn busy_with_approval() -> ViewProps {
         ],
         approval: Some(InlineApprovalView {
             title: String::from("运行 rm -rf build/"),
+            source: None,
             scope_detail: String::from("在 /Users/a/project 中"),
             risk: RiskClassification::High,
             allow_always: true,
@@ -643,6 +645,7 @@ fn question() -> ElicitationView {
     fields[1].help = Some(String::from("留空用最新版"));
     ElicitationView {
         title: String::from("部署到哪里？"),
+        source: None,
         fields,
         complete: true,
         status: ElicitationStatus::Open { refused: false },
@@ -709,6 +712,54 @@ fn a_question_is_filled_in_and_answered_while_the_chat_stays_usable() {
     assert!(matches!(view(&settling).find(elicitation_input(2)), Some(Node::TextInput { editable: false, .. })));
     let rt = runtime(&late, Locale::ZhCn);
     assert!(shown(&rt, "提问已超时") && rt.find(ELICITATION_SUBMIT).is_none());
+}
+
+/// The turn is over and two subagents go on. The page says so and a stop ends them, once; each can be opened, and
+/// what one of them asks says whose it is.
+#[test]
+fn subagents_at_work_are_named_opened_and_stopped() {
+    let session = |id: &str| SessionId::new(id).unwrap();
+    let helper =
+        |id: &str, title: &str, is_stopping| HelperView { session: session(id), title: title.to_owned(), is_stopping };
+    let mut asked = busy_with_approval();
+    asked.approval.as_mut().unwrap().source = Some(String::from("子会话 · 核对数字"));
+    let props = ViewProps {
+        execution: ExecutionView::Idle,
+        elicitation: Some(ElicitationView { source: Some(String::from("子会话")), ..question() }),
+        helpers: vec![helper("ses_a", "核对数字", false), helper("ses_b", "", true)],
+        ..asked
+    };
+    let tree = view(&props);
+    assert_eq!(tree.validate(), Ok(()));
+    let mut rt = runtime(&props, Locale::ZhCn);
+    let line = |rt: &Runtime<Window>, id| element(rt, &fold_key(&helper_key(&session(id)))).label.unwrap();
+    assert_eq!((line(&rt, "ses_a").as_str(), line(&rt, "ses_b").trim()), ("子会话 核对数字", "子会话"));
+    assert_eq!(element(&rt, "conversation/approval:source").label.as_deref(), Some("子会话 · 核对数字"));
+    assert!(matches!(tree.find(ELICITATION_SOURCE), Some(Node::Text { text, .. }) if text == "子会话"));
+    assert!(tree.find("conversation/streaming").is_none(), "nobody answers now");
+
+    assert_eq!(press(&mut rt, &fold_key(&helper_key(&session("ses_b")))), None);
+    let opens = press(&mut rt, &format!("{}:open", helper_key(&session("ses_b")))).unwrap();
+    assert_eq!(intent_action(&props, opens), Some(FeatureAction::OpenChat(session("ses_b"))));
+
+    let stop = UiIntent::Command("conversation.stop");
+    let enabled = |props: &ViewProps| match view(props).find(STOP) {
+        Some(Node::Button { enabled, .. }) => Some(*enabled),
+        _ => None,
+    };
+    assert_eq!((enabled(&props), intent_action(&props, stop)), (Some(true), Some(FeatureAction::Stop)));
+    let stopped = ViewProps { helpers: vec![helper("ses_b", "", true)], ..props };
+    assert_eq!((enabled(&stopped), intent_action(&stopped, stop)), (Some(false), None));
+    let alone = ViewProps { helpers: Vec::new(), ..stopped };
+    assert_eq!((enabled(&alone), view(&alone).find(TO_PARENT)), (None, None));
+
+    // In the chat of a subagent there is a way back.
+    let parent = Some(ParentView { session: session("ses_1"), title: String::from("月度核对") });
+    let of_a_helper = ViewProps { parent, ..alone };
+    let mut rt = runtime(&of_a_helper, Locale::ZhCn);
+    assert!(shown(&rt, "月度核对"));
+    let back = press(&mut rt, TO_PARENT).unwrap();
+    assert_eq!(intent_action(&of_a_helper, back), Some(FeatureAction::OpenChat(session("ses_1"))));
 }
 
 /// The lines of the open list count through its groups, and one that cannot be picked is not.

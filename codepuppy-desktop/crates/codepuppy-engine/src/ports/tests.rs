@@ -571,6 +571,26 @@ fn interrupt() -> EngineControl {
     EngineControl::Interrupt { session: SessionId::new("ses_1").unwrap(), turn: None }
 }
 
+/// Asks which subagents work for `ses_1`.
+const HELPERS: &str = "GET /api/experimental/job?sessionID=ses_1&status=running&descendants=true&kind=subagent";
+
+/// Asks what runs.
+const ACTIVE: &str = "GET /api/session/active";
+
+/// An engine without a subagent at work, which answers everything else with `reply`.
+fn alone(reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> LoopbackServer {
+    LoopbackServer::start(move |request| match request.line().as_str() {
+        HELPERS => ok(json!([])),
+        ACTIVE => ok(json!({})),
+        _ => reply(request),
+    })
+}
+
+/// What `server` was asked to do.
+fn writes(server: &LoopbackServer) -> Vec<String> {
+    server.lines().into_iter().filter(|line| !line.starts_with("GET ")).collect()
+}
+
 #[test]
 fn controls_reach_their_routes_and_report_what_became_of_them() {
     let session = SessionId::new("ses_1").unwrap();
@@ -580,7 +600,7 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
     let cancel = EngineControl::CancelQueued { session: session.clone(), item };
     let rename = EngineControl::Rename { session: session.clone(), name: String::from("周报") };
     let delete = EngineControl::Delete { session };
-    let server = LoopbackServer::start(|_| no_content());
+    let server = alone(|_| no_content());
     let engine = external(&server);
     for control in [&interrupt(), &steer, &cancel, &rename, &delete] {
         assert_eq!(engine.control(control), Ok(()));
@@ -589,19 +609,21 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
         server.lines(),
         [
             "POST /api/session/ses_1/interrupt",
+            HELPERS,
+            ACTIVE,
             "PATCH /api/session/ses_1/inbox/msg_1",
             "DELETE /api/session/ses_1/inbox/msg_1",
             "PATCH /api/session/ses_1",
             "DELETE /api/session/ses_1",
         ]
     );
-    assert_eq!(server.requests()[1].json(), json!({ "delivery": "steer" }));
-    assert_eq!(server.requests()[3].json(), json!({ "title": "周报" }));
+    assert_eq!(server.requests()[3].json(), json!({ "delivery": "steer" }));
+    assert_eq!(server.requests()[5].json(), json!({ "title": "周报" }));
 
     let outcome = |control: &EngineControl, reply: fn() -> Reply| {
         let server = LoopbackServer::start(move |_| reply());
         let result = external(&server).control(control);
-        assert_eq!(server.lines().len(), 1, "sent once");
+        assert_eq!(writes(&server).len(), 1, "sent once");
         result
     };
     let conflict = || error(409, "ConflictError");
@@ -625,18 +647,22 @@ fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
     let (stage, interrupt) = ("POST /api/session/ses_1/revert/stage", "POST /api/session/ses_1/interrupt");
     let staged = || ok(json!({ "messageID": "msg_1", "files": [] }));
 
-    let server = LoopbackServer::start(move |request| match request.line().as_str() {
+    let server = alone(move |request| match request.line().as_str() {
         "DELETE /api/session/ses_1/revert" => no_content(),
         _ => staged(),
     });
     let engine = external(&server);
     assert_eq!((engine.control(&revert), engine.control(&unrevert)), (Ok(()), Ok(())));
-    assert_eq!(server.lines(), [stage, "DELETE /api/session/ses_1/revert"], "one that rests is not stopped");
-    assert_eq!(server.requests()[0].json(), json!({ "messageID": "msg_1" }));
+    assert_eq!(
+        server.lines(),
+        [HELPERS, ACTIVE, stage, "DELETE /api/session/ses_1/revert"],
+        "one that rests is not stopped"
+    );
+    assert_eq!(server.requests()[2].json(), json!({ "messageID": "msg_1" }));
 
     // It works, and goes on for a while after it was told to stop.
     let busy = Mutex::new(3);
-    let server = LoopbackServer::start(move |request| {
+    let server = alone(move |request| {
         let mut busy = busy.lock().unwrap();
         match request.line().as_str() {
             line if line.ends_with("/interrupt") => no_content(),
@@ -648,14 +674,94 @@ fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
         }
     });
     assert_eq!(external(&server).control(&revert), Ok(()));
-    assert_eq!(server.lines(), [stage, interrupt, stage, stage, stage], "stopped once");
+    assert_eq!(server.lines(), [HELPERS, ACTIVE, stage, interrupt, stage, stage, stage], "stopped once");
 
     let outcome = |reply: fn() -> Reply| {
-        let server = LoopbackServer::start(move |_| reply());
-        (external(&server).control(&revert), server.lines().len())
+        let server = alone(move |_| reply());
+        (external(&server).control(&revert), writes(&server).len())
     };
     assert_eq!(outcome(|| error(404, "MessageNotFoundError")), (Err(ControlFailure::Refused), 1));
     assert_eq!(outcome(|| Reply::Drop), (Err(ControlFailure::Unconfirmed), 1), "asked once");
+}
+
+/// An engine in which `ses_1` has the subagent `ses_a`, and that has `ses_b` and `ses_c`: they are jobs, except the
+/// last one, which its own subagent woke. The turn of `ses_1` sends out `ses_late` before it ends. A stop of
+/// `refused` is answered with an error.
+fn with_subagents(refused: &'static str) -> LoopbackServer {
+    let works_for = |helper: &str| match helper {
+        "ses_1" => None,
+        "ses_b" | "ses_c" => Some("ses_a"),
+        _ => Some("ses_1"),
+    };
+    let at_work = Mutex::new((BTreeSet::from(["ses_a", "ses_b", "ses_c", "ses_other"]), Some("ses_late")));
+    LoopbackServer::start(move |request| {
+        let (now, next) = &mut *at_work.lock().unwrap();
+        let line = request.line();
+        match line.as_str() {
+            HELPERS => {
+                let jobs = now.iter().filter(|id| !["ses_c", "ses_other"].contains(id));
+                ok(jobs.map(|id| json!({ "id": id, "kind": "subagent", "status": "running" })).collect())
+            }
+            ACTIVE => ok(now.iter().map(|id| ((*id).to_owned(), json!({ "type": "running" }))).collect()),
+            // It works for somebody else.
+            "GET /api/session/ses_other" => ok(json!({ "id": "ses_other", "parentID": "ses_2" })),
+            "GET /api/session/ses_2" => ok(json!({ "id": "ses_2" })),
+            line if line.ends_with("/revert/stage") => ok(json!({ "messageID": "msg_1", "files": [] })),
+            line if line.starts_with("GET /api/session/") => {
+                let id = line.rsplit('/').next().unwrap();
+                ok(json!({ "id": id, "parentID": works_for(id) }))
+            }
+            line => {
+                if !refused.is_empty() && line.contains(refused) {
+                    return error(500, "UnknownError");
+                }
+                if line == stopped("ses_1") {
+                    now.extend(next.take());
+                }
+                now.retain(|helper| line != ended(helper) && line != stopped(helper));
+                no_content()
+            }
+        }
+    })
+}
+
+/// The end of the job of the subagent `helper`.
+fn ended(helper: &str) -> String {
+    format!("POST /api/experimental/job/{helper}/cancel?quiet=true")
+}
+
+fn stopped(session: &str) -> String {
+    format!("POST /api/session/{session}/interrupt")
+}
+
+/// A subagent goes on after the turn that sent it out, and its end wakes whoever it worked for. So whoever works for
+/// a subagent ends before it, and the chat is stopped again after each of its own.
+#[test]
+fn a_stop_ends_the_subagents_too_and_leaves_nobody_awake() {
+    let server = with_subagents("");
+    assert_eq!(external(&server).control(&interrupt()), Ok(()));
+    let chat = stopped("ses_1");
+    let below = [ended("ses_b"), stopped("ses_c")];
+    let [a, late] = ["ses_a", "ses_late"].map(|helper| [ended(helper), chat.clone()]);
+    let own = std::slice::from_ref(&chat);
+    let all = [own, &below, &a, &late, own].concat();
+    assert_eq!(writes(&server), all);
+
+    // One that goes on is said.
+    let server = with_subagents("ses_b");
+    assert_eq!(external(&server).control(&interrupt()), Err(ControlFailure::Unconfirmed));
+    assert_eq!(writes(&server), [chat.clone(), ended("ses_b")]);
+
+    // What is taken back is nothing a subagent goes on with.
+    let session = SessionId::new("ses_1").unwrap();
+    let revert = EngineControl::Revert { session, message: MessageId::new("msg_1").unwrap() };
+    let server = with_subagents("");
+    assert_eq!(external(&server).control(&revert), Ok(()));
+    let all = [&below[..], &a, &late, &[chat, String::from("POST /api/session/ses_1/revert/stage")]].concat();
+    assert_eq!(writes(&server), all);
+    let server = with_subagents("ses_a");
+    assert_eq!(external(&server).control(&revert), Err(ControlFailure::Unconfirmed));
+    assert_eq!(writes(&server), [&below[..], &[ended("ses_a")]].concat(), "nothing is taken back");
 }
 
 #[test]
@@ -1051,6 +1157,8 @@ fn holding(
             let active = if runs.session { json!({ "ses_1": { "type": "running" } }) } else { json!({}) };
             Reply::Json(200, json!({ "data": active }))
         }
+        // None of them is a subagent.
+        "/api/experimental/job" if request.line() == HELPERS => ok(json!([])),
         "/api/experimental/job" => {
             assert_eq!(request.target, "/api/experimental/job?sessionID=ses_1&status=running&descendants=true");
             // `Job.Shell` of `packages/schema/src/job.ts`.
@@ -1401,7 +1509,7 @@ fn a_command_is_waited_for_until_it_is_done_or_stopped() {
     });
     assert_eq!(external(&slow).call(&submission(), &call), PromptAdmission::Admitted);
 
-    let endless = LoopbackServer::start(|request| match request.line().as_str() {
+    let endless = alone(|request| match request.line().as_str() {
         "POST /api/session/ses_1/command" => Reply::Hang,
         "POST /api/session/ses_1/interrupt" => Reply::Json(200, json!({ "interrupted": false })),
         _ => folder(request),

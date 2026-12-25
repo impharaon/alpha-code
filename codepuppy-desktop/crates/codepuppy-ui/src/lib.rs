@@ -329,6 +329,8 @@ pub enum Node {
     ApprovalBanner {
         key: &'static str,
         title: String,
+        /// Whose request it is, where that is not plain from where the card stands.
+        source: Option<String>,
         scope_detail: String,
         risk: RiskClassification,
         allow_once_cmd: &'static str,

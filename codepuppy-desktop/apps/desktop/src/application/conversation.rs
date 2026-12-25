@@ -324,7 +324,10 @@ impl ConversationScope {
             | EngineControl::Unrevert { session },
         ) = (result, &control)
         {
-            effects.raise(EngineEffect::ReadAgain(session.clone()));
+            let helpers = self.session.snapshot().helpers_at_work(session).map(|helper| &helper.session);
+            for session in helpers.chain([session]) {
+                effects.raise(EngineEffect::ReadAgain(session.clone()));
+            }
         }
         let told = match (&control, result) {
             // The attachment itself says that it has no transcript; it can be sent all the same.
@@ -581,6 +584,12 @@ impl HostCore {
         self.conversation.session.apply(codepuppy_session::Command::ChatRenamed { session, name }).ok();
     }
 
+    /// The engine has a session that works for another one: what it does and asks for is that one's.
+    pub(super) fn helper_found(&mut self, helper: codepuppy_session::Helper) {
+        self.kernel.redraw();
+        self.conversation.session.apply(codepuppy_session::Command::HelperFound(helper)).ok();
+    }
+
     /// The engine does not have the chat `session` any more, or the user put it away. A window that shows it
     /// begins a new one, and what was typed in it goes when it is deleted.
     pub(super) fn chat_gone(&mut self, session: SessionId, is_deleted: bool) {
@@ -658,6 +667,8 @@ impl HostCore {
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
             self.follow_turn(&session, turn);
+            // The chat a subagent works for shows that it is at work.
+            self.windows.redraw_chat(self.conversation.snapshot().chat_of(&session));
             // It went on just now, which decides where it stands among the others.
             self.server.chats_changed();
             if matches!(turn, TurnChange::Ended(_)) {
@@ -705,6 +716,7 @@ impl HostCore {
             }
             _ => {}
         }
+        self.windows.redraw_chat(self.conversation.snapshot().chat_of(&session));
         self.usage_due(&session);
         self.drain_session_effects(None).ok();
         Ok(report)
@@ -970,10 +982,12 @@ impl HostCore {
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let approval = self.approvals.view().shown_in(state);
+        let approval = self.shown_approval(state);
         let snapshot = self.conversation.snapshot();
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit);
+        let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
+        conversation_binding::show_helpers(&mut props, snapshot, approval, &catalog);
         match self.waiting_send(window) {
             Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
@@ -1025,10 +1039,10 @@ impl HostCore {
     pub(super) fn has_to_stop(&self, window: WindowId) -> bool {
         let is_shown = |state: &WindowState| state.summary.surface == Surface::Conversation;
         let session = self.chat_session(window);
-        let timeline = session.and_then(|session| self.conversation.snapshot().timeline(&session));
+        let runs = session.is_some_and(|session| self.conversation.snapshot().can_be_stopped(&session));
         self.windows.get(&window).is_some_and(is_shown)
             && (self.waiting_send(window).is_some()
-                || timeline.is_some_and(SessionTimeline::is_running)
+                || runs
                 || self.call_of(window).is_some_and(|call| !call.is_stopped))
     }
 
@@ -1217,8 +1231,9 @@ impl DesktopHost {
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let mut props = core.conversation_props(window, state);
             if state.presented.is_some() {
-                // The press was made on the list as it was drawn.
+                // The press was made on the lists as they were drawn.
                 props.chats = state.pressed(|drawn| drawn.chats.as_ref()).cloned();
+                props.helpers = state.pressed(|drawn| Some(&drawn.helpers)).cloned().unwrap_or_default();
             }
             let scroll = feature_conversation::scroll_intent(&props, intent);
             (scroll, feature_conversation::intent_action(&props, intent))
@@ -1266,9 +1281,7 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window);
                 let is_taken_back = core.take_back_sends(|of| Some(of) == key.as_ref());
-                let running = |session: &SessionId| {
-                    core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running)
-                };
+                let running = |session: &SessionId| core.conversation.snapshot().can_be_stopped(session);
                 let session = core.chat_session(window);
                 let is_running = session.as_ref().is_some_and(running);
                 if core.call_of(window).is_some() {
@@ -1397,9 +1410,7 @@ impl DesktopHost {
     fn edit_message(&self, window: WindowId, message: &MessageId) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
-        let is_running =
-            |session| core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running);
-        let stops = key.session.as_ref().is_some_and(is_running);
+        let stops = key.session.as_ref().is_some_and(|chat| core.conversation.snapshot().can_be_stopped(chat));
         let Some(control) = core.conversation.session.edit_message(&key, message) else { return Ok(()) };
         // What a command would still say has no place after a message that is taken back. Where it cannot be stopped
         // the edit is refused for the same reason.

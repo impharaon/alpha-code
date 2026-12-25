@@ -7,24 +7,24 @@ use std::path::Path;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, PartId, SessionId, ToolOrigin};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind};
+use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind, ElicitationOwner};
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::classify_risk;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{AGENTS_COMMAND, Offer, OfferGroup, OfferSection};
 use codepuppy_session::record::{ChatFigures, ContextGroups, ContextSource, ContextUsage, SourceKind};
-use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent, TimelineRow};
+use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent, SessionTimeline, TimelineRow};
 use codepuppy_session::tool_display::{ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance};
 use codepuppy_session::{
-    AttachmentRef, DraftKey, Elicitation, ElicitationState, ScrollAnchor, Snapshot as SessionSnapshot,
+    AttachmentRef, DraftKey, Elicitation, ElicitationState, Helper, ScrollAnchor, Snapshot as SessionSnapshot,
     TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::{I18nCatalog, Message};
 use feature_conversation::{
     AttachmentChipView, ChatView, CheckpointView, ChipStatus, ContextDetailView, ContextView, ElicitationControl,
-    ElicitationFieldView, ElicitationStatus, ElicitationView, ExecutionView, InlineApprovalView, OfferGroupView,
-    OfferLineView, OffersView, ProvenanceView, QueuedPromptView, SubmissionState, TimelineAnchor, TimelineItemView,
-    TimelineScroll, ToolCardView, ToolStatusView, ViewProps,
+    ElicitationFieldView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
+    OfferGroupView, OfferLineView, OffersView, ParentView, ProvenanceView, QueuedPromptView, SubmissionState,
+    TimelineAnchor, TimelineItemView, TimelineScroll, ToolCardView, ToolStatusView, ViewProps,
 };
 
 use crate::application::approval_desk::PendingApproval;
@@ -315,6 +315,7 @@ fn elicitation(asked: &Elicitation) -> ElicitationView {
     });
     ElicitationView {
         title: asked.prompt.title.clone(),
+        source: None,
         fields: fields.collect(),
         complete: asked.answer().is_some(),
         status: match asked.state {
@@ -404,11 +405,59 @@ pub fn props(
             .workspace_directory
             .as_ref()
             .map_or_else(String::new, |directory| directory.as_str().to_owned()),
+        source: None,
         risk: classify_risk(&pending.facts),
         // "Always" is offered only where it can be remembered without widening it.
         allow_always: can_remember(&pending.facts),
     });
     props
+}
+
+/// What the subagent `helper` is called: that it is one, and what it was sent out to do.
+fn helper_name(helper: &Helper, catalog: &I18nCatalog) -> String {
+    let kind = catalog.text(Message::SubSession);
+    match helper.title.as_deref().map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("{kind} · {title}"),
+        None => kind.to_owned(),
+    }
+}
+
+/// The subagents at work for the chat of `props`, and on the card of what one of them asks for whose it is.
+/// `approval` is the request the page shows.
+pub fn show_helpers(
+    props: &mut ViewProps,
+    session: &SessionSnapshot,
+    approval: Option<&PendingApproval>,
+    catalog: &I18nCatalog,
+) {
+    let Some(chat) = props.session.clone() else { return };
+    let source = |asked: &SessionId| {
+        let helper = session.helper(asked).filter(|_| *asked != chat);
+        helper.map(|helper| helper_name(helper, catalog))
+    };
+    if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval) {
+        card.source = source(&asked.session);
+    }
+    if let (Some(card), Some(asked)) = (props.elicitation.as_mut(), session.elicitation_in(Some(&chat)))
+        && let ElicitationOwner::Session(asked) = &asked.prompt.owner
+    {
+        card.source = source(asked);
+    }
+    props.helpers = helpers(session, &chat);
+    props.parent = session.helper(&chat).map(|helper| ParentView {
+        session: helper.works_for.clone(),
+        title: session.chat_name(&helper.works_for).unwrap_or_default(),
+    });
+}
+
+/// The subagents at work for `chat`.
+pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
+    let view = |helper: &Helper| HelperView {
+        session: helper.session.clone(),
+        title: helper.title.clone().unwrap_or_default(),
+        is_stopping: !session.timeline(&helper.session).is_some_and(SessionTimeline::is_running),
+    };
+    session.helpers_at_work(chat).map(view).collect()
 }
 
 /// How full the context is, and with what while that `is_open`. `own_rule` names the rules that are this

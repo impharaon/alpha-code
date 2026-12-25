@@ -12,6 +12,7 @@
 
 mod comments;
 mod elicitation;
+mod helpers;
 
 use std::ops::Range;
 
@@ -25,10 +26,11 @@ use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node
 
 pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
-    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
-    ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
+    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SOURCE, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT,
+    ElicitationControl, ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
     elicitation_options, elicitation_page,
 };
+pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
 
 /// Rows of the timeline mounted at once.
 pub const VIEWPORT_ROWS: usize = 24;
@@ -333,6 +335,8 @@ pub struct CheckpointView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineApprovalView {
     pub title: String,
+    /// Which subagent asks; `None` for the chat itself.
+    pub source: Option<String>,
     pub scope_detail: String,
     pub risk: RiskClassification,
     pub allow_always: bool,
@@ -445,6 +449,10 @@ pub struct ViewProps {
     pub chat_query: String,
     /// The question that waits for the user, or waited too long.
     pub elicitation: Option<ElicitationView>,
+    /// The subagents at work for this chat, also after the turn that sent them out.
+    pub helpers: Vec<HelperView>,
+    /// Whom this chat works for, when it is a subagent's.
+    pub parent: Option<ParentView>,
 }
 
 impl ViewProps {
@@ -476,6 +484,8 @@ impl ViewProps {
             chats_loading: false,
             chat_query: String::new(),
             elicitation: None,
+            helpers: Vec::new(),
+            parent: None,
         }
     }
 
@@ -485,9 +495,9 @@ impl ViewProps {
         (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
-    /// Whether there is a running answer to end, or a message that waits to take back.
+    /// Whether there is a running answer or a subagent to end, or a message that waits to take back.
     fn can_stop(&self) -> bool {
-        self.running() || self.waits()
+        self.running() || self.waits() || self.helpers.iter().any(|helper| !helper.is_stopping)
     }
 
     /// Whether a message waits to be sent.
@@ -971,7 +981,7 @@ fn dock_node(props: &ViewProps) -> Node {
         children.push(button(Command::ConversationSendQueue, can_follow, "conversation/send-queue"));
         children.push(button(Command::ConversationSendSteer, can_follow, "conversation/send-steer"));
     }
-    if props.can_stop() || props.execution == ExecutionView::Stopping {
+    if props.can_stop() || props.execution == ExecutionView::Stopping || !props.helpers.is_empty() {
         children.push(button(Command::ConversationStop, props.can_stop(), STOP));
     }
     if props.submission == SubmissionState::Reconciling {
@@ -1162,6 +1172,8 @@ pub fn view(props: &ViewProps) -> Node {
         }
         ExecutionView::Idle | ExecutionView::Stopping | ExecutionView::Disconnected { pending_reconcile: false } => {}
     }
+    children.extend(helpers::nodes(&props.helpers));
+    children.extend(helpers::parent_nodes(props.parent.as_ref()));
     if !props.queued.is_empty() {
         children.push(Node::ActionList {
             key: QUEUE,
@@ -1176,6 +1188,7 @@ pub fn view(props: &ViewProps) -> Node {
         children.push(Node::ApprovalBanner {
             key: APPROVAL,
             title: approval.title.clone(),
+            source: approval.source.clone(),
             scope_detail: approval.scope_detail.clone(),
             risk: approval.risk,
             allow_once_cmd: Command::ApprovalAllowOnce.id_str(),
@@ -1225,6 +1238,9 @@ fn mounted(props: &ViewProps, are: impl Fn(&SlotKeys) -> bool) -> Option<&Timeli
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     if let Some(action) = props.elicitation.as_ref().and_then(|asked| elicitation::intent_action(asked, intent)) {
+        return Some(action);
+    }
+    if let Some(action) = helpers::intent_action(&props.helpers, props.parent.as_ref(), intent) {
         return Some(action);
     }
     match intent {

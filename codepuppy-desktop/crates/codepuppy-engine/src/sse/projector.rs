@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ApprovalSource, EngineApproval, EngineElicitation, EngineLiveNotification};
-use crate::connection::history::is_of_a_run;
+use crate::connection::history::{helper_of, is_of_a_run};
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
     ToolDisplay, ToolDisplays, TurnTracker, checkpoint, delivered_message, delivery_of, error_part_id, error_payload,
@@ -272,8 +272,11 @@ impl EventProjector {
             }
             "created" => {
                 // What a subagent or an automation works in is no conversation of the user.
-                let is_listed = data.get("parentID").is_none() && !is_of_a_run(data.get("metadata"));
-                return is_listed.then_some(EngineLiveNotification::ChatsChanged).into_iter().collect();
+                let started = match helper_of(session, data) {
+                    Some(helper) => Some(EngineLiveNotification::HelperStarted(helper)),
+                    None => (!is_of_a_run(data.get("metadata"))).then_some(EngineLiveNotification::ChatsChanged),
+                };
+                return started.into_iter().collect();
             }
             "unarchived" | "moved" => return vec![EngineLiveNotification::ChatsChanged],
             "renamed" => {

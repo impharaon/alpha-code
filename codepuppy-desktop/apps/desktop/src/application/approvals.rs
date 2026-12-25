@@ -43,10 +43,14 @@ impl ApprovalsView {
         self.pending.iter().filter(asked).map(|card| card.request.clone()).collect()
     }
 
-    /// The card a window shows: the oldest request of its chat that it has not collapsed.
-    pub(super) fn shown_in(&self, state: &WindowState) -> Option<&PendingApproval> {
+    /// The card a window shows: the oldest request of its chat, or of a subagent of it, that it has not collapsed.
+    pub(super) fn shown_in(&self, chats: &SessionSnapshot, state: &WindowState) -> Option<&PendingApproval> {
         let session = state.chat.as_ref()?.session.as_ref()?;
-        let mut waiting = self.pending.iter().filter(|pending| &pending.session == session);
+        let mut waiting = self.pending.iter().filter(|pending| match pending.asker {
+            ApprovalAsker::Engine => chats.is_in_chat(&pending.session, session),
+            // It has a card for every chat on screen.
+            ApprovalAsker::Egress => &pending.session == session,
+        });
         waiting.find(|pending| !state.parts.approvals().collapsed.contains(&pending.request))
     }
 }
@@ -585,6 +589,11 @@ impl HostCore {
         Ok(self.submit(Job::on(LaneName::Decision, work).asked_in(window).within(RULES))?)
     }
 
+    /// See [`ApprovalsView::shown_in`].
+    pub(super) fn shown_approval(&self, state: &WindowState) -> Option<&PendingApproval> {
+        self.approvals.view.shown_in(self.conversation.snapshot(), state)
+    }
+
     /// The card `window` drew, or the oldest request of its chat when it never drew one, and the chat.
     fn presented_card(&self, window: WindowId) -> Result<(SessionId, PresentedApproval), HostError> {
         let session = self.chat_session(window).ok_or(HostError::NoChatSession)?;
@@ -593,7 +602,7 @@ impl HostCore {
         let drawn = state.pressed(|drawn| (drawn.approval.is_some() || drawn.find(CARD).is_some()).then_some(drawn));
         let target = match &state.presented {
             Some(_) => drawn.and_then(|drawn| drawn.approval.clone()),
-            None => self.approvals.view.shown_in(state).map(PendingApproval::presented),
+            None => self.shown_approval(state).map(PendingApproval::presented),
         }
         .ok_or(ApprovalError::Unknown)?;
         // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
@@ -615,7 +624,7 @@ impl HostCore {
                 }
                 _ => false,
             },
-            None => self.approvals.view.shown_in(state).is_none(),
+            None => self.shown_approval(state).is_none(),
         };
         shown.then_some(key)
     }
@@ -628,7 +637,7 @@ impl HostCore {
             self.answer_upload(&video, false);
             return Ok(());
         }
-        let card = self.windows.get(&window).and_then(|state| self.approvals.view.shown_in(state));
+        let card = self.windows.get(&window).and_then(|state| self.shown_approval(state));
         let shown = card.map(|card| card.request.clone());
         let mut own = self.own::<ApprovalHost>();
         let (approvals, part) = own.both(window).ok_or(HostError::UnknownWindow)?;
@@ -776,11 +785,12 @@ impl HostCore {
         let from = match directory {
             Some(directory) => open.into_iter().find(|open| &open.directory == directory),
             None => {
+                let chats = self.conversation.snapshot();
                 let mut shown = self
                     .windows
                     .values()
                     .filter_map(|state| state.chat.as_ref())
-                    .filter(|chat| chat.session.as_ref() == Some(session))
+                    .filter(|chat| chat.session.as_ref().is_some_and(|chat| chats.is_in_chat(session, chat)))
                     .map(|chat| &chat.workspace);
                 let workspace = shown.next()?;
                 if shown.any(|other| other != workspace) {
@@ -803,7 +813,7 @@ impl HostCore {
     ) -> Result<(ProjectId, WorkspaceId), HostError> {
         let Some(origin) = &target.origin else {
             let pending = self.approvals.view.pending.iter().find(|pending| pending.request == target.request);
-            if pending.ok_or(ApprovalError::Unknown)?.session != *session {
+            if !self.conversation.snapshot().is_in_chat(&pending.ok_or(ApprovalError::Unknown)?.session, session) {
                 return Err(ApprovalError::Unknown.into());
             }
             let (project, workspace, _) = self.chat_project(window).ok_or(HostError::NoWorkspace)?;
@@ -888,7 +898,7 @@ impl DesktopHost {
         if state.summary.surface != Surface::Conversation {
             return None;
         }
-        if core.approvals.view.shown_in(state).is_none() {
+        if core.shown_approval(state).is_none() {
             core.upload_card(window)?;
         }
         Some(handle_approval_escape(focused == Some(feature_conversation::COMPOSER)))

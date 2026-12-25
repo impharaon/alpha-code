@@ -6,6 +6,7 @@
 //! then the inbox is read before the messages. A prompt delivered in between is found in both and
 //! kept once, as a message; one that arrives later is on the live stream.
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
-use codepuppy_session::{ChatListing, HistorySnapshot, LastAgent, LastModel, ListedChat, ListedProject};
+use codepuppy_session::{ChatListing, Helper, HistorySnapshot, LastAgent, LastModel, ListedChat, ListedProject};
 use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch, TurnPatches};
 use serde_json::Value;
 
@@ -41,6 +42,16 @@ const OPENS_WITHIN: Duration = Duration::from_secs(5);
 const OPENS_POLL: Duration = Duration::from_millis(25);
 /// How far down the subagents of subagents are followed.
 const SUBAGENT_DEPTH: usize = 16;
+
+/// A session of the engine and whom it works for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionLine {
+    pub session: SessionId,
+    /// Itself and behind it the ones it works for; none for one that works for nobody.
+    pub line: Vec<Helper>,
+    /// Whether it runs now.
+    pub runs: bool,
+}
 
 /// Why a read has no result. Reads have no effect and can be repeated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -185,6 +196,41 @@ pub(crate) fn read_since(
     Err(EngineReadError::Malformed)
 }
 
+/// Whom the session `info` describes works for; `None` for one that works for nobody.
+pub(crate) fn helper_of(session: &SessionId, info: &Value) -> Option<Helper> {
+    let works_for = SessionId::new(text(info, "parentID")?).ok()?;
+    Some(Helper { session: session.clone(), works_for, title: text(info, "title").map(str::to_owned) })
+}
+
+/// The line of `session`: itself and behind it the ones it works for, as far as they work for another one.
+fn read_line(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Vec<Helper>, EngineReadError> {
+    let (mut line, mut asked) = (Vec::new(), session.clone());
+    for _ in 0..SUBAGENT_DEPTH {
+        let Some(helper) = helper_of(&asked, &read_info(connection, &asked)?) else { break };
+        asked.clone_from(&helper.works_for);
+        line.push(helper);
+    }
+    Ok(line)
+}
+
+/// The sessions that run now and those of `asked`, each with its [line](read_line). One that is gone meanwhile
+/// is left out.
+pub(super) fn lines(
+    connection: &EngineConnectionHandle,
+    asked: &BTreeSet<SessionId>,
+) -> Result<Vec<SessionLine>, EngineReadError> {
+    let active = active_sessions(connection)?;
+    let mut lines = Vec::new();
+    for session in active.union(asked) {
+        match read_line(connection, session) {
+            Ok(line) => lines.push(SessionLine { session: session.clone(), line, runs: active.contains(session) }),
+            Err(EngineReadError::SessionNotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(lines)
+}
+
 /// The latest chats that work for `session`.
 pub(crate) fn read_helpers(
     connection: &EngineConnectionHandle,
@@ -194,6 +240,32 @@ pub(crate) fn read_helpers(
     read_list(connection, &children.query("order", "desc").query("limit", PAGE))
 }
 
+/// A subagent at work for a session.
+pub(crate) struct AtWork {
+    pub(crate) session: SessionId,
+    /// Whether it works for that session itself, and not for one of its subagents.
+    pub(crate) is_direct: bool,
+    /// Whether it was sent out as a job, which waits also while its own turn rests. One that was woken by what it
+    /// had sent out itself runs without any.
+    pub(crate) has_job: bool,
+}
+
+/// The subagents at work for `session`, those that work for another one of them before that one.
+pub(crate) fn read_helpers_at_work(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<Vec<AtWork>, EngineReadError> {
+    let jobs = read_list(connection, &running_jobs(session).query("kind", "subagent"))?;
+    let jobs: BTreeSet<_> = jobs.iter().filter_map(|job| SessionId::new(text(job, "id")?).ok()).collect();
+    let mut at_work: Vec<_> = lines(connection, &jobs)?
+        .into_iter()
+        .filter_map(|line| Some((line.line.iter().position(|helper| &helper.works_for == session)?, line.session)))
+        .collect();
+    at_work.sort_by_key(|(depth, _)| Reverse(*depth));
+    let view = |(depth, session)| AtWork { is_direct: depth == 0, has_job: jobs.contains(&session), session };
+    Ok(at_work.into_iter().map(view).collect())
+}
+
 pub(crate) fn read_inbox(
     connection: &EngineConnectionHandle,
     session: &SessionId,
@@ -201,11 +273,16 @@ pub(crate) fn read_inbox(
     read_list(connection, &EngineRequest::get(&["api", "session", session.as_str(), "inbox"]))
 }
 
-/// Whether the engine runs a turn of the session.
-pub(crate) fn read_active(connection: &EngineConnectionHandle, session: &SessionId) -> Result<bool, EngineReadError> {
+/// The sessions the engine runs a turn of.
+fn active_sessions(connection: &EngineConnectionHandle) -> Result<BTreeSet<SessionId>, EngineReadError> {
     let active = read(connection, &EngineRequest::get(&["api", "session", "active"]))?;
     let sessions = active.get("data").and_then(Value::as_object).ok_or(EngineReadError::Malformed)?;
-    Ok(sessions.contains_key(session.as_str()))
+    Ok(sessions.keys().filter_map(|session| SessionId::new(session.as_str()).ok()).collect())
+}
+
+/// Whether the engine runs a turn of the session.
+pub(crate) fn read_active(connection: &EngineConnectionHandle, session: &SessionId) -> Result<bool, EngineReadError> {
+    Ok(active_sessions(connection)?.contains(session))
 }
 
 /// Whether work the session or one of its subagents moved to the background still runs. Its end wakes
@@ -214,11 +291,15 @@ pub(crate) fn read_background(
     connection: &EngineConnectionHandle,
     session: &SessionId,
 ) -> Result<bool, EngineReadError> {
-    let request = EngineRequest::get(&["api", "experimental", "job"])
+    Ok(!read_list(connection, &running_jobs(session))?.is_empty())
+}
+
+/// What runs in the background for `session` and its subagents.
+fn running_jobs(session: &SessionId) -> EngineRequest {
+    EngineRequest::get(&["api", "experimental", "job"])
         .query("sessionID", session.as_str())
         .query("status", "running")
-        .query("descendants", "true");
-    Ok(!read_list(connection, &request)?.is_empty())
+        .query("descendants", "true")
 }
 
 fn read_all_messages(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Vec<Value>, EngineReadError> {

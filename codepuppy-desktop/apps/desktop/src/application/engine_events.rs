@@ -8,7 +8,9 @@
 
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolOrigin};
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
-use codepuppy_engine::{AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError};
+use codepuppy_engine::{
+    AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, SessionLine,
+};
 use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
@@ -79,6 +81,8 @@ pub(super) enum EngineEffect {
     SessionRead { session: SessionId, known: Vec<ApprovalRequestId>, read: Option<Box<SessionRead>> },
     /// The engine said which questions wait in a folder; `known` were asked before.
     QuestionsRead { known: Vec<ElicitationRequestId>, waiting: Vec<EngineElicitation> },
+    /// The engine said which sessions run and whom they and those it was asked for work for.
+    LinesRead(Vec<SessionLine>),
     /// The engine listed its projects and chats; `None` when it is gone.
     ChatsListed(Option<Result<ChatListing, EngineReadError>>),
     /// The engine that runs registered its models again.
@@ -122,6 +126,12 @@ pub(super) struct EngineNews {
     questions: BTreeMap<ElicitationRequestId, CanonicalDirectory>,
     /// Questions this engine no longer waits for; a read that began before may still list them.
     questions_over: BTreeSet<ElicitationRequestId>,
+    /// Sessions nobody here knows whom they work for, and those the engine was asked about already.
+    lines_wanted: BTreeSet<SessionId>,
+    lines_asked: BTreeSet<SessionId>,
+    /// Which sessions run is due, and it is read now.
+    running_wanted: bool,
+    lines_reading: bool,
     models_wanted: bool,
     models_reading: bool,
     /// The folders it has opened that its connectors are not in yet.
@@ -157,6 +167,8 @@ impl EngineNews {
         self.questions_wanted.clear();
         self.questions.clear();
         self.questions_over.clear();
+        self.lines_wanted.clear();
+        self.lines_asked.clear();
         self.folders_opened.clear();
     }
 }
@@ -307,6 +319,7 @@ impl HostCore {
                 self.session_read(session, known, read.map(|read| *read));
             }
             EngineEffect::QuestionsRead { known, waiting } => self.questions_read(known, waiting),
+            EngineEffect::LinesRead(lines) => self.lines_read(lines),
             EngineEffect::ChatsListed(listed) => self.chats_listed(listed),
             EngineEffect::Registered => {
                 self.server.registrations += 1;
@@ -453,6 +466,7 @@ impl HostCore {
     fn engine_reported(&mut self, generation: EngineGeneration, report: EngineLiveNotification) {
         match report {
             EngineLiveNotification::SessionEvent { session, event, .. } => {
+                self.place(&session);
                 let waits = self.live_event(session.clone(), event) == LiveOutcome::Buffered;
                 if waits && !self.server.news.reading.contains(&session) {
                     self.server.news.wanted.insert(session);
@@ -468,6 +482,8 @@ impl HostCore {
                 let runs = self.server.engine.as_ref().map(|engine| engine.unattended_folders(generation));
                 let due = asked.into_iter().chain(open).chain(runs.into_iter().flatten());
                 self.server.news.questions_wanted.extend(due);
+                // So may subagents, and what one waits for is said once.
+                self.server.news.running_wanted = true;
             }
             EngineLiveNotification::Disconnected { .. }
             | EngineLiveNotification::GapDetected { .. }
@@ -477,7 +493,11 @@ impl HostCore {
             EngineLiveNotification::HistoryRequired { session } => {
                 self.server.news.wanted.insert(session);
             }
-            EngineLiveNotification::ApprovalAsked(asked) => self.look_up_request(asked),
+            EngineLiveNotification::HelperStarted(helper) => self.helper_found(helper),
+            EngineLiveNotification::ApprovalAsked(asked) => {
+                self.place(&asked.session);
+                self.look_up_request(asked);
+            }
             EngineLiveNotification::ApprovalSettled { request, .. } => self.approval_over(request),
             EngineLiveNotification::ElicitationAsked(asked) => self.question_asked(asked),
             EngineLiveNotification::ElicitationSettled { id, .. } => self.question_over(id),
@@ -511,6 +531,7 @@ impl HostCore {
 
     fn question_asked(&mut self, asked: EngineElicitation) {
         if let ElicitationOwner::Session(session) = &asked.prompt.owner {
+            self.place(session);
             self.chat_has_begun(session);
         }
         if let Ok(directory) = asked.directory {
@@ -564,7 +585,11 @@ impl HostCore {
             self.server.news.reading.insert(session);
         }
         let runs = engine.running_generation() == Some(generation);
-        if runs && !(self.submit_question_reads(engine) && self.submit_chat_list(engine)) {
+        if runs
+            && !(self.submit_question_reads(engine)
+                && self.submit_session_lines(engine)
+                && self.submit_chat_list(engine))
+        {
             return;
         }
         if self.server.news.models_wanted && !self.server.news.models_reading {
@@ -629,6 +654,60 @@ impl HostCore {
         for asked in waiting {
             if !self.server.news.questions_over.contains(&asked.prompt.id) {
                 self.question_asked(asked);
+            }
+        }
+    }
+
+    /// The engine is to say whom `session` works for when nobody here knows, once.
+    fn place(&mut self, session: &SessionId) {
+        if !self.conversation.snapshot().is_placed(session) && self.server.news.lines_asked.insert(session.clone()) {
+            self.server.news.lines_wanted.insert(session.clone());
+        }
+    }
+
+    /// Has the engine say which sessions run and whom those work for that nobody here knows, one read at a time;
+    /// `false` when the lane is full.
+    fn submit_session_lines(&mut self, engine: &Arc<LazyEngine>) -> bool {
+        let news = &mut self.server.news;
+        if news.lines_reading || !(news.running_wanted || !news.lines_wanted.is_empty()) {
+            return true;
+        }
+        let (engine, generation, asked) = (Arc::clone(engine), self.server.generation, news.lines_wanted.clone());
+        let unheard = asked.clone();
+        let read = move || -> Settle<ServerScope> {
+            let lines = engine.session_lines(&asked, generation).and_then(Result::ok);
+            Box::new(move |own, _, effects| {
+                own.news.lines_reading = false;
+                match lines {
+                    Some(lines) => effects.raise(EngineEffect::LinesRead(lines)),
+                    // The next word of one of them asks again.
+                    None => own.news.lines_asked.retain(|session| !asked.contains(session)),
+                }
+                None
+            })
+        };
+        let read = Job::on(LaneName::Engine, read).lost_untold().if_lost(move |own, _, _| {
+            own.news.lines_reading = false;
+            own.news.lines_asked.retain(|session| !unheard.contains(session));
+        });
+        if self.submit(read).is_err() {
+            return false;
+        }
+        let news = &mut self.server.news;
+        news.lines_wanted.clear();
+        (news.running_wanted, news.lines_reading) = (false, true);
+        true
+    }
+
+    /// The engine said whom these sessions work for. What one that runs did and waits for is read when it was not
+    /// heard of before.
+    fn lines_read(&mut self, lines: Vec<SessionLine>) {
+        for SessionLine { session, line, runs } in lines {
+            let snapshot = self.conversation.snapshot();
+            let is_new = snapshot.timeline(&session).is_none() || !snapshot.is_placed(&session);
+            line.into_iter().for_each(|helper| self.helper_found(helper));
+            if runs && is_new {
+                self.server.news.wanted.insert(session);
             }
         }
     }
@@ -1112,7 +1191,9 @@ mod tests {
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_engine::connection::{ConnectionIdentity, ConnectionSpec, EngineConnections};
-    use codepuppy_engine::{ApprovalSource, EngineConnectionHandle, EngineReadError, ExchangeFailure};
+    use codepuppy_engine::{
+        ApprovalSource, DirectoryRefusal, EngineConnectionHandle, EngineReadError, ExchangeFailure,
+    };
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
@@ -1163,6 +1244,9 @@ mod tests {
         takes: Mutex<VecDeque<Result<(), ControlFailure>>>,
         /// The session each session works for.
         works_for: Mutex<BTreeMap<SessionId, SessionId>>,
+        /// The subagents it says run now, and the requests it says wait.
+        lines: Mutex<Vec<SessionLine>>,
+        asks: Mutex<Vec<EngineApproval>>,
         /// The folders it was told somebody looks at, which it does not take while it still opens them.
         viewed: Mutex<Vec<CanonicalDirectory>>,
         is_opening: AtomicBool,
@@ -1294,8 +1378,13 @@ mod tests {
             next.unwrap_or(Err(EngineReadError::Refused)).map(|history| HistorySnapshot { generation, ..history })
         }
 
-        fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
-            Ok(Vec::new())
+        fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+            Ok(self.0.asks.lock().unwrap().iter().filter(|asked| &asked.session == session).cloned().collect())
+        }
+
+        fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
+            let lines = self.0.lines.lock().unwrap();
+            Ok(lines.iter().filter(|line| line.runs || asked.contains(&line.session)).cloned().collect())
         }
 
         fn chats(&self) -> Result<ChatListing, EngineReadError> {
@@ -2228,6 +2317,109 @@ mod tests {
         turn_over("call_2");
         assert_eq!(open(window), [Some(false), Some(true), None]);
         assert!(engine.answers.lock().unwrap().is_empty());
+    }
+
+    // ── what a subagent asks ────────────────────────────────────────────────────────────────
+
+    /// The subagent `helper` that works for `works_for`, as the engine says it.
+    fn line(helper: &str, works_for: &str, runs: bool) -> SessionLine {
+        let title = Some(format!("task of {helper}"));
+        let helper = codepuppy_session::Helper { session: session(helper), works_for: session(works_for), title };
+        SessionLine { session: helper.session.clone(), line: vec![helper], runs }
+    }
+
+    /// Whose request the card of `window` is; `None` while it shows none.
+    fn whose_card(host: &DesktopHost, window: WindowId) -> Option<Option<String>> {
+        match host.page(window).unwrap().find("conversation/approval") {
+            Some(Node::ApprovalBanner { source, .. }) => Some(source.clone()),
+            _ => None,
+        }
+    }
+
+    /// The word that a subagent was sent out can be lost with the stream, and so can what it asks. The engine says
+    /// both, and the request stands in the chat it works for and is answered from there.
+    #[test]
+    fn what_a_subagent_asks_finds_its_chat_also_when_nobody_heard_of_the_subagent() {
+        let (host, engine, window) = chat("subagent-found");
+        let other = host.open_window(Surface::Conversation).window();
+        let directory = host.chat(window).unwrap().directory;
+        let asked = |from: &str, request: &str| {
+            let about = ("shell", ["cargo test"].as_slice(), serde_json::Value::Null);
+            ask_from(&host, &engine, (from, &directory), request, about, None);
+            match engine.says.lock().unwrap().pop_back() {
+                Some(EngineLiveNotification::ApprovalAsked(asked)) => asked,
+                other => panic!("the engine asked: {other:?}"),
+            }
+        };
+        let named = |helper: &str| Some(Some(format!("子会话 · task of {helper}")));
+
+        // It asks, and only the engine knows whom it works for.
+        engine.lines.lock().unwrap().push(line("ses_child", "ses_1", false));
+        let of_the_child = asked("ses_child", "per_1");
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(of_the_child));
+        settle(&host);
+        assert_eq!((whose_card(&host, window), whose_card(&host, other)), (named("ses_child"), None));
+        host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+        settle(&host);
+        assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_1"), true)], Vec::new()));
+
+        // One that names no folder is of the project of that chat: "always" is remembered there.
+        let of_no_folder = EngineApproval { directory: Err(DirectoryRefusal::Unstated), ..asked("ses_child", "per_2") };
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(of_no_folder));
+        settle(&host);
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        assert_eq!(host.job_error(window), None);
+        let of_the_chat = asked("ses_1", "per_3");
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(of_the_chat));
+        settle(&host);
+        let allowed = ["per_1", "per_2", "per_3"].map(|request| (request.to_owned(), true));
+        assert_eq!(answered_and_waiting(&host, &engine), (allowed.to_vec(), Vec::new()));
+
+        // It was sent out and asked while the stream was broken.
+        let about = ("edit", ["a.md"].as_slice(), serde_json::Value::Null);
+        ask_from(&host, &engine, ("ses_late", &directory), "per_4", about, None);
+        let Some(EngineLiveNotification::ApprovalAsked(late)) = engine.says.lock().unwrap().pop_back() else {
+            panic!("the engine asked");
+        };
+        engine.asks.lock().unwrap().push(late);
+        engine.lines.lock().unwrap().push(line("ses_late", "ses_child", true));
+        engine.lines.lock().unwrap()[0].runs = true;
+        let history = HistorySnapshot { execution: HistoryExecution::Running { turn_id: None }, ..history(9) };
+        engine.histories.lock().unwrap().extend([Ok(history.clone()), Ok(history)]);
+        for said in [EngineLiveNotification::Disconnected { cursor: None }, EngineLiveNotification::Connected] {
+            engine.says.lock().unwrap().push_back(said);
+        }
+        settle(&host);
+        assert_eq!((whose_card(&host, window), whose_card(&host, other)), (named("ses_late"), None));
+    }
+
+    /// EB-4: nobody attends the run of an automation, nor what works for one. Neither gets a card, and no chat says
+    /// that it is at work.
+    #[test]
+    fn a_subagent_of_a_run_nobody_attends_is_in_no_chat() {
+        let engine = Arc::<Engine>::default();
+        let host = application("subagent-of-a-run", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        send(&host, &engine, window, "你好");
+        settle(&host);
+        let directory = host.chat(window).unwrap().directory;
+        engine.works_for.lock().unwrap().insert(session("ses_child"), session("ses_run"));
+        host.core.borrow().server.engine.as_ref().unwrap().attend_all_but(BTreeMap::from([(session("ses_run"), None)]));
+        let line = line("ses_child", "ses_run", true);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::HelperStarted(line.line[0].clone()));
+        engine.lines.lock().unwrap().push(line);
+        let about = ("edit", ["a.md"].as_slice(), serde_json::Value::Null);
+        ask_from(&host, &engine, ("ses_child", &directory), "per_1", about, None);
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::Connected);
+        settle(&host);
+        assert!(host.pending_approvals().is_empty());
+        assert_eq!(host.core.borrow().conversation.snapshot().helper(&session("ses_child")), None);
+        for run in ["ses_run", "ses_child"] {
+            host.open_chat_session(window, Some(session(run))).unwrap();
+            settle(&host);
+            assert_eq!(whose_card(&host, window), None, "{run}");
+        }
     }
 
     // ── computer use ────────────────────────────────────────────────────────────────────────

@@ -11,8 +11,8 @@ use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 
 use crate::commands::Command;
 use crate::components::{
-    ApprovalDockCard, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize, Weight, Width,
-    diff_rows, listbox_option,
+    ApprovalDockCard, ApprovalProvenance, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize,
+    Weight, Width, diff_rows, listbox_option,
 };
 use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
@@ -22,14 +22,14 @@ use crate::theme::{DesktopTheme, Tone};
 use crate::widgets::{
     BannerRole, Dispatch, TextBox, composer_box, info_banner, status_badge, text_box, text_preview_box,
 };
-use crate::{Choice, ChoiceLabel, CodeFace, Node, Role};
+use crate::{Choice, ChoiceLabel, CodeFace, IconName, Node, Role};
 
 /// Key of the heading inside a [`Node::Section`] keyed `key`.
 pub fn section_title_key(key: &str) -> String {
     format!("{key}:title")
 }
 
-/// Key of a part of the [`Node::ApprovalBanner`] keyed `key`: `risk`, `title`, `detail`,
+/// Key of a part of the [`Node::ApprovalBanner`] keyed `key`: `risk`, `title`, `source`, `detail`,
 /// `actions`, `allow-once`, `allow-always` or `deny`.
 pub fn approval_part_key(key: &str, part: &str) -> String {
     format!("{key}:{part}")
@@ -474,12 +474,16 @@ where
                 text_preview_box(key, say(label_message), value, say(placeholder_message), theme)
             }
         }
-        Node::ApprovalBanner { key, title, scope_detail, risk, allow_once_cmd, allow_always_cmd, deny_cmd } => {
+        Node::ApprovalBanner { key, title, source, scope_detail, risk, allow_once_cmd, allow_always_cmd, deny_cmd } => {
+            let source = source.iter().map(|source| {
+                ApprovalProvenance::new(approval_part_key(key, "source"), source.clone()).mark(IconName::Bot).into()
+            });
             let detail = (!scope_detail.is_empty())
                 .then(|| Text::new(approval_part_key(key, "detail"), scope_detail.clone()).ink(Ink::Secondary).into());
             let mut card = ApprovalDockCard::new(*key, title.clone())
                 .risk(*risk)
                 .children(detail.into_iter().collect())
+                .provenance(source.collect())
                 .allow_once(UiIntent::Command(allow_once_cmd))
                 .deny(UiIntent::Command(deny_cmd));
             if let Some(always) = allow_always_cmd {

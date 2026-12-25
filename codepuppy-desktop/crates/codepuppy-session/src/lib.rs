@@ -11,6 +11,7 @@ pub mod composer;
 pub mod dock;
 pub mod elicitation;
 pub mod engine_control;
+pub mod helpers;
 pub mod media_prefetch;
 pub mod projects;
 pub mod prompt;
@@ -42,6 +43,7 @@ pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
+pub use helpers::Helper;
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
@@ -236,6 +238,8 @@ pub struct Snapshot {
     pub chats: BTreeMap<SessionId, KnownChat>,
     /// Chats that were here and are not any more. One that comes back is not among them.
     pub gone: BTreeSet<SessionId>,
+    /// The sessions that work for another one, by whom they are.
+    helpers: BTreeMap<SessionId, Helper>,
     /// The projects those chats stand in.
     pub projects: Projects,
     /// The questions that wait for the user, oldest first, and those that waited too long.
@@ -448,7 +452,8 @@ pub enum Command {
         session: SessionId,
         item: InboxItemId,
     },
-    /// Stops the running turn; a second request while stopping sends nothing.
+    /// Stops the running turn and the subagents that work for this chat; a second request while stopping sends
+    /// nothing.
     RequestStop {
         session: SessionId,
     },
@@ -477,6 +482,8 @@ pub enum Command {
         session: SessionId,
         directory: CanonicalDirectory,
     },
+    /// The engine has a session that works for another one.
+    HelperFound(Helper),
     /// The engine of `generation` asks the user something.
     ElicitationAsked {
         generation: EngineGeneration,

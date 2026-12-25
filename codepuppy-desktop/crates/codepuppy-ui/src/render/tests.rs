@@ -184,6 +184,7 @@ fn conversation(risk: RiskClassification, allow_always: bool) -> Node {
             Node::ApprovalBanner {
                 key: BAR,
                 title: String::from("运行命令：cargo test"),
+                source: None,
                 scope_detail: String::from("在当前工作区内执行"),
                 risk,
                 allow_once_cmd: UiCommand::ApprovalAllowOnce.id_str(),
@@ -252,6 +253,7 @@ fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
     let bad_command = Node::ApprovalBanner {
         key: "approval/bar",
         title: String::new(),
+        source: None,
         scope_detail: String::new(),
         risk: RiskClassification::Low,
         allow_once_cmd: "approval.allow-once",

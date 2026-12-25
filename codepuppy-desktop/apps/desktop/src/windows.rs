@@ -114,6 +114,8 @@ pub struct Presented {
     pub elicitation: Option<ElicitationRequestId>,
     /// The past chats the window listed: a press finds its chat by position.
     pub chats: Option<Vec<feature_conversation::ChatView>>,
+    /// The subagents the window listed as at work: a press finds its one by position.
+    pub helpers: Vec<feature_conversation::HelperView>,
     /// The draft of the chat the window was in: a notice about a message that went nowhere was of that chat.
     pub draft: Option<DraftKey>,
     /// Where the entries of the sidebar led.

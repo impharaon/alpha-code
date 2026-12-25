@@ -1672,6 +1672,9 @@ messages! {
     ConversationHistoryOlder = "conversation.history.older" { zh: "查看更早的消息", en: "Show earlier messages" }
     ConversationHistoryNewer = "conversation.history.newer" { zh: "查看更新的消息", en: "Show later messages" }
     ConversationHistoryLatest = "conversation.history.latest" { zh: "回到最新消息", en: "Jump to the latest message" }
+    SubSession = "conversation.sub-session" { zh: "子会话", en: "Sub-session" }
+    SubSessionOpen = "conversation.sub-session.open" { zh: "打开子对话", en: "Open sub-session" }
+    SubSessionBack = "conversation.sub-session.back" { zh: "返回父会话", en: "Back to parent session" }
     ConversationStreaming = "conversation.streaming" { zh: "正在回答…", en: "Answering…" }
     ConversationQueued = "conversation.queued" {
         zh: "已排队，当前回答结束后发送",

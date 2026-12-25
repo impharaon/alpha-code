@@ -501,7 +501,7 @@ export const IPC: Record<string, Binding> = {
         '"git has it staged"',
       ],
     },
-    seen: ["porcelain", "workspace/turn-state"],
+    seen: ["porcelain", "workspace/turn-state", "TURN_COMMENT_KEY"],
     says: { gap: "Git 改动" },
     published: /\/review-turn-diffs\.ts$/,
   },

@@ -3,6 +3,7 @@
 
 mod chats;
 mod checkpoint;
+mod comments;
 mod composer;
 mod dock;
 mod elicitation;

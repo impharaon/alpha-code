@@ -31,6 +31,7 @@ use crate::composition::engine::{EngineDemand, EngineHold};
 use crate::shell::DropTarget;
 use crate::windows::PageTextField;
 
+mod comments;
 mod composer;
 mod files;
 mod inspect;
@@ -810,10 +811,13 @@ impl HostCore {
         taken
     }
 
-    /// Whether the chat of `window` has anything to send: a text or a file.
+    /// Whether the chat of `window` has anything to send: a text, a file or a comment.
     pub(super) fn has_a_draft(&self, window: WindowId) -> bool {
-        let draft = self.draft_key(window).and_then(|key| self.conversation.snapshot().drafts.get(&key));
-        draft.is_some_and(|draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty())
+        let Some(key) = self.draft_key(window) else { return false };
+        let snapshot = self.conversation.snapshot();
+        let is_written =
+            |draft: &codepuppy_session::Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
+        snapshot.drafts.get(&key).is_some_and(is_written) || !snapshot.comments_of(&key).is_empty()
     }
 
     /// The chat `window` wants to choose files for, once for every press.
@@ -993,6 +997,7 @@ impl HostCore {
             checkpoint.detail = discards.map(|discards| catalog.discarded_messages(discards));
         }
         props.attachment_input.clone_from(&part.attachment_input);
+        props.comments = self.comment_chips(key.as_ref());
         self.show_record(window, &mut props);
         props.offers = self.open_offers(window).map(|open| {
             let tier = props.tier.unwrap_or_default();
@@ -1300,6 +1305,10 @@ impl DesktopHost {
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
+            ConversationAction::OpenBlock { info, source } => {
+                let mut core = self.core.borrow_mut();
+                return core.open_answer_block(window, info, &source);
+            }
             ConversationAction::OpenLink(link) => return self.core.borrow_mut().follow_link(window, &link),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.
@@ -1326,6 +1335,11 @@ impl DesktopHost {
             ConversationAction::ExportJson => return self.core.borrow_mut().export_chat(window, RecordFormat::Json),
             ConversationAction::RemoveAttachment(index) => {
                 return self.core.borrow_mut().remove_attachment(window, index);
+            }
+            ConversationAction::ShowComment(id) => return self.show_comment(window, id),
+            ConversationAction::RemoveComment(id) => {
+                self.core.borrow_mut().remove_comment(window, id);
+                return Ok(());
             }
             ConversationAction::ToggleTiers => {
                 let mut core = self.core.borrow_mut();

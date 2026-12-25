@@ -163,6 +163,8 @@ pub(crate) enum PageTextField {
     /// The search over the models of the platform.
     PlatformSearch,
     WorkspaceFolder,
+    /// What is written about a line of the changes.
+    LineComment,
     Attachment,
     /// What a window writes for an automation.
     Automation(feature_automation::TextInput),
@@ -196,6 +198,7 @@ impl PageTextField {
             Self::CustomProvider(field) => field.key(),
             Self::PlatformSearch => PLATFORM_SEARCH_KEY,
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
+            Self::LineComment => feature_workspace::TURN_COMMENT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
             Self::Automation(input) => input.key(),
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
@@ -213,7 +216,7 @@ impl PageTextField {
     pub(crate) const fn is_multiline(self) -> bool {
         match self {
             Self::Automation(input) => input.is_multiline(),
-            Self::Builtin => true,
+            Self::Builtin | Self::LineComment => true,
             _ => false,
         }
     }
@@ -345,6 +348,9 @@ impl WindowState {
                 let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;
                 Some((PageTextField::CustomProvider(field), form.text(field)))
+            }
+            Surface::Workspace if key == feature_workspace::TURN_COMMENT_KEY => {
+                self.parts.workspace().comment_text().map(|text| (PageTextField::LineComment, text))
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
                 .then_some((PageTextField::WorkspaceFolder, self.parts.workspace().typed())),

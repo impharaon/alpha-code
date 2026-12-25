@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use codepuppy_contracts::session::ChangeSide;
+
 use crate::render::list_item_key;
 
 /// One row of a [`Node::Diff`](crate::Node::Diff).
@@ -18,6 +20,10 @@ pub enum DiffRow {
     Line(DiffLine),
     /// The same place before and after, side by side.
     Pair(Option<DiffLine>, Option<DiffLine>),
+    /// The notes of the diff at these places, about the line above.
+    Notes(Vec<usize>),
+    /// The same under a pair: about what was before, and about what is there now.
+    PairNotes([Vec<usize>; 2]),
     /// `count` unchanged lines that are not shown.
     Fold {
         count: usize,
@@ -35,7 +41,12 @@ impl DiffRow {
         match self {
             Self::File(file) => file.kind,
             Self::Note { message } => Some(message),
-            Self::Blocks { .. } | Self::Line(_) | Self::Pair(_, _) | Self::Fold { .. } => None,
+            Self::Blocks { .. }
+            | Self::Line(_)
+            | Self::Pair(_, _)
+            | Self::Notes(_)
+            | Self::PairNotes(_)
+            | Self::Fold { .. } => None,
         }
     }
 }
@@ -79,6 +90,8 @@ pub enum DiffPress {
     Whole,
     PreviousBlock,
     NextBlock,
+    /// A comment on the line, as it was or as it is.
+    Comment(ChangeSide),
 }
 
 impl DiffPress {
@@ -89,6 +102,8 @@ impl DiffPress {
             Self::Whole => "whole",
             Self::PreviousBlock => "previous",
             Self::NextBlock => "next",
+            Self::Comment(ChangeSide::Old) => "comment-old",
+            Self::Comment(ChangeSide::New) => "comment",
         }
     }
 }
@@ -96,6 +111,18 @@ impl DiffPress {
 /// Key of a part of the row at `index` of the [`Node::Diff`](crate::Node::Diff) keyed `key`.
 pub fn diff_part_key(key: &str, index: usize, press: DiffPress) -> String {
     format!("{}:{}", list_item_key(key, index), press.part())
+}
+
+/// Keys of the piece that the lines of a file from the row at `start` on are, and of the list in it.
+pub(crate) fn diff_lines_keys(key: &str, start: usize) -> [String; 2] {
+    [format!("{key}:lines{start}"), format!("{key}:text{start}")]
+}
+
+/// The way to the line in the row at `index`, to scroll to: through what it is in with the others from the row at
+/// `start` on. The lines of a piece far from the view are not there yet, and a key of its own finds none of them.
+pub fn diff_line_path(key: &str, start: usize, index: usize) -> String {
+    let [piece, list] = diff_lines_keys(key, start);
+    format!("{piece}/{list}/{}", list_item_key(key, index))
 }
 
 /// How many lines came and went, as the heads and the summary write it.

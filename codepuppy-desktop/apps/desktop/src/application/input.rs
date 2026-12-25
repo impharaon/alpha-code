@@ -341,6 +341,7 @@ impl DesktopHost {
             PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
             PageTextField::PlatformSearch => core.search_platform(window, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
+            PageTextField::LineComment => core.type_comment(window, text),
             PageTextField::Attachment => core.type_attachment(window, text),
             PageTextField::Automation(input) => core.type_automation(window, input, text),
             PageTextField::ChatSearch => core.type_chat_search(window, text),
@@ -570,6 +571,9 @@ impl DesktopHost {
     /// Takes a key for the text that has the focus: typed text and backspace edit the draft, settings text
     /// field, picker search or page text field. Any other key is left to [`Self::run_key`].
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
+        if focused == Some(feature_workspace::TURN_COMMENT_KEY) && self.comment_key(window, event) {
+            return true;
+        }
         let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
         if plain
             && let Some((field, current)) = self.focused_settings_field(window, focused)
@@ -588,7 +592,11 @@ impl DesktopHost {
                 return true;
             }
         }
-        if plain && let Some((field, current)) = self.focused_page_text(window, focused) {
+        // Return begins a line with ⌥ as well.
+        let is_return = event.key == Key::Enter && !(event.mods.cmd || event.mods.ctrl || event.mods.logo);
+        if (plain || is_return)
+            && let Some((field, current)) = self.focused_page_text(window, focused)
+        {
             let edited = match &event.key {
                 Key::Text(typed) => Some(typed_in(field, current, typed)),
                 Key::Enter if field.is_multiline() => Some(current + "\n"),

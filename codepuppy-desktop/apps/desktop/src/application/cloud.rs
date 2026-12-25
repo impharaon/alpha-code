@@ -1125,12 +1125,11 @@ impl HostCore {
         })
     }
 
-    /// Whether the keywords read for the current account let the draft of `key` be sent; without a
-    /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
+    /// Whether the keywords read for the current account let the draft of `key` be sent, with the comments that
+    /// go along; without a list they let everything. A refused draft stays as it is, so it can be changed and sent.
     pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
-        let text = models_binding::draft_text(self.conversation.snapshot(), key);
         let refused = HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked);
-        if self.text_passes(text) { Ok(()) } else { Err(refused) }
+        if self.text_passes(&self.draft_words(key)) { Ok(()) } else { Err(refused) }
     }
 
     /// Whether the keywords read for the current account let `text` go to a model.

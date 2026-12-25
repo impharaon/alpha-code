@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
@@ -30,6 +30,10 @@ struct Programs {
     sizes: Mutex<Vec<PtySize>>,
     /// One that still sets its terminal up cannot be told of a size.
     is_up: AtomicBool,
+    /// The system does not do it.
+    is_broken: AtomicBool,
+    /// How often one was to be told a size.
+    asked: AtomicUsize,
 }
 
 impl PtySupervisor for Programs {
@@ -47,11 +51,19 @@ impl PtySupervisor for Programs {
     }
 
     fn resize(&self, _: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
         if !self.is_up.load(Ordering::SeqCst) {
             return Err(PtyError::Io(std::io::ErrorKind::WouldBlock));
         }
+        if self.is_broken.load(Ordering::SeqCst) {
+            return Err(PtyError::Io(std::io::ErrorKind::Other));
+        }
         self.sizes.lock().unwrap().push(size);
         Ok(())
+    }
+
+    fn takes_size(&self, _: PtySessionHandle) -> bool {
+        self.is_up.load(Ordering::SeqCst)
     }
 
     fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
@@ -89,6 +101,8 @@ fn host(name: &str) -> (DesktopHost, Arc<Programs>) {
         have: Mutex::default(),
         sizes: Mutex::default(),
         is_up: AtomicBool::new(true),
+        is_broken: AtomicBool::new(false),
+        asked: AtomicUsize::new(0),
     });
     let mut environment = crate::HostEnvironment::system(|_| None);
     environment.clock = Arc::new(ManualClock::starting_at(started));
@@ -142,7 +156,7 @@ fn a_terminal_has_one_name_in_every_language() {
 
 /// The page is drawn after the press on a new terminal, and only then says how much room there is. The program
 /// is there from the start in the size of its window; one that could not be told of another, because its
-/// terminal was not set up yet, is told as soon as it writes something.
+/// terminal was not set up yet, is told as soon as it is, although it writes nothing.
 #[test]
 fn a_terminal_starts_in_the_size_of_its_window_and_is_told_of_every_other() {
     let (host, programs) = host("sizes");
@@ -172,11 +186,27 @@ fn a_terminal_starts_in_the_size_of_its_window_and_is_told_of_every_other() {
     turn(&host);
     turn(&host);
     assert_eq!((told(), on_screen()), (vec![first], second));
+    let asked = || programs.asked.load(Ordering::SeqCst);
+    let before = asked();
+    (0..5).for_each(|_| turn(&host));
+    assert_eq!(asked(), before, "nobody asks while the answer is known");
     programs.is_up.store(true, Ordering::SeqCst);
+    turn(&host);
+    assert_eq!(told(), [first, second]);
+    (0..5).for_each(|_| turn(&host));
+    assert_eq!(asked(), before + 1, "it is told once");
+
+    // One that cannot be told is asked a few times, and again with what it writes and with its next size.
+    programs.is_broken.store(true, Ordering::SeqCst);
+    fits(first);
+    (0..10).for_each(|_| turn(&host));
+    let refused = asked();
+    assert_eq!(refused, before + 1 + usize::from(SIZE_REFUSALS));
+    programs.is_broken.store(false, Ordering::SeqCst);
     programs.have.lock().unwrap().insert(lease, Has::Said("$ "));
     turn(&host);
     turn(&host);
-    assert_eq!(told(), [first, second]);
+    assert_eq!((told(), asked()), (vec![first, second, first], refused + 1));
 }
 
 /// More terminals than the lane has places, all but one of which write without an end. That one has its turn

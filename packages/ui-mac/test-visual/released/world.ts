@@ -299,7 +299,7 @@ const answered = (content: unknown[], completed: boolean) => ({ id: "msg_02", ty
 const messages = {
   [CHAT]: waits
     ? [asked, answered([{ type: "text", text: "我先看看文件夹里有什么。" }, tool("running")], false)]
-    : [asked, answered([{ type: "text", text: "我先看看文件夹里有什么。" }, tool("completed"), { type: "text", text: "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```" }], true)],
+    : [asked, answered([{ type: "text", text: "我先看看文件夹里有什么。" }, tool("completed"), { type: "text", text: page === "block" ? rail.TABLE : "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```" }], true)],
 } as Record<string, unknown[]>
 const sessions = [session(CHAT, "看看周报文件夹", 1), session("ses_2", "把周报改成三段", 60 * 5), session("ses_3", "整理上周的会议记录", 60 * 26, DEFAULT_FOLDER)]
 const permissions = waits ? [{ id: "per_1", sessionID: CHAT, action: "shell", resources: [COMMAND], save: ["ls *"], source: { type: "tool", messageID: "msg_02", id: "call_1" }, metadata: { command: COMMAND } }] : []

@@ -86,6 +86,7 @@ mod catalog;
 mod changes;
 mod chart;
 mod code;
+mod comment;
 mod data;
 mod dialog;
 mod field;
@@ -119,6 +120,7 @@ pub use catalog::{CatalogCard, DirectoryRow, EntityDetailHeader, KeyValueCard, K
 pub use changes::{ChangesHead, all_files_key};
 pub use chart::{BarChart, BarSeries, Sparkline};
 pub use code::CodeView;
+pub use comment::LineComment;
 pub use data::{JsonRow, JsonView, JsonWords, TableView, json_row_key};
 pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
 pub use draw::{Mark, Picture, overlay_layer};
@@ -127,7 +129,7 @@ pub use form::{Fieldset, Form, FormField};
 pub use item::{Chosen, Item, ListKey};
 pub use keys::{KeyHints, ShortcutField, shortcut_word};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
-pub use markdown::{Markdown, markdown_file_link, markdown_link};
+pub use markdown::{Markdown, MarkdownFile, markdown_block, markdown_link};
 pub use menu::{ContextMenu, Menu, MenuEntry, MenuItem, menu_item_key};
 pub use notice::{Banner, EmptyState, FilterBar, FilterChip, InlineNotice, Phase, async_boundary};
 pub use page::{Breadcrumb, Crumb, PageScaffold};
@@ -360,7 +362,7 @@ components! {
     Button, CatalogCard, ChangesHead, Checkbox, CodeView, CollapsibleGroup, CommandPalette, ConsentDialog, ContextMenu,
     DataTable, Dialog, DirectoryRow, Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip,
     Form, FormField, Glyph, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList,
-    Loader, Markdown, Menu, Meter, NumberStepper, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame,
+    LineComment, Loader, Markdown, Menu, Meter, NumberStepper, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame,
     PreviewLoading, PreviewPicture, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SettingGroup,
     SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark,
     StepProcessRow, Switch, TabbedPage, TableView, Tabs, TerminalTabs, Text, TextArea, TextField, Toasts, Tooltip, Tree,

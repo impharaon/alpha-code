@@ -602,6 +602,12 @@ messages! {
     WorkspaceDiffLabel = "workspace.diff.label" { zh: "改动", en: "Changes" }
     WorkspaceTerminalTab = "workspace.terminal.tab" { zh: "终端", en: "Terminal" }
     WorkspacePreviewLabel = "workspace.preview.label" { zh: "预览", en: "Preview" }
+    WorkspaceBlockDiagram = "workspace.preview.block.diagram" { zh: "流程图", en: "Diagram" }
+    WorkspaceBlockChart = "workspace.preview.block.chart" { zh: "图表", en: "Chart" }
+    WorkspaceBlockTable = "workspace.preview.block.table" { zh: "数据表", en: "Table" }
+    WorkspaceBlockCallout = "workspace.preview.block.callout" { zh: "提示", en: "Note" }
+    WorkspaceBlockFormula = "workspace.preview.block.formula" { zh: "公式", en: "Formula" }
+    WorkspaceBlockOther = "workspace.preview.block.other" { zh: "回答内容", en: "From the answer" }
     WorkspacePreviewEmpty = "workspace.preview.empty" { zh: "选择文件后在此预览", en: "Choose a file to preview it here" }
     WorkspaceIntegrityMismatch = "workspace.preview.integrity-mismatch" {
         zh: "文件内容与记录不一致，没有显示预览",
@@ -738,6 +744,18 @@ messages! {
         zh: "助手在回合中修改文件后，改动会显示在这里。",
         en: "When the assistant edits files in a turn, the changes show up here."
     }
+    WorkspaceTurnComment = "workspace.turn.comment" { zh: "添加评论", en: "Add comment" }
+    WorkspaceTurnCommentLabel = "workspace.turn.comment.label" { zh: "评论第 {line} 行", en: "Comment on line {line}" }
+    WorkspaceTurnCommentPlaceholder = "workspace.turn.comment.placeholder" {
+        zh: "写下你对这一行的意见",
+        en: "What should change on this line?"
+    }
+    WorkspaceTurnCommentConfirm = "workspace.turn.comment.confirm" { zh: "评论", en: "Comment" }
+    WorkspaceTurnCommentSave = "workspace.turn.comment.save" { zh: "保存", en: "Save" }
+    WorkspaceTurnCommentCancel = "workspace.turn.comment.cancel" { zh: "取消", en: "Cancel" }
+    WorkspaceTurnCommentEmpty = "workspace.turn.comment.empty" { zh: "先写点内容", en: "Write something first" }
+    WorkspaceTurnCommentEdit = "workspace.turn.comment.edit" { zh: "编辑评论", en: "Edit comment" }
+    WorkspaceTurnCommentRemove = "workspace.turn.comment.remove" { zh: "删除评论", en: "Delete comment" }
     WorkspaceTurnFailed = "workspace.turn.failed" { zh: "没有读到本回合的改动", en: "The changes of this turn couldn’t be read" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
     WorkspaceTerminalNone = "workspace.terminal.none" { zh: "还没有终端", en: "No terminals yet" }
@@ -830,6 +848,10 @@ messages! {
     }
     WorkspaceGitMissing = "workspace.git.missing" { zh: "没有找到 Git，请先安装", en: "Git wasn’t found. Install it first." }
     WorkspaceGitRefused = "workspace.git.refused" { zh: "Git 没有执行这次操作，文件没有改动", en: "Git didn’t do this. Nothing was changed." }
+    WorkspaceGitChanged = "workspace.git.changed" {
+        zh: "这个文件刚才又变了，没有动它，列表已经更新",
+        en: "This file changed again, so it was left as it is. The list is up to date."
+    }
     WorkspaceGitTimedOut = "workspace.git.timed-out" {
         zh: "Git 没有及时完成，请先核对改动列表",
         en: "Git didn’t finish in time. Check the list of changes first."
@@ -1776,6 +1798,7 @@ messages! {
         en: "“{}” couldn’t be read. Try again."
     }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
+    ConversationCommentOutdated = "conversation.comment.outdated" { zh: "旧版本", en: "Older version" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
     ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }
@@ -2092,6 +2115,7 @@ messages! {
     CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
     CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
+    AnswerOpenBlock = "answer.block.open" { zh: "在预览中打开", en: "Open in the preview" }
     CodeUnnamed = "code.unnamed" { zh: "代码", en: "Code" }
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }

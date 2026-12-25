@@ -1964,6 +1964,10 @@ impl PtySupervisor for PlainShells {
         self.0.resize(session, size)
     }
 
+    fn takes_size(&self, session: PtySessionHandle) -> bool {
+        self.0.takes_size(session)
+    }
+
     fn wake_on_output(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.0.wake_on_output(wake);
     }

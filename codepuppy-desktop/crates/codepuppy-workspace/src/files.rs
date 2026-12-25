@@ -10,10 +10,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::StorageFailure;
 
-use crate::{DomainError, DraftKey, FileDraft, ReviewFile, TurnPatch};
+use crate::{DomainError, DraftKey, FileDraft, ReviewFile, TurnPatches, TurnReview};
 
 /// Entries of one folder that are listed until more are asked for, and how many each further batch
 /// holds; the rest is counted.
@@ -63,6 +63,8 @@ pub enum GitError {
     Outside,
     #[error("git refused the request")]
     Refused,
+    #[error("the file is not as it was seen")]
+    Changed,
     #[error("git did not finish in time")]
     TimedOut,
     #[error("the answer of git is too large")]
@@ -86,6 +88,9 @@ pub struct GitChange {
     pub kind: GitChangeKind,
     pub additions: u32,
     pub deletions: u32,
+    /// What the file held when it was compared, `None` when there was none: what is done about the change goes
+    /// by this.
+    pub seen: Option<RevisionToken>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -168,13 +173,14 @@ pub trait FileReplacePort: Send + Sync {
     ) -> Result<(), MutationFailure<FileFailure>>;
 }
 
-/// The version control of an open folder.
+/// The version control of an open folder. What is done to a file is done to the one that was `seen`
+/// ([`GitChange::seen`]): another one that lies there by then stays as it is, which is [`GitError::Changed`].
 pub trait FolderGitPort: Send + Sync {
     fn changes(&self, root: &CanonicalDirectory) -> Result<Vec<GitChange>, GitError>;
     fn hunks(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<GitHunk>, GitError>;
-    fn stage(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError>;
+    fn stage(&self, root: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError>;
     /// Puts back what is staged at `path`.
-    fn revert(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError>;
+    fn revert(&self, root: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError>;
     /// Where `root` lies in its repository, with a `/` at the end; nothing at its top.
     fn prefix(&self, root: &CanonicalDirectory) -> Result<String, GitError>;
 }
@@ -372,10 +378,13 @@ impl FolderDisk {
     pub fn review(
         &self,
         root: &CanonicalDirectory,
-        changed: Vec<TurnPatch>,
-    ) -> Result<Option<Vec<ReviewFile>>, DomainError> {
+        TurnPatches { opened, files }: TurnPatches,
+    ) -> Result<Option<TurnReview>, DomainError> {
         match self.git.prefix(root) {
-            Ok(prefix) => Ok(Some(changed.into_iter().map(|patch| ReviewFile::new(patch, &prefix)).collect())),
+            Ok(prefix) => {
+                let files = files.into_iter().map(|patch| ReviewFile::new(patch, &prefix)).collect();
+                Ok(Some(TurnReview { opened, files }))
+            }
             Err(GitError::Missing | GitError::NoRepository) => Ok(None),
             Err(error) => Err(error.into()),
         }

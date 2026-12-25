@@ -62,11 +62,16 @@ struct Pane {
     zoom: PageZoom,
     /// The document its view has laid out.
     laid_out: Option<Sha256Digest>,
+    /// Its window is on another page.
+    is_left: bool,
 }
 
 impl Pane {
     /// Digest of the bytes a view or a converter may still ask for.
     fn document_digest(&self) -> Option<Sha256Digest> {
+        if self.is_stopped() {
+            return None;
+        }
         match (&self.status, &self.load) {
             (PreviewStatus::Ready(ready), _) => ready.content.map(|content| content.digest),
             (_, Some(Load { stage: Stage::Converting { content, .. }, .. })) => Some(content.digest),
@@ -87,11 +92,21 @@ impl Pane {
         self.cursor.and_then(|cursor| self.history.get(cursor)).map(|entry| &entry.resource)
     }
 
+    /// Whether what it shows was played until its window left it.
+    fn is_stopped(&self) -> bool {
+        let of_document = |target: &NativeTarget| match target {
+            NativeTarget::Document { format, .. } => *format,
+            NativeTarget::McpApp { .. } => None,
+        };
+        let format = self.web().and_then(|(_, target)| of_document(target));
+        self.is_left && matches!(format, Some(PageFormat::Media(_)))
+    }
+
     /// The document its view lays out or plays, as it stands there or is about to.
     fn layout(&self) -> Option<(&PreviewResourceRef, PageFormat, VerifiedContent)> {
-        let PreviewStatus::Ready(ReadyPreview { content: Some(content), body, .. }) = &self.status else { return None };
-        match body {
-            PreviewBody::Web { target: NativeTarget::Document { resource, format: Some(format), .. }, .. } => {
+        let PreviewStatus::Ready(ReadyPreview { content: Some(content), .. }) = &self.status else { return None };
+        match self.ready_web() {
+            Some((_, NativeTarget::Document { resource, format: Some(format), .. })) => {
                 Some((resource, *format, *content))
             }
             _ => None,
@@ -99,6 +114,10 @@ impl Pane {
     }
 
     fn ready_web(&self) -> Option<(WebSurfaceProfile, &NativeTarget)> {
+        self.web().filter(|_| !self.is_stopped())
+    }
+
+    fn web(&self) -> Option<(WebSurfaceProfile, &NativeTarget)> {
         match &self.status {
             PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { profile, target }, .. }) => {
                 Some((*profile, target))
@@ -218,6 +237,11 @@ impl PreviewService {
     /// Whether `window` last said that it draws the region of its native view.
     pub fn shows_region(&self, window: WindowId) -> bool {
         self.placement.is_drawn(window)
+    }
+
+    /// Whether `window` last said that it is on the page of its preview; `None` if it has none.
+    pub fn page_is_shown(&self, window: WindowId) -> Option<bool> {
+        self.panes.get(&window).map(|pane| !pane.is_left)
     }
 
     /// Whether the entry of `window` is shown in a native view that is not at `bounds` yet.
@@ -365,6 +389,15 @@ impl PreviewService {
             }
             Command::ShowRegion { window, shown } => {
                 out.restore_focus = self.placement.set_drawn(window, shown).restore_focus;
+            }
+            Command::ShowPage { window, shown } => {
+                let Some(pane) = self.panes.get_mut(&window) else { return Ok(()) };
+                let is_over = pane.is_stopped();
+                pane.is_left = !shown;
+                if shown && is_over {
+                    pane.laid_out = None;
+                    self.reauthorise(window, true, ports, out);
+                }
             }
             Command::SetMinimized { window, minimized } => {
                 self.placement.set_minimized(window, minimized);
@@ -828,7 +861,7 @@ fn authorise(
             grant.location.as_ref().is_some_and(|location| lies_within(&location.root, &location.real_path))
         }
         // A part of a message is a rich block or, like the report of a run, a text of its own.
-        (PreviewResourceRef::RunArtifact { .. }, ReadPlan::Bytes { .. })
+        (PreviewResourceRef::RunArtifact { .. } | PreviewResourceRef::AnswerBlock { .. }, ReadPlan::Bytes { .. })
         | (PreviewResourceRef::RichBlock { .. }, ReadPlan::RichBlock { .. } | ReadPlan::Bytes { .. }) => true,
         (PreviewResourceRef::McpAppView { view_id }, ReadPlan::McpApp { view_id: granted }) => view_id == granted,
         _ => false,

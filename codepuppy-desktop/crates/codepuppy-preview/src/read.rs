@@ -34,6 +34,11 @@ impl ReadCheck {
         Ok(Self { kind, form, integrity, ceiling })
     }
 
+    /// Whether it is a text in Markdown.
+    pub fn is_markdown(&self) -> bool {
+        self.kind == ContentKind::MarkdownDoc
+    }
+
     /// Checks `chunks` against everything recorded of them. They are the whole content, in order.
     pub fn check(self, chunks: &[Vec<u8>]) -> Result<CheckedRead, DomainError> {
         let Self { kind, form, integrity, ceiling } = self;
@@ -89,6 +94,13 @@ impl TextLayout {
 pub struct CheckedRead {
     pub(crate) content: VerifiedContent,
     pub(crate) kept: Kept,
+}
+
+impl CheckedRead {
+    /// The text that will be shown, if it is one.
+    pub fn text(&self) -> Option<&Arc<str>> {
+        if let Kept::Text { text, .. } = &self.kept { text.as_ref() } else { None }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

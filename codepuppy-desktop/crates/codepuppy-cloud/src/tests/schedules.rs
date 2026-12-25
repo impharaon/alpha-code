@@ -17,10 +17,7 @@ fn schedule(id: &str) -> CloudScheduleId {
 }
 
 fn form() -> ScheduleForm {
-    let zone = String::from("Asia/Shanghai");
-    ScheduleForm {
-        name: String::from("周报"), cron: String::from("0 9 * * 1"), zone, question: String::from("写周报")
-    }
+    ScheduleForm { name: String::from("周报"), cron: String::from("0 9 * * 1"), question: String::from("写周报") }
 }
 
 fn weekly() -> AutomationId {
@@ -66,6 +63,7 @@ fn ask<T>(
 #[test]
 fn a_schedule_is_made_changed_switched_and_ended() {
     let harness = Harness::new(1);
+    harness.clock.move_to_zone("Asia/Shanghai", 480);
     has(&harness, json!([view("sch_other", "cp-other")]));
     harness.transport.answer(body(&view("sch_1", &key())));
     let kept = ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&weekly(), &form(), true, planner, ctx)).unwrap();
@@ -84,11 +82,13 @@ fn a_schedule_is_made_changed_switched_and_ended() {
     (stopped["enabled"], stopped["disabled_reason"]) = (json!(false), json!("consecutive_failures"));
     harness.transport.answer(body(&stopped));
     let id = schedule("sch_1");
-    let kept = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), planner, ctx)).unwrap();
+    let kept = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), false, planner, ctx)).unwrap();
     assert_eq!((kept.enabled, kept.stopped_by.as_deref()), (false, Some("consecutive_failures")));
     let changed = harness.transport.sent(2);
     assert_eq!((changed.method(), changed.schedule()), (HttpMethod::Patch, Some(&id)));
-    assert!(serde_json::from_slice::<Value>(changed.body()).unwrap().get("enabled").is_none());
+    // Neither does it say where: it goes on at the times of the place it was made in.
+    let said: Value = serde_json::from_slice(changed.body()).unwrap();
+    assert_eq!((said.get("enabled"), said.get("tz")), (None, None));
 
     harness.transport.answer(body(&view("sch_1", "key")));
     assert!(ask(&harness, |jobs, planner, ctx| jobs.turn_schedule(&id, true, planner, ctx)).unwrap().enabled);
@@ -105,10 +105,33 @@ fn a_schedule_is_made_changed_switched_and_ended() {
     assert_eq!(ended, Err(DomainError::Unreachable));
 }
 
+/// Nine o'clock is nine on the wall of whoever chose it, also where the system does not name the zone.
+#[test]
+fn a_time_is_told_to_the_cloud_with_the_zone_of_the_wall_it_was_chosen_at() {
+    let harness = Harness::new(1);
+    let id = schedule("sch_1");
+    let mut told = || {
+        harness.transport.answer(body(&view("sch_1", "key")));
+        ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), true, planner, ctx)).unwrap();
+        let sent: Value =
+            serde_json::from_slice(harness.transport.sent(harness.transport.send_count() - 1).body()).unwrap();
+        sent["tz"].as_str().unwrap().to_owned()
+    };
+    for (minutes, zone) in
+        [(480, "Etc/GMT-8"), (-300, "Etc/GMT+5"), (0, "Etc/GMT+0"), (330, "+05:30"), (-210, "-03:30")]
+    {
+        harness.clock.move_to_offset(minutes);
+        assert_eq!(told(), zone);
+    }
+    harness.clock.move_to_zone("America/New_York", -300);
+    assert_eq!(told(), "America/New_York");
+}
+
 /// It would start again and again, and nobody would know where it comes from.
 #[test]
 fn a_schedule_whose_answer_was_lost_is_found_and_not_made_twice() {
     let harness = Harness::new(1);
+    harness.clock.move_to_zone("Asia/Shanghai", 480);
     let make = |form: &ScheduleForm| {
         ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&weekly(), form, true, planner, ctx))
     };
@@ -154,11 +177,11 @@ fn a_change_whose_answer_was_lost_counts_when_the_cloud_has_it() {
     let id = schedule("sch_1");
     harness.transport.answer(lost());
     has(json!([view("sch_1", key.as_str())]));
-    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), planner, ctx));
+    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), false, planner, ctx));
     assert_eq!(changed.unwrap().id, id);
     harness.transport.answer(lost());
     has(json!([view("sch_1", "cp-before")]));
-    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), planner, ctx));
+    let changed = ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), false, planner, ctx));
     assert_eq!(changed, Err(DomainError::Unreachable), "it still does what it did");
 
     for (on, has_it) in [(true, true), (false, false)] {

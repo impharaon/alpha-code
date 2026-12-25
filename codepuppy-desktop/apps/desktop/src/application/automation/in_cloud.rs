@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CLOUD_ZONE, CloudAnswer, CloudJobState, CloudOwner, CloudPlace, CloudRun, CloudTurn,
+    AutomationTask, CloudAnswer, CloudJobState, CloudOwner, CloudPlace, CloudRun, CloudTurn,
     DomainError as LedgerError, ScheduleSpec, TaskEdit, TaskOptions, cloud_cron,
 };
 use codepuppy_cloud::schedules::{FiredJob, KeptSchedule, ScheduleForm};
@@ -69,7 +69,7 @@ fn place_of(kept: &KeptSchedule, owner: &CloudOwner) -> CloudPlace {
 fn form(name: &str, schedule: &ScheduleSpec, prompt: &str) -> Result<ScheduleForm, HostError> {
     let cron = cloud_cron(schedule).ok_or(HostError::OperationRefused(Message::AutomationCloudInterval))?;
     let name = name.trim().chars().take(NAME_CHARS).collect();
-    Ok(ScheduleForm { name, cron, zone: CLOUD_ZONE.to_owned(), question: prompt.to_owned() })
+    Ok(ScheduleForm { name, cron, question: prompt.to_owned() })
 }
 
 /// Switches all of `turns` or none. What stands otherwise than before is returned in any case: a schedule
@@ -381,13 +381,13 @@ impl HostCore {
         edit: TaskEdit,
         ticket: u64,
     ) -> Result<(), HostError> {
-        let form = self.cloud_form(&id, &edit)?;
+        let (form, timed_anew) = (self.cloud_form(&id, &edit)?, edit.schedule.is_some());
         self.ask_cloud(Asked {
             window,
             press: Press::Save(ticket),
             makes: None,
             work: Box::new(move |desk| {
-                desk.run(|jobs, plan, ctx| jobs.change_schedule(&place.schedule, &form, plan, ctx))
+                desk.run(|jobs, plan, ctx| jobs.change_schedule(&place.schedule, &form, timed_anew, plan, ctx))
             }),
             record: Box::new(move |kept, owner| {
                 Box::new(move |host, ids, clock| {

@@ -376,11 +376,8 @@ impl Shown<'_> {
         let service = self.view.service();
         let place = service.and_then(|service| service.cloud_place(id));
         let due = match place {
-            // Nobody else hears when it came: then the next time is worked out.
-            Some(place) => place.next_due.filter(|_| place.enabled).and_then(|due| {
-                let schedule = &service?.task(id)?.schedule;
-                if due > self.now { Some(due) } else { upcoming_in_cloud(schedule, self.now, 1).pop() }
-            }),
+            // Only its own account hears when it comes after that.
+            Some(place) => place.next_due.filter(|due| place.enabled && *due > self.now),
             None => service.and_then(|service| service.task(id)).and_then(|task| task.next_due),
         };
         due.map_or_else(|| String::from("—"), |due| next_label(due, self.now, self.view.zone(), self.locale))
@@ -400,7 +397,7 @@ impl Shown<'_> {
             max_minutes: TaskOptions::default().max_minutes,
         };
         let upcoming = schedule.as_ref().map(|schedule| match new.in_cloud {
-            true => upcoming_in_cloud(schedule, self.now, UPCOMING),
+            true => upcoming_in_cloud(schedule, self.now, self.view.zone(), UPCOMING),
             false => upcoming(schedule, self.now, self.view.zone(), UPCOMING),
         });
         let upcoming = upcoming.unwrap_or_default();

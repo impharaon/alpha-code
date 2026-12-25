@@ -571,12 +571,10 @@ fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
     let (ids, clock) = (SequentialIdMint::default(), ManualClock::starting_at(UtcTimestamp::from_epoch_millis(9)));
     let ctx = CloudContext { transport: &transport, storage: &Forgets, ids: &ids, clock: &clock, account: &First };
     let jobs = CloudJobService::default();
-    let form = ScheduleForm {
-        name: String::from("周报"),
-        cron: String::from("0 9 * * 1"),
-        zone: String::from("Asia/Shanghai"),
-        question: String::from("写周报"),
-    };
+    let form =
+        ScheduleForm {
+            name: String::from("周报"), cron: String::from("0 9 * * 1"), question: String::from("写周报")
+        };
     let automation = codepuppy_contracts::entities::AutomationId::new("auto_1").unwrap();
     let id = jobs.make_schedule(&automation, &form, true, &planner, &ctx).unwrap().id;
     jobs.turn_schedule(&id, false, &planner, &ctx).unwrap();

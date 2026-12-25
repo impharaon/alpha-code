@@ -754,6 +754,35 @@ fn the_answer_is_opened(has_folder: bool) {
     assert_eq!(read.matches("https://example.com/news").count(), 1, "{read}");
 }
 
+/// Nine is nine on the wall of whoever made the task, wherever it is started from, and stays that as long as
+/// nobody chooses another time.
+#[test]
+fn a_task_that_moves_to_the_cloud_runs_at_the_time_it_ran_at_here() {
+    let world = World::new("cloud-new-york");
+    world.clock.move_to_zone("America/New_York", -300);
+    let (_host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    let told = || (kept(&world)[0]["cron"].clone(), kept(&world)[0]["tz"].clone());
+    assert_eq!(told(), (json!("0 9 * * *"), json!("America/New_York")));
+
+    // On a journey another name moves nothing, and another time is one of the wall there.
+    world.clock.move_to_zone("Europe/Paris", 60);
+    pass(&world, &mut rt, 601_000);
+    press(&mut rt, "automation/tab#1");
+    fill(&mut rt, TextInput::Name.key(), " (news)");
+    press(&mut rt, "automation/tab#2");
+    settled(&mut rt);
+    assert!(kept(&world)[0]["name"].as_str().unwrap().ends_with("(news)"), "{:?}", changes(&world));
+    assert_eq!(told(), (json!("0 9 * * *"), json!("America/New_York")));
+    press(&mut rt, "automation/clock");
+    press(&mut rt, "automation/clock#0");
+    settled(&mut rt);
+    assert_eq!(told().1, json!("Europe/Paris"), "{:?}", told());
+}
+
 /// Every file has a name of its own, whatever the ones before it are called and on a disk that does not tell
 /// upper from lower case.
 #[test]
@@ -856,11 +885,11 @@ fn a_list_of_files_that_was_refused_is_asked_for_again() {
     assert_eq!(world.platform.count("GET /v1/cloud/artifacts/art_a/content"), 1, "what is there is not fetched again");
 }
 
-/// The page says when the cloud really comes: at the times of what it was sent, in the zone it counts in.
+/// The page says when the cloud really comes: at the times of what it was sent, by the clock on the wall here.
 #[test]
 fn what_comes_next_is_what_the_cloud_goes_by() {
     let world = World::new("cloud-upcoming");
-    // Noon where the cloud counts, and seven minutes; on the wall here it is an hour later.
+    // One o'clock and seven minutes on the wall here.
     world.clock.advance_millis(7 * 60_000);
     world.clock.move_to_offset(540);
     let (_host, mut rt) = opened_on(&world);
@@ -878,7 +907,7 @@ fn what_comes_next_is_what_the_cloud_goes_by() {
     assert_eq!(times(&rt), ["13:30", "14:00"], "twice an hour by the clock of the cloud");
     press(&mut rt, "automation/repeat");
     press(&mut rt, "automation/repeat#0");
-    assert_eq!(times(&rt), ["10:00", "10:00"], "nine where the cloud counts");
+    assert_eq!(times(&rt), ["09:00", "09:00"], "nine there is nine here");
     press(&mut rt, PLACE_HERE);
     assert_eq!(times(&rt), ["09:00", "09:00"]);
     press(&mut rt, PLACE_CLOUD);

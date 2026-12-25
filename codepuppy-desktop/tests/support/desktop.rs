@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId, WindowId,
+};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
@@ -520,6 +522,12 @@ pub fn press_only<S>(rt: &mut Runtime<S>, key: &str) {
     rt.frame(1.0 / 60.0);
     rt.settle_all();
     rt.frame(0.0);
+}
+
+/// The messages of the chat of `window` the engine did not say it has yet.
+pub fn on_its_way(host: &DesktopHost, window: WindowId) -> Vec<String> {
+    let (session, key) = (host.session_snapshot(), host.draft_key(window).unwrap());
+    session.on_its_way(&key).into_iter().map(|(_, sent)| sent.text.clone()).collect()
 }
 
 /// Lets queued settings writes and memory jobs land and redraws, as the window's poll would.

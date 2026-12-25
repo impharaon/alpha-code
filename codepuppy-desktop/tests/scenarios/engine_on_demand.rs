@@ -1,6 +1,6 @@
 //! Scenario (C4, AC-04, AC-14, RT-04, RT-07..RT-10): the engine as a host in Production uses it. It
 //! starts when something first needs it, once for everybody who waits; a prompt that waits is not
-//! recorded as sent and its draft stays until the engine admitted it; a running turn keeps the
+//! recorded as sent and is on its way until the engine admitted it; a running turn keeps the
 //! engine, idleness reclaims it and the next prompt starts it again; an account change ends what
 //! was asked for under the earlier account; an engine someone else runs is only ever left.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -135,12 +135,7 @@ fn the_first_prompt_starts_the_engine_once_and_is_on_its_way_until_it_is_admitte
     press_send(&host, window, "hello");
     gate.wait_entered(1);
     host.poll_background();
-    let key = host.draft_key(window).unwrap();
-    let on_its_way = || {
-        let session = host.session_snapshot();
-        session.on_its_way(&key).into_iter().map(|(_, sent)| sent.text.clone()).collect::<Vec<_>>()
-    };
-    assert_eq!((host.draft(window).as_str(), on_its_way()), ("", vec![String::from("hello")]));
+    assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("", vec![String::from("hello")]));
     assert!(host.session_snapshot().submissions.is_empty(), "nothing is recorded as sent before there is an engine");
     assert!(outside.engine.prompts.submitted().is_empty());
     // An impatient second press adds nothing.
@@ -150,7 +145,7 @@ fn the_first_prompt_starts_the_engine_once_and_is_on_its_way_until_it_is_admitte
     poll_until(&host, "the prompt", |_| !outside.engine.prompts.submitted().is_empty());
     host.flush_background();
     assert_eq!(outside.engine.prompts.submitted().len(), 1, "one press, one prompt");
-    assert_eq!((host.draft(window).as_str(), on_its_way()), ("", Vec::new()));
+    assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("", Vec::new()));
     assert_eq!(engine_states(&host), [RuntimeState::Ready]);
 
     press_send(&host, window, "and again");

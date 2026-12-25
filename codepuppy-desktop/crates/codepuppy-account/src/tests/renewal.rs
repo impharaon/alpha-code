@@ -93,6 +93,24 @@ fn an_issuer_that_does_not_answer_is_asked_again_after_half_a_minute() {
     assert_eq!(due_after(&h), 30 * SECOND, "nor does it matter that they ended");
 }
 
+/// The calls wait only while there is nothing left to go on with and the issuer gave no other.
+#[test]
+fn calls_wait_for_credentials_from_a_renewal_in_vain_after_their_end_until_the_next_one_comes() {
+    for in_vain in [unanswered as fn() -> RenewalOutcome, useless] {
+        let h = due();
+        renews(&h, in_vain());
+        assert!(!h.service.waits_for_credentials(), "they are good for another five minutes");
+        h.clock.advance_millis(5 * MINUTE);
+        assert!(h.service.waits_for_credentials());
+        renews(&h, renewed_for(15 * MINUTE));
+        assert!(!h.service.waits_for_credentials());
+        h.clock.advance_millis(60 * MINUTE);
+        assert!(!h.service.waits_for_credentials(), "nobody has asked in vain for the ones after them");
+        h.service.sign_out();
+        assert!(!h.service.waits_for_credentials());
+    }
+}
+
 /// An issuer like that was once asked for ever, every half minute.
 #[test]
 fn an_issuer_that_is_of_no_use_is_asked_once_more_at_the_end_and_then_every_quarter_of_an_hour() {

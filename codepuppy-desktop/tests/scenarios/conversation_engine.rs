@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use candidate::*;
 use codepuppy_automation::RunPhase;
 use codepuppy_contracts::entities::{EnginePurpose, InstallScope, SessionId};
-use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptDelivery;
@@ -53,7 +53,7 @@ use feature_conversation::{
 };
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
 use feature_workspace::FeatureAction as WorkspaceAction;
-use production::poll_until;
+use production::{CountingKeys, poll_until};
 use serde_json::{Value, json};
 use support::*;
 
@@ -579,41 +579,67 @@ fn a_turn_that_outlasts_its_credentials_goes_on_with_good_ones() {
     run.quits();
 }
 
-/// The computer slept past the end of the credentials in the middle of a turn, and the network is not back yet when it
-/// wakes: the renewal has to be tried again. The turn waits for it. Nothing goes out with what has ended.
-#[test]
-fn a_turn_goes_on_after_a_sleep_although_the_first_renewal_does_not_get_through() {
-    let machine = machine("chat-slept");
-    let mut run = Run::start(&machine);
+/// The computer sleeps past the end of the credentials in the middle of a turn, and the network is not back yet when it
+/// wakes: the first renewal does not get through. The turn is at the point where the model is to be asked again.
+fn sleeps_past_its_credentials(machine: &Machine, run: &mut Run<'_>) {
     run.begins();
     choose_tier(&mut run.rt, PermissionTier::Ask);
     let command = json!({ "command": "cat notes.txt", "description": "Reads the notes" });
     machine.gateway.calls_next("call_slept", "shell", &command);
-    machine.gateway.says_next("on friday");
     run.send("when is it?", SEND);
     run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
-
-    let (clock, platform) = (&machine.world.clock, &machine.world.platform);
-    let renewals = || platform.count("POST /auth/token") - 1;
     {
-        let mut platform = platform.state();
+        let mut platform = machine.world.platform.state();
         platform.next.insert("POST /auth/token".into(), [Fate::Lost].into());
         platform.expired.insert(access_token("acct_a", "model.invoke", 1));
         platform.clock = Some(NOW + 2 * TOKEN_LIFE);
     }
-    clock.advance_millis((TOKEN_LIFE + 60_000).try_into().unwrap());
+    machine.world.clock.advance_millis((TOKEN_LIFE + 60_000).try_into().unwrap());
     press(&mut run.rt, &card("allow-once"));
-    run.wait("the first try", |_| renewals() == 1);
-    // The command ends, and the model is to be told what it said.
+    run.wait("the first try", |_| machine.world.platform.count("POST /auth/token") == 2);
     run.wait("the command", |rt| element(rt, &card("allow-once")).is_none());
+}
+
+/// The turn waits for the renewal, which is tried again. Nothing goes out with what has ended.
+#[test]
+fn a_turn_goes_on_after_a_sleep_although_the_first_renewal_does_not_get_through() {
+    let machine = machine("chat-slept");
+    let mut run = Run::start(&machine);
+    sleeps_past_its_credentials(&machine, &mut run);
+    machine.gateway.says_next("on friday");
     let until = Instant::now() + std::time::Duration::from_secs(2);
     run.wait("what the turn does without credentials", |_| Instant::now() > until);
     assert_eq!(machine.gateway.turns().len(), 1, "it was asked with what had ended");
-    clock.advance_millis(31_000);
+    machine.world.clock.advance_millis(31_000);
     run.ends_with("on friday");
     let bearers: Vec<_> = machine.gateway.turns().into_iter().map(|turn| turn.bearer.unwrap()).collect();
     let [first, second] = bearers.as_slice() else { panic!("{} requests of the turn", bearers.len()) };
     assert!(first != second && subject_of(second) == "acct_a");
+    run.quits();
+}
+
+/// Meanwhile the chat says what it waits for, and the user can stop it like any other turn.
+#[test]
+fn a_turn_that_waits_for_credentials_says_why_and_can_be_stopped() {
+    let machine = machine("chat-slept-stop");
+    let mut run = Run::start(&machine);
+    sleeps_past_its_credentials(&machine, &mut run);
+    let reason = I18nCatalog::new(Locale::EnUs).text(Message::AccountUnreachable);
+    // The line over the steps of the turn says what it is at.
+    let says_why = |rt: &Runtime<WindowShell>| {
+        let mut lines =
+            rt.elements().into_iter().filter(|line| line.key.as_ref().is_some_and(|key| key.ends_with(":steps")));
+        lines.any(|line| line.label.as_deref() == Some(reason))
+    };
+    run.wait("the reason", says_why);
+    press(&mut run.rt, STOP);
+    run.wait("the end of the turn", |rt| node(rt, STOP).is_none() && !says_why(rt));
+    machine.gateway.says_next("again");
+    machine.world.clock.advance_millis(31_000);
+    run.wait("the renewal", |_| machine.world.platform.count("POST /auth/token") == 3);
+    assert_eq!(machine.gateway.turns().len(), 1, "the turn that was stopped asks nobody");
+    run.send("and now?", SEND);
+    run.ends_with("again");
     run.quits();
 }
 
@@ -1369,4 +1395,168 @@ fn a_run_that_waited_for_a_command_ends_with_its_engine() {
         runs.len() == 2 && runs.iter().all(|run| run.phase.is_terminal())
     });
     run.quits();
+}
+
+// ── who pays for the work done for a chat ────────────────────────────────────────────────────
+
+/// Where the service of the user is, which only a program that was told of its certificate trusts.
+const LAB: &str = "lab.example.com";
+/// Names the folder with that certificate to the program that runs a case of this part.
+const TRUSTING: &str = "CODEPUPPY_CASE_TRUSTS";
+const OWN_KEY: &str = "sk-own-0001";
+const OWN_MODEL: &str = "own-large";
+const PLATFORM_MODEL: &str = "deepseek-v4-flash";
+
+/// Runs `case` over a computer with the service at [`LAB`], in a program of its own: an engine passes on which
+/// certificates its application was told to trust as it started.
+fn with_a_service(name: &str, case: impl FnOnce(&Machine)) {
+    let Some(folder) = std::env::var_os(TRUSTING) else {
+        let folder = TempRoot::new(&format!("{name}-trust"), BuildChannel::Dev);
+        std::fs::create_dir_all(&folder.path).unwrap();
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        let ended = program
+            .args([name, "--exact", "--nocapture"])
+            .env(TRUSTING, &folder.path)
+            .env("NODE_EXTRA_CA_CERTS", folder.path.join("certificate.pem"))
+            .status();
+        assert!(ended.unwrap().success(), "{name}");
+        return;
+    };
+    let platform = Platform::start();
+    let gateway = Gateway::start(&platform);
+    let place = TempRoot::new(&format!("{name}-folder"), BuildChannel::Dev);
+    std::fs::create_dir_all(&place.path).unwrap();
+    write(&place.path.join("notes.txt"), b"friday\n");
+    let (install, _) = engine_of(&place.path);
+    let service = FarEnd::start(Path::new(&folder), runtime_of(&install), &gateway, &[LAB]);
+    let upstream = ToUpstream::at(service.address);
+    let world =
+        World::among(TempRoot::new(name, BuildChannel::Dev), place, CountingKeys::default(), platform, upstream);
+    let (folder, clock) = (world.folder.path.clone(), world.clock.clone());
+    case(&Machine::behind(gateway, world, &folder, clock, 0));
+}
+
+/// The user is signed in and has a service of their own, which the chat works with.
+fn begins_on_an_own_key(run: &mut Run<'_>) {
+    run.begins();
+    show_providers(&mut run.rt);
+    press(&mut run.rt, "models/providers-add");
+    let other = I18nCatalog::new(Locale::EnUs).text(Message::ProvidersOther);
+    pick_option(&mut run.rt, "models/provider-choice", other);
+    let address = format!("https://{LAB}/v1");
+    for (field, typed) in [("name", "Lab"), ("url", address.as_str()), ("model", OWN_MODEL), ("key", OWN_KEY)] {
+        fill(&mut run.rt, &format!("models/custom-{field}"), typed);
+    }
+    press(&mut run.rt, "models/provider-save");
+    run.wait("the service", |rt| element(rt, "models/provider-dialog").is_none());
+    picks_the_own_model(run);
+}
+
+/// The chat works with the model of the user's own service.
+fn picks_the_own_model(run: &mut Run<'_>) {
+    go(&mut run.rt, Surface::Models);
+    press(&mut run.rt, "models/picker");
+    run.wait("its model", |rt| offers(rt, "models/picker-option-custom", OWN_MODEL).is_some());
+    choose(&mut run.rt, "models/picker-option-custom", OWN_MODEL);
+    go(&mut run.rt, Surface::Conversation);
+}
+
+/// Has the model of a new chat send out the subagent `input` asks for, and waits until everybody is done. Returns who
+/// paid for the requests of the chat, the one for its title among them, and for those of the subagent, each with
+/// the model.
+fn sends_out(run: &mut Run<'_>, input: &Value) -> [Vec<(&'static str, String)>; 2] {
+    let gateway = &run.machine.gateway;
+    let before = gateway.calls();
+    gateway.calls_next("call_sub", "subagent", input);
+    // The chat, its subagent, and the chat once more if it hears of it later than that: who is first is not said.
+    for _ in 0..3 {
+        gateway.says_next("done");
+    }
+    run.send("have somebody look", SEND);
+    let asked = || gateway.all_calls().into_iter().skip(before);
+    run.wait("the report of the subagent", |rt| {
+        asked().map(|call| call.session).collect::<BTreeSet<_>>().len() == 2
+            && drawn(rt).iter().any(|(key, said)| key.ends_with(":body") && said == "Looks")
+    });
+    run.ends_with("done");
+    let session = run.session();
+    let (chat, others): (Vec<_>, Vec<_>) = asked().partition(|call| call.session.as_deref() == Some(session.as_str()));
+    [chat, others].map(|calls| {
+        let of = |call: ModelCall| {
+            let who = if call.bearer.as_deref() == Some(OWN_KEY) { "user" } else { "platform" };
+            (who, call.body["model"].as_str().unwrap().to_owned())
+        };
+        calls.into_iter().map(of).collect()
+    })
+}
+
+/// The model of the chat fills in a model of the platform for the subagent it sends out. The user pays for the chat
+/// with a key of their own, and nobody asked them: the subagent works with the model of the chat, and the
+/// answer says so.
+#[test]
+fn a_model_that_was_not_named_by_the_user_does_not_change_who_pays() {
+    with_a_service("a_model_that_was_not_named_by_the_user_does_not_change_who_pays", |machine| {
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        let named = format!("codepuppy/{PLATFORM_MODEL}");
+        let input = json!({ "agent": "general", "description": "Looks", "prompt": "look", "model": named });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert_eq!(subagent, [("user", OWN_MODEL.to_owned())]);
+        let answered = machine.gateway.turns().iter().flat_map(|turn| turn.texts("tool")).collect::<Vec<_>>();
+        assert!(answered.iter().any(|said| said.contains(&named) && said.contains("lab/own-large")), "{answered:?}");
+        run.quits();
+    });
+}
+
+/// An agent the user wrote a model of the platform into runs with it, whoever pays for the chat.
+#[test]
+fn an_agent_of_the_user_runs_with_the_model_they_gave_it() {
+    with_a_service("an_agent_of_the_user_runs_with_the_model_they_gave_it", |machine| {
+        let agent = json!({
+            "mode": "subagent", "description": "Looks around", "system": "Look around.",
+            "model": format!("codepuppy/{PLATFORM_MODEL}"),
+        });
+        let config = json!({ "agents": { "scout": agent } });
+        write(machine.world.root.compose().layout.path(LayoutKey::Config), config.to_string().as_bytes());
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        let input = json!({ "agent": "scout", "description": "Looks", "prompt": "look" });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert_eq!(subagent, [("platform", PLATFORM_MODEL.to_owned())]);
+        run.quits();
+    });
+}
+
+/// A project the user allowed names a model of the platform for its agents and for the titles of its chats. Neither
+/// moves a chat of the user's own service to the balance of their account.
+#[test]
+fn what_an_allowed_project_names_does_not_change_who_pays() {
+    with_a_service("what_an_allowed_project_names_does_not_change_who_pays", |machine| {
+        let model = format!("codepuppy/{PLATFORM_MODEL}");
+        let translator = json!({ "mode": "subagent", "model": model, "prompt": "Translate." });
+        let ours = json!({ "agent": { "translator": translator, "title": { "model": model } } });
+        let file = machine.world.folder.path.join(".codepuppy/codepuppy.jsonc");
+        write(&file, ours.to_string().as_bytes());
+
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        machine.gateway.says_next("hello");
+        run.send("hi", SEND);
+        run.wait("the question about the project", |rt| element(rt, "app/project-trust:allow").is_some());
+        press(&mut run.rt, "app/project-trust:allow");
+        run.wait("the answer", |rt| element(rt, "app/project-trust:allow").is_none());
+        run.ends_with("hello");
+        run.quits();
+
+        let mut run = Run::start(machine);
+        picks_the_own_model(&mut run);
+        let input = json!({ "agent": "translator", "description": "Looks", "prompt": "look" });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert!(chat.len() >= 3, "one of them asked for the title: {chat:?}");
+        assert_eq!(subagent, [("user", OWN_MODEL.to_owned())]);
+        run.quits();
+    });
 }

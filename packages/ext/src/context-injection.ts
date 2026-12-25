@@ -709,6 +709,9 @@ export const INSTALL_CUT_OFF_ID = "install.cut-off"
 export const INSTALL_CUT_OFF_NOTE =
   "This command was cut off, and how far it came is not known: what it installs may be there, in part, or not at all. Look first, and run it again only if it is missing. Do not say that it is installed before you have seen it."
 
+/** A subagent that works with another model than the one named for it (`work-model.ts`). */
+export const WORK_MODEL_ID = "subagent.work-model"
+
 /**
  * What the app found where an install puts its programs, once its command had ended. A manager only says that it is done: whether
  * the program can be called is another question, and a folder on no PATH is the usual reason why it cannot.
@@ -750,6 +753,7 @@ export const CONTEXT_INJECTIONS: readonly ContextInjection[] = Object.freeze([
   defineWrapper({ id: PACKAGE_LANGUAGE_RESULT_ID, sink: "tool-output", template: "Language server {label}\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_LANGUAGE_CONTEXT_ID, sink: "system", template: "Language server diagnostics from a file opened in the app: {label}\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_MEMORY_ID, sink: "system", template: "Agent memory file: {label}\nUse the existing file tools and permissions to read and update durable notes there.\n{body}", maxBytes: CAP_DESCRIPTION }),
+  defineWrapper({ id: WORK_MODEL_ID, sink: "tool-output", template: "This subagent works with {label}, not with {body}: the other model would change who pays, and only the user decides that.", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: INSTALL_OUTCOME_ID, sink: "tool-output", template: "Where this command installs programs ({label}):\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineTemplate({ id: PACKAGE_PARTIAL_ID, sink: "system", template: "Partial task: {name}. Continue the child session for remaining work.", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: USER_MEMORY_CONTEXT_ID, sink: "system", template: USER_MEMORY_CONTEXT_TEMPLATE, maxBytes: CAP_DESCRIPTION }),

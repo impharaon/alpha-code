@@ -146,7 +146,7 @@ fn at(props: &ViewProps) -> Going {
     match &props.elicitation {
         _ if props.approval.is_some() => Going::WaitsForDecision,
         Some(asked) if asked.is_open() => Going::WaitsForAnswer,
-        _ => Going::On,
+        _ => props.held_up_by.filter(|_| props.running()).map_or(Going::On, Going::HeldUp),
     }
 }
 

@@ -560,6 +560,8 @@ pub struct ViewProps {
     /// The last thing the user said. Another one takes the page to its end.
     pub newest: Option<String>,
     pub execution: ExecutionView,
+    /// What keeps the answer that runs from going on.
+    pub held_up_by: Option<Message>,
     /// In the order they were sent.
     pub sending: Vec<SendingView>,
     pub queued: Vec<QueuedPromptView>,
@@ -625,6 +627,7 @@ impl ViewProps {
             turns: BTreeMap::new(),
             newest: None,
             execution: ExecutionView::Idle,
+            held_up_by: None,
             sending: Vec::new(),
             queued: Vec::new(),
             checkpoint: None,

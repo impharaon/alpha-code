@@ -486,7 +486,7 @@ impl Gateway {
     }
 
     /// Every request to a model, in order, the ones that name a session included.
-    fn all_calls(&self) -> Vec<ModelCall> {
+    pub fn all_calls(&self) -> Vec<ModelCall> {
         let Reach::Here(serving) = &self.reach else {
             let said = self.reach.ask("calls", Value::Null);
             let text = |call: &Value, name: &str| call[name].as_str().map(str::to_owned);

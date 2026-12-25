@@ -1149,6 +1149,15 @@ export function buildWriteScopeReply(id: number, result: WriteScopeReply["result
   return reply
 }
 
+/** Whether a model of the provider `named`, which somebody else than the user names, counts in a chat on `chat`: `suggestion_counts` of `codepuppy-models` answers. */
+export function buildModelSuggestionRequest(id: number, input: { chat: string; named: string }) {
+  return { type: "codepuppy.model.suggestion.request", id, chat: input.chat, named: input.named } as const
+}
+export function parseModelSuggestionReply(value: unknown): { counts: boolean } | undefined {
+  if (!isRecord(value) || value.type !== "codepuppy.model.suggestion.reply" || !isId(value.id) || !closedKeys(value, ["type", "id", "counts"]) || typeof value.counts !== "boolean") return
+  return { counts: value.counts }
+}
+
 export function buildPackageManagerControlRequest(id: number, request: PackageManagerControl): PackageManagerControlRequest {
   return { type: "codepuppy.package-manager.request", id, request }
 }

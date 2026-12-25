@@ -20,6 +20,8 @@ pub(crate) enum Going {
     /// The user has to allow something or not.
     WaitsForDecision,
     WaitsForAnswer,
+    /// It cannot go on by itself just now, for this reason.
+    HeldUp(Message),
 }
 
 /// The turn the steps belong to.
@@ -426,6 +428,7 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
     let line = match going {
         None => line.took(time.took.map(|took| catalog.duration(took))),
         Some(Going::On) => line.running(doing(&steps, catalog), Message::ConversationTurnRunning),
+        Some(Going::HeldUp(why)) => line.running(StepsNow::Doing { words: why.into(), object: None, step: None }, why),
         Some(Going::WaitsForDecision) => {
             waiting(line, Message::ConversationWaitsDecision, Message::ConversationWaitsDecisionHint, catalog)
         }

@@ -1036,6 +1036,11 @@ impl HostCore {
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
             None => {}
         }
+        let bound = key.as_ref().and_then(|key| snapshot.bound_model(key));
+        if bound.is_some_and(|(model, _)| self.models.is_of_the_platform(model)) && self.account.waits_for_credentials()
+        {
+            props.held_up_by = Some(Message::AccountUnreachable);
+        }
         if let feature_conversation::ExecutionView::Disconnected { pending_reconcile } = &mut props.execution {
             *pending_reconcile &= !session.is_some_and(|session| self.server.is_out_of_reach(session));
         }

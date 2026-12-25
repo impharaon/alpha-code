@@ -720,7 +720,10 @@ impl AccountService {
                 state.plan.was_useless();
                 Ok(RenewalSettlement::Retained)
             }
-            RenewalOutcome::Failed(MutationFailure::Ambiguous { .. }) => Ok(RenewalSettlement::Retained),
+            RenewalOutcome::Failed(MutationFailure::Ambiguous { .. }) => {
+                state.plan.failed();
+                Ok(RenewalSettlement::Retained)
+            }
         }
     }
 
@@ -757,6 +760,15 @@ impl AccountService {
         let can_renew = state.auth == AuthState::SignedIn && state.credentials.refresh_token().is_some();
         let is_due = can_renew && state.renewal.is_none() && state.plan.is_due(self.time_for(&state), ends_at);
         is_due.then_some((state.epoch, state.generation))
+    }
+
+    /// Whether the calls of the platform's models wait for new credentials: those that are held have ended, and the
+    /// issuer could not be asked for others so far.
+    pub fn waits_for_credentials(&self) -> bool {
+        let state = self.state();
+        let purpose = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+        let held = state.credentials.token_for(purpose, self.time_for(&state));
+        state.plan.was_in_vain() && matches!(held, Err(CredentialError::Expired(_)))
     }
 
     /// Waits until the renewal `ticket` of `epoch` ended.

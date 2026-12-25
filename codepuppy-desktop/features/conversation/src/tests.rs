@@ -774,6 +774,18 @@ fn a_running_turn_says_what_it_does_now() {
 }
 
 #[test]
+fn a_running_turn_that_is_held_up_says_why_until_it_is_stopped() {
+    let rows = vec![asked("msg_1", "查一查"), used("a", "read", "/a/b.md")];
+    let why = Some(Message::AccountUnreachable);
+    let held = ViewProps { execution: ExecutionView::Running, held_up_by: why, ..chat(rows) };
+    let says = |props: &ViewProps| label(&runtime(props), "conversation/turn-msg_1:steps");
+    assert_eq!(says(&held), "账户服务暂时连不上，请检查网络后重试");
+    assert_eq!(says(&ViewProps { held_up_by: None, ..held.clone() }), "正在思考 第 1 步");
+    assert_eq!(says(&ViewProps { execution: ExecutionView::Stopping, ..held.clone() }), "正在思考 第 1 步");
+    assert_eq!(says(&ViewProps { execution: ExecutionView::Idle, ..held }), "已处理 1 步");
+}
+
+#[test]
 fn a_turn_that_waits_for_the_user_says_for_what_and_only_the_last_one_does() {
     let props = waiting_for_approval();
     let rt = runtime(&props);

@@ -20,9 +20,7 @@ use codepuppy_models::custom_providers::{
 };
 use codepuppy_models::recovery::RecoveryPage;
 use codepuppy_models::{BYOK_ADAPTERS, keyed_byok_providers};
-use codepuppy_session::{
-    Command as SessionCommand, DomainError, DraftKey, SessionService, Snapshot as SessionSnapshot, SubmissionState,
-};
+use codepuppy_session::{DraftKey, Snapshot as SessionSnapshot, SubmissionState};
 use codepuppy_storage::{CustomProviderCompat, CustomProviderRecordV1, CustomProvidersDocumentV1};
 use codepuppy_ui::components::Checked;
 use feature_models::{
@@ -114,21 +112,6 @@ pub fn check_send(models: &ModelsSnapshot, draft: &str) -> SendCheck {
         Ok(model) => SendCheck::Ready { model: model.map(ModelKey::engine_ref), variant: models.variant.clone() },
         Err(reason) => SendCheck::Blocked(reason),
     }
-}
-
-/// Appends typed text to the draft of `key`.
-pub fn append_draft(session: &mut SessionService, key: &DraftKey, typed: &str) -> Result<(), DomainError> {
-    let text = format!("{}{typed}", draft_text(session.snapshot(), key));
-    session.apply(SessionCommand::EditDraft { key: key.clone(), text }).map(|_| ())
-}
-
-/// Removes the last character of the draft of `key`.
-pub fn delete_backward(session: &mut SessionService, key: &DraftKey) -> Result<(), DomainError> {
-    let mut text = draft_text(session.snapshot(), key).to_owned();
-    if text.pop().is_none() {
-        return Ok(());
-    }
-    session.apply(SessionCommand::EditDraft { key: key.clone(), text }).map(|_| ())
 }
 
 /// The way to the page the models domain names for a blocked send.

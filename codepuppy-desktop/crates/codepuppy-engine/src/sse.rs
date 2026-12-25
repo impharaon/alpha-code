@@ -135,6 +135,8 @@ pub struct EngineApproval {
     pub directory: Result<CanonicalDirectory, DirectoryRefusal>,
     pub action: String,
     pub resources: Vec<String>,
+    /// What "always allow" saves for this request, as the engine stated it (`save` of `Permission.Request`).
+    pub save: Vec<String>,
     /// The tool call that asks.
     pub source: Option<ApprovalSource>,
     /// What the tool added, as the engine sent it.
@@ -151,16 +153,38 @@ impl EngineApproval {
         named.filter_map(canonical_identity).next()
     }
 
+    /// Whether the request is on the identity axis (`metadata.policy` present as an object).
+    pub fn has_policy(&self) -> bool {
+        self.metadata.get("policy").is_some_and(serde_json::Value::is_object)
+    }
+
     /// Why the gate of the extension asks (`askedBy`, `packages/ext/src/policy/gate.ts`). `None` when it is
     /// not the gate that asks; what it says that this build does not know is [`AskedBy::Unknown`].
     pub fn asked_by(&self) -> Option<AskedBy> {
-        self.metadata.get("policy")?;
+        if !self.has_policy() {
+            return None;
+        }
         Some(match self.gate("askedBy") {
             Some("policy") => AskedBy::Policy,
             Some("ruleset") => AskedBy::Rule,
             Some("install") => AskedBy::Install,
             _ => AskedBy::Unknown,
         })
+    }
+
+    /// The canonical tool identity carried by `metadata.policy.canonical`, when present.
+    pub fn policy_canonical(&self) -> Option<&str> {
+        self.gate("canonical").filter(|value| !value.trim().is_empty())
+    }
+
+    /// The binding digest carried by `metadata.policy.bindingDigest`, when present.
+    pub fn binding_digest(&self) -> Option<&str> {
+        self.gate("bindingDigest").filter(|value| !value.trim().is_empty())
+    }
+
+    /// The project directory carried by `metadata.policy.directory`, when present.
+    pub fn policy_directory(&self) -> Option<&str> {
+        self.gate("directory").filter(|value| !value.trim().is_empty())
     }
 
     /// Whether a shell is to run what this names: the engine asks for its own action, the gate of the extension

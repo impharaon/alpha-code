@@ -884,6 +884,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         directory: Ok(outside.config().workspace.unwrap()),
         action: action.to_owned(),
         resources: vec![resource.to_owned()],
+        save: vec![resource.to_owned()],
         source: None,
         metadata: serde_json::Value::Null,
         message: None,

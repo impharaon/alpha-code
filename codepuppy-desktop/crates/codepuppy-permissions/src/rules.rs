@@ -494,6 +494,34 @@ pub fn persistable_rules_for_call(
     Ok(vec![CapabilityRule::from(grant)])
 }
 
+/// The capability rules that remember what a non-shell capability request explicitly named in
+/// `request.save` (`edit`, `read`, `external_directory` read, `webfetch`, `task`, …). Returns `None`
+/// when `action` or `save` carries nothing persistable.
+pub fn capability_rules_from_save(action: &str, save: &[String], saved_at: SavedAt) -> Option<Vec<CapabilityRule>> {
+    if action.is_empty() {
+        return None;
+    }
+    let mut rules = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for resource in save {
+        if resource.is_empty() || seen.contains(&resource.as_str()) {
+            continue;
+        }
+        let grant = CapabilityGrant {
+            action: action.to_owned(),
+            resource: resource.clone(),
+            exact: false,
+            saved_at: saved_at.clone(),
+        };
+        if grant.validate().is_err() || grant.allows_every_command() {
+            return None;
+        }
+        seen.push(resource.as_str());
+        rules.push(CapabilityRule::from(grant));
+    }
+    (!rules.is_empty()).then_some(rules)
+}
+
 /// `#[serde(with)]` codec for an optional digest in the `sha256:<hex>` form.
 mod optional_prefixed_digest {
     use super::{Deserialize, Deserializer, Serializer, Sha256Digest};
@@ -897,6 +925,16 @@ impl CapabilityRulesDocument {
         let Some(command) = exact_command(facts) else { return false };
         let same = |grant: &CapabilityGrant| grant.exact && grant.key() == (SHELL_ACTION, command.as_str());
         self.grants_for(partition).iter().any(same)
+    }
+
+    /// Whether `partition` has saved grants covering every resource of `action` (`capabilityRulesAllow`
+    /// in `packages/ext/src/policy/store.ts`).
+    pub fn remembers_action(&self, partition: &PolicyPartition, action: &str, resources: &[String]) -> bool {
+        if action.is_empty() || resources.is_empty() {
+            return false;
+        }
+        let grants = self.grants_for(partition);
+        resources.iter().all(|resource| grants.iter().any(|grant| grant.action == action && grant.covers(resource)))
     }
 
     /// Saves a rule the document can state — an `allow` of one [`PolicySelector::Capability`]

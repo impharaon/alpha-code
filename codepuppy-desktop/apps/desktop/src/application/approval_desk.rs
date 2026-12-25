@@ -47,9 +47,11 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonica
 use codepuppy_permissions::free_writes::{OpenPlace, OpenWrites};
 use codepuppy_permissions::network_activity::RunningWork;
 use codepuppy_permissions::partitions::partitions_of;
-use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt, persistable_rules_for_call};
+use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt};
+use codepuppy_permissions::tool_policy::ToolPolicyRecord;
 use codepuppy_permissions::{
-    Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService, RequestKind,
+    Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService, RememberBasis,
+    RememberPlan, RequestKind, remember_plan,
 };
 use codepuppy_platform::package_managers::{Destination, may_write};
 use codepuppy_platform::proxy::{
@@ -111,6 +113,8 @@ pub struct PendingApproval {
     /// Where what it installs goes. Allowing it opens these folders for this one command.
     pub installs: Vec<Destination>,
     pub asker: ApprovalAsker,
+    /// What the request itself carries (`save` and `metadata.policy`) so "always" remembers only what it names.
+    pub remember: Option<RememberBasis>,
     /// The user allowed this very call for good, in the project it came from.
     pub remembered: bool,
 }
@@ -167,6 +171,16 @@ pub enum ApprovalChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionContext {
     pub account: Option<AccountId>,
+}
+
+/// Saves one identity-axis tool policy record (an MCP connector, cloud or plugin tool with its binding digest).
+pub trait ToolPolicySavePort: Send + Sync {
+    fn save_tool_policy(
+        &self,
+        directory: Option<&CanonicalDirectory>,
+        is_everywhere: bool,
+        record: &ToolPolicyRecord,
+    ) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
 /// Where one decision writes: the policy documents, the engine's replies, the directory-write
@@ -377,6 +391,7 @@ impl ApprovalDesk {
             call: None,
             installs: Vec::new(),
             asker: ApprovalAsker::Engine,
+            remember: None,
             remembered: false,
         });
         Ok(())
@@ -429,6 +444,7 @@ impl ApprovalDesk {
                     call: None,
                     installs: Vec::new(),
                     asker: ApprovalAsker::Egress,
+                    remember: None,
                     remembered: false,
                 });
             }
@@ -477,6 +493,13 @@ impl ApprovalDesk {
         }
     }
 
+    /// Records what the pending `request` itself carries for "always allow" (`save` and `metadata.policy`).
+    pub fn bind_remember(&mut self, request: &ApprovalRequestId, remember: Option<RememberBasis>) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.remember = remember;
+        }
+    }
+
     /// Where what the pending `request` installs goes, as its card shows it.
     pub fn installs_of(&self, request: &ApprovalRequestId) -> Vec<Destination> {
         self.get(request).map(|pending| pending.installs.clone()).unwrap_or_default()
@@ -495,7 +518,16 @@ impl ApprovalDesk {
         let workspace_key = origin.workspace.as_str().to_owned();
         let scope = ApprovalScope::Project { project_id: origin.project.clone(), workspace_key };
         let partitions = partitions_of(&scope, account, origin.engines.clone());
-        pending.remembered = policy.rules().is_ok_and(|rules| rules.remembers_in(&partitions, &pending.facts));
+        pending.remembered = policy.rules().is_ok_and(|rules| {
+            if pending.facts.target_identity.is_none()
+                && !matches!(pending.facts.action, ApprovalAction::Shell { .. })
+                && let Some(basis) = pending.remember.as_ref().filter(|basis| basis.policy.is_none())
+            {
+                rules.remembers_action_in(&partitions, &basis.action, &pending.facts.normalized_resources)
+            } else {
+                rules.remembers_in(&partitions, &pending.facts)
+            }
+        });
     }
 
     fn mint_decision(ids: &dyn IdMintPort) -> Result<DecisionId, ApprovalError> {
@@ -516,6 +548,21 @@ impl ApprovalDesk {
         choice: ApprovalChoice,
         context: &DecisionContext,
         stores: &DecisionStores<'_>,
+        clock: &dyn ClockPort,
+        ids: &dyn IdMintPort,
+    ) -> Result<Option<ApprovalReceipt>, ApprovalError> {
+        self.decide_with_tool_policy(target, choice, context, stores, None, clock, ids)
+    }
+
+    /// [`Self::decide`] with an engine tool-policy writer for identity-axis "always allow" cards.
+    #[allow(clippy::too_many_arguments, reason = "one decision is these facts together")]
+    pub fn decide_with_tool_policy(
+        &mut self,
+        target: &PresentedApproval,
+        choice: ApprovalChoice,
+        context: &DecisionContext,
+        stores: &DecisionStores<'_>,
+        tool_policy: Option<&dyn ToolPolicySavePort>,
         clock: &dyn ClockPort,
         ids: &dyn IdMintPort,
     ) -> Result<Option<ApprovalReceipt>, ApprovalError> {
@@ -546,7 +593,10 @@ impl ApprovalDesk {
         let unresolved = self.journal().unresolved(&pending.request, &fence).cloned();
         let ports = DeskPorts {
             stores: stores.policy,
+            tool_policy,
             facts: pending.facts.clone(),
+            remember: pending.remember.clone(),
+            origin_directory: pending.origin.as_ref().map(|origin| origin.directory.clone()),
             engines: pending.origin.as_ref().and_then(|origin| origin.engines.clone()),
             fingerprint: pending.fingerprint,
             account: context.account.clone(),
@@ -655,7 +705,10 @@ pub(super) const CLOUD_DISPATCH: &str = "plugin:codepuppy-cloud:cloud_dispatch";
 /// The permissions ports of one decision.
 struct DeskPorts<'a> {
     stores: &'a PolicyJsonStores,
+    tool_policy: Option<&'a dyn ToolPolicySavePort>,
     facts: ApprovalFacts,
+    remember: Option<RememberBasis>,
+    origin_directory: Option<CanonicalDirectory>,
     /// What the engine calls the project the call came from.
     engines: Option<ProjectId>,
     fingerprint: PermissionFingerprint,
@@ -678,18 +731,35 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         if *fingerprint != self.fingerprint {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }
-        if let (Some(egress), ApprovalAction::NetworkTunnel { destination }) = (&self.egress, &self.facts.action) {
-            return egress.remember(destination, self.saved_at.clone());
+        match remember_plan(&self.facts, self.remember.as_ref(), self.saved_at.clone()) {
+            Some(RememberPlan::EgressSite) => {
+                let (Some(egress), ApprovalAction::NetworkTunnel { destination }) = (&self.egress, &self.facts.action)
+                else {
+                    return Err(MutationFailure::definite(StorageFailure::Other));
+                };
+                egress.remember(destination, self.saved_at.clone())
+            }
+            Some(RememberPlan::ToolPolicy { directory, record }) => {
+                let Some(tool_policy) = self.tool_policy else {
+                    return Err(MutationFailure::definite(StorageFailure::Other));
+                };
+                let folder = directory
+                    .as_deref()
+                    .and_then(|dir| CanonicalDirectory::new(dir).ok())
+                    .or_else(|| self.origin_directory.clone())
+                    .or_else(|| self.facts.workspace_directory.clone());
+                let is_everywhere = matches!(scope, ApprovalScope::User);
+                tool_policy.save_tool_policy(folder.as_ref(), is_everywhere, &record)
+            }
+            Some(RememberPlan::CapabilityRules(rules)) => {
+                let partitions = partitions_of(scope, self.account.as_ref(), self.engines.clone());
+                if partitions.is_empty() {
+                    return Ok(());
+                }
+                self.stores.save_rules(&partitions, &rules)
+            }
+            Some(RememberPlan::DirectoryWrite) | None => Err(MutationFailure::definite(StorageFailure::Other)),
         }
-        let partitions = partitions_of(scope, self.account.as_ref(), self.engines.clone());
-        if partitions.is_empty() {
-            return Ok(());
-        }
-        // Only what V1 can state is saved: a shell command as its exact command line. A call the
-        // document cannot hold is refused rather than widened to the whole tool.
-        let rules = persistable_rules_for_call(&self.facts, self.saved_at.clone())
-            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        self.stores.save_rules(&partitions, &rules)
     }
 
     fn reply_once(
@@ -2055,5 +2125,118 @@ mod tests {
         assert_eq!((desk.answered_before(&clock).next(), desk.pending().len()), (None, 1), "the user is asked");
         decide(&mut desk, &card, ApprovalChoice::Deny, &policy, Some(&port), &clock).unwrap();
         assert_eq!(lock(&replies.sent).last(), Some(&"reject"));
+    }
+
+    #[test]
+    fn identity_axis_always_allow_persists_tool_policy_with_binding_digest_and_refuses_ruleset_or_missing_digest() {
+        use codepuppy_contracts::primitives::Sha256Digest;
+        use codepuppy_permissions::PolicyBasis;
+        use codepuppy_permissions::tool_policy::{ToolPolicySelector, ToolPolicyState};
+
+        #[derive(Default)]
+        struct SavedPolicies(Mutex<Vec<(Option<CanonicalDirectory>, bool, ToolPolicyRecord)>>);
+        impl ToolPolicySavePort for SavedPolicies {
+            fn save_tool_policy(
+                &self,
+                directory: Option<&CanonicalDirectory>,
+                is_everywhere: bool,
+                record: &ToolPolicyRecord,
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                lock(&self.0).push((directory.cloned(), is_everywhere, record.clone()));
+                Ok(())
+            }
+        }
+
+        let policy = written("tool-policy-always");
+        let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
+        let replies = Arc::new(Replies::default());
+        let port: Arc<dyn ApprovalReplyPort> = replies.clone();
+        let saved = SavedPolicies::default();
+        let mut desk = ApprovalDesk::new(host_fence(), None);
+        let origin = ApprovalOrigin {
+            project: ProjectId::new("prj_1").unwrap(),
+            workspace: WorkspaceId::new("wsp_1").unwrap(),
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+            engines: None,
+        };
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let parsed = Sha256Digest::parse_prefixed(&digest).unwrap();
+        let ask_tool = |desk: &mut ApprovalDesk, id: &str, canonical: &str, by_policy: bool, dig: Option<&str>| {
+            let tool_origin = if canonical.starts_with("mcp:") { ToolOrigin::Mcp } else { ToolOrigin::Plugin };
+            let facts = ApprovalFacts {
+                canonical_tool_id: CanonicalToolId::new(canonical).unwrap(),
+                origin: tool_origin,
+                namespace: (tool_origin == ToolOrigin::Mcp).then(|| String::from("github")),
+                action: ApprovalAction::Tool,
+                normalized_resources: vec![String::from("call:1")],
+                binding_evidence_digest: dig.map(|_| parsed),
+                workspace_directory: Some(origin.directory.clone()),
+                target_identity: None,
+            };
+            let request = ApprovalRequestId::new(id).unwrap();
+            desk.ask(request.clone(), session("ses_a"), facts, canonical.to_owned(), host_fence(), &clock).unwrap();
+            desk.bind_origin(&request, Some(origin.clone()));
+            desk.bind_remember(
+                &request,
+                Some(RememberBasis {
+                    action: canonical.to_owned(),
+                    save: Vec::new(),
+                    policy: Some(PolicyBasis {
+                        by_policy,
+                        canonical: Some(canonical.to_owned()),
+                        binding_digest: dig.map(str::to_owned),
+                        directory: Some(String::from("/work/repo")),
+                    }),
+                }),
+            );
+            desk.pending().last().unwrap().presented()
+        };
+        let always = || ApprovalChoice::Always { project: origin.project.clone(), workspace_key: "wsp_1".to_owned() };
+        let run_decide = |desk: &mut ApprovalDesk, card: &PresentedApproval| {
+            let directory = crate::composition::local::LocalDirectoryApprovals { stores: &policy, account: None };
+            let protected = ProtectedRoots::default();
+            let stores = DecisionStores { policy: &policy, replies: Some(&port), directory: &directory, protected: &protected };
+            desk.decide_with_tool_policy(card, always(), &DecisionContext { account: None }, &stores, Some(&saved), &clock, &*IDS)
+        };
+
+        for (id, canonical) in
+            [("per_mcp", "mcp:github:create_issue"), ("per_cloud", "plugin:codepuppy-cloud:cloud_dispatch")]
+        {
+            let card = ask_tool(&mut desk, id, canonical, true, Some(&digest));
+            run_decide(&mut desk, &card).unwrap();
+        }
+        let recorded = lock(&saved.0).clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0],
+            (
+                Some(origin.directory.clone()),
+                false,
+                ToolPolicyRecord::new(
+                    ToolPolicySelector::Tool { canonical: String::from("mcp:github:create_issue") },
+                    ToolPolicyState::Enabled,
+                    Some(digest.clone()),
+                )
+                .unwrap()
+            )
+        );
+        assert_eq!(
+            recorded[1],
+            (
+                Some(origin.directory.clone()),
+                false,
+                ToolPolicyRecord::new(
+                    ToolPolicySelector::Tool { canonical: String::from("plugin:codepuppy-cloud:cloud_dispatch") },
+                    ToolPolicyState::Enabled,
+                    Some(digest.clone()),
+                )
+                .unwrap()
+            )
+        );
+        // Ruleset ask and missing digest refuse persistent always-allow cleanly.
+        let ruleset = ask_tool(&mut desk, "per_ruleset", "mcp:github:create_issue", false, Some(&digest));
+        assert_eq!(run_decide(&mut desk, &ruleset), Err(ApprovalError::Permissions(PermissionsError::SaveFailed)));
+        let no_digest = ask_tool(&mut desk, "per_nodigest", "plugin:acme:tool", true, None);
+        assert_eq!(run_decide(&mut desk, &no_digest), Err(ApprovalError::Permissions(PermissionsError::SaveFailed)));
     }
 }

@@ -161,6 +161,11 @@ impl CapabilityRulesDocument {
         !partitions.is_empty() && partitions.iter().all(|partition| self.remembers(partition, facts))
     }
 
+    /// Whether every partition in `partitions` covers all `resources` of capability `action`.
+    pub fn remembers_action_in(&self, partitions: &[PolicyPartition], action: &str, resources: &[String]) -> bool {
+        !partitions.is_empty() && partitions.iter().all(|partition| self.remembers_action(partition, action, resources))
+    }
+
     /// What is allowed in any of `partitions`, whatever else their projects were called, each action and
     /// resource once.
     pub fn grants_in(&self, partitions: &[PolicyPartition]) -> Vec<&CapabilityGrant> {

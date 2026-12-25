@@ -129,6 +129,7 @@ impl Chat {
             directory: Ok(self.outside.config().workspace.unwrap()),
             action: action.to_owned(),
             resources: vec![resource.to_owned()],
+            save: vec![resource.to_owned()],
             source: None,
             metadata: serde_json::Value::Null,
             message: None,

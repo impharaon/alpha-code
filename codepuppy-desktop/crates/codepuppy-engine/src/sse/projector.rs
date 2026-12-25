@@ -169,6 +169,11 @@ impl EventProjector {
                 .and_then(Value::as_array)
                 .map(|resources| resources.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                 .unwrap_or_default(),
+            save: request
+                .get("save")
+                .and_then(Value::as_array)
+                .map(|save| save.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default(),
             source: request.get("source").and_then(|source| {
                 let message = MessageId::new(text(source, "messageID")?).ok()?;
                 Some(ApprovalSource { message, call: text(source, "id")?.to_owned() })

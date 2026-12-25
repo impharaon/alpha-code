@@ -839,3 +839,56 @@ fn unknown_and_malformed_events_project_to_nothing() {
         assert_eq!(projector.project(&event), [], "{event}");
     }
 }
+
+#[test]
+fn permission_asked_preserves_save_and_policy_metadata() {
+    let mut projector = projector();
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let mcp_event = json!({
+        "type": "permission.asked",
+        "location": { "directory": "/work/repo" },
+        "data": {
+            "id": "per_mcp",
+            "sessionID": SESSION,
+            "action": "mcp:github:create_issue",
+            "resources": [format!("{digest}@1")],
+            "save": [format!("{digest}@1")],
+            "metadata": {
+                "policy": {
+                    "directory": "/work/repo",
+                    "canonical": "mcp:github:create_issue",
+                    "bindingDigest": digest,
+                    "askedBy": "policy"
+                }
+            }
+        }
+    });
+    let [EngineLiveNotification::ApprovalAsked(mcp)] = projector.project(&mcp_event).as_slice() else {
+        panic!("expected ApprovalAsked for mcp");
+    };
+    assert!(mcp.has_policy());
+    assert_eq!(mcp.asked_by(), Some(AskedBy::Policy));
+    assert_eq!(mcp.policy_canonical(), Some("mcp:github:create_issue"));
+    assert_eq!(mcp.binding_digest(), Some(digest.as_str()));
+    assert_eq!(mcp.policy_directory(), Some("/work/repo"));
+    assert_eq!(mcp.save, [format!("{digest}@1")]);
+
+    let fetch_event = json!({
+        "type": "permission.asked",
+        "location": { "directory": "/work/repo" },
+        "data": {
+            "id": "per_fetch",
+            "sessionID": SESSION,
+            "action": "webfetch",
+            "resources": ["https://example.com/docs"],
+            "save": ["https://example.com/*"],
+            "metadata": {}
+        }
+    });
+    let [EngineLiveNotification::ApprovalAsked(fetch)] = projector.project(&fetch_event).as_slice() else {
+        panic!("expected ApprovalAsked for webfetch");
+    };
+    assert!(!fetch.has_policy());
+    assert_eq!(fetch.asked_by(), None);
+    assert_eq!(fetch.save, ["https://example.com/*"]);
+}

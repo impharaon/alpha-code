@@ -36,7 +36,9 @@ pub mod tool_policy;
 pub mod unfence;
 pub mod write_locations;
 
-pub use approval_reply::{ApprovalReplyPort, can_remember};
+pub use approval_reply::{
+    ApprovalReplyPort, PolicyBasis, RememberBasis, RememberPlan, can_remember, can_remember_request, remember_plan,
+};
 pub use public_suffix::is_public_name;
 
 use std::collections::{BTreeMap, BTreeSet};

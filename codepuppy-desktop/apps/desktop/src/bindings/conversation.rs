@@ -15,7 +15,7 @@ use codepuppy_contracts::session::{
     ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat,
 };
 use codepuppy_models::{ModelChoice, Snapshot as ModelsSnapshot};
-use codepuppy_permissions::can_remember;
+use codepuppy_permissions::can_remember_request;
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
 use codepuppy_session::SubmissionState as SessionSubmission;
@@ -688,7 +688,7 @@ pub fn props(
         source: None,
         risk: classify_risk(&pending.facts),
         // "Always" is offered only where it can be remembered without widening it.
-        allow_always: can_remember(&pending.facts),
+        allow_always: can_remember_request(&pending.facts, pending.remember.as_ref()),
     });
     props.approval_subject = approval.map(|pending| {
         let chat = session.timeline(&pending.session);

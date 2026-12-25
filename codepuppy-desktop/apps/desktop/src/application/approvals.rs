@@ -7,6 +7,7 @@
 use codepuppy_contracts::entities::{ApprovalScope, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_engine::{ToolRulesError, ToolRulesOf};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
@@ -15,6 +16,7 @@ use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::rules::{
     CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition, SavedAt,
 };
+use codepuppy_permissions::tool_policy::ToolPolicyRecord;
 use codepuppy_platform::plan_directory;
 use codepuppy_session::projects::folder_name;
 use codepuppy_ui::{ApprovalEscapeOutcome, I18nCatalog, handle_approval_escape};
@@ -22,11 +24,36 @@ use feature_conversation::WaitsFor;
 use feature_settings::SavedRuleView;
 use feature_settings::allowed::AllowedView;
 
-use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse};
+use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, ToolPolicySavePort};
 use super::look_ups::LookUpOf;
+use super::tool_rules::ToolRulesEffect;
 use super::*;
 use crate::bindings::{allowed, status};
+use crate::composition::engine::EngineDemand;
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
+
+/// Persists an identity-axis tool policy record through the running engine's tool-policy RPC.
+struct EngineToolPolicySave {
+    engine: Option<Arc<LazyEngine>>,
+}
+
+impl ToolPolicySavePort for EngineToolPolicySave {
+    fn save_tool_policy(
+        &self,
+        directory: Option<&CanonicalDirectory>,
+        is_everywhere: bool,
+        record: &ToolPolicyRecord,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let of = if is_everywhere { ToolRulesOf::Everywhere } else { ToolRulesOf::Folder };
+        let demand = EngineDemand::user("approvals.tool_policy");
+        let saved = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.on_connection(demand, |connection| connection.set_tool_rule(directory, of, record)))
+            .unwrap_or(Err(ToolRulesError::Starting));
+        saved.map_err(|_| MutationFailure::definite(StorageFailure::Other))
+    }
+}
 
 /// What the approval desk held after its last change.
 #[derive(Clone, Debug, Default)]
@@ -400,7 +427,10 @@ impl Own<'_, ApprovalHost> {
 impl HostCore {
     pub(super) fn approvals_effect(&mut self, effect: ApprovalsEffect) -> Result<(), HostError> {
         match effect {
-            ApprovalsEffect::RulesChanged => self.follow_saved_rules(true),
+            ApprovalsEffect::RulesChanged => {
+                self.follow_saved_rules(true);
+                self.tool_rules_effect(ToolRulesEffect::Changed).ok();
+            }
             ApprovalsEffect::ReadDesk => self.approvals.publish(),
             // The turn that asked was stopped meanwhile: nobody waits for it any more.
             ApprovalsEffect::Decide(answer, _) if self.server.is_settled(&answer.target.request) => {
@@ -855,8 +885,17 @@ impl HostCore {
                 directory: &directory,
                 protected: &protected,
             };
+            let engine_policy = EngineToolPolicySave { engine: asking.clone() };
             let installs = desk.installs_of(&target.request);
-            let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
+            let result = desk.decide_with_tool_policy(
+                &target,
+                choice,
+                &context,
+                &stores,
+                Some(&engine_policy),
+                clock.as_ref(),
+                ids.as_ref(),
+            );
             if let (Ok(Some(_)), Some(engine), true) = (&result, asking, remembers && !installs.is_empty()) {
                 engine.allowed_for_good(target.fence.engine_generation, &installs);
             }

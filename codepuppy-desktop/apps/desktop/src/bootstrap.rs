@@ -29,6 +29,7 @@ use crate::composition::engine::{EngineActivatorPort, EngineStart};
 use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_left_behind};
 use crate::composition::production::HostSeams;
 use crate::composition::profiles::{CompositionProfile, compose_for_profile};
+use crate::composition::system::{log_failed_start, log_panics};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
 use crate::navigation::{FIRST_PAGE, Surface};
 use crate::recovery::{RecoveryWindow, Trouble};
@@ -382,6 +383,7 @@ pub(crate) fn application(
     let ownership = instance.ownership().clone();
     std::mem::forget(ownership.clone());
     let host = production_host(options.workspace.as_deref(), instance)?;
+    log_panics(&host.runtime_diagnostics());
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
@@ -400,18 +402,27 @@ pub type FirstWindow = Result<App<WindowShell>, Box<RecoveryWindow>>;
 /// wrote are the user's to decide on before anything opens them, and a start that fails says why.
 pub fn first_window(options: &LaunchOptions, later: &[String], instance: RunningInstance) -> FirstWindow {
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let found = claimed_layout(instance.ownership())
-        .and_then(|layout| ChatsOfThisStart::new(&layout, &roots, instance.ownership()));
+    let layout = claimed_layout(instance.ownership());
+    let failed = |error: &LaunchError| {
+        if let Ok(layout) = &layout {
+            log_failed_start(layout, &format!("the application did not open: {error}"));
+        }
+        Box::new(RecoveryWindow::not_opened(error))
+    };
+    let found = layout.clone().and_then(|layout| ChatsOfThisStart::new(&layout, &roots, instance.ownership()));
     let chats = match found {
         Ok(chats) => Arc::new(chats),
-        Err(error) => return Err(Box::new(RecoveryWindow::not_opened(&error.into()))),
+        Err(error) => return Err(failed(&error.into())),
     };
     if let Some(trouble) = Trouble::of(chats.standing(), chats.newest_backup().is_some()) {
+        if let Ok(layout) = &layout {
+            log_failed_start(layout, &format!("the application asks before it opens the chats: {trouble:?}"));
+        }
         let (options, later) = (options.clone(), later.to_vec());
         let opens = move || application(&options, &later, instance);
         return Err(Box::new(RecoveryWindow::of_chats(trouble, chats, Box::new(opens))));
     }
-    application(options, later, instance).map_err(|error| Box::new(RecoveryWindow::not_opened(&error)))
+    application(options, later, instance).map_err(|error| failed(&error))
 }
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the

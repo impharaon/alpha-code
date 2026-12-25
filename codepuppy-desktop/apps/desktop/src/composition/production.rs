@@ -21,7 +21,7 @@ use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_engine::FileRegistrationSource;
+use codepuppy_engine::{FileRegistrationSource, resolve_engine_storage};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::UserProxyDialer;
@@ -114,7 +114,7 @@ impl HostSeams {
         let documents = PolicyJsonStores::new(&resolved, Arc::new(PlatformWriteHardening));
         let egress =
             EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(UserProxyDialer::default()), run);
-        let system = SystemPorts::of_this_computer(layout.channel, &clock);
+        let system = SystemPorts::of_this_computer(&resolved, &clock);
         Ok(HostSeams {
             ids,
             clock,
@@ -890,10 +890,12 @@ pub fn production_ports(
 pub(super) fn compose_production(
     layout: &DataRootLayout,
     engine_roots: &EngineStorageRoots,
-    seams: HostSeams,
+    mut seams: HostSeams,
     instance: RunningInstance,
 ) -> Result<ComposedHost, CompositionError> {
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
+    let storage = resolve_engine_storage(&resolve_data_layout(layout)?, engine_roots, None)?;
+    seams.system = seams.system.kept_by(&diagnostics, &storage);
     diagnostics.enter_phase(StartupPhase::L0);
     // The thread that composes the application is the one that draws it.
     diagnostics.frame().watch_current_thread();

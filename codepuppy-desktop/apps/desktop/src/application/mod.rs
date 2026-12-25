@@ -451,7 +451,7 @@ impl DesktopHost {
             cloud.read_here(account.epoch());
         }
         let shell = ShellScope::start(app_state.clone());
-        let system = SystemScope::start(system, app_state.clone());
+        let system = SystemScope::start(system, user_files.system.clone(), app_state.clone());
         let workspace = WorkspaceStart {
             folders: workspace_fs,
             pty,
@@ -465,10 +465,10 @@ impl DesktopHost {
             views: preview_views,
         };
         let mut core = HostCore {
+            windows: WindowManager::new(Arc::clone(&diagnostics)),
             kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
             start: StagedStart::new(order, credential_files),
             links: DeepLinkQueue::default(),
-            windows: WindowManager::default(),
             settings,
             account,
             server: ServerScope::start(engine_generation, prompts, engine_control, engine),

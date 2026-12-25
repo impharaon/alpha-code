@@ -1,0 +1,270 @@
+//! Scenario (`logs.export`, the page 诊断与恢复): the application writes down what happens in it, the user hands
+//! that on as one file, and starts the engine anew. The host is the production one on a data root of its own;
+//! the engine is scripted, and what shows a file in its folder only takes a note.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command as Program;
+use std::sync::{Arc, Mutex};
+
+use codepuppy_contracts::entities::{EngineGeneration, WindowId};
+use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::system::SystemFailure;
+use codepuppy_desktop::application::system::diagnosis::{EngineRestart, Logs, LogsExport};
+use codepuppy_desktop::runtime::diagnostics::StopReason;
+use codepuppy_desktop::runtime::resource_registry::ResourceKind;
+use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostError, Surface, UserFiles, WindowShell};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
+use codepuppy_platform::system::log_files::LogFiles;
+use codepuppy_platform::system::logs::SystemLogArchive;
+use codepuppy_ui::frame::ACCOUNT_KEY;
+use codepuppy_ui::host::{FileDialogKind, Runtime};
+use codepuppy_ui::{Command, Locale, Message};
+use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+use production::{CountingEngine, Outside, after_the_warm_up, open_drawn, poll_until, press_send, sign_in};
+use support::{TempRoot, press_only};
+
+/// Shows nothing and notes what it was to show.
+#[derive(Default)]
+struct Folders(Mutex<Vec<PathBuf>>);
+
+impl SystemFilesPort for Folders {
+    fn open(&self, _: Handed<'_>, _: Option<&str>) -> Result<(), SystemFailure> {
+        panic!("nothing opens a file here")
+    }
+
+    fn look(&self, _: Handed<'_>) -> Result<(), SystemFailure> {
+        panic!("nothing looks at a file here")
+    }
+
+    fn reveal(&self, handed: Handed<'_>) -> Result<(), SystemFailure> {
+        let Handed::Own(file) = handed else { panic!("{handed:?} is no file of the application") };
+        self.0.lock().unwrap().push(file.to_owned());
+        Ok(())
+    }
+
+    fn save_copy(&self, _: Handed<'_>, _: &CopyPlace) -> Result<(), SystemFailure> {
+        panic!("nothing copies a file here")
+    }
+}
+
+/// The application on a data root of its own, with its logs in it.
+struct Desktop {
+    root: TempRoot,
+    outside: Outside,
+    folders: Arc<Folders>,
+}
+
+impl Desktop {
+    fn new(name: &str) -> Self {
+        let root = TempRoot::new(name, BuildChannel::Dev);
+        let mut outside = Outside::new(CountingEngine::managed());
+        outside.system.logs = Some(Logs {
+            log: Arc::new(LogFiles::start(&root.path.join("logs"), outside.clock.clone()).unwrap()),
+            archive: Arc::new(SystemLogArchive::new(root.path.join("scratch"), outside.clock.clone())),
+            folders: vec![("desktop", root.path.join("logs"))],
+            downloads: outside.folder.path.clone(),
+        });
+        Self { root, outside, folders: Arc::default() }
+    }
+
+    fn open(&self, surface: Surface) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
+        let mut composed = self.outside.compose(&self.root, CompositionProfile::Production).unwrap();
+        composed.environment.user_files = UserFiles { system: Some(self.folders.clone()), default_folder: None };
+        let host = composed.desktop_host(HostConfig { locale: Locale::ZhCn, ..self.outside.config() });
+        let (window, rt) = open_drawn(&host, surface);
+        (host, window, rt)
+    }
+
+    /// What is in the log of `part` now.
+    fn log(&self, host: &DesktopHost, part: &str) -> String {
+        let diagnostics = host.runtime_diagnostics();
+        diagnostics.log().unwrap().settle(std::time::Duration::from_secs(10));
+        let runs = fs::read_dir(self.root.path.join("logs")).unwrap().map(|run| run.unwrap().path().join(part));
+        runs.filter_map(|file| fs::read_to_string(file).ok()).collect()
+    }
+}
+
+fn redraw(rt: &mut Runtime<WindowShell>) {
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+
+/// Has the menu ask where the logs go: how the dialog begins.
+fn asks_for_a_place(host: &DesktopHost, window: WindowId, rt: &mut Runtime<WindowShell>) -> (String, PathBuf, String) {
+    host.run_command(window, Command::ExportLogs).unwrap();
+    redraw(rt);
+    let (kind, options) = rt.file_dialog().expect("the window of the system");
+    assert_eq!(kind, FileDialogKind::Save);
+    (options.title.clone(), options.directory.clone().unwrap(), options.file_name.clone().unwrap())
+}
+
+/// Presses something this copy cannot do, which the window says.
+fn is_refused(host: &DesktopHost, window: WindowId, rt: &mut Runtime<WindowShell>) {
+    press_only(rt, ACCOUNT_KEY);
+    press_only(rt, "account/menu-updates");
+    assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::UpdateUnsupported)));
+}
+
+fn unpacked(archive: &Path, to: &Path) {
+    let ditto = Program::new("/usr/bin/ditto").args(["-x", "-k"]).args([archive, to]).status();
+    assert!(ditto.unwrap().success());
+}
+
+#[test]
+fn the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it() {
+    let desktop = Desktop::new("logs-export");
+    let (host, window, mut rt) = desktop.open(Surface::Settings);
+    host.runtime_diagnostics().engine_printed(EngineGeneration::new(3), "listening, apiKey=sk-abc123, for 13800138000");
+    let engine_logs = desktop.root.path.join("opencode/data/opencode/log");
+    fs::create_dir_all(&engine_logs).unwrap();
+    fs::write(engine_logs.join("opencode.log"), "INFO token=eyJhbGciOi loaded\n").unwrap();
+    // What is said in a window is written down, too.
+    is_refused(&host, window, &mut rt);
+
+    let (title, begins_in, name) = asks_for_a_place(&host, window, &mut rt);
+    assert_eq!((title.as_str(), &begins_in), ("导出日志", &desktop.outside.folder.path));
+    let stamp = name.strip_prefix("codepuppy-debug-").and_then(|name| name.strip_suffix(".zip")).unwrap();
+    assert!(stamp.len() == 15 && stamp.as_bytes()[8] == b'T', "{name}");
+    assert_eq!(host.logs_export(), LogsExport::Idle, "nothing is written before the user says where");
+
+    let place = desktop.outside.folder.path.join("给客服.zip");
+    rt.resolve_file_dialog(Some(place.clone())).unwrap();
+    redraw(&mut rt);
+    poll_until(&host, "the export", |host| host.logs_export() != LogsExport::Exporting);
+    assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });
+    assert_eq!(*desktop.folders.0.lock().unwrap(), std::slice::from_ref(&place), "it is shown in its folder");
+
+    let opened = desktop.outside.folder.path.join("opened");
+    unpacked(&place, &opened);
+    let run = fs::read_dir(opened.join("desktop")).unwrap().next().unwrap().unwrap().path();
+    let read = |file: PathBuf| fs::read_to_string(&file).unwrap_or_else(|_| panic!("{}", file.display()));
+    let (main, server) = (read(run.join("main.log")), read(run.join("server.log")));
+    assert!(main.contains("Code Puppy 0.") && main.contains(" starts\n"), "{main}");
+    assert!(main.contains("says: the action was refused: UpdateUnsupported\n"), "{main}");
+    assert!(server.ends_with("g3 listening, apiKey=[REDACTED], for [REDACTED]\n"), "{server}");
+    assert_eq!(read(opened.join("server-1/opencode.log")), "INFO token=[REDACTED] loaded\n");
+    let manifest = read(opened.join("manifest.json"));
+    assert!(manifest.contains("\"application\": \"Code Puppy 0."), "{manifest}");
+
+    // The page says how it ended until the user leaves it.
+    host.set_surface(window, Surface::Conversation);
+    host.poll_background();
+    assert_eq!(host.logs_export(), LogsExport::Idle);
+}
+
+#[test]
+fn an_export_that_does_not_finish_says_so_where_it_was_asked_for_and_can_be_asked_for_again() {
+    let desktop = Desktop::new("logs-refused");
+    let (host, window, mut rt) = desktop.open(Surface::Settings);
+    // Closed without a place.
+    asks_for_a_place(&host, window, &mut rt);
+    rt.resolve_file_dialog(None).unwrap();
+    redraw(&mut rt);
+    host.poll_background();
+    assert_eq!((host.logs_export(), host.job_error(window)), (LogsExport::Idle, None));
+
+    let nowhere = desktop.outside.folder.path.join("gone/logs.zip");
+    let mut fails = |surface: Surface| {
+        host.set_surface(window, surface);
+        asks_for_a_place(&host, window, &mut rt);
+        rt.resolve_file_dialog(Some(nowhere.clone())).unwrap();
+        redraw(&mut rt);
+        assert_eq!(host.logs_export(), LogsExport::Exporting);
+        poll_until(&host, "the export", |host| host.pending_background_jobs() == 0);
+    };
+    fails(Surface::Settings);
+    assert_eq!((host.logs_export(), host.job_error(window)), (LogsExport::Failed, None), "the page says it");
+    fails(Surface::Conversation);
+    let said = Some(HostError::OperationRefused(Message::LogsNotExported));
+    assert_eq!(host.job_error(window), said, "there is no page that would");
+    assert!(desktop.folders.0.lock().unwrap().is_empty());
+
+    host.set_surface(window, Surface::Settings);
+    asks_for_a_place(&host, window, &mut rt);
+    rt.resolve_file_dialog(Some(desktop.outside.folder.path.join("logs.zip"))).unwrap();
+    redraw(&mut rt);
+    poll_until(&host, "the export", |host| matches!(host.logs_export(), LogsExport::Done { .. }));
+}
+
+/// It is a new process also when the one before still works, and the chat it worked for says that it stopped.
+#[test]
+fn the_engine_is_started_anew_when_the_user_says_so_also_while_it_works() {
+    let desktop = Desktop::new("engine-restart");
+    let (host, window, _rt) = desktop.open(Surface::Settings);
+    let engine = &desktop.outside.engine;
+    engine.registers(&[(support::PLATFORM, "fable")]);
+    after_the_warm_up(&host, &desktop.outside);
+    sign_in(&host, &desktop.outside, window, "alice");
+    production::pick_platform_model(&host, window);
+    press_send(&host, window, "干活");
+    poll_until(&host, "the prompt", |_| !engine.prompts.submitted().is_empty());
+    host.flush_background();
+    assert_eq!((engine.start_count(), engine.stop_count()), (1, 0));
+    assert_eq!(host.engine_restart(), EngineRestart::Idle);
+
+    let starts = engine.hold_starts();
+    host.restart_engine(window);
+    assert_eq!(host.engine_restart(), EngineRestart::Running);
+    poll_until(&host, "the end of the first one", |_| engine.stop_count() == 1);
+    // Pressed again meanwhile, it is the same one.
+    host.restart_engine(window);
+    assert_eq!(host.engine_restart(), EngineRestart::Running);
+    starts.open();
+    poll_until(&host, "the new engine", |host| host.engine_restart() == EngineRestart::Done);
+    assert_eq!((engine.start_count(), engine.stop_count()), (2, 1));
+    let stops = host.runtime_diagnostics().stops();
+    assert_eq!(stops.get(&StopReason::Fenced), Some(&1), "{stops:?}");
+    let log = desktop.log(&host, "main.log");
+    assert!(log.contains("Engine starts for engine.restart: "), "{log}");
+
+    engine.fail_next_start("engine-exited");
+    host.restart_engine(window);
+    poll_until(&host, "the failure", |host| host.engine_restart() == EngineRestart::Failed);
+    assert_eq!(host.job_error(window), None, "the page says it");
+    let log = desktop.log(&host, "main.log");
+    assert!(log.contains("Engine refused: engine-exited"), "{log}");
+    host.restart_engine(window);
+    poll_until(&host, "the engine", |host| host.engine_restart() == EngineRestart::Done);
+    assert_eq!(host.resource_states(ResourceKind::Engine).len(), 1);
+
+    host.set_surface(window, Surface::Conversation);
+    host.poll_background();
+    assert_eq!(host.engine_restart(), EngineRestart::Idle, "it is said until the user leaves the page");
+}
+
+/// Clearing the data takes the logs along, and what happens from then on is written into a new one.
+#[test]
+fn a_clear_of_the_data_leaves_nothing_of_the_logs_and_the_log_goes_on_after_it() {
+    let desktop = Desktop::new("logs-cleared");
+    let (host, window, mut rt) = desktop.open(Surface::Settings);
+    is_refused(&host, window, &mut rt);
+    assert!(desktop.log(&host, "main.log").contains("UpdateUnsupported"));
+    after_the_warm_up(&host, &desktop.outside);
+
+    let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
+    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
+    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
+    let done = host.complete_clear(generation).unwrap();
+    assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
+    host.flush_background();
+    host.restart_engine(window);
+    poll_until(&host, "the engine", |host| host.engine_restart() == EngineRestart::Done);
+    let log = desktop.log(&host, "main.log");
+    assert!(log.contains("Engine starts for engine.restart: "), "{log}");
+    assert!(!log.contains("UpdateUnsupported") && !log.contains(" starts\n"), "{log}");
+}

@@ -67,8 +67,16 @@ pub(crate) enum SystemAsk {
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`.
     SaveText { name: String, text: String },
+    /// The user says where `wanted` goes, beginning in `directory` and called `name` unless they say otherwise.
+    Place { wanted: Placed, title: String, directory: PathBuf, name: String },
     /// The application quits.
     Quit,
+}
+
+/// What a function of the application makes a file of, once the user said where it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placed {
+    Logs,
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -893,7 +901,10 @@ impl WindowShell {
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
             SystemAsk::Quit => tx.quit(),
-            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }
+            SystemAsk::ChooseFolder { .. }
+            | SystemAsk::SaveCopy { .. }
+            | SystemAsk::SaveText { .. }
+            | SystemAsk::Place { .. }
                 if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
                 let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();
@@ -923,6 +934,13 @@ impl WindowShell {
                         Ok(None) => {}
                         Err(_) => shell.host.text_not_saved(shell.window),
                     }
+                });
+            }
+            SystemAsk::Place { wanted, title, directory, name } => {
+                self.has_dialog = true;
+                choose_place(tx, title, directory, name, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.placed(shell.window, wanted, place);
                 });
             }
         }

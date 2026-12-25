@@ -49,11 +49,12 @@ pub enum Command {
     ZoomOut,
     FullScreen,
     CheckForUpdates,
+    ExportLogs,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 36] = [
+    pub const ALL: [Command; 37] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -90,6 +91,7 @@ impl Command {
         Command::ZoomOut,
         Command::FullScreen,
         Command::CheckForUpdates,
+        Command::ExportLogs,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -131,6 +133,7 @@ impl Command {
             Self::ZoomOut => "view.zoomOut",
             Self::FullScreen => "view.toggleFullscreen",
             Self::CheckForUpdates => "app.checkForUpdates",
+            Self::ExportLogs => "logs.export",
         }
     }
 
@@ -188,7 +191,8 @@ impl Command {
             | Self::ModelsCustomAdd
             | Self::GoBack
             | Self::GoForward
-            | Self::CheckForUpdates => "",
+            | Self::CheckForUpdates
+            | Self::ExportLogs => "",
         }
     }
 
@@ -231,6 +235,7 @@ impl Command {
             Self::ZoomOut => Message::CommandZoomOut,
             Self::FullScreen => Message::CommandFullScreen,
             Self::CheckForUpdates => Message::CommandCheckForUpdates,
+            Self::ExportLogs => Message::CommandExportLogs,
         }
     }
 }
@@ -417,9 +422,11 @@ impl DesktopMenu {
     /// menu, the others list them with the pages.
     pub const fn commands(self, platform: KeyPlatform) -> &'static [Command] {
         match (self, platform) {
-            (Self::Application, KeyPlatform::Mac) => &[Command::CheckForUpdates, Command::SurfaceSettings],
+            (Self::Application, KeyPlatform::Mac) => {
+                &[Command::CheckForUpdates, Command::SurfaceSettings, Command::ExportLogs]
+            }
             (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) | (Self::Help, KeyPlatform::Mac) => &[],
-            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates],
+            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates, Command::ExportLogs],
             (Self::File, _) => &[Command::SessionNew, Command::WorkspaceChoose, Command::WindowNew],
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,

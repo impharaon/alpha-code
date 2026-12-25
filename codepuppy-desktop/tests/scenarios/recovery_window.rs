@@ -55,16 +55,27 @@ impl Root {
 
     /// What the program opens on it first.
     fn opens(&self) -> FirstWindow {
+        self.opens_in(None)
+    }
+
+    /// The same with `workspace` as the folder of the launch.
+    fn opens_in(&self, workspace: Option<PathBuf>) -> FirstWindow {
         let options = LaunchOptions {
             mode: LaunchMode::Window,
             data_root: Some(self.0.clone()),
-            workspace: None,
+            workspace,
             deep_links: Vec::new(),
         };
         match claim_data_root(&options).unwrap() {
             InstanceClaim::First(instance) => first_window(&options, &[], instance),
             other => panic!("somebody has {}: {other:?}", self.0.display()),
         }
+    }
+
+    /// What the starts on it wrote down.
+    fn log(&self) -> String {
+        let runs = fs::read_dir(self.0.join("logs")).unwrap().map(|run| run.unwrap().path().join("main.log"));
+        runs.map(|file| fs::read_to_string(file).unwrap()).collect()
     }
 }
 
@@ -234,6 +245,7 @@ fn a_start_on_chats_it_cannot_use_opens_this_window_and_nothing_else() {
     let (damaged, _) = Root::new(&no_database(), true);
     let Err(window) = damaged.opens() else { panic!("it opened damaged chats") };
     assert_eq!(*window.trouble(), Trouble::ChatsDamaged { has_backup: true });
+    assert!(damaged.log().contains("asks before it opens the chats: ChatsDamaged"), "{}", damaged.log());
 
     let (newer, _) = Root::new("", false);
     let database = newer.chats().join("opencode.db");
@@ -250,6 +262,15 @@ fn a_start_on_chats_it_cannot_use_opens_this_window_and_nothing_else() {
     let Err(window) = newer.opens() else { panic!("it opened the chats of a newer application") };
     assert_eq!(*window.trouble(), Trouble::ChatsNewer);
     assert_eq!(fs::read(&database).unwrap(), before);
+}
+
+/// What the window says of a start that failed is in the log as well: the user can hand that on.
+#[test]
+fn a_start_that_fails_is_written_down() {
+    let (root, _) = Root::new("", false);
+    let Err(window) = root.opens_in(Some(root.0.join("a/../b"))) else { panic!("it opened in no folder") };
+    let Trouble::NotOpened(reason) = window.trouble() else { panic!("{:?}", window.trouble()) };
+    assert!(root.log().contains(&format!("the application did not open: {reason}")), "{}", root.log());
 }
 
 /// Everything fits the smallest window, in both looks.

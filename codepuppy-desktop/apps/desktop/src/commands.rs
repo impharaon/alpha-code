@@ -49,6 +49,7 @@ pub enum CommandRoute {
     FullScreen,
     /// Look for a newer release of the application.
     CheckForUpdates,
+    ExportLogs,
 }
 
 /// The route of `command`.
@@ -94,6 +95,7 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::ZoomOut => CommandRoute::Zoom(ZoomStep::Out),
         Command::FullScreen => CommandRoute::FullScreen,
         Command::CheckForUpdates => CommandRoute::CheckForUpdates,
+        Command::ExportLogs => CommandRoute::ExportLogs,
     }
 }
 

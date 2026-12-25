@@ -60,6 +60,7 @@ use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use codepuppy_platform::system::log_files::rotate_engine_log;
 use codepuppy_platform::{
     HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
     prepare_channel_root, user_home, user_proxy,
@@ -84,6 +85,7 @@ use super::engine::{
 use super::free_places::tool_variables;
 use super::local::data_root_fence_of;
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
+use super::system::engine_logs;
 use super::{CompositionError, PlatformWriteHardening, owned};
 use crate::application::approval_desk::WriteFence;
 use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
@@ -806,6 +808,12 @@ impl SidecarHost for EngineDesk {
         let question = Question { answers, engine, credentials, asked_at, message, reply };
         if let Err(question) = aside(question, Question::answer) {
             question.send(None);
+        }
+    }
+
+    fn printed(&self, generation: EngineGeneration, line: &str) {
+        if let Some(kept) = self.diagnostics.get() {
+            kept.engine_printed(generation, line);
         }
     }
 
@@ -1648,6 +1656,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.pin_catalog(start.generation)?;
         let copied = copy_before_change(&self.chats, &self.config.install, self.clock.as_ref());
         copied.map_err(|_| StartFailure::clean(CHATS_NOT_COPIED))?;
+        rotate_engine_log(&engine_logs(&self.storage), self.clock.now_utc());
         // Preparing it took a while.
         self.models_of(start.account_epoch)?;
         // It asks its host while it starts already.

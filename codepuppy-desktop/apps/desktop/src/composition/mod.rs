@@ -62,7 +62,7 @@ pub mod managed_engine;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
-mod system;
+pub(crate) mod system;
 mod terminals;
 pub mod uploads;
 

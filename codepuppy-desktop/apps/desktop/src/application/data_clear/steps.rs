@@ -197,7 +197,7 @@ impl ClearedRoot {
             egress.reset();
         }
         let wallets_gone = self.forget_wallets();
-        let is_empty = self.wiper.wipe(authorization).is_ok();
+        let is_empty = self.diagnostics.while_nothing_is_written(|| self.wiper.wipe(authorization)).is_ok();
         Emptied { removed: wallets_gone && is_empty, domains: self.read() }
     }
 

@@ -1448,6 +1448,7 @@ messages! {
     CommandGoBack = "command.go.back" { zh: "后退", en: "Back" }
     CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
     CommandCheckForUpdates = "command.updates.check" { zh: "检查更新…", en: "Check for Updates…" }
+    CommandExportLogs = "command.logs.export" { zh: "导出日志...", en: "Export Logs..." }
     CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
     CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
     CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
@@ -1486,6 +1487,10 @@ messages! {
     UpdateReady = "update.ready" { zh: "更新 {} 已就绪", en: "Update {} is ready" }
     UpdateInstall = "update.install" { zh: "重启安装", en: "Restart to install" }
     UpdateLatest = "update.latest" { zh: "已是最新版本", en: "You're on the latest version" }
+    LogsNotExported = "logs.not-exported" {
+        zh: "导出没有完成，可以再试一次",
+        en: "The export didn't finish. You can try again"
+    }
     UpdateInstalling = "update.installing" { zh: "正在安装更新 {}…", en: "Installing update {}…" }
     UpdateFailed = "update.failed" { zh: "更新没成功", en: "The update didn't go through" }
     UpdateUnsupported = "update.unsupported" {

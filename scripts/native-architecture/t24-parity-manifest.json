@@ -1951,21 +1951,23 @@
       "family": "settings/wipe/feedback/cli",
       "channels": ["feedback-submit", "export-debug-logs"],
       "legacySourceFiles": ["packages/ui-mac/src/main/feedback-ipc.ts"],
-      "unservedChannels": ["feedback-submit", "export-debug-logs"],
+      "unservedChannels": ["feedback-submit"],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/runtime/diagnostics.rs",
-        "codepuppy-desktop/apps/desktop/src/application/startup.rs"
+        "codepuppy-desktop/apps/desktop/src/application/account/menu.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/diagnosis.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/logs.rs"
       ],
-      "requiredSymbols": ["RuntimeDiagnostics", "runtime_diagnostics"],
+      "requiredSymbols": ["FEEDBACK_URL", "export_logs", "LogArchivePort"],
       "verificationTests": [
-        "codepuppy-desktop/apps/desktop/src/runtime/diagnostics.rs::a_report_holds_only_when_every_invariant_was_measured_as_zero"
+        "codepuppy-desktop/tests/scenarios/account_usage.rs::the_menu_of_the_picture_leads_everywhere_and_out",
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it"
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "反馈入口与正式版相同：头像菜单里的“帮助与反馈”在浏览器里打开反馈页。应用里不能直接提交，也不能导出日志：`system/logs.rs` 能脱敏打包，没有页面调用。引用的脱敏诊断只在内存里，只有用例读取它，是以后做反馈时最近的接缝。旧端的反馈请求本身没有签名，也没有页面调用。",
+      "gap": "反馈入口与正式版相同：头像菜单里的「帮助与反馈」在浏览器里打开反馈页。日志可以从菜单导出成一个包，附在反馈里。应用里不能直接提交反馈：正式版的 `feedback-submit` 没有签名，也没有页面调用，所以没有照搬。",
       "nativeCounterpart": "none",
-      "absentInNative": ["submit_feedback", "export_debug_logs"]
+      "absentInNative": ["submit_feedback"]
     },
     {
       "id": "ipc.cli",
@@ -2323,18 +2325,25 @@
     {
       "id": "logs.export",
       "legacyIds": ["logs.export"],
-      "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-desktop",
-      "nativeSourceFiles": ["codepuppy-desktop/apps/desktop/src/runtime/diagnostics.rs"],
-      "requiredSymbols": ["RuntimeDiagnostics"],
-      "verificationTests": [
-        "codepuppy-desktop/apps/desktop/src/runtime/diagnostics.rs::a_report_holds_only_when_every_invariant_was_measured_as_zero"
+      "nativeCommands": ["ExportLogs"],
+      "nativeOwnerCrate": "codepuppy-ui",
+      "nativeSourceFiles": [
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/diagnosis.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/logs.rs"
       ],
-      "evidenceLevel": "②",
-      "status": "partial-with-gap",
-      "gap": "没有导出日志的入口。`system/logs.rs` 能把日志脱敏后打成一个包，没有页面调用。脱敏诊断只在内存里。",
-      "nativeCounterpart": "none",
-      "absentInNative": ["export_debug_logs", "export_logs"]
+      "requiredSymbols": ["ExportLogs", "export_logs", "LogFiles", "SystemLogArchive"],
+      "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it",
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::an_export_that_does_not_finish_says_so_where_it_was_asked_for_and_can_be_asked_for_again",
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::a_clear_of_the_data_leaves_nothing_of_the_logs_and_the_log_goes_on_after_it",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs::every_part_has_a_file_of_its_own_and_no_secret_in_it",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs::a_full_file_makes_way_for_a_new_one_and_what_is_a_week_old_goes"
+      ],
+      "provenBy": "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it",
+      "evidenceLevel": "④",
+      "status": "verified"
     },
     {
       "id": "app.relaunch",
@@ -2646,7 +2655,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有带签名的反馈报告，也没有提交入口。脱敏诊断可以作为内容来源，但现在只有用例读取。旧端的 `feedback-submit` 同样没有签名。",
+      "gap": "没有带签名的反馈报告，也不在应用里提交；正式版的 `feedback-submit` 同样没有签名，也没有页面调用。反馈在浏览器的反馈页里写，日志可以导出后附上。",
       "nativeCounterpart": "none",
       "absentInNative": ["submit_feedback"]
     },

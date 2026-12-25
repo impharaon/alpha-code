@@ -299,6 +299,7 @@ impl DesktopHost {
             CommandRoute::Zoom(step) => self.core.borrow_mut().zoom(step),
             CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
             CommandRoute::CheckForUpdates => return self.core.borrow_mut().ask_for_updates(window),
+            CommandRoute::ExportLogs => return self.core.borrow_mut().export_logs(window),
         }
         Ok(())
     }

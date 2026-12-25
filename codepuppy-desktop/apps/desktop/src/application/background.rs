@@ -201,6 +201,7 @@ impl DesktopHost {
         changed |= core.follow_engine();
         changed |= core.follow_shell();
         changed |= core.follow_updates();
+        core.forget_outcomes();
         core.follow_palette();
         core.follow_preview_views();
         core.store_unsent();
@@ -283,14 +284,7 @@ impl DesktopHost {
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it
     /// until a later press is accepted. The press itself changed nothing.
     pub(crate) fn record_intent_result(&self, window: WindowId, result: Result<(), HostError>) {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let Some(state) = core.windows.get_mut(&window) else { return };
-        let error = result.err();
-        if state.job_error != error {
-            state.job_error = error;
-            core.windows.redraw(window);
-        }
+        self.core.borrow_mut().windows.answer(window, result);
     }
 
     /// Why the last press of `window`, or the background work it queued, failed; `None` once a later

@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use codepuppy_platform::system::SystemFailure;
-use codepuppy_platform::system::app_update::{AppUpdatePort, OfferedRelease, UpdateFailure};
+use codepuppy_platform::system::app_update::{AppUpdatePort, FailedInstallation, OfferedRelease, UpdateFailure};
 
 use super::super::receipts::{Effects, Job, Settle};
 use super::*;
@@ -192,9 +192,12 @@ impl HostCore {
     /// Reads what an earlier run left.
     fn look_what_was_left(&mut self) {
         let Some(port) = self.system.updates.port.clone() else { return };
-        let now = self.kernel.clock.monotonic();
+        let (now, diagnostics) = (self.kernel.clock.monotonic(), Arc::clone(&self.kernel.diagnostics));
         let look = move || -> Settle<SystemScope> {
             let (failed, ready) = (port.take_failed_installation(), port.prepared());
+            if let Some(FailedInstallation { version, how }) = &failed {
+                diagnostics.note(|| format!("update: {version} was not put in place: {how:?}"));
+            }
             Box::new(move |own, _, _| {
                 own.found_left(failed.is_some(), ready.map(|version| version.as_str().to_owned()), now);
                 None
@@ -208,8 +211,15 @@ impl HostCore {
     /// windows go on saying that, unless the user asked.
     fn check_for_updates(&mut self, asked: Option<WindowId>) {
         let Some(port) = self.system.updates.port.clone() else { return };
+        let diagnostics = Arc::clone(&self.kernel.diagnostics);
         let look = move || -> Settle<SystemScope> {
             let found = look_for_newer(port.as_ref());
+            diagnostics.note(|| match &found {
+                Ok(Found::Nothing) => String::from("update: this is the newest release"),
+                Ok(Found::Ready(release)) => format!("update: {} is ready", release.version.as_str()),
+                Ok(Found::Newer(release)) => format!("update: {} is there", release.version.as_str()),
+                Err(failure) => format!("update: {failure}"),
+            });
             Box::new(move |own, _, effects| own.checked(found, effects).filter(|_| asked.is_some()))
         };
         let look = Job::on(LaneName::Update, look).asked_in(asked).within(&[]).lost_untold();

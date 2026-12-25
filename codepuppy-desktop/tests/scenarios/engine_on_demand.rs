@@ -47,6 +47,7 @@ use codepuppy_permissions::directory_fence::folder_rule;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_permissions::fingerprint::{ApprovalAction, OutboundTransport};
 use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, SavedAt, WorkspacePartition};
+use codepuppy_platform::system::log_files::LogFiles;
 use codepuppy_platform::{HostTarget, ProcessSpec, RunningInstance, host_target};
 use codepuppy_session::SessionTimeline;
 use codepuppy_session::timeline::{
@@ -964,6 +965,46 @@ fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_befor
     let report = engine.registry().shutdown_and_drain(Duration::from_secs(10));
     assert_eq!(report.owned_children_remaining, 0);
     assert!(activator.process(EnginePurpose::Interactive).is_none());
+}
+
+/// The user has it started anew: it ends with the turn it works on, which no idleness would do, and what it
+/// printed is in the log. A log of its own that has become large makes way for a new one.
+#[test]
+fn an_engine_the_user_starts_anew_ends_with_its_turn_and_leaves_what_it_printed_in_the_log() {
+    let (root, folder) = (TempRoot::new("c4-anew", BuildChannel::Dev), TempRoot::new("c4-anew-app", BuildChannel::Dev));
+    let script = protocol_engine() + "\nconsole.error('a word of the engine, token=abcdef')\n";
+    let (activator, _instance) = managed(&root, &folder, &script);
+    let (engine, clock) = lazy(activator.clone());
+    let logs = folder.path.join("logs");
+    engine.registry().diagnostics().write_to(Arc::new(LogFiles::start(&logs, clock).unwrap()));
+    let own_logs = root.path.join("opencode/data/opencode/log");
+    std::fs::create_dir_all(&own_logs).unwrap();
+    std::fs::File::create(own_logs.join("opencode.log")).unwrap().set_len(26 * 1024 * 1024).unwrap();
+
+    let demand = EngineDemand::user("engine.restart");
+    engine.end_running(demand);
+    let first = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+    let kept: Vec<_> = std::fs::read_dir(&own_logs).unwrap().map(|file| file.unwrap().file_name()).collect();
+    assert!(kept.len() == 1 && kept[0] != "opencode.log", "{kept:?}");
+    let session = SessionId::new("ses_1").unwrap();
+    assert!(engine.turn_started_in(&session, first.ports().generation));
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+
+    engine.end_running(demand);
+    assert!(engine.running_turns().is_empty(), "the turn ends with its engine");
+    let second = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+    assert!(second.ports().generation > first.ports().generation, "{second:?}");
+    assert_ne!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process.pid());
+    let left = Command::new("/bin/kill").args(["-0", &process.pid().to_string()]).output().unwrap();
+    assert!(!left.status.success(), "the first one is gone");
+    engine.give_back(second);
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(10)).owned_children_remaining, 0);
+
+    engine.registry().diagnostics().log().unwrap().settle(Duration::from_secs(10));
+    let run = std::fs::read_dir(&logs).unwrap().next().unwrap().unwrap().path();
+    let printed = std::fs::read_to_string(run.join("server.log")).unwrap();
+    let words = printed.lines().filter(|line| line.ends_with("a word of the engine, token=[REDACTED]")).count();
+    assert_eq!(words, 2, "{printed}");
 }
 
 #[test]

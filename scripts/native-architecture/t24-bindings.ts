@@ -739,9 +739,9 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.feedback": {
     action: "submit_feedback",
-    unserved: 2,
-    seen: ["RuntimeInvariantReport"],
-    absent: ["submit_feedback", "export_debug_logs"],
+    unserved: 1,
+    seen: ["FEEDBACK_URL", "codepuppy.cn/feedback", "account/menu-help", "logs_export"],
+    absent: ["submit_feedback"],
     says: { gap: "反馈入口" },
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
   },
@@ -919,10 +919,15 @@ export const COMMANDS: Record<string, Binding> = {
     },
   },
   "logs.export": {
-    action: "export_logs",
-    seen: ["RuntimeInvariantReport"],
-    absent: ["export_debug_logs", "export_logs"],
-    says: { gap: "导出日志" },
+    action: "ExportLogs",
+    proof: {
+      says: [
+        "asks_for_a_place(&host, window, &mut rt);",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "apiKey=[REDACTED], for [REDACTED]",
+      ],
+    },
+    seen: ["ExportLogs", "LogFiles", "logs_export"],
   },
   "app.relaunch": {
     action: "LazyEngine",

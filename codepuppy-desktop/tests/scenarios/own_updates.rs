@@ -54,6 +54,7 @@ impl Installed {
             version: String::from("0.4.0"),
             changelog: CHANGELOG,
             updates: Some(Arc::clone(&releases) as Arc<_>),
+            ..SystemPorts::default()
         };
         Self { root: TempRoot::new(name, BuildChannel::Prod), outside, releases }
     }

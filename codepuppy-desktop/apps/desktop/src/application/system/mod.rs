@@ -2,18 +2,24 @@
 //! has a file here with the port it needs of the system and a state that says where it is. A page draws that
 //! state and sends the press; it decides nothing.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::app_update::AppUpdatePort;
+use codepuppy_platform::system::files::SystemFilesPort;
 
 use super::pages::Place;
 use super::use_cases::WindowPart;
 use super::*;
+use crate::shell::Placed;
 
 pub(crate) mod broken;
+pub mod diagnosis;
 mod news;
 pub mod updates;
 
+use self::diagnosis::{Diagnosis, Logs};
 use self::news::News;
 use self::updates::Updates;
 
@@ -27,11 +33,12 @@ pub struct SystemPorts {
     pub changelog: &'static str,
     /// Replaces the application by a newer release; `None` in a development build, which is not replaced.
     pub updates: Option<Arc<dyn AppUpdatePort>>,
+    pub logs: Option<Logs>,
 }
 
 impl Default for SystemPorts {
     fn default() -> Self {
-        Self { version: env!("CARGO_PKG_VERSION").to_owned(), changelog: "", updates: None }
+        Self { version: env!("CARGO_PKG_VERSION").to_owned(), changelog: "", updates: None, logs: None }
     }
 }
 
@@ -39,6 +46,7 @@ impl Default for SystemPorts {
 pub(super) struct SystemScope {
     updates: Updates,
     news: News,
+    diagnosis: Diagnosis,
 }
 
 impl SystemScope {
@@ -88,9 +96,18 @@ pub(super) enum SystemEffect {
 }
 
 impl SystemScope {
-    pub(super) fn start(ports: SystemPorts, app_state: AppStateFileStore) -> Self {
-        let SystemPorts { version, changelog, updates } = ports;
-        Self { updates: Updates::new(updates), news: News::new(version, changelog, app_state) }
+    /// `files` shows what a function wrote in its folder.
+    pub(super) fn start(
+        ports: SystemPorts,
+        files: Option<Arc<dyn SystemFilesPort>>,
+        app_state: AppStateFileStore,
+    ) -> Self {
+        let SystemPorts { version, changelog, updates, logs } = ports;
+        Self {
+            updates: Updates::new(updates),
+            news: News::new(version, changelog, app_state),
+            diagnosis: Diagnosis::new(logs, files),
+        }
     }
 }
 
@@ -102,10 +119,30 @@ impl HostCore {
         Ok(())
     }
 
+    /// The user said in `window` where `wanted` goes; `None` when they closed the dialog without a place.
+    fn placed(
+        &mut self,
+        window: WindowId,
+        wanted: Placed,
+        place: Result<Option<PathBuf>, SystemFailure>,
+    ) -> Result<(), HostError> {
+        match wanted {
+            Placed::Logs => self.logs_placed(window, place),
+        }
+    }
+
     /// Has the application quit, as its menu does.
     fn quit(&mut self) {
         if let Some(window) = self.windows.ids().last() {
             self.windows.ask_system(*window, crate::shell::SystemAsk::Quit);
         }
+    }
+}
+
+impl DesktopHost {
+    /// The user said in `window` where `wanted` goes, as [`crate::shell::SystemAsk::Place`] asked them.
+    pub(crate) fn placed(&self, window: WindowId, wanted: Placed, place: Result<Option<PathBuf>, SystemFailure>) {
+        let placed = self.core.borrow_mut().placed(window, wanted, place);
+        self.record_intent_result(window, placed);
     }
 }

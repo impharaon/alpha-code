@@ -12,7 +12,7 @@ use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, Held, PackageRuntimeState, Unagreed, Works};
-use codepuppy_storage::packages_db::{LedgerComponentKind, LedgerPackage};
+use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
@@ -71,9 +71,9 @@ pub fn skill_ref(asked: &AskedSkill) -> Option<SkillRef> {
 pub fn channel_of(package: &LedgerPackage) -> CustomizationChannel {
     let has = |kind| package.components.iter().any(|component| component.kind == kind);
     let pages = [
-        (LedgerComponentKind::Mcp, CustomizationChannel::Connectors),
-        (LedgerComponentKind::Skill, CustomizationChannel::Skills),
-        (LedgerComponentKind::Agent, CustomizationChannel::Agents),
+        (LedgerEntryKind::Mcp, CustomizationChannel::Connectors),
+        (LedgerEntryKind::Skill, CustomizationChannel::Skills),
+        (LedgerEntryKind::Agent, CustomizationChannel::Agents),
     ];
     let page = pages.into_iter().find(|(kind, _)| has(*kind));
     page.map_or(CustomizationChannel::Packages, |(_, channel)| channel)
@@ -82,9 +82,9 @@ pub fn channel_of(package: &LedgerPackage) -> CustomizationChannel {
 /// Whether the page `channel` lists `package`.
 pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
     let kind = match channel {
-        CustomizationChannel::Skills => LedgerComponentKind::Skill,
-        CustomizationChannel::Agents => LedgerComponentKind::Agent,
-        CustomizationChannel::Connectors => LedgerComponentKind::Mcp,
+        CustomizationChannel::Skills => LedgerEntryKind::Skill,
+        CustomizationChannel::Agents => LedgerEntryKind::Agent,
+        CustomizationChannel::Connectors => LedgerEntryKind::Mcp,
         CustomizationChannel::Packages => return true,
     };
     package.components.iter().any(|component| component.kind == kind)
@@ -248,7 +248,7 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         update: row.update.clone(),
         is_from_catalog: package.is_from_catalog,
         is_withdrawn: row.is_withdrawn,
-        runs_code: package.components.iter().any(|part| part.kind == LedgerComponentKind::HostPlugin),
+        runs_code: package.components.iter().any(|part| part.kind == LedgerEntryKind::HostPlugin),
         place: shelf.position(|id| *id == package.key.id),
         is_busy: window.waits_for(&package.key.id),
     }

@@ -175,6 +175,11 @@ fn ledger(name: &str) -> Ledger {
     installed(&db, &install(&seed_manifest("package:dev-kit"), project_scope()));
     installed(&db, &install(&host_code_manifest(), LedgerScope::Global));
     configure(&layout, "acme:dev-kit-hooks");
+    trust_project(&db);
+    Ledger { _root: root, layout, hardening, db }
+}
+
+fn trust_project(db: &PackagesDb) {
     let (project, path) = project();
     let trust = db
         .record_project_trust_tx(&ProjectTrustRecord {
@@ -186,7 +191,6 @@ fn ledger(name: &str) -> Ledger {
         })
         .unwrap();
     db.finish(trust, AT).unwrap();
-    Ledger { _root: root, layout, hardening, db }
 }
 
 fn inputs<'a>(plugin_data: &'a Path, unavailable: &'a HashSet<EntryKey>) -> RuntimeSnapshotInputs<'a> {
@@ -252,7 +256,7 @@ fn the_real_reader_accepts_the_published_snapshot_without_a_diagnostic() {
         json!([
             ["package:dev-kit", "global"],
             ["package:video", "global"],
-            ["package:dev-kit", "project-7f"],
+            ["package:dev-kit", engine_project_key("/Users/a/project")],
             ["acme:dev-kit-hooks", "global"]
         ])
     );
@@ -265,7 +269,11 @@ fn the_real_reader_accepts_the_published_snapshot_without_a_diagnostic() {
     assert_eq!(read["mcp"], json!([{ "name": "codepuppy-video", "enabled": false }]));
     assert_eq!(
         read["projectTrust"],
-        json!([{ "scopeKey": "project-7f", "projectPath": "/Users/a/project", "decision": "trusted" }])
+        json!([{
+            "scopeKey": engine_project_key("/Users/a/project"),
+            "projectPath": "/Users/a/project",
+            "decision": "trusted"
+        }])
     );
     let scoped = read["scoped"].as_array().unwrap();
     assert!(scoped.iter().any(|row| row["kind"] == "agent"
@@ -291,6 +299,49 @@ fn the_real_reader_accepts_the_published_snapshot_without_a_diagnostic() {
             && runtime_root.starts_with(ledger.layout.path(LayoutKey::Runtime).to_str().unwrap())
     );
     assert_eq!(plugin.host_name, None, "host plugins are not addressed by name");
+}
+
+/// The engine knows a project by the hash of its folder. Under any other key it takes no project for trusted, and
+/// runs no code of a package that is installed for one.
+#[test]
+fn the_engine_finds_the_trust_and_the_code_of_a_project_by_its_folder() {
+    const SCRIPT: &str = r#"
+import { createHash } from "node:crypto"
+import { readRuntimeSnapshot, skillProjectionLeaf } from "./host/shared/extension-runtime-snapshot-read.ts"
+import { createRuntimePluginHost } from "../plugin/src/codepuppy-runtime-plugins.ts"
+const snapshot = readRuntimeSnapshot(process.env.SNAPSHOT_ROOT)
+const directory = "/Users/a/project"
+const key = createHash("sha256").update(directory).digest("hex")
+const no = async () => ({ ok: false, code: "runtime-unavailable" })
+const host = createRuntimePluginHost({ purpose: "interactive", snapshot, begin: no, settle: async () => {} })
+const code = snapshot.packages.find((pkg) => pkg.scope !== "global" && pkg.hostCode)
+const plugin = code.entries.find((item) => item.hostCode)
+const admit = (directory) => host.admit({ target: plugin.hostCode.loadTarget, directory })
+const skills = snapshot.packages.filter((pkg) => pkg.scope !== "global")
+  .flatMap((pkg) => pkg.entries.filter((item) => item.entry.kind === "skill").map((item) => skillProjectionLeaf(pkg, item.entry.id)))
+console.log(JSON.stringify({
+  trusted: snapshot.projectTrust.some((row) => row.scopeKey === key && row.projectPath === directory && row.decision === "trusted"),
+  here: await admit(directory),
+  elsewhere: await admit("/Users/a/other"),
+  skills: skills.every((leaf) => snapshot.enabledSkillDirs.some((row) => row.dir.endsWith("/" + leaf) && row.scope.scopeKey === key)),
+}))
+"#;
+    let (_root, layout, hardening) = root("snapshot-project-key");
+    let db = PackagesDb::open(&layout, hardening.clone()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    installed(&db, &install(&host_code_manifest(), project_scope()));
+    trust_project(&db);
+    let plugin_data = layout.path(LayoutKey::EngineGlobal).join("plugin-data");
+    let snapshot = db.runtime_snapshot(&inputs(&plugin_data, &HashSet::new())).unwrap();
+    let store = ExtensionRuntimeSnapshotStore::new(&layout, hardening);
+    let proof = db.recover_incomplete_transactions(AT).unwrap();
+    store.publish_typed(proof.proof(), &snapshot).unwrap();
+
+    let read = published_script(SCRIPT, &[("SNAPSHOT_ROOT", store.path().parent().unwrap())]);
+    assert_eq!((&read["trusted"], &read["skills"]), (&json!(true), &json!(true)), "{read}");
+    assert_eq!((&read["here"]["kind"], &read["elsewhere"]["kind"]), (&json!("admitted"), &json!("refused")), "{read}");
+    // It names the package by that key again when it asks to run it.
+    assert_eq!(read["here"]["scopeKey"], snapshot.packages[0].scope.engine_key());
 }
 
 #[test]

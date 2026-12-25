@@ -653,19 +653,21 @@ function toolFailureFragments(): (TemplateFragment | TextFragment | WrapperFragm
  * EPERM/project-relative paths do not establish the main open-register fact.
  * The execute.after hook uses this neutral instruction for every observed refusal.
  */
-// `#1757`(DESIGN-v033-plugins-preview-office §4.2):按这次通知的态与原因各一句,五句都登记(两个 sink 各一条);
-// `networkEgressNote` 只在这五句里选,不拼字符串。
+// `#1757`(DESIGN-v033-plugins-preview-office §4.2):按这次通知的态与原因各一句,六句都登记(两个 sink 各一条);
+// `networkEgressNote` 只在这六句里选,不拼字符串。被拒的几句都说清原因和在哪里放行:curl 会丢掉代理的正文,助手只读得到这一句。
 const NETWORK_EGRESS_NOTES = {
-  waiting: "联网正在等待用户批准，这是 Code Puppy 的联网保护，不是电脑网络故障；请等待决定后重试，不要排查网络或绕开代理。",
-  "user-denied": "用户拒绝了这次联网，这是 Code Puppy 的联网保护，不是电脑网络故障；不要重试同一地址，也不要排查网络或绕开代理。",
-  "non-public": "目标不是公网地址，Code Puppy 的联网保护按规则不连接，不是电脑网络故障；不要排查网络或绕开代理。",
-  "timed-out": "这次联网等待批准超时，连接已失败，不是电脑网络故障；可请用户批准后重试，不要排查网络或绕开代理。",
+  waiting: "联网正在等待用户在对话里的卡片上批准，这是 Code Puppy 的联网保护，不是电脑网络故障；请等待决定后重试，不要排查网络或绕开代理。",
+  "user-denied": "用户拒绝了这次联网，这是 Code Puppy 的联网保护，不是电脑网络故障；不要重试同一地址，也不要排查网络或绕开代理。用户改变主意后再访问，对话里会重新询问。",
+  "non-public": "目标不是公网地址，Code Puppy 的联网保护按规则不连接，不是电脑网络故障；不要排查网络或绕开代理。如果是单位内网的域名，请告诉用户：把这个对话的权限改为「请求审批」后再访问，就会询问是否允许；直接写内网 IP 的地址不放行。",
+  "this-computer": "这个网址指向用户自己的电脑，Code Puppy 的联网保护不连接这台电脑上的服务，允许站点也不例外，不是电脑网络故障；不要重试同一地址，也不要排查网络或绕开代理。",
+  "timed-out": "这次联网等待批准超时，连接已失败，不是电脑网络故障；请用户留意对话里的卡片，重试时会重新询问，不要排查网络或绕开代理。",
   unavailable: "联网批准暂时不可用，连接已失败，不是电脑网络故障；请稍后重试，不要排查网络或绕开代理。",
 } as const
+type EgressDenial = "user-denied" | "non-public" | "this-computer"
 export function networkEgressNote(state: "waiting" | "timed-out" | "unavailable"): string
-export function networkEgressNote(state: "denied", detail: "user-denied" | "non-public" | undefined): string
-export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "unavailable", detail?: "user-denied" | "non-public"): string
-export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "unavailable", detail?: "user-denied" | "non-public"): string {
+export function networkEgressNote(state: "denied", detail: EgressDenial | undefined): string
+export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "unavailable", detail?: EgressDenial): string
+export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "unavailable", detail?: EgressDenial): string {
   if (state === "denied") return NETWORK_EGRESS_NOTES[detail ?? "user-denied"]
   return NETWORK_EGRESS_NOTES[state]
 }

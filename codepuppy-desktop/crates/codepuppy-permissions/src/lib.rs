@@ -9,7 +9,8 @@
 //! policy evaluator), [`partitions`] (for whom and where a saved rule counts), [`protected`] (the one
 //! list of protected locations), [`directory_fence`] (directory-write approval), [`egress_cua`] (egress
 //! passes and computer-use grants),
-//! [`egress_documents`] (the remembered sites and the pass log), `public_suffix` (which hosts are one site), [`tool_policy`] (the document of
+//! [`egress_documents`] (the remembered sites and the pass log), [`egress_notice`] (what the engine is told of a
+//! connection that waits or was refused), `public_suffix` (which hosts are one site), [`tool_policy`] (the document of
 //! the user's tool settings), [`tool_inventory`] (every tool with the rule it goes by), [`unfence`] (when
 //! one tool call may leave the fence), [`network_activity`] (when its connections need no question) and
 //! [`approval_reply`] (the engine reply port and which answers a card may offer).
@@ -19,6 +20,7 @@ pub mod approval_reply;
 pub mod directory_fence;
 pub mod egress_cua;
 pub mod egress_documents;
+pub mod egress_notice;
 pub mod fingerprint;
 pub mod free_writes;
 pub mod network_activity;

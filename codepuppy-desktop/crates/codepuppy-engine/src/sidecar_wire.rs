@@ -41,6 +41,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, PipeFrameError};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, sha256_prefixed};
+use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_platform::HostTarget;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -92,8 +93,8 @@ use connectors::{
 };
 use documents::{CheckAdmissionBody, DocumentCancelBody, DocumentRequestBody, TrialReceiptBody};
 use execution::{
-    FenceRevisionAckBody, FenceRevisionFailedBody, NetworkActivityBody, NetworkAttachedMessage, NetworkSnapshotBody,
-    ToolPolicyWriteBody,
+    EgressNoticeMessage, FenceRevisionAckBody, FenceRevisionFailedBody, NetworkActivityBody, NetworkAttachedMessage,
+    NetworkSnapshotBody, ToolPolicyWriteBody,
 };
 use packages::{PackageManagerBody, SkillConsentBody};
 
@@ -147,6 +148,7 @@ pub mod kind {
     pub const UNFENCE_REPLY: &str = "codepuppy.execution.unfence.reply";
     pub const NETWORK_ATTACHED: &str = "codepuppy.network.attached";
     pub const NETWORK_ACTIVITY: &str = "codepuppy.network.activity";
+    pub const NETWORK_NOTICE: &str = "codepuppy.network.notice";
     pub const NETWORK_SNAPSHOT: &str = "codepuppy.network.snapshot";
     /// Answers a [`NETWORK_ACTIVITY`] and a [`NETWORK_SNAPSHOT`].
     pub const NETWORK_ACTIVITY_REPLY: &str = "codepuppy.network.activity.reply";
@@ -615,6 +617,8 @@ pub enum HostNotice {
     EgressProxy(EgressProxyEnv),
     /// The host knows this engine from here on, under the generation of the pipe.
     NetworkAttached,
+    /// What became of a connection nobody had allowed, for the assistant to read.
+    Egress(EgressNotice),
     /// See [`EngineReload`].
     Reload(EngineReload),
     PackageLanguageOpen(PackageLanguageOpen),
@@ -646,6 +650,7 @@ impl HostNotice {
                 let message = NetworkAttachedMessage { message_type: kind::NETWORK_ATTACHED, generation };
                 mux.notify(kind::NETWORK_ATTACHED, &Whole { message })?
             }
+            Self::Egress(notice) => mux.notify(kind::NETWORK_NOTICE, &EgressNoticeMessage::from(notice))?,
             Self::Reload(reload) => mux.notify(kind::RELOAD_REQUEST, &Whole { message: reload.message() })?,
             Self::PackageLanguageOpen(open) => mux.notify(kind::PACKAGE_LSP_OPEN, &open.body())?,
             Self::EgressEvidence(evidence) => {

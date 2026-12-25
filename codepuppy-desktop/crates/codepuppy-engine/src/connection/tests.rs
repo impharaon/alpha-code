@@ -30,7 +30,7 @@ fn identity(url: &str, owner: ServerOwner, generation: u64) -> ConnectionIdentit
     }
 }
 
-fn external(server: &LoopbackServer, generation: u64) -> ConnectionSpec {
+pub(super) fn external(server: &LoopbackServer, generation: u64) -> ConnectionSpec {
     ConnectionSpec::new(identity(&server.url(), ServerOwner::External, generation), None)
 }
 

@@ -174,23 +174,28 @@ impl EngineConnectionHandle {
     /// `session` and behind it the ones it works for, up to the one that works for none, as the engine has
     /// them now. `None` unless it names every one of them, each in `directory`. Waits for the engine.
     pub fn session_lineage(&self, session: &SessionId, directory: &str) -> Option<Vec<SessionId>> {
-        let mut lineage = vec![session.clone()];
-        loop {
-            let asked = lineage.last()?;
-            let answer = read(self, &EngineRequest::get(&["api", "session", asked.as_str()])).ok()?;
-            let info = answer.get("data").filter(|info| text(info, "id") == Some(asked.as_str()))?;
-            let works_in = text(info.get("location")?, "directory")?;
-            if !same_directory(works_in, directory) {
-                return None;
-            }
-            let Some(parent) = info.get("parentID").filter(|parent| !parent.is_null()) else { return Some(lineage) };
-            let parent = SessionId::new(parent.as_str()?).ok()?;
+        Some(self.sessions_up(session, directory)?.into_iter().map(|(session, _)| session).collect())
+    }
+
+    /// The same with what the engine keeps about each.
+    pub(crate) fn sessions_up(&self, session: &SessionId, directory: &str) -> Option<Vec<(SessionId, Value)>> {
+        let (mut sessions, mut next) = (Vec::new(), Some(session.clone()));
+        while let Some(asked) = next {
             // A circle has no end that anybody could have declared.
-            if lineage.contains(&parent) {
+            if sessions.iter().any(|(known, _)| *known == asked) {
                 return None;
             }
-            lineage.push(parent);
+            let mut answer = read(self, &EngineRequest::get(&["api", "session", asked.as_str()])).ok()?;
+            let info = answer.get_mut("data").map(Value::take)?;
+            let works_in = text(info.get("location")?, "directory")?;
+            if text(&info, "id") != Some(asked.as_str()) || !same_directory(works_in, directory) {
+                return None;
+            }
+            let parent = info.get("parentID").filter(|parent| !parent.is_null());
+            next = parent.map(|parent| SessionId::new(parent.as_str().unwrap_or_default())).transpose().ok()?;
+            sessions.push((asked, info));
         }
+        Some(sessions)
     }
 
     /// Whether `shell`, which `session` started in `directory`, still runs. `None` when the engine does not say.

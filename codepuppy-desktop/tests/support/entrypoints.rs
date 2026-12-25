@@ -872,8 +872,8 @@ pub struct EngineState {
     pub starts: Vec<EngineStart>,
     /// The connections of the engines that run; dropping them closes them.
     pub open: BTreeMap<EngineInstanceId, EngineConnections>,
-    /// The document of the user's endpoints as each of them read it.
-    pub read: BTreeMap<EngineInstanceId, Option<Vec<u8>>>,
+    /// The document of the user's endpoints and the one of their keys as each of them read them.
+    pub read: BTreeMap<EngineInstanceId, [Option<Vec<u8>>; 2]>,
     /// Every request in order, without its query.
     pub served: Vec<String>,
     /// `(session, message, text)` of every prompt that was posted, repeats included.
@@ -976,6 +976,8 @@ pub struct Engine {
     pub url: String,
     /// The user's own endpoints, which an engine registers as it starts.
     pub endpoints: PathBuf,
+    /// The keys of the user, which an engine has as they were when it started.
+    keys: PathBuf,
     pub state: Arc<Mutex<EngineState>>,
     /// What the host that runs now handed over.
     pub egress: Mutex<Option<Arc<EngineEgress>>>,
@@ -1100,8 +1102,8 @@ impl Engine {
             gate.iter().for_each(|gate| gate.pass());
             reply
         });
-        let endpoints = document(LayoutKey::CustomProviders);
-        Arc::new(Engine { url, endpoints, state, egress: Mutex::default(), watcher: Mutex::default() })
+        let (endpoints, keys) = (document(LayoutKey::CustomProviders), document(LayoutKey::ByokKeys));
+        Arc::new(Engine { url, endpoints, keys, state, egress: Mutex::default(), watcher: Mutex::default() })
     }
 
     pub fn answer(state: &mut EngineState, asked: &Asked) -> Reply {
@@ -1608,8 +1610,12 @@ impl EngineActivatorPort for Engine {
 
     fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
         let state = self.state();
-        let read = state.read.get(&instance).filter(|_| aspect == Aspect::Files);
-        read.is_some_and(|read| *read != std::fs::read(&self.endpoints).ok())
+        let Some([endpoints, keys]) = state.read.get(&instance) else { return false };
+        match aspect {
+            Aspect::Files => *endpoints != std::fs::read(&self.endpoints).ok(),
+            Aspect::Account => *keys != std::fs::read(&self.keys).ok(),
+            Aspect::Folders | Aspect::Packages | Aspect::Projects => false,
+        }
     }
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
@@ -1633,7 +1639,8 @@ impl EngineActivatorPort for Engine {
         let connections = EngineConnections::new();
         let handle = connections.open(ConnectionSpec::new(identity, None)).map_err(refused)?;
         handle.handshake().map_err(|_| StartFailure::clean("engine-not-answering"))?;
-        let (own, read) = (self.own_models(), std::fs::read(&self.endpoints).ok());
+        let (own, read) =
+            (self.own_models(), [&self.endpoints, &self.keys].map(|document| std::fs::read(document).ok()));
         {
             let mut state = self.state();
             state.models = state.platform.iter().cloned().chain(own).collect();

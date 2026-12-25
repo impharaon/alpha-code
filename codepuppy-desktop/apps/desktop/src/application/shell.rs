@@ -119,6 +119,8 @@ pub(super) enum ShellEffect {
     },
     /// The stored arrangement was read: the windows are as wide as they were.
     Arranged,
+    /// A window says beside its page that something went well.
+    Say(WindowId, Message),
 }
 
 impl ShellScope {
@@ -174,8 +176,7 @@ impl DesktopHost {
     pub(crate) fn chat_copied(&self, window: WindowId, is_copied: bool) {
         let mut core = self.core.borrow_mut();
         if is_copied {
-            let now = core.kernel.clock.monotonic();
-            core.change_frame(window, |part| part.toast = Some((Message::ShellCopied, now))).ok();
+            core.say_beside(window, Message::ShellCopied);
         } else {
             core.windows.tell(window, HostError::OperationRefused(Message::ShellCopyFailed));
         }
@@ -195,6 +196,7 @@ impl HostCore {
             ShellEffect::Copy { window, text } => {
                 self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: true })
             }
+            ShellEffect::Say(window, message) => self.say_beside(window, message),
             ShellEffect::Arranged => {
                 for state in self.windows.values_mut() {
                     arrange_columns(&self.shell.layout, &mut state.columns);
@@ -436,6 +438,12 @@ impl HostCore {
         change(self.own::<ShellScope>().window(window).ok_or(HostError::UnknownWindow)?);
         self.windows.redraw(window);
         Ok(())
+    }
+
+    /// `window` says for a while that something went well.
+    fn say_beside(&mut self, window: WindowId, message: Message) {
+        let now = self.kernel.clock.monotonic();
+        self.change_frame(window, |part| part.toast = Some((message, now))).ok();
     }
 
     /// What `window` says of something that went well leaves by itself.

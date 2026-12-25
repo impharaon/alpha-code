@@ -101,6 +101,7 @@ use self::automation_host::{AutomationError, AutomationHost, AutomationView};
 use self::background::ScheduleTicker;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
 use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
+pub(crate) use self::customization::ProjectQuestion;
 use self::customization::{ExtensionsEffect, ExtensionsScope};
 use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};

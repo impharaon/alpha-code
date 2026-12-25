@@ -1319,7 +1319,6 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     };
     let ensure = |id: u32, file: &str| of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file }));
     let questions = json!([
-        of("project-config-view", 1, json!({ "directory": folder })),
         of("write-probe", 2, json!({ "directory": workspace, "targetPath": inside })),
         of("codepuppy.write-scope.request", 3, json!({ "access": "write", "targets": [
             { "absolute": inside, "directory": workspace },
@@ -1419,7 +1418,6 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     let answer = |id: u32| told.iter().find(|reply| reply["id"] == id).unwrap_or_else(|| panic!("{id}: {told:?}"));
     // Only macOS has a fence an answer could be read from.
     let fenced = cfg!(target_os = "macos");
-    assert_eq!((&answer(1)["directory"], &answer(1)["trusted"]), (&json!(folder), &json!(false)));
     assert_eq!(answer(2)["outcome"], if fenced { "writable" } else { "unknown" });
     let outcomes: Vec<&Value> =
         answer(3)["result"]["targets"].as_array().unwrap().iter().map(|to| &to["outcome"]).collect();

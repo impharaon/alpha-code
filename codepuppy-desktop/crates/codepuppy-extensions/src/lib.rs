@@ -17,6 +17,7 @@
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
+//! * [`project_extensions`]: what a project brings along that waits for the user, and when they are asked.
 //! * [`reach`]: which services a connector that is on opens the way to.
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
@@ -45,6 +46,7 @@ pub mod host_code;
 pub mod kept_catalog;
 pub mod package_validator;
 pub mod process;
+pub mod project_extensions;
 pub mod reach;
 pub mod settings;
 mod sha256;

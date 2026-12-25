@@ -6,7 +6,7 @@ use super::*;
 use feature_conversation::SubmissionState;
 
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
-use crate::bindings::gone;
+use crate::bindings::{gone, project_trust as project_trust_binding};
 use crate::windows::PresentedWorkspace;
 
 /// A place of the window frame.
@@ -81,7 +81,14 @@ impl HostCore {
                 let keychain = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
                 let clear =
                     || parts.data_clear().question().map(|asked| dialog_binding::clear_view(asked, keychain, &catalog));
-                parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog)).or_else(clear)
+                let project =
+                    || parts.extensions().project_question().map(|asked| project_trust_binding::view(asked, &catalog));
+                parts
+                    .shell()
+                    .dialog()
+                    .map(|asked| dialog_binding::view(asked, &catalog))
+                    .or_else(clear)
+                    .or_else(project)
             }
             Place::Palette => drawing.state.parts.palette().view(),
             Place::Tools => None,
@@ -163,6 +170,9 @@ impl DesktopHost {
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
             Place::Account => self.account_menu_intent(window, intent),
+            Place::Dialog if let Some(decision) = project_trust_binding::press(intent) => {
+                self.core.borrow_mut().answer_project_question(window, decision)
+            }
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),

@@ -34,6 +34,7 @@ pub mod bindings {
     pub mod gone;
     pub mod models;
     pub mod palette;
+    pub mod project_trust;
     pub mod review;
     pub mod settings;
     pub mod sidebar;

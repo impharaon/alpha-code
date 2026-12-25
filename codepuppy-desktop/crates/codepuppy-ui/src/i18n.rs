@@ -890,6 +890,33 @@ messages! {
         zh: "允许这个项目的扩展",
         en: "Allow this project’s extensions"
     }
+    ProjectTrustTitle = "project-trust.title" {
+        zh: "此项目自带可执行扩展，是否允许加载？",
+        en: "This project includes extensions that run programs. Load them?"
+    }
+    ProjectTrustDetail = "project-trust.detail" {
+        zh: "允许加载 = 在本机运行该项目提供的程序代码。若这不是你信任的项目，请选择「仅文本扩展」——技能 / Agent / 命令等文本类扩展不受影响，仍正常生效。\n\n本决定按项目记录一次，之后不再重复询问。",
+        en: "Loading them runs this project’s programs on your computer. If you don’t trust this project, choose “Text only”: its skills, agents and commands keep working.\n\nYou are asked once for each project."
+    }
+    ProjectTrustAllow = "project-trust.allow" { zh: "允许加载", en: "Load extensions" }
+    ProjectTrustTextOnly = "project-trust.text-only" { zh: "仅文本扩展(不加载)", en: "Text only" }
+    ProjectTrustConnectors = "project-trust.connectors" { zh: "连接器(MCP)：{}", en: "Connectors (MCP): {}" }
+    ProjectTrustPlugins = "project-trust.plugins" { zh: "插件：{}", en: "Plugins: {}" }
+    ProjectTrustAgents = "project-trust.agents" { zh: "Agent 的权限与模型设置：{}", en: "Agent permissions and models: {}" }
+    ProjectTrustPackages = "project-trust.packages" { zh: "仅用于此项目的扩展包：{}", en: "Packages for this project only: {}" }
+    ProjectTrustPermissions = "project-trust.permissions" { zh: "权限", en: "permissions" }
+    ProjectTrustModel = "project-trust.model" { zh: "模型", en: "model" }
+    ProjectTrustMode = "project-trust.mode" { zh: "模式", en: "mode" }
+    ProjectTrustSteps = "project-trust.steps" { zh: "步数", en: "steps" }
+    ProjectTrustDisabled = "project-trust.disabled" { zh: "停用", en: "disabled" }
+    ProjectTrustGranted = "project-trust.granted" {
+        zh: "已允许此项目的扩展，下一条消息起可用。",
+        en: "Extensions for this project are allowed and available from your next message."
+    }
+    ProjectTrustUnsaved = "project-trust.unsaved" {
+        zh: "未能保存此项目的扩展选择，请重试。",
+        en: "Your extension choice for this project could not be saved. Try again."
+    }
     CustomizationQuarantined = "customization.quarantined" {
         zh: "有扩展多次崩溃，已暂时停用",
         en: "An extension crashed repeatedly and was turned off."
@@ -1942,6 +1969,8 @@ messages! {
     CommonNotSet = "common.not-set" { zh: "未设置", en: "Not set" }
     CommonPressKeys = "common.press-keys" { zh: "按下新的组合", en: "Press the new keys" }
     CommonChoose = "common.choose" { zh: "请选择", en: "Choose" }
+    /// Between the names of a list in a sentence.
+    CommonListSeparator = "common.list-separator" { zh: "、", en: ", " }
     CommonLocation = "common.location" { zh: "位置", en: "Location" }
     CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }

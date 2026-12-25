@@ -17,7 +17,7 @@ use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::{ConversionRefusal, ConvertedPlugin};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
+use codepuppy_storage::packages_db::{LedgerScope, PackageKey, TrustDecision};
 use codepuppy_ui::components::{Toast, ToastLook};
 use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
@@ -35,6 +35,11 @@ use super::*;
 use crate::bindings::customization::failure_words;
 use crate::bindings::sidebar::PackageList;
 use crate::windows::PageTextField;
+
+mod project_trust;
+
+use self::project_trust::ProjectAsked;
+pub(crate) use self::project_trust::ProjectQuestion;
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
 pub(super) struct ExtensionsScope {
@@ -142,6 +147,8 @@ pub struct CustomizationWindow {
     said: Option<Said>,
     /// Until when the page tells it, once it was shown.
     said_until: Option<MonotonicInstant>,
+    /// What the window asks about the project of its chat, whichever page it shows.
+    project: ProjectAsked,
 }
 
 impl WindowPart for CustomizationWindow {
@@ -162,6 +169,11 @@ impl WindowPart for CustomizationWindow {
 impl CustomizationWindow {
     pub const fn channel(&self) -> CustomizationChannel {
         self.channel
+    }
+
+    /// What the window asks about the project of its chat.
+    pub const fn project_question(&self) -> Option<&ProjectQuestion> {
+        self.project.question()
     }
 
     pub const fn shown(&self) -> &Shown {
@@ -884,6 +896,7 @@ impl HostCore {
     pub(super) fn sweep_connectors(&mut self) -> bool {
         let settled = self.settle_turned_connectors();
         self.show_open_folders();
+        self.ask_about_projects();
         self.run_connectors_in_opened_folders();
         self.keep_catalog();
         let settled = self.forget_told() | settled;
@@ -1497,7 +1510,10 @@ impl DesktopHost {
             CustomizationAction::GrantProjectTrust(project) => {
                 let directory =
                     core.chat_project(window).map(|(_, _, directory)| directory).ok_or(HostError::NoWorkspace)?;
-                core.extensions_job(window, None, move |host, now| host.grant_project_trust(project, directory, now))?;
+                let trust = move |host: &mut ExtensionsHost, now| {
+                    host.decide_project_trust(project, directory, TrustDecision::Trusted, now)
+                };
+                core.extensions_job(window, None, trust)?;
             }
             CustomizationAction::ResetQuarantine(item) => {
                 core.extensions_job(window, None, move |host, _| host.reset_quarantine(&item.id))?;
@@ -1713,8 +1729,7 @@ mod tests {
     use codepuppy_engine::sidecar_wire::{
         HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
         HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ProjectConfigViewRequest, ReloadOutcome,
-        SkillConsentRequest,
+        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ReloadOutcome, SkillConsentRequest,
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
@@ -2817,7 +2832,7 @@ mod tests {
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
             host.save_options(&key, &typed, now).unwrap();
             if trusted {
-                host.grant_project_trust(project, path.clone(), now).unwrap();
+                host.decide_project_trust(project, path.clone(), TrustDecision::Trusted, now).unwrap();
             }
             key
         })
@@ -2883,7 +2898,7 @@ mod tests {
         assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::NeedsConsent), Vec::new()));
         let InstallScope::Project { project_id } = key.scope.clone() else { panic!("a project's") };
         host.core.borrow_mut().extensions_inline(|host, clock| {
-            host.grant_project_trust(project_id, folder, clock.now_utc()).unwrap();
+            host.decide_project_trust(project_id, folder, TrustDecision::Trusted, clock.now_utc()).unwrap();
         });
         assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::Active), vec!["FAKE-a".to_owned()]));
     }
@@ -3264,19 +3279,45 @@ mod tests {
         press(&mut rt, "customization/consent:allow");
         open_installed(&mut rt);
         assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordConfirm)));
-        let trusted = |rt: &Runtime<WindowShell>, directory: &CanonicalDirectory| {
-            let request = ProjectConfigViewRequest { directory: directory.clone() };
-            match ask(rt, SidecarInbound::ProjectConfigView(request)) {
-                HostReply::ProjectConfigView(view) => view.trusted(),
-                other => panic!("{other:?}"),
-            }
-        };
-        assert!(!trusted(&rt, &directory));
+        desk.runs_engine(&rt);
+        let decided = || desk.published()["projectTrust"].clone();
+        let loads = || desk.launcher.loads.lock().unwrap().len();
+        assert_eq!((decided(), loads()), (json!([]), 0));
 
         press(&mut rt, "customization/project-trust-allow");
-        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordReady)));
-        assert!(trusted(&rt, &directory));
-        assert!(!trusted(&rt, &CanonicalDirectory::new("/tmp/cp-hub-elsewhere").unwrap()), "only this project");
+        // The engine that runs has the code of the plugin only with its next start.
+        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordApplies)));
+        let decided = decided();
+        let [only] = &decided.as_array().unwrap()[..] else { panic!("only this project: {decided}") };
+        assert_eq!((&only["projectPath"], &only["decision"]), (&json!(directory.as_str()), &json!("trusted")));
+        assert_eq!(loads(), 1);
+    }
+
+    /// An engine that runs is asked to take up a project's own settings when the user allowed them, and nothing when
+    /// they did not: it has none of them.
+    #[test]
+    fn an_engine_that_runs_takes_up_a_project_once_the_user_allowed_it() {
+        let desk = Desk::new("trusted-anew");
+        let mut rt = desk.start();
+        desk.runs_engine(&rt);
+        let loads = || desk.launcher.loads.lock().unwrap().len();
+        let decide = |rt: &Runtime<WindowShell>, folder: &str, decision| {
+            let path = CanonicalDirectory::new(folder).unwrap();
+            let project = ProjectId::new(Sha256Digest::hash_bytes(folder.as_bytes()).to_hex()).unwrap();
+            let decide = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                host.decide_project_trust(project, path, decision, clock.now_utc())
+            };
+            host(rt).core.borrow_mut().extensions_inline(decide).unwrap();
+        };
+        decide(&rt, "/tmp/cp-hub-words", TrustDecision::Denied);
+        assert_eq!(loads(), 0);
+        decide(&rt, "/tmp/cp-hub-programs", TrustDecision::Trusted);
+        assert_eq!(loads(), 1);
+        decide(&rt, "/tmp/cp-hub-programs", TrustDecision::Trusted);
+        assert_eq!(loads(), 1, "that is nothing new");
+        decide(&rt, "/tmp/cp-hub-programs", TrustDecision::Denied);
+        assert_eq!(loads(), 2, "it may not keep what is no longer allowed");
+        settle(&mut rt);
     }
 
     #[test]

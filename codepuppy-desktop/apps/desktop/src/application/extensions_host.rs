@@ -56,9 +56,8 @@ use codepuppy_engine::sidecar_wire::{
     HubInstallSubjectReply, HubInstallSubjectRequest, HubReasonCode, HubRowScope, HubStateReason, HubStateWord,
     HubStatusItem, HubStatusReply, HubStatusRequest, HubView, HubViewReply, HubViewRequest, HubViewRow,
     InstallSubjectFailure, InstallSubjectRef, InstallSubjectScope, JsonDocument, NativeFileSyncFailure,
-    NativeFileSyncReply, ProjectConfigSections, ProjectConfigViewReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope,
-    SkillConsentAction, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, SkillResources, StatusObservation,
-    WireBytes,
+    NativeFileSyncReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand,
+    SkillConsentFailure, SkillConsentReply, SkillResources, StatusObservation, WireBytes,
 };
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
@@ -125,6 +124,7 @@ use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionVal
 use serde_json::{Map, Value, json};
 
 mod connectors;
+mod project_trust;
 
 pub use self::connectors::{
     ConnectionTest, ConnectorWait, GrantedAuthorization, HeldConnector, PendingAuthorization, TestOutcome,
@@ -1526,8 +1526,9 @@ impl ExtensionsHost {
     }
 
     /// Notes what an engine that runs takes up only by loading its configuration again: another content of a
-    /// skill it has, and whatever a cloud part says. Other code of a package it takes only in another engine. The
-    /// rest of a change its extension follows by itself (`ledgerDelta` of the released client).
+    /// skill it has, whatever a cloud part says, and what a project brings along that the user allowed or no longer
+    /// does. Other code of a package it takes only in another engine. The rest of a change its extension follows by
+    /// itself (`ledgerDelta` of the released client).
     fn note_to_load(&mut self, before: &Committed) {
         let was = |key: &PackageKey| before.packages.iter().find(|row| row.key == *key);
         let packages = &self.committed.packages;
@@ -1541,7 +1542,8 @@ impl ExtensionsHost {
         let codes: HashSet<_> = codes.map(|(key, _)| key.clone()).collect();
         let is_code = !codes.is_empty();
         changed.extend(codes.into_iter().filter(|key| packages.iter().any(|package| package.key == *key)));
-        if is_code || is_less || !changed.is_empty() {
+        let is_trusted_anew = before.trusted_projects() != self.committed.trusted_projects();
+        if is_code || is_less || is_trusted_anew || !changed.is_empty() {
             let noted = self.to_load.get_or_insert_default();
             noted.packages.extend(changed);
             noted.is_code |= is_code;
@@ -1832,15 +1834,6 @@ impl ExtensionsHost {
         Ok(self.existing()?.map(|db| db.backup(at)).transpose()?)
     }
 
-    fn trust_of(&self, package: &LedgerPackage) -> ProjectTrustState {
-        let InstallScope::Project { project_id } = &package.key.scope else { return ProjectTrustState::NotRequired };
-        match self.committed.trust.get(project_id) {
-            Some(TrustDecision::Trusted) => ProjectTrustState::Trusted,
-            Some(_) => ProjectTrustState::Denied,
-            None => ProjectTrustState::Undecided,
-        }
-    }
-
     /// What the package's validated definition asks the user to consent to: running host code. It
     /// waits until the user granted it for the installed definition.
     fn consent_of(&self, package: &LedgerPackage) -> McpSkillConsentState {
@@ -2090,25 +2083,6 @@ impl ExtensionsHost {
         // Of what they agreed to before, nothing may bring it back.
         *self.removals.entry(key.clone()).or_default() += 1;
         self.end_connectors(|own, _| own == key);
-        self.settle(committed, at)
-    }
-
-    pub fn grant_project_trust(
-        &mut self,
-        project: ProjectId,
-        path: CanonicalDirectory,
-        at: UtcTimestamp,
-    ) -> Result<(), CustomizationError> {
-        self.observe(at);
-        self.save_quarantines(at).ok();
-        let record = ProjectTrustRecord {
-            project,
-            path,
-            decision: TrustDecision::Trusted,
-            prompt_version: TRUST_PROMPT_VERSION,
-            decided_at: at,
-        };
-        let committed = self.db(at)?.record_project_trust_tx(&record)?;
         self.settle(committed, at)
     }
 
@@ -2723,21 +2697,6 @@ impl ExtensionsHost {
     }
 
     // ── what the engine asks ─────────────────────────────────────────────────────────────────
-
-    /// What the engine may load of the project at `directory`: nothing executable of `sections`
-    /// unless the user trusts exactly this project (ADR-049#project-trust).
-    pub fn project_config_view(
-        &self,
-        directory: &CanonicalDirectory,
-        sections: ProjectConfigSections,
-    ) -> ProjectConfigViewReply {
-        ProjectConfigViewReply::new(directory.clone(), self.trusts(directory.as_str()), sections)
-    }
-
-    fn trusts(&self, directory: &str) -> bool {
-        let decisions = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.project_trust);
-        decisions.into_iter().any(|trust| trust.project_path == directory && trust.decision == TrustDecision::Trusted)
-    }
 
     /// Admits one load of a package's host code, or says why not, and records the attempt so a crash
     /// can be put down to it.

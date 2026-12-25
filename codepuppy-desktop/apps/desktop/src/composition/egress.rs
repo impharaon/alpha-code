@@ -11,7 +11,7 @@
 //! Only on macOS does a fence keep a process from every other way out, so only there is anything sent
 //! through these proxies. Elsewhere it goes the way the user set up, their own proxy included (BR-06).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::primitives::Redacted;
@@ -205,8 +205,8 @@ const HTTPS_PORT: u16 = 443;
 pub struct EngineDestinations {
     pub account: Arc<AccountLink>,
     pub custom_providers: CustomProvidersFileStore,
-    /// Without an engine nothing runs a connector.
-    pub connectors: Option<Arc<EngineConnectors>>,
+    /// The proxy is part of the engine these run on, so it does not keep them. Without an engine there are none.
+    pub connectors: Weak<EngineConnectors>,
 }
 
 /// Where requests to `url` go. Only HTTPS to another computer counts, as when the user adds it.
@@ -230,7 +230,7 @@ impl KnownDestinations for EngineDestinations {
             || self.custom_providers.read_document().ok().flatten().is_some_and(|document| {
                 among(document.providers.into_iter().map(|provider| provider.base_url).collect())
             })
-            || self.connectors.as_ref().is_some_and(|connectors| connectors.reaches(is_it))
+            || self.connectors.upgrade().is_some_and(|connectors| connectors.reaches(is_it))
     }
 }
 

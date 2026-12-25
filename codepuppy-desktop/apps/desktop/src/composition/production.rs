@@ -824,7 +824,7 @@ pub fn production_ports(
         desk.send_engines_to(Arc::new(EngineDestinations {
             account: Arc::clone(&link),
             custom_providers: composition.custom_providers.clone(),
-            connectors: connectors.clone(),
+            connectors: connectors.as_ref().map(Arc::downgrade).unwrap_or_default(),
         }));
     }
     let customization = CustomizationServices {

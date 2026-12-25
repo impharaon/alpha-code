@@ -24,6 +24,7 @@ use self::composer::ComposerList;
 use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
+pub(super) use self::sending::RequeuedTurn;
 use self::sending::WaitingSend;
 use self::unsent::KeptTexts;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
@@ -1381,6 +1382,10 @@ impl DesktopHost {
             }
             ConversationAction::SteerQueued(item) => {
                 let mut core = self.core.borrow_mut();
+                if core.folder_taken_back() {
+                    core.hold_queued_for_next_engine();
+                    return Ok(());
+                }
                 let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
                 core.control_ready(false)?;
                 core.kernel.redraw();

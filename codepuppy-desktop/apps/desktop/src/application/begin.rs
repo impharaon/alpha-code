@@ -21,4 +21,10 @@ impl HostCore {
         }
         if self.kernel.is_ending { Err(NotNow::Ending) } else { Ok(()) }
     }
+
+    /// Whether the running engine still has a folder open that the user took back.
+    /// Reads the existing `Aspect::Folders` state on `LazyEngine` without any new flag.
+    pub(super) fn folder_taken_back(&self) -> bool {
+        self.server.engine().is_some_and(|engine| engine.has_a_folder_taken_back_in(self.server.generation()))
+    }
 }

@@ -54,6 +54,8 @@ pub struct AllowedView {
     pub is_unread: bool,
     /// One could not be taken back, for this reason.
     pub failed: Option<(SavedRuleView, Message)>,
+    /// The running engine still has a folder open that the user took back (closes with the next engine).
+    pub has_folder_taken_back: bool,
 }
 
 /// How long a site is allowed.
@@ -148,8 +150,8 @@ pub(crate) fn rules(view: &AllowedView) -> Node {
             remove(ALLOWED, at, row.is_going),
         ])
     });
-    // The fence of the engine that runs still has the folder.
-    let has_folder = view.rules.iter().any(|row| row.rule.action == FOLDER_RULE);
+    // The fence of the engine that runs still has the folder, even after the last folder rule is removed.
+    let has_folder = view.has_folder_taken_back || view.rules.iter().any(|row| row.rule.action == FOLDER_RULE);
     parts.push(shown.footer(has_folder.then_some(Message::SettingsFolderRuleHint)).into());
     SettingGroup::new("settings/allowed-section", None::<Message>).bare().children(parts).into()
 }

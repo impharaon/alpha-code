@@ -25,6 +25,7 @@ use feature_settings::SavedRuleView;
 use feature_settings::allowed::AllowedView;
 
 use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, ToolPolicySavePort};
+use super::conversation::RequeuedTurn;
 use super::look_ups::LookUpOf;
 use super::tool_rules::ToolRulesEffect;
 use super::*;
@@ -207,6 +208,10 @@ impl RulePartitions {
 pub(super) enum ApprovalsEffect {
     /// A rule was saved or taken back, or may have been: every window that lists the rules reads them again.
     RulesChanged,
+    /// A folder rule was taken back: queued messages in the running engine wait for the next engine.
+    FolderTakenBack,
+    /// A queued message was withdrawn from an outdated engine and waits for the next engine.
+    RequeueForNextEngine(RequeuedTurn),
     /// The desk is shown as it is: a decision did not say how it ended.
     ReadDesk,
     /// The folders of an answered card were looked at: the desk decides it.
@@ -431,6 +436,8 @@ impl HostCore {
                 self.follow_saved_rules(true);
                 self.tool_rules_effect(ToolRulesEffect::Changed).ok();
             }
+            ApprovalsEffect::FolderTakenBack => self.hold_queued_for_next_engine(),
+            ApprovalsEffect::RequeueForNextEngine(requeued) => self.requeue_for_next_engine(requeued)?,
             ApprovalsEffect::ReadDesk => self.approvals.publish(),
             // The turn that asked was stopped meanwhile: nobody waits for it any more.
             ApprovalsEffect::Decide(answer, _) if self.server.is_settled(&answer.target.request) => {
@@ -599,6 +606,7 @@ impl HostCore {
             rules: rules.filter(|(rule, _)| rule.is_everywhere || !is_everywhere).map(row).collect(),
             is_unread: listed == Some(None),
             failed: part.kept.clone(),
+            has_folder_taken_back: self.folder_taken_back(),
         }
     }
 
@@ -677,14 +685,16 @@ impl HostCore {
         let work = move || -> Settle<ApprovalHost> {
             let left = policy.take_back_rule(partitions.of(&rule), &rule.action, &rule.resource);
             // Also when it is not known to be gone: an engine started anew goes by what the disk says.
-            if rule.action == EXTERNAL_DIRECTORY_ACTION
-                && let Some(engine) = engine
-            {
+            let took_folder = rule.action == EXTERNAL_DIRECTORY_ACTION;
+            if took_folder && let Some(engine) = engine {
                 engine.folder_taken_back();
             }
             let left = left.map(|document| partitions.listed(&document));
             Box::new(move |own, standing, effects| {
                 effects.look_again(ApprovalsEffect::RulesChanged);
+                if took_folder {
+                    effects.look_again(ApprovalsEffect::FolderTakenBack);
+                }
                 let part = own.window(window)?;
                 part.going.remove(&rule);
                 match left {

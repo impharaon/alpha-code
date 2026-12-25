@@ -407,6 +407,7 @@ impl HostCore {
                 own.reset_ended(window, done.is_ok());
                 effects.look_again(ToolRulesEffect::Changed);
                 effects.look_again(ApprovalsEffect::RulesChanged);
+                effects.look_again(ApprovalsEffect::FolderTakenBack);
                 None
             })
         };

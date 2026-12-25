@@ -47,6 +47,12 @@ fn a_folder_that_is_taken_back_is_said_to_close_with_the_next_turn() {
     assert_eq!(of(vec![allowed("shell", "git *", false)]), None, "anything else counts from the next call on");
     let folder = allowed("external_directory", "/a/*", false);
     assert_eq!(of(vec![folder]), Some(Message::SettingsFolderRuleHint.into()));
+    let page = is_whole(super::rules(&AllowedView { has_folder_taken_back: true, ..AllowedView::default() }));
+    assert_eq!(
+        page.component::<DataTable>("settings/allowed").unwrap().footer.clone(),
+        Some(Message::SettingsFolderRuleHint.into()),
+        "hint stays after removing the last folder rule while the running engine still has it open"
+    );
 }
 
 #[test]

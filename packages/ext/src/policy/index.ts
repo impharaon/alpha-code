@@ -300,11 +300,18 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     for (const key of card.keys) if (refusedWriteCards.get(key) === card) refusedWriteCards.delete(key)
     const owner = toolCallKey({ sessionID, ...card.owner })
     withdrawnRefusedWrites.add(owner)
-    const listed = await context.permission.list({ sessionID } as never).catch(() => [])
-    const pending = ((listed as { data?: unknown }).data ?? listed) as readonly { id: string; action: string; source?: { type: string; messageID: string; id: string } }[]
-    const request = pending.find((item) => item.action === "external_directory" && item.source?.type === "tool" && item.source.messageID === card.owner.messageID && item.source.id === card.owner.id)
-    // Reject is the only reply that cannot grant; the engine retracts the card with a replied event.
-    if (request) await context.permission.reply({ sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
+    let open = true
+    const decided = () => { open = false }
+    card.decision.then(decided, decided)
+    // The hook may have looked before this stop and the engine lists its request only after it: look until the card's decision is known.
+    while (open) {
+      const listed = await context.permission.list({ sessionID } as never).catch(() => [])
+      const pending = ((listed as { data?: unknown }).data ?? listed) as readonly { id: string; action: string; source?: { type: string; messageID: string; id: string } }[]
+      const request = pending.find((item) => item.action === "external_directory" && item.source?.type === "tool" && item.source.messageID === card.owner.messageID && item.source.id === card.owner.id)
+      // Reject is the only reply that cannot grant; the engine retracts the card with a replied event.
+      if (request) return void await context.permission.reply({ sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
   }
   /** AB3: offer the card for the folders `output` names; resolves "approved" once main reads every one as writable. */
   const approveRefusedWrites = async (call: RefusedWriteCall, output: string, signal?: AbortSignal): Promise<"approved" | "not-offered"> => {

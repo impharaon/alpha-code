@@ -199,7 +199,7 @@ impl Snapshot {
     pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
         let mut draft = self.drafts.get(key).cloned().unwrap_or_default();
         for sent in self.waiting.values().rev().filter(|sent| &sent.key == key) {
-            draft.put_before(&sent.draft.text, Vec::new(), sent.draft.mentions.clone());
+            draft.put_before(&sent.draft.text, Vec::new(), sent.draft.mentions.clone(), BTreeMap::new());
         }
         // Unless a newer one is kept there.
         let (chat, number) = (&key.session, typed.of(key));

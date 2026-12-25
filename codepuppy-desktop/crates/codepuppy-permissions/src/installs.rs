@@ -264,7 +264,11 @@ mod tests {
             let expected = if opens { places.clone() } else { Vec::new() };
             assert_eq!(opened_for_run(places.clone(), &agreed, fence), expected, "{places:?} {agreed:?}");
         }
-        assert_eq!(opened_for_run(vec![own.clone()], &[own.clone()], None), [own], "nobody knows the fence");
+        assert_eq!(
+            opened_for_run(vec![own.clone()], std::slice::from_ref(&own), None),
+            [own],
+            "nobody knows the fence"
+        );
     }
 
     #[test]

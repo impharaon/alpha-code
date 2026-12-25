@@ -900,6 +900,11 @@ fn open_wallet_view(host: &DesktopHost, carrier: &ProductionCarrier) -> PathBuf 
     carrier.backend().surface(wallet).unwrap().storage.unwrap()
 }
 
+fn allow(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// What the wallet's web view leaves in `storage` while its account is signed in to it.
 fn sign_wallet_in(storage: &Path) -> PathBuf {
     std::fs::create_dir(storage.join("Cookies")).unwrap();
@@ -1022,6 +1027,57 @@ fn a_wipe_the_disk_refuses_is_tried_again_and_never_on_the_ui_thread() {
         assert!(wiped_on.iter().all(|thread| *thread != ui), "a wipe on the UI thread");
         assert_eq!(*disk.ended_on.lock().unwrap(), [ui, ui], "a sign-in and a sign-out");
     }
+}
+
+/// AC-13: what the disk did not give up at the sign-out is removed while the application stays open, without
+/// another sign-in, and what is still there at its end by the next start. It is not asked for ever.
+#[test]
+fn a_wallet_session_that_stayed_goes_while_the_application_runs_or_with_the_next_start() {
+    let root = TempRoot::new("g6-wallet-stays", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, rt) = restored_host(&root, &outside);
+    let wipes = |host: &DesktopHost| host.epoch_log().last().unwrap().wiped.clone();
+    let signs_out_and_stays = |storage: &Path| {
+        let session = sign_wallet_in(storage);
+        allow(session.parent().unwrap(), 0o500);
+        sign_out(&host, window);
+        poll_until(&host, "word of the wipe", |host| !wipes(host).failures.is_empty());
+        assert!(session.exists());
+        session
+    };
+    sign_in(&host, &outside, window, SUBJECT);
+    let session = signs_out_and_stays(&open_wallet_view(&host, &carrier));
+    // Not at every frame.
+    for _ in 0..50 {
+        host.run_due_work();
+    }
+    assert_eq!((wipes(&host).failures.len(), host.pending_background_jobs()), (1, 0));
+    // The user leaves the computer: nothing but the time goes on.
+    allow(session.parent().unwrap(), 0o700);
+    outside.clock.advance_millis(60_000);
+    poll_until(&host, "the next try", |host| {
+        host.run_due_work();
+        !wipes(host).wiped.is_empty()
+    });
+    assert!(!session.exists());
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
+
+    // One that never goes is asked for a few times, and once more at the end.
+    sign_in(&host, &outside, window, SUBJECT);
+    let session = signs_out_and_stays(&open_wallet_view(&host, &carrier));
+    for _ in 0..200 {
+        outside.clock.advance_millis(3_600_000);
+        host.run_due_work();
+        poll_until(&host, "the wipe", |host| host.pending_background_jobs() == 0);
+    }
+    let tries = wipes(&host).failures.len();
+    assert!((2..=10).contains(&tries), "{tries} tries");
+    assert_eq!(host.shutdown(Duration::from_secs(10)).unconfirmed_work, 1);
+    drop((rt, host, carrier));
+    allow(session.parent().unwrap(), 0o700);
+    let (_host, _carrier, _, _rt) = restored_host(&root, &outside);
+    assert!(!session.exists(), "the next start removes it");
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
 }
 
 /// AC-13: the epoch starts over with every run. Account A leaves a wallet session and is not restored;

@@ -207,10 +207,15 @@ impl ExtensionsHost {
         })?;
         let authorizer =
             self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
+        let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
+        let name = entry_of(package, &connector).and_then(|entry| entry.host_name.clone());
+        let project = project_of(package);
         self.signing_in = Some((key.clone(), connector.entry_id.clone()));
         let request = AuthorizationRequest {
             package: key.id.clone(),
             entry_id: connector.entry_id,
+            name: name.ok_or(CustomizationError::NothingToAuthorize)?,
+            project,
             connector: connector.name,
             login,
         };
@@ -274,7 +279,7 @@ impl ExtensionsHost {
             let account = connector.needs.login.as_ref().and_then(|login| {
                 connections.iter().find(|record| record.authorizes(&connector.entry_id, login, self.last_seen))
             });
-            let identity = json!([key.id.as_str(), scope_key(&key.scope), connector.entry_id]).to_string();
+            let identity = json!([key.id.as_str(), key.project(), connector.entry_id]).to_string();
             let connection = account.map_or("none", ConnectionRecordV1::id);
             let launch = self.launch_of(package, connector, project.map(|(_, path)| path.clone()));
             let instance = self.instance_key(&launch, &identity, connection, project.map(|(workspace, _)| workspace));

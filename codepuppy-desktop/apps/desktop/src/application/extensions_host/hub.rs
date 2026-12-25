@@ -113,14 +113,14 @@ impl ExtensionsHost {
                 && id.is_none_or(|id| {
                     package.key.id.as_str() == id || package.components.iter().any(|component| component.entry_id == id)
                 })
-                && kind.is_none_or(|kind| package.components.iter().any(|component| kind_word(component.kind) == kind))
+                && kind.is_none_or(|kind| package.components.iter().any(|component| component.kind.word() == kind))
         };
         let view = self.view();
         let items = view.packages.iter().filter(asked).map(|row| {
             let (state, actions) = self.status_words(row);
             HubStatusItem {
                 package_id: row.package.key.id.as_str().to_owned(),
-                scope_key: scope_key(&row.package.key.scope).to_owned(),
+                scope_key: row.package.key.project().unwrap_or_default().to_owned(),
                 name: Some(self.texts(&row.package, language).0),
                 state: state.to_owned(),
                 actions: actions.iter().map(|action| (*action).to_owned()).collect(),
@@ -168,21 +168,5 @@ impl ExtensionsHost {
         } else {
             InstallSubjectFailure::UnknownEntry
         })
-    }
-}
-
-/// The kernel's word for a component kind.
-const fn kind_word(kind: LedgerComponentKind) -> &'static str {
-    match kind {
-        LedgerComponentKind::Skill => "skill",
-        LedgerComponentKind::Agent => "agent",
-        LedgerComponentKind::Command => "command",
-        LedgerComponentKind::Mcp => "mcp",
-        LedgerComponentKind::Hook => "hook",
-        LedgerComponentKind::Lsp => "lsp",
-        LedgerComponentKind::Monitor => "monitor",
-        LedgerComponentKind::OutputStyle => "output-style",
-        LedgerComponentKind::HostPlugin => "opencode-plugin",
-        LedgerComponentKind::Cloud => "cloud",
     }
 }

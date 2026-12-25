@@ -91,6 +91,7 @@ use codepuppy_extensions::governance::{
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
 use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
+use codepuppy_extensions::key::package_folder;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
 pub use codepuppy_extensions::reach::applies;
@@ -1053,18 +1054,6 @@ impl PackageCredentials {
     }
 }
 
-/// `packageKey` of `packages/ext/host/shared/package-key.ts`: the folder a package's own data is in.
-fn package_folder(key: &PackageKey) -> String {
-    let scope = match key.scope {
-        InstallScope::Global => "global",
-        InstallScope::Project { .. } => "project",
-    };
-    let named = format!("{scope}\n{}\n{}", scope_key(&key.scope), key.id.as_str());
-    let mut folder = Sha256Digest::hash_bytes(named.as_bytes()).to_hex();
-    folder.truncate(32);
-    folder
-}
-
 /// Reads the credential `reference` names for the package of `key`, whose credentials are below `store`.
 ///
 /// Only the package's own file counts, spelled as it is there: a path that leaves the folder and comes
@@ -1072,7 +1061,7 @@ fn package_folder(key: &PackageKey) -> String {
 /// name nothing here, and what they lead to is not opened.
 fn own_credential(store: &Path, key: &PackageKey, reference: &str) -> Option<PackageCredential> {
     let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
-    let package = package_folder(key);
+    let package = package_folder(key.project(), key.id.as_str());
     let own = store.join(&package);
     let below = Path::new(path).strip_prefix(&own).ok()?;
     let plain = |part: Component<'_>| matches!(part, Component::Normal(_));
@@ -1292,14 +1281,6 @@ fn key_of(package: &RuntimePackage) -> Option<PackageKey> {
         }
     };
     Some(PackageKey { id: PackageId::new(package.package_id.clone()).ok()?, scope })
-}
-
-/// `scopeKey` of a package key: the project's, or empty for a global one.
-fn scope_key(scope: &InstallScope) -> &str {
-    match scope {
-        InstallScope::Global => "",
-        InstallScope::Project { project_id } => project_id.as_str(),
-    }
 }
 
 /// The connectors `package` contributes and that are neither switched off nor quarantined.
@@ -2678,7 +2659,7 @@ impl ExtensionsHost {
                 .entries
                 .iter()
                 .map(|entry| ComponentRecord {
-                    kind: ledger_kind(entry.kind),
+                    kind: entry.kind,
                     name: entry.name.clone(),
                     entry_id: entry.id.clone(),
                     // Admission derives the digest and the switch from the definition.
@@ -2955,37 +2936,7 @@ impl CatalogStorePort for LedgerMarks<'_> {
 // ── admission ────────────────────────────────────────────────────────────────────────────
 //
 // The extensions domain admits a package and derives its row; this host only carries the
-// ledger's types to it and back. Kinds map one to one.
-
-const fn entry_kind(kind: LedgerComponentKind) -> LedgerEntryKind {
-    match kind {
-        LedgerComponentKind::Skill => LedgerEntryKind::Skill,
-        LedgerComponentKind::Agent => LedgerEntryKind::Agent,
-        LedgerComponentKind::Command => LedgerEntryKind::Command,
-        LedgerComponentKind::Mcp => LedgerEntryKind::Mcp,
-        LedgerComponentKind::Hook => LedgerEntryKind::Hook,
-        LedgerComponentKind::Lsp => LedgerEntryKind::Lsp,
-        LedgerComponentKind::Monitor => LedgerEntryKind::Monitor,
-        LedgerComponentKind::OutputStyle => LedgerEntryKind::OutputStyle,
-        LedgerComponentKind::HostPlugin => LedgerEntryKind::HostPlugin,
-        LedgerComponentKind::Cloud => LedgerEntryKind::Cloud,
-    }
-}
-
-const fn ledger_kind(kind: LedgerEntryKind) -> LedgerComponentKind {
-    match kind {
-        LedgerEntryKind::Skill => LedgerComponentKind::Skill,
-        LedgerEntryKind::Agent => LedgerComponentKind::Agent,
-        LedgerEntryKind::Command => LedgerComponentKind::Command,
-        LedgerEntryKind::Mcp => LedgerComponentKind::Mcp,
-        LedgerEntryKind::Hook => LedgerComponentKind::Hook,
-        LedgerEntryKind::Lsp => LedgerComponentKind::Lsp,
-        LedgerEntryKind::Monitor => LedgerComponentKind::Monitor,
-        LedgerEntryKind::OutputStyle => LedgerComponentKind::OutputStyle,
-        LedgerEntryKind::HostPlugin => LedgerComponentKind::HostPlugin,
-        LedgerEntryKind::Cloud => LedgerComponentKind::Cloud,
-    }
-}
+// ledger's types to it and back.
 
 /// Admits `install` through the extensions domain and returns the row it derived, with the fields
 /// admission passes through unchanged taken from `install`.
@@ -3005,7 +2956,7 @@ fn admit(install: &PackageInstall) -> Result<PackageInstall, InstallRefusal> {
             .iter()
             .map(|component| ClaimedComponent {
                 entry_id: &component.entry_id,
-                kind: entry_kind(component.kind),
+                kind: component.kind,
                 runtime: component.runtime,
             })
             .collect(),
@@ -3029,7 +2980,7 @@ fn admit(install: &PackageInstall) -> Result<PackageInstall, InstallRefusal> {
             .components
             .into_iter()
             .map(|component| ComponentRecord {
-                kind: ledger_kind(component.kind),
+                kind: component.kind,
                 name: component.name,
                 entry_id: component.entry_id,
                 component_digest: component.component_digest,

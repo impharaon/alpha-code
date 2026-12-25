@@ -6,6 +6,8 @@
 //! * [`package_validator`]: what this host requires of a package beside it (T08).
 //! * [`admission`]: the ledger row an install may commit, derived from its validated definition.
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
+//! * [`key`]: what an installed package is known by, for the ledger, the engine and whoever reads either.
+//! * [`published`]: the list of the installed packages as the engine is given it.
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
 //!   published catalog and of a package's ZIP payload.
 //! * [`builtin`]: what the user changed about the abilities the engine brings itself.
@@ -48,11 +50,13 @@ pub mod facts;
 pub mod governance;
 pub mod host_code;
 pub mod kept_catalog;
+pub mod key;
 pub mod local_app;
 pub mod package_validator;
 pub mod process;
 pub mod project_extensions;
 pub mod project_plugin;
+pub mod published;
 pub mod reach;
 pub mod settings;
 mod sha256;

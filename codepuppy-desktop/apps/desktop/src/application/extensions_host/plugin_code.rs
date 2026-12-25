@@ -164,7 +164,8 @@ impl ExtensionsHost {
     ) -> Result<HostCodeAttemptId, HostCodeError> {
         let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
         let named = |package: &&RuntimePackage| {
-            package.package_id == request.package_id.as_str() && package.scope.engine_key() == request.scope_key
+            package.package_id == request.package_id.as_str()
+                && package.scope.engine_key().unwrap_or_default() == request.scope_key
         };
         // Only code the user granted for the installed definition is in the snapshot at all.
         let package = packages.into_iter().find(named).ok_or(HostCodeError::ConsentRequired)?;

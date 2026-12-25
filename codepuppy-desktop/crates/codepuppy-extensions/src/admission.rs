@@ -48,6 +48,41 @@ pub enum LedgerEntryKind {
     Cloud,
 }
 
+impl LedgerEntryKind {
+    pub const ALL: [Self; 10] = [
+        Self::Skill,
+        Self::Agent,
+        Self::Command,
+        Self::Mcp,
+        Self::Hook,
+        Self::Lsp,
+        Self::Monitor,
+        Self::OutputStyle,
+        Self::HostPlugin,
+        Self::Cloud,
+    ];
+
+    /// The word a definition, the ledger and the engine have for it.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Agent => "agent",
+            Self::Command => "command",
+            Self::Mcp => "mcp",
+            Self::Hook => "hook",
+            Self::Lsp => "lsp",
+            Self::Monitor => "monitor",
+            Self::OutputStyle => "output-style",
+            Self::HostPlugin => "opencode-plugin",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    pub fn of_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.word() == word)
+    }
+}
+
 /// Why an install was refused. Nothing of it may reach the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallRefusal {

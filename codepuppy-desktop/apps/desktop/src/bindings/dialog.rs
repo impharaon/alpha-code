@@ -1,17 +1,28 @@
-//! The dialog above the page of a window: what a chat is to be called, or whether it is to be deleted.
+//! The dialog above the page of a window: what a chat is to be called, whether it is to be deleted, or whether
+//! what is stored is to be cleared.
 
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_session::EngineControl;
-use codepuppy_ui::{I18nCatalog, Message, Node, UiIntent};
+use codepuppy_ui::components::{AlertDialog, Button, Dialog, TextField};
+use codepuppy_ui::{I18nCatalog, Message, Node, UiIntent, nodes};
+use codepuppy_workspace::ClearLevel;
 
-/// Key of what the dialog says, of the field in it and of its buttons.
+/// Key of the dialog, of the field in it and of its buttons.
 pub const DIALOG: &str = "app/chat-dialog";
 pub const NAME_KEY: &str = "app/chat-dialog-name";
-pub const CONFIRM_KEY: &str = "app/chat-dialog-confirm";
-pub const CANCEL_KEY: &str = "app/chat-dialog-cancel";
+pub const CONFIRM_KEY: &str = "app/chat-dialog:confirm";
+pub const CANCEL_KEY: &str = "app/chat-dialog:cancel";
+
+/// Key of the question before a clear, and of its buttons.
+pub const CLEAR_DIALOG: &str = "app/clear-dialog";
+pub const CLEAR_CONFIRM_KEY: &str = "app/clear-dialog:confirm";
+pub const CLEAR_CANCEL_KEY: &str = "app/clear-dialog:cancel";
 
 const CONFIRM: &str = "app.dialog.confirm";
 const CANCEL: &str = "app.dialog.cancel";
+const CLEAR_CREDENTIALS: &str = "app.clear.credentials";
+const CLEAR_DATA: &str = "app.clear.data";
+const CLEAR_NOTHING: &str = "app.clear.cancel";
 
 /// What is asked about a chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +36,8 @@ pub enum ChatQuestion {
 /// A question about one chat, with what became of the answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatDialog {
+    /// Which question of its window it is. An answer ends the one it was given to, and no other.
+    pub number: u64,
     pub session: SessionId,
     pub question: ChatQuestion,
     /// The answer is on its way to the engine.
@@ -32,16 +45,26 @@ pub struct ChatDialog {
     pub has_failed: bool,
 }
 
+/// Whether what `level` covers is to be cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearQuestion {
+    pub level: ClearLevel,
+    /// How many bytes would go, once that was counted.
+    pub bytes: Option<u64>,
+}
+
 /// What a press in the dialog means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogPress {
     Confirm,
     Cancel,
+    Clear(ClearLevel),
+    ClearNothing,
 }
 
 impl ChatDialog {
-    pub const fn new(session: SessionId, question: ChatQuestion) -> ChatDialog {
-        ChatDialog { session, question, is_busy: false, has_failed: false }
+    pub const fn new(number: u64, session: SessionId, question: ChatQuestion) -> ChatDialog {
+        ChatDialog { number, session, question, is_busy: false, has_failed: false }
     }
 
     /// What is typed in its field, if it has one.
@@ -57,12 +80,6 @@ impl ChatDialog {
             *name = typed;
             self.has_failed = false;
         }
-    }
-
-    /// Whether `other` asks the same about the same chat, whatever is typed or came of it.
-    pub fn is_about(&self, other: &ChatDialog) -> bool {
-        self.session == other.session
-            && std::mem::discriminant(&self.question) == std::mem::discriminant(&other.question)
     }
 
     /// What the engine is asked to do; `None` while there is nothing to do or it is being done.
@@ -84,55 +101,120 @@ pub fn press(intent: UiIntent) -> Option<DialogPress> {
     match intent {
         UiIntent::Command(CONFIRM) => Some(DialogPress::Confirm),
         UiIntent::Command(CANCEL) => Some(DialogPress::Cancel),
+        UiIntent::Command(CLEAR_CREDENTIALS) => Some(DialogPress::Clear(ClearLevel::Credentials)),
+        UiIntent::Command(CLEAR_DATA) => Some(DialogPress::Clear(ClearLevel::Data)),
+        UiIntent::Command(CLEAR_NOTHING) => Some(DialogPress::ClearNothing),
         _ => None,
     }
 }
 
 /// Draws `dialog`.
-// LOOK: `Dialog` for the name and `AlertDialog` for the other, with their `busy` and `error`.
 pub fn view(dialog: &ChatDialog, catalog: &I18nCatalog) -> Node {
-    let (title, confirm, failure) = match dialog.question {
-        ChatQuestion::Rename(_) => (Message::ShellRenameTitle, Message::ShellSave, Message::ShellRenameFailed),
-        ChatQuestion::Delete(_) => (Message::ShellDeleteTitle, Message::ShellChatDelete, Message::ShellDeleteFailed),
-    };
-    let mut children = vec![Node::Heading { key: "app/chat-dialog-title", message: title.key() }];
-    children.push(match &dialog.question {
-        ChatQuestion::Rename(name) => Node::TextInput {
-            key: NAME_KEY,
-            label_message: Message::ShellRenameField.key(),
-            value: name.clone(),
-            placeholder_message: Message::ShellRenameField.key(),
-            editable: !dialog.is_busy,
-        },
+    let failure = |message| dialog.has_failed.then_some(message);
+    match &dialog.question {
+        ChatQuestion::Rename(name) => {
+            let field = TextField::new(NAME_KEY, Message::ShellRenameField, name.clone())
+                .error(failure(Message::ShellRenameFailed))
+                .read_only(dialog.is_busy)
+                .submit(CONFIRM);
+            let save = Button::primary(CONFIRM_KEY, Message::ShellSave)
+                .busy(dialog.is_busy)
+                .enabled(dialog.is_busy || dialog.control().is_some())
+                .press(CONFIRM);
+            Dialog::new(DIALOG, Message::ShellRenameTitle)
+                .children(nodes![field])
+                .footer(nodes![Button::ghost(CANCEL_KEY, Message::CommonCancel).press(CANCEL), save])
+                .close(CANCEL)
+                .into()
+        }
         ChatQuestion::Delete(name) => {
             let name = name.as_deref().unwrap_or_else(|| catalog.text(Message::ConversationUntitled));
-            Node::Text { key: "app/chat-dialog-detail", text: catalog.filled(Message::ShellDeleteDetail, name) }
+            let detail = catalog.filled(Message::ShellDeleteDetail, name);
+            AlertDialog::new(DIALOG, Message::ShellDeleteTitle, detail)
+                .danger()
+                .confirm(Message::ShellChatDelete, CONFIRM)
+                .cancel(CANCEL)
+                .busy(dialog.is_busy)
+                .error(failure(Message::ShellDeleteFailed))
+                .into()
         }
-    });
-    if dialog.has_failed {
-        children.push(Node::Alert { key: "app/chat-dialog-error", message: failure.key() });
     }
-    let button =
-        |key, message: Message, command, enabled| Node::Button { key, message: message.key(), command, enabled };
-    children.push(Node::Row {
-        key: "app/chat-dialog-actions",
-        children: vec![
-            button(CANCEL_KEY, Message::ShellCancel, CANCEL, true),
-            button(CONFIRM_KEY, confirm, CONFIRM, dialog.control().is_some()),
-        ],
-    });
-    Node::Column { key: DIALOG, children }
+}
+
+/// Draws the question before a clear. `keychain` is whether what opens the stored credentials is in the keychain of
+/// the system, where a clear leaves it.
+pub fn clear_view(asked: ClearQuestion, keychain: bool, catalog: &I18nCatalog) -> Node {
+    let (title, detail, confirm, command) = match asked.level {
+        ClearLevel::Credentials => (
+            Message::SettingsClearCredentialsTitle,
+            catalog.text(Message::SettingsClearCredentialsDetail).to_owned(),
+            Message::SettingsClearCredentialsConfirm,
+            CLEAR_CREDENTIALS,
+        ),
+        ClearLevel::Data => {
+            let much = match asked.bytes {
+                Some(bytes) => catalog.filled(Message::SettingsClearDataSize, &size_text(bytes)),
+                None => catalog.text(Message::SettingsClearDataAll).to_owned(),
+            };
+            let detail = format!("{much}\n\n{}", catalog.text(Message::SettingsClearDataDetail));
+            (Message::SettingsClearDataTitle, detail, Message::SettingsClearDataConfirm, CLEAR_DATA)
+        }
+    };
+    let kept = keychain.then(|| catalog.text(Message::SettingsClearKeepsKey));
+    let detail = kept.into_iter().fold(detail, |detail, kept| format!("{detail}\n\n{kept}"));
+    let asks = AlertDialog::new(CLEAR_DIALOG, title, detail).danger();
+    asks.confirm(confirm, command).cancel(CLEAR_NOTHING).into()
+}
+
+/// A size as in the released client.
+#[allow(clippy::cast_precision_loss, reason = "it is rounded to a few digits")]
+fn size_text(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let size = bytes as f64;
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{} KB", (size / KB).round()),
+        1_048_576..1_073_741_824 => format!("{} MB", (size / KB.powi(2) * 10.0).round() / 10.0),
+        _ => format!("{} GB", (size / KB.powi(3) * 100.0).round() / 100.0),
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_ui::Locale;
+
     use super::*;
+
+    /// Each clear says what goes and what stays, and its button starts that one and no other.
+    #[test]
+    fn the_question_before_a_clear_says_what_goes_and_what_stays() {
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        let kept = catalog.text(Message::SettingsClearKeepsKey);
+        for (level, bytes, keychain, says) in [
+            (ClearLevel::Credentials, None, true, "并退出登录。"),
+            (ClearLevel::Data, None, false, "将删除全部数据。此操作不可撤销。"),
+            (ClearLevel::Data, Some(13_002_342), true, "将删除约 12.4 MB 数据。此操作不可撤销。"),
+        ] {
+            let node = clear_view(ClearQuestion { level, bytes }, keychain, &catalog);
+            node.validate().unwrap();
+            assert!(catalog.missing_keys(&node).is_empty());
+            let drawn = format!("{node:?}");
+            assert!(drawn.contains(says), "{level:?}: {drawn}");
+            assert_eq!(drawn.contains(kept), keychain, "{level:?}");
+            let sends = [CLEAR_CREDENTIALS, CLEAR_DATA].map(|command| drawn.contains(command));
+            assert_eq!(sends, [level == ClearLevel::Credentials, level == ClearLevel::Data]);
+        }
+        assert_eq!(press(UiIntent::Command(CLEAR_DATA)), Some(DialogPress::Clear(ClearLevel::Data)));
+        assert_eq!(press(UiIntent::Command(CLEAR_CREDENTIALS)), Some(DialogPress::Clear(ClearLevel::Credentials)));
+        let sizes = [900, 2_048, 1_572_864, 12 << 20, 1_610_612_736].map(size_text);
+        assert_eq!(sizes, ["900 B", "2 KB", "1.5 MB", "12 MB", "1.5 GB"]);
+    }
 
     #[test]
     fn a_name_without_a_word_is_none_and_one_answer_is_sent_at_a_time() {
         let session = SessionId::new("ses_1").unwrap();
-        let mut dialog = ChatDialog::new(session.clone(), ChatQuestion::Rename(String::from("  ")));
+        let mut dialog = ChatDialog::new(1, session.clone(), ChatQuestion::Rename(String::from("  ")));
         assert_eq!(dialog.control(), None);
         dialog.type_name(String::from(" 周报 "));
         let renamed = EngineControl::Rename { session: session.clone(), name: String::from("周报") };
@@ -141,7 +223,7 @@ mod tests {
         assert_eq!(dialog.control(), None);
         let catalog = I18nCatalog::default();
         for question in [ChatQuestion::Rename(String::new()), ChatQuestion::Delete(None)] {
-            let failed = ChatDialog { has_failed: true, ..ChatDialog::new(session.clone(), question) };
+            let failed = ChatDialog { has_failed: true, ..ChatDialog::new(1, session.clone(), question) };
             let node = view(&failed, &catalog);
             node.validate().unwrap();
             assert!(catalog.missing_keys(&node).is_empty());

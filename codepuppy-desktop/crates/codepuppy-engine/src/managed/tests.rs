@@ -22,7 +22,7 @@ use codepuppy_permissions::unfence::UnfenceRefusal;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_platform::{PackageLease, ProcessSpec, SystemClock};
 use codepuppy_session::timeline::{PartPayload, TextPart, TimelineEvent};
-use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
 use serde_json::{Value, json};
 
 use super::*;
@@ -1590,6 +1590,32 @@ fn the_engine_of_this_repository_works_through_every_port() {
     assert_eq!(engine.submit(&wrong), PromptAdmission::Rejected { failure: invalid });
     assert_eq!(engine.probe_admitted(&session(), &message("msg_01first")), ReconcileOutcome::Accepted);
     assert_eq!(engine.probe_admitted(&session(), &message("msg_01other")), ReconcileOutcome::Absent);
+
+    // A command has no id of ours. What it made is known by not having been there, a message as well as a notice.
+    let command = |text: &str| PromptSubmissionSnapshot {
+        directory: directory.clone(),
+        ..submission("msg_01a2961cce80_000000000000001f_000000000009", text)
+    };
+    let run = |name: &str, said: &str| {
+        let sent = command(&format!("/{name} {said}"));
+        assert_eq!(engine.called(&directory, name), Ok(Some(CallKind::Command)), "{name}");
+        let before = engine.before_command(&sent, name).unwrap();
+        assert_eq!(engine.probe_command(&sent, &before), ReconcileOutcome::Absent, "{name}");
+        let admission = engine.call(&sent, &SlashCall { kind: CallKind::Command, name, said });
+        (admission, engine.probe_command(&sent, &before))
+    };
+    let invalid = PromptAdmission::Rejected { failure: SendFailure::definite(DefiniteSendError::InvalidRequest) };
+    assert_eq!(run("goal", "pause"), (invalid, ReconcileOutcome::Absent), "there is none, says the engine");
+    assert_eq!(run("init", ""), (PromptAdmission::Admitted, ReconcileOutcome::Accepted));
+    let idle = || {
+        while !matches!(next(&events), EngineLiveNotification::SessionEvent { event, .. }
+        if event.event == TimelineEvent::ExecutionIdle)
+        {}
+    };
+    idle();
+    assert_eq!(run("goal", "tidy up"), (PromptAdmission::Admitted, ReconcileOutcome::Accepted));
+    assert_eq!(run("goal", "clear").0, PromptAdmission::Admitted);
+    idle();
 
     let staged = StagedPromptRef {
         run_id: AutomationRunId::new("run_1").unwrap(),

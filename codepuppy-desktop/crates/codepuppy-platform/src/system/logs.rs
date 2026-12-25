@@ -13,6 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use codepuppy_contracts::ports::ClockPort;
 use serde::Serialize;
 
+use super::files::CopyPlace;
 use super::new_file::{own_names, with_own_name};
 use super::{SystemFailure, files};
 use crate::redaction::SharedText;
@@ -104,7 +105,7 @@ impl<C: ClockPort> SystemLogArchive<C> {
         fs::write(staged.join("manifest.json"), manifest.map_err(|_| SystemFailure::Unknown)?)?;
         let archive = own.join("packed.zip");
         archive_folder(&staged, &archive)?;
-        files::copy_to(&archive, to)?;
+        files::copy_to(&archive, &CopyPlace::chosen_now(to.to_path_buf()))?;
         Ok(logs)
     }
 }

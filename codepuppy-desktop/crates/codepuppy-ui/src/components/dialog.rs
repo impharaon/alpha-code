@@ -39,21 +39,21 @@ impl DialogSize {
 }
 
 /// How a panel over the window stands there and goes away.
-struct Over<'a> {
-    key: &'a str,
-    role: Role,
-    name: String,
-    described: Option<String>,
+pub(super) struct Over<'a> {
+    pub key: &'a str,
+    pub role: Role,
+    pub name: String,
+    pub described: Option<String>,
     /// What Escape sends. Without it only its own buttons close it.
-    close: Option<UiIntent>,
+    pub close: Option<UiIntent>,
     /// A press outside sends that too.
-    closes_outside: bool,
+    pub closes_outside: bool,
 }
 
 impl Over<'_> {
     /// `panel` in `room`, which fills the window, over everything else. The element itself takes no room in
     /// the page.
-    fn mount(self, draw: &Draw<'_>, panel: El, room: El) -> El {
+    pub(super) fn mount(self, draw: &Draw<'_>, panel: El, room: El) -> El {
         let scrim = el().fill(draw.palette().scrim.color()).transition(Transition::none());
         let mut dialog = rune_headless::Dialog::new(self.key)
             .open(true)
@@ -81,11 +81,14 @@ fn lined(part: El, sides: [f32; 4], line: Swatch) -> El {
     part.border_sides(sides, line.color())
 }
 
+/// Points between what is in a dialog.
+const BODY_GAP: f32 = 12.0;
+
 /// The panel of a dialog from its head, its body and its foot, in the middle of the window.
 fn boxed(draw: &Draw<'_>, over: Over<'_>, size: DialogSize, head: El, body: Vec<El>, foot: Option<El>) -> El {
     let palette = draw.palette();
     let head = head.items_start().gap(12.0).pt(20.0).px(20.0);
-    let body = col().w_full().gap(12.0).pt(12.0).pb(20.0).px(20.0).children(body);
+    let body = col().w_full().gap(BODY_GAP).pt(12.0).pb(20.0).px(20.0).children(body);
     let body = col().w_full().min_h(0.0).shrink().scroll(ScrollSpec::default()).child(body);
     let foot = foot.map(|foot| {
         let foot = foot.items_center().justify_end().gap(8.0).px(20.0).py(12.0).flex_wrap();
@@ -101,6 +104,14 @@ fn boxed(draw: &Draw<'_>, over: Over<'_>, size: DialogSize, head: El, body: Vec<
         .child(body)
         .children(foot);
     over.mount(draw, panel, col().center().padding(24.0))
+}
+
+/// The paragraph under the title. As in the released client it keeps the height of its letters above and
+/// under it, which what follows it stands in.
+fn paragraph(draw: &Draw<'_>, words: String, is_last: bool) -> El {
+    let around = draw.style(TextSize::Label, Weight::Regular).size;
+    let words = draw.words(words, TextSize::Label, Weight::Regular, draw.palette().text_secondary);
+    words.mt(around).mb(if is_last { around } else { around - BODY_GAP })
 }
 
 /// The button that closes a panel.
@@ -177,7 +188,6 @@ impl Part for Dialog {
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
-        let palette = draw.palette();
         let described = self.description.as_ref().map(|words| draw.say(words));
         let over = Over {
             key: &self.key,
@@ -190,8 +200,7 @@ impl Part for Dialog {
         let head = row()
             .child(draw.heading(&self.title, TextSize::Title, 3).grow(1.0))
             .child(close_button(draw, &self.key, self.close, true));
-        let paragraph =
-            described.map(|words| draw.words(words, TextSize::Label, Weight::Regular, palette.text_secondary));
+        let paragraph = described.map(|words| paragraph(draw, words, self.places.at(0).is_empty()));
         let mut body: Vec<El> = paragraph.into_iter().collect();
         body.extend(draw.in_column(self.places.at(0)));
         let (buttons, start) = (self.places.at(1), self.places.at(2));
@@ -295,7 +304,7 @@ impl Part for AlertDialog {
             closes_outside: true,
         };
         let head = row().child(draw.heading(&self.title, TextSize::Title, 3).grow(1.0));
-        let words = draw.words(described, TextSize::Label, Weight::Regular, draw.palette().text_secondary);
+        let words = paragraph(draw, described, self.error.is_none());
         let body = std::iter::once(words).chain(self.error.as_ref().map(|error| draw.failure(error))).collect();
         let look = if self.is_danger { ButtonLook::Danger } else { ButtonLook::Primary };
         let cancel = Button::ghost(format!("{}:cancel", self.key), self.cancel_label.clone()).first();

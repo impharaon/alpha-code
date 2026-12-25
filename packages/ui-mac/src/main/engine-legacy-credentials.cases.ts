@@ -84,7 +84,7 @@ async function startOn(slot: ReturnType<typeof engineSlot>) {
 describe("S2 独立 OpenCode 的 auth.json 不进 Code Puppy 的凭证表", () => {
   test("前提(真引擎):全新库不导入;已有的库补跑导入迁移时整份导入 —— main 的判定恰好在后一种情况拒绝,导过之后放行", async () => {
     const slot = engineSlot(sandbox, "legacy-import")
-    // ① 全新库:schema bootstrap 只登记迁移、不跑数据迁移 ⇒ 不导入;main 也放行(库还不存在)。
+    // ① 全新库:引擎入口先建好它(engine-embed.ts 的 createDatabase)⇒ 不导入;main 也放行(库还不存在)。
     expect(await legacyCredentialImportRefusal({ dataDir, databasePath: slot.databasePath })).toBeUndefined()
     const first = await startOn(slot)
     expect(await first.credentials()).not.toContain("cp-l5-legacy-probe")

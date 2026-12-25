@@ -6,14 +6,14 @@
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf, absolute};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::SystemFailure;
-use super::new_file::put_in_place;
+use super::new_file::{put_in_place, put_where_free};
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target};
 
@@ -31,6 +31,22 @@ pub enum Handed<'a> {
     Own(&'a Path),
 }
 
+/// Where the user wants a copy, as it was there when they chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyPlace {
+    path: PathBuf,
+    /// Something was there, and the dialog of the system has asked whether the copy may replace it.
+    was_taken: bool,
+}
+
+impl CopyPlace {
+    /// The user has chosen `path` just now.
+    pub fn chosen_now(path: PathBuf) -> CopyPlace {
+        let was_taken = fs::symlink_metadata(&path).is_ok();
+        CopyPlace { path, was_taken }
+    }
+}
+
 /// Files and folders in the hands of the system. Used on a lane. `NotPermitted`: a workspace has no such
 /// file to hand on, only something else in its place.
 pub trait SystemFilesPort: Send + Sync {
@@ -41,8 +57,9 @@ pub trait SystemFilesPort: Send + Sync {
     fn look(&self, handed: Handed<'_>) -> Result<(), SystemFailure>;
     /// Shows `handed` selected in its folder.
     fn reveal(&self, handed: Handed<'_>) -> Result<(), SystemFailure>;
-    /// Copies the file `from` to `to`, in the place of what is there: the dialog of the system has asked.
-    fn save_copy(&self, from: Handed<'_>, to: &Path) -> Result<(), SystemFailure>;
+    /// Copies the file `from` to `to`, in the place of what was there. `Taken`: something came there since the
+    /// user chose, and stays.
+    fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure>;
 }
 
 impl Handed<'_> {
@@ -161,8 +178,19 @@ impl SystemFilesPort for SystemFiles {
         if self.hand_over(&handed.path()?, &[option])? { Ok(()) } else { Err(SystemFailure::Unknown) }
     }
 
-    fn save_copy(&self, from: Handed<'_>, to: &Path) -> Result<(), SystemFailure> {
+    fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
         Ok(copy_to(&from.path()?, to)?)
+    }
+}
+
+/// Writes `text` to `to`, in the place of what is there: the dialog of the system has asked. Used on a lane.
+pub fn save_text(text: &str, to: &Path) -> Result<(), SystemFailure> {
+    let there = fs::canonicalize(to).ok();
+    let to = there.as_deref().unwrap_or(to);
+    match put_in_place(to, |_, mut file| file.write_all(text.as_bytes())) {
+        // The user chose this one place, and beside it the system may let us write nothing.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(fs::write(to, text)?),
+        written => Ok(written?),
     }
 }
 
@@ -174,8 +202,15 @@ pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
 
 /// Beside `to` first, so that what is there stays until the copy is whole. A link in that place stays one:
 /// what it leads to is replaced.
-pub(super) fn copy_to(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> io::Result<()> {
     let source = fs::canonicalize(from)?;
+    let CopyPlace { path: to, was_taken } = to;
+    if !was_taken {
+        return match put_where_free(to, |beside, _| fs::copy(&source, beside).map(drop)) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => copy_straight_to(&source, to, false),
+            copied => copied,
+        };
+    }
     let there = fs::canonicalize(to).ok();
     if there.as_ref() == Some(&source) {
         return Ok(());
@@ -183,15 +218,15 @@ pub(super) fn copy_to(from: &Path, to: &Path) -> io::Result<()> {
     let to = there.as_deref().unwrap_or(to);
     match put_in_place(to, |beside, _| fs::copy(&source, beside).map(drop)) {
         // The user chose this one place, and beside it the system may let us write nothing.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => copy_straight_to(&source, to),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => copy_straight_to(&source, to, true),
         copied => copied,
     }
 }
 
 /// What was begun in an empty place and could not be finished is taken away again.
-fn copy_straight_to(source: &Path, to: &Path) -> io::Result<()> {
+fn copy_straight_to(source: &Path, to: &Path, replaces: bool) -> io::Result<()> {
     let is_new = match OpenOptions::new().write(true).create_new(true).open(to) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) if replaces && error.kind() == io::ErrorKind::AlreadyExists => false,
         opened => opened.map(|_| true)?,
     };
     let copied = fs::copy(source, to).map(drop);
@@ -212,6 +247,10 @@ mod tests {
         folder
     }
 
+    fn now(path: &Path) -> CopyPlace {
+        CopyPlace::chosen_now(path.to_path_buf())
+    }
+
     #[test]
     fn a_copy_takes_the_place_the_user_chose_and_says_why_it_cannot() {
         let folder = folder("copy");
@@ -219,12 +258,15 @@ mod tests {
         let (from, to) = (folder.join("报告.md"), folder.join("copy.md"));
         fs::write(&from, "new").unwrap();
         fs::write(&to, "older and longer").unwrap();
-        files.save_copy(Handed::Own(&from), &to).unwrap();
+        files.save_copy(Handed::Own(&from), &now(&to)).unwrap();
         assert_eq!(fs::read_to_string(&to).unwrap(), "new");
-        files.save_copy(Handed::Own(&from), &from).unwrap();
+        files.save_copy(Handed::Own(&from), &now(&from)).unwrap();
         assert_eq!(fs::read_to_string(&from).unwrap(), "new", "a file saved over itself is still there");
-        assert_eq!(files.save_copy(Handed::Own(&folder.join("missing")), &to), Err(SystemFailure::Gone));
-        assert_eq!(files.save_copy(Handed::Own(&from), &folder.join("missing/copy.md")), Err(SystemFailure::Gone));
+        assert_eq!(files.save_copy(Handed::Own(&folder.join("missing")), &now(&to)), Err(SystemFailure::Gone));
+        assert_eq!(
+            files.save_copy(Handed::Own(&from), &now(&folder.join("missing/copy.md"))),
+            Err(SystemFailure::Gone)
+        );
         assert_eq!(fs::read_to_string(&to).unwrap(), "new", "a copy that fails leaves what there was");
         #[cfg(unix)]
         {
@@ -232,25 +274,54 @@ mod tests {
             let closed = folder.join("closed");
             fs::create_dir(&closed).unwrap();
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
-            assert_eq!(files.save_copy(Handed::Own(&from), &closed.join("copy.md")), Err(SystemFailure::NotPermitted));
+            assert_eq!(
+                files.save_copy(Handed::Own(&from), &now(&closed.join("copy.md"))),
+                Err(SystemFailure::NotPermitted)
+            );
             // A file of a folder that takes no other one, and a link to one that does.
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
             fs::write(closed.join("there.md"), "older").unwrap();
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
-            files.save_copy(Handed::Own(&from), &closed.join("there.md")).unwrap();
+            files.save_copy(Handed::Own(&from), &now(&closed.join("there.md"))).unwrap();
             assert_eq!(fs::read_to_string(closed.join("there.md")).unwrap(), "new");
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
             let (link, linked) = (folder.join("link.md"), folder.join("linked.md"));
             fs::write(&linked, "older").unwrap();
             std::os::unix::fs::symlink(&linked, &link).unwrap();
-            files.save_copy(Handed::Own(&from), &link).unwrap();
+            files.save_copy(Handed::Own(&from), &now(&link)).unwrap();
             assert!(link.is_symlink() && fs::read_to_string(&linked).unwrap() == "new");
         }
+        // Something came to a free place after the user had chosen it.
+        let free = now(&folder.join("free.md"));
+        fs::write(folder.join("free.md"), "theirs").unwrap();
+        assert_eq!(files.save_copy(Handed::Own(&from), &free), Err(SystemFailure::Taken));
+        assert_eq!(fs::read_to_string(folder.join("free.md")).unwrap(), "theirs");
         fs::remove_dir_all(&folder).unwrap();
     }
 
     /// Two copies to one place that is still empty: the one that fails takes nothing away but what it began.
     #[cfg(unix)]
+    #[test]
+    fn words_are_written_where_the_user_chose_and_a_refusal_leaves_what_there_was() {
+        let folder = folder("words");
+        let to = folder.join("账单.csv");
+        fs::write(&to, "older and longer").unwrap();
+        save_text("时间,内容", &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "时间,内容");
+        assert_eq!(save_text("new", &folder.join("missing/words.csv")), Err(SystemFailure::Gone));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+            let refused = save_text("newer", &to);
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(refused, Err(SystemFailure::NotPermitted));
+        }
+        assert_eq!(fs::read_to_string(&to).unwrap(), "时间,内容");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn a_copy_that_fails_leaves_what_another_one_wrote_meanwhile() {
         let folder = folder("two");
@@ -261,10 +332,10 @@ mod tests {
         let (other, to) = (folder.join("other.md"), folder.join("copy.md"));
         fs::write(&other, "other").unwrap();
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| files.save_copy(Handed::Own(&slow), &to));
+            let first = scope.spawn(|| files.save_copy(Handed::Own(&slow), &now(&to)));
             // It says nowhere that it has begun.
             std::thread::sleep(Duration::from_millis(300));
-            files.save_copy(Handed::Own(&other), &to).unwrap();
+            files.save_copy(Handed::Own(&other), &now(&to)).unwrap();
             drop(OpenOptions::new().write(true).open(&slow).unwrap());
             assert!(first.join().unwrap().is_err());
         });
@@ -364,7 +435,7 @@ mod tests {
         let to = folder.join("copy.md");
         let three = |file: &str| {
             let file = Handed::OfWorkspace { workspace: &workspace, file };
-            [files.open(file, None), files.reveal(file), files.save_copy(file, &to)]
+            [files.open(file, None), files.reveal(file), files.save_copy(file, &now(&to))]
         };
         // Without a quick look of its own this one says so of every file it would show.
         let look = |file: &str| files.look(Handed::OfWorkspace { workspace: &workspace, file });

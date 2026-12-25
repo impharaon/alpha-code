@@ -1,7 +1,6 @@
 //! Window use cases: opening and closing windows, switching pages and running closed commands.
 
 use codepuppy_ui::FrameIntent;
-use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_workspace::LayoutChange;
 
 use super::shell::arrange_columns;
@@ -26,6 +25,9 @@ impl HostCore {
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
+        }
+        if surface == Surface::Account && before != surface {
+            self.account_page_opened();
         }
         self.windows.redraw(window);
         if before.mode() != surface.mode() {
@@ -58,8 +60,8 @@ impl HostCore {
         let Some(shown) = picture.and_then(|drawn| drawn.places.get(&Place::Notices)) else {
             return false;
         };
-        let is_shown = |failure: HostError| status_binding::view(&failure) == *shown;
-        let is_done = state.parts.shell().notice().map(status_binding::done).as_ref() == Some(shown);
+        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+        let is_shown = |failure: HostError| status_binding::view(&failure, &catalog) == *shown;
         let chat = picture.and_then(|drawn| drawn.draft.clone());
         if state.job_error.clone().is_some_and(is_shown) {
             if let Some(state) = self.windows.get_mut(&window) {
@@ -69,8 +71,6 @@ impl HostCore {
             && self.conversation.unsent(&chat).and_then(Unsent::notice).is_some_and(is_shown)
         {
             self.conversation.unsent_read(&chat);
-        } else if is_done {
-            self.notice_read(window);
         }
         self.windows.redraw(window);
         true
@@ -86,9 +86,8 @@ impl DesktopHost {
 
     /// Opens a window that is switched to `theme` for now, if to any.
     pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: Option<ThemeChoice>) -> WindowShell {
-        // A new window composes in the workspace named on the command line or chosen last; without one
-        // it starts with no chat (a chat link can still open one in it) and a chat action says that no
-        // workspace is open. The data root is never a workspace.
+        // A new window composes in the workspace named on the command line; without one it begins in the
+        // default folder once it is polled (`begin_in_a_folder`). The data root is never a workspace.
         let folder = self.core.borrow().workspace.default_directory().cloned();
         self.add_window(surface, locale, theme, folder)
     }
@@ -139,7 +138,6 @@ impl DesktopHost {
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
         core.windows.remove(window);
-        core.close_wallet(window);
         core.links.window_gone(window);
         core.kernel.window_gone(window);
         core.give_up_unconfirmed(window);
@@ -187,14 +185,15 @@ impl DesktopHost {
         let Some(state) = core.windows.get(&window) else { return false };
         let published = core.settings.shared_snapshot();
         let shown = state.presented.as_ref().map(|presented| &presented.settings);
-        state.is_changed || state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
+        let now = core.kernel.clock.now_utc();
+        let is_late = state.presented.as_ref().is_some_and(|presented| presented.sidebar.is_late(now));
+        let is_new = state.is_changed || state.rendered_generation != core.kernel.generation;
+        is_late || is_new || shown != Some(&published.ui)
     }
 
-    /// Takes a press on the frame of `window` itself: a mode, the avatar, the toggle of the rail or the edge
-    /// of a column.
+    /// Takes a press on the frame of `window` itself: a mode, the toggle of the rail or the edge of a column.
     pub(crate) fn frame_intent(&self, window: WindowId, intent: FrameIntent) {
         match intent {
-            FrameIntent::Pressed(ACCOUNT_KEY) => self.set_surface(window, Surface::Account),
             FrameIntent::Pressed(key) => match Surface::from_tab_key(key) {
                 Some(Surface::Workspace) => self.toggle_column(window, Column::Rail),
                 Some(surface) => self.set_surface(window, surface),
@@ -204,7 +203,6 @@ impl DesktopHost {
             FrameIntent::NoticeClosed => {
                 self.close_notice(window);
             }
-            FrameIntent::DialogLeft => drop(self.core.borrow_mut().leave_dialog(window)),
         }
     }
 
@@ -238,17 +236,6 @@ impl DesktopHost {
         }
     }
 
-    /// Goes to the chat of `window` and there to the search of the past ones.
-    fn search_chats(&self, window: WindowId) -> Result<(), HostError> {
-        self.set_surface(window, Surface::Conversation);
-        let is_open = {
-            let mut core = self.core.borrow_mut();
-            core.windows.ask_system(window, SystemAsk::Focus(feature_conversation::CHAT_SEARCH));
-            core.windows.get(&window).is_some_and(|state| state.parts.conversation().chat_search().is_some())
-        };
-        if is_open { Ok(()) } else { self.conversation_action(window, ConversationAction::ToggleChats) }
-    }
-
     /// Whether `window` shows the page `surface` now.
     pub fn shows(&self, window: WindowId, surface: Surface) -> bool {
         self.core.borrow().windows.get(&window).is_some_and(|state| state.shows(surface))
@@ -263,7 +250,7 @@ impl DesktopHost {
         match command_route(command) {
             CommandRoute::Navigate(surface) => self.set_surface(window, surface),
             CommandRoute::ToggleColumn(column) => self.toggle_column(window, column),
-            CommandRoute::SearchChats => return self.search_chats(window),
+            CommandRoute::Search => return self.core.borrow_mut().open_palette(window),
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
@@ -271,11 +258,7 @@ impl DesktopHost {
             CommandRoute::Workspace(action) => return self.workspace_action(window, action),
             CommandRoute::Customization(action) => return self.customization_action(window, action),
             CommandRoute::RunSelectedAutomation => {
-                let selected = {
-                    let core = self.core.borrow();
-                    let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-                    core.automation_props(state).selected
-                };
+                let selected = self.core.borrow().shown_automation(window);
                 let id =
                     selected.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
                 return self.automation_action(window, AutomationAction::RunNow(id));
@@ -307,10 +290,10 @@ impl DesktopHost {
                 let opened = self.open_window_with(FIRST_PAGE, locale, None).window();
                 self.core.borrow_mut().keep_unsaved_scheme(window, opened);
             }
-            CommandRoute::NewChat => {
-                self.set_surface(window, Surface::Conversation);
-                return self.go_to_chat_in(window, None, None);
-            }
+            CommandRoute::NewChat => return self.go_to_new_chat(window),
+            CommandRoute::Trail(step) => return self.go_along(window, step),
+            CommandRoute::Zoom(step) => self.core.borrow_mut().zoom(step),
+            CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
         }
         Ok(())
     }

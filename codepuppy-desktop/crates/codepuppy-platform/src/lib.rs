@@ -15,7 +15,6 @@ pub mod fence;
 pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
-mod local_time;
 pub mod network;
 pub mod package_managers;
 pub mod packaging;
@@ -70,7 +69,8 @@ pub use package_managers::{
     PlannedCommand, PlannedKind,
 };
 pub use packaging::{
-    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
+    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, installed_program, own_executable,
+    packaged_resources,
 };
 pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,

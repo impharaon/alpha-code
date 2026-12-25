@@ -10,7 +10,7 @@ import { buildFenceAddon } from "../../packages/ext/scripts/build-fence-addon"
 import { bundleFiles, changedFiles, filesBelow, infoPlist, machineFolders, runtimeManifest, spellings } from "./build-candidate"
 import { BUILDS, ENGINE_VERSION, type BuildId, type SdkMode } from "./builds"
 import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
-import { detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
+import { detachedEnvironment, detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
 import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, publishedTrust, testTrust, writeRelease } from "./release"
@@ -385,3 +385,17 @@ onMac("numbers of another package are refused by the script itself, before anyth
   expect(readdirSync(temporary)).toEqual([])
   expect(existsSync(mark), "a program of a candidate ran").toBe(false)
 }, 30_000)
+
+test("macOS takes the home of a detached run for that of whoever runs it", () => {
+  const environment = detachedEnvironment(join(folder, "detached"))
+  const home = execFileSync("/usr/bin/osascript", ["-l", "JavaScript", "-e", `ObjC.import("Foundation"); ObjC.unwrap($.NSHomeDirectory())`], { env: environment, encoding: "utf8" })
+  expect(realpathSync(home.trim())).toBe(environment.HOME)
+})
+
+test("no harness of the native client names a home but through the shared one, which names it to macOS as well", () => {
+  const shared = ["codepuppy-desktop/tests/support/home.rs"]
+  const files = git("ls-files", "--cached", "--others", "--exclude-standard", "--", "scripts/native-package", "scripts/native-pages", "codepuppy-desktop/tests").split("\n")
+  const own = files.filter((file) => /(?<!\.cases)\.(ts|rs)$/.test(file) && !shared.includes(file) && existsSync(join(repository, file)))
+    .filter((file) => /(?<!const )\bHOME: |env\("HOME"|\("HOME", |\bCFFIXED_USER_HOME: /.test(readFileSync(join(repository, file), "utf8")))
+  expect(own).toEqual([])
+})

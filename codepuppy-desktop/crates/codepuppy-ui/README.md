@@ -59,7 +59,7 @@ A page does not do hover, pressed, the ring of the keyboard, folding, the arrow 
 | Component | Use |
 | --- | --- |
 | `Stack::row(key)`, `Stack::column(key)` | Children beside or under one another: `.children(..) .gap(8) .padding([top, right, bottom, left]) .align(..) .justify(Justify::Between) .grow() .one_line() .max_width(..) .scrolls_at(..)`. A row wraps unless it is `.one_line()`. |
-| `Text::new(key, words)` | Words, 13 points: `.size(TextSize::Caption) .medium() .strong() .secondary() .muted() .ink(Ink::Tone(..)) .code() .one_line() .heading(2)`. |
+| `Text::new(key, words)` | Words, 13 points: `.size(TextSize::Caption) .medium() .strong() .secondary() .muted() .ink(Ink::Tone(..)) .code() .digits() .one_line() .heading(2)`. |
 | `Glyph::new(key, mark)` | An icon, or the mark of a product or a vendor, alone or in a frame: `.size(16) .ink(..) .framed(LogoSize::Medium) .quiet()`. `.quiet()` is the frame of the customize centre: grey, without a line, 34 and 44 points. |
 | `Divider::new(key)`, `Spacer::new(key)` | A line between two parts; the empty room between two groups of a row. |
 
@@ -69,7 +69,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 
 | Component | Use |
 | --- | --- |
-| `Button::new(key, label)` | The secondary button. `Button::primary`, `::ghost`, `::danger`; `.look(ButtonLook::DangerGhost)`. `.sm() .xs() .size(Size::Lg) .icon(..) .trailing(..) .pill() .busy(..)`. |
+| `Button::new(key, label)` | The secondary button. `Button::primary`, `::ghost`, `::danger`; `.look(ButtonLook::DangerGhost)`. `.sm() .xs() .size(Size::Lg) .wide() .icon(..) .trailing(..) .pill() .busy(..)`. |
 | `IconButton::new(key, icon, label)` | A button that is an icon; the label is its tooltip. `.sm() .bordered() .on(..) .busy(..) .keys("Mod+B")`. |
 | `Pressable::new(key, label, children)` | Nodes of the page pressed as one: the picture and the name of an account. |
 
@@ -92,7 +92,9 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Checkbox::new(key, label, is_ticked)` | One of several that can be ticked; `Checked::Mixed` for some of them. `.bare()` in a table. |
 | `RadioGroup::new(key, label, items).chosen(index)` | One of a few, all in sight: `.cards()` with a line of detail, `.horizontal()`. |
 | `Segmented::new(key, label, items, chosen)` (`SegmentedControl`) | How the same things are shown: two to four words in one frame. `.sm() .wide()`. |
-| `Tabs::new(key, label, items, chosen)` | The panels of a page; the page puts the chosen panel under them. `.actions(..)`. |
+| `Tabs::new(key, label, items, chosen)` | The panels of a page; the page puts the chosen panel under them. `.actions(..)`, `.gap(8)`. `Item::keyed(..)` gives a tab a key that stays while others come and go. |
+| `TabbedPage::new(key, label, tabs)` | `Tabs` with the panel of the chosen one, which fills the rest of the page and scrolls with `.scrolls()`. `panel_key(key)`. |
+| `TerminalTabs::new(key, label, items, chosen, add)` | One tab for each terminal and the button for another. `Item::closes(..)` gives a tab its ×; `.leaves_to(key)` names what has the keyboard once the last one is closed. |
 | `Slider::new(key, label, value, 0..=100)`, `NumberStepper::new(..)` | A number found by trying; a number between minus and plus that can be typed. `.by(5) .unit(..)`. |
 
 `items` are words, or `Item::new(words)` with `.detail(..) .icon(..) .mark(..) .count(..) .running(..) .closes(..) .enabled(..) .blocked(..)`.
@@ -103,7 +105,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | --- | --- |
 | `Menu::new(button)` (`DropdownMenu`) | What can be done, behind a button: `.item(MenuItem::new("改名").icon(..).keys("Mod+R").press(..)) .separator() .label(..)`; `MenuItem` also has `.danger() .on(..) .blocked(..)`. |
 | `ContextMenu::new(key, label, child)` | The same on a right click on `child`. |
-| `Popover::new(button)` | A panel beside its control: `.title(..) .children(..) .width(300) .place(..) .closes_on_press()`. |
+| `Popover::new(button)` | A panel beside its control: `.title(..) .children(..) .width(300) .padding(0) .place(..) .closes_on_press()`; a page that holds it open itself says `.open(is_open, toggle)`. |
 | `Tooltip::new(child, words)` | A few words about what has none. An `IconButton` and a blocked control have theirs already. |
 | `Dialog::new(key, title)` | Something to fill in or to read: `.size(DialogSize::Large) .description(..) .children(..) .footer(nodes![ghost, primary]) .close(..)`. |
 | `AlertDialog::new(key, title, description)` | Asks before what cannot be undone: `.danger() .confirm(label, intent) .cancel(intent) .busy(..) .error(..)`. |
@@ -121,9 +123,12 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Loader::new(key, words)` (`Spinner`) | Something is going on. |
 | `Skeleton::new(key)` | The outline of what is being loaded: `.lines(3)`. |
 | `async_boundary(key, phase, ready)` (`AsyncBoundary`) | `Phase::Loading`, `Failed(why, again)`, `Empty(EmptyState)` or `Ready`, in one place of a page. |
-| `Meter::new(key, label, used, total)` (`QuotaMeter`) | How much is used, as a bar or a `.ring()`; it warns from 80 percent and is red from 95. `.value(..) .note(..) .foot(..)`. |
+| `Meter::new(key, label, used, total)` (`QuotaMeter`) | How much is used, as a bar or a `.ring()`; it warns from 80 percent and is red from 95. `.value(..) .note(..) .foot(..)`, or as a thin bar without words `.slim()`. |
 | `StackedMeter::new(key, label, total)` | What it is used for: `.part(label, value, shown) .rest(label, shown)`. |
+| `BarChart::new(key, label, bars)` (`Chart`) | Amounts of money day by day, one bar a day, in as many parts as it has `.series(name, fen)`: `.height(170) .total(label)`. The bar under the pointer says its sum. |
+| `Sparkline::new(key, label, values)` | How a number went, as a small line beside it. |
 | `UploadRing::new(key, label, percent)` | How far a file is. |
+| `Avatar::new(key, letter, name)` | Who somebody is, as the first letter of the name in a circle: `.large()`. |
 | `Figure::new(key, label, value)` | A number of a page: `.up(..) .down(..)`. |
 | `KeyHints::new(key, "Mod+Shift+K")` (`KbdCombo`) | The keys of a shortcut. |
 
@@ -143,8 +148,8 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `FilterBar::new(key, label, children)`, `FilterChip::new(key, label, is_on)` | The conditions of a list. A chip `.value(..)` opens a `Menu` or a `Popover`; `.dashed()` adds a condition. |
 | `CatalogCard::new(key, label, rows)`, `DirectoryRow::new(key, name)` | Things to pick from, in two columns: `.lead(..) .description(..) .badge(..) .meta(..) .actions(..) .open(..)`, `.dimmed(..)` for one that is out of use. |
 | `EntityDetailHeader::new(key, title)` | The head of the page of one thing: `.lead(..) .badge(..) .meta(..) .actions(..)`. |
-| `KeyValueCard::new(key)`, `KeyValueList::new(key)` | Three or four numbers side by side; names with their values one under another: `.item(label, words) .item_with(label, words, nodes)`. |
-| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. |
+| `KeyValueCard::new(key)`, `KeyValueList::new(key)` | Three or four numbers side by side; names with their values one under another: `.item(label, words) .item_with(label, words, nodes)`; a list in a frame of its own is `.framed()`. |
+| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted().digits()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. `csv_file(heads, rows)` makes the same a file a spreadsheet opens. |
 | `StepProcessRow::new(key, summary, steps)` | What was done, folded to one line: `ProcessStep::new(words, StepState::Done).code(..).time(..)`. |
 | `CollapsibleGroup::new(key, title)` | Anything folded under one line: `.detail(..) .meta(..) .children(..) .open_at_first()`; `.section()` for a part of a page. |
 | `ApprovalDockCard::new(key, title)` | What the engine asks: `.risk(..) .children(nodes![ApprovalTarget::new(key, target)]) .deny(..) .allow_once(..) .allow_always(..) .pending(..) .provenance(nodes![ApprovalProvenance::new(..)])`. |
@@ -259,9 +264,9 @@ No window opens. Build it anew after `cargo test`, which leaves one without the 
 | Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
 | The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |
 | `ToolCallCard`, `TerminalView`, `ProvenanceBadge`, `ComposerSurface`, `AttachmentChip`, `QueuedInputsBar`, `ComposerTray` | The timeline and the composer. |
-| `AppShell`, `Avatar`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
+| `AppShell`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
 | `MediaPlayer` | Missing. The preview of sound and film uses it. |
-| `Chart`, `Sparkline`, `DiagramFrame` | Missing. The account's usage page, the menu of the rail and rich blocks of the chat use them. |
+| `Chart`: lines and side by side bars, `DiagramFrame` | Missing. Rich blocks of the chat use them. |
 | `SchemaForm` | `Form` and the fields draw it. Reading a schema and checking what was typed belongs to the feature that asks. |
 | `Combobox`, `HoverCard`, `DropZone`, `DiffViewer`, `Timestamp` | Missing. No page of the released client uses them; what a turn changed is `Node::Diff`. |
-| `DataTable`: rows that unfold, a CSV file | Missing. No page unfolds rows. The account's usage page and tables of the chat save a CSV file. |
+| `DataTable`: rows that unfold | Missing. No page unfolds rows. |

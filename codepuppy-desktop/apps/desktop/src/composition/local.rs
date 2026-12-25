@@ -32,6 +32,7 @@ use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
 use codepuppy_platform::fence::{is_there, real_path};
+use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
@@ -144,8 +145,9 @@ impl codepuppy_preview::Ports for LocalPreviewAuthority {
     }
 }
 
-/// The largest workspace file a preview of this host reads.
-pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest workspace file a preview of this host reads, as in the released client
+/// (`FILE_VIEWER_DOC_MAX_BYTES`, `packages/ui-mac/src/shared/file-viewer.ts`).
+pub const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The reader of the workspace files [`LocalPreviewAuthority`] authorises.
 pub fn workspace_file_reader() -> PlatformPreviewReader {
@@ -202,7 +204,9 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&st
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
     let credentials = CREDENTIAL_STORES.map(relative_path);
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
-    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), ProtectedRoots::with_home);
+    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
+        listed.with_home(home).with_own_files(home, &jobs_in_home(), |folder| Path::new(folder).is_dir())
+    });
     let listed = homebrew.iter().fold(listed, |listed, prefix| match real_path(&format!("{prefix}/bin/brew")) {
         Some(launcher) => listed.with_homebrew(prefix, &launcher, is_there),
         None => listed,

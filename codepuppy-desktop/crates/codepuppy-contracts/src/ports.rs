@@ -1,7 +1,7 @@
 //! Deterministic time and identifier ports (E6). Domains never read the ambient clock,
 //! environment or home directory; the composition root injects these ports.
 
-use std::sync::atomic::{AtomicI16, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use crate::entities::{IdError, MessageId, PartId, RequestId, SessionId, WindowId};
 use crate::primitives::{LeaseId, UtcTimestamp};
@@ -29,10 +29,10 @@ pub trait ClockPort: Send + Sync {
     fn now_utc(&self) -> UtcTimestamp;
     fn monotonic(&self) -> MonotonicInstant;
 
-    /// How many minutes the clock on the wall is ahead of UTC now, as the operating system says it; `None`
-    /// when it does not. Asking takes a moment: never on the thread that draws.
-    fn read_local_offset(&self) -> Option<i16> {
-        None
+    /// How many seconds the clock on the user's wall is ahead of UTC at `at`, daylight saving included, as
+    /// the operating system says it: never on the thread that draws.
+    fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
+        0
     }
 }
 
@@ -51,7 +51,7 @@ pub trait IdMintPort: Send + Sync {
 pub struct ManualClock {
     wall_millis: AtomicI64,
     monotonic_nanos: AtomicU64,
-    local_offset: AtomicI16,
+    local_offset: AtomicI32,
 }
 
 impl ManualClock {
@@ -66,8 +66,8 @@ impl ManualClock {
     }
 
     /// Takes the clock on the wall to a place that is `minutes` ahead of UTC.
-    pub fn move_to_offset(&self, minutes: i16) {
-        self.local_offset.store(minutes, Ordering::SeqCst);
+    pub fn move_to_offset(&self, minutes: i32) {
+        self.local_offset.store(minutes.saturating_mul(60), Ordering::SeqCst);
     }
 }
 
@@ -80,8 +80,8 @@ impl ClockPort for ManualClock {
         MonotonicInstant::from_nanos(self.monotonic_nanos.load(Ordering::SeqCst))
     }
 
-    fn read_local_offset(&self) -> Option<i16> {
-        Some(self.local_offset.load(Ordering::SeqCst))
+    fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
+        self.local_offset.load(Ordering::SeqCst)
     }
 }
 
@@ -144,6 +144,13 @@ impl TimestampedIdMint {
     pub fn new(boot_epoch_millis: i64, boot_nonce: u64) -> Self {
         let millis = u64::try_from(boot_epoch_millis).unwrap_or(0);
         Self { boot: format!("{millis:012x}_{boot_nonce:016x}"), next: AtomicU64::new(0) }
+    }
+
+    /// Whether `id` has the form of the ones minted here: no part of an id of the engine's own says which boot
+    /// it is of.
+    pub fn is_formed_here(id: &str) -> bool {
+        let parts: Vec<&str> = id.split('_').skip(1).collect();
+        matches!(parts.as_slice(), [millis, nonce, count] if (millis.len(), nonce.len(), count.len()) == (12, 16, 12))
     }
 
     fn take(&self) -> u64 {
@@ -231,10 +238,14 @@ mod tests {
         assert!(earlier.mint_session_id().unwrap().as_str().starts_with("ses_"));
         assert!(earlier.mint_message_id().unwrap().as_str().starts_with("msg_"));
         assert!(earlier.mint_part_id().unwrap().as_str().starts_with("prt_"));
+        assert!(TimestampedIdMint::is_formed_here(earlier.mint_message_id().unwrap().as_str()));
+        for of_the_engine in ["msg_01a2961cce80KbNf3c0hQ1w2E3", "msg_1", "msg_01a2961cce80_x_y"] {
+            assert!(!TimestampedIdMint::is_formed_here(of_the_engine), "{of_the_engine}");
+        }
         let third = earlier.mint_request_id().unwrap();
-        assert!(third.as_str().ends_with("_000000000004"));
+        assert!(third.as_str().ends_with("_000000000005"));
         assert!(later.mint_request_id().unwrap().as_str() > third.as_str());
-        assert_eq!(earlier.mint_window_id(), WindowId::new(5));
+        assert_eq!(earlier.mint_window_id(), WindowId::new(6));
         assert_eq!(
             TimestampedIdMint::new(-5, 9).mint_request_id().unwrap().as_str(),
             "req_000000000000_0000000000000009_000000000001"

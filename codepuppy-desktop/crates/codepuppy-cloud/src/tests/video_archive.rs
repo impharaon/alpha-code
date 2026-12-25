@@ -16,9 +16,10 @@ use crate::tools::{
 use crate::video_archive::{
     ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass,
     ChatArchiveCoordinator, ChatArchiveTurn, ContentBlockSource, CursorStep, KeywordHit, LedgerAmount, LedgerCursor,
-    LedgerKind, ModerationKeyword, ModerationKeywordStore, ModerationRefresh, ModerationVerdict, SourceRange,
-    VideoCloudRecovery, VideoPlan, VideoSource, WalletTicketExchange, classify_archive_response, classify_content,
-    decode_keywords_response, decode_ledger_page, match_keywords,
+    LedgerKind, LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationRefresh, ModerationVerdict,
+    SourceRange, SpendSource, VideoCloudRecovery, VideoPlan, VideoSource, WalletTicketExchange,
+    classify_archive_response, classify_content, daily_spend, decode_keywords_response, decode_ledger_page,
+    match_keywords, spend_sources,
 };
 
 /// `vendor/alpha-platform/contracts/v1/fixtures/video-understanding/result.json` (`value`).
@@ -489,6 +490,83 @@ fn ledger_pages_decode_into_integer_money_and_page_by_sequence() {
         decode_ledger_page(LEDGER_PAGE.as_bytes(), &cursor, 3, cny, account.as_ref()),
         Err(DomainError::StaleEpoch)
     );
+}
+
+/// The parameters `GET /v1/billing/transactions` of the account service knows.
+#[test]
+fn a_ledger_page_is_asked_for_as_the_statement_and_goes_on_before_the_last_entry() {
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let asked = |cursor: LedgerCursor| {
+        let request = cursor.plan(&planner, RequestId::new("request-1").unwrap(), 200).unwrap();
+        assert_eq!((request.route(), request.auth()), (CloudRoute::LedgerPage, CloudAuthMode::PlatformAccess));
+        request.query().iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("&")
+    };
+    assert_eq!(asked(LedgerCursor::first(epoch(4))), "view=statement&limit=200");
+    let next = LedgerCursor { epoch: epoch(4), before_seq: Some(42) };
+    assert_eq!(asked(next), "view=statement&limit=200&before=42");
+}
+
+/// An entry of a ledger, made `day` days after 2026-12-04 at 10:00 UTC, for `action` under `hold`.
+fn entry(
+    kind: LedgerKind,
+    amount: LedgerAmount,
+    day: i64,
+    action: Option<&str>,
+    hold: Option<&str>,
+) -> LedgerTransaction {
+    LedgerTransaction {
+        seq: 1,
+        op_id: String::from("op"),
+        kind,
+        amount,
+        created_at: UtcTimestamp::from_epoch_millis(1_796_342_400_000 + day * 86_400_000 + 10 * 3_600_000),
+        action_id: action.map(str::to_owned),
+        reservation_id: hold.map(str::to_owned),
+        window_id: None,
+        external_ref: None,
+    }
+}
+
+/// The cases of the released client (`packages/ui-mac/src/main/codepuppy-account.test.ts`, #2000).
+#[test]
+fn a_charge_is_for_the_action_of_its_hold_and_no_money_is_left_out() {
+    let fen = |amount| LedgerAmount::Wallet(MoneyMinor::new(amount, CurrencyCode::parse("CNY").unwrap()));
+    let (hold, charge) = (LedgerKind::ReservationCreated, LedgerKind::UsageSettled);
+    let page = [
+        entry(hold, fen(-1000), 0, Some("model.invoke.chat"), Some("r1")),
+        entry(charge, fen(-284), 0, None, Some("r1")),
+        entry(hold, fen(-50), 0, Some("tool.web_fetch"), Some("r2")),
+        entry(charge, fen(-12), 0, None, Some("r2")),
+        entry(hold, fen(-50), 0, Some("tool.something_new"), Some("r3")),
+        entry(charge, fen(-7), 0, None, Some("r3")),
+        entry(charge, fen(-100), 0, None, Some("gone")),
+    ];
+    let (chat, web, other) = (Some(SpendSource::Chat), Some(SpendSource::Web), Some(SpendSource::Other));
+    assert_eq!(spend_sources(&page), [chat, chat, web, web, other, other, None]);
+    let today = daily_spend(&page, 7, page[0].created_at).pop().unwrap();
+    assert_eq!(today.total(), 403);
+    let by_source = [(SpendSource::Chat, 284), (SpendSource::Web, 12), (SpendSource::Other, 107)];
+    assert_eq!(today.by_source.into_iter().collect::<Vec<_>>(), by_source);
+}
+
+#[test]
+fn the_days_of_utc_count_what_was_charged_to_the_wallet_and_nothing_else() {
+    let fen = |amount| LedgerAmount::Wallet(MoneyMinor::new(amount, CurrencyCode::parse("CNY").unwrap()));
+    let page = [
+        entry(LedgerKind::UsageSettled, fen(-284), 0, None, None),
+        entry(LedgerKind::DebtIncurred, fen(-12), 0, None, None),
+        entry(LedgerKind::ReservationSettled, fen(-220), -1, None, None),
+        entry(LedgerKind::PaymentCredited, fen(50_000), -3, None, None),
+        entry(LedgerKind::ReservationCreated, fen(-1000), 0, None, None),
+        entry(LedgerKind::AllowanceConsumed, LedgerAmount::Allowance(-77), 0, None, None),
+        entry(LedgerKind::UsageSettled, fen(-999), -7, None, None),
+    ];
+    let now = UtcTimestamp::from_epoch_millis(1_796_342_400_000 + 15 * 3_600_000);
+    let days = daily_spend(&page, 7, now);
+    assert_eq!(days.iter().map(crate::video_archive::DaySpend::total).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 220, 296]);
+    let began: Vec<i64> = days.iter().map(|day| (day.day.epoch_millis() - 1_796_342_400_000) / 86_400_000).collect();
+    assert_eq!(began, [-6, -5, -4, -3, -2, -1, 0]);
 }
 
 /// `value` of `vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json`.

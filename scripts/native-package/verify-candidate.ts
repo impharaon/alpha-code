@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { release } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
+import { homeVariables } from "../test-isolation/home"
 import { filesBelow } from "./build-candidate"
 import {
   APP_IDS,
@@ -188,7 +189,6 @@ async function main() {
   const opened = openCandidate(values.bundle)
   const { bundle, candidate, files, runtime, manifest, documents, archive, cargoLock, cargoLockSha256, trusted } = opened
   const { channel } = candidate
-  const made = madeFrom(candidate)
   const developer = developerFolders()
   run("codesign", ["--verify", "--deep", "--strict", bundle])
   const links = linked(files, bundle)
@@ -204,7 +204,7 @@ async function main() {
     const [home, elsewhere, work, temporary] = ["home", "other-root", "work", "tmp"].map(at) as [string, string, string, string]
     const app = unpack(opened, join(folder, "Applications"))
 
-    const environment = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, NODE_PATH: "" }
+    const environment = { ...homeVariables(home), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, NODE_PATH: "" }
     const sealed = `(version 1)(allow default)${developer.map((path) => `(deny file-read* file-write* (subpath ${JSON.stringify(path)}))`).join("")}`
     const start = async (command: string[]) => {
       const child = Bun.spawn(command, { cwd: work, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
@@ -274,7 +274,7 @@ async function main() {
       status: problems.length === 0 ? "verified-detached-candidate" : "failed",
       checkedAt: new Date().toISOString(),
       host: { platform: process.platform, arch: process.arch, release: release() },
-      candidate: { ...candidate, ...made },
+      candidate: { ...candidate, ...madeFrom(candidate) },
       bundle: {
         files: files.length,
         machO: links.programs.length,

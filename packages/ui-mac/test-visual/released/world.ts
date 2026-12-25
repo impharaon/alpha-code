@@ -6,6 +6,7 @@ import catalogJson from "../../../ext/host/main/codepuppy-models.json"
 import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../src/shared/settings-adapters"
 import { installedExtensions } from "./extensions"
+import * as rail from "./rail"
 
 export type Released = { page: string; look: "light" | "dark" }
 declare const window: Window & { __released: Released; __missing: string[]; __unrouted: string[]; api: unknown }
@@ -17,6 +18,7 @@ const unrouted: string[] = (window.__unrouted = [])
 localStorage.setItem("codepuppy.theme.color-scheme", look)
 // CodePuppyOnboarding.tsx 的 DONE_KEY:这个用户已经用过了,首次引导不再出现。
 localStorage.setItem("codepuppy.onboarding.done", "1")
+const isRail = rail.RAIL_PAGES.includes(page)
 
 const HOME = "/Users/me"
 const FOLDER = `${HOME}/weekly-report`
@@ -70,17 +72,48 @@ const catalog = {
   applied: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
   downloaded: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
 }
-const auth = { status: "logged-in", mode: "platform", platformStatus: "ready", identityEpoch: 1, account: { email: "acct_screen@example.test" } }
+const auth =
+  page === "account-signed-out"
+    ? { status: "logged-out", mode: "platform", identityEpoch: 1 }
+    : { status: "logged-in", mode: "platform", platformStatus: "ready", identityEpoch: 1, account: { email: "acct_screen@example.test" } }
 const day = (ago: number) => new Date(NOW - ago * 86_400_000).toISOString().slice(0, 10)
 const window5h = { usedCredits: 62, limitCredits: 100, resetsInMin: 140 }
-const window7d = { usedCredits: 38, limitCredits: 100, resetsInMin: 5000 }
+/** 这一周的额度用完了,五小时后重置。`account-bills` 是同一个账户往下滚到账单。 */
+const usedUp = page === "account-used-up" || page === "account-bills"
+const window7d = usedUp ? { usedCredits: 100, limitCredits: 100, resetsInMin: 300 } : { usedCredits: 38, limitCredits: 100, resetsInMin: 5000 }
 const summary = {
   balanceFen: 100_000,
   walletUsedFen: 0,
   plan: { id: "pro", name: "专业版", status: "active", window5h, window7d, renewsAt: "", daysLeft: 20 },
-  usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
-  usageSeries: [],
+  usage: { todayTokens: page === "account-menu" ? 1_900_000 : 0, weekTokens: 0, tasksThisMonth: 0 },
+  usageSeries: page === "account-menu" ? [3, 5, 4, 8, 6, 2, 1, 7, 9, 6, 5, 8, 4, 2].map((tokens, at) => ({ date: day(13 - at), tokens: tokens * 1_000_000 })) : [],
 }
+/** 用掉的每一笔:几天前、种类、来源、分(额度那一笔是点数)。原生端截图(native_page.rs 的 SPENT)用同一份。 */
+const SPENT = [
+  [0, "usage_settled", "chat", -1250],
+  [0, "usage_settled", "generate", -320],
+  [0, "allowance_consumed", "chat", -8],
+  [1, "usage_settled", "chat", -460],
+  [1, "usage_settled", "web", -30],
+  [2, "usage_settled", "chat", -2100],
+  [3, "usage_settled", "vision", -540],
+  [4, "usage_settled", "chat", -980],
+  [4, "refund_applied", undefined, 200],
+  [5, "usage_settled", "web", -75],
+  [6, "usage_settled", "chat", -1310],
+  [6, "payment_credited", undefined, 10_000],
+] as const
+const transactions = usedUp
+  ? SPENT.map(([ago, kind, source, amount], at) => ({ seq: SPENT.length - at, opId: `o${at}`, kind, domain: kind === "allowance_consumed" ? "allowance" : "wallet", amount, source, createdAt: NOW - minutes(60 * 24 * ago + at) }))
+  : [{ seq: 1, opId: "o1", kind: "payment_credited", domain: "wallet", amount: 100_000, createdAt: NOW - minutes(60 * 24) }]
+const spentOn = (ago: number) => {
+  const spendBySource: Record<string, number> = {}
+  for (const [then, kind, source, amount] of usedUp ? SPENT : []) if (then === ago && kind === "usage_settled") spendBySource[source!] = (spendBySource[source!] ?? 0) - amount
+  return { date: day(ago), tokens: 0, spendFen: Object.values(spendBySource).reduce((sum, fen) => sum + fen, 0), spendBySource }
+}
+/** 账户服务的一次回答:`account-loading` 一直没有回,`account-failed` 连不上。 */
+const accountSays = <T>(value: T): Promise<T | { error: string }> =>
+  page === "account-loading" ? new Promise(() => {}) : Promise.resolve(page === "account-failed" ? { error: "network" } : value)
 
 let settings = structuredClone(CODEPUPPY_SETTINGS_DEFAULTS)
 let revision = 0
@@ -144,6 +177,7 @@ const api = {
     write: async (input: { value: typeof settings }) => ((settings = input.value), { ok: true, value: settings, revision: `s${++revision}` }),
   },
   installedEditors: async () => [],
+  ...(isRail ? { workspaceFile: rail.workspaceFile } : {}),
   extensionStorage: { snapshot: async () => ({ ok: true }), inspect: async () => ({ ok: true }) },
   // 工作区
   workspaceDefaultDir: async () => DEFAULT_FOLDER,
@@ -156,9 +190,9 @@ const api = {
   auth: { getState: async () => auth, subscribe: (cb: (state: typeof auth) => void) => (queueMicrotask(() => cb(auth)), () => {}), onError: listen },
   account: {
     onRefresh: listen,
-    summary: async () => summary,
-    dailyUsage: async () => ({ days: [6, 5, 4, 3, 2, 1, 0].map((ago) => ({ date: day(ago), tokens: 0, spendFen: 0, spendBySource: {} })) }),
-    transactions: async () => ({ transactions: [{ seq: 1, opId: "o1", kind: "payment_credited", domain: "wallet", amount: 100_000, createdAt: NOW - minutes(60 * 24) }] }),
+    summary: () => accountSays(summary),
+    dailyUsage: () => accountSays({ days: [6, 5, 4, 3, 2, 1, 0].map(spentOn) }),
+    transactions: () => accountSays({ transactions }),
   },
   models: { catalog: async () => catalog, subscribeCatalog: listen, refreshHealth: async () => ({ platform: null, byok: null }), subscribeRefreshHealth: listen, refresh: async () => {} },
   providers: { keyStatus: async () => Object.fromEntries(catalog.byokProviders.map((provider) => [provider.id, { configured: false, source: "none" }])), listCustom: async () => [] },
@@ -254,7 +288,9 @@ const messages = {
 const sessions = [session(CHAT, "看看周报文件夹", 1), session("ses_2", "把周报改成三段", 60 * 5), session("ses_3", "整理上周的会议记录", 60 * 26, DEFAULT_FOLDER)]
 const permissions = waits ? [{ id: "per_1", sessionID: CHAT, action: "shell", resources: [COMMAND], save: ["ls *"], source: { type: "tool", messageID: "msg_02", id: "call_1" }, metadata: { command: COMMAND } }] : []
 const directoryOf = (url: URL) => url.searchParams.get("location[directory]") ?? DEFAULT_FOLDER
-const project = (directory: string) => ({ id: directory === FOLDER ? "prj_1" : "prj_0", canonical: directory, time: { created: NOW, updated: NOW } })
+const project = (directory: string) => ({ id: directory === FOLDER ? "prj_1" : "prj_0", canonical: directory, time: { created: NOW, updated: NOW }, ...(isRail ? { vcs: "git" } : {}) })
+const shells: object[] = []
+if (isRail) rail.serveTerminal(ENGINE)
 const listed = catalog.platformModels.map((item) => ({
   id: item.id,
   modelID: item.id,
@@ -291,7 +327,7 @@ const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unkn
   ["GET", /^\/api\/session\/([^/]+)$/, (_, m) => ({ data: sessions.find((item) => item.id === m[1]) })],
   ["GET", /^\/api\/session\/([^/]+)\/message$/, (url, m) => ({ data: url.searchParams.get("order") === "asc" ? (messages[m[1]!] ?? []) : [...(messages[m[1]!] ?? [])].reverse(), cursor: {} })],
   ["GET", /^\/api\/session\/([^/]+)\/inbox$/, () => ({ data: [] })],
-  ["GET", /^\/api\/session\/([^/]+)\/diff$/, () => ({ data: [] })],
+  ["GET", /^\/api\/session\/([^/]+)\/diff$/, () => ({ data: isRail ? rail.CHANGES : [] })],
   ["GET", /^\/api\/session\/([^/]+)\/permission$/, () => ({ data: permissions })],
   ["GET", /^\/api\/permission\/request$/, () => ({ data: permissions })],
   ["GET", /^\/api\/form$/, () => ({ data: [] })],
@@ -305,8 +341,16 @@ const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unkn
   ["GET", /^\/api\/model\/default$/, () => ({ data: listed[0] })],
   ["GET", /^\/api\/vcs$/, () => ({ data: { branch: {} } })],
   ["GET", /^\/api\/vcs\/(status|diff)$/, () => ({ data: [] })],
-  ["GET", /^\/api\/fs\/(list|find)$/, () => ({ data: [{ path: "notes.txt", type: "file" }] })],
-  ["GET", /^\/api\/pty$/, () => ({ data: [] })],
+  ["GET", /^\/api\/fs\/(list|find)$/, (url) => ({ data: isRail ? rail.listed(url.searchParams.get("path") ?? "") : [{ path: "notes.txt", type: "file" }] })],
+  ["GET", /^\/api\/pty$/, () => ({ data: shells })],
+  ["POST", /^\/api\/pty$/, (url) => {
+    const shell = { id: `pty_${shells.length + 1}`, title: `Terminal ${shells.length + 1}`, command: "/bin/zsh", args: [], cwd: directoryOf(url), status: "running", pid: 1 }
+    shells.push(shell)
+    return { data: shell }
+  }],
+  ["GET", /^\/api\/pty\/([^/]+)$/, () => ({ data: shells[0] })],
+  ["PUT", /^\/api\/pty\/([^/]+)$/, () => ({ data: shells[0] })],
+  ["POST", /^\/api\/pty\/([^/]+)\/connect-token$/, () => ({ data: { ticket: "t" } })],
 ]
 const real = window.fetch.bind(window)
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -316,6 +360,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === "/api/event") {
     const connected = new TextEncoder().encode(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`)
     return new Response(new ReadableStream({ start: (controller) => controller.enqueue(connected) }), { headers: { "content-type": "text/event-stream" } })
+  }
+  // 左栏还列着、引擎里已经没有了的那段对话。
+  if (page === "gone" && url.pathname.startsWith("/api/session/ses_2")) {
+    return Response.json({ _tag: "SessionNotFoundError", sessionID: "ses_2", message: "Session not found: ses_2" }, { status: 404 })
   }
   for (const [verb, pattern, answer] of routes) {
     const match = url.pathname.match(pattern)

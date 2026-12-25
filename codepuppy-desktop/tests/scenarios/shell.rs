@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "../support/entrypoints.rs"]
@@ -15,32 +16,46 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, InstallScope, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::bindings::dialog::{CANCEL_KEY, CONFIRM_KEY, NAME_KEY};
+use codepuppy_desktop::bindings::gone::{GONE_KEY, HOME_KEY, NEW_KEY};
+use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::{
-    ARCHIVED_KEY, NEW_CHAT_KEY, RETRY_KEY, chat_key, chat_part_key, project_key, project_part_key,
+    ARCHIVED_KEY, FILTER_KEY, NEW_CHAT_KEY, NEW_KEY as NEW_AUTOMATION_KEY, REREAD_KEY, RETRY_KEY, SEARCH_KEY,
+    channel_key, chat_key, chat_part_key, package_key, project_key, project_part_key, task_key,
 };
 use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
 use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
-use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
-use codepuppy_ui::Locale;
+use codepuppy_desktop::{
+    DesktopHost, HostError, Place, Surface, UserFiles, WindowShell, headless_smoke, parse_arguments,
+};
+use codepuppy_ui::components::{menu_item_key, palette_row_key};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
     TITLE_BAR_KEY, TITLE_KEY,
 };
-use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::{Command, Locale, Message};
+use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{CHAT_SEARCH, COMPOSER};
+use feature_conversation::COMPOSER;
+use feature_customization::{CustomizationChannel, ItemRef};
 use feature_settings::SettingsSectionTab;
 use feature_workspace::{FOLDER_INPUT_KEY, FeatureAction as WorkspaceAction};
+use packages::{definition, install, pid};
+use serde_json::json;
 use support::*;
 
 const END: Duration = Duration::from_secs(20);
@@ -89,8 +104,11 @@ fn a_window_has_its_modes_at_the_left_then_the_sidebar_and_the_page() {
         let toggle = element(&rt, Surface::Workspace.tab_key());
         assert_eq!(toggle.is_some(), mode == Surface::Conversation, "the rail belongs to the chat");
     }
+    // The picture at the foot opens a menu over the page and leaves the page where it is.
     press(&mut rt, ACCOUNT_KEY);
-    assert_eq!(title(&rt), "Settings › Account and usage");
+    assert_eq!(title(&rt), "Settings › General");
+    press(&mut rt, "account/menu-settings");
+    assert!(element(&rt, "account/menu-settings").is_none(), "it closes with what was asked for");
 }
 
 /// Every section of the settings, the account and the models are entries of one sidebar.
@@ -130,7 +148,7 @@ fn the_workspace_stands_beside_the_chat() {
     assert!(page[2] - page[0] >= 480.0, "the chat keeps its room");
     assert_eq!(value(&rt, COMPOSER), "beside");
     fill(&mut rt, COMPOSER, " the files");
-    press(&mut rt, "workspace/switch");
+    rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
     fill(&mut rt, feature_workspace::FOLDER_INPUT_KEY, "/typed");
     assert_eq!(value(&rt, COMPOSER), "beside the files");
     assert!(value(&rt, feature_workspace::FOLDER_INPUT_KEY).ends_with("/typed"));
@@ -282,8 +300,14 @@ fn a_press_fails(world: &World, rt: &mut Runtime<WindowShell>) {
 fn what_takes_the_focus_is_named_in_the_language_of_its_window() {
     let world = World::new("shell-names");
     let host = world.start();
-    let zh = ["左栏", "调整左栏宽度", "右栏", "调整右栏宽度", "未登录"];
-    let en = ["Left sidebar", "Resize the left sidebar", "Right sidebar", "Resize the right sidebar", "Not signed in"];
+    let zh = ["左栏", "调整左栏宽度", "右栏", "调整右栏宽度", "账户与偏好"];
+    let en = [
+        "Left sidebar",
+        "Resize the left sidebar",
+        "Right sidebar",
+        "Resize the right sidebar",
+        "Account and preferences",
+    ];
     for (locale, names) in [(Locale::EnUs, en), (Locale::ZhCn, zh)] {
         let opened_in = host.open_window_with(Surface::Conversation, locale, None);
         let mut rt = opened(opened_in.headless(WINDOW_SIZE, Env::new(false, 2.0)));
@@ -332,7 +356,7 @@ fn the_next_letter_lands_in_the_message_when_what_had_the_focus_is_gone() {
             a_press_fails(&world, &mut rt);
         } else {
             press(&mut rt, Surface::Workspace.tab_key());
-            press(&mut rt, "workspace/switch");
+            rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
         }
         // What was typed in the last window and not sent is there again.
         let written = value(&rt, COMPOSER) + "ab";
@@ -356,7 +380,7 @@ fn a_closed_notice_gives_the_focus_back_to_the_field_that_was_written_in() {
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
     press(&mut rt, Surface::Workspace.tab_key());
-    press(&mut rt, "workspace/switch");
+    rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
     a_press_fails(&world, &mut rt);
     fill(&mut rt, FOLDER_INPUT_KEY, "/a");
     tab_to(&mut rt, NOTICE_CLOSE_KEY);
@@ -400,18 +424,276 @@ fn the_columns_and_the_modes_have_the_shortcuts_of_the_released_client() {
     assert_eq!(columns(&rt), [true, true], "the chat is as it was left");
 }
 
-/// The search is one shortcut away from every page, and what is typed next is searched for.
+fn found_row(index: usize) -> String {
+    palette_row_key(PALETTE, index)
+}
+
+/// Opens the search and types `text` in it.
+fn search(rt: &mut Runtime<WindowShell>, text: &str) {
+    key(rt, Key::Command('k'), Mods::CMD);
+    assert_eq!(focused(rt).as_deref(), Some(PALETTE), "what is typed next is searched for");
+    type_text(rt, text);
+}
+
+/// The names of what the search shows.
+fn found(rt: &Runtime<WindowShell>) -> Vec<String> {
+    (0..30).map_while(|index| label_of(rt, &found_row(index))).collect()
+}
+
+/// The search is one shortcut away on every page and finds the chats of all projects, the settings, what is
+/// installed and the commands. Return opens the entry that fits best.
 #[test]
-fn the_search_shortcut_leads_to_the_past_chats() {
-    let world = World::new("shell-search");
+fn the_search_goes_anywhere_from_every_page() {
+    let (world, (_, notes), _roots) = world_with_projects("shell-search", 7);
     let host = world.start();
     let mut rt = window(&host, Surface::Automations, WINDOW_SIZE.0);
-    for (typed, holds) in [("first", "first"), (" plan", "first plan")] {
-        key(&mut rt, Key::Command('k'), Mods::CMD);
-        assert!(host.shows(id_of(&rt), Surface::Conversation));
-        type_text(&mut rt, typed);
-        assert_eq!(value(&rt, CHAT_SEARCH), holds, "asked for again, it stays as it is");
+    search(&mut rt, "minutes");
+    // The chats may become known while it is open.
+    until(&mut rt, "the chats", |rt| !found(rt).is_empty());
+    assert!(found(&rt)[0].starts_with("Minutes of Monday, ") && found(&rt)[0].contains("notes"), "{:?}", found(&rt));
+    key(&mut rt, Key::Enter, Mods::NONE);
+    until(&mut rt, "the chat", |rt| shows(rt, "About Minutes of Monday"));
+    assert_eq!(host.chat(id_of(&rt)).unwrap().directory, notes);
+    assert_eq!((element(&rt, PALETTE).is_none(), focused(&rt).as_deref()), (true, Some(COMPOSER)));
+
+    // At most six of one kind; the arrows go round, and the pointer chooses as well.
+    search(&mut rt, "shop");
+    let chats = found(&rt).into_iter().filter(|name| name.starts_with("Shop ")).count();
+    assert_eq!(chats, 6);
+    let marked = |rt: &Runtime<WindowShell>| {
+        (0..30).find(|index| a11y_node(rt, &found_row(*index)).and_then(|row| row.is_selected()) == Some(true))
+    };
+    let last = found(&rt).len() - 1;
+    assert_eq!(marked(&rt), Some(0));
+    key(&mut rt, Key::Up, Mods::NONE);
+    assert_eq!(marked(&rt), Some(last));
+    key(&mut rt, Key::Down, Mods::NONE);
+    key(&mut rt, Key::Down, Mods::NONE);
+    assert_eq!(marked(&rt), Some(1));
+    type_text(&mut rt, " 0");
+    assert_eq!(marked(&rt), Some(0), "another word, the first of its entries");
+    key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!((element(&rt, PALETTE).is_none(), focused(&rt).as_deref()), (true, Some(COMPOSER)));
+
+    for (words, page) in [("font size", Surface::Settings), ("go to customize", Surface::Customization)] {
+        press(&mut rt, SEARCH_KEY);
+        assert!(found(&rt).len() > 4, "something of each kind before a word is typed: {:?}", found(&rt));
+        type_text(&mut rt, words);
+        press(&mut rt, &found_row(0));
+        assert!(host.shows(id_of(&rt), page), "{words}");
     }
+    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Appearance));
+    world.nothing_left_this_computer();
+}
+
+/// A file of the folder opens beside the chat. When the folder cannot be searched, the search says so and asks
+/// again.
+#[test]
+fn the_search_opens_a_file_beside_the_chat() {
+    let world = World::new("shell-search-files");
+    let folder = world.directory();
+    std::fs::create_dir_all(format!("{}/docs", folder.as_str())).unwrap();
+    std::fs::write(format!("{}/docs/week.md", folder.as_str()), "Everything of this week").unwrap();
+    world.engine.state().files = vec![String::from("docs/week.md")];
+    world.engine.state().unsearched = true;
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    ready_to_chat(&world, &mut rt, "sam");
+
+    search(&mut rt, "week.m");
+    until(&mut rt, "the failure", |rt| shows_words(rt, "Project files could not be searched"));
+    world.engine.state().unsearched = false;
+    press_only(&mut rt, &format!("{PALETTE}:retry"));
+    until(&mut rt, "the file", |rt| element(rt, &found_row(0)).is_some());
+    assert_eq!(found(&rt), ["week.md, docs, Opens beside the chat"]);
+    // What was found stays until the next answer, and goes with the words.
+    type_text(&mut rt, "d");
+    until(&mut rt, "the next answer", |_| world.engine.asked("GET /api/fs/find") == 3);
+    assert_eq!(found(&rt).len(), 1);
+    key(&mut rt, Key::Enter, Mods::NONE);
+    until(&mut rt, "the file beside the chat", |rt| shows_words(rt, "Everything of this week"));
+    assert!(element(&rt, RAIL_KEY).is_some() && host.shows(id_of(&rt), Surface::Conversation));
+}
+
+/// Back and forward lead through the chats the window was in, whatever folder each is in. A chat that was
+/// deleted meanwhile says so on its page, with a way on.
+#[test]
+fn back_and_forward_lead_through_the_chats_of_the_window() {
+    let (world, (shop, notes), _roots) = world_with_projects("shell-trail", 2);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+    let start = world.directory();
+    let is_in = |rt: &Runtime<WindowShell>, folder: &CanonicalDirectory, id: Option<&str>| {
+        let shown = host.chat(id_of(rt)).unwrap();
+        (&shown.directory, shown.session.as_ref().map(SessionId::as_str)) == (folder, id)
+    };
+    for (id, words) in [("ses_shop0", "About Shop 0"), ("ses_notes", "About Minutes of Monday")] {
+        press(&mut rt, &chat(id));
+        until(&mut rt, words, |rt| shows(rt, words));
+    }
+    let go = |rt: &mut Runtime<WindowShell>, command| {
+        host.run_command(id_of(rt), command).unwrap();
+        refresh(rt);
+    };
+
+    // They are commands of the search, on every page.
+    press(&mut rt, Surface::Settings.tab_key());
+    search(&mut rt, "back");
+    let back = found(&rt).iter().position(|name| name == "Back").expect("the way back");
+    press(&mut rt, &found_row(back));
+    until(&mut rt, "the chat before", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    assert!(host.shows(id_of(&rt), Surface::Conversation));
+    for _ in 0..2 {
+        go(&mut rt, Command::GoBack);
+        until(&mut rt, "where it began, and no further", |rt| is_in(rt, &start, None));
+    }
+    for (folder, id) in [(&shop, "ses_shop0"), (&notes, "ses_notes"), (&notes, "ses_notes")] {
+        go(&mut rt, Command::GoForward);
+        until(&mut rt, id, |rt| is_in(rt, folder, Some(id)));
+    }
+
+    // Another chat ends what was ahead.
+    go(&mut rt, Command::GoBack);
+    until(&mut rt, "the chat before", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    press(&mut rt, &chat("ses_shop1"));
+    go(&mut rt, Command::GoForward);
+    assert!(is_in(&rt, &shop, Some("ses_shop1")));
+    go(&mut rt, Command::GoBack);
+    assert!(is_in(&rt, &shop, Some("ses_shop0")));
+
+    choose(&mut rt, &actions("ses_shop1"), "Delete");
+    press(&mut rt, CONFIRM_KEY);
+    go(&mut rt, Command::GoForward);
+    until(&mut rt, "the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
+    assert!(shows_words(&rt, "This chat no longer exists") && !shows(&rt, "About Shop 1"));
+    assert!(element(&rt, COMPOSER).is_none() && element(&rt, WINDOW_ERROR_KEY).is_none());
+    assert!(element(&rt, &chat("ses_shop1")).is_none(), "going back to it does not list it again");
+    assert_eq!(text_of(&rt, TITLE_KEY).as_deref(), Some(""), "there is nothing to name");
+    press(&mut rt, HOME_KEY);
+    assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, GONE_KEY).is_none());
+    go(&mut rt, Command::GoBack);
+    until(&mut rt, "it is still gone", |rt| element(rt, GONE_KEY).is_some());
+    press(&mut rt, NEW_KEY);
+    assert!(is_in(&rt, &shop, None) && element(&rt, GREETING_KEY).is_some());
+    press(&mut rt, &chat("ses_shop0"));
+    until(&mut rt, "a chat that is there", |rt| shows(rt, "About Shop 0"));
+    world.nothing_left_this_computer();
+}
+
+/// A new chat and what it became are one place, and a chat that is deleted while it is shown is none.
+#[test]
+fn a_chat_that_begins_or_ends_is_no_step_of_the_way_back() {
+    let world = World::new("shell-trail-new");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    ready_to_chat(&world, &mut rt, "sam");
+    let session = |rt: &Runtime<WindowShell>| host.chat(id_of(rt)).unwrap().session;
+    let go = |rt: &mut Runtime<WindowShell>, command| {
+        host.run_command(id_of(rt), command).unwrap();
+        refresh(rt);
+    };
+    let mut plans = Vec::new();
+    for text in ["The first plan", "The second plan"] {
+        go(&mut rt, Command::SessionNew);
+        send(&world, &mut rt, text);
+        plans.push(session(&rt).expect("it has begun"));
+    }
+    go(&mut rt, Command::GoBack);
+    assert_eq!(session(&rt).as_ref(), Some(&plans[0]));
+    go(&mut rt, Command::GoBack);
+    assert_eq!(session(&rt).as_ref(), Some(&plans[0]), "the new chat it was is no place of its own");
+    go(&mut rt, Command::GoForward);
+    choose(&mut rt, &chat_part_key(&plans[1], "menu"), "Delete");
+    press(&mut rt, CONFIRM_KEY);
+    assert_eq!(session(&rt), None);
+    go(&mut rt, Command::GoBack);
+    assert_eq!(session(&rt).as_ref(), Some(&plans[0]), "the deleted one is not on the way");
+}
+
+/// What was read under one account is not drawn under the next one, and the way back begins where the window is.
+/// The chats themselves are those of this computer: they stay in the list, and are read again.
+#[test]
+fn nothing_read_under_an_account_is_drawn_under_the_next() {
+    let (world, (shop, _), _roots) = world_with_projects("shell-trail-account", 2);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    go(&mut rt, Surface::Conversation);
+    let is_in = |rt: &Runtime<WindowShell>, id: &str| {
+        let shown = host.chat(id_of(rt)).unwrap();
+        (&shown.directory, shown.session.as_ref().map(SessionId::as_str)) == (&shop, Some(id))
+    };
+    until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+    for (id, words) in [("ses_shop0", "About Shop 0"), ("ses_shop1", "About Shop 1")] {
+        press(&mut rt, &chat(id));
+        until(&mut rt, words, |rt| shows(rt, words));
+    }
+
+    // As long as the engine reads nothing out, there is nothing to draw.
+    let said = |rt: &Runtime<WindowShell>| shows(rt, "About Shop 0") || shows(rt, "About Shop 1");
+    world.engine.state().mute = true;
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, OTHER_ACCOUNT, "acct_b");
+    go(&mut rt, Surface::Conversation);
+    assert!(is_in(&rt, "ses_shop1") && !said(&rt), "{:?}", drawn(&rt));
+    host.run_command(id_of(&rt), Command::GoBack).unwrap();
+    rt.frame(0.0);
+    assert!(is_in(&rt, "ses_shop1") && !said(&rt), "the way back is the one of the account before");
+    for id in ["ses_shop0", "ses_shop1"] {
+        press(&mut rt, &chat(id));
+        assert!(is_in(&rt, id) && !said(&rt), "{id}: {:?}", drawn(&rt));
+    }
+
+    // The chats are in the list as ever, and opening one reads it.
+    world.engine.state().mute = false;
+    for (id, words) in [("ses_shop1", "About Shop 1"), ("ses_shop0", "About Shop 0")] {
+        press(&mut rt, &chat(id));
+        until(&mut rt, words, |rt| shows(rt, words));
+    }
+    host.run_command(id_of(&rt), Command::GoBack).unwrap();
+    refresh(&mut rt);
+    assert!(is_in(&rt, "ses_shop1"), "a new way back began");
+    world.nothing_left_this_computer();
+}
+
+/// The size goes in steps for every window and stays over a restart; the window goes full screen and comes back.
+#[test]
+fn every_window_is_drawn_larger_and_one_goes_full_screen() {
+    let world = World::new("shell-zoom");
+    let host = world.start();
+    let two = |host: &DesktopHost| [Surface::Conversation, Surface::Settings].map(|page| window(host, page, 1200.0));
+    let right = |rt: &mut Runtime<WindowShell>| {
+        refresh(rt);
+        edges(rt, BODY_KEY)[2] + 4.0
+    };
+    let mut windows = two(&host);
+    let shift = Mods::CMD.union(Mods::SHIFT);
+    for (pressed, mods, width) in [
+        ('=', Mods::CMD, 1000.0),
+        ('+', shift, 1200.0 / 1.4),
+        ('-', Mods::CMD, 1000.0),
+        ('0', Mods::CMD, 1200.0),
+        ('-', Mods::CMD, 1500.0),
+        ('0', Mods::CMD, 1200.0),
+        ('=', Mods::CMD, 1000.0),
+    ] {
+        key(&mut windows[0], Key::Command(pressed), mods);
+        let drawn = windows.each_mut().map(right);
+        assert!(drawn.iter().all(|drawn| (drawn - width).abs() < 0.6), "{pressed}: {drawn:?} instead of {width}");
+    }
+    let asked = |rt: &mut Runtime<WindowShell>| rt.take_full_screen_request().map(|asked| format!("{asked:?}"));
+    key(&mut windows[0], Key::Command('f'), Mods::CMD.union(Mods::CTRL));
+    refresh(&mut windows[0]);
+    assert_eq!(windows.each_mut().map(asked), [Some(String::from("Toggle")), None]);
+    drop(windows);
+    host.shutdown(END);
+    drop(host);
+
+    let host = world.start();
+    let mut windows = two(&host);
+    until(&mut windows[1], "the size it had", |rt| (edges(rt, BODY_KEY)[2] - 996.0).abs() < 0.6);
 }
 
 /// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What
@@ -504,8 +786,19 @@ fn chat(id: &str) -> String {
     chat_key(&SessionId::new(id).unwrap())
 }
 
-fn part(id: &str, part: &str) -> String {
-    chat_part_key(&SessionId::new(id).unwrap(), part)
+/// Presses the entry `words` of the menu behind the button `menu`.
+fn choose(rt: &mut Runtime<WindowShell>, menu: &str, words: &str) {
+    press(rt, menu);
+    let entry = (0..8).map(|index| menu_item_key(menu, index));
+    let entry = entry.into_iter().find(|entry| label_of(rt, entry).as_deref() == Some(words));
+    let entry = entry.unwrap_or_else(|| panic!("{menu} offers no {words}: {:?}", drawn(rt)));
+    press_only(rt, &entry);
+    refresh(rt);
+}
+
+/// The button with what can be done with the chat `id`.
+fn actions(id: &str) -> String {
+    chat_part_key(&SessionId::new(id).unwrap(), "menu")
 }
 
 /// What stands in the row `key`.
@@ -538,13 +831,13 @@ fn the_sidebar_lists_the_chats_of_every_project() {
     assert_eq!(a11y_node(&rt, &chat("ses_notes")).unwrap().is_selected(), Some(true));
 
     // A new chat of a project is in its folder.
-    press(&mut rt, &project_part_key(&shop, "new"));
+    choose(&mut rt, &project_part_key(&shop, "menu"), "New chat in this project");
     until(&mut rt, "the new chat", |rt| host.chat(id_of(rt)).is_some_and(|chat| chat.directory == shop));
     assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);
 
     press(&mut rt, &project_key(&shop));
     assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is folded");
-    press(&mut rt, &project_part_key(&notes, "archive"));
+    choose(&mut rt, &project_part_key(&notes, "menu"), "Archive project");
     assert!(element(&rt, &project_key(&notes)).is_none());
     tab_to(&mut rt, SIDEBAR_EDGE_KEY);
     key(&mut rt, Key::Right, Mods::NONE);
@@ -560,8 +853,8 @@ fn the_sidebar_lists_the_chats_of_every_project() {
     assert_eq!(edges(&rt, SIDEBAR_KEY)[2], wide, "it is as wide as it was made");
     assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is still folded");
     assert!(element(&rt, &project_key(&notes)).is_none(), "it is still put away");
-    press(&mut rt, ARCHIVED_KEY);
-    press(&mut rt, &project_part_key(&notes, "restore"));
+    let name = notes.as_str().rsplit('/').next().unwrap();
+    choose(&mut rt, ARCHIVED_KEY, &format!("Restore “{name}”"));
     assert!(element(&rt, &chat("ses_notes")).is_some());
     assert!(element(&rt, ARCHIVED_KEY).is_none(), "nothing is put away any more");
     world.nothing_left_this_computer();
@@ -593,6 +886,107 @@ fn chats_that_cannot_be_read_are_asked_for_again() {
     }
 }
 
+/// What another window does to a chat shows in a search that is open here.
+#[test]
+fn an_open_search_follows_what_becomes_of_the_chats() {
+    let (world, _, _roots) = world_with_projects("shell-search-follows", 3);
+    let host = world.start();
+    let [mut here, mut there] = [(); 2].map(|()| window(&host, Surface::Conversation, WINDOW_SIZE.0));
+    for rt in [&mut here, &mut there] {
+        until(rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+    }
+    search(&mut here, "shop");
+    let names = |rt: &Runtime<WindowShell>| {
+        let first = |name: String| name.split(',').next().unwrap().to_owned();
+        found(rt).into_iter().map(first).filter(|name| name.contains("Shop") || name.contains("Spring")).collect()
+    };
+    until(&mut here, "the answer", |_| {
+        world.engine.asked("GET /api/fs/find") > 0 && host.pending_background_jobs() == 0
+    });
+    refresh(&mut here);
+    let all: Vec<String> = names(&here);
+    assert_eq!(all, ["Shop 0", "Shop 1", "Shop 2"]);
+    key(&mut here, Key::Down, Mods::NONE);
+    key(&mut here, Key::Down, Mods::NONE);
+
+    choose(&mut there, &actions("ses_shop0"), "Delete");
+    press(&mut there, CONFIRM_KEY);
+    assert!(element(&there, &chat("ses_shop0")).is_none());
+    here.frame(0.0);
+    let left: Vec<String> = names(&here);
+    assert_eq!(left, ["Shop 1", "Shop 2"], "the deleted one can still be chosen");
+    // What was chosen meanwhile stays chosen.
+    key(&mut here, Key::Enter, Mods::NONE);
+    until(&mut here, "the chat that was chosen", |rt| shows(rt, "About Shop 2"));
+}
+
+/// The answer to a name that was given before ends nothing that was asked since.
+#[test]
+fn a_late_answer_leaves_the_next_name_alone() {
+    for is_taken in [true, false] {
+        let (world, _, _roots) = world_with_projects("shell-late-name", 1);
+        let host = world.start();
+        let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+        until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+        let gate = Arc::new(StepGate::default());
+        world.engine.state().renames = Some(Arc::clone(&gate));
+        world.engine.state().obstinate = !is_taken;
+        let name = |rt: &Runtime<WindowShell>| element(rt, &format!("{NAME_KEY}:text")).and_then(|info| info.text);
+        // Nothing here waits for what is on its way.
+        let types = |rt: &mut Runtime<WindowShell>, text: &str| {
+            rt.key(KeyEvent { key: Key::Text(text.to_owned()), mods: Mods::NONE });
+            rt.frame(0.0);
+        };
+        let renames = |rt: &mut Runtime<WindowShell>| {
+            press_only(rt, &actions("ses_shop0"));
+            let entry = (0..8).map(|index| menu_item_key(&actions("ses_shop0"), index));
+            let entry = entry.into_iter().find(|entry| label_of(rt, entry).as_deref() == Some("Rename")).unwrap();
+            press_only(rt, &entry);
+            assert_eq!(name(rt).as_deref(), Some("Shop 0"));
+        };
+
+        renames(&mut rt);
+        types(&mut rt, " first");
+        press_only(&mut rt, CONFIRM_KEY);
+        gate.wait_entered(1);
+        press_only(&mut rt, CANCEL_KEY);
+        renames(&mut rt);
+        types(&mut rt, " second");
+        gate.open();
+        refresh(&mut rt);
+        assert_eq!(gate.overstayed(), 0);
+        assert!(element(&rt, NAME_KEY).is_some(), "the answer to the first name closed the second dialog");
+        assert_eq!(name(&rt).as_deref(), Some("Shop 0 second"));
+        assert!(!shows_words(&rt, "The chat was not renamed. Try again."), "nobody was asked for that name yet");
+        let named = if is_taken { "Shop 0 first" } else { "Shop 0" };
+        assert_eq!(label_of(&rt, &chat("ses_shop0")).as_deref(), Some(named));
+
+        world.engine.state().obstinate = false;
+        press(&mut rt, CONFIRM_KEY);
+        assert!(element(&rt, NAME_KEY).is_none());
+        assert_eq!(label_of(&rt, &chat("ses_shop0")).as_deref(), Some("Shop 0 second"));
+    }
+}
+
+/// What the search could not look through is said beside what it found, with the way to try again.
+#[test]
+fn a_search_that_found_something_still_says_what_it_could_not_look_through() {
+    let (world, _, _roots) = world_with_projects("shell-search-part", 1);
+    world.engine.state().files = vec![String::from("docs/shop.md")];
+    world.engine.state().unsearched = true;
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+    let failed = |rt: &Runtime<WindowShell>| shows_words(rt, "Project files could not be searched");
+    search(&mut rt, "shop");
+    until(&mut rt, "the failure beside the chat", failed);
+    assert!(found(&rt)[0].starts_with("Shop 0, "), "{:?}", found(&rt));
+    world.engine.state().unsearched = false;
+    press_only(&mut rt, &format!("{PALETTE}:retry"));
+    until(&mut rt, "the file", |rt| found(rt).iter().any(|name| name.starts_with("shop.md, ")));
+    assert!(!failed(&rt) && element(&rt, &format!("{PALETTE}:retry")).is_none());
+}
+
 /// Whether anything drawn reads `words`.
 fn shows_words(rt: &Runtime<WindowShell>, words: &str) -> bool {
     rt.elements().into_iter().any(|info| info.text.as_deref() == Some(words))
@@ -607,13 +1001,13 @@ fn a_chat_is_renamed_and_deleted_from_the_sidebar() {
     let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
     until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
 
-    press(&mut rt, &part("ses_shop0", "rename"));
+    choose(&mut rt, &actions("ses_shop0"), "Rename");
     assert_eq!(focused(&rt).as_deref(), Some(NAME_KEY), "the name can be typed at once");
     for _ in 0.."Shop 0".len() {
         key(&mut rt, Key::Backspace, Mods::NONE);
     }
     assert!(a11y_node(&rt, CONFIRM_KEY).unwrap().is_disabled(), "a chat has a name");
-    type_text(&mut rt, "Spring sale");
+    ["Spring", " ", "sale"].into_iter().for_each(|letters| type_text(&mut rt, letters));
     world.engine.state().obstinate = true;
     key(&mut rt, Key::Enter, Mods::NONE);
     assert!(shows_words(&rt, "The chat was not renamed. Try again."));
@@ -624,15 +1018,15 @@ fn a_chat_is_renamed_and_deleted_from_the_sidebar() {
     assert_eq!(label_of(&rt, &chat("ses_shop0")).as_deref(), Some("Spring sale"));
     assert_eq!(world.engine.state().chats["ses_shop0"].title.as_deref(), Some("Spring sale"));
 
-    press(&mut rt, &part("ses_shop0", "delete"));
+    choose(&mut rt, &actions("ses_shop0"), "Delete");
     assert!(shows_words(&rt, "“Spring sale” and all of its messages will be deleted."));
     press(&mut rt, CANCEL_KEY);
     assert!(element(&rt, &chat("ses_shop0")).is_some() && element(&rt, CONFIRM_KEY).is_none());
-    press(&mut rt, &part("ses_shop0", "delete"));
+    choose(&mut rt, &actions("ses_shop0"), "Delete");
     key(&mut rt, Key::Escape, Mods::NONE);
     assert!(element(&rt, CONFIRM_KEY).is_none(), "Escape is no answer");
     assert!(world.engine.state().chats.contains_key("ses_shop0"));
-    press(&mut rt, &part("ses_shop0", "delete"));
+    choose(&mut rt, &actions("ses_shop0"), "Delete");
     world.engine.state().obstinate = true;
     press(&mut rt, CONFIRM_KEY);
     assert!(shows_words(&rt, "The chat was not deleted. Try again."));
@@ -640,6 +1034,8 @@ fn a_chat_is_renamed_and_deleted_from_the_sidebar() {
     press(&mut rt, CONFIRM_KEY);
     assert!(element(&rt, &chat("ses_shop0")).is_none() && element(&rt, CONFIRM_KEY).is_none());
     assert!(!world.engine.state().chats.contains_key("ses_shop0"));
+    type_text(&mut rt, "next");
+    assert_eq!(value(&rt, COMPOSER), "next", "what had the focus is gone with the chat");
     assert!(element(&rt, &chat("ses_shop1")).is_some());
 }
 
@@ -657,7 +1053,7 @@ fn the_window_of_a_deleted_chat_has_the_text_of_the_new_one() {
     host.close_window(id_of(&other));
     assert_eq!(value(&rt, COMPOSER), "", "that is of the new chat");
 
-    press(&mut rt, &part("ses_notes", "delete"));
+    choose(&mut rt, &actions("ses_notes"), "Delete");
     press(&mut rt, CONFIRM_KEY);
     assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);
     assert_eq!(value(&rt, COMPOSER), "a new idea");
@@ -670,19 +1066,21 @@ fn a_chat_is_copied_from_the_sidebar() {
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
     until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
-    press(&mut rt, &part("ses_shop0", "copy"));
-    refresh(&mut rt);
+    choose(&mut rt, &actions("ses_shop0"), "Copy chat");
     let copied = rt.take_copy_request().expect("the text of the chat");
     assert_eq!(copied.content().text(), "## User\nShop 0\n\n## Assistant\nAbout Shop 0");
     assert!(!shows_words(&rt, "Chat copied"), "nobody knows yet");
     rt.complete_copy(copied.id().unwrap(), Ok(()));
     refresh(&mut rt);
     assert!(shows_words(&rt, "Chat copied"));
-    press(&mut rt, NOTICE_CLOSE_KEY);
-    assert!(!shows_words(&rt, "Chat copied"));
+    world.clock.advance_millis(3_900);
+    refresh(&mut rt);
+    assert!(shows_words(&rt, "Chat copied"));
+    world.clock.advance_millis(200);
+    until(&mut rt, "the words leave by themselves", |rt| !shows_words(rt, "Chat copied"));
 
     world.engine.state().mute = true;
-    press_only(&mut rt, &part("ses_shop0", "copy"));
+    choose(&mut rt, &actions("ses_shop0"), "Copy chat");
     until(&mut rt, "the refusal", |rt| shows_words(rt, "The chat could not be read"));
 }
 
@@ -733,4 +1131,257 @@ fn a_new_chat_is_one_shortcut_away_on_every_page() {
         assert_eq!(label_of(&rt, &chat_key(&session)).as_deref(), Some(text));
         assert_eq!(host.open_windows().len(), 1, "it is the same window");
     }
+}
+
+/// The folder for whoever is in no project, which nobody made yet.
+fn default_folder(home: &TempRoot) -> CanonicalDirectory {
+    std::fs::create_dir_all(&home.path).unwrap();
+    let place = std::fs::canonicalize(&home.path).unwrap().join("code-puppy");
+    CanonicalDirectory::new(place.to_str().unwrap()).unwrap()
+}
+
+/// The application as it starts by itself: nobody named a folder, and `default` is the one for that.
+fn start_by_itself(world: &World, default: &CanonicalDirectory) -> DesktopHost {
+    let mut composed = world.compose();
+    let default_folder = Some(default.as_str().into());
+    composed.environment.user_files = UserFiles { system: None, default_folder };
+    composed.desktop_host(world.config(None))
+}
+
+/// Nobody chooses a folder before their first message: a start, a new window and the new chat of the sidebar are
+/// in the default one, which is made then, whatever project the user was in last. In a project ⌘N stays there.
+#[test]
+fn a_chat_needs_no_folder_to_be_chosen_first() {
+    let (world, (shop, _), _roots) = world_with_projects("shell-default", 1);
+    let home = TempRoot::new("shell-default-home", BuildChannel::Dev);
+    let default = default_folder(&home);
+    let host = start_by_itself(&world, &default);
+    let is_in = |rt: &Runtime<WindowShell>, folder: &CanonicalDirectory, id: Option<&str>| {
+        let shown = host_of(rt).chat(id_of(rt));
+        shown.is_some_and(|shown| (&shown.directory, shown.session.as_ref().map(SessionId::as_str)) == (folder, id))
+    };
+    let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
+    assert!(Path::new(default.as_str()).is_dir());
+    assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, WINDOW_ERROR_KEY).is_none());
+    ready_to_chat(&world, &mut rt, "sam");
+    let first = send(&world, &mut rt, "A first question");
+    assert_eq!(world.engine.state().chats[&first].location["directory"], default.as_str());
+
+    // What was begun in a project stays there.
+    press(&mut rt, &chat("ses_shop0"));
+    until(&mut rt, "the project", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    key(&mut rt, Key::Command('n'), Mods::CMD);
+    assert!(is_in(&rt, &shop, None), "in a project a new chat is one of it");
+    fill(&mut rt, COMPOSER, "for the shop");
+    press(&mut rt, NEW_CHAT_KEY);
+    until(&mut rt, "a chat of no project", |rt| is_in(rt, &default, None));
+    assert_eq!(value(&rt, COMPOSER), "");
+    host.run_command(id_of(&rt), Command::GoBack).unwrap();
+    until(&mut rt, "the project again", |rt| is_in(rt, &shop, None));
+    assert_eq!(value(&rt, COMPOSER), "for the shop");
+
+    // The page of a chat that is gone leads home, or to a new chat where that one was.
+    let gone = format!("codepuppy://chat?directory={}&session=ses_none", shop.as_str().replace('/', "%2F"));
+    for (way, folder) in [(HOME_KEY, &default), (NEW_KEY, &shop)] {
+        host.ingest_deep_link(&gone).unwrap();
+        until(&mut rt, "the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
+        press(&mut rt, way);
+        until(&mut rt, way, |rt| is_in(rt, folder, None) && element(rt, GREETING_KEY).is_some());
+    }
+
+    let mut beside = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut beside, "the default folder", |rt| is_in(rt, &default, None));
+    host.workspace_action(id_of(&rt), WorkspaceAction::CloseWorkspace).unwrap();
+    until(&mut rt, "it is in no project", |rt| is_in(rt, &default, None));
+    press(&mut rt, &chat("ses_shop0"));
+    until(&mut rt, "the project", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    drop((beside, rt, host));
+    let mut rt = window(&start_by_itself(&world, &default), FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
+    world.nothing_left_this_computer();
+}
+
+/// Where the default folder cannot be made, the window says so and goes on in the project of the last run.
+#[test]
+fn a_start_without_the_default_folder_goes_on_in_the_last_project() {
+    let world = World::new("shell-no-default");
+    let home = TempRoot::new("shell-no-default-home", BuildChannel::Dev);
+    let default = default_folder(&home);
+    std::fs::write(default.as_str(), "a file").unwrap();
+    drop(window(&world.start(), FIRST_PAGE, WINDOW_SIZE.0));
+
+    let host = start_by_itself(&world, &default);
+    let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the last project", |rt| {
+        host.chat(id_of(rt)).is_some_and(|chat| chat.directory == world.directory())
+    });
+    let told = Some(HostError::OperationRefused(Message::WorkspaceDefaultFolderFailed));
+    assert_eq!(host.job_error(id_of(&rt)), told);
+    fill(&mut rt, COMPOSER, "typed there");
+    press(&mut rt, NEW_CHAT_KEY);
+    refresh(&mut rt);
+    assert_eq!(value(&rt, COMPOSER), "typed there", "it stays where it is");
+    assert_eq!(std::fs::read_to_string(default.as_str()).unwrap(), "a file");
+}
+
+/// What the side bar of the center says of the installed packages, with how many there are.
+const PACKAGES: &str = "app/packages:section";
+
+/// Whether one text of the window has all of `words` in it.
+fn says_somewhere(rt: &Runtime<WindowShell>, words: &[&str]) -> bool {
+    let texts = rt.elements().into_iter().filter_map(|info| info.text);
+    texts.into_iter().any(|text| words.iter().all(|words| text.contains(words)))
+}
+
+/// The parts of the center and every installed package, once and by its name, stand left of its page. A press shows
+/// the package on the page that is open if that has it, or else on the one that has them all.
+#[test]
+fn the_sidebar_of_the_center_leads_to_its_parts_and_to_every_package() {
+    let world = World::new("shell-center");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization, WINDOW_SIZE.0);
+    let id = id_of(&rt);
+    let shown = |rt: &Runtime<WindowShell>| host_of(rt).customization_choice(id_of(rt)).unwrap();
+    assert!(row_says(&rt, PACKAGES, "0"));
+    for (id, name) in [("office", "Office files"), ("sound", "audio notes")] {
+        let mut named = definition(id);
+        named["presentation"]["locales"]["en"]["displayName"] = json!(name);
+        host.install_package(&install(&named, false, false)).unwrap();
+    }
+    refresh(&mut rt);
+    let package = |id: &str| ItemRef { id: pid(&format!("acme:{id}")), scope: InstallScope::Global };
+    let (office, sound) = (package_key(&package("office")), package_key(&package("sound")));
+    assert_eq!(
+        [&sound, &office].map(|row| label_of(&rt, row)),
+        ["audio notes", "Office files"].map(|n| Some(n.into()))
+    );
+    assert!(edges(&rt, &sound)[1] < edges(&rt, &office)[1], "they are in the order of their names");
+    assert!(row_says(&rt, PACKAGES, "2"));
+
+    assert_eq!(shown(&rt), (CustomizationChannel::Connectors, None));
+    press(&mut rt, &office);
+    assert_eq!(shown(&rt), (CustomizationChannel::Packages, Some(package("office"))), "it has no connector");
+    let skills = channel_key(CustomizationChannel::Skills);
+    press(&mut rt, skills);
+    assert_eq!(a11y_node(&rt, skills).unwrap().is_selected(), Some(true));
+    press(&mut rt, &sound);
+    assert_eq!(shown(&rt), (CustomizationChannel::Skills, Some(package("sound"))), "the page of the skills has it");
+    assert_eq!((host.job_error(id), host.open_windows().len()), (None, 1));
+}
+
+/// Packages that cannot be read are no empty list, and are read again when the user asks for it.
+#[test]
+fn packages_that_cannot_be_read_are_read_again() {
+    let world = World::new("shell-center-unread");
+    let ledger = world.root.path.join("state/packages.db");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    std::fs::write(&ledger, "no database at all").unwrap();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization, WINDOW_SIZE.0);
+    until(&mut rt, "the button that reads them again", |rt| element(rt, REREAD_KEY).is_some());
+    press(&mut rt, REREAD_KEY);
+    assert!(element(&rt, REREAD_KEY).is_some(), "they still cannot be read");
+    std::fs::remove_file(&ledger).unwrap();
+    press(&mut rt, REREAD_KEY);
+    until(&mut rt, "the packages", |rt| element(rt, REREAD_KEY).is_none() && row_says(rt, PACKAGES, "0"));
+}
+
+/// The automations stand left of their page with what is next for each. A press shows one, the filter narrows the
+/// list, and the button leads to the field a new one is written in. Those that failed last are counted on the
+/// narrow bar.
+#[test]
+fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
+    let root = TempRoot::new("shell-automations", BuildChannel::Dev);
+    let composition = fixtures::sealed_composition(&root);
+    let mut world = wave2::World::new(clock());
+    let inbox = Arc::new(wave2::ModelInbox::default());
+    world.inbox = Some(Arc::clone(&inbox));
+    let host = wave2::start_host(&composition, fixtures::signed_out_config(), &world);
+    let named = |id: &str| AutomationId::new(id).unwrap();
+    for (id, name, every_minutes) in [("digest", "Hourly digest", 60), ("plan", "Weekly plan", 7 * 24 * 60)] {
+        host.upsert_automation(AutomationTask {
+            id: named(id),
+            name: name.into(),
+            prompt: name.into(),
+            enabled: true,
+            schedule: ScheduleSpec::Interval { every_minutes },
+            overlap: OverlapPolicy::Skip,
+            catch_up: CatchUpPolicy::SkipMissed,
+            anchor: world.clock.now_utc(),
+            next_due: None,
+            queued: None,
+        })
+        .unwrap();
+    }
+    let mut rt = window(&host, Surface::Automations, WINDOW_SIZE.0);
+    let (digest, plan) = (task_key(&named("digest")), task_key(&named("plan")));
+    let is_shown = |rt: &Runtime<WindowShell>, row: &str| a11y_node(rt, row).unwrap().is_selected() == Some(true);
+    assert!(row_says(&rt, &digest, "Hourly digest") && row_says(&rt, &plan, "Weekly plan"));
+    assert!(is_shown(&rt, &digest), "the page shows the first one");
+    press(&mut rt, &plan);
+    assert_eq!(host.selected_automation(id_of(&rt)), Some(named("plan")));
+    assert!(is_shown(&rt, &plan) && !is_shown(&rt, &digest));
+
+    let place = |index: usize| format!("{FILTER_KEY}#{index}");
+    press(&mut rt, &place(2));
+    assert!(element(&rt, &digest).is_none() && element(&rt, &plan).is_none(), "the cloud starts none");
+    press(&mut rt, &place(1));
+    assert!(element(&rt, &digest).is_some() && element(&rt, &plan).is_some());
+    press(&mut rt, NEW_AUTOMATION_KEY);
+    until(&mut rt, "the field of a new one", |rt| {
+        focused(rt).as_deref() == Some(feature_automation::TextInput::Sentence.key())
+    });
+
+    // It runs, and how long it does goes on by itself.
+    world.clock.advance_millis(3_600_000);
+    assert_eq!(host.tick_automations().unwrap(), 1);
+    until(&mut rt, "the run", |rt| row_says(rt, &digest, "Running · 00:00"));
+    world.clock.advance_millis(65_000);
+    until(&mut rt, "the time it takes", |rt| row_says(rt, &digest, "Running · 01:05"));
+    let mode = Surface::Automations.tab_key();
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"));
+    let run = host.automation_snapshot().unwrap().runs[0].clone();
+    inbox.finish(&run.staged, TurnOutcome::Failed);
+    host.settle_automation(&run.run_id, TurnOutcome::Failed).unwrap();
+    refresh(&mut rt);
+    assert!(says_somewhere(&rt, &["Last run failed · "]), "{:?}", drawn(&rt));
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations · Last run failed: 1"));
+    host.automation_action(id_of(&rt), AutomationAction::SetEnabled { id: named("digest"), enabled: false }).unwrap();
+    refresh(&mut rt);
+    assert!(row_says(&rt, &digest, "Paused"));
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"), "one that is paused asks for nothing");
+}
+
+/// Nothing goes before the user said yes to what goes: Escape and 「取消」 leave everything as it is.
+#[test]
+fn a_clear_is_asked_about_before_anything_goes() {
+    let world = World::new("shell-clear");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
+    press(&mut rt, SettingsSectionTab::General.tab_key());
+    let is_idle = || matches!(host.clear_phase(), ClearPhase::Idle);
+    let (cancel, confirm) = ("app/clear-dialog:cancel", "app/clear-dialog:confirm");
+    for (button, yes) in
+        [("settings/clear-credentials", "Clear and sign out"), ("settings/clear-data", "Delete permanently")]
+    {
+        scroll_to(&mut rt, button);
+        press_only(&mut rt, button);
+        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+        assert_eq!(label_of(&rt, confirm).as_deref(), Some(yes));
+        press(&mut rt, cancel);
+        assert!(element(&rt, confirm).is_none() && is_idle(), "{button}");
+        press_only(&mut rt, button);
+        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+        key(&mut rt, Key::Escape, Mods::NONE);
+        until(&mut rt, "its end", |rt| element(rt, confirm).is_none());
+        assert!(is_idle(), "{button}");
+    }
+
+    // What would go is counted meanwhile, and what stays is said with it.
+    press_only(&mut rt, "settings/clear-data");
+    until(&mut rt, "how much it is", |rt| says_somewhere(rt, &["This deletes about ", "your project files"]));
+    press_only(&mut rt, confirm);
+    until(&mut rt, "the clear", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
+    assert!(element(&rt, confirm).is_none());
 }

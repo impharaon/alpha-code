@@ -491,20 +491,8 @@ fn pieces(row: &TerminalLine) -> impl Iterator<Item = Piece<'_>> {
     })
 }
 
-/// What an address begins with.
-const SCHEMES: [&str; 11] = [
-    "https://",
-    "http://",
-    "mailto:",
-    "ftp://",
-    "ssh://",
-    "git://",
-    "tel:",
-    "magnet:",
-    "gemini://",
-    "gopher://",
-    "news:",
-];
+/// What an address begins with that the user can open: a page or a letter.
+const SCHEMES: [&str; 3] = ["https://", "http://", "mailto:"];
 
 /// The address `text` has at the byte `at`. The punctuation behind one is not part of it, and one of
 /// eight characters or fewer is none.
@@ -680,6 +668,13 @@ mod tests {
         assert_eq!(screen.link_at(at(1, 6)).as_deref(), link, "it goes on in the next row");
         for (line, column) in [(0, 0), (1, 8), (1, 9), (1, 12), (3, 0)] {
             assert_eq!(screen.link_at(at(line, column)), None, "{line}:{column}");
+        }
+        for (said, is_link) in
+            [("mailto:a@example.com", true), ("ssh://example.com/ab", false), ("tel:+8610123456", false)]
+        {
+            let mut screen = TerminalScreen::new(20, 5);
+            screen.feed(said.as_bytes());
+            assert_eq!(screen.link_at(at(0, 9)).as_deref(), is_link.then_some(said));
         }
     }
 

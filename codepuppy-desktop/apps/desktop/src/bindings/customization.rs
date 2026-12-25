@@ -11,13 +11,13 @@ use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
-use codepuppy_storage::packages_db::LedgerPackage;
+use codepuppy_storage::packages_db::{LedgerComponentKind, LedgerPackage};
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
-    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorTransport, ConsentPrompt, InstallPrompt,
-    InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading, RuleView,
-    RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
+    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorTransport, ConsentPrompt, CustomizationChannel,
+    InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading,
+    RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
 use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
@@ -59,6 +59,29 @@ pub fn skill_ref(asked: &AskedSkill) -> Option<SkillRef> {
     };
     let (server, uri) = (server.clone(), uri.clone());
     Some(SkillRef { project, server, uri, content: (*content)?, revision: *revision })
+}
+
+/// The page of the Customization Center that has `package`: the first of those it has something for.
+pub fn channel_of(package: &LedgerPackage) -> CustomizationChannel {
+    let has = |kind| package.components.iter().any(|component| component.kind == kind);
+    let pages = [
+        (LedgerComponentKind::Mcp, CustomizationChannel::Connectors),
+        (LedgerComponentKind::Skill, CustomizationChannel::Skills),
+        (LedgerComponentKind::Agent, CustomizationChannel::Agents),
+    ];
+    let page = pages.into_iter().find(|(kind, _)| has(*kind));
+    page.map_or(CustomizationChannel::Packages, |(_, channel)| channel)
+}
+
+/// Whether the page `channel` lists `package`.
+pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
+    let kind = match channel {
+        CustomizationChannel::Skills => LedgerComponentKind::Skill,
+        CustomizationChannel::Agents => LedgerComponentKind::Agent,
+        CustomizationChannel::Connectors => LedgerComponentKind::Mcp,
+        CustomizationChannel::Packages => return true,
+    };
+    package.components.iter().any(|component| component.kind == kind)
 }
 
 /// What of the host the page shows, beside what is the window's own.

@@ -5,10 +5,15 @@ use super::look_ups::LookUps;
 use super::receipts::Ticket;
 use super::use_cases::HostReceipt;
 use super::*;
+use crate::bootstrap::LaterLaunch;
 
 /// How many folders are looked at beside each other for the requests of the engine. As many may never answer
 /// before another one has to wait for them.
 pub(super) const LOOK_UPS: usize = 4;
+
+/// How many commands are on their way beside each other. As many may wait for the user, each in a chat of its
+/// own, before another one has to wait for them.
+const COMMANDS: usize = 4;
 
 /// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
 /// document, or moves one generation on, stays in one lane.
@@ -24,6 +29,9 @@ pub(super) enum LaneName {
     /// The automations ledger. A run that starts may wait here for its engine.
     Automation,
     Prompt,
+    /// A message that calls something goes out here: the engine answers a command when it is done, however long
+    /// that takes. One of [`LaneName::COMMANDS`], each of which is given one at a time.
+    Command(u8),
     /// What is asked of a turn that runs: it never waits for a prompt on its way.
     Control,
     Account,
@@ -46,11 +54,15 @@ pub(super) enum LaneName {
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 13 + LOOK_UPS] = [
+    pub(super) const ALL: [LaneName; 13 + COMMANDS + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
         Self::Prompt,
+        Self::Command(0),
+        Self::Command(1),
+        Self::Command(2),
+        Self::Command(3),
         Self::Control,
         Self::Account,
         Self::Cloud,
@@ -65,6 +77,9 @@ impl LaneName {
         Self::Request(2),
         Self::Request(3),
     ];
+
+    pub(super) const COMMANDS: [LaneName; COMMANDS] =
+        [Self::Command(0), Self::Command(1), Self::Command(2), Self::Command(3)];
 
     pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
         [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
@@ -87,6 +102,10 @@ impl LaneName {
             Self::Decision => "decision",
             Self::Automation => "automation",
             Self::Prompt => "prompt",
+            Self::Command(0) => "command",
+            Self::Command(1) => "command-2",
+            Self::Command(2) => "command-3",
+            Self::Command(_) => "command-4",
             Self::Control => "control",
             Self::Account => "account",
             Self::Cloud => "cloud",
@@ -127,6 +146,8 @@ pub(super) struct Lanes {
     /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
     /// up neither the frame nor the jobs above, which engine events wait for.
     pub(super) prompt: HostLane,
+    /// The messages that call something: a command that waits for the user holds up no other message.
+    pub(super) command: [HostLane; COMMANDS],
     /// Stop, steer and the withdrawal of a queued follow-up run on this lane: a prompt that takes
     /// long to be sent never holds up the stop of the turn that runs.
     pub(super) control: HostLane,
@@ -161,6 +182,7 @@ impl Lanes {
             decision: LaneName::Decision.start(diagnostics, writes, waker),
             automation: LaneName::Automation.start(diagnostics, writes, waker),
             prompt: LaneName::Prompt.start(diagnostics, writes, waker),
+            command: LaneName::COMMANDS.map(|lane| lane.start(diagnostics, writes, waker)),
             control: LaneName::Control.start(diagnostics, writes, waker),
             account: LaneName::Account.start(diagnostics, writes, waker),
             cloud: LaneName::Cloud.start(diagnostics, writes, waker),
@@ -190,6 +212,8 @@ pub(super) struct Kernel {
     pub(super) ticker: Option<ScheduleTicker>,
     /// This process as the one of its data root: where later launches arrive.
     pub(super) instance: Option<RunningInstance>,
+    /// Later launches that arrived while there was no window to take them.
+    pub(super) kept_launches: Vec<LaterLaunch>,
     pub(super) diagnostics: Arc<RuntimeDiagnostics>,
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) ids: Arc<dyn IdMintPort>,
@@ -227,6 +251,7 @@ impl Kernel {
             submitted: 0,
             ticker: None,
             instance: None,
+            kept_launches: Vec::new(),
             diagnostics,
             clock,
             ids,

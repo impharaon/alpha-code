@@ -732,7 +732,7 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     let notes = outside.folder.path.join("one/notes");
     fs::create_dir_all(&notes).unwrap();
     fs::write(notes.join("inner.md"), "in a folder of it").unwrap();
-    let opens = WorkspaceAction::ToggleFolder { path: String::from("notes"), expand: true };
+    let opens = WorkspaceAction::ShowFolder { path: String::from("notes") };
     host.workspace_action(other, opens).unwrap();
 
     let wipe = hold_the_wipe(&host, window, &terminals);
@@ -807,12 +807,15 @@ fn goes_with_the_clear(
 
 #[test]
 fn an_automation_made_while_a_clear_removes_goes_with_it() {
-    let make = AutomationAction::Create { instructions: String::from("写一份晨报"), schedule: 0 };
     goes_with_the_clear(
         "automation",
         "automation",
         |_, _| {},
-        |host, window| host.automation_action(window, make).unwrap(),
+        |host, window| {
+            for press in [AutomationAction::StartNew, AutomationAction::UseTemplate(0), AutomationAction::Create] {
+                host.automation_action(window, press).unwrap();
+            }
+        },
         |host| host.automation_snapshot().is_some_and(|automations| !automations.tasks.is_empty()),
     );
 }

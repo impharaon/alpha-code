@@ -73,6 +73,11 @@ impl SettingsWindow {
         self.section
     }
 
+    /// The key of the field something is composed in.
+    pub(crate) fn composed_at(&self) -> Option<&'static str> {
+        self.composing.as_ref().map(|(field, _)| field.key())
+    }
+
     pub(crate) const fn unsaved_scheme(&self) -> Option<ThemeChoice> {
         self.unsaved_scheme
     }
@@ -302,6 +307,25 @@ impl HostCore {
             part.composing = composing;
         }
         self.windows.redraw(window);
+    }
+
+    /// Takes what `window` composes in a field of the settings, unless that is the field `now` typed in.
+    pub(super) fn leave_setting(
+        &mut self,
+        window: WindowId,
+        now: Option<SettingsTextField>,
+    ) -> Option<(SettingsTextField, String)> {
+        let mut own = self.own::<SettingsScope>();
+        let left = own.window(window)?.composing.take_if(|(field, _)| now != Some(*field))?;
+        self.windows.redraw(window);
+        Some(left)
+    }
+
+    /// The text of `field` in the settings of `window`, when the field takes typing now.
+    pub(super) fn setting_text(&self, window: WindowId, field: SettingsTextField) -> Option<String> {
+        let settings = self.settings.shared_snapshot();
+        let props = self.settings_props(self.windows.get(&window)?, &settings, &self.window_models(window, &settings));
+        props.editable(field).then(|| props.field_text(field))?
     }
 
     /// The settings page of `window` is at `section` the next time it is shown.
@@ -699,6 +723,10 @@ impl DesktopHost {
         };
         match action {
             Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
+            Some(SettingsAction::ClearCredentials) => {
+                self.core.borrow_mut().ask_to_clear(window, ClearLevel::Credentials)
+            }
+            Some(SettingsAction::ClearData) => self.core.borrow_mut().ask_to_clear(window, ClearLevel::Data),
             Some(action) => self.settings_action(window, action),
             None => Ok(()),
         }

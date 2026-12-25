@@ -31,6 +31,7 @@ use super::extensions_host::{
 use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
+use crate::bindings::sidebar::PackageList;
 use crate::windows::PageTextField;
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
@@ -400,6 +401,15 @@ impl ExtensionsScope {
         self.show(look);
     }
 
+    /// The installed packages for a sidebar.
+    pub(super) fn listed(&self) -> PackageList<'_> {
+        match &self.view {
+            _ if !self.is_read => PackageList::Loading,
+            view if view.is_unreadable => PackageList::Failed,
+            view => PackageList::Known(&view.packages),
+        }
+    }
+
     /// Shows what a look at the host found, unless a later one is shown already.
     fn show(&mut self, look: ExtensionsLook) {
         let ExtensionsLook { number, view } = look;
@@ -731,6 +741,17 @@ impl HostCore {
             page.search.clear();
             page.show(selected.map_or(Shown::List, Shown::Package));
         }
+    }
+
+    /// Shows the installed package `item` in `window`, on the page that is open if it lists it, or else on the
+    /// one that lists them all.
+    pub(super) fn open_package(&mut self, window: WindowId, item: ItemRef) {
+        let is_it = |row: &&PackageView| row.package.key.id == item.id && row.package.key.scope == item.scope;
+        let package = self.extensions.view.packages.iter().find(is_it).map(|row| &row.package);
+        let shown = self.windows.get(&window).map(|state| state.parts.extensions().channel());
+        let lists_it = package.zip(shown).is_some_and(|(package, shown)| customization_binding::lists(shown, package));
+        self.show_package(window, (!lists_it).then_some(CustomizationChannel::Packages), Some(item));
+        self.windows.redraw(window);
     }
 
     /// Opens the extensions host over `ledger` in place of the one held (whose ledger closes with
@@ -1348,7 +1369,6 @@ impl DesktopHost {
         let page = own.window(window).ok_or(HostError::UnknownWindow)?;
         match action {
             CustomizationAction::SignIn => {
-                drop(own);
                 drop(guard);
                 return self.run_command(window, Command::AccountSignIn);
             }

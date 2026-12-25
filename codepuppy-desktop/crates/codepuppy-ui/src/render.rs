@@ -17,7 +17,7 @@ use crate::components::{
 use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
-use crate::terminal::{TerminalAct, TerminalParts, terminal_screen};
+use crate::terminal::{FootWords, TerminalAct, TerminalParts, terminal_screen};
 use crate::theme::{DesktopTheme, Tone};
 use crate::widgets::{
     BannerRole, Dispatch, TextBox, composer_box, info_banner, status_badge, text_box, text_preview_box,
@@ -46,7 +46,7 @@ pub fn action_list_key(key: &str, entry: usize, part: &str) -> String {
     format!("{}:{part}", list_item_key(key, entry))
 }
 
-/// How high a [`Node::NativeRegion`] is, in logical pixels.
+/// How high a [`Node::NativeRegion`] is on a page that scrolls, in logical pixels.
 const NATIVE_REGION_HEIGHT: f32 = 480.0;
 
 /// What a press on a rendered node asks the application to do.
@@ -311,20 +311,35 @@ where
             picture.on_double_press(move |state: &mut S| dispatch(state, UiIntent::Command(command)))
         }
         Node::Terminal { key, label, view, preedit, has_focus, foot } => {
-            let foot: Vec<&str> = foot
-                .iter()
-                .map(|part| match part {
-                    ChoiceLabel::Message(message) => say(message),
-                    ChoiceLabel::Text(text) => text,
-                })
-                .collect();
-            let shown =
-                TerminalParts { label, preedit: preedit.as_deref(), has_focus: *has_focus, foot: foot.join(" · ") };
+            let word = |message: Message| say(message.key());
+            let foot = FootWords {
+                state: word(if foot.is_running {
+                    Message::WorkspaceTerminalRunning
+                } else {
+                    Message::WorkspaceTerminalIdle
+                }),
+                is_running: foot.is_running,
+                shell: foot.shell.as_deref(),
+                fence: foot.is_fenced.then(|| {
+                    [
+                        Message::WorkspaceTerminalFenced,
+                        Message::WorkspaceTerminalFencedShort,
+                        Message::WorkspaceTerminalFencedDetail,
+                    ]
+                    .map(word)
+                }),
+            };
+            let shown = TerminalParts { label, preedit: preedit.as_deref(), has_focus: *has_focus, foot };
             terminal_screen(key, view, &shown, theme, dispatch)
         }
-        Node::NativeRegion { key } => {
+        Node::NativeRegion { key } | Node::NativePage { key } => {
             let (dispatch, region, slots) = (Rc::clone(dispatch), *key, parts.slots.cloned());
-            let place = el().key(region).role(Role::Group.aria()).w_full().h(NATIVE_REGION_HEIGHT);
+            let place = el().key(region).role(Role::Group.aria()).w_full().grow(1.0).min_h(0.0);
+            let place = match node {
+                Node::NativePage { .. } => place,
+                // It has the height its place leaves; where that has none to give, one of its own.
+                _ => place.flex_basis(NATIVE_REGION_HEIGHT).shrink(),
+            };
             let place = match &slots {
                 Some(slots) => place.native_view(&slots.container(region)),
                 None => place,

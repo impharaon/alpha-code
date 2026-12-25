@@ -8,7 +8,7 @@ import { REMOVED_KEYS, expectedRealRoots, isInside, isolatedEnv, realEnv, rootsI
 /** 本进程:隔离键全在新建的临时根里,`os.homedir()` 跟着走,上游 global-roots 与调用方给的每条引擎路径也都在根里。 */
 export function expectIsolatedProcess(enginePaths: Record<string, string> = {}) {
   const root = testRoot()
-  for (const key of ["HOME", "TMPDIR"]) expect([key, isInside(root, process.env[key] ?? "")]).toEqual([key, true])
+  for (const key of ["HOME", "CFFIXED_USER_HOME", "TMPDIR"]) expect([key, isInside(root, process.env[key] ?? "")]).toEqual([key, true])
   // 库:在根里,或是内存库(core 的上游预载排在共享预载之后,把它改成 `:memory:`)。
   const db = process.env.OPENCODE_DB ?? ""
   expect(["OPENCODE_DB", db === ":memory:" || isInside(root, db)]).toEqual(["OPENCODE_DB", true])

@@ -157,6 +157,8 @@ const projects = {
                 ],
               }),
             },
+            // 输入框先等这个文件夹的插件到齐(`GET /api/plugin`)再读助手一节。
+            plugin: { list: async () => ({ data: [{ id: "codepuppy.ext", state: { status: "active" } }] }) },
             mcp: { resource: { catalog: async () => ({ data: { resources: [], templates: [] } }) } },
           },
           catalog: { commands: async () => [] },

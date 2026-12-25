@@ -63,7 +63,7 @@ pub const OFFERS: &str = "conversation/offers";
 pub const OFFERS_MARKED: &str = "conversation/offers-marked";
 pub const OFFERS_NONE: &str = "conversation/offers-none";
 const DOCK: &str = "conversation/dock";
-/// Says that the message waits for the engine and goes out by itself.
+/// Says that the message waits, for the engine or for a command, and goes out by itself.
 pub const HELD: &str = "conversation/held";
 /// The button that ends the running answer, or takes a message back that still waits.
 pub const STOP: &str = "conversation/stop";
@@ -133,6 +133,9 @@ pub enum SubmissionState {
     /// The message waits for the engine, or for the models it offers, and goes out by itself. Until
     /// then it can be taken back like a running answer; the draft stays editable and may be sent too.
     Held,
+    /// The message waits for the end of a command, and goes out by itself. It is taken back and followed like one
+    /// that is held.
+    Follows,
     Sending,
     /// The outcome is unknown: it is checked read-only and never resent automatically, so sending
     /// waits; the draft stays editable.
@@ -476,13 +479,18 @@ impl ViewProps {
 
     /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
     fn can_send(&self) -> bool {
-        matches!(self.submission, SubmissionState::Idle | SubmissionState::Held | SubmissionState::Refused)
-            && !self.draft.trim().is_empty()
+        let is_free = matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused);
+        (is_free || self.waits()) && !self.draft.trim().is_empty()
     }
 
     /// Whether there is a running answer to end, or a message that waits to take back.
     fn can_stop(&self) -> bool {
-        self.running() || self.submission == SubmissionState::Held
+        self.running() || self.waits()
+    }
+
+    /// Whether a message waits to be sent.
+    const fn waits(&self) -> bool {
+        matches!(self.submission, SubmissionState::Held | SubmissionState::Follows)
     }
 
     /// Whether the attachment field names a file.
@@ -1171,6 +1179,9 @@ pub fn view(props: &ViewProps) -> Node {
         }
         SubmissionState::Held => {
             children.push(Node::Notice { key: HELD, message: Message::ConversationHeld.key() });
+        }
+        SubmissionState::Follows => {
+            children.push(Node::Notice { key: HELD, message: Message::ConversationFollows.key() });
         }
         SubmissionState::Idle | SubmissionState::Sending => {}
     }

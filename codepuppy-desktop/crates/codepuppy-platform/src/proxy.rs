@@ -2082,6 +2082,7 @@ mod tests {
 
     use super::*;
     use crate::crypto::encode_base64;
+    use crate::network::test_server::until_closed;
 
     #[derive(Default)]
     struct CountingSecrets(AtomicU8);
@@ -2933,6 +2934,7 @@ mod tests {
         assert!(served.server.stop(LONG), "{:?}", served.server);
         assert!(began.elapsed() < LONG);
         assert!(closed_within(&client, LONG) && closed_within(&far, LONG) && closed_within(&held, LONG));
+        until_closed(served.server.port());
         TcpListener::bind(("127.0.0.1", served.server.port())).expect("the port is free again");
         assert!(served.server.stop(Duration::ZERO), "stopping twice changes nothing");
     }
@@ -3064,6 +3066,7 @@ mod tests {
         assert!(DirectDialer.dial(&target, DialScope::OwnLoopback, LONG).is_ok());
         assert_eq!(DirectDialer.dial(&target, DialScope::Authorized, LONG).unwrap_err(), DialFailure::NonPublic);
         drop(listener);
+        until_closed(port);
         let gone = DirectDialer.dial(&target, DialScope::OwnLoopback, LONG);
         assert_eq!(gone.unwrap_err(), DialFailure::Unreachable);
     }

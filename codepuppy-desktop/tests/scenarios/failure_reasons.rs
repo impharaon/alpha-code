@@ -11,6 +11,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -36,11 +38,13 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::partition_of;
 use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRule, SavedAt};
 use codepuppy_storage::PolicyDocument;
+use codepuppy_ui::components::close_key;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
 use feature_customization::{FeatureAction as CustomizationAction, ItemRef};
+use feature_workspace::WorkspaceTab;
 use packages::pid;
 use production::account_of;
 use support::*;
@@ -77,9 +81,6 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     write(&folder.join("closed/plan.md"), b"the plan\n");
     let host = world.start();
     let mut rt = window(&host, Surface::Workspace);
-    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "notes.md").is_some());
-    choose(&mut rt, "workspace/file", "▸ closed");
-    until(&mut rt, "the file below", |rt| offers(rt, "workspace/file", "  plan.md").is_some());
     let text = |rt: &Runtime<WindowShell>| match node(rt, "workspace/preview-text")? {
         Node::TextInput { value, .. } => Some(value),
         other => panic!("{other:?}"),
@@ -89,8 +90,9 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     };
 
     let (kept, away) = (folder.join("notes.md"), folder.join("notes.away"));
+    rail::finds(&mut rt, "notes.md");
     std::fs::rename(&kept, &away).unwrap();
-    choose(&mut rt, "workspace/file", "notes.md");
+    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "notes.md");
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     assert_eq!(text(&rt), None);
     std::fs::rename(&away, &kept).unwrap();
@@ -99,8 +101,15 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     assert_eq!((text(&rt).as_deref(), reason(&rt)), (Some("the notes\n"), None));
     assert!(element(&rt, "workspace/preview-reload").is_none(), "there is nothing to load again");
 
+    // A folder that is closed says so where its files would be, and shows them once it is open.
     allow(&folder.join("closed"), 0o000);
-    choose(&mut rt, "workspace/file", "  plan.md");
+    rail::enter(&mut rt, "closed");
+    until(&mut rt, "the closed folder", |rt| element(rt, "workspace/files-read").is_some());
+    allow(&folder.join("closed"), 0o700);
+    press(&mut rt, "workspace/files-read");
+    rail::finds(&mut rt, "plan.md");
+    allow(&folder.join("closed"), 0o000);
+    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "plan.md");
     let closed = reason(&rt);
     allow(&folder.join("closed"), 0o700);
     assert_eq!(closed, Some(Message::WorkspaceFileNoPermission.key()));
@@ -110,7 +119,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
 
     // Back at the notes they are what is loaded again, not the file that was chosen last.
     std::fs::rename(&kept, &away).unwrap();
-    press(&mut rt, "workspace/preview-back");
+    rail::of_file(&mut rt, Message::WorkspacePreviewBack);
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     std::fs::rename(&away, &kept).unwrap();
     press(&mut rt, "workspace/preview-reload");
@@ -130,7 +139,6 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
     }
     let host = world.start();
     let mut rt = window(&host, Surface::Workspace);
-    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "notes.md").is_some());
     let notes = folder.join("notes.md");
     let line = |rt: &Runtime<WindowShell>| match node(rt, feature_workspace::FOLDER_INPUT_KEY)? {
         Node::TextInput { value, .. } => Some(value),
@@ -143,9 +151,9 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
         (&|| std::fs::create_dir(&notes).unwrap(), Message::WorkspaceFileNoText),
     ];
     for (happens, reason) in becomes {
-        choose(&mut rt, "workspace/file", "notes.md");
-        until(&mut rt, "the edit", |rt| element(rt, "workspace/file-edit").is_some());
-        press(&mut rt, "workspace/file-edit");
+        rail::enter(&mut rt, "notes.md");
+        until(&mut rt, "the text", |rt| node(rt, "workspace/preview-text").is_some());
+        rail::of_file(&mut rt, Message::WorkspaceFileEdit);
         until(&mut rt, "the line", |rt| line(rt).as_deref() == Some("one"));
         press(&mut rt, feature_workspace::FOLDER_INPUT_KEY);
         type_text(&mut rt, " mine");
@@ -164,9 +172,9 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
         }
 
         // Another file is a way out, and the text is there when the window comes back to it.
-        choose(&mut rt, "workspace/file", "other.md");
+        rail::enter(&mut rt, "other.md");
         until(&mut rt, "the other file", |rt| node(rt, "workspace/preview-text").is_some());
-        press(&mut rt, "workspace/preview-back");
+        rail::of_file(&mut rt, Message::WorkspacePreviewBack);
         until(&mut rt, "the edit again", |rt| offers(rt, "workspace/draft-line", "1  one mine").is_some());
         choose(&mut rt, "workspace/draft-line", "1  one mine");
         until(&mut rt, "its line", |rt| line(rt).as_deref() == Some("one mine"));
@@ -774,21 +782,20 @@ fn a_file_that_is_not_read_and_a_document_that_is_not_converted_are_two_reasons(
     write(&folder.join("minutes.docx"), b"no document");
     let host = world.start();
     let mut rt = window(&host, Surface::Workspace);
-    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "notes.md").is_some());
     let reason = |rt: &Runtime<WindowShell>| says(rt, "workspace/preview-failed");
     let shows_text = |rt: &Runtime<WindowShell>, text: &str| {
         rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|shown| shown.contains(text)))
     };
 
     allow(&folder.join("notes.md"), 0o000);
-    choose(&mut rt, "workspace/file", "notes.md");
+    rail::enter(&mut rt, "notes.md");
     until(&mut rt, "a reason", |rt| reason(rt).is_some());
     allow(&folder.join("notes.md"), 0o600);
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileNoPermission.key()));
     press(&mut rt, "workspace/preview-reload");
     until(&mut rt, "the notes", |rt| shows_text(rt, "the notes"));
 
-    choose(&mut rt, "workspace/file", "minutes.docx");
+    rail::enter(&mut rt, "minutes.docx");
     until(&mut rt, "a reason", |rt| reason(rt).is_some());
     assert_eq!(reason(&rt), Some(Message::WorkspacePreviewNotConverted.key()));
     std::fs::copy(samples.join("textutil.docx"), folder.join("minutes.docx")).unwrap();
@@ -812,8 +819,8 @@ fn a_file_that_could_not_be_attached_says_why_and_keeps_its_path() {
     fill(&mut rt, COMPOSER, "typed before");
     let field = feature_conversation::ATTACHMENT_INPUT;
     let mends: [(&str, Message, &dyn Fn()); 3] = [
-        ("later.txt", Message::WorkspaceFileGone, &|| write(&folder.join("later.txt"), b"here")),
-        ("closed.mp3", Message::WorkspaceFileNoPermission, &|| allow(&folder.join("closed.mp3"), 0o600)),
+        ("later.txt", Message::ConversationFileGone, &|| write(&folder.join("later.txt"), b"here")),
+        ("closed.mp3", Message::ConversationFileNoPermission, &|| allow(&folder.join("closed.mp3"), 0o600)),
         ("pipe.txt", Message::ConversationAttachmentUnusable, &|| {
             std::fs::remove_file(&pipe).unwrap();
             write(&pipe, b"a file now");
@@ -826,8 +833,8 @@ fn a_file_that_could_not_be_attached_says_why_and_keeps_its_path() {
         assert_eq!(chips(&rt), attached);
         fill(&mut rt, field, name);
         press(&mut rt, feature_conversation::ATTACH);
-        until(&mut rt, "a reason", |rt| failure(rt).is_some());
-        assert_eq!(failure(&rt), Some(reason), "{name}");
+        until(&mut rt, "a reason", |rt| label_of(rt, WINDOW_ERROR_KEY).is_some());
+        assert_eq!(label_of(&rt, WINDOW_ERROR_KEY), Some(I18nCatalog::new(Locale::EnUs).filled(reason, name)));
         assert_eq!((value(&rt, field).as_str(), value(&rt, COMPOSER).as_str()), (name, "typed before"));
         mend();
         press(&mut rt, feature_conversation::ATTACH);
@@ -846,7 +853,7 @@ fn a_terminal_without_its_folder_names_the_folder() {
     composed.environment.pty = Some(Arc::new(PlainShells(terminals)));
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Workspace);
-    until(&mut rt, "the folder", |rt| element(rt, "workspace/terminal-new").is_some());
+    until(&mut rt, "the folder", |rt| element(rt, "workspace/tab-terminal").is_some());
     let folder = &world.folder.path;
     let away = folder.with_extension("away");
     let gone = |is_gone| {
@@ -857,6 +864,7 @@ fn a_terminal_without_its_folder_names_the_folder() {
     let ways: [(Message, &dyn Fn(bool)); 2] =
         [(Message::WorkspaceFolderMissing, &gone), (Message::WorkspaceAuthorizationRequired, &closed)];
     for (reason, happens) in ways {
+        rail::turn_to(&mut rt, WorkspaceTab::Terminal);
         happens(true);
         press(&mut rt, "workspace/terminal-new");
         until(&mut rt, "a reason", |rt| failure(rt).is_some());
@@ -865,7 +873,7 @@ fn a_terminal_without_its_folder_names_the_folder() {
         assert_eq!(said, Some(reason));
         assert!(element(&rt, "workspace/terminal-none").is_some(), "nothing runs");
         terminal(&mut rt);
-        press(&mut rt, "workspace/terminal-close");
+        press(&mut rt, &close_key(feature_workspace::TERMINALS_KEY, 0));
         until(&mut rt, "its end", |rt| element(rt, "workspace/terminal-none").is_some());
     }
 }

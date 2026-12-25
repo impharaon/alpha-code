@@ -329,6 +329,27 @@ fn the_extensions_snapshot_is_the_committed_rows() {
 }
 
 #[test]
+fn an_installed_package_has_the_names_of_its_definition() {
+    let (_root, _layout, _hardening, db) = open("db-names");
+    let shown = r#"{"displayName":"Video","locales":{"zh":{"displayName":"音视频"}}}"#;
+    for (id, definition) in [
+        ("pkg.video", format!(r#"{{"id":"pkg.video","name":"video","presentation":{shown}}}"#)),
+        ("pkg.plain", String::from(r#"{"id":"pkg.plain","name":"plain"}"#)),
+        ("pkg.none", String::from(r#"{"id":"pkg.none"}"#)),
+    ] {
+        let named = PackageInstall { manifest_json: definition, ..install(id, LedgerScope::Global, 10) };
+        let prepared = db.begin(TxOp::Install, AT).unwrap();
+        db.finish(db.install_package_tx(&prepared, &named, AT).unwrap(), AT).unwrap();
+    }
+    let names = db.installed_packages().unwrap().into_iter().map(|package| {
+        let texts = package.texts?;
+        Some(["zh", "en"].map(|language| texts.text(language).name.clone()))
+    });
+    let said = |zh: &str, en: &str| Some([zh, en].map(String::from));
+    assert_eq!(names.collect::<Vec<_>>(), [said("音视频", "Video"), said("plain", "plain"), None]);
+}
+
+#[test]
 fn a_removed_preinstalled_package_stays_removed_across_reopen() {
     let (_root, layout, hardening, db) = open("db-tombstone");
     let mut seed = install("pkg.seed", LedgerScope::Global, 30);

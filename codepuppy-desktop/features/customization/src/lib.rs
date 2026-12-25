@@ -131,12 +131,13 @@ pub enum RuntimeStatus {
 
 impl RuntimeStatus {
     /// The word beside the name of a package, as the released client has it (`extension-status-word.ts`),
-    /// with how it goes.
-    pub const fn word(self) -> (Message, Status) {
+    /// with how it goes. One that `needs_key` waits for what the user types, not for a sign-in.
+    pub const fn word(self, needs_key: bool) -> (Message, Status) {
         match self {
-            Self::Enabled => (Message::CustomizationWordReady, Status::Success),
+            Self::Enabled => (Message::CustomizationStatusEnabled, Status::Success),
             Self::Disabled => (Message::CustomizationWordOff, Status::Idle),
             Self::PendingReload => (Message::CustomizationWordApplies, Status::Running),
+            Self::NeedsAuth if needs_key => (Message::CustomizationWordKey, Status::Warning),
             Self::NeedsAuth => (Message::CustomizationWordSignIn, Status::Warning),
             Self::NeedsConsent | Self::NeedsProjectTrust => (Message::CustomizationWordConfirm, Status::Warning),
             Self::Quarantined => (Message::CustomizationWordCrashed, Status::Error),
@@ -302,11 +303,11 @@ impl InstalledPackage {
         matches!(self.item.scope, InstallScope::Project { .. })
     }
 
-    /// The word beside its name, with how it goes.
-    fn word(&self) -> (Message, Status) {
+    /// The word beside its name on its own page, with how it goes: there one that works is ready.
+    const fn word(&self) -> (Message, Status) {
         match self.status {
-            RuntimeStatus::NeedsAuth if self.needs_key => (Message::CustomizationWordKey, Status::Warning),
-            status => status.word(),
+            RuntimeStatus::Enabled => (Message::CustomizationWordReady, Status::Success),
+            status => status.word(self.needs_key),
         }
     }
 }

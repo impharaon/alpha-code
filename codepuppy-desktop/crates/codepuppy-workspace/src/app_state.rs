@@ -183,9 +183,14 @@ impl ClearGeneration {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClearAbortReason {
     SubsystemFailedToQuiesce(ClearSubsystem),
-    QuiesceTimedOut { pending: Vec<ClearSubsystem> },
+    QuiesceTimedOut {
+        pending: Vec<ClearSubsystem>,
+    },
     Cancelled,
     WipeFailed,
+    /// Everything stored went, and the system still has the jobs that start the application when something is
+    /// due.
+    WakesLeft,
 }
 
 /// Where a clear is.
@@ -382,16 +387,20 @@ impl DataClearCoordinator {
         Ok(&self.phase)
     }
 
-    /// The storage adapter finished the authorized wipe.
-    pub fn finish(&mut self, authorization: WipeAuthorization, wiped: bool) -> Result<&ClearPhase, ClearError> {
+    /// The storage adapter finished the authorized wipe, or this is what it left.
+    pub fn finish(
+        &mut self,
+        authorization: WipeAuthorization,
+        wiped: Result<(), ClearAbortReason>,
+    ) -> Result<&ClearPhase, ClearError> {
         self.fenced(authorization.generation)?;
         if !matches!(self.phase, ClearPhase::Wiping { .. }) {
             return Err(ClearError::WrongPhase);
         }
-        self.phase = if wiped {
-            ClearPhase::Completed { generation: authorization.generation, level: authorization.level }
-        } else {
-            ClearPhase::Aborted { generation: authorization.generation, reason: ClearAbortReason::WipeFailed }
+        let WipeAuthorization { generation, level } = authorization;
+        self.phase = match wiped {
+            Ok(()) => ClearPhase::Completed { generation, level },
+            Err(reason) => ClearPhase::Aborted { generation, reason },
         };
         Ok(&self.phase)
     }
@@ -487,7 +496,7 @@ mod tests {
         let authorization = coordinator.authorize_wipe(generation).unwrap();
         assert_eq!((authorization.generation(), authorization.level()), (generation, ClearLevel::Data));
         assert_eq!(coordinator.authorize_wipe(generation), Err(ClearError::WrongPhase), "authorized once");
-        coordinator.finish(authorization, true).unwrap();
+        coordinator.finish(authorization, Ok(())).unwrap();
         assert_eq!(coordinator.phase(), &ClearPhase::Completed { generation, level: ClearLevel::Data });
     }
 
@@ -570,7 +579,7 @@ mod tests {
         drain_all(&mut coordinator, second, clock.monotonic());
         let authorization = coordinator.authorize_wipe(second).unwrap();
         assert_eq!(coordinator.cancel(second), Err(ClearError::WrongPhase), "a running wipe cannot be cancelled");
-        coordinator.finish(authorization, false).unwrap();
+        coordinator.finish(authorization, Err(ClearAbortReason::WipeFailed)).unwrap();
         assert_eq!(
             coordinator.phase(),
             &ClearPhase::Aborted { generation: second, reason: ClearAbortReason::WipeFailed }

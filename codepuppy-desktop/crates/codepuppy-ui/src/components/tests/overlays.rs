@@ -404,3 +404,97 @@ fn the_last_four_toasts_are_shown_and_the_page_stays_usable() {
     press_at(&mut rt, "test/page-button");
     assert_eq!(sent(&mut rt), [GO, choose("test/page-button", 0)]);
 }
+
+fn found(active: usize) -> CommandPalette {
+    let sends = PaletteSends {
+        open: UiIntent::Command("sample.open"),
+        steps: [UiIntent::Command("sample.up"), UiIntent::Command("sample.down")],
+        over: "test/over",
+        retry: UiIntent::Command("sample.retry"),
+        close: UiIntent::Command("sample.close"),
+    };
+    let row = |group, label: &str, place: &str| {
+        let item = PaletteItem::new(group, IconName::Message, label);
+        PaletteItem { place: Some(text(place)), end: Some(text("昨天")), ..item }
+    };
+    let rows = vec![row(PaletteGroup::Chats, "周报", "小狗"), row(PaletteGroup::Files, "周报.md", "docs")];
+    CommandPalette::new("test/search", "周报", sends).rows(rows).active(active)
+}
+
+#[test]
+fn the_search_takes_letters_arrows_and_return_in_its_field() {
+    let opener = || Button::new("test/open", text("搜索")).press("sample.go");
+    let mut rt = window(nodes![opener()]);
+    focus(&mut rt, "test/open");
+    show(&mut rt, nodes![opener(), found(1)]);
+    assert_eq!(focused(&rt).as_deref(), Some("test/search"));
+    let row = |index| read(&rt, &palette_row_key("test/search", index));
+    assert_eq!([0, 1].map(|index| row(index).is_selected()), [Some(false), Some(true)]);
+    assert_eq!(row(0).label(), Some("周报, 小狗, 昨天"));
+    let words = |rt: &Runtime<Window>, words: &str| {
+        let elements = rt.elements();
+        elements.into_iter().any(|info| info.text.as_deref() == Some(words))
+    };
+    assert!(words(&rt, "对话") && words(&rt, "项目文件"), "each group has its name");
+    for key in [Key::Up, Key::Down, Key::Enter, Key::Escape] {
+        press_key(&mut rt, key);
+    }
+    let expected = ["sample.up", "sample.down", "sample.open", "sample.close"].map(UiIntent::Command);
+    assert_eq!(sent(&mut rt), expected);
+    press_outside(&mut rt);
+    assert_eq!(sent(&mut rt), [UiIntent::Command("sample.close")]);
+    show(&mut rt, nodes![opener()]);
+    assert_eq!(focused(&rt).as_deref(), Some("test/open"), "where it was before");
+}
+
+/// The pointer chooses what it moves over; a press opens it.
+#[test]
+fn the_search_follows_a_pointer_that_moves() {
+    let mut rt = window(nodes![found(0)]);
+    let (x, y) = rt.find(&palette_row_key("test/search", 1)).expect("the second entry");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    assert_eq!(sent(&mut rt), [choose("test/over", 1)]);
+    show(&mut rt, nodes![found(1)]);
+    rt.pointer_move(x + 1.0, y);
+    settle(&mut rt);
+    assert_eq!(sent(&mut rt), [], "it is chosen already");
+    press_at(&mut rt, &palette_row_key("test/search", 1));
+    assert_eq!(sent(&mut rt), [choose("test/search", 1)]);
+}
+
+/// A part that could not be searched takes nothing from what the others found.
+#[test]
+fn a_search_that_is_not_whole_says_so_below_what_it_found() {
+    let mut rt = window(nodes![found(0).state(PaletteState::Failed { is_busy: false })]);
+    let said = |rt: &Runtime<Window>| {
+        let mut elements = rt.elements().into_iter();
+        elements.find(|info| info.text.as_deref() == Some("没能搜索项目文件")).map(|info| info.rect[1])
+    };
+    let (_, last) = rt.find(&palette_row_key("test/search", 1)).expect("the last entry");
+    assert!(said(&rt) > Some(last));
+    press_at(&mut rt, "test/search:retry");
+    assert_eq!(sent(&mut rt), [UiIntent::Command("sample.retry")]);
+    for state in [PaletteState::Searching, PaletteState::Nothing] {
+        show(&mut rt, nodes![found(0).state(state)]);
+        assert_eq!(said(&rt), None);
+    }
+}
+
+#[test]
+fn a_search_without_entries_says_why() {
+    let states = [
+        (PaletteState::Start, "输入以搜索"),
+        (PaletteState::Searching, "正在搜索…"),
+        (PaletteState::Nothing, "没有找到匹配的内容"),
+        (PaletteState::Failed { is_busy: false }, "没能搜索项目文件"),
+    ];
+    for (state, words) in states {
+        let mut rt = window(nodes![found(0).rows(Vec::new()).state(state)]);
+        assert!(rt.elements().into_iter().any(|info| info.text.as_deref() == Some(words)), "{words}");
+        if matches!(state, PaletteState::Failed { .. }) {
+            press_at(&mut rt, "test/search:retry");
+            assert_eq!(sent(&mut rt), [UiIntent::Command("sample.retry")]);
+        }
+    }
+}

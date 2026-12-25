@@ -169,8 +169,7 @@ impl HostCore {
         }
     }
 
-    /// Reads what the workspace pages on screen show of their chats, or mark files with, and that has gone
-    /// on since.
+    /// Reads what the workspace pages on screen show of their chats and that has gone on since.
     pub(super) fn poll_chat_reads(&mut self) {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.clone());
         let chats: BTreeSet<SessionId> = chats.collect();
@@ -179,16 +178,16 @@ impl HostCore {
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let view = &state.parts.workspace().view;
-            let (tab, files) = (view.tab, view.files_shown);
+            let (reviewed, files) = (view.review_shown, view.files_shown);
             let Some(chat) = state.chat.clone().filter(|_| state.shows(Surface::Workspace)) else {
                 continue;
             };
-            let Some(session) = chat.session else { continue };
-            if tab != WorkspaceTab::Changes {
-                // A mark in the list of files is not worth the start of an engine.
-                self.review_turn(window, session.clone(), chat.directory.clone(), tab == WorkspaceTab::Turn);
-            }
-            if tab == WorkspaceTab::Files && files == FilesShown::Produced {
+            let (Some(session), Some(page)) = (chat.session, self.rail_page(window)) else { continue };
+            // How many files it changed stands on the tab whatever page is seen. That alone is not worth the
+            // start of an engine.
+            let is_read = page == WorkspaceTab::Review && reviewed == ReviewShown::Turn;
+            self.review_turn(window, session.clone(), chat.directory.clone(), is_read);
+            if page == WorkspaceTab::Files && files == FilesShown::Produced {
                 self.read_produced(window, session, chat.directory);
             }
         }

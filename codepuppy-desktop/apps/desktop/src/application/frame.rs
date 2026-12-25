@@ -29,7 +29,7 @@ impl HostCore {
             Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
             Surface::Conversation | Surface::Workspace | Surface::Account => None,
         };
-        let sidebar = self.sidebar(state);
+        let sidebar = self.sidebar(window, state, settings);
         let drawing = Drawing {
             window,
             state,
@@ -40,16 +40,10 @@ impl HostCore {
         };
         let mut nodes: BTreeMap<Place, Node> =
             Place::ALL.into_iter().filter_map(|place| Some((place, self.draw(place, &drawing, settings)?))).collect();
-        if let Some((field, preedit)) = &state.page_composing {
-            nodes.values_mut().for_each(|node| node.show_composition(field, preedit));
+        if let Some(open) = &state.page_composing {
+            nodes.values_mut().for_each(|node| node.show_composition(open.field, &open.shown));
         }
         Some(Places { nodes, workspace, page, sidebar })
-    }
-
-    /// What the avatar shows and is read as.
-    fn avatar(&self, locale: Locale) -> (String, String) {
-        let account = self.account.service();
-        account_binding::avatar(account.map(|account| account.snapshot()).as_ref(), &I18nCatalog::new(locale))
     }
 
     /// The title of `state`, in its title bar.
@@ -61,11 +55,17 @@ impl HostCore {
             surface => surface.label(),
         });
         match surface.mode() {
+            SurfaceMode::Chat if shows_no_chat(state) => String::new(),
             SurfaceMode::Settings => format!("{} › {page}", catalog.text(Message::SettingsTitle)),
             SurfaceMode::Chat => self.chat_title(state).unwrap_or_else(|| page.to_owned()),
             SurfaceMode::Extensions | SurfaceMode::Automations => page.to_owned(),
         }
     }
+}
+
+/// Whether the page of `state` stands for a chat that is gone.
+fn shows_no_chat(state: &WindowState) -> bool {
+    state.summary.surface == Surface::Conversation && state.misses_chat()
 }
 
 /// The trees of one window by the place each stands in.
@@ -111,8 +111,8 @@ pub(crate) struct OpenFrame {
     pub(crate) summary: WindowSummary,
     pub(crate) theme: DesktopTheme,
     pub(crate) title: String,
-    /// What the avatar shows and is read as.
-    pub(crate) account: (String, String),
+    /// The page has the whole place beside the columns.
+    pub(crate) is_whole: bool,
     pub(crate) columns: Columns,
     pub(crate) places: BTreeMap<Place, Node>,
     pub(crate) account_epoch: AccountEpoch,
@@ -142,8 +142,7 @@ impl DesktopHost {
         let ui = ui_value(&settings);
         let places = core.places(window, &settings);
         let title = core.windows.get(&window).map(|state| core.title(state));
-        let locale = core.windows.get(&window).map_or(core.kernel.locale, |state| state.summary.locale);
-        let account = core.avatar(locale);
+        let is_whole = core.windows.get(&window).is_some_and(shows_no_chat);
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
@@ -185,7 +184,7 @@ impl DesktopHost {
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
-        Frame::Open(Box::new(OpenFrame { summary, theme, title, account, columns, places, account_epoch }))
+        Frame::Open(Box::new(OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch }))
     }
 }
 

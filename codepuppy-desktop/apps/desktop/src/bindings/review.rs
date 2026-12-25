@@ -20,6 +20,7 @@ pub fn changes(files: &[ReviewFile], view: &ReviewView, has_room: bool, catalog:
         })
         .unzip();
     TurnChangesView {
+        files: files.len(),
         summary: format!(
             "{} · {}",
             catalog.text(Message::WorkspaceTurnFiles).replace("{count}", &files.len().to_string()),

@@ -14,10 +14,11 @@
 // shell with its real layout over a real engine, drawn by its own renderer without a window (`codepuppy-desktop/tests/scenarios/native_page.rs`).
 // So no picture is one of a screen: the title bar's buttons, the edge and shadow of the window and the colours of a display are in none.
 // Whether a real window can be seen and used is what `on_screen_t05` is for.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { homedir } from "node:os"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
+import { testsLiveIn } from "../test-isolation/home"
 
 /** 定制中心 in its other channels and states: what the catalog has, and with five packages installed. */
 const EXTENSIONS = [
@@ -26,7 +27,14 @@ const EXTENSIONS = [
   "ext-package", "ext-package-connector", "ext-skill", "ext-agent",
   "ext-builtin-menu", "ext-builtin-text", "ext-builtin-ask", "ext-builtin-changed",
 ]
-const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", ...EXTENSIONS, "automations"]
+const ACCOUNT = ["account", "account-signed-out", "account-used-up", "account-bills", "account-loading", "account-failed", "account-menu"]
+// The window of the website's pages about the account. `native_page` has `wallet-sign-in` as well: there the released client shows
+// the page of the website that signs in, which is none of ours.
+const WALLET = ["wallet-loading", "wallet-failed"]
+const AUTOMATIONS = ["automations", "automations-new", "automations-content", "automations-settings"]
+const OVER = ["chat-menu", "rename", "delete", "search", "search-found", "gone", "zoomed"]
+const BESIDE = ["files", "changes", "terminal", "preview", "code"]
+const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", ...ACCOUNT, ...WALLET, "extensions", ...EXTENSIONS, ...AUTOMATIONS, ...OVER, ...BESIDE]
 const LOOKS = ["light", "dark"]
 const root = resolve(import.meta.dir, "../..")
 const shots = resolve(process.env.CODEPUPPY_SHOTS ?? join(homedir(), ".cache/cp-native-u30/shots/pages"))
@@ -70,6 +78,10 @@ function pack(file: string) {
   writeFileSync(file, Buffer.concat(parts))
 }
 
+/** The native client is drawn in a home of its own. */
+const home = mkdtempSync(join(tmpdir(), "native-page-"))
+process.on("exit", () => rmSync(home, { recursive: true, force: true }))
+
 for (const page of pages) {
   if (isSheet) {
     const pictures = LOOKS.flatMap((look) => ["released", "native"].map((side) => at(side, page, look)))
@@ -87,7 +99,7 @@ for (const page of pages) {
       run("packages/ui-mac", ["bun", "test-visual/released/shot.ts", page, look, out])
       continue
     }
-    run("codepuppy-desktop", ["cargo", "test", "--quiet", "--locked", "--offline", "-p", "codepuppy-desktop", "--test", "native_page", "--", page, look, out])
+    run("codepuppy-desktop", ["cargo", "test", ...testsLiveIn(home), "--quiet", "--locked", "--offline", "-p", "codepuppy-desktop", "--test", "native_page", "--", page, look, out])
     pack(out)
   }
 }

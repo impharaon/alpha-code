@@ -18,9 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_account::Edition;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration, SessionId, ToolOrigin,
+    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, CloudJobId, EngineGeneration, SessionId,
+    ToolOrigin,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -227,10 +228,10 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     let pane = host.preview_pane(id).unwrap();
     assert_eq!(shown(&pane.status).as_deref(), Some("read from the linked folder"), "{:?}", pane.status);
 
-    // Leaving that workspace takes its file off the pane: it was authorised for the other one.
+    // Leaving that workspace takes its file off the pane, and its tab with it.
     assert_eq!(link(&other), Ok(LinkOutcome::Delivered(id)));
     host.flush_background();
-    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::BlockedNotAuthorised);
+    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::Empty);
 }
 
 #[test]
@@ -374,11 +375,11 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     // The automations have a lane of their own: a run is started while the decisions still wait.
     let staging = inbox.hold();
     let id = AutomationId::new("auto-full").unwrap();
-    host.automation_action(w2, AutomationAction::RunNow(id.clone())).unwrap();
+    host.automation_action(w2, AutomationAction::RunNow(id)).unwrap();
     staging.wait_entered(1);
     assert_eq!((load("automation").running, load("decision")), (1, full));
-    let toggle = AutomationAction::SetEnabled { id, enabled: true };
-    (1..PLACES).for_each(|_| host.automation_action(w2, toggle.clone()).unwrap());
+    let elsewhere = SessionId::new("ses_elsewhere").unwrap();
+    (1..PLACES).for_each(|_| host.automation_cloud_job(&elsewhere, elsewhere_report()).unwrap());
 
     // The next answer is refused at once: the card and the draft stay and the window says why.
     let refused = Some(HostError::Busy(TaskSubmitError::QueueFull));
@@ -404,6 +405,13 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     assert!(pending(&host).is_empty());
     let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
     assert_eq!(answered, asked.iter().map(|name| request(name)).collect::<Vec<_>>());
+}
+
+/// What the cloud says of a job that no automation here has: work for the lane of the automations that changes
+/// nothing.
+fn elsewhere_report() -> LinkedCloudJob {
+    let job = CloudJobId::new("job_elsewhere").unwrap();
+    LinkedCloudJob { job, state: CloudJobState::Running, steps: None }
 }
 
 /// Files that are read when the gate lets them.
@@ -568,10 +576,10 @@ fn quit_with_a_full_host(root: &TempRoot) -> serde_json::Value {
     asked.iter().for_each(|name| ask(&host, name, &session, &directory));
 
     let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    let elsewhere = SessionId::new("ses_elsewhere").unwrap();
     let mut taken = 0;
-    for turn in 0..1_024 {
-        let set = AutomationAction::SetEnabled { id: AutomationId::new("auto-many").unwrap(), enabled: turn % 2 == 0 };
-        taken += usize::from(host.automation_action(window, set).is_ok());
+    for _ in 0..1_024 {
+        taken += usize::from(host.automation_cloud_job(&elsewhere, elsewhere_report()).is_ok());
         assert!(load("automation").held() <= PLACES, "{:?}", load("automation"));
     }
     assert_eq!(taken, PLACES, "nobody took an end back, however fast the worker was");

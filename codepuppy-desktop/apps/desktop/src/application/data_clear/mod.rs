@@ -21,7 +21,9 @@ use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_workspace::{ClearAbortReason, ClearError, WipeAuthorization};
 
 use super::sidecar_answers::ShutAnswers;
+use super::use_cases::WindowPart;
 use super::*;
+use crate::bindings::dialog::ClearQuestion;
 use crate::bindings::status::clear_error;
 use crate::windows::LeftInWindow;
 use steps::{ClearedDomains, Emptied, Quiesce, Running};
@@ -43,6 +45,24 @@ pub(super) struct ClearScope {
     clear: DataClear,
     /// What the windows held of the data root as its removal began, until some of it was removed.
     left: Option<Left>,
+}
+
+/// What a window asks before it clears anything.
+#[derive(Default)]
+pub(crate) struct ClearWindow {
+    question: Option<ClearQuestion>,
+}
+
+impl WindowPart for ClearWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.question = self.question.or(left.question);
+    }
+}
+
+impl ClearWindow {
+    pub(crate) const fn question(&self) -> Option<ClearQuestion> {
+        self.question
+    }
 }
 
 /// What the windows held of the data root.
@@ -243,7 +263,9 @@ impl DataClear {
         // Put back by whatever goes on with the clear; without that it is over.
         match ended {
             StepEnded::Quiesced { quiet } => self.quiesced(pressed, quiet, around, effects),
-            StepEnded::Kept { domains, .. } if pressed.is_emptied => self.end(pressed, false, domains, effects),
+            StepEnded::Kept { domains, .. } if pressed.is_emptied => {
+                self.end(pressed, Err(ClearAbortReason::WipeFailed), domains, effects);
+            }
             StepEnded::Kept { subsystem, .. } => {
                 if let Some(leave) = take(&pressed.held) {
                     self.coordinator.stopped(leave, subsystem).ok();
@@ -251,7 +273,7 @@ impl DataClear {
                 effects.extend([ClearEffect::Return, ClearEffect::Tell(ticket.window, None)]);
             }
             StepEnded::Wiped { credentials_gone, emptied: None } => {
-                self.end(pressed, credentials_gone, None, effects);
+                self.end(pressed, went(credentials_gone), None, effects);
             }
             StepEnded::Wiped { credentials_gone, emptied: Some(emptied) } => {
                 self.emptied(pressed, credentials_gone, emptied, around, effects);
@@ -324,18 +346,18 @@ impl DataClear {
             return;
         }
         let Emptied { removed, domains } = emptied;
-        self.end(pressed, credentials_gone && removed && alone, Some(domains), effects);
+        self.end(pressed, went(credentials_gone && alone).and(removed), Some(domains), effects);
     }
 
-    /// Ends `pressed`, `done` or not, and has every window show what is left.
+    /// Ends `pressed`, `done` or with what is left of it, and has every window show that.
     fn end(
         &mut self,
         pressed: PressedClear,
-        done: bool,
+        done: Result<(), ClearAbortReason>,
         domains: Option<Box<ClearedDomains>>,
         effects: &mut Vec<ClearEffect>,
     ) {
-        let done = take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok()) && done;
+        let done = done.is_ok() & take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok());
         effects.push(ClearEffect::Show { domains, running: pressed.running });
         if !done {
             effects.push(ClearEffect::Tell(pressed.window, None));
@@ -352,7 +374,11 @@ impl DataClear {
     }
 
     /// Ends the clear `leave` was given for.
-    fn finish(&mut self, leave: WipeAuthorization, done: bool) -> Result<ClearPhase, ClearError> {
+    fn finish(
+        &mut self,
+        leave: WipeAuthorization,
+        done: Result<(), ClearAbortReason>,
+    ) -> Result<ClearPhase, ClearError> {
         self.coordinator.finish(leave, done).cloned()
     }
 
@@ -362,6 +388,11 @@ impl DataClear {
             self.answers_shut = None;
         }
     }
+}
+
+/// What a clear says of a part that went, or did not.
+const fn went(is_gone: bool) -> Result<(), ClearAbortReason> {
+    if is_gone { Ok(()) } else { Err(ClearAbortReason::WipeFailed) }
 }
 
 fn take(held: &HeldWipe) -> Option<WipeAuthorization> {

@@ -321,6 +321,8 @@ pub struct SentRequest {
 /// The network: answers are scripted in order; without one the network is unreachable.
 #[derive(Default)]
 pub struct ScriptedHttp {
+    /// What the addresses that end so always say, at once.
+    always: Mutex<Vec<(&'static str, String)>>,
     answers: Mutex<VecDeque<Result<HttpResponse, TransportFailure>>>,
     pub sent: Mutex<Vec<SentRequest>>,
     /// While set, every request waits its turn here before it is answered.
@@ -330,6 +332,11 @@ pub struct ScriptedHttp {
 impl ScriptedHttp {
     pub fn answer(&self, status: u16, body: &Value) {
         self.answer_with(HttpResponse { status, headers: Vec::new(), body: body.to_string().into_bytes() });
+    }
+
+    /// An address that ends in `path` says `body` whenever it is asked, whatever else is scripted or held.
+    pub fn always(&self, path: &'static str, body: &Value) {
+        self.always.lock().unwrap().push((path, body.to_string()));
     }
 
     pub fn answer_with(&self, response: HttpResponse) {
@@ -354,6 +361,11 @@ impl HttpExchangePort for ScriptedHttp {
             url: request.url().as_str().to_owned(),
             bearer: request.has_bearer(),
         });
+        let always = self.always.lock().unwrap();
+        if let Some((_, body)) = always.iter().find(|(path, _)| request.url().as_str().ends_with(path)) {
+            return Ok(HttpResponse { status: 200, headers: Vec::new(), body: body.clone().into_bytes() });
+        }
+        drop(always);
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.pass();
@@ -364,7 +376,7 @@ impl HttpExchangePort for ScriptedHttp {
 
 /// The browser: keeps every address it was asked to open.
 #[derive(Default)]
-pub struct RecordingBrowser(pub Mutex<Vec<String>>);
+pub struct RecordingBrowser(pub Mutex<Vec<String>>, pub AtomicBool);
 
 impl RecordingBrowser {
     pub fn opened(&self) -> Vec<String> {
@@ -381,6 +393,9 @@ impl RecordingBrowser {
 
 impl BrowserOpener for RecordingBrowser {
     fn open(&self, url: &HttpUrl) -> Result<(), BrowserError> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(BrowserError::LaunchFailed);
+        }
         self.0.lock().unwrap().push(url.as_str().to_owned());
         Ok(())
     }

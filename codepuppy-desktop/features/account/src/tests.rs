@@ -1,39 +1,81 @@
-//! Account page states rendered headlessly, and their intents.
+//! The states of the account page and of the menu rendered headlessly, and their intents.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use codepuppy_contracts::entities::{AccountEpoch, AccountId};
-use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor};
-use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
-use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ThemeChoice, UiIntent, render_node};
+use codepuppy_ui::components::overlay_layer;
+use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime, col};
+use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, UiIntent, page_window, render_node};
 
+use super::menu::{MenuAccount, MenuAction, MenuProps, MenuSummary, TrendView};
+use super::wallet::{WALLET_VIEW_KEY, WalletProps, WalletTrouble};
 use super::*;
 
-fn signed_in(balance: Option<MoneyMinor>, reauth_required: bool) -> AccountViewState {
-    AccountViewState::SignedIn {
-        account_id: AccountId::new("acct_7f3a").unwrap(),
-        epoch: AccountEpoch::new(4),
-        display_name: String::from("小明"),
-        masked_contact: String::from("x***@example.com"),
-        edition_label: AccountEditionChoice::Cn,
-        route_mode: AccountRouteChoice::PlatformRelay,
-        membership: AccountMembershipBadge::Grace,
-        balance,
-        reauth_required,
+const EPOCH: AccountEpoch = AccountEpoch::new(4);
+
+fn plan() -> PlanView {
+    let week = QuotaView { used: 38, limit: 100, left: "剩余 62 额度".into(), reset: "12 月 25 日重置".into() };
+    PlanView { name: String::from("专业版"), week }
+}
+
+fn found(plan: Option<PlanView>) -> OverviewView {
+    OverviewView { balance: String::from("¥1,000.00"), plan }
+}
+
+fn bill(at: i64, content: Message, kind: Option<Message>, shown: &str, hundredths: i64) -> BillView {
+    BillView {
+        at,
+        time: format!("12-{at} 09:30"),
+        full_time: format!("2026-12-{at} 09:30:05"),
+        content,
+        kind,
+        amount: AmountView { shown: shown.to_owned(), hundredths, is_gain: hundredths > 0 },
+    }
+}
+
+fn account() -> SignedInView {
+    let days = ["12-16", "12-17"].map(|day| ChoiceLabel::Text(day.to_owned()));
+    SignedInView {
+        epoch: EPOCH,
+        name: Some(String::from("w***@example.test")),
+        reauth_required: false,
+        overview: Loaded::Ready(found(Some(plan()))),
+        spend: Loaded::Ready(SpendView {
+            days: days.into_iter().chain([Message::AccountToday.into()]).collect(),
+            sources: vec![(Message::AccountSpendChat, vec![120, 0, 45]), (Message::AccountSpendWeb, vec![0, 30, 5])],
+        }),
+        bills: Loaded::Ready(vec![
+            bill(22, Message::AccountSpendChat, Some(Message::LedgerUsage), "−¥0.45", -45),
+            bill(21, Message::LedgerPayment, None, "+¥1,000.00", 100_000),
+        ]),
     }
 }
 
 fn props(state: AccountViewState) -> ViewProps {
-    ViewProps {
-        state,
-        cloud_runs: Vec::new(),
-        wallet: None,
-        edition: AccountEditionChoice::Intl,
-        manual_endpoints: false,
-    }
+    ViewProps { state, edition: AccountEditionChoice::Intl }
 }
 
-fn cny(minor: i64) -> MoneyMinor {
-    MoneyMinor::new(minor, CurrencyCode::parse("CNY").unwrap())
+fn signed_in(account: SignedInView) -> ViewProps {
+    props(AccountViewState::SignedIn(Box::new(account)))
+}
+
+fn menu(account: MenuAccount, plan: Option<PlanView>) -> MenuProps {
+    let trend =
+        TrendView { label: "近 3 天".into(), read: "近 3 天用量:1、2、3".into(), tokens: vec![1, 2, 3] };
+    let is_signed_in = account == MenuAccount::SignedIn;
+    MenuProps {
+        is_open: true,
+        account,
+        epoch: AccountEpoch::new(3),
+        edition: AccountEditionChoice::default(),
+        name: is_signed_in.then(|| String::from("w***@example.test")),
+        summary: is_signed_in.then(|| MenuSummary {
+            overview: found(plan),
+            today: String::from("190.0 万"),
+            trend: Some(trend),
+        }),
+        scheme: ThemeChoice::System,
+        version: String::from("版本 0.4.0"),
+        is_copied: false,
+    }
 }
 
 struct Window {
@@ -45,16 +87,27 @@ struct Window {
 fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
     let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
     let catalog = I18nCatalog::new(window.locale);
-    render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
-        w.intents.push(intent);
-    })
+    let context = RenderContext { catalog: &catalog, theme: &theme };
+    let shown = render_node(&window.node, context, |w: &mut Window, intent| w.intents.push(intent));
+    col().w_full().h_full().child(shown).child(overlay_layer())
 }
 
-fn runtime(props: &ViewProps, locale: Locale) -> Runtime<Window> {
-    let window = Window { node: view(props), locale, intents: Vec::new() };
+fn runtime(node: Node, locale: Locale) -> Runtime<Window> {
+    let window = Window { node, locale, intents: Vec::new() };
     let mut rt = Runtime::new(window, window_view, (720.0, 1200.0), Env::new(false, 2.0));
-    rt.frame(0.0);
+    settle(&mut rt);
     rt
+}
+
+/// The menu where a window has it: beside the page, no wider than its picture.
+fn foot(props: &MenuProps) -> Node {
+    Stack::row("test/foot").child(menu::view(props)).into()
+}
+
+fn settle(rt: &mut Runtime<Window>) {
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
 }
 
 fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
@@ -64,201 +117,325 @@ fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
         .unwrap_or_else(|| panic!("no element {key}"))
 }
 
-fn press(rt: &mut Runtime<Window>, key: &str) -> Option<UiIntent> {
+fn label(rt: &Runtime<Window>, key: &str) -> String {
+    let element = element(rt, key);
+    element.label.or(element.text).unwrap_or_default()
+}
+
+fn press(rt: &mut Runtime<Window>, key: &str) -> UiIntent {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
-    rt.state.intents.last().copied()
+    rt.state.intents.last().copied().unwrap_or_else(|| panic!("{key} does nothing"))
+}
+
+/// What a press on `key` of the page asks for.
+fn asks(props: &ViewProps, key: &str) -> Option<FeatureAction> {
+    let mut rt = runtime(view(props), Locale::ZhCn);
+    intent_action(props, press(&mut rt, key))
+}
+
+fn menu_asks(props: &MenuProps, key: &str) -> Option<MenuAction> {
+    let mut rt = runtime(foot(props), Locale::ZhCn);
+    menu::intent_action(props, press(&mut rt, key))
+}
+
+fn is_drawn(props: &ViewProps, key: &str) -> bool {
+    runtime(view(props), Locale::ZhCn).find(key).is_some()
 }
 
 #[test]
-fn every_state_validates_and_resolves_in_both_locales() {
-    for state in [
+fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
+    let failed = SignedInView {
+        overview: Loaded::Failed(Message::AccountServiceUnreachable.into()),
+        spend: Loaded::Failed(Message::AccountServiceUnreachable.into()),
+        bills: Loaded::Failed(Message::AccountServiceUnreachable.into()),
+        ..account()
+    };
+    let loading =
+        SignedInView { overview: Loaded::Loading, spend: Loaded::Loading, bills: Loaded::Loading, ..account() };
+    let states = [
+        AccountViewState::Reading,
         AccountViewState::SignedOut,
         AccountViewState::SigningInPkce { state_hint: String::from("K7QF-2M") },
         AccountViewState::SigningInPkce { state_hint: String::new() },
-        signed_in(Some(cny(1234)), true),
-        signed_in(None, false),
-    ] {
-        for manual_endpoints in [false, true] {
-            let cloud_runs = if manual_endpoints { runs(25) } else { Vec::new() };
-            let tree = view(&ViewProps { manual_endpoints, cloud_runs, ..props(state.clone()) });
-            assert_eq!(tree.validate(), Ok(()), "{state:?}");
-            for locale in Locale::ALL {
-                assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{state:?} {locale:?}");
-            }
+        AccountViewState::SignedIn(Box::new(account())),
+        AccountViewState::SignedIn(Box::new(SignedInView { name: None, bills: Loaded::Ready(vec![]), ..account() })),
+        AccountViewState::SignedIn(Box::new(SignedInView { reauth_required: true, ..failed.clone() })),
+        AccountViewState::SignedIn(Box::new(failed)),
+        AccountViewState::SignedIn(Box::new(loading)),
+    ];
+    let pages = states.map(|state| view(&props(state)));
+    let trouble = [None, Some(WalletTrouble::SignInOver), Some(WalletTrouble::Failed(Message::AccountUnreachable))];
+    let (page, epoch) = (WebPage::TopUp, AccountEpoch::new(1));
+    let shown = WalletProps { page, epoch, trouble: None, has_page: true, needs_sign_in: false };
+    let wallets = trouble.map(|trouble| wallet::view(&WalletProps { trouble, ..shown }));
+    let menus = [
+        menu(MenuAccount::Reading, None),
+        menu(MenuAccount::SignedOut, None),
+        menu(MenuAccount::SignedIn, None),
+        menu(MenuAccount::SignedIn, Some(plan())),
+        MenuProps { is_open: false, summary: None, is_copied: true, ..menu(MenuAccount::SignedIn, None) },
+    ];
+    for tree in pages.into_iter().chain(wallets).chain(menus.map(|props| menu::view(&props))) {
+        assert_eq!(tree.validate(), Ok(()));
+        for locale in Locale::ALL {
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
         }
     }
 }
 
 #[test]
-fn signed_out_offers_the_region_and_signs_in_with_it() {
+fn whoever_is_signed_out_gets_one_way_in() {
     let props = props(AccountViewState::SignedOut);
-    let mut rt = runtime(&props, Locale::ZhCn);
-    assert_eq!(element(&rt, "account/title").text.as_deref(), Some("Code Puppy 账户"));
-    let sign_in = element(&rt, "account/sign-in");
-    assert_eq!((sign_in.role, sign_in.label.as_deref()), ("button", Some("登录 Code Puppy")));
-    assert_eq!(element(&rt, "account/edition").role, "listbox");
-    let intl = element(&rt, "account/edition-intl");
-    assert_eq!((intl.role, intl.label.as_deref()), ("option", Some("国际版")));
-    assert_eq!(element(&rt, "account/edition-cn").label.as_deref(), Some("中国大陆"));
-    let endpoints = element(&rt, "account/endpoints");
-    assert_eq!((endpoints.role, endpoints.label.as_deref()), ("status", Some("正在使用默认服务地址")));
-    let intent = press(&mut rt, "account/edition-cn").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::ChooseEdition(AccountEditionChoice::Cn)));
-    let intent = press(&mut rt, "account/sign-in").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::SignIn(AccountEditionChoice::Intl)));
-    let manual = runtime(&ViewProps { manual_endpoints: true, ..props.clone() }, Locale::EnUs);
-    let endpoints = element(&manual, "account/endpoints");
-    assert_eq!((endpoints.role, endpoints.label.as_deref()), ("alert", Some("Manual endpoints are in use")));
-    assert_eq!(element(&manual, "account/sign-in").label.as_deref(), Some("Sign in to Code Puppy"));
+    let rt = runtime(view(&props), Locale::ZhCn);
+    assert_eq!(label(&rt, "account/signed-out"), "登录后可以查看账户与用量");
+    assert_eq!(label(&rt, "account/sign-in"), "登录");
+    assert_eq!(asks(&props, "account/sign-in"), Some(FeatureAction::SignIn(AccountEditionChoice::Intl)));
 }
 
 #[test]
-fn browser_sign_in_shows_its_code_and_can_be_cancelled() {
+fn a_sign_in_in_the_browser_shows_its_code_and_can_be_left() {
     let props = props(AccountViewState::SigningInPkce { state_hint: String::from("K7QF-2M") });
-    let mut rt = runtime(&props, Locale::ZhCn);
-    assert_eq!(element(&rt, "account/pkce-waiting").role, "status");
-    let hint = element(&rt, "account/pkce-hint");
-    assert_eq!((hint.role, hint.label.as_deref()), ("textbox", Some("浏览器页面上应显示的代码")));
+    let rt = runtime(view(&props), Locale::ZhCn);
+    assert_eq!(label(&rt, "account/pkce-hint"), "K7QF-2M");
     assert!(rt.find("account/sign-in").is_none(), "no second sign-in while one is open");
-    let intent = press(&mut rt, "account/pkce-cancel").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::CancelSignIn));
-    let without_hint =
-        view(&ViewProps { state: AccountViewState::SigningInPkce { state_hint: String::from("  ") }, ..props });
-    assert!(without_hint.find("account/pkce-hint").is_none());
+    assert_eq!(asks(&props, "account/pkce-cancel"), Some(FeatureAction::CancelSignIn));
+    let state = AccountViewState::SigningInPkce { state_hint: String::from("  ") };
+    assert!(!is_drawn(&ViewProps { state, ..props }, "account/pkce-hint"));
 }
 
 #[test]
-fn signed_in_shows_identity_badges_and_an_integer_balance() {
-    let props = props(signed_in(Some(cny(1234)), false));
-    let rt = runtime(&props, Locale::ZhCn);
-    assert_eq!(element(&rt, "account/identity").label.as_deref(), Some("当前账户"));
-    assert_eq!(element(&rt, "account/display-name").text.as_deref(), Some("小明"));
-    assert_eq!(element(&rt, "account/contact").text.as_deref(), Some("x***@example.com"));
-    assert!(
-        rt.elements().iter().all(|info| info.text.as_deref() != Some("acct_7f3a")),
-        "the raw account id is not shown"
-    );
-    for (key, label) in [
-        ("account/edition-badge", "中国大陆"),
-        ("account/route-badge", "平台中继"),
-        ("account/membership", "会员宽限期"),
+fn a_member_sees_the_plan_what_is_left_of_the_week_and_the_balance() {
+    let props = signed_in(account());
+    let rt = runtime(view(&props), Locale::ZhCn);
+    assert_eq!(label(&rt, "account/picture"), "w***@example.test");
+    assert_eq!(label(&rt, "account/plan"), "专业版");
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+    for words in ["余额", "¥1,000.00", "7 天额度", "38%", "· 12 月 25 日重置", "剩余 62 额度", "最近 7 日花费", "账单"]
+    {
+        assert!(texts.iter().any(|text| text == words), "{words} in {texts:?}");
+    }
+    assert!(rt.find("account/plans").is_none(), "a member has a plan already");
+    for (key, page) in [("account/manage", WebPage::Account), ("account/top-up", WebPage::TopUp)] {
+        assert_eq!(asks(&props, key), Some(FeatureAction::OpenWeb { page, epoch: EPOCH }));
+    }
+}
+
+#[test]
+fn whoever_has_no_plan_is_shown_the_way_to_one_and_no_week() {
+    let props = signed_in(SignedInView { name: None, overview: Loaded::Ready(found(None)), ..account() });
+    let rt = runtime(view(&props), Locale::ZhCn);
+    assert_eq!(label(&rt, "account/plan"), "未开通会员");
+    assert_eq!(label(&rt, "account/picture"), "我的账户");
+    assert!(rt.find("account/week").is_none());
+    let open = FeatureAction::OpenWeb { page: WebPage::Plans, epoch: EPOCH };
+    assert_eq!(asks(&props, "account/plans"), Some(open));
+}
+
+#[test]
+fn what_failed_says_why_and_is_asked_for_again_beside_what_is_there() {
+    let why = || Loaded::Failed(ChoiceLabel::Text(String::from("账户服务返回了错误(http-5xx)")));
+    let no_overview = signed_in(SignedInView { overview: why(), ..account() });
+    let rt = runtime(view(&no_overview), Locale::ZhCn);
+    assert!(rt.find("account/identity").is_none() && rt.find("account/spend-chart").is_some());
+    let again = |what| Some(FeatureAction::Read { what, epoch: EPOCH });
+    assert_eq!(asks(&no_overview, "account/overview:retry"), again(AccountRead::Overview));
+
+    let no_bills =
+        signed_in(SignedInView { bills: Loaded::Failed(Message::AccountServiceUnreachable.into()), ..account() });
+    let rt = runtime(view(&no_bills), Locale::ZhCn);
+    assert!(rt.find("account/identity").is_some() && rt.find("account/bills-export").is_none());
+    assert_eq!(asks(&no_bills, "account/bills:retry"), again(AccountRead::Ledger));
+}
+
+#[test]
+fn a_sign_in_that_is_over_is_said_once_and_can_be_renewed() {
+    let over = || Loaded::Failed(Message::AccountReauthRequired.into());
+    let props = signed_in(SignedInView {
+        reauth_required: true,
+        overview: over(),
+        spend: Loaded::Loading,
+        bills: Loaded::Loading,
+        ..account()
+    });
+    let drawn = view(&props);
+    for part in ["account/overview", "account/spend-card", "account/bills"] {
+        assert!(drawn.find(part).is_none(), "{part} has nothing to show");
+    }
+    assert_eq!(asks(&props, "account/reauth"), Some(FeatureAction::Reauthenticate { epoch: EPOCH }));
+    // What was read before stays.
+    let props = signed_in(SignedInView { reauth_required: true, ..account() });
+    assert!(is_drawn(&props, "account/reauth-required") && is_drawn(&props, "account/identity"));
+}
+
+#[test]
+fn bills_are_sorted_by_when_they_were_and_by_what_they_came_to() {
+    let props = signed_in(SignedInView {
+        bills: Loaded::Ready(vec![
+            bill(22, Message::AccountSpendChat, Some(Message::LedgerUsage), "−¥9.00", -900),
+            bill(21, Message::LedgerPayment, None, "+¥1,000.00", 100_000),
+            bill(20, Message::AccountSpendWeb, Some(Message::LedgerUsage), "−¥0.45", -45),
+        ]),
+        ..account()
+    });
+    let mut rt = runtime(view(&props), Locale::ZhCn);
+    let order = |rt: &Runtime<Window>| {
+        let mut rows: Vec<(f32, String)> = (0..3)
+            .map(|row| element(rt, &format!("account/bill-{row}-amount")))
+            .map(|info| (info.rect[1], info.text.unwrap_or_default()))
+            .collect();
+        rows.sort_by(|(one, _), (other, _)| one.total_cmp(other));
+        rows.into_iter().map(|(_, text)| text).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&rt), ["−¥9.00", "+¥1,000.00", "−¥0.45"], "as the account service gave them");
+    let head = rt
+        .elements()
+        .into_iter()
+        .filter(|info| info.label.as_deref().is_some_and(|label| label.contains("金额")))
+        .find_map(|info| info.key)
+        .expect("the amounts can be sorted by");
+    let (x, y) = rt.find(&head).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    let up = order(&rt);
+    assert!(up == ["−¥9.00", "−¥0.45", "+¥1,000.00"] || up == ["+¥1,000.00", "−¥0.45", "−¥9.00"], "{up:?}");
+}
+
+#[test]
+fn bills_are_saved_as_numbers_and_never_as_a_formula() {
+    let props = signed_in(account());
+    assert_eq!(asks(&props, "account/bills-export"), Some(FeatureAction::ExportBills { epoch: EPOCH }));
+    let AccountViewState::SignedIn(shown) = &props.state else { panic!("signed in") };
+    let Loaded::Ready(bills) = &shown.bills else { panic!("there are bills") };
+    let file = bills_file(bills, &I18nCatalog::new(Locale::ZhCn));
+    let lines: Vec<&str> = file.trim_start_matches('\u{feff}').lines().collect();
+    let expected =
+        ["时间,内容,类型,金额", "2026-12-22 09:30:05,对话,用量结算,-0.45", "2026-12-21 09:30:05,充值,—,1000"];
+    assert_eq!(lines, expected);
+    // Nothing to save, nothing to press.
+    let nothing = signed_in(SignedInView { bills: Loaded::Ready(Vec::new()), ..account() });
+    assert!(!is_drawn(&nothing, "account/bills-export") && is_drawn(&nothing, "account/bills-empty"));
+    assert_eq!(intent_action(&nothing, UiIntent::Command(EXPORT_BILLS_COMMAND)), None);
+}
+
+/// The window of the website's pages is all theirs until one does not come. Then it says so and has the way on,
+/// and a page that was there stays below that.
+#[test]
+fn the_window_of_the_website_says_when_a_page_did_not_come_and_what_to_do() {
+    const WINDOW: (f32, f32) = (440.0, 728.0);
+    fn drawn(window: &Window, _: &mut Cx<Window>) -> El {
+        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, 14);
+        let context = RenderContext { catalog: &I18nCatalog::new(window.locale), theme: &theme };
+        page_window(render_node(&window.node, context, |window: &mut Window, press| window.intents.push(press)), &theme)
+    }
+    let (page, epoch) = (WebPage::Plans, AccountEpoch::new(7));
+    let shown = WalletProps { page, epoch, trouble: None, has_page: false, needs_sign_in: false };
+    let (again, sign_in) = (FeatureAction::OpenWeb { page, epoch }, FeatureAction::Reauthenticate { epoch });
+    let failed = Some(WalletTrouble::Failed(Message::AccountUnreachable));
+    let over = Some(WalletTrouble::SignInOver);
+    let cases = [
+        (shown, None),
+        (WalletProps { trouble: failed, ..shown }, Some(("wallet/page:retry", again))),
+        (WalletProps { trouble: failed, has_page: true, ..shown }, Some(("wallet/page:retry", again))),
+        (WalletProps { trouble: over, needs_sign_in: true, ..shown }, Some(("wallet/reauth", sign_in))),
+        // The sign-in itself did not work: that is what is tried again.
+        (WalletProps { trouble: failed, needs_sign_in: true, ..shown }, Some(("wallet/page:retry", sign_in))),
+    ];
+    for (props, asks) in cases {
+        let WalletProps { trouble, has_page, .. } = props;
+        let window = Window { node: wallet::view(&props), locale: Locale::ZhCn, intents: Vec::new() };
+        let mut rt = Runtime::new(window, drawn, WINDOW, Env::new(false, 2.0));
+        settle(&mut rt);
+        let rect =
+            |key: &str| rt.elements().iter().find(|drawn| drawn.key.as_deref() == Some(key)).map(|drawn| drawn.rect);
+        let place = rect(WALLET_VIEW_KEY);
+        match (trouble, has_page) {
+            (None, _) => assert_eq!(place, Some([0.0, 0.0, WINDOW.0, WINDOW.1]), "the page has the whole window"),
+            (Some(_), false) => assert_eq!(place, None, "nothing is there"),
+            (Some(_), true) => {
+                let [x, y, width, height] = place.unwrap();
+                let below = rect("wallet/trouble").unwrap();
+                assert_eq!((x, y, width, y + height), (0.0, below[1] + below[3], WINDOW.0, WINDOW.1));
+            }
+        }
+        let Some((button, asked)) = asks else { continue };
+        let pressed = press(&mut rt, button);
+        assert_eq!(wallet::intent_action(&props, pressed), Some(asked));
+        assert_eq!(wallet::intent_action(&shown, pressed), None, "it is not shown any more");
+    }
+}
+
+#[test]
+fn the_picture_is_named_after_its_menu_and_opens_it() {
+    let props = MenuProps { is_open: false, ..menu(MenuAccount::SignedIn, Some(plan())) };
+    let rt = runtime(foot(&props), Locale::ZhCn);
+    assert_eq!(label(&rt, "app/account"), "账户与偏好");
+    assert!(rt.find("account/sign-out").is_none(), "the menu is closed");
+    assert_eq!(menu_asks(&props, "app/account"), Some(MenuAction::Toggle));
+}
+
+#[test]
+fn the_menu_of_a_member_ends_with_the_way_out() {
+    let props = menu(MenuAccount::SignedIn, Some(plan()));
+    let rt = runtime(foot(&props), Locale::ZhCn);
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+    for words in
+        ["w***@example.test", "平台计费", "专业版", "剩余 62 额度", "余额", "¥1,000.00", "今日用量", "190.0 万"]
+    {
+        assert!(texts.iter().any(|text| text == words), "{words} in {texts:?}");
+    }
+    let top = |key: &str| element(&rt, key).rect[1];
+    let order =
+        ["account/menu-page", "account/menu-settings", "account/menu-help", "account/sign-out", "account/menu-version"];
+    assert!(order.windows(2).all(|pair| top(pair[0]) < top(pair[1])), "{:?}", order.map(top));
+    let epoch = props.epoch;
+    let web = |page| MenuAction::Account(FeatureAction::OpenWeb { page, epoch });
+    for (key, asked) in [
+        ("account/menu-top-up", web(WebPage::TopUp)),
+        ("account/menu-plans", web(WebPage::Plans)),
+        ("account/menu-page", MenuAction::ShowPage),
+        ("account/menu-settings", MenuAction::ShowSettings),
+        ("account/menu-help", MenuAction::Help),
+        ("account/sign-out", MenuAction::Account(FeatureAction::SignOut { epoch })),
+        ("account/menu-version", MenuAction::CopyVersion),
     ] {
-        let badge = element(&rt, key);
-        assert_eq!((badge.role, badge.label.as_deref()), ("status", Some(label)));
+        assert_eq!(menu_asks(&props, key), Some(asked), "{key}");
     }
-    let balance = element(&rt, "account/balance");
-    assert_eq!((balance.role, balance.label.as_deref()), ("textbox", Some("余额")));
-    assert_eq!(
-        element(&rt, &codepuppy_ui::widgets::preview_text_key("account/balance")).text.as_deref(),
-        Some("¥12.34")
-    );
-    assert!(rt.find("account/reauth-required").is_none());
-    let usd = props_with_balance(MoneyMinor::new(5, CurrencyCode::parse("USD").unwrap()));
-    let rt = runtime(&usd, Locale::EnUs);
-    assert_eq!(
-        element(&rt, &codepuppy_ui::widgets::preview_text_key("account/balance")).text.as_deref(),
-        Some("$0.05")
-    );
-    assert_eq!(element(&rt, "account/membership").label.as_deref(), Some("Membership grace period"));
-    let unknown = runtime(&props_for(signed_in(None, false)), Locale::ZhCn);
-    assert_eq!(
-        element(&unknown, &codepuppy_ui::widgets::preview_text_key("account/balance")).text.as_deref(),
-        Some("余额暂不可用")
-    );
-}
-
-fn props_with_balance(balance: MoneyMinor) -> ViewProps {
-    props(signed_in(Some(balance), false))
-}
-
-fn props_for(state: AccountViewState) -> ViewProps {
-    props(state)
+    let dark = UiIntent::Choose { listbox: "account/menu-scheme", index: 1 };
+    assert_eq!(menu::intent_action(&props, dark), Some(MenuAction::Scheme(ThemeChoice::Dark)));
 }
 
 #[test]
-fn signed_in_actions_carry_the_epoch_shown() {
-    let props = props(signed_in(Some(cny(0)), true));
-    let mut rt = runtime(&props, Locale::ZhCn);
-    let alert = element(&rt, "account/reauth-required");
-    assert_eq!((alert.role, alert.label.as_deref()), ("alert", Some("登录已失效，请重新登录")));
-    let epoch = AccountEpoch::new(4);
-    let intent = press(&mut rt, "account/reauth").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::Reauthenticate { epoch }));
-    let intent = press(&mut rt, "account/switch").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::SwitchAccount { epoch }));
-    let intent = press(&mut rt, "account/refresh").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::RefreshAccount { epoch }));
-    let intent = press(&mut rt, "account/wallet").unwrap();
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::OpenWallet { epoch }));
-    let intent = press(&mut rt, "account/sign-out").unwrap();
-    assert_eq!(intent, UiIntent::Command("account.sign-out"));
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::SignOut { epoch }));
-    // Re-sign-in only applies while the sign-in has expired.
-    let current = props_for(signed_in(None, false));
-    assert_eq!(intent_action(&current, UiIntent::Command(REAUTH_COMMAND)), None);
-}
-
-#[test]
-fn intents_only_apply_to_the_state_shown() {
-    let signed_out = props(AccountViewState::SignedOut);
-    let signing_in = props(AccountViewState::SigningInPkce { state_hint: String::new() });
-    let signed_in = props(signed_in(None, false));
-    assert_eq!(intent_action(&signed_out, UiIntent::Command("account.sign-out")), None);
-    assert_eq!(intent_action(&signed_out, UiIntent::Command(CANCEL_SIGN_IN_COMMAND)), None);
-    assert_eq!(intent_action(&signing_in, UiIntent::Command("account.sign-in")), None);
-    assert_eq!(intent_action(&signed_in, UiIntent::Command("account.sign-in")), None);
-    assert_eq!(intent_action(&signed_in, UiIntent::Choose { listbox: "account/edition", index: 0 }), None);
-    assert_eq!(intent_action(&signed_out, UiIntent::Choose { listbox: "account/edition", index: 2 }), None);
-    assert_eq!(intent_action(&signed_out, UiIntent::Choose { listbox: "settings/followup", index: 0 }), None);
-    assert_eq!(intent_action(&signed_in, UiIntent::Command("settings.repair")), None);
-    for command in [REFRESH_COMMAND, OPEN_WALLET_COMMAND] {
-        assert_eq!(intent_action(&signed_out, UiIntent::Command(command)), None);
-        assert_eq!(intent_action(&signing_in, UiIntent::Command(command)), None);
+fn the_menu_offers_nobody_but_a_signed_in_account_what_is_the_accounts() {
+    let nobody = menu(MenuAccount::SignedOut, None);
+    let rt = runtime(foot(&nobody), Locale::ZhCn);
+    for key in ["account/sign-out", "account/menu-page", "account/menu-top-up", "account/menu-card"] {
+        assert!(rt.find(key).is_none(), "{key} is for a signed-in account");
+    }
+    assert_eq!(label(&rt, "account/menu-sign-in"), "登录 / 注册");
+    let sign_in = MenuAction::Account(FeatureAction::SignIn(nobody.edition));
+    assert_eq!(menu_asks(&nobody, "account/menu-sign-in"), Some(sign_in));
+    // Who it is is not read yet: that is no reason to sign in.
+    let reading = menu(MenuAccount::Reading, None);
+    let rt = runtime(foot(&reading), Locale::ZhCn);
+    assert!(rt.find("account/menu-sign-in").is_none() && rt.find("account/sign-out").is_none());
+    for props in [nobody, reading] {
+        let out = UiIntent::from(Command::AccountSignOut);
+        assert_eq!(menu::intent_action(&props, out), None);
     }
 }
 
-fn runs(count: usize) -> Vec<CloudRunSummary> {
-    use CloudRunBadge::{Cancelled, Failed, Pending, Running, Succeeded};
-    let badges = [Pending, Running, Succeeded, Failed, Cancelled].into_iter().cycle();
-    badges.take(count).enumerate().map(|(n, badge)| CloudRunSummary { reference: format!("job_{n}"), badge }).collect()
-}
-
 #[test]
-fn a_signed_in_account_lists_its_cloud_tasks_with_their_state() {
-    let mut props = props(signed_in(None, false));
-    let rt = runtime(&props, Locale::ZhCn);
-    assert_eq!(element(&rt, "account/cloud").label.as_deref(), Some("云端任务"));
-    assert_eq!(element(&rt, "account/cloud-empty").label.as_deref(), Some("暂无运行中的云端任务"));
-    props.cloud_runs = runs(25);
-    let rt = runtime(&props, Locale::ZhCn);
-    assert!(rt.find("account/cloud-empty").is_none());
-    for (row, label) in [(0, "等待运行"), (1, "运行中"), (2, "已完成"), (3, "失败"), (4, "已取消")] {
-        let reference = element(&rt, &format!("account/cloud-run-{row}-reference"));
-        assert_eq!(reference.text, Some(format!("job_{row}")));
-        assert_eq!(element(&rt, &format!("account/cloud-run-{row}-status")).label.as_deref(), Some(label));
+fn a_press_that_is_not_for_what_is_shown_does_nothing() {
+    let out = props(AccountViewState::SignedOut);
+    let within = signed_in(account());
+    for id in [READ_OVERVIEW_COMMAND, READ_LEDGER_COMMAND, EXPORT_BILLS_COMMAND, REAUTH_COMMAND, "account.web.top-up"] {
+        assert_eq!(intent_action(&out, UiIntent::Command(id)), None, "{id}");
+        assert_eq!(intent_action(&props(AccountViewState::Reading), UiIntent::Command(id)), None, "{id}");
     }
-    let tree = view(&props);
-    let Some(Node::VirtualList { total_count, items, .. }) = tree.find("account/cloud-runs") else { panic!() };
-    assert_eq!((*total_count, items.len()), (25, 20), "the list says how many there are");
-    let signed_out = ViewProps { state: AccountViewState::SignedOut, ..props };
-    assert!(view(&signed_out).find("account/cloud").is_none(), "nobody's tasks are shown signed out");
-}
-
-#[test]
-fn an_open_wallet_says_where_it_is_and_only_while_its_account_is_shown() {
-    let address = "https://wallet.example.com/wallet";
-    let open = ViewProps { wallet: Some(address.to_owned()), ..props(signed_in(None, false)) };
-    let drawn = runtime(&open, Locale::ZhCn);
-    assert_eq!(element(&drawn, "account/wallet-address").text.as_deref(), Some(address));
-    assert!(drawn.find(WALLET_VIEW_KEY).is_some(), "its page has a place");
-    let close = UiIntent::Command(CLOSE_WALLET_COMMAND);
-    assert_eq!(intent_action(&open, close), Some(FeatureAction::CloseWallet));
-    let gone = ViewProps { state: AccountViewState::SignedOut, ..open };
-    assert!(runtime(&gone, Locale::ZhCn).find("account/wallet-address").is_none());
-    let closed = props(signed_in(None, false));
-    assert!(runtime(&closed, Locale::ZhCn).find("account/wallet-address").is_none());
-    assert_eq!(intent_action(&closed, close), None);
+    assert_eq!(intent_action(&within, UiIntent::Command(REAUTH_COMMAND)), None, "the sign-in is good");
+    assert_eq!(intent_action(&within, UiIntent::Command("settings.save")), None);
 }

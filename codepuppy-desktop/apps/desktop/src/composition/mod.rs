@@ -400,9 +400,9 @@ impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
     }
 }
 
-/// Shows the wallet page of the signed-in account's website.
+/// Shows the pages of the signed-in account's website in the window there is for them, the wallet above all.
 pub trait WalletPagePort: Send + Sync {
-    /// `window` asks for it, and waits until it closes its wallet or itself. The website is asked first.
+    /// `window` asks for one, and waits until it closes. The website is asked first.
     fn await_wallet_page(&self, _window: WindowId) {}
     /// Whether `window` still waits for it. Without one that does there is nothing to open.
     fn is_awaited_in(&self, _window: WindowId) -> bool {
@@ -410,19 +410,19 @@ pub trait WalletPagePort: Send + Sync {
     }
     /// Opens it for `window`, if that still waits for it. Never called from a frame.
     fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError>;
-    /// Whether the open page is one `window` shows.
-    fn is_shown_in(&self, _window: WindowId) -> bool {
-        true
-    }
     /// Draws the page of `window` in `place`, or nowhere while the window shows no place for it. Called on
-    /// the thread that draws. Returns whether a page of it was loaded or closed since: the account may have
-    /// changed there.
+    /// the thread that draws. Returns whether a page of it was loaded since: the account may have changed
+    /// there.
     fn draw_in(&self, _window: WindowId, _place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
         false
     }
-    /// Whether a page of the wallet `window` shows could not be loaded. Said once.
+    /// Whether the page `window` was to show could not be loaded, and no other was since. Said once.
     fn take_failure_in(&self, _window: WindowId) -> bool {
         false
+    }
+    /// What the page of `window` is called, if that is new.
+    fn take_title_in(&self, _window: WindowId) -> Option<String> {
+        None
     }
     /// Closes the page of `window`, if it has one.
     fn close_wallet_page(&self, _window: WindowId) {}
@@ -519,7 +519,8 @@ impl HostEnvironment {
     /// The environment of this build: the system clock and random source, no engine and no
     /// sign-in network connection yet. Process endpoint pins come from `read_variable`.
     pub fn system(read_variable: impl Fn(&str) -> Option<String>) -> HostEnvironment {
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn ClockPort> =
+            Arc::new(SystemClock::new().on_a_wall(codepuppy_ui::system::local_offset_seconds));
         HostEnvironment {
             clock: Arc::clone(&clock),
             ids: Arc::new(boot_id_mint(clock.as_ref())),

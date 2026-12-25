@@ -9,6 +9,7 @@ use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
 use crate::commands::Command as UiCommand;
+use crate::components::{Stack, Text};
 use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::theme::{DesktopTheme, Palette, ThemeChoice, Tone, risk_tone};
 use crate::widgets::preview_text_key;
@@ -775,6 +776,31 @@ fn a_native_region_keeps_its_place_in_the_window_that_draws_it() {
     assert_eq!(moved.container.id(), place.container.id(), "it is the same view");
     assert_ne!(moved.placed, place.placed);
     assert!(slots.of("account/other").is_none());
+}
+
+/// A page of the system is as large as what the rest of its window leaves, and has no frame around it.
+#[test]
+fn a_native_page_fills_what_is_left_of_its_window() {
+    const PAGE: &str = "account/native";
+    let node = |with_notice: bool| {
+        let words = Text::new("account/words", Message::CommonRetry).into();
+        let notice = Node::Column { key: "account/notice", children: vec![words] };
+        let page = Node::NativePage { key: PAGE };
+        let children = if with_notice { vec![notice, page] } else { vec![page] };
+        Stack::column("account/root").gap(0).grow().children(children).into()
+    };
+    let mut rt = runtime(Page::new(node(false)));
+    rt.frame(0.0);
+    let [left, top, width, height] = element(&rt, PAGE).rect;
+    let whole = element(&rt, "account/root").rect;
+    assert_eq!([left, top, width, height], whole);
+    rt.state = Page::new(node(true));
+    rt.invalidate();
+    rt.frame(0.0);
+    let notice = element(&rt, "account/notice").rect[3];
+    let [_, below, _, rest] = element(&rt, PAGE).rect;
+    assert!(notice > 0.0);
+    assert_eq!((below - top, rest), (notice, height - notice));
 }
 
 const RASTER: &str = "preview/page";

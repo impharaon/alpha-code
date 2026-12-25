@@ -321,7 +321,7 @@ it.live("联网搜索 · random 下 Exa 429:换同伴一次并成功、记下冷
   }),
 )
 
-it.live("联网搜索:不在 kill-switch(代付 / 登出)⇒ 内置 websearch 照常放行(ADR-046 D1)", () =>
+it.live("联网搜索:不在 kill-switch(代付 / 登出)⇒ 内置 websearch 照常放行(ADR-046#search)", () =>
   Effect.gen(function* () {
     env({})
     yield* registered("websearch")

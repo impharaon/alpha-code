@@ -281,7 +281,9 @@ impl EventProjector {
                 let renamed = |name| EngineLiveNotification::ChatRenamed { session: session.clone(), name };
                 return name.map(renamed).into_iter().collect();
             }
-            "archived" => return vec![EngineLiveNotification::ChatGone { session: session.clone() }],
+            "archived" => {
+                return vec![EngineLiveNotification::ChatGone { session: session.clone(), is_deleted: false }];
+            }
             "revert.committed" => {
                 // What waited in the inbox since then is gone with it.
                 notifications.push(history_required());
@@ -290,7 +292,7 @@ impl EventProjector {
             }
             "deleted" => {
                 self.sessions.remove(session.as_str());
-                return vec![EngineLiveNotification::ChatGone { session: session.clone() }];
+                return vec![EngineLiveNotification::ChatGone { session: session.clone(), is_deleted: true }];
             }
             _ => state.apply(kind, event, data, &mut self.displays),
         };

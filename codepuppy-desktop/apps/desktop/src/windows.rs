@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
+    AccountEpoch, AutomationId, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
@@ -22,8 +22,8 @@ use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
 use crate::application::{HostError, WindowParts, WorkspacePart};
-use crate::bindings::dialog;
 use crate::bindings::sidebar::Sidebar;
+use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
 use crate::shell::SystemAsk;
 
@@ -154,7 +154,8 @@ pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
     WorkspaceFolder,
     Attachment,
-    AutomationPrompt,
+    /// What a window writes for an automation.
+    Automation(feature_automation::TextInput),
     /// The search of the past chats.
     ChatSearch,
     /// The field at this index of the question the conversation page shows. Its text is kept with the
@@ -174,6 +175,8 @@ pub(crate) enum PageTextField {
     Builtin,
     /// What the chat is to be called that the dialog asks about.
     ChatName,
+    /// The search over everything.
+    Palette,
 }
 
 impl PageTextField {
@@ -183,7 +186,7 @@ impl PageTextField {
             Self::CustomProvider(field) => field.key(),
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
-            Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
+            Self::Automation(input) => input.key(),
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
@@ -191,18 +194,39 @@ impl PageTextField {
             Self::Option { field, .. } => feature_customization::option_input(field),
             Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
+            Self::Palette => palette::PALETTE,
         }
     }
 
     /// Whether Return begins another line in it.
     pub(crate) const fn is_multiline(self) -> bool {
-        matches!(self, Self::Builtin)
+        match self {
+            Self::Automation(input) => input.is_multiline(),
+            Self::Builtin => true,
+            _ => false,
+        }
     }
 
     /// Whether what is typed into the field is shown as dots and never kept beside it.
     pub(crate) const fn is_secret(self) -> bool {
         matches!(self, Self::CustomProvider(CustomProviderField::ApiKey) | Self::Option { secret: true, .. })
     }
+}
+
+/// What the text of a field is of, where that of another one stands under the same key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TextOwner {
+    Question(ElicitationRequestId),
+    Automation(AutomationId),
+}
+
+/// What the input method composes in a text field that is no draft and no setting.
+pub(crate) struct PageComposition {
+    /// The key of the field.
+    pub(crate) field: &'static str,
+    /// The composition as it shows.
+    pub(crate) shown: String,
+    pub(crate) owner: Option<TextOwner>,
 }
 
 /// Everything one window owns.
@@ -212,9 +236,8 @@ pub(crate) struct WindowState {
     pub(crate) columns: Columns,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
-    /// The input method's open composition in a page text field or the picker's search, as it shows,
-    /// and the key of the field it is in.
-    pub(crate) page_composing: Option<(&'static str, String)>,
+    /// The input method's open composition in a page text field or the picker's search.
+    pub(crate) page_composing: Option<PageComposition>,
     /// The window took the deep-link stream on its first frame.
     pub(crate) links_ready: bool,
     /// What the window still has to open, in the order it was asked.
@@ -284,10 +307,22 @@ impl WindowState {
 
     /// The page text field keyed `key` with its text, when a page the window shows has it now.
     pub(crate) fn page_text(&self, key: &str) -> Option<(PageTextField, &str)> {
+        self.text_among(Surface::ALL.into_iter().filter(|page| self.shows(*page)), key)
+    }
+
+    /// [`Self::page_text`], whether the window shows its page or not.
+    pub(crate) fn kept_text(&self, key: &str) -> Option<(PageTextField, &str)> {
+        self.text_among(Surface::ALL, key)
+    }
+
+    fn text_among(&self, pages: impl IntoIterator<Item = Surface>, key: &str) -> Option<(PageTextField, &str)> {
         if key == dialog::NAME_KEY {
             return self.parts.shell().typed_name().map(|name| (PageTextField::ChatName, name));
         }
-        Surface::ALL.into_iter().filter(|page| self.shows(*page)).find_map(|page| self.text_on(page, key))
+        if key == palette::PALETTE {
+            return self.parts.palette().query().map(|query| (PageTextField::Palette, query));
+        }
+        pages.into_iter().find_map(|page| self.text_on(page, key))
     }
 
     fn text_on(&self, page: Surface, key: &str) -> Option<(PageTextField, &str)> {
@@ -304,8 +339,6 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
-            Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
-                .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
             Surface::Customization => match key {
                 feature_customization::IMPORT_INPUT_KEY => {
                     Some((PageTextField::Import, self.parts.extensions().import_input()))
@@ -318,7 +351,7 @@ impl WindowState {
                 }
                 _ => None,
             },
-            Surface::Settings | Surface::Account => None,
+            Surface::Automations | Surface::Settings | Surface::Account => None,
         }
     }
 
@@ -355,6 +388,11 @@ impl WindowState {
         if let Some(chat) = self.chat.as_mut().filter(|chat| stayed && !writes && chat.session.is_none()) {
             chat.session = was.and_then(|chat| chat.session);
         }
+    }
+
+    /// Whether the window went to a chat the engine does not have.
+    pub(crate) fn misses_chat(&self) -> bool {
+        self.parts.shell().misses(self.chat.as_ref().and_then(|chat| chat.session.as_ref()))
     }
 
     /// The chat of the window returns to the new-chat slot.
@@ -412,6 +450,13 @@ impl WindowManager {
         self.windows.keys().copied().collect()
     }
 
+    /// `window` has the system do `ask` with its next poll.
+    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.asks.push(ask);
+        }
+    }
+
     /// Something changed that `window` alone shows: its page and look, where it is scrolled, what is typed in it.
     pub(crate) fn redraw(&mut self, window: WindowId) {
         self.changes += 1;
@@ -439,13 +484,6 @@ impl WindowManager {
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &WindowState> {
         self.windows.values()
-    }
-
-    /// `window` has the system do `ask` with its next poll.
-    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.asks.push(ask);
-        }
     }
 
     /// `window` says why something failed, until a later press of it is accepted.

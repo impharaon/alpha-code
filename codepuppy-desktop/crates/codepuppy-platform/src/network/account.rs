@@ -205,8 +205,9 @@ impl AccountGateway for PlatformAccountGateway {
         let body = json!({ "refresh_token": refresh_token.expose_secret() });
         let response = self.post(WEB_SESSION_PATH, &body)?.map_err(|_| GatewayError::Unreachable)?;
         match response.status {
-            200..=299 => decode_web_session(&response).ok_or(GatewayError::Refused),
-            400..=499 => Err(GatewayError::Refused),
+            200..=299 => decode_web_session(&response).ok_or(GatewayError::Unreachable),
+            // Only this one is about the sign-in; any other answer is a website that does not work now.
+            401 => Err(GatewayError::Refused),
             _ => Err(GatewayError::Unreachable),
         }
     }

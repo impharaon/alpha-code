@@ -37,6 +37,12 @@ impl ApprovalsView {
         Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
     }
 
+    /// The requests the engine asked for in `session`.
+    pub(super) fn asked_by_engine(&self, session: &SessionId) -> Vec<ApprovalRequestId> {
+        let asked = |card: &&PendingApproval| &card.session == session && card.asker == ApprovalAsker::Engine;
+        self.pending.iter().filter(asked).map(|card| card.request.clone()).collect()
+    }
+
     /// The card a window shows: the oldest request of its chat that it has not collapsed.
     pub(super) fn shown_in(&self, state: &WindowState) -> Option<&PendingApproval> {
         let session = state.chat.as_ref()?.session.as_ref()?;

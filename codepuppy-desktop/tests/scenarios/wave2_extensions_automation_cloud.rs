@@ -45,6 +45,8 @@ mod packages;
 
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 
 use std::collections::HashSet;
 use std::fs;
@@ -59,6 +61,7 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::extensions_host::{CustomizationError, InstallRefusal, LedgerRecovery};
+use codepuppy_desktop::bindings::sidebar::task_key;
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostError, PlatformWriteHardening, Surface};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::package_validator::{AdmissionDiagnosticCode, PathViolation};
@@ -66,7 +69,7 @@ use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorErro
 use codepuppy_preview::Effect;
 use codepuppy_storage::packages_db::{GrantRecord, PackageKey};
 use codepuppy_storage::{PackagesDb, PackagesDbError, RuntimeSnapshotInputs, TxOp};
-use codepuppy_ui::{Locale, Message, Node};
+use codepuppy_ui::{Locale, Message};
 use entrypoints::{DETAIL_MENU, INSTALLED, cards, choose_in, choose_only, open_installed, package_status, words_of};
 use fixtures::*;
 use packages::*;
@@ -157,13 +160,6 @@ fn raw_ledger(composition: &Composition) -> PackagesDb {
     let db = PackagesDb::open(&composition.layout, Arc::new(PlatformWriteHardening)).unwrap();
     db.recover_incomplete_transactions(clock().now_utc()).unwrap();
     db
-}
-
-fn badge(page: &Node, key: &str) -> Option<String> {
-    match page.find(key)? {
-        Node::Badge { label: codepuppy_ui::ChoiceLabel::Message(message), .. } => Some((*message).to_owned()),
-        _ => None,
-    }
 }
 
 fn refused(error: &HostError) -> Option<&InstallRefusal> {
@@ -563,10 +559,10 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
         host_of(&rt).settle_automation(&run.run_id, TurnOutcome::Completed { report: report.clone() }).unwrap();
     assert!(matches!(settled, RunPhase::Succeeded { .. }), "{settled:?}");
     refresh(&mut rt);
-    press(&mut rt, "automation/task");
-    assert!(element(&rt, "automation/run-0").is_some(), "the run is in the history");
+    press(&mut rt, &task_key(&run.automation));
+    assert!(element(&rt, "automation/run-0-status").is_some(), "the run is in the history");
     let mutations = inbox.mutations();
-    press(&mut rt, "automation/run-0-report");
+    press(&mut rt, "automation/result#0");
     assert!(previews.take_asked().contains(&report), "the report is re-authorised before it is read");
     assert!(
         host_of(&rt).take_preview_effects().iter().any(|effect| matches!(effect, Effect::Fetch { .. })),
@@ -575,11 +571,10 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
     // The window went to the page with the preview pane; the report is reopened from the automations.
     assert!(host_of(&rt).shows(rt.state.window(), Surface::Workspace));
     press(&mut rt, Surface::Automations.tab_key());
-    press(&mut rt, "automation/run-0-report");
+    press(&mut rt, "automation/result#0");
     press(&mut rt, Surface::Automations.tab_key());
     assert_eq!(inbox.mutations(), mutations, "reopening a report dispatches nothing");
     assert_eq!(inbox.execution_count(), 1);
-    assert!(element(&rt, "automation/report-note").is_some());
 }
 
 #[test]
@@ -624,18 +619,12 @@ fn of_two_consecutive_runs_the_automations_page_shows_the_latest() {
 
     // The page reports the latest run, and its report is the one reopened.
     refresh(&mut rt);
-    press(&mut rt, "automation/task");
-    let page = host_of(&rt).page(rt.state.window()).unwrap();
-    assert_eq!(badge(&page, "automation/last-run").as_deref(), Some(Message::AutomationRunSucceeded.key()));
-    let mut statuses: Vec<String> =
-        ["automation/run-0-status", "automation/run-1-status"].iter().filter_map(|key| badge(&page, key)).collect();
-    statuses.sort();
-    let mut expected =
-        vec![Message::AutomationRunSucceeded.key().to_owned(), Message::AutomationRunFailed.key().to_owned()];
-    expected.sort();
-    assert_eq!(statuses, expected, "both runs are in the history");
-    assert!(element(&rt, "automation/run-2").is_none());
-    press(&mut rt, "automation/view-report");
+    press(&mut rt, &task_key(&second.automation));
+    let statuses = [0, 1, 2].map(|run| text_of(&rt, &format!("automation/run-{run}-status")));
+    let said = |message| Some(codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::ZhCn).text(message).to_owned());
+    let expected = [said(Message::AutomationRunSucceeded), said(Message::AutomationRunFailed), None];
+    assert_eq!(statuses, expected, "both runs are in the history, the latest first");
+    press(&mut rt, "automation/result#0");
     assert_eq!(previews.take_asked(), vec![report], "the latest run's report is reopened");
 }
 
@@ -1552,7 +1541,7 @@ mod with_the_engine_of_this_repository {
         std::fs::create_dir(&other).unwrap();
         let other = CanonicalDirectory::new(other.to_str().unwrap()).unwrap();
         go(&mut rt, Surface::Workspace);
-        press(&mut rt, "workspace/switch");
+        crate::rail::of_folder(&mut rt, codepuppy_ui::Message::WorkspaceSwitchFolder);
         fill(&mut rt, "workspace/folder-input", other.as_str());
         press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the other folder", |rt| host_of(rt).chat(id_of(rt)).is_some_and(|chat| chat.directory == other));

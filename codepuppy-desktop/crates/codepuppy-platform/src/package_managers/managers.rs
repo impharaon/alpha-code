@@ -16,6 +16,9 @@ pub(super) enum Runner {
     Host,
     /// The shell itself, in the fence: its packages bring scripts of their own. Where it installs is open for it.
     Shell,
+    /// The launchers the application brings, outside the fence, for the command an extension declares for its add-on
+    /// and the user approved. In any other command the shell runs whatever it finds by that name, in the fence.
+    Application,
 }
 
 /// By what words a command of a manager works for the whole computer.
@@ -445,7 +448,16 @@ const MAS: Manager = Manager {
     ..manager(&["mas"], Runner::Host, Installs::By(&["install"]))
 };
 
-const MANAGERS: [&Manager; 13] = [&BREW, &NPM, &PNPM, &YARN, &BUN, &PIP, &PIPX, &UV, &CARGO, &GO, &GEM, &PORT, &MAS];
+/// These run one package and put nothing on the computer that is called by name.
+const RUNS_ONE: Manager = manager(&["uvx", "npx"], Runner::Application, Installs::By(&[]));
+
+const MANAGERS: [&Manager; 14] =
+    [&BREW, &NPM, &PNPM, &YARN, &BUN, &PIP, &PIPX, &UV, &CARGO, &GO, &GEM, &PORT, &MAS, &RUNS_ONE];
+
+/// Whether what an extension declares for its add-on with `program` is run by the launchers of the application.
+pub(super) fn is_run_by_the_application(program: &str) -> bool {
+    Manager::called(program).is_some_and(|manager| manager.runner == Runner::Application)
+}
 
 impl Manager {
     /// The one whose program is called `name`.

@@ -50,7 +50,7 @@ use claims::{ClaimService, Peer, ProcessIdentity};
 use destinations::Awaited;
 pub use destinations::{Called, Destination, Landed, Work, may_write};
 pub use homebrew::HomebrewInstallation;
-use managers::Manager;
+use managers::{Manager, is_run_by_the_application};
 pub use managers::{USUAL_DATA, cargo_caches, package_manager_variables, told_by_the_user, usual_places};
 use run::{Run, Running};
 
@@ -498,8 +498,7 @@ impl Engine {
         if command.kind != PlannedKind::Addon {
             return self.can_start(&command).then_some(command);
         }
-        let is_named_alone = !Path::new(&command.program).is_absolute() && !AddonRunners::are_for(&command.program);
-        if is_named_alone {
+        if !Path::new(&command.program).is_absolute() && !is_run_by_the_application(&command.program) {
             // What the shell finds first may have been put there by anybody in the fence.
             let variables = self.variables(&command, None);
             let found = homebrew::first_executable(&command.program, &command.cwd, &variables)?;
@@ -537,7 +536,7 @@ impl Engine {
         let executable = match command.kind {
             PlannedKind::Install => return installer::installer(program, argv, cwd, &variables, installations),
             PlannedKind::Homebrew => homebrew::brew(program, cwd, &variables, installations)?,
-            PlannedKind::Addon if AddonRunners::are_for(program) => {
+            PlannedKind::Addon if is_run_by_the_application(program) => {
                 let AddonLaunch { executable, args, variables } =
                     (self.setup.addons)()?.launch(program, argv, variables)?;
                 return Some(Launch { executable, args, variables });

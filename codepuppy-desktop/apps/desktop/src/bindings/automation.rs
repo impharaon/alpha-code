@@ -229,10 +229,10 @@ fn run_view(run: &RunRecord, locale: Locale) -> RunView {
 /// Why a run that is due has not begun.
 const fn waiting_note(locale: Locale) -> &'static str {
     match locale {
-        Locale::ZhCn => "你收回了一个文件夹权限，正在进行的任务结束后，这次运行会按新的权限开始。",
+        Locale::ZhCn => "正在进行的任务还在用改动前的设置。它结束后，这次运行会按新的设置开始。",
         Locale::EnUs => {
-            "You took back access to a folder. This run starts with the new permissions once the work in progress \
-             has ended."
+            "The work in progress still uses the settings from before your change. This run starts with the new \
+             ones once that has ended."
         }
     }
 }
@@ -240,10 +240,9 @@ const fn waiting_note(locale: Locale) -> &'static str {
 /// Why a run began later than it was due.
 const fn waited_note(locale: Locale) -> &'static str {
     match locale {
-        Locale::ZhCn => "这次运行比计划时间晚开始：你收回了一个文件夹权限，它等到能按新的权限运行时才开始。",
+        Locale::ZhCn => "这次运行比计划时间晚开始：它等到能按你改过的设置运行时才开始。",
         Locale::EnUs => {
-            "This run started later than planned: you had taken back access to a folder, and it waited until it \
-             could run with the new permissions."
+            "This run started later than planned: it waited until it could run with the settings you had changed."
         }
     }
 }

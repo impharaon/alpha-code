@@ -18,6 +18,7 @@ use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_platform::network::cloud::runs::RunFolder;
 
+use super::changes::Wish;
 use super::*;
 use crate::application::cloud::runs::{SavedFiles, save_answer, save_listed};
 use crate::bindings::account::account_name;
@@ -125,7 +126,7 @@ fn look(
     let kept = desk.run(|jobs, plan, ctx| jobs.schedules(plan, ctx))?;
     let is_left = |kept: &&KeptSchedule| !tasks.contains_key(&kept.id) && unheard.iter().any(|id| kept.is_of(id));
     let ends = |kept: &KeptSchedule| desk.run(|jobs, plan, ctx| jobs.end_schedule(&kept.id, plan, ctx)).is_ok();
-    let is_tidy = kept.iter().filter(is_left).map(ends).fold(true, |tidy, ended| tidy && ended);
+    let is_tidy = kept.iter().filter(is_left).map(ends).filter(|ended| !ended).count() == 0;
     let fired = desk.run(|jobs, plan, ctx| jobs.fired_jobs(since, plan, ctx))?;
     let mut runs = Vec::new();
     for FiredJob { schedule, job, at } in fired {
@@ -421,11 +422,15 @@ impl HostCore {
         id: AutomationId,
         enabled: bool,
     ) -> Result<(), HostError> {
-        let press = Press::Enable(id.clone());
-        self.in_turn(window, press, Some(id.clone()), move |core| core.turn_where_it_is(window, id, enabled))
+        self.in_turn(window, Wish::Turn { id, enabled })
     }
 
-    fn turn_where_it_is(&mut self, window: WindowId, id: AutomationId, enabled: bool) -> Result<(), HostError> {
+    pub(super) fn turn_where_it_is(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        enabled: bool,
+    ) -> Result<(), HostError> {
         let press = Press::Enable(id.clone());
         let on = self.is_to_start(enabled);
         let Some(place) = self.cloud_place_now(&id)?.filter(|place| on || !place.is_gone()) else {
@@ -467,13 +472,13 @@ impl HostCore {
         if !self.begins(window, &Press::PauseAll)? {
             return Ok(());
         }
-        let begun = self.in_turn(window, Press::PauseAll, None, move |core| core.pause_on_both_sides(window, paused));
+        let begun = self.in_turn(window, Wish::Pause(paused));
         self.has_begun(window, &Press::PauseAll, begun)
     }
 
     /// The same here and in the cloud, which switches all of its own or none. Those another account has there stay
     /// as they are, which is said.
-    fn pause_on_both_sides(&mut self, window: WindowId, paused: bool) -> Result<(), HostError> {
+    pub(super) fn pause_on_both_sides(&mut self, window: WindowId, paused: bool) -> Result<(), HostError> {
         let asker = self.account.signed_in();
         let service = self.automations().service();
         let (turns, elsewhere) =
@@ -518,11 +523,10 @@ impl HostCore {
 
     /// Removes the automation `id`, from the cloud first when that keeps it: it would go on there.
     pub(super) fn remove_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
-        let press = Press::Remove(id.clone());
-        self.in_turn(window, press, Some(id.clone()), move |core| core.remove_where_it_is(window, id))
+        self.in_turn(window, Wish::Remove(id))
     }
 
-    fn remove_where_it_is(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
+    pub(super) fn remove_where_it_is(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
         let place = self.cloud_place_now(&id)?.filter(|place| !place.is_gone());
         let Some(place) = place else { return self.delete_automation(window, id) };
         let gone = id.clone();

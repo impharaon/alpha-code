@@ -4,10 +4,57 @@
 
 use std::collections::VecDeque;
 
-use codepuppy_contracts::entities::{AccountEpoch, AutomationId};
+use codepuppy_automation::{AutomationTask, TaskOptions};
+use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory};
 
-use super::page::Press;
+use super::page::{Change, Press};
 use super::*;
+
+/// What a press asks for.
+pub(super) enum Wish {
+    Make(Box<Making>),
+    /// The change `ticket` of an automation.
+    Save {
+        id: AutomationId,
+        change: Change,
+        ticket: u64,
+    },
+    Turn {
+        id: AutomationId,
+        enabled: bool,
+    },
+    Pause(bool),
+    Remove(AutomationId),
+}
+
+/// A new automation, and where it is to be started.
+pub(super) struct Making {
+    pub(super) task: AutomationTask,
+    pub(super) project: Option<CanonicalDirectory>,
+    pub(super) options: TaskOptions,
+    pub(super) in_cloud: bool,
+}
+
+impl Wish {
+    fn press(&self) -> Press {
+        match self {
+            Self::Make(_) => Press::Make,
+            Self::Save { ticket, .. } => Press::Save(*ticket),
+            Self::Turn { id, .. } => Press::Enable(id.clone()),
+            Self::Pause(_) => Press::PauseAll,
+            Self::Remove(id) => Press::Remove(id.clone()),
+        }
+    }
+
+    /// Which automation it changes; `None` for all of them.
+    fn of(&self) -> Option<AutomationId> {
+        match self {
+            Self::Make(making) => Some(making.task.id.clone()),
+            Self::Save { id, .. } | Self::Turn { id, .. } | Self::Remove(id) => Some(id.clone()),
+            Self::Pause(_) => None,
+        }
+    }
+}
 
 /// A change that `press` of `window` asks for.
 struct Wanted {
@@ -26,13 +73,11 @@ impl Wanted {
     }
 }
 
-type Begin = Box<dyn FnOnce(&mut HostCore) -> Result<(), HostError> + Send + Sync>;
-
 /// The changes that began and have not ended, and those that wait for them, the oldest first.
 #[derive(Default)]
 pub(super) struct Changes {
     begun: Vec<Wanted>,
-    waiting: VecDeque<(Wanted, Begin)>,
+    waiting: VecDeque<(Wanted, Wish)>,
 }
 
 impl Changes {
@@ -53,38 +98,42 @@ impl Changes {
     }
 
     /// The first one that does not have to wait any more.
-    fn next(&mut self) -> Option<(Wanted, Begin)> {
+    fn next(&mut self) -> Option<(Wanted, Wish)> {
         let turn = self.waiting.iter().enumerate().position(|(at, (wanted, _))| !self.has_to_wait(wanted, at))?;
         self.waiting.remove(turn)
     }
 }
 
 impl HostCore {
-    /// Has `begin` make the change of `of` that `press` of `window` asks for, once every earlier one of it has
-    /// ended. That is the case when the press has.
-    pub(super) fn in_turn(
-        &mut self,
-        window: WindowId,
-        press: Press,
-        of: Option<AutomationId>,
-        begin: impl FnOnce(&mut Self) -> Result<(), HostError> + Send + Sync + 'static,
-    ) -> Result<(), HostError> {
-        let wanted = Wanted { window, press, of, epoch: self.account.epoch() };
+    /// Begins what `window` wishes once every earlier change of the same has ended. That is the case when its
+    /// press has.
+    pub(super) fn in_turn(&mut self, window: WindowId, wish: Wish) -> Result<(), HostError> {
+        let wanted = Wanted { window, press: wish.press(), of: wish.of(), epoch: self.account.epoch() };
         let changes = &mut self.automation.changes;
         if changes.has_to_wait(&wanted, changes.waiting.len()) {
-            changes.waiting.push_back((wanted, Box::new(begin)));
+            changes.waiting.push_back((wanted, wish));
             return Ok(());
         }
         changes.begun.push(wanted);
-        begin(self)
+        self.begin_change(window, wish)
+    }
+
+    fn begin_change(&mut self, window: WindowId, wish: Wish) -> Result<(), HostError> {
+        match wish {
+            Wish::Make(making) => self.make_where_it_starts(window, *making),
+            Wish::Save { id, change, ticket } => self.save(window, id, change, ticket),
+            Wish::Turn { id, enabled } => self.turn_where_it_is(window, id, enabled),
+            Wish::Pause(paused) => self.pause_on_both_sides(window, paused),
+            Wish::Remove(id) => self.remove_where_it_is(window, id),
+        }
     }
 
     /// Begins the changes whose turn has come.
     pub(in crate::application) fn begin_waiting_changes(&mut self) {
-        while let Some((wanted, begin)) = self.automation.changes.next() {
+        while let Some((wanted, wish)) = self.automation.changes.next() {
             let (window, press) = (wanted.window, wanted.press.clone());
             self.automation.changes.begun.push(wanted);
-            let begun = begin(self);
+            let begun = self.begin_change(window, wish);
             if let Err(error) = self.has_begun(window, &press, begun) {
                 self.windows.tell(window, error);
             }

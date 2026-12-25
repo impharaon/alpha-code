@@ -172,7 +172,7 @@ impl RunFolder {
 
     /// Writes the document `name` of the run: the task, or what the cloud said at its end.
     pub fn write(&self, name: &str, document: &Value) -> Result<(), OutputRefusal> {
-        let mut bytes = serde_json::to_vec_pretty(document).map_err(|error| io::Error::other(error))?;
+        let mut bytes = serde_json::to_vec_pretty(document).map_err(io::Error::other)?;
         bytes.push(b'\n');
         self.project.output(&format!("{}/{name}", self.below))?.write(&bytes)
     }

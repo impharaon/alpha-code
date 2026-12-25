@@ -13,6 +13,7 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInput};
 
+use super::changes::{Making, Wish};
 use super::*;
 use crate::application::models::saved_default;
 use crate::windows::PageTextField;
@@ -653,21 +654,25 @@ impl HostCore {
             return Ok(());
         }
         self.on_automation_page(window, |part| part.new_task().id = Some(id.clone()));
-        self.in_turn(window, Press::Make, Some(id.clone()), move |core| {
-            let begun = if new.in_cloud {
-                core.make_in_cloud(window, task, project, options)
-            } else {
-                core.automation_job(AutomationJob {
-                    window: Some(window),
-                    press: Some(Press::Make),
-                    change: Box::new(move |host, ids, clock| host.create(task, project, options, ids, clock)),
-                    settled: Box::new(move |own, _, result| own.made(window, id, result.map_err(HostError::from))),
-                })
-            };
-            core.has_begun(window, &Press::Make, begun).or_else(|error| {
-                core.on_automation_page(window, |part| part.new_task().failure = Some(words(&error)));
-                Ok(())
+        self.in_turn(window, Wish::Make(Box::new(Making { task, project, options, in_cloud: new.in_cloud })))
+    }
+
+    pub(super) fn make_where_it_starts(&mut self, window: WindowId, making: Making) -> Result<(), HostError> {
+        let Making { task, project, options, in_cloud } = making;
+        let id = task.id.clone();
+        let begun = if in_cloud {
+            self.make_in_cloud(window, task, project, options)
+        } else {
+            self.automation_job(AutomationJob {
+                window: Some(window),
+                press: Some(Press::Make),
+                change: Box::new(move |host, ids, clock| host.create(task, project, options, ids, clock)),
+                settled: Box::new(move |own, _, result| own.made(window, id, result.map_err(HostError::from))),
             })
+        };
+        self.has_begun(window, &Press::Make, begun).or_else(|error| {
+            self.on_automation_page(window, |part| part.new_task().failure = Some(words(&error)));
+            Ok(())
         })
     }
 
@@ -770,14 +775,19 @@ impl HostCore {
         // Every change has a ticket of its own, so the control that made one never waits.
         part.begin(Press::Save(ticket));
         if change.is_told_to_the_cloud() {
-            let of = Some(id.clone());
-            return self.in_turn(window, Press::Save(ticket), of, move |core| core.save(window, id, change, ticket));
+            return self.in_turn(window, Wish::Save { id, change, ticket });
         }
         self.save(window, id, change, ticket)
     }
 
     /// Saves the change `ticket` where the automation is kept now.
-    fn save(&mut self, window: WindowId, id: AutomationId, change: Change, ticket: u64) -> Result<(), HostError> {
+    pub(super) fn save(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        change: Change,
+        ticket: u64,
+    ) -> Result<(), HostError> {
         let press = Press::Save(ticket);
         let place = if change.is_told_to_the_cloud() { self.cloud_place_now(&id) } else { Ok(None) };
         let begun = match (&change, place) {

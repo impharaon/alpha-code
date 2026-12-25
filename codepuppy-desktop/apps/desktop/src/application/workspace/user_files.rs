@@ -268,9 +268,9 @@ impl HostCore {
         let shown = self.shown_resource(window);
         let run = shown.as_ref().and_then(|shown| self.automations().service()?.run_of_report(shown));
         if let Some(project) = run.map(|run| run.project.clone()) {
-            return self.go_to(window, link_target(link, project.as_ref(), ""), |core, path| {
-                project.map(|project| core.show_file_of(window, project, path)).ok_or(HostError::NoWorkspace)
-            });
+            let Some(path) = self.go_to(window, link_target(link, project.as_ref(), ""))? else { return Ok(()) };
+            self.show_file_of(window, project.ok_or(HostError::NoWorkspace)?, path);
+            return Ok(());
         }
         let folder = match &shown {
             Some(PreviewResourceRef::WorkspaceFile { relative_path, .. }) => relative_path.rsplit_once('/'),
@@ -282,29 +282,24 @@ impl HostCore {
     /// Opens what a link names that is relative to `folder` of the open one.
     fn follow_link_from(&mut self, window: WindowId, link: &str, folder: &str) -> Result<(), HostError> {
         let chat = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.chat.clone();
-        self.go_to(window, link_target(link, chat.as_ref().map(|chat| &chat.directory), folder), |core, path| {
-            let workspace = chat.ok_or(HostError::NoWorkspace)?.workspace;
-            core.switch_surface(window, Surface::Workspace);
-            core.show_file(window, workspace, path)
-        })
+        let target = link_target(link, chat.as_ref().map(|chat| &chat.directory), folder);
+        let Some(path) = self.go_to(window, target)? else { return Ok(()) };
+        let workspace = chat.ok_or(HostError::NoWorkspace)?.workspace;
+        self.switch_surface(window, Surface::Workspace);
+        self.show_file(window, workspace, path)
     }
 
-    /// Goes where a link leads; `show` shows a file.
-    fn go_to(
-        &mut self,
-        window: WindowId,
-        target: LinkTarget,
-        show: impl FnOnce(&mut Self, String) -> Result<(), HostError>,
-    ) -> Result<(), HostError> {
+    /// Goes where a link leads. Returns the path of a file, which is left to the caller to show.
+    fn go_to(&mut self, window: WindowId, target: LinkTarget) -> Result<Option<String>, HostError> {
         match target {
             LinkTarget::Address(address) => self.windows.ask_system(window, SystemAsk::OpenLink(address)),
             LinkTarget::Place => {}
-            LinkTarget::File(path) => show(self, path)?,
+            LinkTarget::File(path) => return Ok(Some(path)),
             LinkTarget::Outside => {
                 return Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceLinkOutside));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Shows the file at `path` of `folder` in `window`, which goes to work there. When that folder is gone the

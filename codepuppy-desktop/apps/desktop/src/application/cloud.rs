@@ -1007,7 +1007,7 @@ pub(super) enum CloudEffect {
     /// The file of the transcript `key` was read; `call` asks for it.
     TranscriptRead {
         key: PrefetchKey,
-        call: Option<CloudToolCall>,
+        call: Option<Box<CloudToolCall>>,
     },
     TranscriptHeard {
         key: PrefetchKey,
@@ -1139,7 +1139,7 @@ impl HostCore {
             CloudEffect::FollowTasks => {
                 self.follow_cloud_tasks();
             }
-            CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call),
+            CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call.map(|call| *call)),
             CloudEffect::TranscriptHeard { key, news } => self.transcript_heard(&key, news),
             CloudEffect::Restored { runs, epoch } => {
                 self.cloud.host.restored(*runs);
@@ -1288,7 +1288,7 @@ impl HostCore {
         }
         let (asked, lost, file) = (key.clone(), key.clone(), url.to_owned());
         let read = move || -> Settle<CloudScope> {
-            let call = transcript_call(&file, asked.digest);
+            let call = transcript_call(&file, asked.digest).map(Box::new);
             Box::new(move |_, _, effects| {
                 effects.settle(CloudEffect::TranscriptRead { key: asked, call });
                 None

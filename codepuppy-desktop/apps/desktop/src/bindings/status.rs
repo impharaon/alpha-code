@@ -51,10 +51,14 @@ pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
 /// [`window_error`] with the name it is about, when it is about one.
 pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> ChoiceLabel {
     let message = window_error(failure);
-    let name = match failure {
-        HostError::FileRefused(file) => &file.name,
-        HostError::Automation(AutomationError::Domain(AutomationDomainError::OfAnotherAccount(name))) => name,
-        _ => return message.into(),
+    let name = if let HostError::FileRefused(file) = failure {
+        &file.name
+    } else if let HostError::Automation(AutomationError::Domain(AutomationDomainError::OfAnotherAccount(name))) =
+        failure
+    {
+        name
+    } else {
+        return message.into();
     };
     ChoiceLabel::Text(catalog.filled(message, name))
 }

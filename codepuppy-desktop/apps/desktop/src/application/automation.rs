@@ -2503,8 +2503,8 @@ mod tests {
                 let layout = DataRootLayout { channel: BuildChannel::Dev, root };
                 let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
                 let auth = composition.layout.path(LayoutKey::Auth);
-                std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
-                std::fs::write(auth, stored).unwrap();
+                let secret = codepuppy_contracts::storage::Confidentiality::OwnerOnly;
+                codepuppy_storage::write_durable(auth, stored, secret, &crate::PlatformWriteHardening).unwrap();
             }
             host.notify_by(center.notices());
             let ends = ends_every_turn_as(&world, TurnOutcome::Failed);

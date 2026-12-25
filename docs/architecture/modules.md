@@ -5,7 +5,7 @@ kind: architecture
 status: active
 summary: 标明桌面宿主、引擎、共享契约和上游工作区包的边界。
 owners: [owner]
-last_reviewed: 2026-12-22
+last_reviewed: 2026-12-25
 review_after: 2027-06-22
 ---
 
@@ -24,6 +24,8 @@ review_after: 2027-06-22
 | [其他领域和平台](../../codepuppy-desktop/crates) | account、models、cloud 管身份、目录和云操作。permissions、extensions、automation 管审批、扩展和调度。workspace、preview 管工作区与预览。platform 对接系统与外部网络。contracts 管共享无 I/O 类型。验证各自端口的输入、失败和回收 |
 
 按需执行 `bun scripts/native-architecture/impact.ts --module codepuppy-session --compact`。改变端口时检查调用与实现，跟踪未解析项。跨域判断回到[权威登记](codepuppy-authority-registry.json)、[工程约束](constraints.md)与[原生门禁总表](../../scripts/native-architecture/README.md)；双端替换就绪度与能力对照见 [T22/T24/T25/T26 评估](../verification/2026-12-22-c6-t24-t25-t26-readiness/README.md)。
+
+**模块内修改。** 先找[写入者和端口](../decisions/ADR-060-native-desktop-boundaries.md#模块内聚与最小接口)，再按[作用域与用例](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/design.md#614-模块内部结构与接口分工)定位本次涉及的局部命令、只读快照、实际实现与结清路径。变更草稿先查 session，计划摘要查 automation，快照发布查 extensions 和 storage，配置实际生效查 engine。跨域路径由 application 衔接。按[回执边界](../decisions/ADR-059-native-runtime-lifecycle.md#回执失效后的责任)补独立反例。
 
 ## 同仓包与旧端实现参考
 

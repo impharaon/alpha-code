@@ -282,7 +282,7 @@ impl Played {
             }
         };
         if std::env::var_os(TASK).is_some() {
-            let (schedule, catch_up) = (hourly_but_not_now(), CatchUpPolicy::RunOnceOnWake);
+            let (schedule, catch_up) = (self.hourly_but_not_now(), CatchUpPolicy::RunOnceOnWake);
             let is_known = std::env::var_os(JOBS).is_some();
             let task = if is_known { AutomationTask { schedule, catch_up, ..self.hourly() } } else { self.hourly() };
             host.upsert_automation(task).unwrap();
@@ -360,12 +360,16 @@ impl Played {
             queued: None,
         }
     }
-}
 
-/// Once an hour, half an hour from now: the system itself starts nothing while a test runs.
-fn hourly_but_not_now() -> ScheduleSpec {
-    let minutes = SystemClock::new().now_utc().epoch_millis() / 60_000;
-    ScheduleSpec::cron(&format!("{} * * * *", (minutes + 30) % 60)).unwrap()
+    /// Once an hour, at the minute that is the farthest ahead of the system, which starts nothing by itself while a
+    /// test runs, and of the clock of the test: whoever is started for one time has ended before the next.
+    fn hourly_but_not_now(&self) -> ScheduleSpec {
+        let clocks: [&dyn ClockPort; 2] = [&SystemClock::new(), &*self.outside.clock];
+        let minutes = clocks.map(|clock| clock.now_utc().epoch_millis() / 60_000);
+        let ahead = |minute: &i64| minutes.iter().map(|now| (minute - now).rem_euclid(60)).min();
+        let minute = (0..60).max_by_key(ahead).unwrap();
+        ScheduleSpec::cron(&format!("{minute} * * * *")).unwrap()
+    }
 }
 
 // ── the same, seen by the test ──────────────────────────────────────────────────────────────

@@ -246,7 +246,7 @@ fn the_extensions_port_commits_the_enabled_state_of_one_scope_durably() {
 }
 
 #[test]
-fn a_component_goes_off_alone_and_takes_its_package_with_it_when_it_goes_on() {
+fn a_component_is_switched_and_its_package_as_it_is_told() {
     let (_root, _layout, _hardening, db) = open("db-component-switch");
     installed(&db, "pkg.alpha", &LedgerScope::Global);
     let package = key("pkg.alpha", &LedgerScope::Global);
@@ -260,14 +260,17 @@ fn a_component_goes_off_alone_and_takes_its_package_with_it_when_it_goes_on() {
     let off = |parts: &[(String, bool)]| -> Vec<(String, bool)> {
         parts.iter().map(|(id, on)| (id.clone(), *on && *id != entry)).collect()
     };
-    let switch = |on| db.finish(db.set_component_enabled_tx(&package, &entry, on, AT).unwrap(), AT).unwrap();
-    switch(false);
-    assert_eq!(read(&db), (true, off(&all)), "its package and the other parts stay on");
-    db.finish(db.set_package_enabled_tx(&package, false, AT).unwrap(), AT).unwrap();
-    switch(true);
+    let switch = |on, with| {
+        db.finish(db.set_component_enabled_tx(&package, &entry, on, with, AT).unwrap(), AT).unwrap();
+    };
+    switch(false, true);
+    assert_eq!(read(&db), (true, off(&all)), "the other parts stay on");
+    switch(true, false);
+    assert_eq!(read(&db), (false, all.clone()), "what becomes of the package is not decided here");
+    switch(true, true);
     assert_eq!(read(&db), (true, all));
-    let absent = db.set_component_enabled_tx(&package, "skill:absent", true, AT);
-    assert_eq!(absent, Err(PackagesDbError::NotInstalled));
+    let absent = db.set_component_enabled_tx(&package, "skill:absent", true, false, AT);
+    assert_eq!((absent, read(&db).0), (Err(PackagesDbError::NotInstalled), true));
 }
 
 #[test]

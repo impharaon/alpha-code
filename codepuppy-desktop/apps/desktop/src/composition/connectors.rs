@@ -15,7 +15,7 @@
 //! What an engine connects its conversations use, so it stays. A connector that was switched off is
 //! switched on for whoever uses it here, and off again when nobody does any more.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -35,6 +35,7 @@ use codepuppy_extensions::connection::{
 };
 use codepuppy_extensions::definition::ConnectorEndpoint;
 use codepuppy_extensions::process::{LocalProcess, ProcessPackage, Surroundings, local_process};
+use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 use codepuppy_storage::ExtensionRuntimeSnapshotStore;
 use serde_json::Value;
@@ -93,6 +94,15 @@ pub struct EngineConnectors {
     /// The connectors engines have because this process told them of them. One leaves only when the engine
     /// said that it is gone.
     held: Mutex<BTreeMap<Place, Held>>,
+    reach: Mutex<Reach>,
+}
+
+/// Where connections of the engine and of commands go without a question for the sake of a connector.
+#[derive(Default)]
+struct Reach {
+    of: ConnectorReach,
+    /// The engine whose folders [`ConnectorReach::worked_in`] are.
+    generation: u64,
 }
 
 /// Where an engine has a connector: under one name it has one in each folder.
@@ -246,6 +256,7 @@ impl EngineConnectors {
             turn: AtomicU64::new(0),
             switched_on: Mutex::default(),
             held: Mutex::default(),
+            reach: Mutex::default(),
         }
     }
 
@@ -309,6 +320,33 @@ impl EngineConnectors {
         if is_off.unwrap_or(true) { StopReport::Released } else { StopReport::Unconfirmed }
     }
 
+    fn reach(&self) -> MutexGuard<'_, Reach> {
+        self.reach.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `is_there` is so of the service of a connector that is on, in a project that is open. Waits for
+    /// neither the ledger nor the engine.
+    pub fn reaches(&self, is_there: impl FnMut(&str) -> bool) -> bool {
+        let mut reach = self.reach();
+        if self.engine.running_generation().is_none_or(|runs| runs.get() != reach.generation) {
+            reach.of.worked_in.clear();
+        }
+        reach.of.urls().any(is_there)
+    }
+
+    /// `engine` works in `folder` from now on. It is told of a connector there only after that: it may connect at
+    /// once.
+    fn works_in(&self, engine: &EngineConnectionHandle, folder: &CanonicalDirectory) {
+        let (mut reach, generation) = (self.reach(), engine.generation().get());
+        if reach.generation != generation {
+            reach.generation = generation;
+            reach.of.worked_in.clear();
+        }
+        if !reach.of.worked_in.contains(folder) {
+            reach.of.worked_in.insert(folder.clone());
+        }
+    }
+
     fn held(&self) -> MutexGuard<'_, BTreeMap<Place, Held>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -328,12 +366,16 @@ impl EngineConnectors {
     fn folders(&self, engine: &EngineConnectionHandle) -> Result<Vec<CanonicalDirectory>, EngineReadError> {
         let of_engine = |place: &&Place| place.generation == engine.generation().get();
         let before: Vec<_> = self.held().keys().filter(of_engine).cloned().collect();
+        let worked_in = self.reach().of.worked_in.clone();
         let mut folders = engine.folders()?;
         // The one it works in when it is told none may not be listed.
         let own = engine.default_directory().filter(|own| !folders.contains(own));
         folders.extend(own.filter(|own| before.iter().any(|place| place.folder == **own)).cloned());
         let mut held = self.held();
         before.iter().filter(|place| !folders.contains(&place.folder)).for_each(|place| drop(held.remove(place)));
+        drop(held);
+        // One it opened since is not among them.
+        self.reach().of.worked_in.retain(|folder| !worked_in.contains(folder) || folders.contains(folder));
         Ok(folders)
     }
 
@@ -346,6 +388,7 @@ impl EngineConnectors {
         folder: &CanonicalDirectory,
     ) -> Result<(), EngineReadError> {
         let Some(name) = name_of(launch) else { return Ok(()) };
+        self.works_in(engine, folder);
         let listed = engine.connector(name, Some(folder))?;
         let place = Place::new(engine, name, folder);
         let before = self.held_at(&place);
@@ -782,7 +825,18 @@ impl ConnectorLauncher for EngineConnectorLauncher {
     }
 
     fn prepare(&self, folder: &CanonicalDirectory, on: &[ConnectorLaunch]) {
-        self.0.on_running(|engine| self.0.prepare(engine, folder, on));
+        self.0.on_running(|engine| {
+            self.0.works_in(engine, folder);
+            self.0.prepare(engine, folder, on);
+        });
+    }
+
+    fn serve(&self, on: Vec<ConnectorService>) {
+        self.0.reach().of.on = on;
+    }
+
+    fn show(&self, folders: BTreeSet<CanonicalDirectory>) {
+        self.0.reach().of.shown = folders;
     }
 }
 

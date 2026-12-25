@@ -505,7 +505,7 @@ impl HostCore {
     }
 
     /// The folders of the chats the windows show.
-    fn open_folders(&self) -> impl Iterator<Item = CanonicalDirectory> + '_ {
+    pub(super) fn open_folders(&self) -> impl Iterator<Item = CanonicalDirectory> + '_ {
         self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()))
     }
 

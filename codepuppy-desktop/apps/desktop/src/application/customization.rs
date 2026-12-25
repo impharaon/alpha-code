@@ -55,6 +55,8 @@ pub(super) struct ExtensionsScope {
     clock: Arc<dyn ClockPort>,
     /// When idle connectors were last looked for.
     swept: Option<MonotonicInstant>,
+    /// The folders of the windows as the connectors were last told of them.
+    shown: BTreeSet<CanonicalDirectory>,
     /// The packages whose files are on their way.
     fetching: usize,
     /// The presses that wait for an install another one began.
@@ -392,6 +394,7 @@ impl ExtensionsScope {
             runtime_snapshot,
             clock,
             swept: None,
+            shown: BTreeSet::new(),
             fetching: 0,
             joined: Vec::new(),
             presses: 0,
@@ -878,6 +881,7 @@ impl HostCore {
     /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
         let settled = self.settle_turned_connectors();
+        self.show_open_folders();
         self.run_connectors_in_opened_folders();
         self.keep_catalog();
         let settled = self.forget_told() | settled;
@@ -931,6 +935,18 @@ impl HostCore {
             }
         }
         host.saw(shown);
+    }
+
+    /// Has the connectors know which folders the windows show, once they show others.
+    fn show_open_folders(&mut self) {
+        let shown: BTreeSet<_> = self.open_folders().collect();
+        // A busy ledger is asked again with the next turn.
+        if shown != self.extensions.shown
+            && let Ok(host) = self.extensions.host.try_lock()
+        {
+            host.show(shown.clone());
+            self.extensions.shown = shown;
+        }
     }
 
     /// Has the connectors that are on run in the folders the engine has just opened: it knows none of them

@@ -135,6 +135,18 @@ impl ExtensionRuntimeProjection {
             .collect()
     }
 
+    /// The packages whose connectors are on: those that run, and those that only wait for a sign-in or a key, which
+    /// their service is asked for.
+    pub fn connecting_packages(&self) -> impl Iterator<Item = &InstalledPackage> {
+        let connects = |row: &&ProjectedPackage| match row.state {
+            PackageRuntimeState::Active | PackageRuntimeState::PendingReload | PackageRuntimeState::NeedsAuth => true,
+            PackageRuntimeState::Disabled | PackageRuntimeState::NeedsConsent | PackageRuntimeState::Quarantined(_) => {
+                false
+            }
+        };
+        self.packages.iter().filter(connects).map(|row| &row.package)
+    }
+
     pub fn state_of(&self, package: &InstalledPackage) -> Option<PackageRuntimeState> {
         self.packages.iter().find(|row| &row.package == package).map(|row| row.state)
     }

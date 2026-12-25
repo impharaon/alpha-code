@@ -89,6 +89,8 @@ use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LO
 use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::probe::{INITIALIZE_HEADERS, ProbeAnswer, initialize_request, read_initialize_answer};
+use codepuppy_extensions::reach::ConnectorService;
+pub use codepuppy_extensions::reach::applies;
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
 pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
@@ -391,11 +393,6 @@ fn entry_of<'a>(package: &'a RuntimePackage, connector: &ConnectorDefinition) ->
     package.entries.iter().find(|entry| id(entry))
 }
 
-/// Whether a package that is installed for `project` applies in `folder`; without one it applies everywhere.
-pub fn applies(project: Option<&CanonicalDirectory>, folder: &CanonicalDirectory) -> bool {
-    project.is_none_or(|project| Path::new(folder.as_str()).starts_with(project.as_str()))
-}
-
 fn project_of(package: &RuntimePackage) -> Option<CanonicalDirectory> {
     match &package.scope {
         RuntimeScope::Global => None,
@@ -484,6 +481,13 @@ pub trait ConnectorLauncher: Send + Sync {
     /// or not: it has only just started, opened the folder or still to hear of a change. Returns when it was, or
     /// when it could not be; the work begins either way, and [`Self::follow`] and [`Self::opened`] come as ever.
     fn prepare(&self, _folder: &CanonicalDirectory, _on: &[ConnectorLaunch]) {}
+
+    /// The services of the connectors that are on. From now on nothing is let through to any other for the sake of
+    /// a connector.
+    fn serve(&self, _on: Vec<ConnectorService>) {}
+
+    /// The folders the user has open now.
+    fn show(&self, _folders: BTreeSet<CanonicalDirectory>) {}
 }
 
 /// A start failed because the connector's service wants the user to sign in.
@@ -1374,10 +1378,10 @@ fn scope_key(scope: &InstallScope) -> &str {
     }
 }
 
-/// The connectors `package` contributes and the user did not switch off.
+/// The connectors `package` contributes and that are neither switched off nor quarantined.
 fn connectors_of(package: &RuntimePackage) -> Vec<ConnectorDefinition> {
     let entries: Vec<Value> =
-        package.entries.iter().filter(|entry| entry.enabled).map(|entry| entry.entry.clone()).collect();
+        package.entries.iter().filter(|entry| entry.live()).map(|entry| entry.entry.clone()).collect();
     connector_definitions(&entries, &package.secrets)
 }
 
@@ -1705,6 +1709,9 @@ impl ExtensionsHost {
         let keys = projection.runtime_packages().into_iter();
         self.usable = keys.map(|package| PackageKey { id: package.id.clone(), scope: package.scope.clone() }).collect();
         self.keep_credentials();
+        if let Some(launcher) = &self.services.launcher {
+            launcher.serve(self.services_on(&projection));
+        }
         let on = self.connectors_on().filter_map(|(package, connector)| turned_on(package, &connector)).collect();
         std::mem::replace(&mut self.on, on)
     }
@@ -1718,6 +1725,31 @@ impl ExtensionsHost {
     /// The connectors that may run, each with its package.
     fn connectors_on(&self) -> impl Iterator<Item = (&RuntimePackage, ConnectorDefinition)> {
         self.in_use().flat_map(|package| connectors_of(package).into_iter().map(move |connector| (package, connector)))
+    }
+
+    /// The services of the connectors that are on by `projection`.
+    fn services_on(&self, projection: &ExtensionRuntimeProjection) -> Vec<ConnectorService> {
+        let connecting = projection.connecting_packages();
+        let packages = connecting.filter_map(|package| {
+            self.runtime_package(&PackageKey { id: package.id.clone(), scope: package.scope.clone() })
+        });
+        let services = packages.flat_map(|package| {
+            let project = project_of(package);
+            connectors_of(package).into_iter().filter_map(move |connector| match connector.endpoint {
+                ConnectorEndpoint::Http { url: Some(url), .. } => {
+                    Some(ConnectorService { project: project.clone(), url })
+                }
+                _ => None,
+            })
+        });
+        services.collect()
+    }
+
+    /// Lets the connectors of the projects in `folders`, which the user has open, reach their services.
+    pub(super) fn show(&self, folders: BTreeSet<CanonicalDirectory>) {
+        if let Some(launcher) = &self.services.launcher {
+            launcher.show(folders);
+        }
     }
 
     /// Notes which connectors are on now that were not before, and the other way round. Of one that turned more

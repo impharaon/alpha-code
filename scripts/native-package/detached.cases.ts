@@ -392,7 +392,7 @@ onMac("each script that runs a candidate ends before it unpacks or starts one th
   const temporary = join(folder, "temporary")
   mkdirSync(temporary)
   // The one that starts the candidate's own program goes last: what the others say is not hidden by it.
-  for (const script of ["verify-t22-t25.ts", "verify-services.ts", "run-benchmarks.ts", "verify-candidate.ts"]) {
+  for (const script of ["verify-t22-t25.ts", "verify-services.ts", "verify-permissions.ts", "run-benchmarks.ts", "verify-candidate.ts"]) {
     const { status, stderr } = spawnSync(process.execPath, [join(import.meta.dir, script), "--bundle", bundle], { encoding: "utf8", env: { ...process.env, TMPDIR: temporary } })
     expect(status, `${script}: ${stderr}`).not.toBe(0)
     expect(stderr, script).toContain("mac-arm64.zip is not the file the manifest names")

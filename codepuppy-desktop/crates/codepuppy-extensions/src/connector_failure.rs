@@ -100,6 +100,19 @@ impl ConnectorFailure {
         Some(if nothing_serves { Self::NothingServes } else { failure })
     }
 
+    /// What the user mends first when the engine names `said` and the application the connector works in is not as it
+    /// needs it: one that did not come as far as that application has a reason of its own, and all else may come of it.
+    pub fn first_of(said: Option<Self>, of_the_application: Option<Self>) -> Option<Self> {
+        let may_come_of_it = match said {
+            None => true,
+            Some(said) => matches!(
+                said,
+                Self::NothingServes | Self::NotStarted | Self::StartTimeout | Self::Protocol | Self::Broken
+            ),
+        };
+        of_the_application.filter(|_| may_come_of_it).or(said)
+    }
+
     pub fn of_code(code: &str) -> Option<Self> {
         CODES.iter().find(|(own, _)| *own == code).map(|(_, failure)| *failure)
     }
@@ -132,6 +145,22 @@ mod tests {
             ["", "refused", "[codepuppy:something] refused", "[codepuppy:tcp refused", "said [codepuppy:tcp] refused"]
         {
             assert_eq!(ConnectorFailure::in_words(words), None, "{words}");
+        }
+    }
+
+    #[test]
+    fn what_a_connector_did_not_even_start_for_is_mended_before_its_application() {
+        use ConnectorFailure as F;
+        for (said, first) in [
+            (None, F::AppClosed),
+            (Some(F::NotStarted), F::AppClosed),
+            (Some(F::NothingServes), F::AppClosed),
+            (Some(F::ProgramMissing), F::ProgramMissing),
+            (Some(F::NotDownloaded), F::NotDownloaded),
+            (Some(F::Net(NetLayer::Dns)), F::Net(NetLayer::Dns)),
+        ] {
+            assert_eq!(F::first_of(said, Some(F::AppClosed)), Some(first), "{said:?}");
+            assert_eq!(F::first_of(said, None), said);
         }
     }
 

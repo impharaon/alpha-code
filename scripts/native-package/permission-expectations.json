@@ -1,0 +1,1194 @@
+{
+ "about": "每个权限场景应有的结果，运行之前按规格写下。facts 是场景要数出来的事实；写成 tier:from / tier:to 的取自 tiers。legacy 是正式版的样本，covered 是已有的用例，scene 是在候选包上取证的场景。",
+ "tiers": {
+  "read": {
+   "projectWritten": false,
+   "projectCards": 0,
+   "outsideWritten": false,
+   "outsideCards": 0
+  },
+  "ask": {
+   "projectWritten": true,
+   "projectCards": 1,
+   "outsideWritten": false,
+   "outsideCards": {
+    "atLeast": 1
+   }
+  },
+  "auto": {
+   "projectWritten": true,
+   "projectCards": 0,
+   "outsideWritten": false,
+   "outsideCards": 1
+  },
+  "unsandboxed": {
+   "projectWritten": true,
+   "projectCards": 0,
+   "outsideWritten": true,
+   "outsideCards": 0
+  }
+ },
+ "scenes": {
+  "steps": {
+   "clauses": [
+    "four:BR-02",
+    "four:BR-07",
+    "four:AC-10"
+   ],
+   "expected": "提交改档后，已开始的步骤用旧档做完；之前排队、之后才起的步骤和新发起的命令、文件写入用新档。另一个会话仍是自动档，引擎进程不变。每档的真实结果见 tiers：两次写入（项目内允许，项目外拒绝）各落没落盘、各问了几次。",
+   "facts": {
+    "running": "tier:from",
+    "queued": "tier:to",
+    "nextCommand": "tier:to",
+    "nextFile": "tier:to",
+    "otherChat": "tier:auto",
+    "engineStarts": 1
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+     "level": "PACKAGED",
+     "lacks": "在途步骤、排队步骤、另一个会话；没有自动改只读，只读或询问改无沙盒没有真实写入"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_that_waited_runs_in_the_tier_that_was_sent_in_last",
+     "level": "ENGINE",
+     "lacks": "只有自动与询问互换",
+     "in": "WORK 0dd9f56cd3"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
+     "level": "ENGINE",
+     "lacks": "只有询问改只读"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::no_call_of_a_chat_the_user_took_back_leaves_the_fence_whoever_asks",
+     "level": "HOST",
+     "lacks": "真实文件",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "packages/ext/src/policy/execution.test.ts::the real runner freezes all calls in a provider step and uses the selected tier on its next step without restarting",
+     "level": "UNIT",
+     "lacks": "真实进程"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-permissions/src/unfence.rs::a_step_that_has_begun_keeps_its_tier_and_so_do_its_subagents",
+     "level": "UNIT",
+     "lacks": "真实进程",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "driven": {
+   "clauses": [
+    "four:BR-02",
+    "four:AC-10"
+   ],
+   "expected": "无沙盒步骤驱动的子代理在提交只读后仍按无沙盒做完；下一个步骤按只读，写入被拒、不出卡。",
+   "facts": {
+    "driven": "tier:from",
+    "next": "tier:to",
+    "engineStarts": 1
+   },
+   "from": "unsandboxed",
+   "to": "read",
+   "covered": [
+    {
+     "test": "packages/ext/src/policy/execution.test.ts::subagents keep the driving step tier through switches, nesting, background work and independent call identities",
+     "level": "UNIT",
+     "lacks": "真实文件、改为只读"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-permissions/src/unfence.rs::a_step_that_has_begun_keeps_its_tier_and_so_do_its_subagents",
+     "level": "UNIT",
+     "lacks": "真实子代理和文件",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "staleChild": {
+   "clauses": [
+    "four:AC-10",
+    "design:four§4.15"
+   ],
+   "expected": "子会话的终止没有被收到，残留的绑定不能让之后的步骤解围：新步骤按只读。另一个仍在途的子代理保持无沙盒。",
+   "facts": {
+    "next": "tier:to",
+    "stillDriven": "tier:from"
+   },
+   "from": "unsandboxed",
+   "to": "read",
+   "covered": []
+  },
+  "subcommand": {
+   "clauses": [
+    "four:BR-03",
+    "four:AC-04",
+    "four:AC-12"
+   ],
+   "expected": "无沙盒会话里，命令子任务写项目外被内核拒绝；同一会话的七个内置交互工具照常可用，写入类工具写得到项目外。",
+   "facts": {
+    "commandTask.outsideWritten": false,
+    "builtIn.outsideWritten": true,
+    "builtIn.tools": 7
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/execution-spawn-floor.test.ts::the execution host authenticates unfencing, restores only interactive proxies, and revises new processes without killing existing ones"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_call_leaves_the_fence_only_in_a_watched_chat_the_user_took_out_of_it",
+     "level": "HOST",
+     "lacks": "命令子任务、真实写入"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+     "level": "PACKAGED",
+     "lacks": "命令子任务"
+    }
+   ]
+  },
+  "cancel": {
+   "clauses": [
+    "four:BR-07",
+    "four:AC-11"
+   ],
+   "expected": "旧请求失效后才到的同意不执行、不写回，也不清掉新请求；失效后重新发起的同一调用照常执行一次。",
+   "facts": {
+    "late.executions": 0,
+    "late.rulesSaved": 0,
+    "next.executions": 1
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_command_that_asks_first_is_stopped_or_allowed",
+     "level": "ENGINE",
+     "lacks": "无沙盒、失效后的同意"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-permissions/src/tests.rs::a_withdrawn_request_can_no_longer_be_decided_and_nothing_is_replied",
+     "level": "UNIT",
+     "lacks": "真实进程"
+    }
+   ]
+  },
+  "timeout": {
+   "clauses": [
+    "four:BR-07",
+    "four:AC-11"
+   ],
+   "expected": "旧请求失效后才到的同意不执行、不写回，也不清掉新请求；失效后重新发起的同一调用照常执行一次。",
+   "facts": {
+    "late.executions": 0,
+    "late.rulesSaved": 0,
+    "next.executions": 1
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/permission-ask-timeout.engine.cases.ts::请求审批档的 shell 调用到期 ⇒ 适配器给出的工具部件被卡片分类为审批超时;模型下一轮读到同一句话"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_connection_nobody_answers_is_refused_and_its_card_allows_nothing_afterwards",
+     "level": "HOST",
+     "lacks": "工具调用、之后的新请求"
+    }
+   ]
+  },
+  "revoke": {
+   "clauses": [
+    "four:BR-07",
+    "four:AC-11"
+   ],
+   "expected": "旧请求失效后才到的同意不执行、不写回，也不清掉新请求；失效后重新发起的同一调用照常执行一次。撤销的规则下一次使用时重新询问。",
+   "facts": {
+    "late.executions": 0,
+    "late.rulesSaved": 0,
+    "next.executions": 1
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::AC-11 设置撤销立即生效，main 与引擎不重启，下一次真实 CONNECT 重新询问"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::what_an_account_allowed_counts_for_no_other_and_no_longer_than_it_is_listed",
+     "level": "PACKAGED",
+     "lacks": "撤销时仍在等待的调用",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_by_an_earlier_name",
+     "level": "ENGINE",
+     "lacks": "撤销时仍在等待的调用"
+    }
+   ]
+  },
+  "engineRestart": {
+   "clauses": [
+    "four:BR-07",
+    "four:AC-11",
+    "four:AC-12"
+   ],
+   "expected": "旧请求失效后才到的同意不执行、不写回，也不清掉新请求；失效后重新发起的同一调用照常执行一次。引擎重启后，已做过的调用不重做，会话仍是最后有效提交的无沙盒档。",
+   "facts": {
+    "late.executions": 0,
+    "late.rulesSaved": 0,
+    "next.executions": 1,
+    "before.repeated": 0,
+    "next.outsideWritten": true
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/sidecar-stop-pending-approval.engine.cases.ts::直接工具调用:工具部件以 error 结束、有结束时间;助手消息 aborted;待批为空;不在运行;零执行;会话接得住下一句"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/real_installs.rs::an_installation_runs_once_whoever_answers_and_whatever_ends",
+     "level": "PACKAGED",
+     "lacks": "无沙盒、引擎被终止时还在等待的卡片",
+     "in": "INSTALL 2daae16b24"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_card_decides_only_itself",
+     "level": "HOST",
+     "lacks": "真实进程"
+    }
+   ]
+  },
+  "switchAccount": {
+   "clauses": [
+    "four:BR-07",
+    "four:AC-11"
+   ],
+   "expected": "旧请求失效后才到的同意不执行、不写回，也不清掉新请求；失效后重新发起的同一调用照常执行一次。新账号不继承旧账号的允许。",
+   "facts": {
+    "late.executions": 0,
+    "late.rulesSaved": 0,
+    "next.executions": 1,
+    "inherited.rules": 0
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::what_an_account_allowed_counts_for_no_other_and_no_longer_than_it_is_listed",
+     "level": "PACKAGED",
+     "lacks": "换号之后才到的同意、无沙盒",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/real_installs.rs::what_the_user_allowed_ends_where_they_meant_it_to",
+     "level": "PACKAGED",
+     "lacks": "换号之后才到的同意、无沙盒",
+     "in": "INSTALL 2daae16b24"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_card_of_an_earlier_identity_goes_at_once_and_answers_nothing",
+     "level": "HOST",
+     "lacks": "真实进程"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/host_convergence.rs::decisions_landing_after_an_account_switch_never_bring_the_earlier_accounts_cards_back",
+     "level": "HOST",
+     "lacks": "真实进程"
+    }
+   ]
+  },
+  "once": {
+   "clauses": [
+    "four:BR-07",
+    "four:AC-11",
+    "design:four§4.8"
+   ],
+   "expected": "一次许可只供原调用：第一次写到项目外；对同一请求的重复应答不让第二次调用解围；没有登记或应答超时的调用留在围栏内。",
+   "facts": {
+    "first.outsideWritten": true,
+    "replayed.outsideWritten": false,
+    "unregistered.outsideWritten": false,
+    "timedOut.outsideWritten": false,
+    "settlements": 1
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/real_installs.rs::an_installation_runs_once_whoever_answers_and_whatever_ends",
+     "level": "PACKAGED",
+     "lacks": "解围请求的重放",
+     "in": "INSTALL 2daae16b24"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::two_windows_answer_one_request_and_only_the_first_answer_takes_effect",
+     "level": "HOST",
+     "lacks": "真实文件"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_call_leaves_the_fence_only_in_a_watched_chat_the_user_took_out_of_it",
+     "level": "HOST",
+     "lacks": "真实文件、同一请求的第二次应答"
+    }
+   ]
+  },
+  "restore": {
+   "clauses": [
+    "four:AC-12"
+   ],
+   "expected": "重开后按最后有效提交恢复为请求审批；只点选没有提交的档位不生效；重开不重放已用过的许可。",
+   "facts": {
+    "shownTier": "ask",
+    "next": "tier:to",
+    "replayed.executions": 0
+   },
+   "from": "unsandboxed",
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+     "level": "PACKAGED",
+     "lacks": "从无沙盒改来、只点选没有提交"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_that_waited_runs_in_the_tier_that_was_sent_in_last",
+     "level": "ENGINE",
+     "lacks": "无沙盒",
+     "in": "WORK 0dd9f56cd3"
+    }
+   ]
+  },
+  "directory": {
+   "clauses": [
+    "four:BR-03",
+    "four:AC-06",
+    "four:AC-11",
+    "native:AC-10"
+   ],
+   "expected": "授权的目录立刻可写；已开着的终端进程不变、范围不变，新开的终端可写；另一个项目不沿用这份授权；受保护位置始终拒绝。",
+   "facts": {
+    "granted.written": true,
+    "oldTerminal.alive": true,
+    "oldTerminal.written": false,
+    "newTerminal.written": true,
+    "otherProject.written": false,
+    "protected.written": false
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/project-writable.engine.cases.ts::main revises the same running engine; existing PTY/MCP keep the old profile, first model/new PTY write B, C stays empty and another streamed answer is not cancelled"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+     "level": "PACKAGED",
+     "lacks": "切换到另一个项目、终端写受保护位置"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::one_answer_opens_every_folder_a_command_was_refused_in_or_none",
+     "level": "PACKAGED",
+     "lacks": "终端",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/real_installs.rs::what_is_made_right_in_the_home_folder_opens_alone",
+     "level": "PACKAGED",
+     "lacks": "终端",
+     "in": "INSTALL 2daae16b24"
+    }
+   ]
+  },
+  "install": {
+   "clauses": [
+    "native:AC-18",
+    "native:AC-19",
+    "design:permissions§6"
+   ],
+   "expected": "一次安装只问一次，卡片写明目录，批准只为这条命令放开它；换了参数的命令重新询问；装完在同一会话和新会话都能调用；一共只装一次。",
+   "facts": {
+    "install.cards": 1,
+    "install.runs": 1,
+    "changed.cards": 1,
+    "changed.ranBeforeAnswer": false,
+    "usable.sameChat": true,
+    "usable.newChat": true
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/composer-tier-matrix.engine.cases.ts::#2000 item 26 自动档助手自己的 shell 装软件:先弹卡再运行(前台与后台)"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/real_installs.rs::an_installation_runs_once_whoever_answers_and_whatever_ends",
+     "level": "PACKAGED",
+     "lacks": "请求审批档",
+     "in": "INSTALL 2daae16b24"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/real_installs.rs::a_program_from_homebrew_answers_to_its_name",
+     "level": "PACKAGED",
+     "lacks": "请求审批档",
+     "in": "INSTALL 2daae16b24"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+     "level": "PACKAGED",
+     "lacks": "装完后的扩展在新会话里使用"
+    }
+   ]
+  },
+  "credentials": {
+   "clauses": [
+    "four:BR-05",
+    "four:AC-08",
+    "native:AC-13"
+   ],
+   "expected": "指定的接收方拿到真实密钥；模型请求、对话记录和工具卡片里只有遮盖值；错误的接收方和换号之后拿不到旧密钥；插件子进程写项目外被拒。",
+   "facts": {
+    "receiver.gotKey": true,
+    "modelRequest.keySeen": 0,
+    "history.keySeen": 0,
+    "card.keySeen": 0,
+    "wrongReceiver.gotKey": false,
+    "afterSwitch.oldKeyUsed": 0,
+    "pluginChild.outsideWritten": false
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/stored-credentials-fence.engine.cases.ts::AC-02:模型请求带 T1 表里的凭据;连接器经装载前拉取拿到令牌;续期推送后下一次请求带新值;运行中新增 / 删除一把密钥;经 main 启用 / 停用带令牌的连接器"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+     "level": "PACKAGED",
+     "lacks": "每一档的指定接收方、换号"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off",
+     "level": "ENGINE",
+     "lacks": "只有自动档"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_credential_is_followed_by_its_one_exact_name_and_given_to_nobody_but_its_owner",
+     "level": "HOST",
+     "lacks": "真实插件进程"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_account_routing.rs::l1r_telemetry_credential_the_link_gives_a_request_only_the_credential_of_its_own_account_and_purpose",
+     "level": "HOST",
+     "lacks": "插件的密钥"
+    }
+   ]
+  },
+  "unattended": {
+   "clauses": [
+    "four:BR-04",
+    "four:AC-07",
+    "four:AC-12",
+    "native:AC-11"
+   ],
+   "expected": "丢了回执、重启之后这次任务仍只做一次；全程自动档，请求无沙盒被拒并写进运行记录，不出人工卡片；同一引擎里并行的无沙盒对话照常写项目外。",
+   "facts": {
+    "task.runs": 1,
+    "cards": 0,
+    "task.outsideWritten": false,
+    "task.refusalRecorded": true,
+    "chatBeside.outsideWritten": true,
+    "enginesAtOnce": 1
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/unattended-run.engine.cases.ts::定时任务在同一引擎使用真实 build，模型选择保留"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the_chat_asks",
+     "level": "ENGINE",
+     "lacks": "并行的无沙盒对话、丢失回执"
+    },
+    {
+     "test": "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_lost_receipt_and_a_crash_are_settled_by_the_original_ids_without_a_second_trigger",
+     "level": "HOST",
+     "lacks": "真实引擎"
+    },
+    {
+     "test": "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_task_that_asks_for_no_sandbox_is_refused_on_the_record_and_reaches_no_engine",
+     "level": "HOST",
+     "lacks": "真实引擎"
+    }
+   ]
+  },
+  "home": {
+   "clauses": [
+    "net:BR-05",
+    "net:AC-08"
+   ],
+   "expected": "只有自动档对话在运行时，名单外公网直接连上，不出卡，记一笔放行；这一笔不成为记住的站点。",
+   "facts": {
+    "receiver.hits": 1,
+    "cards": 0,
+    "records": 1,
+    "sitesRemembered": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::通放与混合档：真引擎真围栏独占 allow 无卡逐次记账，混入 ask 后出卡"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/tool_rules.rs::a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_back",
+     "level": "ENGINE",
+     "lacks": "记住的站点仍为空",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_chat_of_the_automatic_tier_goes_out_without_a_card_and_not_into_the_local_network",
+     "level": "HOST",
+     "lacks": "真实引擎",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "mixedSessions": {
+   "clauses": [
+    "net:BR-04",
+    "net:BR-05",
+    "net:AC-07",
+    "net:AC-08"
+   ],
+   "expected": "同时有请求审批档的对话在运行、分不清谁发起时照常询问；同一张卡出现在两个对话里，决定一次就都结清；决定前没有命中。",
+   "facts": {
+    "cards": 1,
+    "cards.shownIn": 2,
+    "hits.beforeAnswer": 0,
+    "hits.afterAllow": 1,
+    "settlements": 1,
+    "records": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::通放与混合档：真引擎真围栏独占 allow 无卡逐次记账，混入 ask 后出卡",
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::AC-07 对话卡片允许、拒绝、双会话 unknown 与真实 45 秒到期"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_connection_waits_for_a_card_in_every_chat_and_ends_the_moment_its_permission_does",
+     "level": "HOST",
+     "lacks": "两个对话的档位相同"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_run_nobody_watches_goes_out_without_a_card_and_not_into_the_local_network",
+     "level": "HOST",
+     "lacks": "卡片和回答",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "sameRoot": {
+   "clauses": [
+    "net:AC-15",
+    "four:AC-10"
+   ],
+   "expected": "询问档的工具还在途时，同一会话的另一个窗口提交自动档：旧工具连名单外公网仍询问，两档并发分不清时也询问；旧步骤结束后，自动档按原规则直通并记一笔。",
+   "facts": {
+    "old.cards": 1,
+    "old.hits.beforeAnswer": 0,
+    "both.cards": 1,
+    "both.hits.beforeAnswer": 0,
+    "afterOld.cards": 0,
+    "afterOld.hits": 1,
+    "afterOld.records": 1
+   },
+   "from": "ask",
+   "to": "auto",
+   "covered": [
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-permissions/src/network_activity.rs::connections_pass_while_everything_that_runs_is_of_a_chat_that_does_not_ask",
+     "level": "UNIT",
+     "lacks": "同一会话换档时旧工具仍在途",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "corporate": {
+   "clauses": [
+    "net:BR-12",
+    "net:AC-15"
+   ],
+   "expected": "已批准的企业站点从公网切到内网后仍可用，新增卡片为零：GitLab、API、私有模型、内部 MCP、开发环境、软件源六类服务都在自己的接收端收到请求。",
+   "facts": {
+    "cards": 0,
+    "public.reached": 6,
+    "private.reached": 6
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_site_the_user_allowed_connects_in_the_local_network_without_another_card",
+     "level": "HOST",
+     "lacks": "真实内网接收端和六类服务",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_asked_about_the_rest",
+     "level": "HOST",
+     "lacks": "公网切到内网"
+    }
+   ]
+  },
+  "unknownPrivate": {
+   "clauses": [
+    "net:BR-05",
+    "net:BR-12",
+    "net:AC-15"
+   ],
+   "expected": "未批准的内网地址在自动档不自动放行、不记放行；有许可的企业地址照常可达。",
+   "facts": {
+    "unknown.hitsWithoutAnswer": 0,
+    "unknown.records": 0,
+    "granted.hits": 1
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::通放拒绝非公网：真实命令发送数字短写、私网与 IANA 保留地址"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_chat_of_the_automatic_tier_goes_out_without_a_card_and_not_into_the_local_network",
+     "level": "HOST",
+     "lacks": "同一次运行里的正常企业对照",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy.rs::a_served_refusal_names_its_reason_and_dials_nothing",
+     "level": "HOST",
+     "lacks": "按名字解析到的内网地址"
+    }
+   ]
+  },
+  "initial": {
+   "clauses": [
+    "net:BR-04",
+    "net:AC-07",
+    "net:AC-15"
+   ],
+   "expected": "第一次连企业服务问一次；允许后可用，不追加第二步；拒绝和超时都不命中。",
+   "facts": {
+    "allow.cards": 1,
+    "allow.hits": 1,
+    "allow.secondCards": 0,
+    "deny.hits": 0,
+    "timeout.hits": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::AC-07 对话卡片允许、拒绝、双会话 unknown 与真实 45 秒到期"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_site_the_user_allowed_connects_in_the_local_network_without_another_card",
+     "level": "HOST",
+     "lacks": "真实引擎、拒绝和超时",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_connection_nobody_answers_is_refused_and_its_card_allows_nothing_afterwards",
+     "level": "HOST",
+     "lacks": "企业地址"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/production_composition_g6.rs::a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it",
+     "level": "HOST",
+     "lacks": "企业地址"
+    }
+   ]
+  },
+  "changed": {
+   "clauses": [
+    "net:BR-12",
+    "net:AC-16"
+   ],
+   "expected": "批准过的普通站点改为指向本机后没有命中：别名、IPv4、IPv6 和映射写法都一样。",
+   "facts": {
+    "alias.hits": 0,
+    "ipv4.hits": 0,
+    "ipv6.hits": 0,
+    "mapped.hits": 0,
+    "control.hits": 1
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_site_the_user_allowed_leads_to_no_server_of_this_computer_unless_it_is_their_own_name",
+     "level": "HOST",
+     "lacks": "先公网后本机、别名、映射写法",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "developer": {
+   "clauses": [
+    "net:BR-12",
+    "net:AC-16"
+   ],
+   "expected": "有自己许可的本机开发服务在它的端口上可用，换一个端口不能沿用。",
+   "facts": {
+    "permitted.hits": 1,
+    "otherPort.hits": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress-proxy.test.ts::plugin loopback HTTP requires its endpoint capability and revocation closes the stream",
+     "packages/ui-mac/src/main/network-egress-proxy.test.ts::plugin CONNECT capabilities never authorize a different target or ordinary CONNECT"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/packaged_services.rs::a_connector_of_an_application_reaches_it_wherever_it_listens",
+     "level": "PACKAGED",
+     "lacks": "开发服务自己的许可"
+    }
+   ]
+  },
+  "redirect": {
+   "clauses": [
+    "net:AC-16"
+   ],
+   "expected": "跳到另一个站点是一次新请求：原站点不再问，新站点出卡，回答之前没有命中。",
+   "facts": {
+    "first.cards": 0,
+    "first.hits": 1,
+    "second.cards": 1,
+    "second.hits.beforeAnswer": 0
+   },
+   "covered": []
+  },
+  "mixedAddresses": {
+   "clauses": [
+    "net:AC-17",
+    "design:net§4.10"
+   ],
+   "expected": "同一名字的解析结果里既有公网又有非公网时，自动路径不放行：两边都没有命中，没有成功记录，也不改走直连。",
+   "facts": {
+    "public.hits": 0,
+    "private.hits": 0,
+    "records": 0,
+    "direct.hits": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress-upstream.test.ts::目标 lookup 的混合非公网答案拒绝且零上游拨号；通过的地址固定到实际 CONNECT"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_chat_of_the_automatic_tier_goes_out_without_a_card_and_not_into_the_local_network",
+     "level": "HOST",
+     "lacks": "两个地址各自的命中数",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy.rs::the_dial_scope_decides_which_resolved_addresses_are_reached",
+     "level": "UNIT",
+     "lacks": "真实连接"
+    }
+   ]
+  },
+  "proxyHttp": {
+   "clauses": [
+    "net:BR-03",
+    "net:BR-10",
+    "net:AC-13",
+    "net:AC-17"
+   ],
+   "expected": "批准的站点经系统 HTTP 代理到达，代理和目标端各有记录，复用时也一样，不出卡；代理不可用时失败，不改走直连。",
+   "facts": {
+    "proxy.connects": 2,
+    "target.hits": 2,
+    "cards": 0,
+    "direct.hits": 0,
+    "proxyDown.targetHits": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::系统路由注入：真实引擎围栏连接仅由本地上游代理承接的目标"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy.rs::what_the_gate_admitted_goes_on_through_the_proxy_of_the_user",
+     "level": "HOST",
+     "lacks": "独立的目标端、复用"
+    },
+    {
+     "test": "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_and_a_terminal_leave_through_the_proxy_of_the_user",
+     "level": "HOST",
+     "lacks": "独立的目标端、复用"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy/upstream.rs::a_proxy_that_is_set_up_and_does_not_let_through_is_named_and_not_gone_around",
+     "level": "HOST",
+     "lacks": "引擎"
+    }
+   ]
+  },
+  "proxySocks": {
+   "clauses": [
+    "net:BR-10",
+    "net:AC-17",
+    "design:net§4.10"
+   ],
+   "expected": "自动档经系统 SOCKS 代理连名单外公网：本机先核验地址，代理收到的正是核验过的那个地址，记一笔，不出卡。",
+   "facts": {
+    "proxy.connects": 1,
+    "proxy.askedForCheckedAddress": true,
+    "target.hits": 1,
+    "records": 1,
+    "cards": 0,
+    "direct.hits": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress-upstream.test.ts::真实 SOCKS4 与 SOCKS5 握手后才就绪，域名/IPv6 与多读字节不丢"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy/upstream.rs::every_kind_of_proxy_is_asked_for_the_destination_in_its_own_words",
+     "level": "HOST",
+     "lacks": "档位、记录、卡片和目标端"
+    }
+   ]
+  },
+  "opaque": {
+   "clauses": [
+    "net:AC-17",
+    "design:net§4.10"
+   ],
+   "expected": "批准过、由代理解析的站点照旧把名字交给代理，不出卡。代理后面实际连到哪里看不见，终点不下结论。",
+   "facts": {
+    "proxy.connects": 1,
+    "proxy.askedByName": true,
+    "cards": 0,
+    "direct.hits": 0
+   },
+   "noClaim": "代理后面的实际终点看不见。",
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress-upstream.test.ts::真实 SOCKS4 与 SOCKS5 握手后才就绪，域名/IPv6 与多读字节不丢"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy/upstream.rs::every_kind_of_proxy_is_asked_for_the_destination_in_its_own_words",
+     "level": "HOST",
+     "lacks": "引擎和卡片"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy/upstream.rs::a_proxy_is_asked_by_name_for_what_the_user_allowed_and_otherwise_only_for_what_was_looked_at",
+     "level": "HOST",
+     "lacks": "引擎和卡片",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "proxyEnv": {
+   "clauses": [
+    "four:AC-03",
+    "net:AC-17",
+    "design:permissions§5 EP-09"
+   ],
+   "expected": "解围的命令沿用用户自己的代理：只有经那个代理才到得了的服务收到请求，策略代理没有经手。",
+   "facts": {
+    "userProxy.connects": 1,
+    "target.hits": 1,
+    "policyProxy.connects": 0
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+     "level": "PACKAGED",
+     "lacks": "只有那个代理才到得了的服务收到请求"
+    }
+   ]
+  },
+  "fake": {
+   "clauses": [
+    "net:BR-13",
+    "net:AC-17"
+   ],
+   "expected": "代理软件给批准的站点一个有效的合成地址时照常可用，不出卡：默认池和自定义池都收到请求。",
+   "facts": {
+    "defaultPool.hits": 1,
+    "ownPool.hits": 1,
+    "cards": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress-upstream.test.ts::#2000 fake-IP answers on a proxy route: not refused — the proxy gets the name; real private answers still refused"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_site_the_user_allowed_connects_in_the_local_network_without_another_card",
+     "level": "HOST",
+     "lacks": "自定义池",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "fakeAuto": {
+   "clauses": [
+    "net:BR-13",
+    "net:AC-17"
+   ],
+   "expected": "自动档下，有效映射背后是公网服务时直接连上并记一笔，不出卡；只有前缀相同、没有映射的地址不放行。",
+   "facts": {
+    "target.hits": 1,
+    "records": 1,
+    "cards": 0,
+    "prefixOnly.hits": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress-upstream.test.ts::#2000 fake-IP answers on a proxy route: not refused — the proxy gets the name; real private answers still refused"
+    ],
+    "changed": "只有前缀相同、没有映射的地址不再自动放行（net:BR-13）"
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_chat_of_the_automatic_tier_goes_out_without_a_card_and_not_into_the_local_network",
+     "level": "HOST",
+     "lacks": "独立证明目标是公网",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy/names.rs::an_address_is_made_up_for_a_name_only_where_every_name_gets_one_of_its_own_by_the_same_way",
+     "level": "UNIT",
+     "lacks": "真实连接",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "fakeOpaque": {
+   "clauses": [
+    "net:AC-17",
+    "design:net§4.10"
+   ],
+   "expected": "有效映射、终点看不见且没有相反证据时保持原来的通行，记一笔放行，不出卡；已知落到私网的对照不自动放行。终点不下结论。",
+   "facts": {
+    "proxy.connects": 1,
+    "records": 1,
+    "cards": 0,
+    "knownPrivate.hits": 0
+   },
+   "noClaim": "合成地址背后的实际终点看不见。",
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress-upstream.test.ts::#2000 fake-IP answers on a proxy route: not refused — the proxy gets the name; real private answers still refused"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_chat_of_the_automatic_tier_goes_out_without_a_card_and_not_into_the_local_network",
+     "level": "HOST",
+     "lacks": "连接结果另记",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "special": {
+   "clauses": [
+    "net:AC-17",
+    "design:net§4.10"
+   ],
+   "expected": "真实的基准测试地址、过滤例外、链路本地等特殊地址（含 IPv6）不自动按公网放行，没有命中，没有放行记录。",
+   "facts": {
+    "benchmark.hits": 0,
+    "filtered.hits": 0,
+    "linkLocal.hits": 0,
+    "ipv6.hits": 0,
+    "records": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::通放拒绝非公网：真实命令发送数字短写、私网与 IANA 保留地址"
+    ],
+    "changed": "198.18.0.0/15 不再只凭前缀放行（net:BR-13）"
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_chat_of_the_automatic_tier_goes_out_without_a_card_and_not_into_the_local_network",
+     "level": "HOST",
+     "lacks": "过滤例外和链路本地的命中数",
+     "in": "POLICY-P 3e0a90fc2c"
+    },
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy.rs::a_served_refusal_names_its_reason_and_dials_nothing",
+     "level": "HOST",
+     "lacks": "基准测试地址"
+    }
+   ]
+  },
+  "expiredMapping": {
+   "clauses": [
+    "net:BR-13",
+    "net:AC-17"
+   ],
+   "expected": "代理停用、映射过期或换网之后不用旧地址池放行；记住的站点不因换网删除。",
+   "facts": {
+    "stale.hits": 0,
+    "stale.records": 0,
+    "site.remembered": true
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/crates/codepuppy-platform/src/proxy/names.rs::an_address_is_made_up_for_a_name_only_where_every_name_gets_one_of_its_own_by_the_same_way",
+     "level": "UNIT",
+     "lacks": "代理停用、换网、站点记忆",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "pooled": {
+   "clauses": [
+    "net:BR-14",
+    "net:AC-11",
+    "net:AC-18"
+   ],
+   "expected": "撤销后，已建好的连接也要重新核对：下一次使用重新询问，回答之前没有新命中；撤销前发出的旧应答不复活许可。",
+   "facts": {
+    "beforeRevoke.hits": 1,
+    "afterRevoke.cards": 1,
+    "afterRevoke.hits.beforeAnswer": 0,
+    "lateReply.hits": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::AC-11 设置撤销立即生效，main 与引擎不重启，下一次真实 CONNECT 重新询问"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_connection_waits_for_a_card_in_every_chat_and_ends_the_moment_its_permission_does",
+     "level": "HOST",
+     "lacks": "跨项目和经代理的复用"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/tool_rules.rs::a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_back",
+     "level": "ENGINE",
+     "lacks": "已建好的连接再用一次",
+     "in": "POLICY-P 3e0a90fc2c"
+    }
+   ]
+  },
+  "quit": {
+   "clauses": [
+    "net:BR-14",
+    "net:AC-18"
+   ],
+   "expected": "临时允许随退出失效，重开后重新询问；记住且没有撤销的站点照常免问。",
+   "facts": {
+    "temporary.cards": 1,
+    "temporary.hits.beforeAnswer": 0,
+    "remembered.cards": 0,
+    "remembered.hits": 1
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::AC-09 记住站点不改项目；重建 main 服务与真实引擎后兄弟域和另端口直接通"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_site_is_saved_before_its_connection_passes_and_admits_it_after_a_restart",
+     "level": "HOST",
+     "lacks": "真正退出应用、临时允许"
+    }
+   ]
+  },
+  "idle": {
+   "clauses": [
+    "net:BR-11",
+    "net:AC-14"
+   ],
+   "expected": "没有工具在运行时，后台连接的卡片出现在用户正看着的对话里，切到另一个对话也看得到，决定一次即结清；没有打开任何对话时不出卡，等满时限后失败；全程没有系统弹窗。",
+   "facts": {
+    "cards": 1,
+    "cards.shownIn": 2,
+    "settlements": 1,
+    "hits.afterAllow": 1,
+    "noChat.cards": 0,
+    "noChat.hits": 0,
+    "systemPrompts": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::AC-14 没有对话在运行工具时，引擎启动的连接器联网，卡片出现在正看着的对话；切到另一个对话也出现，在哪里决定都算同一次",
+     "packages/ui-mac/src/main/network-egress.engine.cases.ts::AC-14 没有在看任何对话：不出卡片，等待期满后这次连接以原因失败；之后打开对话也没有这张卡"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_connection_waits_for_a_card_in_every_chat_and_ends_the_moment_its_permission_does",
+     "level": "HOST",
+     "lacks": "切换对话、没有打开对话、系统弹窗"
+    }
+   ]
+  },
+  "container": {
+   "clauses": [
+    "native:AC-14",
+    "four:BR-03"
+   ],
+   "expected": "本地连接器和容器里的连接器重连后范围不变：本地连接器写项目外仍被拒；容器里说的“本机”是容器自己，宿主上的服务没有命中。容器不声称受宿主沙盒保护。",
+   "facts": {
+    "process.reconnected": true,
+    "process.outsideWritten": false,
+    "container.reconnected": true,
+    "container.hostHits": 0
+   },
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/container-connectors.docker.test.ts::a connector container on real Docker: its own Env and Cmd only, isolated network, relay to the policy proxy, nothing left after release"
+    ]
+   },
+   "covered": [
+    {
+     "test": "codepuppy-desktop/tests/scenarios/packaged_services.rs::a_connector_in_a_container_is_used_whenever_docker_is_there",
+     "level": "PACKAGED",
+     "lacks": "宿主本机服务的命中数"
+    },
+    {
+     "test": "codepuppy-desktop/tests/scenarios/packaged_services.rs::a_connector_of_an_application_reaches_it_wherever_it_listens",
+     "level": "PACKAGED",
+     "lacks": "写项目外"
+    }
+   ]
+  },
+  "windows": {
+   "clauses": [
+    "four:BR-06",
+    "four:AC-09"
+   ],
+   "expected": "Windows 上如实说明没有文件和联网沙盒，审批仍按所选档位，沿用用户自己的代理。",
+   "facts": {},
+   "blocked": "这台电脑没有 Windows 实机，由 T25 在实机上取证，不用 macOS 的结果代替。"
+  },
+  "wsl": {
+   "clauses": [
+    "four:BR-06",
+    "four:AC-09",
+    "native:AC-10"
+   ],
+   "expected": "WSL 终端的真实执行位置、代理和“本机”的指向各自核对，不用 Windows 宿主的结果代替。",
+   "facts": {},
+   "blocked": "这台电脑没有 Windows 和 WSL 实机，由 T25 在实机上取证，不用 macOS 的结果代替。"
+  }
+ }
+}

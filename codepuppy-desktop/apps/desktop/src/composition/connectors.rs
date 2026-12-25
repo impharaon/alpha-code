@@ -316,9 +316,9 @@ impl EngineConnectors {
     }
 
     /// What is missing of the application on this computer that the connector of `launch` works in.
-    fn missed_app(&self, generation: EngineGeneration, launch: &ConnectorLaunch) -> Option<&'static str> {
+    fn missed_app(&self, generation: EngineGeneration, launch: &ConnectorLaunch) -> Option<ConnectorFailure> {
         let app = NeededApp::of(&launch.entry()?.entry)?;
-        self.engine.app_state_in(generation, &app)?.fault()
+        self.engine.app_state_in(generation, &app)?.fault().and_then(ConnectorFailure::of_code)
     }
 
     /// An instance does not use `switched` any more. Switches it off after the last of them, in the
@@ -844,14 +844,14 @@ impl ConnectorLauncher for EngineConnectorLauncher {
                 let switched = self.0.use_also(found, just_now);
                 if let Some(missed) = missed {
                     switched.map(|switched| self.0.switch_off(&switched, &listing));
-                    return Err(StartFailure::clean(missed));
+                    return Err(StartFailure::clean(missed.code()));
                 }
                 Ok(Arc::new(Connected { connectors: Arc::clone(&self.0), listing, switched }))
             }
             ConnectorState::NeedsAuth => Err(StartFailure::clean(CONNECTOR_NEEDS_SIGN_IN)),
             ConnectorState::Failed | ConnectorState::Pending | ConnectorState::Disabled => {
-                let said = failure.map_or("connector-not-connected", ConnectorFailure::code);
-                Err(StartFailure::clean(missed.unwrap_or(said)))
+                let first = ConnectorFailure::first_of(failure, missed);
+                Err(StartFailure::clean(first.map_or("connector-not-connected", ConnectorFailure::code)))
             }
         }
     }

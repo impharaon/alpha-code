@@ -251,7 +251,13 @@ impl Serving {
             at: Instant::now(),
         };
         let title = call.names_the_session();
+        let has_ended =
+            call.bearer.as_ref().is_some_and(|bearer| self.platform.lock().unwrap().expired.contains(bearer));
         self.calls.lock().unwrap().push(call);
+        if has_ended {
+            // As alpha-platform `packages/gateway/src/lib/api-error.ts` has it.
+            return Reply::Json(401, json!({ "error": { "message": "unauthorized", "code": "unauthorized" } }));
+        }
         let answer = if title {
             let title = says(&self.title.lock().unwrap());
             Some(Answer::Events([title].into_iter().chain(ends("stop")).collect()))

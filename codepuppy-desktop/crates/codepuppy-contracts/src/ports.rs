@@ -76,6 +76,11 @@ impl ManualClock {
         self.monotonic_nanos.fetch_add(u64::from(millis).saturating_mul(1_000_000), Ordering::SeqCst);
     }
 
+    /// Sets the clock on the wall to `wall`, as the user or a time server does. No time passes.
+    pub fn set_wall(&self, wall: UtcTimestamp) {
+        self.wall_millis.store(wall.epoch_millis(), Ordering::SeqCst);
+    }
+
     /// Takes the clock on the wall to a place that is `minutes` ahead of UTC.
     pub fn move_to_offset(&self, minutes: i32) {
         self.local_offset.store(minutes.saturating_mul(60), Ordering::SeqCst);

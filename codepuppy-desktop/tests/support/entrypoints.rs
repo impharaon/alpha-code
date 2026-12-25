@@ -252,6 +252,8 @@ pub struct PlatformState {
     pub summary: Value,
     /// The page of the ledger.
     pub ledger: Value,
+    /// What the clock of the platform shows, unless it is [`NOW`].
+    pub clock: Option<i64>,
     /// The status the account service refuses a question with, or the platform that for its models, by the line of
     /// it; 0 ends the connection of the account service.
     pub account_errors: BTreeMap<String, u16>,
@@ -452,14 +454,18 @@ pub fn subject_of(token: &str) -> String {
     token.rsplit_once("sig:").map(|(_, named)| named.split(':').next().unwrap().to_owned()).unwrap_or_default()
 }
 
-/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
+/// How long an access token is good for, in milliseconds.
+pub const TOKEN_LIFE: i64 = 86_400_000;
+
+/// An access token as the platform issues it at [`NOW`], unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
-    access_token_until(subject, purpose, serial, NOW / 1000 + 86_400)
+    access_token_of(subject, purpose, serial, NOW, (NOW + TOKEN_LIFE) / 1000)
 }
 
-fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> String {
+/// The same issued at `at`, and good until the second `end`.
+fn access_token_of(subject: &str, purpose: &str, serial: usize, at: i64, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": end,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": at / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -470,10 +476,10 @@ fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> 
 impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
-        let serial = self.issued;
-        let end = self.tokens_end.unwrap_or(NOW / 1000 + 86_400);
+        let (serial, at) = (self.issued, self.clock.unwrap_or(NOW));
+        let end = self.tokens_end.unwrap_or((at + TOKEN_LIFE) / 1000);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token_until(subject, scope.wire(), serial, end)))
+            (scope.wire().to_owned(), Value::String(access_token_of(subject, scope.wire(), serial, at, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({

@@ -22,12 +22,14 @@ mod wave2;
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 use std::time::Instant;
 
 use candidate::*;
 use codepuppy_contracts::entities::{InstallScope, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
@@ -511,6 +513,81 @@ fn a_command_that_asks_first_is_stopped_or_allowed() {
     run.ends_with("shipped");
     assert_eq!(told(&machine), [["Ship to staging"]]);
     assert!(!asks(&run.rt) && element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// A turn that waits for the user outlasts the credentials it began with, and something else the platform is asked
+/// meanwhile hangs. The model is asked again with what is good at that moment, and the answer comes.
+#[test]
+fn a_turn_that_outlasts_its_credentials_goes_on_with_good_ones() {
+    const MINUTE: i64 = 60_000;
+    let machine = machine("chat-long-turn");
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    let command = json!({ "command": "cat notes.txt", "description": "Reads the notes" });
+    machine.gateway.calls_next("call_waits", "shell", &command);
+    machine.gateway.says_next("on friday");
+    run.send("when is it?", SEND);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+    let hangs = Arc::new(StepGate::default());
+    machine.world.platform.state().account_reads = Some(Arc::clone(&hangs));
+    go(&mut run.rt, Surface::Account);
+    hangs.wait_entered(1);
+
+    // The user comes back a minute after the end of what the turn began with.
+    let (clock, platform) = (&machine.world.clock, &machine.world.platform);
+    let asked = platform.count("POST /auth/token");
+    clock.advance_millis((TOKEN_LIFE - 4 * MINUTE).try_into().unwrap());
+    platform.state().clock = Some(clock.now_utc().epoch_millis());
+    run.wait("the renewal", |_| platform.count("POST /auth/token") > asked);
+    clock.advance_millis((5 * MINUTE).try_into().unwrap());
+    go(&mut run.rt, Surface::Conversation);
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("on friday");
+    let bearers: Vec<_> = machine.gateway.turns().into_iter().map(|turn| turn.bearer.unwrap()).collect();
+    let [first, second] = bearers.as_slice() else { panic!("{} requests of the turn", bearers.len()) };
+    assert_eq!(*first, access_token("acct_a", "model.invoke", 1));
+    assert!(first != second && subject_of(second) == "acct_a", "the turn went on with what had ended");
+    hangs.open();
+    run.quits();
+}
+
+/// The computer slept past the end of the credentials in the middle of a turn, and the network is not back yet when it
+/// wakes: the renewal has to be tried again. The turn waits for it. Nothing goes out with what has ended.
+#[test]
+fn a_turn_goes_on_after_a_sleep_although_the_first_renewal_does_not_get_through() {
+    let machine = machine("chat-slept");
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    let command = json!({ "command": "cat notes.txt", "description": "Reads the notes" });
+    machine.gateway.calls_next("call_slept", "shell", &command);
+    machine.gateway.says_next("on friday");
+    run.send("when is it?", SEND);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+
+    let (clock, platform) = (&machine.world.clock, &machine.world.platform);
+    let renewals = || platform.count("POST /auth/token") - 1;
+    {
+        let mut platform = platform.state();
+        platform.next.insert("POST /auth/token".into(), [Fate::Lost].into());
+        platform.expired.insert(access_token("acct_a", "model.invoke", 1));
+        platform.clock = Some(NOW + 2 * TOKEN_LIFE);
+    }
+    clock.advance_millis((TOKEN_LIFE + 60_000).try_into().unwrap());
+    press(&mut run.rt, &card("allow-once"));
+    run.wait("the first try", |_| renewals() == 1);
+    // The command ends, and the model is to be told what it said.
+    run.wait("the command", |rt| element(rt, &card("allow-once")).is_none());
+    let until = Instant::now() + std::time::Duration::from_secs(2);
+    run.wait("what the turn does without credentials", |_| Instant::now() > until);
+    assert_eq!(machine.gateway.turns().len(), 1, "it was asked with what had ended");
+    clock.advance_millis(31_000);
+    run.ends_with("on friday");
+    let bearers: Vec<_> = machine.gateway.turns().into_iter().map(|turn| turn.bearer.unwrap()).collect();
+    let [first, second] = bearers.as_slice() else { panic!("{} requests of the turn", bearers.len()) };
+    assert!(first != second && subject_of(second) == "acct_a");
     run.quits();
 }
 

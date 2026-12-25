@@ -183,7 +183,10 @@ fn a_code_exchange_over_a_real_socket_yields_the_grant_the_domain_accepts() {
     assert_eq!(archive.expires_at, UtcTimestamp::from_epoch_millis(5_000_000), "the bundle's earliest expiry");
     assert_eq!(grant.credentials.refresh_token.expose_secret(), "refresh-secret");
     assert_eq!(grant.discovery.as_ref().unwrap().get(EndpointKey::Cloud).unwrap().as_str(), "https://cloud.example");
-    assert!(CredentialTable::from_issued(grant.credentials).is_ok(), "the account domain accepts the bundle");
+    assert!(
+        CredentialTable::from_issued(grant.credentials, UtcTimestamp::from_epoch_millis(0)).is_ok(),
+        "the account domain accepts the bundle"
+    );
 }
 
 #[test]

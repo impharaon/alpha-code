@@ -37,6 +37,8 @@ pub(super) enum LaneName {
     /// What is asked of a turn that runs: it never waits for a prompt on its way.
     Control,
     Account,
+    /// The credentials are renewed here: the turns that run need them, and a cloud that is slow holds up none.
+    Renewal,
     Cloud,
     /// Files are read and converted for the preview here, however large they are.
     Files,
@@ -62,7 +64,7 @@ pub(super) enum LaneName {
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 15 + COMMANDS + LOOK_UPS] = [
+    pub(super) const ALL: [LaneName; 16 + COMMANDS + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
@@ -73,6 +75,7 @@ impl LaneName {
         Self::Command(3),
         Self::Control,
         Self::Account,
+        Self::Renewal,
         Self::Cloud,
         Self::Files,
         Self::Folder,
@@ -129,6 +132,7 @@ impl LaneName {
             Self::Command(_) => "command-4",
             Self::Control => "control",
             Self::Account => "account",
+            Self::Renewal => "renewal",
             Self::Cloud => "cloud",
             Self::Files => "files",
             Self::Folder => "folder",
@@ -177,6 +181,8 @@ pub(super) struct Lanes {
     /// Sign-ins and sign-outs run on this lane: the key store, the browser and the token endpoint
     /// answer when they do.
     pub(super) account: HostLane,
+    /// The renewals of the credentials ahead of their end.
+    pub(super) renewal: HostLane,
     /// The restore of the pending cloud runs.
     pub(super) cloud: HostLane,
     /// Files are read and converted for the preview on this lane.
@@ -212,6 +218,7 @@ impl Lanes {
             command: LaneName::COMMANDS.map(|lane| lane.start(diagnostics, writes, waker)),
             control: LaneName::Control.start(diagnostics, writes, waker),
             account: LaneName::Account.start(diagnostics, writes, waker),
+            renewal: LaneName::Renewal.start(diagnostics, writes, waker),
             cloud: LaneName::Cloud.start(diagnostics, writes, waker),
             files: LaneName::Files.start(diagnostics, writes, waker),
             folder: LaneName::Folder.start(diagnostics, writes, waker),
@@ -304,6 +311,7 @@ impl Kernel {
             LaneName::Command(at) => &mut self.lanes.command[at as usize],
             LaneName::Control => &mut self.lanes.control,
             LaneName::Account => &mut self.lanes.account,
+            LaneName::Renewal => &mut self.lanes.renewal,
             LaneName::Cloud => &mut self.lanes.cloud,
             LaneName::Files => &mut self.lanes.files,
             LaneName::Folder => &mut self.lanes.folder,
@@ -318,7 +326,8 @@ impl Kernel {
 
     /// Whether anything of the account is on its way, or what came of it is not kept yet.
     pub(super) fn is_fetching(&self) -> bool {
-        [&self.lanes.account, &self.lanes.cloud, &self.lanes.host].into_iter().any(|lane| lane.pending() > 0)
+        let lanes = [&self.lanes.account, &self.lanes.renewal, &self.lanes.cloud, &self.lanes.host];
+        lanes.into_iter().any(|lane| lane.pending() > 0)
     }
 
     /// Whether anything is on its way that a clear waits for.

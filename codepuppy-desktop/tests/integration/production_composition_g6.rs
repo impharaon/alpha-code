@@ -2656,7 +2656,7 @@ fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
             let Some(models) = link.model_access(epoch) else { continue };
             let platform = models.platform.expect("the account of this epoch is signed in");
             assert_eq!(platform.base_url.as_str(), format!("https://platform-{}.test/v1", epoch.get()));
-            assert_eq!(*platform.credential.expose_secret(), format!("{}-model.invoke", epoch.get()));
+            assert_eq!(*platform.credential.unwrap().expose_secret(), format!("{}-model.invoke", epoch.get()));
             let [(_, key)] = models.provider_keys.as_slice() else { panic!("one provider has a key") };
             // The key n is stored after the sign-in of account n and before the next one.
             let key: u64 = key.expose_secret().parse().unwrap();

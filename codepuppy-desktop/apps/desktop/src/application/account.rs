@@ -943,6 +943,7 @@ mod tests {
 
         fn exchange(&self, _: &PkceExchange) -> Result<SignInGrant, GatewayError> {
             let name = self.next.lock().unwrap().clone();
+            let issued_at = UtcTimestamp::from_epoch_millis(0);
             let expires_at = UtcTimestamp::from_epoch_millis(i64::MAX / 2);
             let platform: BTreeMap<_, _> = PlatformPurposeScope::ROUTE_BUNDLE
                 .into_iter()
@@ -959,7 +960,7 @@ mod tests {
                     masked_phone_or_email: String::from("138****1234"),
                 },
                 edition: Some(codepuppy_account::Edition::Cn),
-                credentials: IssuedCredentials { platform, archive: None, refresh_token },
+                credentials: IssuedCredentials { issued_at, platform, archive: None, refresh_token },
                 discovery: None,
             })
         }

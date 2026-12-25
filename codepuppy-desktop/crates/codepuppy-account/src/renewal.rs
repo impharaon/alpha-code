@@ -21,6 +21,8 @@ struct Tried {
 pub(crate) struct RenewalPlan {
     /// How long they were good for as they were issued. Of stored ones nobody knows.
     lifetime_ms: Option<i64>,
+    /// They are of an earlier run, and nobody can tell how old they are.
+    is_of_unknown_age: bool,
     tried: Option<Tried>,
 }
 
@@ -31,10 +33,17 @@ impl RenewalPlan {
         let now = now.epoch_millis();
         let lifetime_ms = ends_at.saturating_sub(now);
         self.lifetime_ms = Some(lifetime_ms);
+        self.is_of_unknown_age = false;
         if lifetime_ms < PAUSE_MS {
             // Their end is no reason to ask at once again: the next ones would be like them.
             self.tried = Some(Tried { at: now.max(ends_at), was_useless: true });
         }
+    }
+
+    /// Credentials of an earlier run, which received them at `received_at`, are taken up at `now`. That lies ahead when
+    /// the clock was set back since.
+    pub(crate) fn resumed(&mut self, now: UtcTimestamp, received_at: Option<UtcTimestamp>) {
+        self.is_of_unknown_age = received_at.is_none_or(|received| received > now);
     }
 
     /// The issuer is asked at `now`.
@@ -53,7 +62,7 @@ impl RenewalPlan {
     pub(crate) fn is_due(&self, now: UtcTimestamp, ends_at: UtcTimestamp) -> bool {
         let (now, ends_at) = (now.epoch_millis(), ends_at.epoch_millis());
         let ahead = self.lifetime_ms.map_or(AHEAD_MS, |lifetime| (lifetime / 3).clamp(0, AHEAD_MS));
-        let planned = ends_at.saturating_sub(ahead);
+        let planned = if self.is_of_unknown_age { i64::MIN } else { ends_at.saturating_sub(ahead) };
         // A try that lies ahead was made before the clock was set back.
         let due = match self.tried.filter(|tried| tried.at <= now.saturating_add(PAUSE_MS)) {
             None => planned,

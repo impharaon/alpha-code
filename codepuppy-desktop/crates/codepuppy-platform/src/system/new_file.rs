@@ -13,7 +13,7 @@ pub(super) fn put_in_place(to: &Path, write: impl FnOnce(&Path, File) -> io::Res
 
 /// Like [`put_in_place`] where nothing has the name `to`. What got it meanwhile stays: `AlreadyExists`. Not
 /// every file system can do this, and says so with another error.
-pub(super) fn put_where_free(to: &Path, write: impl FnOnce(&Path, File) -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn put_where_free(to: &Path, write: impl FnOnce(&Path, File) -> io::Result<()>) -> io::Result<()> {
     put(to, write, |beside| {
         // Unlike a rename, a second name for the file never takes the place of another one.
         fs::hard_link(beside, to)?;
@@ -37,7 +37,7 @@ fn put(
 }
 
 /// Has `make` make something new in `folder`, under a name of its own. `make` refuses one that is there.
-pub(super) fn with_own_name<T>(folder: &Path, make: impl Fn(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
+pub(crate) fn with_own_name<T>(folder: &Path, make: impl Fn(&Path) -> io::Result<T>) -> io::Result<(PathBuf, T)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let own = folder.join(format!("{}{}", own_names(), NEXT.fetch_add(1, Ordering::Relaxed)));

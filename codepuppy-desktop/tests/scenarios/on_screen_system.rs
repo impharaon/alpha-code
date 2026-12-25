@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{AutomationId, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
@@ -361,8 +361,12 @@ impl ClockPort for Ahead {
         self.own.monotonic()
     }
 
-    fn read_local_offset(&self) -> Option<i16> {
-        self.own.read_local_offset()
+    fn local_offset_seconds(&self, at: UtcTimestamp) -> i32 {
+        self.own.local_offset_seconds(at)
+    }
+
+    fn local_zone_name(&self) -> Option<String> {
+        self.own.local_zone_name()
     }
 }
 
@@ -402,11 +406,9 @@ fn sleeps(home: &Path) {
         prompt: String::from("write the brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::RunOnceOnWake,
         anchor: UtcTimestamp::from_epoch_millis(clock.now_utc().epoch_millis() + due_after * 1000 - 3_600_000),
         next_due: None,
-        queued: None,
     })
     .unwrap();
 

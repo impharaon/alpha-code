@@ -2,6 +2,7 @@
 //! environment or home directory; the composition root injects these ports.
 
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::entities::{IdError, MessageId, PartId, RequestId, SessionId, WindowId};
 use crate::primitives::{LeaseId, UtcTimestamp};
@@ -34,6 +35,12 @@ pub trait ClockPort: Send + Sync {
     fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
         0
     }
+
+    /// The IANA name of the zone that clock is in (`Asia/Shanghai`), for whoever goes by it elsewhere; `None`
+    /// when the operating system does not say it.
+    fn local_zone_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Mints identifiers in the formats the owning systems require.
@@ -52,6 +59,10 @@ pub struct ManualClock {
     wall_millis: AtomicI64,
     monotonic_nanos: AtomicU64,
     local_offset: AtomicI32,
+    /// The moments the clock on the wall is turned at, in their order, and how many seconds it is ahead of UTC from
+    /// then on.
+    turned: Mutex<Vec<(UtcTimestamp, i32)>>,
+    local_zone: Mutex<Option<String>>,
 }
 
 impl ManualClock {
@@ -65,9 +76,25 @@ impl ManualClock {
         self.monotonic_nanos.fetch_add(u64::from(millis).saturating_mul(1_000_000), Ordering::SeqCst);
     }
 
+    /// Sets the clock on the wall to `wall`, as the user or a time server does. No time passes.
+    pub fn set_wall(&self, wall: UtcTimestamp) {
+        self.wall_millis.store(wall.epoch_millis(), Ordering::SeqCst);
+    }
+
     /// Takes the clock on the wall to a place that is `minutes` ahead of UTC.
     pub fn move_to_offset(&self, minutes: i32) {
         self.local_offset.store(minutes.saturating_mul(60), Ordering::SeqCst);
+    }
+
+    /// Has the clock on the wall turned at `moment`, after those before: from then on it is `minutes` ahead of UTC.
+    pub fn turn_at(&self, moment: UtcTimestamp, minutes: i32) {
+        self.turned.lock().unwrap_or_else(PoisonError::into_inner).push((moment, minutes.saturating_mul(60)));
+    }
+
+    /// The same for a place in the zone called `name`.
+    pub fn move_to_zone(&self, name: &str, minutes: i32) {
+        self.move_to_offset(minutes);
+        *self.local_zone.lock().unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
     }
 }
 
@@ -80,8 +107,14 @@ impl ClockPort for ManualClock {
         MonotonicInstant::from_nanos(self.monotonic_nanos.load(Ordering::SeqCst))
     }
 
-    fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
-        self.local_offset.load(Ordering::SeqCst)
+    fn local_offset_seconds(&self, at: UtcTimestamp) -> i32 {
+        let turned = self.turned.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = turned.iter().rfind(|(since, _)| *since <= at);
+        last.map_or_else(|| self.local_offset.load(Ordering::SeqCst), |(_, seconds)| *seconds)
+    }
+
+    fn local_zone_name(&self) -> Option<String> {
+        self.local_zone.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 

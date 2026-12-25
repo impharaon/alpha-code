@@ -6,9 +6,10 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
-import type { BuildId } from "./builds"
+import { REPAIRED_FILES, type BuildId } from "./builds"
 import { ENGINE_FILES } from "./candidate"
 import { NODE_ARCHIVES, askNode, placeNode, type NodePlatform } from "./node-runtime"
+import type { RepairedFile } from "./sbom"
 import { buildServices, checkServices, linkPackageManager, placeServices, signPrograms } from "./services"
 
 export const repository = resolve(import.meta.dirname, "../..")
@@ -175,10 +176,10 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     const { buildOfficePage } = await import("../../packages/ext/scripts/build-office-page")
     await buildOfficePage(at(dirname(ENGINE_FILES.officePage)))
     writeFileSync(at(ENGINE_FILES.migrations), `${JSON.stringify({ ids: await engineMigrations() }, null, 2)}\n`)
-    signPrograms(input.out)
+    const repaired = signPrograms(input.out, JSON.parse(readFileSync(join(builtEngine, REPAIRED_FILES), "utf8")) as RepairedFile[])
     await checkServices(input.out)
     const engineVersion = JSON.parse(readFileSync(join(repository, "packages/core/package.json"), "utf8")).version as string
-    return { nodeVersion: placed.version, engineVersion }
+    return { nodeVersion: placed.version, engineVersion, repaired }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

@@ -109,8 +109,9 @@ pub fn local_process(
     package: ProcessPackage<'_>,
     around: &Surroundings<'_>,
 ) -> Result<LocalProcess, ProcessRefusal> {
-    // An official recipe and a container are run by the published host itself.
-    let of_its_own = ["url", "container", "officialRecipe"].iter().all(|field| entry.get(field).is_none());
+    // An official recipe is run by the published host itself. A container has a command as well: the engine asks
+    // this app to run the image it names.
+    let of_its_own = ["url", "officialRecipe"].iter().all(|field| entry.get(field).is_none());
     let command = entry.get("command").and_then(Value::as_array).filter(|command| of_its_own && !command.is_empty());
     let command = command.ok_or(ProcessRefusal::NotAProcess)?;
     let fill = Fill { package, around };
@@ -409,7 +410,6 @@ mod tests {
         let start = |entry: Value| local_process(&entry, package, &around);
         for entry in [
             json!({ "url": ["https://a.example/mcp"] }),
-            json!({ "command": [["one"]], "container": { "image": "one@sha256:0" } }),
             json!({ "command": [["one"]], "officialRecipe": "one" }),
             json!({ "command": [] }),
         ] {

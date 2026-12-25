@@ -32,9 +32,9 @@ impl<K: Clone + Ord> Due<K> {
         self.wanted.remove(key);
     }
 
-    /// Nothing is wanted any more. The looks that are under way go on.
-    pub fn forget_all(&mut self) {
-        self.wanted.clear();
+    /// Nothing is wanted any more; what was is handed over. The looks that are under way go on.
+    pub fn forget_all(&mut self) -> BTreeSet<K> {
+        std::mem::take(&mut self.wanted)
     }
 
     /// The next thing to look at, which is on its way from now on. What is already waits until that look ended.
@@ -133,7 +133,7 @@ mod tests {
         due.want("a");
         due.forget(&"b");
         assert_eq!((due.is_due(&"b"), due.take()), (false, Some("c")));
-        due.forget_all();
+        assert_eq!(due.forget_all(), ["a"].into());
         assert!(due.is_on_its_way(&"a") && due.is_on_its_way(&"c"));
         due.ended(&"a");
         assert_eq!((due.take(), due.len_wanted()), (None, 0));

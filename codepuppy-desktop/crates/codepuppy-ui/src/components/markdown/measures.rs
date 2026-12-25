@@ -29,6 +29,9 @@ pub(super) struct Heading {
 }
 
 pub(super) struct Measures {
+    pub size: fn(&Typography) -> f32,
+    /// It stands back behind the words around.
+    pub is_quiet: bool,
     /// The height of a line, in sizes of the text.
     pub line: f32,
     /// The size of code in a line, in sizes of the words around; otherwise that of small text.
@@ -74,6 +77,8 @@ pub(super) const ANSWER: Measures = {
         Heading { weight: BOLD, line: LINE, tracking: 0.0, room: Room::Ems(room, room), ..of_answer(size) }
     }
     Measures {
+        size: |scale| scale.body,
+        is_quiet: false,
         line: LINE,
         code: None,
         paragraph: Room::Mixed(1.0, 10.0),
@@ -99,6 +104,15 @@ pub(super) const ANSWER: Measures = {
     }
 };
 
+/// What stands back behind an answer: what was said between two steps, what a shortened history keeps.
+pub(super) const QUIET: Measures = Measures {
+    size: |scale| scale.small,
+    is_quiet: true,
+    line: leading::NORMAL,
+    paragraph: Room::Ems(1.0, 1.0),
+    ..ANSWER
+};
+
 /// `.ui-prose` (`design-system/components.css`). Of its headings the first four ask for no room and have the
 /// lines and letters of an answer: `.a-ui` (`base.css`) is read after it and says so.
 pub(super) const FILE: Measures = {
@@ -109,6 +123,8 @@ pub(super) const FILE: Measures = {
     }
     const APART: Room = Room::Points(4.0, 16.0);
     Measures {
+        size: |scale| scale.body,
+        is_quiet: false,
         line: LINE,
         code: Some(0.88),
         paragraph: Room::Points(0.0, 12.0),

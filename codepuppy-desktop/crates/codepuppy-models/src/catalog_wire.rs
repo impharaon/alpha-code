@@ -232,6 +232,8 @@ pub fn byok_adapter(id: &str) -> Option<&'static ByokAdapter> {
 /// Per-model facts the picker shows next to a model.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelTraits {
+    /// The vendor whose mark it has, as the catalog names it.
+    pub brand: Option<String>,
     /// The reasoning badge.
     pub reasoning: bool,
     pub image_input: bool,
@@ -736,6 +738,7 @@ pub fn model_traits_index(platform: Option<&PlatformCatalogV4>, byok: Option<&By
     let mut index = ModelTraitsIndex::default();
     for model in platform.map(|platform| platform.models.as_slice()).unwrap_or_default() {
         let traits = ModelTraits {
+            brand: Some(model.brand.clone()),
             reasoning: model.reasoning_badge,
             image_input: model.capabilities.image_input,
             limits: Some(model.limits),
@@ -745,8 +748,12 @@ pub fn model_traits_index(platform: Option<&PlatformCatalogV4>, byok: Option<&By
     let providers = byok.map(|byok| byok.providers.as_slice()).unwrap_or_default();
     for provider in providers.iter().filter(|provider| byok_adapter(provider.id.as_str()).is_some()) {
         for model in &provider.models {
-            let traits =
-                ModelTraits { reasoning: model.reasoning, image_input: model.image_input, limits: Some(model.limits) };
+            let traits = ModelTraits {
+                brand: Some(provider.brand.clone()),
+                reasoning: model.reasoning,
+                image_input: model.image_input,
+                limits: Some(model.limits),
+            };
             index.byok.insert((provider.id.clone(), model.id.clone()), traits);
         }
     }

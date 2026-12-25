@@ -158,8 +158,16 @@ name = "engine_on_demand"
 path = "../../tests/scenarios/engine_on_demand.rs"
 
 [[test]]
+name = "engine_lost"
+path = "../../tests/scenarios/engine_lost.rs"
+
+[[test]]
 name = "conversation_page"
 path = "../../tests/scenarios/conversation_page.rs"
+
+[[test]]
+name = "project_trust"
+path = "../../tests/scenarios/project_trust.rs"
 
 [[test]]
 name = "conversation_engine"
@@ -263,6 +271,10 @@ name = "engine_connectors"
 path = "../../tests/integration/engine_connectors.rs"
 
 [[test]]
+name = "cloud_tasks"
+path = "../../tests/scenarios/cloud_tasks.rs"
+
+[[test]]
 name = "cloud_schedules"
 path = "../../tests/scenarios/cloud_schedules.rs"
 
@@ -276,6 +288,10 @@ workspace = true
 [[test]]
 name = "candidate_core_journey"
 path = "../../tests/scenarios/candidate_core_journey.rs"
+
+[[test]]
+name = "real_installs"
+path = "../../tests/scenarios/real_installs.rs"
 
 [[test]]
 name = "candidate_runtime_benchmarks"

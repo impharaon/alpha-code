@@ -15,7 +15,8 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { parseToolDisplaySnapshot, type ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { classifyNetFailure, engineNetFailurePath } from "../../../schema/src/codepuppy-net-failure"
 import type { ToolFacts } from "./identity"
-import { NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
+import type { PackageInstallOutcome } from "@opencode/plugin/codepuppy-package-manager"
+import { installOutcomeNote, NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
 import { ShellResult } from "../../../core/src/shell/result"
 import { CODEPUPPY_OFFICE_CONNECTORS } from "../../host/shared/office-advisories"
 
@@ -281,6 +282,21 @@ function producedNothing(event: GroundingEvent, facts: ToolFacts): boolean {
   const run = event.result.metadata as { status?: unknown; exit?: number; signal?: string; timeout?: boolean; killed?: boolean } | undefined
   if (run === undefined || run.status === "running") return false
   return run.killed === true || ShellResult.notice({ exit: run.exit, signal: run.signal, timeout: run.timeout }) !== undefined
+}
+
+/** Whether a shell command did what it was to do; undefined while it goes on in the background. */
+export function shellSucceeded(event: GroundingEvent, facts: ToolFacts): boolean | undefined {
+  if (event.status === "completed" && (event.result.metadata as { status?: unknown } | undefined)?.status === "running") return undefined
+  return !producedNothing(event, facts)
+}
+
+/** After the output of a command that installs programs: where they are, and whether they can be called. */
+export function attachInstallOutcome(event: GroundingEvent, installs: readonly PackageInstallOutcome[]) {
+  for (const install of installs) {
+    const note = installOutcomeNote(install)
+    if (event.status === "error") appendErrorNote(event, note)
+    else appendResultNote(event, note, String((event.result.output as { output?: unknown } | undefined)?.output ?? ""))
+  }
 }
 
 /** The failed calls that leave nothing behind: builtin shell / subagent / write / edit / patch, first-party document tools. */

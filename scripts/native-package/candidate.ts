@@ -71,6 +71,9 @@ export const RUST_SDK_MODULE = `assets/${classes.engineNative.candidatePackage}.
 /** Any file that calls itself so, wherever it lies and however cargo or npm spelled it. */
 export const RUST_SDK = new RegExp(`(^|/)${classes.engineNative.candidatePackage.replaceAll("-", "[-_]")}[^/]*\\.node$`)
 
+/** The file watcher of the engine, which `packages/ext/scripts/build-parcel-watcher.ts` builds: the ready-made one ends the engine. */
+export const WATCHER_MODULE = "assets/@parcel/watcher-darwin-arm64/watcher.node"
+
 export const engineDirectory = (bundle: string) => join(bundle, ENGINE_DIRECTORY)
 /**
  * The program of an application, which has the name of the application. When the two of an installed one are alike, as they are in the

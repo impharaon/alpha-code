@@ -115,6 +115,26 @@ export function isGlobalPackageInstall(words: readonly string[]): boolean {
 }
 
 /**
+ * Whether two commands are the same install, spelled another way: npm, pnpm and bun each have several names for the verb and for
+ * "for the whole computer". Every other word counts, in its order.
+ */
+export function isSameInstall(one: readonly string[], other: readonly string[]): boolean {
+  const spelled = (words: readonly string[]) => {
+    const manager = globalInstallManager(words)
+    if (manager === undefined || SHORT_FLAGS[manager] === undefined) return
+    const args = words.slice(1)
+    const verb = positionals(manager, args)[0]!
+    const global = (word: string, index: number) =>
+      word === "-g" || word === "--global" || word === "--global=true" || word === "--location=global" || (word === "--location" && args[index + 1] === "global") || (word === "global" && args[index - 1] === "--location")
+    const rest = args.filter((word, index) => !global(word, index))
+    rest.splice(rest.indexOf(verb), 1)
+    return JSON.stringify([manager, ...rest])
+  }
+  const words = spelled(one)
+  return words !== undefined && words === spelled(other)
+}
+
+/**
  * Global mode as the manager resolves it (npm's own reading): the last of `-g` (also in a flag cluster) / `--global[=true]` and
  * `--no-global` / `--global=false` wins, `--location global` (`-L`, `=`) also makes it global, and after `--` nothing is an option.
  */

@@ -22,7 +22,7 @@ mod sha256;
 mod terminal;
 mod terminal_input;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use work::{
@@ -200,7 +200,8 @@ pub struct WorkspaceService<P> {
     registry: Mutex<WorkspaceRegistry>,
     /// The terminals of held leases; one goes with its lease.
     terminals: Mutex<BTreeMap<LeaseId, Arc<HeldTerminal>>>,
-    /// What each window is in the middle of on its workspace page; it goes with the window.
+    /// What each window is in the middle of on its workspace page. Of a window that closed only what it typed in
+    /// files and did not save is left, until another one shows the file.
     work: Mutex<BTreeMap<WindowId, WindowWork>>,
     last: Mutex<LastFolder>,
 }
@@ -208,6 +209,18 @@ pub struct WorkspaceService<P> {
 impl<P> std::fmt::Debug for WorkspaceService<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkspaceService").field("options", &self.options).finish_non_exhaustive()
+    }
+}
+
+/// `window` is closed: of what it was in the middle of only text that is in no file stays, and that of a save which
+/// still runs.
+fn keep_unsaved(all: &mut BTreeMap<WindowId, WindowWork>, window: WindowId) {
+    let Some(WindowWork { mut drafts, save, .. }) = all.remove(&window) else { return };
+    if save != SaveState::Saving {
+        drafts.retain(|_, draft| draft.is_changed());
+    }
+    if !drafts.is_empty() {
+        all.insert(window, WindowWork { drafts, save, closed: true, ..WindowWork::default() });
     }
 }
 
@@ -287,6 +300,36 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         act(self.work().entry(window).or_default())
     }
 
+    /// Gives `window` what was typed in the file `key` in a window that closed since, unless it edits that file
+    /// itself. One that is still being saved waits for how that ends. `false` when there is none.
+    pub fn take_up(&self, window: WindowId, key: &DraftKey) -> bool {
+        let mut all = self.work();
+        if all.get(&window).is_some_and(|work| work.drafts.contains_key(key)) {
+            return false;
+        }
+        let settled = all.values_mut().filter(|work| work.closed && work.save != SaveState::Saving);
+        let Some(draft) = settled.rev().find_map(|work| work.drafts.remove(key)) else { return false };
+        all.retain(|_, work| !work.closed || !work.drafts.is_empty());
+        all.entry(window).or_default().drafts.insert(key.clone(), draft);
+        true
+    }
+
+    /// The files of `directory` with something typed in a window that closed since.
+    pub fn left_in(&self, directory: &CanonicalDirectory) -> BTreeSet<String> {
+        let all = self.work();
+        let left = all.values().filter(|work| work.closed).flat_map(|work| work.drafts.keys());
+        left.filter(|key| key.directory == *directory).map(|key| key.path.clone()).collect()
+    }
+
+    /// `save` of a window that closed meanwhile ended with `outcome`.
+    pub fn settle_closed(&self, window: WindowId, save: FileSave, outcome: SaveOutcome) {
+        let mut all = self.work();
+        if let Some(work) = all.get_mut(&window).filter(|work| work.closed) {
+            work.settle_save(save, outcome);
+            keep_unsaved(&mut all, window);
+        }
+    }
+
     /// Takes what the engine that watches an open folder reported. `false` when it is no news: no
     /// window shows the folder any more, or the same report came before.
     pub fn folder_changed(&self, change: &FolderChange) -> bool {
@@ -344,7 +387,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
                 (None, released)
             }
             Command::CloseWindow { window } => {
-                self.work().remove(&window);
+                keep_unsaved(&mut self.work(), window);
                 (None, self.registry().close_window(window))
             }
             Command::AcquireLease { workspace, lease } => {
@@ -452,12 +495,19 @@ mod work {
         pub save: SaveState,
         /// It goes with the window's attachment to the workspace.
         pub parked: BTreeMap<WorkspaceId, ParkedPage>,
+        /// The window is gone.
+        pub closed: bool,
     }
 
     impl WindowWork {
         /// Whether the window still holds something of `key` that is not in the file.
         pub fn is_changed(&self, key: &DraftKey) -> bool {
             self.drafts.get(key).is_some_and(FileDraft::is_changed)
+        }
+
+        /// The text of `key` as the window shows it, when that is not in the file.
+        pub fn unsaved(&self, key: &DraftKey) -> Option<Vec<u8>> {
+            self.drafts.get(key).filter(|draft| draft.is_changed()).map(FileDraft::bytes)
         }
 
         /// Begins to save the draft of `key`; `None` while the window saves already, or has no such draft.
@@ -1103,8 +1153,62 @@ mod tests {
         assert_eq!((service.take_folder_news(&again), service.viewed_folders_due(VIEW_RENEW_MS).len()), (None, 1));
     }
 
+    /// The text of `key` as `window` shows it, when it is not in the file.
+    fn unsaved(service: &WorkspaceService<Adapter>, window: u64, key: &DraftKey) -> Option<String> {
+        let text = service.with_work(WindowId::new(window), |work| work.unsaved(key));
+        text.map(|text| String::from_utf8(text).unwrap())
+    }
+
     #[test]
-    fn what_a_window_works_on_is_its_own_and_goes_with_it() {
+    fn what_was_typed_in_a_window_that_closed_waits_for_one_that_shows_the_file() {
+        let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+        let directory = CanonicalDirectory::new("/repo").unwrap();
+        let key = |path: &str| DraftKey { directory: directory.clone(), path: String::from(path) };
+        let types = |window: u64, path: &str, text: &str| {
+            let mut draft = FileDraft::open(b"a".to_vec()).unwrap();
+            draft.type_line(text);
+            service.with_work(WindowId::new(window), |work| work.drafts.insert(key(path), draft));
+        };
+        let close = |window| drop(service.handle(Command::CloseWindow { window: WindowId::new(window) }).unwrap());
+        let takes_up = |window, path: &str| service.take_up(WindowId::new(window), &key(path));
+        types(1, "a.txt", "of the first");
+        types(1, "b.txt", "a");
+        types(2, "a.txt", "of the second");
+        assert!(!takes_up(3, "a.txt"), "both windows are there");
+        close(1);
+        assert_eq!(service.left_in(&directory), [String::from("a.txt")].into(), "nothing was typed in the other one");
+        assert!(!takes_up(2, "a.txt"), "it has its own");
+        close(2);
+        // Two texts of one file: one after the other.
+        assert!(takes_up(3, "a.txt") && !takes_up(3, "a.txt"));
+        assert_eq!(unsaved(&service, 3, &key("a.txt")).as_deref(), Some("of the second"));
+        assert!(takes_up(4, "a.txt"));
+        assert_eq!(unsaved(&service, 4, &key("a.txt")).as_deref(), Some("of the first"));
+        assert!(!takes_up(5, "a.txt") && service.left_in(&directory).is_empty());
+    }
+
+    #[test]
+    fn a_save_that_ends_after_its_window_closed_leaves_only_what_is_not_in_the_file() {
+        let key = DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: String::from("a.txt") };
+        for (outcome, is_kept) in [(SaveOutcome::Saved, false), (SaveOutcome::Refused(FileError::Full), true)] {
+            let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+            let window = WindowId::new(1);
+            let mut draft = FileDraft::open(b"a".to_vec()).unwrap();
+            draft.type_line("b");
+            let save = service.with_work(window, |work| {
+                work.drafts.insert(key.clone(), draft);
+                work.start_save(&key, false).unwrap()
+            });
+            service.handle(Command::CloseWindow { window }).unwrap();
+            assert!(!service.take_up(WindowId::new(2), &key), "nobody knows yet what is in the file");
+            service.settle_closed(window, save, outcome);
+            assert_eq!(service.take_up(WindowId::new(2), &key), is_kept);
+            assert_eq!(unsaved(&service, 2, &key).is_some(), is_kept);
+        }
+    }
+
+    #[test]
+    fn what_a_window_works_on_is_its_own() {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
         let key = DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: String::from("a.txt") };
         let (one, two) = (WindowId::new(1), WindowId::new(2));
@@ -1113,8 +1217,6 @@ mod tests {
         service.with_work(one, |work| work.drafts.insert(key.clone(), draft));
         let changed = |window| service.with_work(window, |work| work.is_changed(&key));
         assert_eq!((changed(one), changed(two)), (true, false));
-        service.handle(Command::CloseWindow { window: one }).unwrap();
-        assert!(!changed(one));
     }
 
     /// The folder an attach landed in is told by the attach. A window may be shown its other folder right behind it,

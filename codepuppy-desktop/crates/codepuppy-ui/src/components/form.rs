@@ -109,7 +109,8 @@ impl Part for Form {
             let note =
                 self.note.as_ref().map(|note| draw.words(draw.say(note), TextSize::Caption, Weight::Regular, ink));
             let note = draw.beside_buttons(row()).children(note);
-            wrapping_row().justify_end().gap(8.0).child(note).children(cancel).children(submit)
+            let foot = wrapping_row().key(format!("{}:foot", self.key)).role("none").justify_end().gap(8.0);
+            foot.child(note).children(cancel).children(submit)
         });
         let fields = fields.children(draw.in_column(&self.children));
         col().key(&*self.key).role(Role::Form.aria()).gap(16.0).child(fields).children(error).children(foot)
@@ -187,7 +188,8 @@ impl Part for FormField {
             is_aside: self.is_label_aside,
         };
         let control = col().children(draw.in_column(&self.control));
-        let field = around.drawn(draw, control).key(&*self.key).role(Role::Group.aria()).label(draw.say(&self.label));
+        let field = around.drawn(draw, &self.key, control);
+        let field = field.key(&*self.key).role(Role::Group.aria()).label(draw.say(&self.label));
         match around.described(draw) {
             Some(described) => field.description(described),
             None => field,

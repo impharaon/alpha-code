@@ -11,8 +11,7 @@ use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 
 use crate::commands::Command;
 use crate::components::{
-    ApprovalDockCard, ApprovalProvenance, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize,
-    Weight, Width, diff_rows, listbox_option,
+    Button, Draw, Host, Item, Memory, Part, Switch, Tabs, TextSize, Weight, Width, diff_rows, listbox_option, measured,
 };
 use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
@@ -22,14 +21,14 @@ use crate::theme::{DesktopTheme, Tone};
 use crate::widgets::{
     BannerRole, Dispatch, TextBox, composer_box, info_banner, status_badge, text_box, text_preview_box,
 };
-use crate::{Choice, ChoiceLabel, CodeFace, IconName, Node, Role};
+use crate::{Choice, ChoiceLabel, CodeFace, Node, Role};
 
 /// Key of the heading inside a [`Node::Section`] keyed `key`.
 pub fn section_title_key(key: &str) -> String {
     format!("{key}:title")
 }
 
-/// Key of a part of the [`Node::ApprovalBanner`] keyed `key`: `risk`, `title`, `source`, `detail`,
+/// Key of a part of the [`ApprovalDockCard`](crate::components::ApprovalDockCard) keyed `key`: `risk`, `title`,
 /// `actions`, `allow-once`, `allow-always` or `deny`.
 pub fn approval_part_key(key: &str, part: &str) -> String {
     format!("{key}:{part}")
@@ -229,7 +228,10 @@ where
     fn text_box(&self, shown: &TextBox<'_>) -> El {
         let dispatch = Rc::clone(self.dispatch);
         let send: Dispatch<S> = Rc::new(move |state, intent| dispatch(state, intent));
-        text_box(shown, Some(&send), self.context.theme)
+        let (memory, key) = (memory_of(self.parts), format!("{}:box", shown.key));
+        let drawn = text_box(shown, Some(&send), memory.width_of(&key), self.context.theme);
+        // Its width is asked for while the input method composes in it.
+        if shown.preedit.is_some() { measured(memory, key, drawn) } else { drawn }
     }
 
     fn later(&self) -> Rc<dyn Host> {
@@ -473,26 +475,6 @@ where
             } else {
                 text_preview_box(key, say(label_message), value, say(placeholder_message), theme)
             }
-        }
-        Node::ApprovalBanner { key, title, source, scope_detail, risk, allow_once_cmd, allow_always_cmd, deny_cmd } => {
-            let source = source.iter().map(|source| {
-                ApprovalProvenance::new(approval_part_key(key, "source"), source.clone()).mark(IconName::Bot).into()
-            });
-            let detail = (!scope_detail.is_empty())
-                .then(|| Text::new(approval_part_key(key, "detail"), scope_detail.clone()).ink(Ink::Secondary).into());
-            let mut card = ApprovalDockCard::new(*key, title.clone())
-                .risk(*risk)
-                .children(detail.into_iter().collect())
-                .provenance(source.collect())
-                .allow_once(UiIntent::Command(allow_once_cmd))
-                .deny(UiIntent::Command(deny_cmd));
-            if let Some(always) = allow_always_cmd {
-                card = card.allow_always(UiIntent::Command(always));
-            }
-            let card = on_page(context, parts, dispatch, |draw| card.draw(draw));
-            // No backdrop, no focus trap and nothing made inert, so everything around it stays usable. It
-            // reads as a group named for what it is.
-            card.role(Role::Group.aria()).label(context.catalog.text(Message::ApprovalBarLabel))
         }
         Node::ActionList { key, label_message, buttons, entries, enabled } => {
             let count = entries.len();

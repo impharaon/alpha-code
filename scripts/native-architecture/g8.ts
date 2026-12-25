@@ -28,7 +28,7 @@ import {
   type RustToken,
 } from "./rules"
 import { type Expr, type Pattern, readBody, readValue } from "./rust-expr"
-import { lineOf, parseItems, pathResolver, type RustItem, walkModules } from "./rust-items"
+import { implHeader, lineOf, type ModuleNode, parseItems, pathResolver, type RustItem, walkModules } from "./rust-items"
 import { type Arm, armsOf, below, type Func, functionsOf, paramsOf, partsOf, pathsOf } from "./rust-walk"
 
 export type G8Rule = "feature-action" | "surface-route" | "accessible-view" | "input-route" | "gate-test" | "proof"
@@ -59,8 +59,9 @@ const ACTION = "FeatureAction"
 /** The actions no control and no key asks for: they are left of an older page and only tests send them. One that is
  *  asked for again has to go from this list. */
 const UNOFFERED: Partial<Record<Area, string[]>> = {
-  // The composer edits the draft both pages share, through the actions of the models page.
-  conversation: ["EditDraft"],
+  // The composer edits the draft both pages share, through the actions of the models page. A file is picked in the
+  // dialog of the system instead of being named, and the past chats are listed in the side bar.
+  conversation: ["EditDraft", "Attach", "ToggleChats"],
 }
 /** The parts of the application crate a press, a key or an input method event runs through on the UI thread. */
 const FRAME_PATH = /\/src\/(?:shell|windows|commands|navigation)\.rs$|\/src\/(?:application|bindings)(?:\/|\.rs$)/
@@ -211,11 +212,15 @@ function literalsOf(pattern: Pattern): string[] {
   return pattern.kind === "tuple" || pattern.kind === "or" || pattern.kind === "variant" ? pattern.items.flatMap(literalsOf) : []
 }
 /** `from` and what it names among `known`, directly or through one another. */
-function reachOf(from: Func[], known: Map<string, Func[]>): Func[] {
+function reachOf(from: Func[], known: Map<string, Func[]>, isElsewhere: (one: Func) => boolean = () => false): Func[] {
   const reached = [...from]
   for (const one of reached) {
-    for (const { path } of chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])) {
-      for (const next of known.get(path.at(-1)!) ?? []) if (!reached.includes(next)) reached.push(next)
+    for (const { path, at } of chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])) {
+      // A name alone is of a function, or behind a dot of a method, and never of what is elsewhere: `.notice()` does not say
+      // whose it is.
+      const isMethod = one.node.tokens[at - 1]?.value === "."
+      const isMeant = (next: Func) => path.length > 1 || (!!next.owner === isMethod && !isElsewhere(next))
+      for (const next of known.get(path.at(-1)!) ?? []) if (!reached.includes(next) && isMeant(next)) reached.push(next)
     }
   }
   return reached
@@ -310,9 +315,19 @@ export function collectG8Violations(
   const probed = focusProbes(typing, byName)
 
   const ui = crates.get("codepuppy-ui")
-  const drawers = ui ? walkModules(ui.root).flatMap(functionsOf) : []
-  /** The components of codepuppy-ui by what makes one, which is given the key first: `Stack::column("account/root")`. */
-  const components = new Set(drawers.filter(one => one.owner && one.item.visibility === "pub" && paramsOf(one)[0] === "key").map(one => one.owner + "::" + one.name))
+  const uiModules = ui ? walkModules(ui.root) : []
+  const drawers = uiModules.flatMap(functionsOf)
+  const inUi = (node: ModuleNode, name: string) => [rustIdent("codepuppy-ui"), ...node.path, name].join("::")
+  /** The components of codepuppy-ui that are text boxes. */
+  const boxes = new Set(uiModules.flatMap(node => node.items.flatMap(item => {
+    const { trait, selfType } = item.kind === "impl" && item.body ? implHeader(node.tokens, item) : {}
+    const isBox = trait?.at(-1) === "Part" && [...chainsIn(node.tokens, ...item.body!)].some(({ path }) => path.join("::") === "Role::Textbox")
+    return isBox && selfType ? [inUi(node, selfType.at(-1)!)] : []
+  })))
+  /** What makes a component of codepuppy-ui, by its full name, and whether that is a text box. It takes the key the component is
+   *  drawn under first: `Stack::column("account/root")`. */
+  const makers = new Map(drawers.filter(one => one.owner && one.item.visibility === "pub" && paramsOf(one)[0] === "key")
+    .map(one => [inUi(one.node, one.owner!) + "::" + one.name, boxes.has(inUi(one.node, one.owner!))]))
 
   // ── the actions of the seven pages ──
   let actions = 0
@@ -443,11 +458,13 @@ export function collectG8Violations(
       const foreign = new Set(["view", "intent_action"].flatMap(name => [undefined, ...places].filter(other => other !== module)
         .flatMap(other => other === undefined ? offeredAs(name) : inModule(name, other))))
       const known = Map.groupBy(own.filter(one => !foreign.has(one)), one => one.name)
+      const others = places.filter(other => other !== module)
+      const isElsewhere = (one: Func) => others.some(other => (one.node.path.join("::") + "::").startsWith(other + "::"))
       const uses = appFunctions.filter(one => inApplication(one) && (module === undefined ? one.name === area + "_intent"
         : namesOf(one).some(path => path.at(-1) === "intent_action" && path.slice(1, -1).join("::") === module)))
       /** What else the use case asks the page about a press, such as a move of its own window. */
       const moving = uses.flatMap(one => namesOf(one).flatMap(path => entry(path.at(-1)!)))
-      const [asking, moves, drawing] = [entry("intent_action"), moving, entry("view")].map(from => reachOf(from, known))
+      const [asking, moves, drawing] = [entry("intent_action"), moving, entry("view")].map(from => reachOf(from, known, isElsewhere))
       return { module, uses, asking: asking!, moves: moves!, drawing: drawing! }
     })
     const uses = sites.flatMap(site => site.uses), asking = sites.flatMap(site => site.asking)
@@ -605,13 +622,17 @@ export function collectG8Violations(
         if (key === false || key.trim() === "") unnamed(file, tokens[idx]!.offset, path)
         else keyed += 1
       }
-      for (const expr of one.body ? below(one.body) : []) {
-        if (expr.kind !== "call" || expr.callee.kind !== "path" || !components.has(expr.callee.segments.slice(-2).join("::"))) continue
-        if (resolve(file, expr.callee.offset, expr.callee.segments)?.[0] !== "codepuppy_ui") continue
-        const key = expr.args[0]
-        if (key?.kind === "text" && key.value.trim() === "") unnamed(file, expr.offset, expr.callee.segments)
-        else keyed += 1
-      }
+    }
+    /** The components the page makes, each with the key it is handed. */
+    const made = [...drawing].flatMap(one => [...one.body ? below(one.body) : []].flatMap(expr => {
+      if (expr.kind !== "call" || expr.callee.kind !== "path") return []
+      const maker = resolve(one.node.file, expr.offset, expr.callee.segments) ?? []
+      const isBox = makers.get(maker.join("::"))
+      return isBox === undefined ? [] : [{ file: one.node.file, path: expr.callee.segments, name: maker.at(-2)!, isBox, offset: expr.offset, key: expr.args[0] }]
+    }))
+    for (const { file, path, offset, key } of made) {
+      if (key?.kind === "text" && !key.value.trim()) unnamed(file, offset, path)
+      else keyed += 1
     }
     if (!keyed) report("accessible-view", area, place(views[0]!), "the view of feature-" + area + " builds no keyed Node")
 
@@ -621,6 +642,14 @@ export function collectG8Violations(
       const found = resolve(one.node.file, one.node.tokens[idx]!.offset ?? 0, path)
       return found?.[0] === ident ? [found.join("::"), "any"] : []
     })))
+    const typesIn = (kind: string, file: string, offset: number, key: Expr | undefined) => {
+      const known = key?.kind === "path" ? resolve(file, key.offset, key.segments) : undefined
+      // A key that is worked out is matched by the type that works it out, which is not followed here.
+      if (taught.has(known ? known.join("::") : "any")) return
+      report("input-route", area + "/" + (known?.at(-1) ?? kind), at(file, offset),
+        "the text box " + (known?.at(-1) ?? "with a computed key") + " of feature-" + area + " takes no typing: neither handle_key nor handle_ime asks for it")
+    }
+    for (const { file, name, isBox, offset, key } of made) if (isBox) typesIn(name, file, offset, key)
     for (const one of drawing) {
       for (const expr of one.body ? below(one.body) : []) {
         if (expr.kind !== "struct" || !isNode(one.node.file, expr.offset, expr.segments.slice(0, -1))) continue
@@ -628,12 +657,7 @@ export function collectG8Violations(
         const field = (name: string) => expr.fields.find(field => field.name === name)?.value
         const editable = field("editable")
         if (kind !== "Textbox" && (kind !== "TextInput" || !editable || isName(editable, "false"))) continue
-        const key = field("key")
-        const known = key?.kind === "path" ? resolve(one.node.file, key.offset, key.segments) : undefined
-        // A key that is worked out is matched by the type that works it out, which is not followed here.
-        if (taught.has(known ? known.join("::") : "any")) continue
-        report("input-route", area + "/" + (known?.at(-1) ?? kind), at(one.node.file, expr.offset),
-          "the text box " + (known?.at(-1) ?? "with a computed key") + " of feature-" + area + " takes no typing: neither handle_key nor handle_ime asks for it")
+        typesIn(kind, one.node.file, expr.offset, field("key"))
       }
     }
   }

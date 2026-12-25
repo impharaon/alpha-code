@@ -23,7 +23,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, InstallScope, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
@@ -34,7 +34,7 @@ use codepuppy_desktop::bindings::sidebar::{
     ARCHIVED_KEY, FILTER_KEY, NEW_CHAT_KEY, NEW_KEY as NEW_AUTOMATION_KEY, REREAD_KEY, RETRY_KEY, SEARCH_KEY,
     channel_key, chat_key, chat_part_key, package_key, project_key, project_part_key, task_key,
 };
-use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{
@@ -43,14 +43,14 @@ use codepuppy_desktop::{
 use codepuppy_ui::components::{menu_item_key, palette_row_key};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
-    TITLE_BAR_KEY, TITLE_KEY,
+    TITLE_BAR_KEY, TITLE_KEY, TITLE_WITHIN_KEY,
 };
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
 use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::COMPOSER;
+use feature_conversation::{COMPOSER, GREETING};
 use feature_customization::{CustomizationChannel, ItemRef};
 use feature_settings::SettingsSectionTab;
 use feature_workspace::{FOLDER_INPUT_KEY, FeatureAction as WorkspaceAction};
@@ -598,12 +598,12 @@ fn back_and_forward_lead_through_the_chats_of_the_window() {
     assert!(element(&rt, &chat("ses_shop1")).is_none(), "going back to it does not list it again");
     assert_eq!(text_of(&rt, TITLE_KEY).as_deref(), Some(""), "there is nothing to name");
     press(&mut rt, HOME_KEY);
-    assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, GONE_KEY).is_none());
+    assert!(element(&rt, GREETING).is_some() && element(&rt, GONE_KEY).is_none());
     go(&mut rt, Command::GoBack);
     until(&mut rt, "it is still gone", |rt| element(rt, GONE_KEY).is_some());
     until(&mut rt, "it has the keyboard again", has_keyboard);
     press(&mut rt, NEW_KEY);
-    assert!(is_in(&rt, &shop, None) && element(&rt, GREETING_KEY).is_some());
+    assert!(is_in(&rt, &shop, None) && element(&rt, GREETING).is_some());
     press(&mut rt, &chat("ses_shop0"));
     until(&mut rt, "a chat that is there", |rt| shows(rt, "About Shop 0"));
     world.nothing_left_this_computer();
@@ -777,8 +777,10 @@ fn the_sidebar_lists_the_chats_and_goes_back_to_one() {
     send(&world, &mut rt, "The first plan");
     let first = host.chat(id_of(&rt)).unwrap().session.unwrap();
     assert_eq!(title(&rt), "The first plan");
+    assert!(element(&rt, TITLE_WITHIN_KEY).is_some(), "with the folder it is in");
     press(&mut rt, NEW_CHAT_KEY);
     assert_eq!(title(&rt), "Chat");
+    assert!(element(&rt, TITLE_WITHIN_KEY).is_none());
     send(&world, &mut rt, "The second plan");
 
     let second = host.chat(id_of(&rt)).unwrap().session.unwrap();
@@ -856,6 +858,8 @@ fn the_sidebar_lists_the_chats_of_every_project() {
     until(&mut rt, "the chat of the other project", |rt| shows(rt, "About Minutes of Monday"));
     let shown = host.chat(id_of(&rt)).unwrap();
     assert_eq!((shown.directory, title(&rt).as_str()), (notes.clone(), "Minutes of Monday"));
+    let within = text_of(&rt, TITLE_WITHIN_KEY).unwrap();
+    assert!(notes.as_str().ends_with(&format!("/{within}")), "{within}");
     assert_eq!(a11y_node(&rt, &chat("ses_notes")).unwrap().is_selected(), Some(true));
     // What works for the user writes in the projects they went to (`child-process-write-fence` BR-03).
     has_on_record(&world, &mut rt, &[notes.clone(), world.directory()]);
@@ -1126,7 +1130,7 @@ fn the_first_page_is_home() {
 
     let host = world.start();
     let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
-    assert_eq!(text_of(&rt, GREETING_KEY).as_deref(), Some("What shall we work on?"));
+    assert_eq!(label_of(&rt, GREETING).as_deref(), Some("What shall we work on?"));
     assert!(element(&rt, SIDEBAR_KEY).is_some());
     fill(&mut rt, COMPOSER, "typed at home");
     assert_eq!(value(&rt, COMPOSER), "typed at home");
@@ -1135,7 +1139,7 @@ fn the_first_page_is_home() {
     fill(&mut rt, COMPOSER, "A first question");
     key(&mut rt, Key::Enter, Mods::CMD);
     until(&mut rt, "the turn", |_| world.engine.prompts_of("A first question") == 1);
-    assert!(element(&rt, GREETING_KEY).is_none(), "something was said");
+    assert!(element(&rt, GREETING).is_none(), "something was said");
     type_text(&mut rt, "and one more");
     assert_eq!(value(&rt, COMPOSER), "and one more", "the page moved, and the keys still go to the field");
 }
@@ -1158,7 +1162,7 @@ fn a_new_chat_is_one_shortcut_away_on_every_page() {
         key(&mut rt, Key::Command(pressed), mods);
         assert!(host.shows(id_of(&rt), Surface::Conversation), "from {page:?}");
         assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);
-        assert!(element(&rt, GREETING_KEY).is_some());
+        assert!(element(&rt, GREETING).is_some());
         assert_eq!(label_of(&rt, &chat_key(&session)).as_deref(), Some(text));
         assert_eq!(host.open_windows().len(), 1, "it is the same window");
     }
@@ -1201,7 +1205,7 @@ fn a_chat_needs_no_folder_to_be_chosen_first() {
     let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
     until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
     assert!(Path::new(default.as_str()).is_dir());
-    assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, WINDOW_ERROR_KEY).is_none());
+    assert!(element(&rt, GREETING).is_some() && element(&rt, WINDOW_ERROR_KEY).is_none());
     ready_to_chat(&world, &mut rt, "sam");
     let first = send(&world, &mut rt, "A first question");
     assert_eq!(world.engine.state().chats[&first].location["directory"], default.as_str());
@@ -1225,7 +1229,7 @@ fn a_chat_needs_no_folder_to_be_chosen_first() {
         host.ingest_deep_link(&gone).unwrap();
         until(&mut rt, "the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
         press(&mut rt, way);
-        until(&mut rt, way, |rt| is_in(rt, folder, None) && element(rt, GREETING_KEY).is_some());
+        until(&mut rt, way, |rt| is_in(rt, folder, None) && element(rt, GREETING).is_some());
     }
 
     let mut beside = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
@@ -1346,11 +1350,9 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
             prompt: name.into(),
             enabled: true,
             schedule: ScheduleSpec::Interval { every_minutes },
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: world.clock.now_utc(),
             next_due: None,
-            queued: None,
         })
         .unwrap();
     }

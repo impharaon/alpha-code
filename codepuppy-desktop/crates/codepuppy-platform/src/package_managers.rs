@@ -10,9 +10,11 @@
 
 mod asked;
 mod command;
+mod destinations;
 mod homebrew;
 mod installer;
 mod installs;
+mod managers;
 mod run;
 
 #[cfg(target_os = "macos")]
@@ -43,7 +45,10 @@ use crate::network::UserProxy;
 use crate::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES};
 pub use asked::ShellCommand;
 use claims::{ClaimService, Peer, ProcessIdentity};
+use destinations::Awaited;
+pub use destinations::{Called, Destination, Landed, may_write, words_of};
 pub use homebrew::HomebrewInstallation;
+pub use managers::{cargo_caches, package_manager_variables, told_by_the_user, usual_places};
 use run::Run;
 
 /// How the helper begins the request for its command.
@@ -127,6 +132,8 @@ pub struct PackageLease {
     pub execution_id: String,
     /// The programs this process runs, in the order of their proofs.
     pub nodes: Vec<String>,
+    /// Whether [`EnginePackageManagers::finish`] says something of the installations of the command.
+    pub awaited: bool,
     pub helper_service: String,
     pub helper: PathBuf,
     /// The proofs, a line each: what the shell alone may read.
@@ -216,14 +223,21 @@ impl Drop for EnginePackageManagers {
 
 impl EnginePackageManagers {
     /// Takes on what of `plan` stands in `command`, may leave, and starts with a program the fence protects. The
-    /// rest stays in the fence, so a lease may name nothing. An error when there is no service.
-    pub fn authorize(&self, command: &ShellCommand<'_>, plan: Vec<PlannedCommand>) -> io::Result<PackageLease> {
+    /// rest stays in the fence, so a lease may name nothing. An error when there is no service. `awaited` are the
+    /// installations of the command: [`Self::finish`] says what came of them.
+    pub fn authorize(
+        &self,
+        command: &ShellCommand<'_>,
+        plan: Vec<PlannedCommand>,
+        awaited: Vec<Destination>,
+    ) -> io::Result<PackageLease> {
         let engine = &self.0;
         let confirmed = command.confirmed(plan, &engine.setup.variables).into_iter();
         let ours = confirmed.filter_map(|told| engine.bound(told, command.is_open));
         let mut lease = PackageLease {
             execution_id: fresh_id()?,
             nodes: Vec::new(),
+            awaited: !awaited.is_empty(),
             helper_service: engine.service_name.clone(),
             helper: engine.setup.helper.clone(),
             proofs: Redacted::new(String::new()),
@@ -238,14 +252,16 @@ impl EnginePackageManagers {
             nodes.insert(command.node_id.clone(), Node { command, state: NodeState::Pending(proof) });
         }
         lease.proofs = Redacted::new(proofs);
-        if nodes.is_empty() {
+        if nodes.is_empty() && awaited.is_empty() {
             return Ok(lease);
         }
+        let taken = || nodes.values().map(|node| &node.command);
+        let awaited: Vec<_> = awaited.into_iter().map(|to| Awaited::begin(to, taken())).collect();
         let mut ledger = engine.ledger();
         if !ledger.is_open {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        if ledger.service.is_none() {
+        if ledger.service.is_none() && !nodes.is_empty() {
             let known = Arc::downgrade(engine);
             let answer = move |claim: &Claim, peer: &Peer| {
                 known.upgrade().map_or(Grant::Refused(Refusal::Inactive), |engine| engine.grant(claim, peer))
@@ -254,6 +270,7 @@ impl EnginePackageManagers {
             ledger.service = Some(service);
         }
         ledger.executions.insert(lease.execution_id.clone(), Execution { nodes, shell: None });
+        ledger.awaited.insert(lease.execution_id.clone(), awaited);
         Ok(lease)
     }
 
@@ -270,11 +287,19 @@ impl EnginePackageManagers {
         is_bound
     }
 
-    /// The shell of `execution` has ended, or was given up: so does what still runs for it.
-    pub fn finish(&self, execution: &str, reason: PackageStop) {
+    /// The shell of `execution` is given up for `reason`: so is what runs for it, and nothing more is started.
+    pub fn cancel(&self, execution: &str, reason: PackageStop) {
         let ended = self.0.ledger().executions.remove(execution);
         ended.into_iter().for_each(|execution| execution.stop(reason));
         self.0.changed.notify_all();
+    }
+
+    /// The shell of `execution` has ended, and with it what still runs for it. Returns what came of its installations,
+    /// also of a shell that was given up before.
+    pub fn finish(&self, execution: &str) -> Vec<Landed> {
+        self.cancel(execution, PackageStop::Cancelled);
+        let awaited = self.0.ledger().awaited.remove(execution).unwrap_or_default();
+        awaited.into_iter().map(|awaited| awaited.landed(&self.0.setup.variables)).collect()
     }
 
     /// Ends everything that runs for this engine. Nothing is started any more.
@@ -282,6 +307,7 @@ impl EnginePackageManagers {
         let (ended, service) = {
             let mut ledger = self.0.ledger();
             ledger.is_open = false;
+            ledger.awaited.clear();
             (std::mem::take(&mut ledger.executions), ledger.service.take())
         };
         ended.into_values().for_each(|execution| execution.stop(reason));
@@ -345,6 +371,8 @@ struct Ledger {
     /// Started for the first command that needs it.
     service: Option<ClaimService>,
     executions: BTreeMap<String, Execution>,
+    /// The installations of a shell, until it has ended.
+    awaited: BTreeMap<String, Vec<Awaited>>,
     /// By the digest of the authorization alone. It outlives its command, so that one who shows it again is told so.
     authorizations: BTreeMap<Sha256Digest, Granted>,
     /// How many processes run.

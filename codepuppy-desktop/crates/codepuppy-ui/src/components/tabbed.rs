@@ -3,7 +3,7 @@
 
 use rune::{Beat, El, FocusGroupAxis, Key, KeyHandler, LoopSpec, Mods, ScrollSpec, Sequence, TxHandler, col, el, row};
 
-use super::draw::{Draw, outlined, raised, ringed};
+use super::draw::{Draw, around, outlined, raised, ringed};
 use super::item::{Chosen, Item, ListKey, entry_key, item_key, items};
 use super::layout::{TextSize, Weight};
 use super::tabs::{Tabs, close_key};
@@ -259,6 +259,7 @@ impl Part for TerminalTabs {
         };
         let list = list.children(tabs);
         let strip = row().min_w(0.0).shrink().scroll_x().child(list);
-        row().w_full().items_center().gap(4.0).child(strip).children(draw.nodes(&self.add))
+        let line = row().w_full().items_center().gap(4.0).child(strip).children(draw.nodes(&self.add));
+        around(self.key.as_str(), line)
     }
 }

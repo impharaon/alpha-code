@@ -1,7 +1,8 @@
 //! Two-phase admission of automation runs. The staged prompt is found again by its minted message
 //! id: in the inbox while it waits, as a message once the engine took it. Its turn is over at an idle
 //! mark after it, once nothing the turn left in the background can wake the session again: each such
-//! wake goes on with the same turn and ends it with an idle mark of its own.
+//! wake goes on with the same turn and ends it with an idle mark of its own. The turn of an engine that
+//! was gone before it was done has none, and is over as well.
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe, TurnOutcome,
@@ -13,10 +14,12 @@ use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
 use serde_json::{Value, json};
 
-use super::{Effect, Located, PromptRefusal, SessionRefusal};
+use super::{Effect, Located, PromptRefusal, SessionRefusal, model_body};
 use crate::client::{EngineRequest, ExchangeFailure, NotSentReason};
 use crate::connection::EngineConnectionHandle;
-use crate::connection::history::{EngineReadError, read_active, read_background, read_messages};
+use crate::connection::history::{
+    Background, EngineReadError, read_active, read_background, read_info, read_messages, was_cut_off,
+};
 use crate::session_shapes::{delivery_name, delivery_of, text};
 
 /// Marks a prompt as the start of an automation run, and the session it runs in; the desktop's session
@@ -177,18 +180,26 @@ impl EngineConnectionHandle {
     /// session that has come to rest wrote its idle mark before. A stopped run waits for neither.
     fn read_turn(&self, staged: &StagedPromptRef) -> Result<StagedProbe, EngineReadError> {
         let session = &staged.session_id;
-        let at_work = if self.was_stopped(&staged.message_id) {
-            AtWork { background: false, session: read_active(self, session)? }
-        } else {
-            AtWork { background: read_background(self, session)?, session: read_active(self, session)? }
-        };
+        let background =
+            if self.was_stopped(&staged.message_id) { Background::default() } else { read_background(self, session)? };
+        let at_work = AtWork { background: background.runs, session: read_active(self, session)? };
         let mut messages = Vec::new();
         let mut cursor = None;
         for _ in 0..MAX_PAGES {
             let (page, next) = read_messages(self, session, PAGE, cursor.as_deref())?;
             messages.extend(page);
-            if let Some(probe) = turn_probe(&messages, &staged.message_id, at_work) {
-                return Ok(probe);
+            match turn_probe(&messages, &staged.message_id, at_work) {
+                Some(StagedProbe::Running { turn }) if self.is_left_open(session, at_work) => {
+                    return Ok(StagedProbe::Finished { turn, outcome: TurnOutcome::CutOff });
+                }
+                // It went idle to wait for what will not come.
+                Some(StagedProbe::Finished { turn, outcome: TurnOutcome::Completed { .. } })
+                    if background.is_cut_off =>
+                {
+                    return Ok(StagedProbe::Finished { turn, outcome: TurnOutcome::CutOff });
+                }
+                Some(probe) => return Ok(probe),
+                None => {}
             }
             cursor = next;
             if cursor.is_none() {
@@ -197,6 +208,12 @@ impl EngineConnectionHandle {
         }
         // It was a message a moment ago: a revert took it back.
         Ok(StagedProbe::Absent)
+    }
+
+    /// Whether the engine that ran the last turn of `session` is gone. Unread, the next probe asks again.
+    fn is_left_open(&self, session: &SessionId, at_work: AtWork) -> bool {
+        let is_quiet = !at_work.background && !at_work.session;
+        is_quiet && read_info(self, session).is_ok_and(|info| was_cut_off(self, session, &info))
     }
 
     /// The last text of the answer `message`, which is among the newest messages of a run that just ended.
@@ -212,7 +229,8 @@ impl AutomationEnginePort for EngineConnectionHandle {
         let staged = &request.staged;
         // The run minted its session's id, and a repeated create returns the same session. Everything the
         // engine does for a session it does in the folder that was named here.
-        self.create_run_session(staged, request.workspace_directory.as_ref(), &[])?;
+        let model = request.model.as_ref().map(|model| ("model", model_body(model)));
+        self.create_run_session(staged, request.workspace_directory.as_ref(), model.as_slice())?;
         let body = json!({
             "id": staged.message_id.as_str(),
             "text": request.prompt,
@@ -227,9 +245,9 @@ impl AutomationEnginePort for EngineConnectionHandle {
 
     fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
         let staged = &question.staged;
-        // Its answer is all that is wanted of it: it hands no work on.
-        let alone = json!([{ "action": "subagent", "resource": "*", "effect": "deny" }]);
-        let more = [("title", json!(QUESTION_TITLE)), ("permissions", alone)];
+        // Its answer is all that is wanted of it: it reads a text of the user and does nothing.
+        let nothing = json!([{ "action": "*", "resource": "*", "effect": "deny" }]);
+        let more = [("title", json!(QUESTION_TITLE)), ("permissions", nothing)];
         self.create_run_session(staged, question.workspace_directory.as_ref(), &more)?;
         let body = json!({
             "id": staged.message_id.as_str(),

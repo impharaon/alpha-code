@@ -12,7 +12,7 @@ mod task;
 
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
 use codepuppy_ui::components::Status;
-use codepuppy_ui::{Command, Message, Node, Tone, UiIntent};
+use codepuppy_ui::{ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
 pub use new::{NewView, Reading};
 pub use plan::{PlanPart, PlanView, Row, RowState, SettingsView};
@@ -100,6 +100,8 @@ pub enum FeatureAction {
     CancelRun(AutomationRunId),
     /// Show what a run that ended made; starts nothing.
     ShowResult(RunRef),
+    /// Fetch the files that the cloud did not hand over yet.
+    FetchFiles,
     /// Go to the chat of a run.
     OpenRunChat(AutomationRunId),
     ShowTab(DetailTab),
@@ -172,7 +174,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remark {
     pub tone: Tone,
-    pub words: Message,
+    pub words: ChoiceLabel,
 }
 
 #[cfg(test)]

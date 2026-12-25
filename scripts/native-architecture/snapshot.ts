@@ -20,6 +20,9 @@ export const names = [
   "module-standards.json",
   "capability-wiring.json",
   "rust-workspaces.json",
+  // The scenes of the permissions and the form of what is found of each (execution-permissions.md §6).
+  "permission-acceptance.json",
+  "permission-evidence.schema.json",
 ]
 const source = "docs/specs/codepuppy-native-upgrade/assets"
 const origin = "impharaon/alpha-work/" + source

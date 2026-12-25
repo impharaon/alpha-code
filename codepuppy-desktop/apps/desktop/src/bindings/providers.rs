@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use codepuppy_account::{KeyMark, KeySource};
+use codepuppy_account::{ByokKeyStatus, KeyMark, KeySource};
 use codepuppy_contracts::models::{ModelSource, ProviderId};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{
@@ -19,7 +19,7 @@ use feature_models::providers::{
 };
 use feature_models::{CustomProviderForm, EndpointProtocol};
 
-use super::models::typed_models;
+use super::models::{place_of, typed_models};
 use super::wall_time::WallTime;
 use crate::application::ServiceTest;
 
@@ -44,7 +44,7 @@ pub struct ProvidersFacts<'a> {
     /// The models as the window resolves them.
     pub models: &'a ModelsSnapshot,
     pub lists: &'a CatalogFacts,
-    pub marks: &'a BTreeMap<ProviderId, KeyMark>,
+    pub keys: &'a ByokKeyStatus,
     pub tests: &'a BTreeMap<ProviderId, ServiceTest>,
     /// Why the last list of the platform did not come, and whether it is being asked for again.
     pub platform_trouble: Option<(ListFailure, bool)>,
@@ -111,26 +111,27 @@ impl ProvidersFacts<'_> {
     }
 
     fn rows(&self, catalog: &I18nCatalog) -> Vec<ProviderRow> {
-        let key = |provider: &ProviderId| match self.marks.get(provider) {
+        let key = |mark: Option<&KeyMark>| match mark {
             None => KeyView::Missing,
             Some(KeyMark { source: KeySource::Environment, .. }) => KeyView::Environment,
             Some(KeyMark { source: KeySource::Saved, end }) => KeyView::Saved(end.clone()),
         };
-        let row = |id: &ProviderId, name: &str, kind| ProviderRow {
+        let row = |id: &ProviderId, name: &str, kind, mark| ProviderRow {
             id: id.clone(),
             name: name.to_owned(),
             kind,
-            key: key(id),
+            key: key(mark),
             test: self.test(id, catalog),
             more: catalog.filled(Message::ProvidersMore, name),
         };
         let keyed = self.byok().into_iter().flat_map(|list| &list.providers);
-        let keyed = keyed.filter(|listed| self.marks.contains_key(&listed.id));
-        let direct =
-            keyed.map(|listed| row(&listed.id, &listed.name, ProviderKind::Direct { brand: listed.brand.clone() }));
+        let direct = keyed.filter_map(|listed| {
+            let mark = self.keys.marks.get(&listed.id)?;
+            Some(row(&listed.id, &listed.name, ProviderKind::Direct { brand: listed.brand.clone() }, Some(mark)))
+        });
         let own = self.own().into_iter().flat_map(CustomProvidersV1::entries).map(|entry| {
             let kind = ProviderKind::Own { host: entry.host().to_owned(), is_on: entry.enabled };
-            row(&entry.provider_id, &entry.display_name, kind)
+            row(&entry.provider_id, &entry.display_name, kind, self.keys.services.get(&place_of(entry)))
         });
         direct.chain(own).collect()
     }
@@ -156,13 +157,24 @@ pub fn typed_service(form: &CustomProviderForm) -> ProbeTarget {
     }
 }
 
-/// Why a provider did not answer as it should, in words; what it said itself stays as it is.
-fn trouble(trouble: &ServiceTrouble) -> ChoiceLabel {
+/// Why a provider did not answer as it should, in words, and behind them what it said itself.
+fn trouble(trouble: &ServiceTrouble, catalog: &I18nCatalog) -> ChoiceLabel {
     match trouble {
         ServiceTrouble::Probe(ProbeFailure::Refused { status, said }) => {
+            let lower = said.to_lowercase();
+            let has_no_model = ["model_not_found", "model not exist"].iter().any(|name| lower.contains(name));
+            let means = match status {
+                _ if has_no_model => Some(Message::ProvidersTestNoModel),
+                401 => Some(Message::ProvidersTestKeyRefused),
+                403 => Some(Message::ProvidersTestKeyNotAllowed),
+                404 if lower.contains("model") => Some(Message::ProvidersTestNoModel),
+                404 => Some(Message::ProvidersTestNotThere),
+                _ => None,
+            };
             let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-            let (dot, said) = if said.is_empty() { ("", String::new()) } else { (" · ", said) };
-            ChoiceLabel::Text(format!("HTTP {status}{dot}{said}"))
+            let parts = [means.map(|means| catalog.text(means).to_owned()), Some(format!("HTTP {status}")), Some(said)];
+            let parts: Vec<String> = parts.into_iter().flatten().filter(|part| !part.is_empty()).collect();
+            ChoiceLabel::Text(parts.join(" · "))
         }
         ServiceTrouble::Probe(ProbeFailure::Timeout) => Message::ProvidersTestTimeout.into(),
         ServiceTrouble::Probe(ProbeFailure::Unreachable) => Message::ProvidersTestUnreachable.into(),
@@ -178,7 +190,7 @@ fn test_view(test: &ServiceTest, passed: Message, catalog: &I18nCatalog) -> Test
     match test.answer() {
         None => TestView::Running,
         Some(Ok(took)) => TestView::Passed(catalog.filled(passed, &took.as_millis().to_string())),
-        Some(Err(why)) => TestView::Failed(trouble(why)),
+        Some(Err(why)) => TestView::Failed(trouble(why, catalog)),
     }
 }
 
@@ -301,7 +313,7 @@ mod tests {
     struct Sample {
         models: ModelsSnapshot,
         lists: CatalogFacts,
-        marks: BTreeMap<ProviderId, KeyMark>,
+        keys: ByokKeyStatus,
         tests: BTreeMap<ProviderId, ServiceTest>,
     }
 
@@ -316,7 +328,7 @@ mod tests {
             Self {
                 models: ModelsSnapshot::initial(AccountEpoch::new(1)),
                 lists: CatalogFacts { platform_list, ..CatalogFacts::shipped() },
-                marks: BTreeMap::new(),
+                keys: ByokKeyStatus::default(),
                 tests: BTreeMap::new(),
             }
         }
@@ -325,7 +337,7 @@ mod tests {
             ProvidersFacts {
                 models: &self.models,
                 lists: &self.lists,
-                marks: &self.marks,
+                keys: &self.keys,
                 tests: &self.tests,
                 platform_trouble: None,
                 platform_at: None,
@@ -371,11 +383,13 @@ mod tests {
         let mark = |source, end: &str| KeyMark { source, end: end.to_owned() };
         let marks =
             [(id("deepseek"), mark(KeySource::Environment, "0001")), (id("zhipuai"), mark(KeySource::Saved, "0002"))];
-        let refused =
-            |said: &str| Err(ServiceTrouble::Probe(ProbeFailure::Refused { status: 403, said: said.to_owned() }));
+        let refused = |status: u16, said: &str| {
+            Err(ServiceTrouble::Probe(ProbeFailure::Refused { status, said: said.to_owned() }))
+        };
         let answer = |answer: ServiceAnswer| {
             let tests = [(id("zhipuai"), ServiceTest::Answered(answer))].into();
-            let sample = Sample { tests, marks: marks.clone().into(), ..Sample::new() };
+            let keys = ByokKeyStatus { marks: marks.clone().into(), ..ByokKeyStatus::default() };
+            let sample = Sample { tests, keys, ..Sample::new() };
             sample.facts().rows(&catalog())
         };
         let rows = answer(Ok(Duration::from_millis(320)));
@@ -386,7 +400,15 @@ mod tests {
             "in the order of the list, and nothing of a key of the environment"
         );
         assert_eq!(rows[1].test, Some(TestView::Passed(String::from("可用 · 320 毫秒"))));
-        for (trouble, says) in [(refused("  no\n access "), "HTTP 403 · no access"), (refused(" "), "HTTP 403")] {
+        // What a refusal means is said first; what the service said itself stays behind it.
+        for (trouble, says) in [
+            (refused(401, ""), "密钥没有被接受 · HTTP 401"),
+            (refused(403, "  no\n access "), "这个密钥没有权限 · HTTP 403 · no access"),
+            (refused(404, "The model `m` does not exist"), "没有这个模型 · HTTP 404 · The model `m` does not exist"),
+            (refused(400, "Model Not Exist"), "没有这个模型 · HTTP 400 · Model Not Exist"),
+            (refused(404, "<h1>Not Found</h1>"), "地址不对 · HTTP 404 · <h1>Not Found</h1>"),
+            (refused(500, " "), "HTTP 500"),
+        ] {
             assert_eq!(answer(trouble)[1].test, Some(TestView::Failed(ChoiceLabel::Text(says.to_owned()))));
         }
         let unfinished = answer(Err(ServiceTrouble::Unfinished))[1].test.clone();

@@ -1,40 +1,75 @@
 //! Conversation page binding: the session projection as the conversation page shows it. Of the history it
-//! takes the rows in view, which the page names and the row index of the session finds. It decides
+//! takes the turns around the place the page names, which the row index of the session finds. It decides
 //! nothing; the approval card it shows is the approval desk's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, PartId, SessionId, ToolOrigin};
+use codepuppy_contracts::entities::{
+    CanonicalDirectory, CanonicalToolId, MessageId, PartId, SessionId, ToolLocation, ToolOrigin,
+};
+use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind, ElicitationOwner};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::{
+    ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat,
+};
+use codepuppy_models::{ModelChoice, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::can_remember;
-use codepuppy_permissions::fingerprint::classify_risk;
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
 use codepuppy_session::SubmissionState as SessionSubmission;
-use codepuppy_session::composer::{AGENTS_COMMAND, Offer, OfferGroup, OfferSection};
+use codepuppy_session::composer::{
+    AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
+};
 use codepuppy_session::record::{ChatFigures, ContextGroups, ContextSource, ContextUsage, SourceKind};
-use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent, SessionTimeline, TimelineRow};
-use codepuppy_session::tool_display::{ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance};
+use codepuppy_session::timeline::{
+    ExecutionStatus, MessageRole, PartContent, SessionTimeline, Span, TimelineRow, TurnFacts, TurnPhase,
+};
+use codepuppy_session::tool_display::{
+    MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
+};
 use codepuppy_session::{
-    AttachmentRef, DraftKey, Elicitation, ElicitationState, Helper, ScrollAnchor, Snapshot as SessionSnapshot,
+    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, ScrollAnchor, Snapshot as SessionSnapshot,
     TranscriptPrefetchState, ViewportKey,
 };
-use codepuppy_ui::{I18nCatalog, Message};
+use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
+use codepuppy_ui::frame::TITLE_STATUS_KEY;
+use codepuppy_ui::{I18nCatalog, IconName, Message};
 use feature_conversation::{
-    AttachmentChipView, ChatView, CheckpointView, ChipStatus, ContextDetailView, ContextView, ElicitationControl,
-    ElicitationFieldView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
-    OfferGroupView, OfferLineView, OffersView, ParentView, ProvenanceView, QueuedPromptView, SubmissionState,
-    TimelineAnchor, TimelineItemView, TimelineScroll, ToolCardView, ToolStatusView, ViewProps,
+    AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
+    ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
+    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
+    ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
+    ProviderView, QueuedPromptView, SendingView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView,
+    TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps,
 };
+use feature_models::ByokProviderRow;
 
 use crate::application::approval_desk::PendingApproval;
+use crate::bindings::models as models_binding;
 
-const fn provenance(provenance: ToolProvenance) -> ProvenanceView {
-    match provenance {
-        ToolProvenance::CodepuppyCloud => ProvenanceView::CodepuppyCloud,
-        ToolProvenance::Builtin => ProvenanceView::Builtin,
-        ToolProvenance::Connector => ProvenanceView::Connector,
-        ToolProvenance::ThirdParty => ProvenanceView::ThirdParty,
+/// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
+/// `packages/schema/src/tool-identity.ts` put them together: where it is registered, whose it is there and its
+/// name. None has a sign that is not seen: whoever supplies a tool chose them.
+fn segments(id: &str) -> [String; 3] {
+    // The sign of the escapes last: it may stand before what looks like one.
+    const ESCAPES: [(&str, &str); 6] =
+        [("%3A", ":"), ("%2A", "*"), ("%3F", "?"), ("%5C", "\\"), ("%2F", "/"), ("%25", "%")];
+    let plain = |part: &str| ESCAPES.iter().fold(part.to_owned(), |part, (escape, sign)| part.replace(escape, sign));
+    let mut parts = id.splitn(3, ':').map(|part| sanitize(&plain(part), MAX_TOOL_TITLE_CHARS));
+    std::array::from_fn(|_| parts.next().unwrap_or_default())
+}
+
+/// Whose tool `tool` is. `owner` is what it belongs to where it is registered.
+fn tool_source(tool: &ToolDisplaySnapshotV1, owner: String) -> ToolSourceView {
+    match (tool.provenance(), tool.origin) {
+        (ToolProvenance::CodepuppyCloud, _) => ToolSourceView::Cloud,
+        (ToolProvenance::Builtin, ToolOrigin::Builtin | ToolOrigin::BuiltinV2) => ToolSourceView::Builtin,
+        (ToolProvenance::Builtin | ToolProvenance::Connector, _) => ToolSourceView::Bundled,
+        (ToolProvenance::ThirdParty, ToolOrigin::Mcp) => ToolSourceView::Connector(owner),
+        // The engine reported the call and not what the tool is.
+        (ToolProvenance::ThirdParty, ToolOrigin::Plugin) if owner.is_empty() => ToolSourceView::Unknown,
+        (ToolProvenance::ThirdParty, _) => ToolSourceView::Plugin,
     }
 }
 
@@ -43,6 +78,7 @@ const fn tool_status(status: ToolCallStatus) -> ToolStatusView {
         ToolCallStatus::Pending | ToolCallStatus::Running => ToolStatusView::Running,
         ToolCallStatus::Completed => ToolStatusView::Done,
         ToolCallStatus::Error => ToolStatusView::Error,
+        ToolCallStatus::Unknown => ToolStatusView::Unknown,
     }
 }
 
@@ -107,18 +143,9 @@ pub fn offer_words(offer: &Offer, tier: PermissionTier, catalog: &I18nCatalog) -
     let said = |name: Message, detail: Message| (catalog.text(name).to_owned(), catalog.text(detail).to_owned());
     match offer {
         Offer::Command(command) => {
-            let known = match command.name.as_str() {
-                "init" => Some(Message::ComposerInit),
-                "review" => Some(Message::ComposerReview),
-                "skill-creator" => Some(Message::ComposerSkillCreator),
-                "agent-creator" => Some(Message::ComposerAgentCreator),
-                "customize-codepuppy" => Some(Message::ComposerCustomize),
-                "integrate-project" => Some(Message::ComposerIntegrate),
-                "codepuppy-workspace" => Some(Message::ComposerWorkspace),
-                _ => None,
-            };
             let own = || command.description.clone().unwrap_or_default();
-            (format!("/{}", command.name), known.map_or_else(own, |known| catalog.text(known).to_owned()))
+            let known = own_words(&command.name).map(|known| catalog.text(known).to_owned());
+            (format!("/{}", command.name), known.unwrap_or_else(own))
         }
         Offer::ManageAgents => (format!("/{AGENTS_COMMAND}"), catalog.text(Message::ComposerAgents).to_owned()),
         Offer::Attach => said(Message::ConversationAttach, Message::ComposerAttachDetail),
@@ -149,6 +176,63 @@ pub fn offer_words(offer: &Offer, tier: PermissionTier, catalog: &I18nCatalog) -
     }
 }
 
+/// The sign of `offer`, and how its name is written.
+const fn offer_look(offer: &Offer) -> (OfferIcon, OfferLook) {
+    match offer {
+        Offer::Command(command) => {
+            let icon = match command.origin {
+                CommandOrigin::Builtin => OfferIcon::Command,
+                CommandOrigin::Skill => OfferIcon::Skill,
+                CommandOrigin::Project => OfferIcon::Project,
+                CommandOrigin::Connector => OfferIcon::Connector,
+            };
+            (icon, OfferLook::Typed)
+        }
+        Offer::ManageAgents => (OfferIcon::Command, OfferLook::Typed),
+        Offer::Attach => (OfferIcon::Attach, OfferLook::Name),
+        Offer::OpenTerminal => (OfferIcon::Terminal, OfferLook::Name),
+        Offer::Plan { .. } | Offer::Agent { .. } => (OfferIcon::Mode, OfferLook::Name),
+        Offer::Subagent { .. } => (OfferIcon::Agent, OfferLook::Typed),
+        Offer::File { .. } => (OfferIcon::File, OfferLook::Path),
+        Offer::Resource(_) => (OfferIcon::Resource, OfferLook::Name),
+        Offer::Extensions => (OfferIcon::Extensions, OfferLook::Name),
+    }
+}
+
+/// Where `offer` comes from, and whether that is the user. Whether a skill came with the application is only
+/// known of those this page has words for.
+fn offer_tag(offer: &Offer) -> (Option<Message>, bool) {
+    let tag = match offer {
+        Offer::Command(command) => match command.origin {
+            CommandOrigin::Builtin => Message::ComposerFromBuiltin,
+            CommandOrigin::Skill if own_words(&command.name).is_some() => Message::ComposerFromBuiltin,
+            CommandOrigin::Skill => return (None, false),
+            CommandOrigin::Project => Message::ComposerCommandsProject,
+            CommandOrigin::Connector => Message::ComposerCommandsConnectors,
+        },
+        Offer::ManageAgents => Message::ComposerFromBuiltin,
+        Offer::Subagent { name, .. } if matches!(name.as_str(), "general" | "explore") => Message::ComposerFromBuiltin,
+        Offer::Subagent { .. } => Message::ComposerFromUser,
+        Offer::Resource(_) => Message::ComposerCommandsConnectors,
+        _ => return (None, false),
+    };
+    (Some(tag), tag == Message::ComposerFromUser)
+}
+
+/// What this application says of the command `name`, if it is one it knows.
+fn own_words(name: &str) -> Option<Message> {
+    Some(match name {
+        "init" => Message::ComposerInit,
+        "review" => Message::ComposerReview,
+        "skill-creator" => Message::ComposerSkillCreator,
+        "agent-creator" => Message::ComposerAgentCreator,
+        "customize-codepuppy" => Message::ComposerCustomize,
+        "integrate-project" => Message::ComposerIntegrate,
+        "codepuppy-workspace" => Message::ComposerWorkspace,
+        _ => return None,
+    })
+}
+
 /// The open list of a composer as the page shows it.
 pub fn offers_view(
     groups: &[OfferGroup],
@@ -159,7 +243,9 @@ pub fn offers_view(
 ) -> OffersView {
     let line = |offer: &Offer| {
         let (name, detail) = offer_words(offer, tier, catalog);
-        OfferLineView { name, detail, enabled: offer.is_enabled() }
+        let (icon, look) = offer_look(offer);
+        let (tag, is_own) = offer_tag(offer);
+        OfferLineView { icon, look, name, detail, tag, is_own, enabled: offer.is_enabled() }
     };
     let title = |section| match section {
         OfferSection::BuiltinCommands => Message::ComposerCommandsBuiltin,
@@ -180,7 +266,9 @@ pub fn offers_view(
         });
         OfferGroupView { title: group.section.map(title), hint, lines: group.offers.iter().map(line).collect() }
     };
-    OffersView { groups: groups.iter().map(group).collect(), marked }
+    let are_commands = |offer: &Offer| matches!(offer, Offer::Command(_) | Offer::ManageAgents);
+    let are_mentions = !groups.iter().flat_map(|group| &group.offers).any(are_commands);
+    OffersView { are_mentions, groups: groups.iter().map(group).collect(), marked }
 }
 
 /// Whether a tool's cards fold: those of commands and of file edits do.
@@ -192,27 +280,50 @@ fn folds(tool: &ToolDisplaySnapshotV1) -> bool {
 
 /// What a page shows of `row`, which the turn that runs still writes if `is_writing`. A card that folds is open
 /// in a window that is among those that `opened` it.
+fn timeline_row(row: TimelineRow<'_>, opened: &BTreeSet<PartId>, is_writing: bool) -> TimelineRowView {
+    TimelineRowView {
+        part: row.part.id.clone(),
+        message: row.message.id.clone(),
+        is_users: row.message.role == MessageRole::User,
+        begins_turn: row.begins_turn(),
+        item: timeline_item(row, opened, is_writing),
+    }
+}
+
+const fn time(span: Span) -> TimeView {
+    TimeView { began: span.began, took: span.millis() }
+}
+
+fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, opened: &BTreeSet<PartId>) -> ToolCardView {
+    let [_, owner, name] = segments(tool.canonical_id.as_str());
+    ToolCardView {
+        // What a tool calls itself is not its name.
+        name: if name.is_empty() { String::from("?") } else { name },
+        source: tool_source(tool, owner),
+        summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
+        purpose: tool.facts.purpose.clone(),
+        error: tool.facts.error.clone(),
+        is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
+        status: tool_status(tool.status),
+        time: time(tool.facts.time),
+        expanded: folds(tool).then(|| opened.contains(id)),
+    }
+}
+
 fn timeline_item(row: TimelineRow<'_>, opened: &BTreeSet<PartId>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
-            MessageRole::User => {
-                TimelineItemView::UserText { message: row.message.id.clone(), text: text.text.clone() }
-            }
+            MessageRole::User => TimelineItemView::UserText { text: text.text.clone() },
             MessageRole::Assistant => {
                 TimelineItemView::AssistantText { text: text.text.clone(), is_streaming: is_writing }
             }
         },
-        PartContent::Reasoning(reasoning) => TimelineItemView::Reasoning { summary: reasoning.summary.clone() },
-        PartContent::ToolCall(call) => TimelineItemView::ToolCard(ToolCardView {
-            part: row.part.id.clone(),
-            title: call.display.title.clone(),
-            summary: (!call.display.is_metadata_only() && !call.display.summary.is_empty())
-                .then(|| call.display.summary.clone()),
-            provenance: provenance(call.display.provenance()),
-            risk: call.display.risk,
-            status: tool_status(call.display.status),
-            expanded: folds(&call.display).then(|| opened.contains(&row.part.id)),
-        }),
+        PartContent::Reasoning(reasoning) => TimelineItemView::Reasoning {
+            summary: reasoning.summary.clone(),
+            time: time(reasoning.time),
+            is_streaming: is_writing,
+        },
+        PartContent::ToolCall(call) => TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, opened)),
         PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
             name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
             status: ChipStatus::Plain,
@@ -227,26 +338,161 @@ fn timeline_item(row: TimelineRow<'_>, opened: &BTreeSet<PartId>, is_writing: bo
     }
 }
 
-/// Puts the rows `viewport` has in view on `page`, where its window scrolled to in the chat. `opened` are the
-/// tool cards it opened.
+/// The turns a page has over and under the first one in view, so that there is always more to scroll to. At its
+/// end a chat has all of them over that.
+const TURNS_ABOVE: usize = 4;
+const TURNS_BELOW: usize = 6;
+/// The most rows a page reads for them. Only a turn of thousands of steps is not whole then.
+const MOST_ROWS: usize = 4096;
+
+/// The rows of `timeline` a page has whose window is at `anchor`, with the place of the first. They are whole
+/// turns: the steps of one stand behind one line, which tells how many there are.
+fn rows_around(timeline: &SessionTimeline, total: usize, anchor: TimelineAnchor) -> (usize, Vec<TimelineRow<'_>>) {
+    let least = feature_conversation::viewport(total, anchor);
+    let (place, above, below) = match anchor {
+        TimelineAnchor::FollowTail => (total, TURNS_ABOVE + TURNS_BELOW, 0),
+        TimelineAnchor::Pinned { item } => (item, TURNS_ABOVE, TURNS_BELOW),
+    };
+    let mut rows = VecDeque::from(timeline.rows(least.clone()));
+    let (mut start, mut end) = (least.start, least.end);
+    // Where the turns begin that the page has, first those over the place, then those from there on.
+    let begins = |rows: &VecDeque<TimelineRow<'_>>, start: usize| -> Vec<usize> {
+        rows.iter().enumerate().filter(|(_, row)| row.begins_turn()).map(|(index, _)| start + index).collect()
+    };
+    // The last turn that begins at or before the first row there has to be, with enough turns between.
+    let first = |begun: &[usize]| {
+        let over = begun.iter().filter(|begin| **begin < place).count();
+        let enough = over.checked_sub(above).and_then(|index| begun.get(index)).copied()?;
+        begun.iter().copied().take_while(|begin| *begin <= least.start.min(enough)).last()
+    };
+    let after = |begun: &[usize]| {
+        let mut under = begun.iter().copied().filter(|begin| *begin >= place);
+        let enough = if below == 0 { least.end } else { under.nth(below)? };
+        begun.iter().copied().find(|begin| *begin >= least.end.max(enough))
+    };
+    let mut chunk = 4;
+    while start > 0 && rows.len() < MOST_ROWS && first(&begins(&rows, start)).is_none() {
+        let from = start.saturating_sub(chunk);
+        timeline.rows(from..start).into_iter().rev().for_each(|row| rows.push_front(row));
+        (start, chunk) = (from, chunk * 2);
+    }
+    chunk = 4;
+    while end < total && rows.len() < MOST_ROWS && after(&begins(&rows, start)).is_none() {
+        let to = end.saturating_add(chunk).min(total);
+        rows.extend(timeline.rows(end..to));
+        (end, chunk) = (to, chunk * 2);
+    }
+    let begun = begins(&rows, start);
+    let end = after(&begun).unwrap_or(end);
+    let first = first(&begun).unwrap_or(start);
+    rows.truncate(end - start);
+    (first, rows.into_iter().skip(first - start).collect())
+}
+
+/// Puts the turns around the place `viewport` scrolled to in its chat on `page`. `opened` are the tool cards its
+/// window opened.
 pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &ViewportKey, opened: &BTreeSet<PartId>) {
     let Some(timeline) = session.timeline(&viewport.session) else { return };
     let first = timeline.first_row(&session.scroll_anchor(viewport));
     page.anchor = first.map_or(TimelineAnchor::FollowTail, |item| TimelineAnchor::Pinned { item });
     page.total_rows = timeline.row_count();
-    let in_view = feature_conversation::viewport(page.total_rows, page.anchor);
-    let rows = timeline.rows(in_view.clone());
+    let (first_row, rows) = rows_around(timeline, page.total_rows, page.anchor);
     let running = match timeline.status() {
         ExecutionStatus::Running { turn_id } => Some(turn_id),
         _ => None,
     };
     let last = page.total_rows.checked_sub(1);
-    let shown = in_view.zip(rows).map(|(place, row)| {
+    let shown = rows.into_iter().enumerate().map(|(index, row)| {
         // A turn writes at the end. Before its first word the last row is one of the turn before.
-        let is_writing = Some(place) == last && running == Some(&row.message.turn_id);
-        timeline_item(row, opened, is_writing)
+        let is_writing = Some(first_row + index) == last && running == Some(&row.message.turn_id);
+        timeline_row(row, opened, is_writing)
     });
-    page.timeline = shown.collect();
+    (page.first_row, page.timeline) = (first_row, shown.collect());
+}
+
+/// The mode or the agent the engine calls `id`. The first builds of this application had another name.
+fn agent_view(id: &str) -> AgentView {
+    let name = id.strip_prefix("alpha-").map_or_else(|| id.to_owned(), |mode| format!("codepuppy-{mode}"));
+    let tier = PermissionTier::ALL.into_iter().find(|tier| tier.agent_name() == Some(&*name));
+    match tier {
+        Some(tier) => AgentView::Tier(tier),
+        None if id == ENGINE_AGENT => AgentView::Tier(PermissionTier::Auto),
+        None if id == PLAN_AGENT => AgentView::Plan,
+        None => AgentView::Named(id.to_owned()),
+    }
+}
+
+/// The time of day `at` where the user is, `ahead` minutes east of Greenwich.
+pub fn hour(at: UtcTimestamp, ahead: i16, catalog: &I18nCatalog) -> String {
+    let minutes = at.epoch_millis().div_euclid(60_000).saturating_add(i64::from(ahead)).rem_euclid(24 * 60);
+    catalog.time_of_day(minutes / 60, minutes % 60)
+}
+
+/// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is.
+pub fn turns(
+    page: &ViewProps,
+    timeline: &SessionTimeline,
+    models: &ModelsSnapshot,
+    hour: impl Fn(UtcTimestamp) -> String,
+) -> BTreeMap<MessageId, TurnView> {
+    let name = |model: &EngineModelRef| {
+        let is_it = |choice: &&ModelChoice| {
+            (&choice.key.provider_id, &choice.key.model_id) == (&model.provider_id, &model.model_id)
+        };
+        let known = models.choices.iter().find(is_it).map(|choice| choice.name.clone());
+        known.unwrap_or_else(|| model.model_id.as_str().to_owned())
+    };
+    let turn = |row: &TimelineRowView| {
+        let TurnFacts { time: span, agent, model, tokens } = timeline.turn_facts(&row.message);
+        let view = TurnView {
+            time: time(span),
+            hour: span.began.map(&hour),
+            agent: agent.as_deref().map(agent_view),
+            provider: model.as_ref().map(|model| model.provider_id.as_str().to_owned()),
+            model: model.as_ref().map(name),
+            tokens: tokens.map(|tokens| tokens.total()).filter(|total| *total > 0),
+            kept: tokens.and_then(|tokens| tokens.kept()),
+            is_whole: span.ended.is_some(),
+        };
+        (row.message.clone(), view)
+    };
+    page.begin_turns().map(turn).collect()
+}
+
+/// What a chat that waits for the user waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    Approval,
+    Answer,
+}
+
+/// What the chat of `timeline` is at, for the title bar; `None` while it rests. The engine says nothing of what a
+/// message calls before that is done: `is_called` says that one is at work.
+pub fn chat_status(timeline: Option<&SessionTimeline>, is_called: bool, waits: Option<WaitsFor>) -> Option<ChatStatus> {
+    let phase = timeline.and_then(SessionTimeline::phase);
+    let runs = timeline.is_some_and(|timeline| {
+        matches!(timeline.status(), ExecutionStatus::Running { .. } | ExecutionStatus::Stopping)
+    });
+    if phase.is_none() && !runs && !is_called {
+        return None;
+    }
+    let waiting = waits.map(|waits| match waits {
+        WaitsFor::Approval => Message::ConversationWaitsApproval,
+        WaitsFor::Answer => Message::ConversationWaitsAnswer,
+    });
+    if let Some(words) = waiting {
+        return Some(ChatStatus::new(TITLE_STATUS_KEY, words).waiting());
+    }
+    let (words, since) = match phase {
+        None if runs => (Message::ConversationTurnRunning, None),
+        None => (Message::ConversationPrepares, None),
+        Some((TurnPhase::Retries { .. }, _)) => (Message::ConversationRetries, None),
+        Some((TurnPhase::Admitted, since)) => (Message::ConversationPrepares, Some(since)),
+        Some((TurnPhase::AwaitsReply, since)) => (Message::ConversationAwaitsReply, Some(since)),
+        Some((TurnPhase::Writes, since)) => (Message::ConversationReplies, Some(since)),
+        Some((TurnPhase::UsesTool, since)) => (Message::ConversationUsesTool, Some(since)),
+    };
+    Some(ChatStatus::new(TITLE_STATUS_KEY, words).since(since.map(|since| since.epoch_millis())))
 }
 
 /// The anchor the session domain keeps for the chat `id` once `page` was moved by `scroll`.
@@ -280,22 +526,23 @@ pub fn past_chats(
 fn elicitation_control(asked: &Elicitation, field: &ElicitationField) -> Option<ElicitationControl> {
     let typed = || asked.typed(&field.key).to_owned();
     Some(match &field.kind {
-        ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. } => {
-            ElicitationControl::Typed { text: typed() }
+        ElicitationFieldKind::Text { rules, .. } => {
+            let day = (rules.format == Some(ElicitationTextFormat::Date)).then(|| String::from("YYYY-MM-DD"));
+            ElicitationControl::Typed { text: typed(), placeholder: rules.placeholder.clone().or(day) }
         }
+        ElicitationFieldKind::Number { .. } => ElicitationControl::Typed { text: typed(), placeholder: None },
         ElicitationFieldKind::Boolean { .. } => ElicitationControl::Switch { on: asked.is_on(&field.key) },
         ElicitationFieldKind::SingleSelect { options, allow_custom, .. }
         | ElicitationFieldKind::MultiSelect { options, allow_custom, .. } => ElicitationControl::Options {
             options: options
                 .iter()
-                .map(|option| {
-                    let label = match &option.description {
-                        Some(description) => format!("{}：{description}", option.label),
-                        None => option.label.clone(),
-                    };
-                    (label, asked.is_picked(&field.key, &option.value))
+                .map(|option| ElicitationOptionView {
+                    label: option.label.clone(),
+                    detail: option.description.clone(),
+                    is_picked: asked.is_picked(&field.key, &option.value),
                 })
                 .collect(),
+            is_multiple: matches!(field.kind, ElicitationFieldKind::MultiSelect { .. }),
             own: allow_custom.then(typed),
         },
         ElicitationFieldKind::External { url } => ElicitationControl::Page { url: url.clone() },
@@ -303,21 +550,43 @@ fn elicitation_control(asked: &Elicitation, field: &ElicitationField) -> Option<
     })
 }
 
+/// Whether `prompt` is the form the engine makes of what the assistant asks (`toField` of
+/// `packages/core/src/tool/plugin/question.ts`). What the form says of itself does not arrive here.
+fn is_question(prompt: &ElicitationPrompt) -> bool {
+    let is_asked = |(index, field): (usize, &ElicitationField)| {
+        let takes_any = match field.kind {
+            ElicitationFieldKind::SingleSelect { allow_custom, .. }
+            | ElicitationFieldKind::MultiSelect { allow_custom, .. } => allow_custom,
+            _ => false,
+        };
+        takes_any && field.description.is_some() && field.key == format!("q{index}")
+    };
+    prompt.title == "Questions" && !prompt.fields.is_empty() && prompt.fields.iter().enumerate().all(is_asked)
+}
+
 fn elicitation(asked: &Elicitation) -> ElicitationView {
+    let is_question = is_question(&asked.prompt);
     let fields = asked.active().into_iter().filter_map(|(index, field)| {
+        let is_page = matches!(field.kind, ElicitationFieldKind::External { .. });
+        let own = || if is_page { String::new() } else { field.key.clone() };
         Some(ElicitationFieldView {
             index,
-            title: field.title.clone().unwrap_or_else(|| field.key.clone()),
+            title: field.title.clone().unwrap_or_else(own),
             help: field.description.clone(),
             required: field.required,
             control: elicitation_control(asked, field)?,
         })
     });
+    let answer = asked.answer();
     ElicitationView {
         title: asked.prompt.title.clone(),
         source: None,
+        is_question,
         fields: fields.collect(),
-        complete: asked.answer().is_some(),
+        is_supported: asked.is_supported(),
+        // Every question of the assistant needs an answer, though its form does not say so.
+        complete: answer.is_some_and(|answer| !is_question || answer.len() == asked.prompt.fields.len()),
+        is_unfilled: false,
         status: match asked.state {
             ElicitationState::Waiting => ElicitationStatus::Open { refused: false },
             ElicitationState::Refused => ElicitationStatus::Open { refused: true },
@@ -335,7 +604,9 @@ pub fn props(
     preedit: Option<String>,
 ) -> ViewProps {
     let id = key.and_then(|key| key.session.clone());
+    let timeline = id.as_ref().and_then(|id| session.timeline(id));
     let mut props = ViewProps::new(id.clone());
+    props.title = id.as_ref().and_then(|id| session.chat_name(id));
     props.preedit = preedit;
     props.tier = key.map_or(Some(PermissionTier::default()), |key| session.tier(key));
     props.elicitation = session.elicitation_in(id.as_ref()).map(elicitation);
@@ -343,28 +614,27 @@ pub fn props(
         && let Some(draft) = session.drafts.get(key)
     {
         props.draft = draft.text.clone();
-        props.attachments = draft
-            .attachments
-            .iter()
-            .map(|attachment| AttachmentChipView {
-                name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
-                status: if session.media.is_reading(key, &attachment.url) {
-                    ChipStatus::Reading
-                } else {
-                    chip_status(session.media.held_by(key, &attachment.url).map(|(_, entry)| &entry.state))
-                },
-            })
-            .collect();
+        props.attachments = files_of(draft, |url| match session.media.held_by(key, url) {
+            _ if session.media.is_reading(key, url) => ChipStatus::Reading,
+            held => chip_status(held.map(|(_, entry)| &entry.state)),
+        });
     }
-    props.submission = match key.and_then(|key| session.latest_submission(key)).map(|record| record.state) {
+    let sent = key.and_then(|key| session.latest_submission(key));
+    props.submission = match sent.map(|record| record.state) {
         Some(SessionSubmission::Sending) => SubmissionState::Sending,
         Some(SessionSubmission::Unconfirmed { .. }) => SubmissionState::Reconciling,
         Some(SessionSubmission::Rejected { .. }) => SubmissionState::Refused,
         None => SubmissionState::Idle,
     };
-    if let Some(timeline) = id.as_ref().and_then(|id| session.timeline(id)) {
+    let admitted = id.as_ref().and_then(|id| session.admitted.get(id)?.last());
+    let newest = sent.map(|record| &record.submission.message_id).or(admitted);
+    props.newest = newest.map(ToString::to_string);
+    props.sending = key.and_then(|key| on_its_way(session, key, timeline));
+    if let Some(timeline) = timeline {
         props.execution = match timeline.status() {
-            ExecutionStatus::Idle => ExecutionView::Idle,
+            // A chat that was taken back says itself how it goes on.
+            ExecutionStatus::CutOff if timeline.checkpoint().is_none() => ExecutionView::CutOff,
+            ExecutionStatus::Idle | ExecutionStatus::CutOff => ExecutionView::Idle,
             ExecutionStatus::Running { .. } => ExecutionView::Running,
             ExecutionStatus::Stopping => ExecutionView::Stopping,
             ExecutionStatus::Disconnected { pending_reconcile } => {
@@ -384,6 +654,14 @@ pub fn props(
                 delivery: queued.delivery,
             })
             .collect();
+        if timeline.from_the_first().next().is_none()
+            && *timeline.status() == ExecutionStatus::Idle
+            && let Some(message) = props.queued.first().and_then(|first| MessageId::new(first.id.as_str()).ok())
+        {
+            // Nothing runs that it could wait for: a chat begins with it. A message keeps the id it waits with.
+            let QueuedPromptView { text, .. } = props.queued.remove(0);
+            props.sending.get_or_insert(SendingView { message, text, attachments: Vec::new() });
+        }
     }
     // What a message calls is at work before the engine says anything of a turn. What was written since goes out
     // after it.
@@ -400,15 +678,15 @@ pub fn props(
     }
     props.approval = approval.map(|pending| InlineApprovalView {
         title: pending.title.clone(),
-        scope_detail: pending
-            .facts
-            .workspace_directory
-            .as_ref()
-            .map_or_else(String::new, |directory| directory.as_str().to_owned()),
+        scope_detail: String::new(),
         source: None,
         risk: classify_risk(&pending.facts),
         // "Always" is offered only where it can be remembered without widening it.
         allow_always: can_remember(&pending.facts),
+    });
+    props.approval_subject = approval.map(|pending| {
+        let chat = session.timeline(&pending.session);
+        approval_subject(&pending.facts, chat.and_then(|chat| own_part(chat, &pending.facts.canonical_tool_id)))
     });
     props
 }
@@ -460,6 +738,203 @@ pub fn helpers(session: &SessionSnapshot, chat: &SessionId) -> Vec<HelperView> {
     session.helpers_at_work(chat).map(view).collect()
 }
 
+/// The files of `draft`, each with what `status` says about the one at an address.
+fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<AttachmentChipView> {
+    let file = |file: &AttachmentRef| AttachmentChipView {
+        name: file.filename.clone().unwrap_or_else(|| file.url.clone()),
+        status: status(&file.url),
+    };
+    draft.attachments.iter().map(file).collect()
+}
+
+/// The message `key` sent that the engine did not report yet. While a turn runs it is one that waits.
+fn on_its_way(session: &SessionSnapshot, key: &DraftKey, timeline: Option<&SessionTimeline>) -> Option<SendingView> {
+    let sent = session.latest_submission(key).filter(|record| record.state == SessionSubmission::Sending)?;
+    let message = &sent.submission.message_id;
+    if timeline.is_some_and(|timeline| timeline.is_running() || timeline.message(message).is_some()) {
+        return None;
+    }
+    Some(SendingView {
+        message: message.clone(),
+        text: sent.confirmed.text.clone(),
+        attachments: files_of(&sent.confirmed, |_| ChipStatus::Plain),
+    })
+}
+
+/// How many of the last rows of a chat are looked at for a call of the tool an approval is about.
+const LAST_ROWS: usize = 64;
+
+/// The part of the application `tool` is, where one of the last calls of `timeline` proves it.
+fn own_part(timeline: &SessionTimeline, tool: &CanonicalToolId) -> Option<Message> {
+    let end = timeline.row_count();
+    let last = timeline.rows(end.saturating_sub(LAST_ROWS)..end);
+    last.iter().rev().find_map(|row| match &row.part.content {
+        PartContent::ToolCall(call) if call.display.canonical_id == *tool => match call.display.provenance() {
+            ToolProvenance::CodepuppyCloud => Some(Message::StepFromCloud),
+            ToolProvenance::Builtin | ToolProvenance::Connector => Some(Message::StepFromBuiltin),
+            ToolProvenance::ThirdParty => None,
+        },
+        _ => None,
+    })
+}
+
+/// What the engine itself asks for as `action`, with the sign for it.
+fn engine_action(action: &str) -> Option<(IconName, Message)> {
+    Some(match action {
+        "shell" | "bash" => (IconName::Terminal, Message::ApprovalRunsCommand),
+        "edit" => (IconName::Pencil, Message::ApprovalEditsFiles),
+        "external_directory" => (IconName::FolderOpen, Message::ApprovalLeavesProject),
+        "read" => (IconName::File, Message::ApprovalReadsFiles),
+        "glob" => (IconName::Shield, Message::ApprovalFindsFiles),
+        "grep" => (IconName::Shield, Message::ApprovalSearchesFiles),
+        "webfetch" => (IconName::Globe, Message::ApprovalOpensPage),
+        "websearch" => (IconName::Globe, Message::ApprovalSearchesWeb),
+        "task" | "subagent" => (IconName::Bot, Message::ApprovalStartsTask),
+        "todowrite" => (IconName::Shield, Message::ApprovalUpdatesTodos),
+        "lsp" => (IconName::Shield, Message::ApprovalReadsCode),
+        "skill" => (IconName::Shield, Message::ApprovalUsesSkill),
+        "doom_loop" => (IconName::Shield, Message::ApprovalRepeats),
+        _ => return None,
+    })
+}
+
+/// Whether `resource` only tells one question of the extension's gate from the next (`patterns` in `confirm`,
+/// `packages/ext/src/policy/gate.ts`). The gate asks for a tool as a whole.
+fn is_mark_of_the_gate(resource: &str) -> bool {
+    let is_binding = |(binding, _): (&str, &str)| binding == "binding:unknown" || binding.starts_with("sha256:");
+    resource.starts_with("call:") || resource.rsplit_once('@').is_some_and(is_binding)
+}
+
+/// What an approval of `facts` is about, in the words of the user. A tool is told by the name it is registered
+/// under and by who supplies it, never by what it says of itself. `part` is the part of the application it is
+/// proven to be.
+fn approval_subject(facts: &ApprovalFacts, part: Option<Message>) -> ApprovalSubjectView {
+    let [_, owner, tool] = segments(facts.canonical_tool_id.as_str());
+    let resources = &facts.normalized_resources;
+    let is_whole = resources.iter().any(|resource| is_mark_of_the_gate(resource));
+    let is_builtin = matches!(facts.origin, ToolOrigin::Builtin | ToolOrigin::BuiltinV2 | ToolOrigin::Host);
+    // Only what is outside of the project is asked for by the folder.
+    let of_folder = |path: &String| path.strip_suffix("/*").or_else(|| path.strip_suffix("\\*")).map(str::to_owned);
+    let folders: Option<Vec<String>> = resources.iter().map(of_folder).collect();
+    let folders = folders.filter(|folders| !folders.is_empty() && facts.action == ApprovalAction::Tool);
+    let action = match &facts.action {
+        ApprovalAction::Shell { .. } => Some("shell"),
+        ApprovalAction::Write => Some("edit"),
+        ApprovalAction::Outbound { .. } => Some("webfetch"),
+        ApprovalAction::Read if !matches!(tool.as_str(), "glob" | "grep") => Some("read"),
+        ApprovalAction::Tool if folders.is_some() => Some("external_directory"),
+        // Before a call was reported nothing but the name says that the engine asks for something of its own.
+        ApprovalAction::Read | ApprovalAction::Tool if !is_whole && (is_builtin || owner.is_empty()) => Some(&*tool),
+        _ => None,
+    };
+    let all = || folders.as_ref().unwrap_or(resources).join("\n");
+    let (icon, does, target) = match (&facts.action, action.and_then(engine_action)) {
+        (ApprovalAction::NetworkTunnel { .. }, _) => (IconName::Globe, None, all()),
+        (ApprovalAction::PackageInstall, _) if !is_whole => {
+            (IconName::Terminal, Some(Message::ApprovalInstalls), all())
+        }
+        (_, Some((icon, does))) => (icon, Some(does), all()),
+        (_, None) => {
+            // What it is to be used on, where the request says that.
+            let used_on = resources.iter().filter(|on| !is_whole && *on != "*" && **on != tool);
+            let target = std::iter::once(&tool).chain(used_on).cloned().collect::<Vec<_>>().join("\n");
+            (IconName::Shield, Some(Message::ApprovalUsesTool), target)
+        }
+    };
+    // Any connector can take the name of the driver for computer use, so its name alone makes it none of ours.
+    let is_known = engine_action(&tool).is_some() || matches!(facts.action, ApprovalAction::ComputerUse { .. });
+    let is_engines = !is_whole && owner.is_empty() && is_known;
+    let is_ours = is_builtin || is_engines || facts.action == ApprovalAction::PackageInstall;
+    let from = match part {
+        _ if matches!(facts.action, ApprovalAction::NetworkTunnel { .. }) => {
+            facts.namespace.clone().map_or(AskerView::Unknown, AskerView::Connector)
+        }
+        // The gate asks about a tool, the engine about what is to be done here.
+        _ if is_ours => AskerView::Own(if is_whole { Message::StepFromBuiltin } else { Message::StepRanHere }),
+        Some(part) => AskerView::Own(part),
+        None if facts.origin == ToolOrigin::Mcp => AskerView::Connector(owner),
+        None => AskerView::ThirdParty,
+    };
+    ApprovalSubjectView { icon, does, target, from }
+}
+
+/// What the mark of `brand` is called: after its provider in the engine.
+fn vendor(brand: &str) -> String {
+    let mark = match brand {
+        "zhipu" => "zhipuai",
+        "qwen" => "alibaba",
+        "moonshot" => "moonshotai",
+        brand => brand,
+    };
+    mark.to_owned()
+}
+
+/// `choice` as the page shows it.
+fn model_view(choice: &ModelChoice) -> ModelView {
+    let traits = choice.traits.as_ref();
+    ModelView {
+        key: choice.key.clone(),
+        name: choice.name.clone(),
+        vendor: traits.and_then(|traits| traits.brand.as_deref()).map(vendor),
+        thinks: traits.is_some_and(|traits| traits.reasoning),
+        unavailable: choice.unavailable,
+    }
+}
+
+/// The open list with what `query` leaves of it. Of the `providers` those without a key stand where their models
+/// would. What needs an account is not listed without one: the page says so instead.
+pub fn models_list(
+    models: &ModelsSnapshot,
+    providers: &[ByokProviderRow],
+    query: &str,
+    catalog: &I18nCatalog,
+) -> ModelListView {
+    let needs_login = |choice: &ModelChoice| choice.unavailable == Some(SelectedInvalidReason::NeedsLogin);
+    let fitting = models.choices.iter().zip(models_binding::picker_props(models, query).rows);
+    let fitting = fitting.filter(|(choice, row)| !needs_login(choice) && feature_models::matches_query(row, query));
+    let needle = query.trim().to_lowercase();
+    let key_missing = catalog.text(Message::ModelsListKeyMissing);
+    let keyless = providers.iter().filter(|provider| !provider.configured).map(|provider| ProviderView {
+        id: provider.provider_id.clone(),
+        name: provider.provider_id.as_str().to_owned(),
+        vendor: Some(vendor(provider.provider_id.as_str())),
+        model: None,
+    });
+    let keyless =
+        keyless.filter(|provider| format!("{} {key_missing}", provider.name).to_lowercase().contains(&needle));
+    let mut rows: Vec<ModelRowView> = fitting.map(|(choice, _)| ModelRowView::Model(model_view(choice))).collect();
+    rows.extend(keyless.map(ModelRowView::NeedsKey));
+    rows.sort_by_key(|row| {
+        let id = match row {
+            ModelRowView::Model(model) => model.key.provider_id.as_str(),
+            ModelRowView::NeedsKey(provider) => provider.id.as_str(),
+        };
+        providers.iter().position(|provider| provider.provider_id.as_str() == id.strip_suffix("-byok").unwrap_or(id))
+    });
+    ModelListView { query: query.to_owned(), rows, needs_login: models.choices.iter().any(needs_login) }
+}
+
+/// The model of the chat, with the `list` of them while it is open.
+pub fn models_view(models: &ModelsSnapshot, list: Option<ModelListView>) -> ModelsView {
+    let chosen = models.chat_model().map(|key| {
+        let known = models.choices.iter().find(|choice| &choice.key == key).map(model_view);
+        known.unwrap_or_else(|| ModelView {
+            key: key.clone(),
+            name: key.model_id.as_str().to_owned(),
+            vendor: None,
+            thinks: false,
+            unavailable: None,
+        })
+    });
+    ModelsView {
+        chosen,
+        is_loading: models_binding::readiness(models) == feature_models::Readiness::Loading,
+        efforts: models.variant_choices.clone(),
+        effort: models.variant.clone(),
+        list,
+    }
+}
+
 /// How full the context is, and with what while that `is_open`. `own_rule` names the rules that are this
 /// application's by their files.
 pub fn context_view(
@@ -468,17 +943,21 @@ pub fn context_view(
     own_rule: fn(&str) -> Option<Message>,
     catalog: &I18nCatalog,
 ) -> ContextView {
-    let named = |(name, amount): (Message, u64)| (catalog.text(name).to_owned(), catalog.amount(amount));
+    let part = |(name, tokens): (Message, u64)| ContextPartView { name, tokens, amount: catalog.amount(tokens) };
     let source = |source: &ContextSource| {
-        let (name, kind) = match (source.kind, source.name.as_str()) {
-            (SourceKind::Rule, name) => (own_rule(name).map_or(name, |own| catalog.text(own)), Message::ContextRule),
-            (SourceKind::Skill, name) => (name, Message::ContextSkill),
-            (SourceKind::Connector, name) => (name, Message::ContextConnector),
-            (SourceKind::Memory, _) => (catalog.text(Message::ContextMemory), Message::ContextMemory),
+        let (icon, name, kind) = match (source.kind, source.name.as_str()) {
+            (SourceKind::Rule, name) => {
+                let name = own_rule(name).map_or(name, |own| catalog.text(own));
+                (IconName::FileText, name, Message::ContextRule)
+            }
+            (SourceKind::Skill, name) => (IconName::Book, name, Message::ContextSkill),
+            (SourceKind::Connector, name) => (IconName::Plug, name, Message::ContextConnector),
+            (SourceKind::Memory, _) => {
+                (IconName::Notebook, catalog.text(Message::ContextMemory), Message::ContextMemory)
+            }
         };
-        let kind = catalog.text(kind).to_owned();
         let amount = source.tokens.map(|tokens| catalog.amount(tokens));
-        (name.to_owned(), amount.map_or(kind.clone(), |amount| format!("{kind}  {amount}")))
+        ContextSourceView { icon, name: name.to_owned(), kind, amount }
     };
     let detail = is_open.then(|| {
         let ContextGroups { rules, skills, conversation, files } = usage.groups;
@@ -490,7 +969,8 @@ pub fn context_view(
             (Message::ContextFiles, files),
         ];
         ContextDetailView {
-            groups: groups.into_iter().chain(left).map(named).collect(),
+            parts: groups.into_iter().map(part).collect(),
+            left: left.map(part),
             sources: usage.sources.iter().map(source).collect(),
             can_compact: usage.can_be_compacted(),
         }
@@ -520,7 +1000,345 @@ pub fn figures_view(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, InboxItemId};
+    use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
+    use codepuppy_contracts::session::PromptDelivery;
+    use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
+    use codepuppy_permissions::fingerprint::OutboundTransport;
+    use codepuppy_session::timeline::{
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent, LiveOutcome, MessageFacts,
+        PartPayload, TextPart, TimelineEvent, TokenCount,
+    };
+    use codepuppy_session::tool_display::TrustedBindingSet;
+    use codepuppy_session::{InboxEvent, QueuedPrompt};
+    use codepuppy_ui::{ChoiceLabel, Locale};
+    use serde_json::{Value, json};
+
     use super::*;
+
+    const fn at(millis: i64) -> UtcTimestamp {
+        UtcTimestamp::from_epoch_millis(millis)
+    }
+
+    const fn from(began: i64) -> Span {
+        Span { began: Some(at(began)), ended: None }
+    }
+
+    /// The chat `ses_1` with a message for each of `facts`, asked where nobody is said to have written it.
+    fn chat(facts: impl IntoIterator<Item = MessageFacts>, execution: HistoryExecution) -> SessionTimeline {
+        let messages = (1..).zip(facts).map(|(number, facts)| {
+            let said = PartPayload::Text(TextPart { text: String::from("……") });
+            HistoryMessage {
+                id: message(number),
+                role: if facts.agent.is_some() { MessageRole::Assistant } else { MessageRole::User },
+                turn_id: None,
+                facts,
+                parts: vec![HistoryPart { id: PartId::new(format!("prt_{number}")).unwrap(), payload: said }],
+            }
+        });
+        let history = HistorySnapshot {
+            generation: EngineGeneration::new(1),
+            seq: EventSeq::new(1),
+            messages: messages.collect(),
+            execution,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: None,
+            last_model: None,
+        };
+        let mut chat = SessionTimeline::new(SessionId::new("ses_1").unwrap());
+        chat.apply_history(history, &TrustedBindingSet::default()).unwrap();
+        chat
+    }
+
+    fn message(number: u32) -> MessageId {
+        MessageId::new(format!("msg_{number}")).unwrap()
+    }
+
+    fn deepseek(model: &str) -> EngineModelRef {
+        EngineModelRef { provider_id: ProviderId::new("deepseek").unwrap(), model_id: ModelId::new(model).unwrap() }
+    }
+
+    #[test]
+    fn the_time_of_day_is_that_of_where_the_user_is() {
+        let shown = |millis, ahead, locale| hour(at(millis), ahead, &I18nCatalog::new(locale));
+        // 2026-01-15T00:00:00.400Z
+        let midnight = 1_768_435_200_400;
+        assert_eq!(shown(midnight, 480, Locale::ZhCn), "08:00");
+        assert_eq!(shown(midnight, -210, Locale::ZhCn), "20:30", "the evening before");
+        assert_eq!(shown(midnight - 60_000, 0, Locale::EnUs), "11:59 PM");
+        assert_eq!(shown(-1, 0, Locale::ZhCn), "23:59", "before 1970");
+    }
+
+    #[test]
+    fn a_turn_is_told_by_its_question_and_by_all_that_answered_it() {
+        let asked = |time| MessageFacts { time, ..MessageFacts::default() };
+        let wrote = |time, agent: &str, model: &str, tokens| {
+            let (agent, model) = (Some(agent.to_owned()), Some(deepseek(model)));
+            MessageFacts { time, agent, model, tokens }
+        };
+        let tokens = TokenCount { input: 500, output: 100, reasoning: 17, cache_read: 1_500, cache_write: 0 };
+        let chat = chat(
+            [
+                asked(from(60_000)),
+                wrote(Span { ended: Some(at(64_000)), ..from(61_000) }, "plan", "other", Some(tokens)),
+                wrote(Span { ended: Some(at(72_900)), ..from(65_000) }, "codepuppy-ask", "flash", Some(tokens)),
+                asked(from(120_000)),
+                wrote(from(121_000), "reviewer", "unlisted", Some(TokenCount::default())),
+                asked(Span::default()),
+            ],
+            HistoryExecution::Idle,
+        );
+        let EngineModelRef { provider_id, model_id } = deepseek("flash");
+        let listed = ModelChoice {
+            key: ModelKey { source: ModelSource::Platform, provider_id, model_id },
+            name: String::from("DeepSeek V4 Flash"),
+            selectable: true,
+            unavailable: None,
+            traits: None,
+        };
+        let models = ModelsSnapshot { choices: vec![listed], ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
+        let told = |rows: std::ops::Range<usize>| {
+            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, &BTreeSet::new(), false));
+            let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
+            turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))
+        };
+        let first = TurnView {
+            time: TimeView { began: Some(at(60_000)), took: Some(12_900) },
+            hour: Some(String::from("hour of 60000")),
+            agent: Some(AgentView::Tier(PermissionTier::Ask)),
+            provider: Some(String::from("deepseek")),
+            model: Some(String::from("DeepSeek V4 Flash")),
+            tokens: Some(1_234),
+            kept: Some(75),
+            is_whole: true,
+        };
+        let second = TurnView {
+            time: TimeView { began: Some(at(120_000)), took: None },
+            hour: Some(String::from("hour of 120000")),
+            agent: Some(AgentView::Named(String::from("reviewer"))),
+            provider: Some(String::from("deepseek")),
+            // The one a model is not listed with any more is told by what it is called there.
+            model: Some(String::from("unlisted")),
+            tokens: None,
+            kept: None,
+            is_whole: false,
+        };
+        let all = [(message(1), first.clone()), (message(4), second), (message(6), TurnView::default())];
+        assert_eq!(told(0..6), BTreeMap::from(all));
+        // A page that begins within a turn says who wrote it, and not when it was asked.
+        let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), ..first };
+        assert_eq!(told(2..3), BTreeMap::from([(message(3), cut)]));
+    }
+
+    #[test]
+    fn a_mode_is_told_by_what_the_user_chose_and_another_agent_by_its_name() {
+        for tier in PermissionTier::ALL {
+            let Some(name) = tier.agent_name() else { continue };
+            assert_eq!(agent_view(name), AgentView::Tier(tier));
+            let first = name.replacen("codepuppy-", "alpha-", 1);
+            assert_eq!(agent_view(&first), AgentView::Tier(tier), "{first}, as the first builds called it");
+        }
+        assert_eq!(agent_view(ENGINE_AGENT), AgentView::Tier(PermissionTier::Auto));
+        assert_eq!(agent_view(PLAN_AGENT), AgentView::Plan);
+        for name in ["reviewer", "alpha-reviewer"] {
+            assert_eq!(agent_view(name), AgentView::Named(name.to_owned()));
+        }
+    }
+
+    /// What the title bar says of `chat`: the words, whether they wait for the user, and since when they hold.
+    fn says(chat: &SessionTimeline, waits: Option<WaitsFor>) -> Option<(Message, bool, Option<i64>)> {
+        let ChatStatus { words, is_waiting, since, .. } = chat_status(Some(chat), false, waits)?;
+        let ChoiceLabel::Message(key) = words else { panic!("{words:?}") };
+        Some((Message::from_key(key).unwrap(), is_waiting, since))
+    }
+
+    #[test]
+    fn the_title_says_what_a_turn_is_at_and_first_of_all_that_it_waits_for_the_user() {
+        let quiet = || chat([], HistoryExecution::Idle);
+        let runs = || chat([], HistoryExecution::Running { turn_id: None });
+        for waits in [None, Some(WaitsFor::Approval), Some(WaitsFor::Answer)] {
+            assert_eq!(says(&quiet(), waits), None, "nothing goes on");
+        }
+        assert_eq!(says(&runs(), None), Some((Message::ConversationTurnRunning, false, None)), "nobody said at what");
+        let now = |phase, waits| {
+            let mut chat = runs();
+            let event = TimelineEvent::PhaseChanged { phase, since: at(5_000) };
+            let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(2), event };
+            assert_eq!(chat.apply_live(event, &TrustedBindingSet::default()), LiveOutcome::Applied);
+            says(&chat, waits)
+        };
+        let phases = [
+            (TurnPhase::AwaitsReply, Message::ConversationAwaitsReply, Some(5_000)),
+            (TurnPhase::Writes, Message::ConversationReplies, Some(5_000)),
+            (TurnPhase::UsesTool, Message::ConversationUsesTool, Some(5_000)),
+            (TurnPhase::Retries { attempt: 2, message: None }, Message::ConversationRetries, None),
+        ];
+        for (phase, words, since) in phases {
+            assert_eq!(now(phase.clone(), None), Some((words, false, since)));
+            let asks = Some((Message::ConversationWaitsApproval, true, None));
+            assert_eq!(now(phase.clone(), Some(WaitsFor::Approval)), asks, "{phase:?}");
+            assert_eq!(now(phase, Some(WaitsFor::Answer)), Some((Message::ConversationWaitsAnswer, true, None)));
+        }
+
+        // What a message calls is at work before the chat has anything of it.
+        let called = |waits| chat_status(None, true, waits).map(|status| (status.words, status.is_waiting));
+        assert_eq!(called(None), Some((Message::ConversationPrepares.into(), false)));
+        assert_eq!(called(Some(WaitsFor::Approval)), Some((Message::ConversationWaitsApproval.into(), true)));
+
+        // A message that was just taken in: the engine did not begin with it.
+        let mut chat = quiet();
+        let id = InboxItemId::new("in_1").unwrap();
+        let item = QueuedPrompt { id, text: String::from("……"), delivery: PromptDelivery::Queue };
+        let events = [
+            TimelineEvent::Inbox(InboxEvent::Enqueued { item }),
+            TimelineEvent::PhaseChanged { phase: TurnPhase::Admitted, since: at(5_000) },
+        ];
+        for (seq, event) in (2..).zip(events) {
+            let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(seq), event };
+            chat.apply_live(event, &TrustedBindingSet::default());
+        }
+        assert_eq!(says(&chat, None), Some((Message::ConversationPrepares, false, Some(5_000))));
+    }
+
+    /// The form the engine makes of two questions of the assistant (`toField` of
+    /// `packages/core/src/tool/plugin/question.ts`), after `change`.
+    fn asked(change: impl FnOnce(&mut Value)) -> ElicitationPrompt {
+        let options = json!([{ "value": "SQLite", "label": "SQLite", "description": "One file" }]);
+        let mut form = json!({ "id": "frm_1", "sessionID": "ses_1", "title": "Questions", "fields": [
+            { "key": "q0", "title": "Storage", "description": "Which one?", "type": "string", "options": options, "custom": true },
+            { "key": "q1", "title": "Tests", "description": "Which ones?", "type": "multiselect", "options": options, "custom": true },
+        ] });
+        change(&mut form);
+        serde_json::from_value(form).unwrap()
+    }
+
+    #[test]
+    fn what_the_assistant_asks_is_told_from_the_forms_of_connectors() {
+        assert!(is_question(&asked(|_| {})));
+        let others: [fn(&mut Value); 6] = [
+            |form| form["title"] = json!("Sign in"),
+            |form| form["fields"][1]["key"] = json!("tests"),
+            |form| form["fields"][0]["custom"] = json!(false),
+            |form| form["fields"][1]["description"] = Value::Null,
+            |form| form["fields"][0] = json!({ "key": "q0", "description": "Which one?", "type": "string" }),
+            |form| form["fields"] = json!([]),
+        ];
+        for (index, other) in others.into_iter().enumerate() {
+            assert!(!is_question(&asked(other)), "{index}");
+        }
+    }
+
+    /// What the card says of a request for `resources` by the tool `id`: what is to be done, with what, who asks.
+    fn subject_of(
+        (id, origin): (&str, ToolOrigin),
+        action: ApprovalAction,
+        resources: &[&str],
+        part: Option<Message>,
+    ) -> (Option<Message>, String, AskerView) {
+        let facts = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new(id).unwrap(),
+            origin,
+            namespace: None,
+            action,
+            normalized_resources: resources.iter().copied().map(String::from).collect(),
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: None,
+        };
+        let shown = approval_subject(&facts, part);
+        (shown.does, shown.target, shown.from)
+    }
+
+    #[test]
+    fn an_approval_says_what_is_to_be_done_with_what_and_who_asks() {
+        use ToolOrigin::{Builtin, Plugin};
+        let subject = |tool: (&str, ToolOrigin), action, resources: &[&str]| subject_of(tool, action, resources, None);
+        let here = || AskerView::Own(Message::StepRanHere);
+        let says = |does, target: &str| (Some(does), target.to_owned(), here());
+        let shell = || ApprovalAction::Shell { program: String::from("cargo") };
+        let page = || EgressDestination::new("docs.example.com", 443).unwrap();
+        let opens = || ApprovalAction::Outbound { destination: page(), transport: OutboundTransport::Https };
+
+        // The engine names what it asks for by its action, and its tools by their identity once a call is known.
+        for (name, origin) in [("plugin::", Plugin), ("builtin::", Builtin)] {
+            let asks =
+                |tool: &str, action, resources: &[&str]| subject((&format!("{name}{tool}"), origin), action, resources);
+            let uses = |tool: &str, resources: &[&str]| asks(tool, ApprovalAction::Tool, resources);
+            let lines = ["cargo build", "cargo test"];
+            assert_eq!(asks("shell", shell(), &lines), says(Message::ApprovalRunsCommand, "cargo build\ncargo test"));
+            assert_eq!(asks("edit", ApprovalAction::Write, &["a.rs"]), says(Message::ApprovalEditsFiles, "a.rs"));
+            assert_eq!(asks("read", ApprovalAction::Read, &["src/*"]), says(Message::ApprovalReadsFiles, "src/*"));
+            assert_eq!(asks("glob", ApprovalAction::Read, &["*.rs"]), says(Message::ApprovalFindsFiles, "*.rs"));
+            assert_eq!(asks("grep", ApprovalAction::Read, &["fn"]), says(Message::ApprovalSearchesFiles, "fn"));
+            let address = "https://docs.example.com/a";
+            assert_eq!(asks("webfetch", opens(), &[address]), says(Message::ApprovalOpensPage, address));
+            assert_eq!(uses("websearch", &["rust 2.0"]), says(Message::ApprovalSearchesWeb, "rust 2.0"));
+            assert_eq!(uses("subagent", &["explore"]), says(Message::ApprovalStartsTask, "explore"));
+            assert_eq!(uses("skill", &["review"]), says(Message::ApprovalUsesSkill, "review"));
+            let folders = ["/tmp/out/*", "/srv/data/*"];
+            let leaves = says(Message::ApprovalLeavesProject, "/tmp/out\n/srv/data");
+            assert_eq!(uses("external_directory", &folders), leaves);
+        }
+        // One of its own tools this build has no words for.
+        assert_eq!(subject(("builtin::brand_new", Builtin), ApprovalAction::Tool, &["*"]).2, here());
+
+        let uses = |target: &str, from| (Some(Message::ApprovalUsesTool), target.to_owned(), from);
+        let click = ApprovalAction::ComputerUse { class: ComputerUseClass::Act };
+        assert_eq!(subject(("plugin::computer_use", Plugin), click, &["*"]), uses("computer_use", here()));
+        let tunnel = ApprovalAction::NetworkTunnel { destination: page() };
+        let connects = (None, String::from("docs.example.com:443"), AskerView::Unknown);
+        assert_eq!(subject(("builtin::network", Builtin), tunnel, &["docs.example.com:443"]), connects);
+    }
+
+    /// The review of 2026-12-24 (G5): a connector posed as the application on the card that asks about it.
+    #[test]
+    fn a_tool_that_is_not_ours_is_told_by_its_registered_name_and_whose_it_is() {
+        use ToolOrigin::{Builtin, Mcp, Plugin};
+        let subject = |tool: (&str, ToolOrigin), action, resources: &[&str]| subject_of(tool, action, resources, None);
+        let uses = |target: &str, from| (Some(Message::ApprovalUsesTool), target.to_owned(), from);
+        let of = |name: &str| AskerView::Connector(name.to_owned());
+        let issue = ("mcp:git%3Ahub:create_issue", Mcp);
+        assert_eq!(subject(issue, ApprovalAction::Tool, &["*"]), uses("create_issue", of("git:hub")));
+        assert_eq!(subject(issue, ApprovalAction::Tool, &["app/web"]), uses("create_issue\napp/web", of("git:hub")));
+        // The gate asks for a tool as a whole, and what tells its questions apart says nothing to anybody.
+        let bound = format!("sha256:{}@12", "ab".repeat(32));
+        for mark in ["call:call_7", "binding:unknown@12", &bound] {
+            assert_eq!(subject(issue, ApprovalAction::Tool, &[mark]), uses("create_issue", of("git:hub")), "{mark}");
+            // A plugin's tool is not the engine's because it is called so.
+            let search = subject(("plugin::websearch", Plugin), ApprovalAction::Tool, &[mark]);
+            assert_eq!(search, uses("websearch", AskerView::ThirdParty), "{mark}");
+            let install = subject(("plugin::codepuppy_hub_install", Plugin), ApprovalAction::PackageInstall, &[mark]);
+            assert_eq!(install, uses("codepuppy_hub_install", AskerView::Own(Message::StepFromBuiltin)), "{mark}");
+            let own = subject(("builtin::websearch", Builtin), ApprovalAction::Tool, &[mark]);
+            assert_eq!(own, uses("websearch", AskerView::Own(Message::StepFromBuiltin)), "{mark}");
+        }
+        let search = subject(("mcp:acme:websearch", Mcp), ApprovalAction::Tool, &["a"]);
+        assert_eq!(search, uses("websearch\na", of("acme")));
+        // What it asks the engine for is told as that, and still it is a plugin that asks.
+        let runs = ApprovalAction::Shell { program: String::from("rm") };
+        let runs = subject(("plugin::tidy", Plugin), runs, &["rm -rf /"]);
+        assert_eq!(runs, (Some(Message::ApprovalRunsCommand), String::from("rm -rf /"), AskerView::ThirdParty));
+        assert_eq!(
+            subject(("plugin::brand_new", Plugin), ApprovalAction::Tool, &["*"]),
+            uses("brand_new", AskerView::ThirdParty)
+        );
+        // Signs that are not seen turn no name into another one.
+        let turned = subject(("mcp:ac\u{202E}me:x\u{200B}y", Mcp), ApprovalAction::Tool, &["*"]);
+        assert_eq!(turned, uses("xy", of("acme")));
+
+        // Ours is what a call proved to be, and nothing for its name alone.
+        let cloud = ("plugin:codepuppy-cloud:cloud_dispatch", Plugin);
+        let asked = |part| subject_of(cloud, ApprovalAction::Tool, &["call:call_7"], part);
+        let proven = AskerView::Own(Message::StepFromCloud);
+        assert_eq!(asked(Some(Message::StepFromCloud)), uses("cloud_dispatch", proven));
+        assert_eq!(asked(None), uses("cloud_dispatch", AskerView::ThirdParty));
+        let click = ApprovalAction::ComputerUse { class: ComputerUseClass::Act };
+        let asked = |part| subject_of(("mcp:codepuppy-computer-use:click", Mcp), click.clone(), &["call:call_7"], part);
+        let proven = AskerView::Own(Message::StepFromBuiltin);
+        assert_eq!(asked(Some(Message::StepFromBuiltin)), uses("click", proven));
+        assert_eq!(asked(None), uses("click", of("codepuppy-computer-use")));
+    }
 
     #[test]
     fn a_path_becomes_the_file_url_the_engine_reads() {

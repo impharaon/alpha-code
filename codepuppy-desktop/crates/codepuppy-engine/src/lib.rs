@@ -39,8 +39,8 @@ pub use connection::{
 pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
 pub use managed::{
     EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
-    ManagedNodeRuntime, PendingReply, PublishedUnattended, SidecarCall, SidecarHost, SidecarReply, StartError,
-    StartFailure, StartedEngine, StopReport, StreamEnded, UnattendedDelivery,
+    ManagedNodeRuntime, PendingReply, PublishedUnattended, Restarts, SidecarCall, SidecarHost, SidecarReply,
+    StartError, StartFailure, StartedEngine, StopReport, StreamEnded, UnattendedDelivery,
 };
 pub use model_stream::{
     LocalModelStream, ModelCallSpec, ModelRoute, ModelStreamError, PreparedCall, RouteCredential, RouteCredentials,

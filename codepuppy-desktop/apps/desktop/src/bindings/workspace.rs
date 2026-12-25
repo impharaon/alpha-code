@@ -388,11 +388,12 @@ fn changed_part(part: ChangedPart) -> UnifiedDiffHunkView {
 }
 
 /// Adds to `props` what the window is in the middle of: the folder it chooses, the files it changed and
-/// has not saved, and the edit of `shown`, the file its preview is on.
+/// has not saved with those `left` so by a window that closed, and the edit of `shown`, the file its preview is on.
 pub fn show_work(
     props: &mut feature_workspace::ViewProps,
     directory: &CanonicalDirectory,
     work: &WindowWork,
+    left: BTreeSet<String>,
     shown: Option<&DraftKey>,
 ) {
     props.switching = work.line == TypedLine::Folder;
@@ -404,10 +405,10 @@ pub fn show_work(
         SaveState::Unconfirmed => AutoSaveStatus::Unconfirmed,
     };
     let of_folder = work.drafts.iter().filter(|(key, draft)| key.directory == *directory && draft.is_changed());
-    let changed: BTreeSet<&str> = of_folder.map(|(key, _)| key.path.as_str()).collect();
+    let changed: BTreeSet<String> = of_folder.map(|(key, _)| key.path.clone()).chain(left).collect();
     if let FilesState::Listed(files) = &mut props.files {
         for file in files {
-            file.dirty = changed.contains(file.path.as_str());
+            file.dirty = changed.contains(&file.path);
         }
     }
     props.draft = shown.and_then(|key| Some((key, work.drafts.get(key)?))).map(|(key, draft)| {

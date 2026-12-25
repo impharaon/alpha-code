@@ -91,7 +91,9 @@ fn a_form_is_handed_over_once_and_says_why_it_was_not_taken() {
     press_at(&mut rt, "test/form:cancel");
     assert_eq!(sent(&mut rt), [], "while it is handed over");
 
+    focus(&mut rt, "test/form:submit");
     show(&mut rt, nodes![form().error(text("名称已经有了"))]);
+    assert_eq!(focused(&rt).as_deref(), Some("test/form:submit"), "the keyboard stays where it was");
     assert_eq!(read(&rt, "test/form:error").role(), A11yRole::Alert);
     assert!(words(&rt).contains(&text("名称已经有了")));
 }

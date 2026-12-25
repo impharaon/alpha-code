@@ -12,6 +12,7 @@ use codepuppy_ui::{ChoiceLabel, Command, Locale, Message, Node, UiIntent, nodes}
 
 mod builtin;
 mod card;
+pub mod cloud_task;
 mod detail;
 mod list;
 mod options;
@@ -52,6 +53,8 @@ const OFFER_INSTALL: &str = "customization/offer-install";
 /// The same for the parts of a package: the index is that of the package times [`PARTS`] and that of the part.
 const PART_OPEN: &str = "customization/part-open";
 const PART_SWITCH: &str = "customization/part-switch";
+const PART_AUTHORIZE: &str = "customization/part-authorize";
+const PART_TEST: &str = "customization/part-test";
 const CLOUD_OPEN: &str = "customization/cloud-open";
 const PARTS: usize = 10_000;
 const SKILL_ALLOW: &str = "customization/skill-allow";
@@ -194,6 +197,8 @@ impl PartKind {
     }
 }
 
+const CONNECTOR_FAILED: (Message, Status) = (Message::CustomizationConnectorFailed, Status::Error);
+
 /// One part of a package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartView {
@@ -213,6 +218,33 @@ pub struct PartView {
     pub minutes: Option<u64>,
     /// How a connector is reached.
     pub reach: Option<Reach>,
+    /// How an installed connector is.
+    pub connector: Option<ConnectorView>,
+}
+
+/// A connector of an installed package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectorView {
+    pub transport: ConnectorTransport,
+    pub standing: Standing,
+}
+
+/// How a connector is by itself, apart from its package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Nothing is known against it.
+    Fine,
+    NeedsKey,
+    NeedsSignIn,
+    /// Its last test failed, at this where that is known.
+    Failed(Option<Message>),
+}
+
+impl PartView {
+    /// Whether it is on and its last test failed.
+    fn is_broken(&self) -> bool {
+        self.is_on && self.connector.is_some_and(|connector| matches!(connector.standing, Standing::Failed(_)))
+    }
 }
 
 /// How a connector is reached.
@@ -283,10 +315,10 @@ pub struct InstalledPackage {
     pub is_from_catalog: bool,
     /// The catalog it came from does not offer it any more.
     pub is_withdrawn: bool,
+    /// It runs its own code inside the engine, which no sandbox holds (ADR-040#host-code).
+    pub runs_code: bool,
     /// Where it stands in the catalog, if it is there.
     pub place: Option<usize>,
-    /// How its connector is reached, when it has one.
-    pub transport: Option<ConnectorTransport>,
     /// A press on it is on its way.
     pub is_busy: bool,
 }
@@ -297,11 +329,28 @@ impl InstalledPackage {
     }
 
     /// The word beside its name on its own page, with how it goes: there one that works is ready.
-    const fn word(&self) -> (Message, Status) {
+    fn word(&self) -> (Message, Status) {
         match self.status {
+            RuntimeStatus::Enabled if self.about.parts.iter().any(PartView::is_broken) => CONNECTOR_FAILED,
             RuntimeStatus::Enabled => (Message::CustomizationWordReady, Status::Success),
             status => status.word(self.needs_key),
         }
+    }
+
+    /// The word beside its connector `part`, which is on: how that one is, unless something is up with all of them.
+    fn word_of(&self, part: &PartView) -> (Message, Status) {
+        let is_by_itself = matches!(self.status, RuntimeStatus::Enabled | RuntimeStatus::NeedsAuth);
+        match part.connector.filter(|_| is_by_itself).map(|connector| connector.standing) {
+            Some(Standing::Fine) => (Message::CustomizationWordReady, Status::Success),
+            Some(Standing::NeedsKey) => RuntimeStatus::NeedsAuth.word(true),
+            Some(Standing::NeedsSignIn) => RuntimeStatus::NeedsAuth.word(false),
+            Some(Standing::Failed(_)) => CONNECTOR_FAILED,
+            None => self.word(),
+        }
+    }
+
+    fn has_connector(&self) -> bool {
+        self.about.parts.iter().any(|part| part.kind == PartKind::Connector)
     }
 }
 
@@ -476,6 +525,8 @@ pub struct ViewProps {
     pub import_path: String,
     /// The options of the package that is shown.
     pub options: Vec<OptionRow>,
+    /// The forms of the abilities on the page that run in the cloud.
+    pub cloud_tasks: Vec<cloud_task::CloudTaskView>,
     /// The open project whose own extensions wait for the user's trust.
     pub project_trust: Option<ProjectId>,
     /// The engine could not load what changed last, and works by what was there before.
@@ -537,8 +588,16 @@ pub enum FeatureAction {
     },
     Uninstall(ItemRef),
     GrantProjectTrust(ProjectId),
-    AuthorizeConnector(ItemRef),
-    TestConnection(ItemRef),
+    /// Signs in with the service of this connector, or without one of the first that waits for it.
+    AuthorizeConnector {
+        item: ItemRef,
+        part: Option<String>,
+    },
+    /// Tests this connector, or without one all of them.
+    TestConnection {
+        item: ItemRef,
+        part: Option<String>,
+    },
     ResetQuarantine(ItemRef),
     RefreshCatalog,
     /// Reads the installed packages again that could not be read.
@@ -564,6 +623,8 @@ pub enum FeatureAction {
     AllowSkill(SkillRef),
     /// Not now: asked again when something changes about the skill.
     PutOffSkill(SkillRef),
+    /// A press on the form of a task in the cloud.
+    Task(cloud_task::CloudTaskAction),
 }
 
 pub fn view(props: &ViewProps) -> Node {
@@ -589,7 +650,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(id) => pressed(props, id),
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     };
-    own.or_else(|| options::intent_action(props, intent)).or_else(|| builtin::intent_action(props, intent))
+    own.or_else(|| options::intent_action(props, intent))
+        .or_else(|| builtin::intent_action(props, intent))
+        .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
 }
 
 fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureAction> {
@@ -610,13 +673,15 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
         }
         INSTALLED_REMOVE => FeatureAction::Uninstall(item()?),
         INSTALLED_AUTHORIZE => {
-            FeatureAction::AuthorizeConnector(installed().filter(is(RuntimeStatus::NeedsAuth))?.item.clone())
+            let package = installed().filter(is(RuntimeStatus::NeedsAuth))?;
+            FeatureAction::AuthorizeConnector { item: package.item.clone(), part: None }
         }
         INSTALLED_RESET => {
             FeatureAction::ResetQuarantine(installed().filter(is(RuntimeStatus::Quarantined))?.item.clone())
         }
         INSTALLED_TEST => {
-            FeatureAction::TestConnection(installed().filter(|package| package.transport.is_some())?.item.clone())
+            let package = installed().filter(|package| package.has_connector())?;
+            FeatureAction::TestConnection { item: package.item.clone(), part: None }
         }
         INSTALLED_OPTIONS => {
             FeatureAction::OpenOptions(installed().filter(|package| package.has_options)?.item.clone())
@@ -642,6 +707,14 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
                 Some(_) => FeatureAction::ToggleEnabled { item, enabled },
                 None => FeatureAction::TogglePart { item, part: part.id.clone(), enabled },
             }
+        }
+        PART_AUTHORIZE => {
+            let (package, part) = props.part_at(index)?;
+            FeatureAction::AuthorizeConnector { item: package.item.clone(), part: Some(part.id.clone()) }
+        }
+        PART_TEST => {
+            let (package, part) = props.part_at(index)?;
+            FeatureAction::TestConnection { item: package.item.clone(), part: Some(part.id.clone()) }
         }
         SKILL_ALLOW => FeatureAction::AllowSkill(props.skills.get(index)?.skill.clone()),
         SKILL_LATER => FeatureAction::PutOffSkill(props.skills.get(index)?.skill.clone()),

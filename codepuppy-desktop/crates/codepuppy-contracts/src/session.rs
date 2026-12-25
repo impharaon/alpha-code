@@ -76,6 +76,20 @@ pub enum PromptPartSnapshotV1 {
         end: usize,
         text: String,
     },
+    /// The user picked what the text calls by its name, so it is this and nothing else of the name.
+    Call {
+        kind: CallKind,
+    },
+}
+
+/// What a message calls by the name after its `/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CallKind {
+    /// The model reads it, and what is said to it is the message.
+    Skill,
+    /// The engine makes the message of it.
+    Command,
 }
 
 /// Content and destination of a submission. Unchanged content reuses the same message id.

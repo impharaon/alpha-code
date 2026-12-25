@@ -106,23 +106,32 @@ impl EngineConnectionHandle {
         Ok(command.map(|command| text(command, "description").unwrap_or(name).to_owned()))
     }
 
-    /// What a message in `folder` calls by `name`. Nothing found is an answer only once the folder has its
-    /// plugins, which bring some of them.
-    pub(crate) fn called_in(&self, folder: &str, name: &str) -> Result<Option<CallKind>, EngineReadError> {
-        let has = |path: &[&str], field: &str| -> Result<bool, EngineReadError> {
-            Ok(self.listed_in(folder, path)?.iter().any(|item| text(item, field) == Some(name)))
+    /// What a message in `folder` calls by `name`: what the user `picked`, or else a skill before a command. That
+    /// there is none is an answer only once the folder has its plugins, which bring some of them.
+    pub(crate) fn called_in(
+        &self,
+        folder: &str,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, EngineReadError> {
+        let has = |kind: CallKind| -> Result<bool, EngineReadError> {
+            let (path, field) = match kind {
+                CallKind::Skill => (["api", "skill"], "id"),
+                CallKind::Command => (["api", "command"], "name"),
+            };
+            Ok(self.listed_in(folder, &path)?.iter().any(|item| text(item, field) == Some(name)))
         };
         let look = || -> Result<Option<CallKind>, EngineReadError> {
-            Ok(if has(&["api", "skill"], "id")? {
-                Some(CallKind::Skill)
-            } else if has(&["api", "command"], "name")? {
-                Some(CallKind::Command)
-            } else {
-                None
-            })
+            for kind in picked.into_iter().chain([CallKind::Skill, CallKind::Command]) {
+                if has(kind)? {
+                    return Ok(Some(kind));
+                }
+            }
+            Ok(None)
         };
-        if let Some(kind) = look()? {
-            return Ok(Some(kind));
+        let found = look()?;
+        if found.is_some() && (picked.is_none() || found == picked) {
+            return Ok(found);
         }
         await_plugins(self, Some(folder))?;
         look()

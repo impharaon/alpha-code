@@ -5,7 +5,7 @@
 use codepuppy_contracts::entities::SessionId;
 
 use crate::dock::{DockEffect, DockRefusal, request_stop};
-use crate::timeline::{ExecutionStatus, SessionTimeline};
+use crate::timeline::SessionTimeline;
 use crate::{DomainError, Snapshot};
 
 /// How far a line of subagents is followed. The engine lets a few work for each other.
@@ -50,8 +50,7 @@ impl Snapshot {
 
     /// Whether a turn of `session` runs, also one that was asked to stop.
     fn is_in_turn(&self, session: &SessionId) -> bool {
-        let status = self.timeline(session).map(|timeline| timeline.status());
-        matches!(status, Some(ExecutionStatus::Running { .. } | ExecutionStatus::Stopping))
+        self.timeline(session).is_some_and(SessionTimeline::is_at_work)
     }
 
     /// The subagents that work for `chat` now, those of its subagents among them.

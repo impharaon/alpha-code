@@ -2,6 +2,9 @@
 //!
 //! [`DesktopHost::begin_clear`], [`DesktopHost::report_clear`] and [`DesktopHost::complete_clear`] go
 //! through the same state as a clear a window presses for, and may wait.
+//!
+//! The question of a window is of the clear alone ([`Own`]), and so is which step comes next. Doing a step is the
+//! host's: every use case ends its work, gives up what it has of the data root and shows what is left of it.
 
 use std::time::{Duration, Instant};
 
@@ -15,6 +18,45 @@ use crate::application::*;
 use crate::bindings::dialog::ClearQuestion;
 use crate::runtime::ResourceKind;
 
+impl Own<'_, ClearScope> {
+    /// Asks in `window` what is to be cleared.
+    pub(in crate::application) fn ask_what_to_clear(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.question(window, Some(ClearQuestion::What))
+    }
+
+    /// Closes the question of `window`. Nothing is cleared.
+    pub(in crate::application) fn clear_nothing(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.question(window, None)
+    }
+
+    /// Asks in `window` whether what `level` covers is to be cleared. Returns what counts how much that is, where the
+    /// question says it.
+    fn ask_to_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<Option<Job<ClearScope>>, HostError> {
+        self.question(window, Some(ClearQuestion::about(level)))?;
+        if level != ClearLevel::Data {
+            return Ok(None);
+        }
+        let wiper = self.wiper.clone();
+        let count = move || -> Settle<ClearScope> {
+            let bytes = wiper.bytes();
+            Box::new(move |own, _, _| {
+                let asked = own.window(window).and_then(|part| part.question.as_mut());
+                if let Some(ClearQuestion::Data(much)) = asked {
+                    *much = Some(bytes);
+                }
+                None
+            })
+        };
+        Ok(Some(Job::on(LaneName::Files, count).asked_in(window).within(&[]).lost_untold()))
+    }
+
+    fn question(&mut self, window: WindowId, question: Option<ClearQuestion>) -> Result<(), HostError> {
+        self.window(window).ok_or(HostError::UnknownWindow)?.question = question;
+        self.redraw(window);
+        Ok(())
+    }
+}
+
 impl HostCore {
     pub(in crate::application) fn clear_effect(&mut self, done: ClearDone) -> Result<(), HostError> {
         match done {
@@ -23,44 +65,16 @@ impl HostCore {
         Ok(())
     }
 
-    /// Asks in `window` what is to be cleared.
-    pub(in crate::application) fn ask_what_to_clear(&mut self, window: WindowId) -> Result<(), HostError> {
-        self.own::<ClearScope>().window(window).ok_or(HostError::UnknownWindow)?.question = Some(ClearQuestion::What);
-        self.windows.redraw(window);
-        Ok(())
-    }
-
-    /// Asks in `window` whether what `level` covers is to be cleared. How much that is follows once it was counted.
+    /// Asks in `window` whether what `level` covers is to be cleared. How much that is follows once it was counted;
+    /// where it cannot be, the question says that all of it goes.
     pub(in crate::application) fn ask_to_clear(
         &mut self,
         window: WindowId,
         level: ClearLevel,
     ) -> Result<(), HostError> {
-        let asked = Some(ClearQuestion::about(level));
-        self.own::<ClearScope>().window(window).ok_or(HostError::UnknownWindow)?.question = asked;
-        self.windows.redraw(window);
-        if level == ClearLevel::Data {
-            let wiper = self.data_clear.wiper.clone();
-            let count = move || -> Settle<ClearScope> {
-                let bytes = wiper.bytes();
-                Box::new(move |own, _, _| {
-                    let asked = own.window(window).and_then(|part| part.question.as_mut());
-                    if let Some(ClearQuestion::Data(much)) = asked {
-                        *much = Some(bytes);
-                    }
-                    None
-                })
-            };
-            // Where it cannot be counted the question says that all of it goes.
-            self.submit(Job::on(LaneName::Files, count).asked_in(window).within(&[]).lost_untold()).ok();
+        if let Some(count) = self.own::<ClearScope>().ask_to_clear(window, level)? {
+            self.submit(count).ok();
         }
-        Ok(())
-    }
-
-    /// Closes the question of `window`. Nothing is cleared.
-    pub(in crate::application) fn clear_nothing(&mut self, window: WindowId) -> Result<(), HostError> {
-        self.own::<ClearScope>().window(window).ok_or(HostError::UnknownWindow)?.question = None;
-        self.windows.redraw(window);
         Ok(())
     }
 
@@ -82,7 +96,7 @@ impl HostCore {
     fn running(&self, level: ClearLevel) -> Running {
         Running {
             engine: self.server.engine().cloned(),
-            ownership: self.root_ownership(),
+            ownership: self.kernel.root_ownership(),
             pty: self.workspace.terminals().cloned().filter(|_| level == ClearLevel::Data),
             answers: None,
         }
@@ -104,6 +118,7 @@ impl HostCore {
         if !self.data_clear.is_running() {
             // What waited for the end of the clear goes on.
             self.models_known();
+            self.register_when_due();
         }
     }
 
@@ -176,7 +191,7 @@ impl HostCore {
         self.absorb_settings();
         self.settings.pending() > 0
             || self.conversation.is_starting()
-            || self.has_writes()
+            || self.kernel.holds_up_a_clear()
             || self.server.engine().is_some_and(|engine| !engine.registry().is_dormant(ResourceKind::Engine))
     }
 
@@ -305,7 +320,7 @@ impl DesktopHost {
     /// Starts the clear the question of `window` was about.
     pub fn clear_as_asked(&self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
-        core.clear_nothing(window)?;
+        core.own::<ClearScope>().clear_nothing(window)?;
         core.press_clear(window, level)
     }
 

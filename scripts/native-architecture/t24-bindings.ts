@@ -42,7 +42,7 @@ export const SURFACES: Record<string, Binding> = {
       says: [
         "assert_eq!(headless_smoke(&options).unwrap().surface, Surface::Conversation);",
         "let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);",
-        'assert_eq!(text_of(&rt, GREETING_KEY).as_deref(), Some("What shall we work on?"));',
+        'assert_eq!(label_of(&rt, GREETING).as_deref(), Some("What shall we work on?"));',
       ],
     },
     seen: ["NoWorkspace"],
@@ -78,15 +78,15 @@ export const SURFACES: Record<string, Binding> = {
         'let session = desk.host.chat(one).unwrap().session.expect("the chat has its session");',
       ],
     },
-    seen: ["NEW_CHAT", "NEW_CHAT_KEY"],
+    seen: ["GREETING", "NEW_CHAT_KEY", "start_another"],
     says: { gap: "新建对话" },
   },
   "route.session": {
-    action: "dock_node",
+    action: "HistoryView",
     proof: {
       in: "the_next_start",
       says: [
-        'press_only(&mut run.rt, &action_list_key(CHATS, 0, "open"));',
+        "press_only(&mut run.rt, &chat);",
         'run.wait("the chat", |rt| shows(rt, "answer from custom"));',
         'run.answered("answer after the restart");',
       ],
@@ -147,12 +147,12 @@ export const SURFACES: Record<string, Binding> = {
     proof: {
       in: "a_prompt_with_a_file",
       says: [
-        "press(&mut run.rt, ATTACH);",
+        "attach(&mut run.rt, &notes);",
         'assert!(sent.starts_with("read the notes") && sent.contains("the notes say friday")',
       ],
     },
     seen: ["TIER_BUTTON", "attachment_input"],
-    says: { gap: "输入框旁" },
+    says: { gap: "四档权限" },
   },
   "overlay.model-picker": {
     action: "PickerAction",
@@ -164,7 +164,7 @@ export const SURFACES: Record<string, Binding> = {
         "assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);",
       ],
     },
-    seen: ["models/picker", "models/badge", "view_picker"],
+    seen: ["models/picker", "models/badge", "view_picker", "MODEL_BUTTON"],
     says: { gap: "选择器" },
   },
   "inline.timeline": {
@@ -173,7 +173,7 @@ export const SURFACES: Record<string, Binding> = {
       in: "a_stream_is_shown_and_stopped",
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
-    seen: ["conversation/item-", "Markdown"],
+    seen: ["conversation/item-", "Markdown", ":steps"],
     absent: ["DiagramFrame"],
     says: { gap: "Markdown" },
   },
@@ -344,12 +344,12 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "the_next_start",
       says: [
-        'run.wait("the past chats", |rt| entries(rt, CHATS).iter().any(|title| title == TITLE));',
-        'press_only(&mut run.rt, &action_list_key(CHATS, 0, "open"));',
+        'run.wait("the past chats", |rt| row(rt).is_some());',
+        "press_only(&mut run.rt, &chat);",
         'run.wait("the chat", |rt| shows(rt, "answer from custom"));',
       ],
     },
-    seen: ["CHAT_SEARCH", "ListedChat", "open_chat_session", "EXPORT_MARKDOWN", "chat_part_key"],
+    seen: ["ListedChat", "open_chat_session", "EXPORT_MARKDOWN", "chat_part_key"],
     absent: ["UNUserNotificationCenter"],
     says: { gap: "三个通道", justification: "Markdown" },
     published: /^(session-.+|plugin-session-.+|show-notification|parse-markdown)$/,
@@ -1023,7 +1023,7 @@ export const COMMANDS: Record<string, Binding> = {
         'until(&mut rt, "the new turn", |_| world.engine.prompts_of("重新开始") == 1);',
       ],
     },
-    seen: ["ConversationSendSteer", "conversation/send-steer"],
+    seen: ["ConversationSendSteer", "AT_ONCE", "inserts_from_now_on"],
     says: { gap: "插入" },
     native: /^(models\.picker\.toggle|conversation\.(send.*|reconcile))$/,
     published: /(?!)/,
@@ -1138,7 +1138,7 @@ export const CALLBACKS: Record<string, Binding> = {
         'until(&mut rt, "the turn", |_| world.engine.prompts_of("try this") == 1);',
       ],
     },
-    seen: ["LazyEngine", "AlreadyExited"],
+    seen: ["LazyEngine", "AlreadyExited", "CUT_OFF"],
     published: /^app:child-process-gone$/,
   },
   "renderer-process-gone": {
@@ -1348,7 +1348,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         'assert_eq!(std::fs::read_to_string(&notes).unwrap(), "outside\\nrevised\\n");',
       ],
     },
-    seen: ["WriteProbe", "SANDBOX_EXEC", "unsandboxed", "conversation/approval"],
+    seen: ["WriteProbe", "SANDBOX_EXEC", "conversation/approval"],
     says: { hold: "codepuppy-fence", gap: "在围栏里走过" },
     component: "工具执行",
     consumers: [
@@ -1417,12 +1417,12 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     proof: {
       in: "the_next_start",
       says: [
-        'run.wait("the past chats", |rt| entries(rt, CHATS).iter().any(|title| title == TITLE));',
+        'run.wait("the past chats", |rt| row(rt).is_some());',
         'assert_eq!(machine.gateway.calls(), calls, "reading it asks no model");',
         'assert!(said.iter().any(|text| text.contains("the notes say friday")),',
       ],
     },
-    seen: ["opencode.db", "HistoryMessage", "CHAT_SEARCH", "ListedChat"],
+    seen: ["opencode.db", "HistoryMessage", "ListedChat"],
     says: { hold: "opencode.db", gap: "迁移" },
     component: "会话历史",
     consumers: [
@@ -1558,14 +1558,14 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     action: "PermissionTier",
     proof: {
       in: "nothing_is_written_when_only_reading",
-      says: ["assert_eq!(run.tier(), Some(Message::permission_tier(PermissionTier::Auto).key()));"],
+      says: ["assert_eq!(tier(&run.rt), Some(PermissionTier::Auto));"],
     },
-    seen: ["TIER_BUTTON", "FullUnsandboxed", "{name}: one tier throughout"],
+    seen: ["TIER_BUTTON", "{name}: one tier throughout"],
     says: { closure: "默认值" },
     crate: "codepuppy-contracts",
   },
   "composer-tier-matrix": {
-    action: "tier_nodes",
+    action: "TIER_BUTTON",
     proof: {
       in: "folders_outside_the_project",
       says: [
@@ -1574,7 +1574,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
         'assert_eq!(std::fs::read_to_string(&everywhere).unwrap(), "free\\n");',
       ],
     },
-    seen: ["TIER_BUTTON", "UNSANDBOXED_AGENT"],
+    seen: ["UNSANDBOXED_AGENT"],
     says: { closure: "四档选择器" },
     crate: "feature-conversation",
   },
@@ -1610,7 +1610,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       says: [
         'assert!(planted.starts_with("1 [") && planted.contains("allow"),',
         "let asked = run.card();",
-        'assert!(!marker.exists(), "it did not run");',
+        'assert!(!marker.exists() && !shows(&run.rt, "answer to a refusal"), "it went on");',
       ],
     },
     seen: ["fingerprint", "StaleFence"],
@@ -1646,7 +1646,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "what_is_planted_in_the_engine_allows_nothing",
       says: [
         '"insert into permission(id, project_id, action, resource, time_created, time_updated)',
-        'assert!(!marker.exists(), "it did not run");',
+        'assert!(!marker.exists() && !shows(&run.rt, "answer to a refusal"), "it went on");',
       ],
     },
     says: { closure: "引擎的库", gap: "库里的其他记录" },
@@ -1751,15 +1751,16 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     says: { closure: "filesystem.changed", gap: "事件由测试引擎" },
   },
   "project-agent-permissions": {
-    action: "ProjectConfigViewReply",
+    action: "ProjectExtensions",
     proof: {
       says: [
-        'ProjectConfigViewReply::new(dir("/work/repo"), false, sections());',
-        'assert_eq!(withheld, ["evil", "plugin-x", "deploy"]);',
+        "brings_programs(&world.folder.path);",
+        "assert_eq!(asked(&rt).unwrap(), ASKED);",
+        'assert_eq!((asked(&rt), decisions(&world)), (None, decided(project, "trusted")));',
       ],
     },
     says: { gap: "只读代理" },
-    crate: "codepuppy-engine",
+    crate: "codepuppy-extensions",
   },
   "provider-allowlist": {
     action: "preflight_block_reason",
@@ -1774,15 +1775,16 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     says: { gap: "名单" },
   },
   "project-opencode-config-trust": {
-    action: "grant_project_trust",
+    action: "decide_project_trust",
     proof: {
       says: [
-        "assert!(!trusted(&rt, &directory));",
-        'press(&mut rt, "customization/project-trust-allow");',
-        "assert!(trusted(&rt, &directory));",
+        "press(&mut rt, TEXT_ONLY);",
+        'assert_eq!((decisions(&world), toast(&rt)), (decided(&world.folder.path, "denied"), None));',
+        "assert_eq!(now, both);",
       ],
     },
-    seen: ["trusted"],
+    seen: ["asked", "decisions"],
+    says: { gap: "单独确认" },
     crate: "codepuppy-desktop",
   },
   "package-disable-pending-mcp-requests": {

@@ -3,12 +3,15 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use rune::{PasteContentHandler, StateAccess};
+use rune::{LiveText, PasteContentHandler, StateAccess, Tx};
 
+use super::ChatScroll;
 use super::changes::{Changes, Notes, Written};
+use super::clock::{Clock, Says};
 use super::code::Document;
 use crate::DiffRow;
 use crate::render::UiIntent;
@@ -43,6 +46,9 @@ struct Held {
     documents: BTreeMap<String, Rc<Document>>,
     /// The changed files that are shown, made ready row by row.
     changes: BTreeMap<String, (Rc<Changes>, Rc<Written>)>,
+    /// How the chats are scrolled, by the page they stand on.
+    chats: BTreeMap<String, Rc<RefCell<ChatScroll>>>,
+    clock: Clock,
     /// The way a press leaves the page, for what stays while the page is made again. What stays holds it: the
     /// way out of a popup holds this memory.
     senders: BTreeMap<String, Weak<RefCell<Send>>>,
@@ -137,11 +143,18 @@ impl Memory {
         };
     }
 
-    /// The buttons in `key` that copied something a moment ago.
-    pub fn copied_in(&self, key: &str) -> Vec<(String, u64)> {
+    /// A digest of what things in `key` are drawn by besides what the page gave: which button says that it
+    /// copied, how a table is sorted and how wide its cells are.
+    pub fn digest_in(&self, key: &str) -> u64 {
+        fn within<'a, T>(all: &'a BTreeMap<String, T>, key: &'a str) -> impl Iterator<Item = (&'a String, &'a T)> {
+            all.range(key.to_owned()..).take_while(move |(name, _)| name.starts_with(key))
+        }
         let held = self.0.borrow();
-        let copied = held.copied.iter().filter(|(button, _)| button.starts_with(key));
-        copied.map(|(button, digest)| (button.clone(), *digest)).collect()
+        let mut digest = DefaultHasher::new();
+        within(&held.copied, key).for_each(|copied| copied.hash(&mut digest));
+        within(&held.sorted, key).for_each(|sorted| sorted.hash(&mut digest));
+        within(&held.widths, key).for_each(|(name, width)| (name, width.to_bits()).hash(&mut digest));
+        digest.finish()
     }
 
     /// The file `key` shows, made ready once for as long as it is the same.
@@ -178,6 +191,26 @@ impl Memory {
 
     pub fn forget_changes(&self, key: &str) {
         self.0.borrow_mut().changes.remove(key);
+    }
+
+    /// The window is drawn again, at `now`.
+    pub fn redrawn(&self, now: i64) {
+        self.0.borrow_mut().clock.redrawn(now);
+    }
+
+    /// The words `key`, which say how long something goes on since `since`.
+    pub fn clock(&self, key: &str, since: i64, says: Says) -> LiveText {
+        self.0.borrow_mut().clock.words(key, since, says)
+    }
+
+    /// Lets the words that say how long something goes on go on.
+    pub fn go_on(&self, tx: &mut Tx) {
+        self.0.borrow_mut().clock.go_on(tx);
+    }
+
+    /// How the chat on the page `key` is scrolled.
+    pub(in crate::components) fn chat(&self, key: &str) -> Rc<RefCell<ChatScroll>> {
+        Rc::clone(self.0.borrow_mut().chats.entry(key.to_owned()).or_default())
     }
 
     /// Sends as `newest` does, also from what was made when the page sent another way.

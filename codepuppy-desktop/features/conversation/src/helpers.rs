@@ -2,14 +2,14 @@
 //! chat of a subagent the way back to the one it works for.
 
 use codepuppy_contracts::entities::SessionId;
-use codepuppy_ui::components::{Button, CollapsibleGroup, Status, StatusMark, Text};
-use codepuppy_ui::{IconName, Message, Node, UiIntent, nodes};
+use codepuppy_ui::components::{ApprovalProvenance, Button, CollapsibleGroup, DockLine, NodeKey, Status, StatusMark};
+use codepuppy_ui::{ChoiceLabel, IconName, Message, Node, UiIntent, nodes};
 
 use crate::FeatureAction;
 
 /// What the button that opens a subagent says, with the place of that one.
 const HELPERS: &str = "conversation/helpers";
-/// What the button that leads back says.
+/// The line with the way back, and what its button says.
 const PARENT: &str = "conversation/parent";
 /// The button that leads from a subagent to the chat it works for.
 pub const TO_PARENT: &str = "conversation/parent-open";
@@ -36,13 +36,15 @@ pub struct ParentView {
     pub title: String,
 }
 
-pub(crate) fn parent_nodes(parent: Option<&ParentView>) -> Vec<Node> {
-    let Some(parent) = parent else { return Vec::new() };
-    let back = Button::ghost(TO_PARENT, Message::SubSessionBack).xs().icon(IconName::ArrowLeft);
-    nodes![Text::new(PARENT, parent.title.clone()), back.press(UiIntent::Choose { listbox: PARENT, index: 0 })]
-}
-
-pub(crate) fn nodes(helpers: &[HelperView]) -> Vec<Node> {
+/// The way back to the chat this one works for, and the subagents at work for it.
+pub(crate) fn nodes(helpers: &[HelperView], parent: Option<&ParentView>) -> Vec<Node> {
+    let back = parent.map(|parent| {
+        let back = Button::ghost(TO_PARENT, Message::SubSessionBack).sm();
+        // A name it does not have yet leaves what this chat is.
+        let words = Some(parent.title.clone()).filter(|title| !title.is_empty());
+        let line = DockLine::new(PARENT, words.map_or(Message::SubSession.into(), ChoiceLabel::from));
+        line.action(back.press(UiIntent::Choose { listbox: PARENT, index: 0 })).into()
+    });
     let card = |(place, helper): (usize, &HelperView)| {
         let key = helper_key(&helper.session);
         let open = Button::ghost(format!("{key}:open"), Message::SubSessionOpen).xs().icon(IconName::ArrowRight);
@@ -53,7 +55,12 @@ pub(crate) fn nodes(helpers: &[HelperView]) -> Vec<Node> {
             .children(nodes![open.press(UiIntent::Choose { listbox: HELPERS, index: place })])
             .into()
     };
-    helpers.iter().enumerate().map(card).collect()
+    back.into_iter().chain(helpers.iter().enumerate().map(card)).collect()
+}
+
+/// Which subagent asks, on the card of what it asks for.
+pub(crate) fn source(key: impl Into<NodeKey>, source: Option<&String>) -> Option<Node> {
+    source.map(|source| ApprovalProvenance::new(key, source.clone()).mark(IconName::Bot).into())
 }
 
 /// What a press on one of the cards, or on the way back, asks for.

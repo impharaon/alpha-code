@@ -1,9 +1,9 @@
 //! `Input`, `Textarea`, `SearchInput` and `InlineEdit`. The application types into the field that has the
 //! keyboard, by its key; a page gives the text back as `value`.
 
-use rune::{El, col, row};
+use rune::{El, col, el, row};
 
-use super::draw::{Draw, field_ringed, outlined, ringed, soft};
+use super::draw::{Draw, around, field_ringed, outlined, ringed, soft};
 use super::keys::drawn_caps;
 use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, IconButton, NodeKey, OptionalLabel, Part, Role, UiIntent, Width};
@@ -39,8 +39,8 @@ impl Around<'_> {
         self.error.or(self.hint).map(|words| draw.say(words))
     }
 
-    /// `control` with what stands around it.
-    pub fn drawn(&self, draw: &Draw<'_>, control: El) -> El {
+    /// `control`, that of the component `key`, with what stands around it.
+    pub fn drawn(&self, draw: &Draw<'_>, key: &str, control: El) -> El {
         let palette = draw.palette();
         let quiet = |words: &ChoiceLabel, ink| draw.label(draw.say(words), TextSize::Caption, Weight::Regular, ink);
         let label = self.label.map(|label| {
@@ -57,12 +57,12 @@ impl Around<'_> {
             return control;
         }
         if !self.is_aside {
-            return col().gap(6.0).children(label).child(control).children(below);
+            return around(key, col().gap(6.0).children(label).child(control).children(below));
         }
         let name = row().w(ASIDE).children(label);
         let line = row().items_center().gap(12.0).child(name).child(control.grow(1.0).shrink());
         let below = below.map(|below| row().pl(ASIDE + 12.0).child(below));
-        col().gap(4.0).child(line).children(below)
+        around(key, col().gap(4.0).child(line).children(below))
     }
 }
 
@@ -145,6 +145,7 @@ pub struct TextField {
     pub is_label_aside: bool,
     pub is_required: bool,
     pub is_pill: bool,
+    pub is_small: bool,
     pub is_code: bool,
     pub is_read_only: bool,
     pub submit: Option<UiIntent>,
@@ -169,6 +170,7 @@ impl TextField {
             is_label_aside: false,
             is_required: false,
             is_pill: false,
+            is_small: false,
             is_code: false,
             is_read_only: false,
             submit: None,
@@ -195,6 +197,8 @@ impl TextField {
         fn required() => is_required = true;
         /// Round at both ends.
         fn pill() => is_pill = true;
+        /// 30 points high, in small text: an answer of one's own under a question.
+        fn small() => is_small = true;
         /// In the font of code: a key, an address, a command.
         fn code() => is_code = true;
         /// Its text can be read and not changed.
@@ -242,10 +246,12 @@ impl Part for TextField {
             is_aside: self.is_label_aside,
         };
         let described = around.described(draw);
-        let style = draw.style(TextSize::Label, Weight::Regular);
+        let (size, height, side) =
+            if self.is_small { (TextSize::Small, 30.0, 11.0) } else { (TextSize::Label, 32.0, 10.0) };
+        let style = draw.style(size, Weight::Regular);
         let font = if self.is_code { draw.theme.typography.as_code(style) } else { style };
-        let above = draw.inset(32.0, TextSize::Label);
-        let before = if self.icon.is_some() { 8.0 } else { 10.0 };
+        let above = draw.inset(height, size);
+        let before = if self.icon.is_some() { 8.0 } else { side };
         let text = draw.host.text_box(&TextBox {
             key: &self.key,
             label: &draw.say(&self.label),
@@ -264,7 +270,7 @@ impl Part for TextField {
             commit: self.commit,
             font: font.lh(font.size * leading::SNUG),
             ink: if self.is_enabled { palette.text_primary } else { palette.text_disabled },
-            padding: [above, if self.suffix.is_some() { 8.0 } else { 10.0 }, above, before],
+            padding: [above, if self.suffix.is_some() { 8.0 } else { side }, above, before],
             least: 0.0,
         });
         let lead = self.icon.map(|name| row().pl(10.0).child(icon(name, 14.0, palette.text_primary)));
@@ -274,9 +280,11 @@ impl Part for TextField {
         let mut frame = Frame::new(palette, self.is_enabled, self.error.is_some());
         if self.is_pill {
             frame.corner = radius::FULL;
+        } else if self.is_small {
+            frame.corner = radius::MD;
         }
         let inside = lead.into_iter().chain([text.grow(1.0).shrink()]).chain(suffix).collect();
-        around.drawn(draw, frame.drawn(palette, &self.key, inside))
+        around.drawn(draw, &self.key, frame.drawn(palette, &self.key, inside))
     }
 }
 
@@ -414,7 +422,8 @@ impl Part for TextArea {
             row().w_full().justify_end().child(count.font_features([(*b"tnum", 1)]))
         });
         let field = frame.drawn(palette, &self.key, vec![text.grow(1.0).shrink()]);
-        around.drawn(draw, col().w_full().gap(6.0).child(field).children(count))
+        let field = col().key(format!("{}:field", self.key)).role("none").w_full().gap(6.0).child(field);
+        around.drawn(draw, &self.key, field.children(count))
     }
 }
 
@@ -431,6 +440,7 @@ pub struct SearchField {
     pub keys: Option<String>,
     pub width: Option<u16>,
     pub is_pill: bool,
+    pub is_in_panel: bool,
     pub clear: Option<UiIntent>,
     pub submit: Option<UiIntent>,
     pub is_enabled: bool,
@@ -448,6 +458,7 @@ impl SearchField {
             keys: None,
             width: None,
             is_pill: false,
+            is_in_panel: false,
             clear: None,
             submit: None,
             is_enabled: true,
@@ -463,6 +474,8 @@ impl SearchField {
         fn keys(combo: impl Into<String>) => keys = Some(combo.into());
         /// Round at both ends.
         fn pill() => is_pill = true;
+        /// At the head of a panel, over the rows it searches: small, and white in an accent line while it is typed in.
+        fn in_panel() => is_in_panel = true;
         /// What the button that empties it sends.
         fn clear(intent: impl Into<UiIntent>) => clear = Some(intent.into());
         /// What Return sends.
@@ -497,8 +510,9 @@ impl Part for SearchField {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let style = draw.style(TextSize::Label, Weight::Regular);
-        let above = draw.inset(32.0, TextSize::Label);
+        let (size, side) = if self.is_in_panel { (TextSize::Small, 11.0) } else { (TextSize::Label, 8.0) };
+        let style = draw.style(size, Weight::Regular);
+        let above = draw.inset(32.0, size);
         let text = draw.host.text_box(&TextBox {
             key: &self.key,
             label: &draw.say(&self.label),
@@ -517,7 +531,7 @@ impl Part for SearchField {
             commit: None,
             font: style.lh(style.size * leading::SNUG),
             ink: if self.is_enabled { palette.text_primary } else { palette.text_disabled },
-            padding: [above, 8.0, above, 8.0],
+            padding: [above, side, above, side],
             least: 0.0,
         });
         let end = match (&self.clear, &self.keys) {
@@ -529,6 +543,19 @@ impl Part for SearchField {
             (_, Some(keys)) if self.value.is_empty() => Some(row().pr(10.0).child(drawn_caps(draw, keys))),
             _ => None,
         };
+        if self.is_in_panel {
+            // A ring as thick as half of it is a ground of its own that comes and goes with the keyboard.
+            let ground = |inset: f32, fill: Swatch| {
+                let (at, thick) = (Some(inset), 16.0 - inset);
+                let ground = el().pin(at, at, at, at).radius(radius::MD - inset).a11y_hidden();
+                ground.focus_ring_for(&*self.key, thick, -thick, fill.color()).focus_ring_always()
+            };
+            let field = row().key(format!("{}:frame", self.key)).role("none").w_full().items_center();
+            let field = field.radius(radius::MD).fill(palette.muted_background.color());
+            let field = field.child(ground(0.0, palette.panel_background)).child(ground(0.0, palette.accent_border));
+            let field = field.child(ground(1.0, palette.panel_background)).child(text.grow(1.0).shrink()).children(end);
+            return outlined(field, palette.border_faint).focus_within_ring(1.5, 0.0, palette.accent.color());
+        }
         let frame = Frame {
             fill: palette.muted_background,
             hover_fill: self.is_enabled.then_some(palette.inset_background),
@@ -676,6 +703,6 @@ impl Part for InlineEdit {
             field = field.chain_on_escape_handler(draw.press(cancel));
         }
         let key = self.key.to_string();
-        col().mx(-6.0).child(field.on_mount_any(move |tx| tx.focus(key.clone(), false)))
+        around(&self.key, col().mx(-6.0).child(field.on_mount_any(move |tx| tx.focus(key.clone(), false))))
     }
 }

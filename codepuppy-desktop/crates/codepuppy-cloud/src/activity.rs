@@ -3,14 +3,16 @@
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::DomainError;
-use crate::jobs::PendingRun;
+use crate::delivery::Delivery;
+use crate::jobs::{CloudFailure, DispatchOutcome, PendingRun};
+use crate::tasks::TaskOrder;
 use crate::tools::FirstPartyCloudTool;
 
 /// `CloudJobStatusV1.status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobPhase {
     Queued,
@@ -38,6 +40,15 @@ pub struct JobStatus {
     pub kind: Option<String>,
     /// The job's result document, as the cloud sent it.
     pub result: Option<Vec<u8>>,
+    /// Why it failed (`result.failure_code`), when that is a code of the platform.
+    pub failure: Option<String>,
+}
+
+/// What a code of the platform looks like (`^[a-z][a-z0-9_]{2,63}$`). Anything else may be a text.
+fn is_code(code: &str) -> bool {
+    (3..=64).contains(&code.len())
+        && code.starts_with(|first: char| first.is_ascii_lowercase())
+        && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 /// The members of `CloudJobStatusV1` this build uses (POSTEL_READ).
@@ -59,8 +70,73 @@ impl JobStatus {
         if wire.schema_version != 1 {
             return Err(DomainError::ContractIncompatible);
         }
+        let failure = wire.result.as_ref().and_then(|result| result.get("failure_code")?.as_str());
+        let failure = failure.filter(|code| is_code(code)).map(str::to_owned);
         let result = wire.result.map(|value| serde_json::to_vec(&value)).transpose().map_err(incompatible)?;
-        Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, kind: wire.kind, result })
+        Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, kind: wire.kind, result, failure })
+    }
+}
+
+/// Where the kinds of tasks have what they found out (`alpha-platform/packages/gateway/src/pipelines.ts`).
+const ANSWERS: [&str; 6] = ["finalAnswer", "docs", "findings", "patch", "result", "stdout"];
+
+impl JobStatus {
+    fn result(&self) -> Option<serde_json::Value> {
+        serde_json::from_slice(self.result.as_deref()?).ok()
+    }
+
+    /// What the job says in words.
+    pub fn answer(&self) -> Option<String> {
+        let result = self.result()?;
+        let said = ANSWERS.iter().find_map(|answer| result.get(answer)).unwrap_or(&result);
+        said.as_str().filter(|said| !said.trim().is_empty()).map(str::to_owned)
+    }
+
+    /// [`Self::answer`] as a document of its own, with the sources it goes back to and does not name itself.
+    pub fn document(&self) -> Option<String> {
+        let (mut document, result) = (self.answer()?, self.result()?);
+        let sources = result.get("citations").and_then(serde_json::Value::as_array).into_iter().flatten();
+        let sources = sources.filter_map(serde_json::Value::as_str).filter(|source| !document.contains(source));
+        let listed: String = sources.map(|source| format!("\n- <{source}>")).collect();
+        if !listed.is_empty() {
+            document = format!("{}\n\n---\n{listed}\n", document.trim_end());
+        }
+        Some(document)
+    }
+}
+
+/// What became of a request to stop a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stopping {
+    /// The cloud stops it. It has ended once its status says so.
+    Accepted,
+    /// It had ended before.
+    Ended,
+    /// Nobody knows whether the cloud heard it.
+    Unknown,
+    Refused(CloudFailure),
+}
+
+impl Stopping {
+    /// What `outcome` of a request to stop, or of the look at the job after one, says.
+    pub fn of(outcome: &DispatchOutcome) -> Self {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default)]
+            accepted: bool,
+        }
+        let body = match outcome {
+            DispatchOutcome::Answered { body, .. } => body,
+            DispatchOutcome::Refused { failure, .. } => return Self::Refused(failure.clone()),
+            _ => return Self::Unknown,
+        };
+        let is_accepted = serde_json::from_slice::<Answer>(body).is_ok_and(|answer| answer.accepted);
+        match JobStatus::decode(body).map(|status| status.phase) {
+            Ok(_) if is_accepted => Self::Accepted,
+            Ok(JobPhase::Cancelling | JobPhase::Cancelled) => Self::Accepted,
+            Ok(JobPhase::Completed | JobPhase::Failed) => Self::Ended,
+            _ => Self::Unknown,
+        }
     }
 }
 
@@ -85,9 +161,16 @@ pub struct RunActivity {
     pub tool: FirstPartyCloudTool,
     pub job: Option<CloudJobId>,
     pub phase: RunPhase,
-    /// What kind of work it is, once the cloud said so.
+    /// What kind of work it is, as far as the cloud or who ordered it said so.
     pub kind: Option<String>,
     pub created_at: UtcTimestamp,
+    /// Where what it makes belongs; none for a call whose answer is all there is.
+    pub order: Option<TaskOrder>,
+    /// Why it made nothing, as the cloud says.
+    pub failure: Option<String>,
+    pub ended_at: Option<UtcTimestamp>,
+    /// How far its files are, once it ended.
+    pub delivery: Option<Delivery>,
 }
 
 impl RunActivity {
@@ -98,8 +181,12 @@ impl RunActivity {
             tool: run.tool,
             job: run.job().cloned(),
             phase,
-            kind: None,
+            kind: run.order.as_ref().and_then(|order| order.kind.clone()),
             created_at: run.created_at,
+            order: run.order.clone(),
+            failure: None,
+            ended_at: None,
+            delivery: None,
         }
     }
 }

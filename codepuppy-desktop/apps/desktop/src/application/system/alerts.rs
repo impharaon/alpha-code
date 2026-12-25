@@ -14,10 +14,11 @@ use codepuppy_contracts::entities::CloudJobId;
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
 use codepuppy_platform::system::sounds::SoundPort;
-use codepuppy_session::timeline::PartContent;
+use codepuppy_session::timeline::{ExecutionStatus, PartContent};
 use feature_settings::AlertKind;
 
 use super::*;
+use crate::bindings::cloud_task::kind_name;
 
 /// Something the user is told of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,22 +36,6 @@ impl Alert {
     pub const fn of_work(notice: Notice, succeeded: bool) -> Self {
         let kind = if succeeded { AlertKind::Agent } else { AlertKind::Errors };
         Self { kind, notice, is_always_shown: true }
-    }
-}
-
-/// What a task of `kind` is called, in the words of the released client (`main/activity-ipc.ts`). The cloud may
-/// know more kinds than this build, and the number of a job tells nobody which one it is.
-fn kind_name(kind: Option<&str>) -> Message {
-    match kind {
-        Some("research") => Message::CloudKindResearch,
-        Some("code-review") => Message::CloudKindReview,
-        Some("docs") => Message::CloudKindDocs,
-        Some("office-report") => Message::CloudKindReport,
-        Some("data-analysis") => Message::CloudKindData,
-        Some("bugfix") => Message::CloudKindBugfix,
-        Some("migration") => Message::CloudKindMigration,
-        Some("video-understanding") => Message::CloudKindVideo,
-        _ => Message::CloudKindOther,
     }
 }
 
@@ -154,20 +139,23 @@ impl HostCore {
         }
     }
 
-    /// The turn of the chat `session` ended by itself. A chat that works for another one, or for an automation,
-    /// is none of those the user knows: whoever it works for has something to tell.
+    /// The turn of the chat `session` ended by itself, or was cut off. A chat that works for another one, or for an
+    /// automation, is none of those the user knows: whoever it works for has something to tell.
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
         let chats = self.conversation.snapshot();
         let Some(folder) = chats.own_chat_folder(session).cloned() else { return };
         // Its subagents go on, and wake it with what they found: the answer is not there yet.
         let goes_on = chats.helpers_at_work(session).next().is_some();
-        let last = chats.timeline(session).and_then(|timeline| timeline.messages().last());
+        let timeline = chats.timeline(session);
+        let is_cut_off = timeline.is_some_and(|timeline| *timeline.status() == ExecutionStatus::CutOff);
+        let last = timeline.and_then(|timeline| timeline.messages().last()).filter(|_| !is_cut_off);
         let failure = last.and_then(|message| {
             message.parts.iter().find_map(|part| match &part.content {
                 PartContent::TurnError(error) => Some(error.message.clone()),
                 _ => None,
             })
         });
+        let failure = is_cut_off.then(|| self.said(Message::ConversationCutOff)).or(failure);
         let (kind, title) = match failure {
             Some(_) => (AlertKind::Errors, Message::AlertFailed),
             None if goes_on => return,
@@ -217,7 +205,8 @@ impl HostCore {
         }
     }
 
-    /// Tells of the jobs of the cloud that ended since the last look. One the user stopped is none of them.
+    /// Tells of the jobs of the cloud that ended since the last look. One the user stopped is none of them, and
+    /// neither is one that had ended when the application started and whose files are still to come.
     pub(in crate::application) fn tell_of_jobs(&mut self) {
         let Some(jobs) = self.cloud.host().read() else { return };
         let ended = jobs.activity(self.account.epoch()).into_iter().filter_map(|run| {
@@ -232,7 +221,8 @@ impl HostCore {
         let ended: Vec<_> = ended.collect();
         let named = ended.iter().map(|(job, ..)| job.clone()).collect();
         let told = std::mem::replace(&mut self.system.alerts.jobs, named);
-        for (job, kind, succeeded) in ended.into_iter().filter(|(job, ..)| !told.contains(job)) {
+        let is_news = |job: &CloudJobId| !told.contains(job) && !jobs.ended_earlier(job);
+        for (job, kind, succeeded) in ended.into_iter().filter(|(job, ..)| is_news(job)) {
             let notice = Notice {
                 id: job.as_str().to_owned(),
                 title: self.said(if succeeded { Message::AlertJobDone } else { Message::AlertJobFailed }),

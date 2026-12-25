@@ -24,6 +24,7 @@ use std::path::Path;
 
 use candidate::*;
 use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::Helper;
@@ -32,18 +33,11 @@ use codepuppy_ui::components::fold_key;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
 use feature_conversation::{
-    COMPOSER, ELICITATION_SOURCE, ELICITATION_SUBMIT, STOP, TIER_BUTTON, TO_PARENT, helper_key,
+    APPROVAL, COMPOSER, ELICITATION_SOURCE, ELICITATION_SUBMIT, SEND, STOP, TO_PARENT, elicitation_options, helper_key,
 };
 use production::poll_until;
 use serde_json::json;
 use support::*;
-
-const SEND: &str = "conversation/send";
-/// The tiers a chat of these cases is in: 请求审批 and 自动. A software install is asked for in both.
-const ASK: &str = "conversation/tier-ask";
-const AUTO: &str = "conversation/tier-auto";
-const READ_ONLY: &str = "conversation/tier-read-only";
-const UNSANDBOXED: &str = "conversation/tier-unsandboxed";
 
 /// The application on `machine`, with a window on the chat.
 struct Run<'a> {
@@ -59,9 +53,9 @@ impl<'a> Run<'a> {
         Self { machine, host, rt }
     }
 
-    /// Signs in, picks a model, opens the folder and picks the tier with the key `tier`: what a user does before
-    /// the first message.
-    fn begins(&mut self, tier: &str) {
+    /// Signs in, picks a model, opens the folder and picks `tier`: what a user does before the first message. A
+    /// software install is asked for in 请求审批 and in 自动.
+    fn begins(&mut self, tier: PermissionTier) {
         go(&mut self.rt, Surface::Account);
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_a");
         go(&mut self.rt, Surface::Models);
@@ -73,9 +67,7 @@ impl<'a> Run<'a> {
         press(&mut self.rt, "workspace/open-folder");
         self.wait("the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
         go(&mut self.rt, Surface::Conversation);
-        for control in [TIER_BUTTON, tier] {
-            press(&mut self.rt, control);
-        }
+        choose_tier(&mut self.rt, tier);
     }
 
     fn wait(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
@@ -108,13 +100,7 @@ impl<'a> Run<'a> {
     /// Waits for the end of all work, after which the chat says `reply` last.
     fn ends_with(&mut self, reply: &str) {
         self.wait(reply, |rt| {
-            let host = host_of(rt);
-            let snapshot = host.session_snapshot();
-            let session = host.chat(id_of(rt)).and_then(|chat| chat.session);
-            let status = session.and_then(|session| Some(snapshot.timeline(&session)?.status().clone()));
-            rows(rt).last().is_some_and(|last| last == reply)
-                && status == Some(ExecutionStatus::Idle)
-                && node(rt, STOP).is_none()
+            rows(rt).last().is_some_and(|last| last == reply) && rests(rt) && node(rt, STOP).is_none()
         });
     }
 
@@ -125,10 +111,20 @@ impl<'a> Run<'a> {
     }
 }
 
-/// What the card of the window asks for: its head and what it is about.
+/// Whether the turn of the chat of the window is over.
+fn rests(rt: &Runtime<WindowShell>) -> bool {
+    let snapshot = host_of(rt).session_snapshot();
+    let session = host_of(rt).chat(id_of(rt)).and_then(|chat| chat.session);
+    let timeline = session.and_then(|session| snapshot.timeline(&session));
+    timeline.is_some_and(|timeline| *timeline.status() == ExecutionStatus::Idle)
+}
+
+/// What the card says of a chat that sends a subagent out.
+const HANDS_OVER: &str = "Hand off to assistant general";
+
+/// What the card of the window asks for and who does.
 fn asked(rt: &Runtime<WindowShell>) -> String {
-    let part = |part: &str| element(rt, &card(part)).and_then(|shown| shown.text).unwrap_or_default();
-    ["source", "title", "detail"].map(part).join("\n")
+    reads(rt, APPROVAL).unwrap_or_default()
 }
 
 /// What the chat of the window says of the subagents at work for it.
@@ -178,7 +174,7 @@ fn what_a_subagent_asks_stands_in_the_chat_it_works_for() {
     let machine = machine("subagent-asks");
     let model = &machine.gateway;
     let mut run = Run::start(&machine);
-    run.begins(ASK);
+    run.begins(PermissionTier::Ask);
     for (file, part, ran) in [("allowed", "allow-once", 1), ("refused", "deny", 0)] {
         let (prompt, title) = (format!("look into {file}"), format!("Checks {file}"));
         let (chat, helper) = (format!("please {file}"), hands_over(&title, &prompt));
@@ -186,7 +182,7 @@ fn what_a_subagent_asks_stands_in_the_chat_it_works_for() {
         model.to(&chat).says(&format!("done with {file}"));
         model.to(&prompt).calls(&format!("call_shell_{file}"), "shell", &writes(file)).says("that is all");
         run.send(&chat);
-        run.answers("subagent: general", "allow-once");
+        run.answers(HANDS_OVER, "allow-once");
         run.wait("the card of the subagent", |rt| asked(rt).contains(&format!("echo ran >> {file}")));
         assert!(asked(&run.rt).contains(&title), "{}", asked(&run.rt));
         // The turn of the chat is over, and it says that somebody still works for it.
@@ -199,10 +195,10 @@ fn what_a_subagent_asks_stands_in_the_chat_it_works_for() {
         run.wait("the way there", |rt| node(rt, &open).is_some());
         press(&mut run.rt, &open);
         let is_told = |rt: &Runtime<WindowShell>| drawn(rt).iter().any(|(_, said)| said.contains(&prompt));
-        run.wait("the subagent", |rt| node(rt, TO_PARENT).is_some() && is_told(rt));
+        run.wait("the subagent", |rt| element(rt, TO_PARENT).is_some() && is_told(rt));
         assert!(asked(&run.rt).contains(&format!("echo ran >> {file}")), "{}", asked(&run.rt));
         press(&mut run.rt, TO_PARENT);
-        run.wait("the chat", |rt| node(rt, TO_PARENT).is_none() && asked(rt).contains(&title));
+        run.wait("the chat", |rt| element(rt, TO_PARENT).is_none() && asked(rt).contains(&title));
         press(&mut run.rt, &card(part));
         run.ends_with(&format!("done with {file}"));
         assert_eq!((runs(&machine, file), helpers(&run.rt).as_str()), (ran, ""), "{file}");
@@ -217,7 +213,7 @@ fn a_subagent_of_a_subagent_asks_in_the_chat_of_the_user() {
     let machine = machine("subagent-nested");
     let model = &machine.gateway;
     let mut run = Run::start(&machine);
-    run.begins(AUTO);
+    run.begins(PermissionTier::Auto);
     model.to("chat-one").calls("call_a", "subagent", &hands_over("Digs", "task-a")).says("digging");
     model.to("chat-one").says("found it").says("found it").says("found it");
     model.to("task-a").calls("call_b", "subagent", &hands_over("Digs deeper", "task-b")).says("so far");
@@ -240,7 +236,7 @@ fn two_subagents_that_ask_at_once_are_answered_one_after_the_other() {
     let machine = machine("subagent-two");
     let model = &machine.gateway;
     let mut run = Run::start(&machine);
-    run.begins(AUTO);
+    run.begins(PermissionTier::Auto);
     model.to("chat-one").calls("call_a", "subagent", &hands_over("The first", "task-a"));
     model.to("chat-one").calls("call_b", "subagent", &hands_over("The second", "task-b")).says("both work");
     model.to("chat-one").says("both are done").says("both are done").says("both are done");
@@ -291,7 +287,7 @@ fn a_question_of_a_subagent_stands_in_the_chat_it_works_for() {
     write(&file, planner.to_string().as_bytes());
     let model = &machine.gateway;
     let mut run = Run::start(&machine);
-    run.begins(AUTO);
+    run.begins(PermissionTier::Auto);
     let options = json!([{ "label": "Friday", "description": "The end of the week" }, { "label": "Monday", "description": "The start of it" }]);
     let question = json!({ "questions": [{ "question": "Which day?", "header": "Day", "options": options }] });
     let helper = json!({ "agent": "planner", "description": "Plans the week", "prompt": "task-a" });
@@ -300,11 +296,11 @@ fn a_question_of_a_subagent_stands_in_the_chat_it_works_for() {
     model.to("task-a").calls("call_question", "question", &question).says("the day is known");
     run.send("chat-one");
     run.wait("the question", |rt| element(rt, ELICITATION_SUBMIT).is_some());
-    let source = element(&run.rt, ELICITATION_SOURCE).and_then(|shown| shown.text).unwrap_or_default();
+    let source = label_of(&run.rt, ELICITATION_SOURCE).unwrap_or_default();
     assert!(source.contains("Plans the week"), "{source}");
     let elsewhere = run.window_in(None);
     assert!(element(&elsewhere, ELICITATION_SUBMIT).is_none(), "{:?}", drawn(&elsewhere));
-    choose(&mut run.rt, "conversation/elicitation-00:option", "Friday：The end of the week");
+    choose(&mut run.rt, elicitation_options(0), "Friday");
     press(&mut run.rt, ELICITATION_SUBMIT);
     run.ends_with("planned");
     let told = model.turns().iter().flat_map(|turn| turn.texts("tool")).collect::<Vec<_>>();
@@ -319,7 +315,7 @@ fn a_subagent_keeps_the_tier_it_was_sent_out_in() {
     let machine = machine("subagent-tier");
     let model = &machine.gateway;
     let mut run = Run::start(&machine);
-    run.begins(UNSANDBOXED);
+    run.begins(PermissionTier::FullUnsandboxed);
     let shell = |command: String| json!({ "command": command, "description": "write a line" });
     let waits = "for i in $(seq 600); do [ -e go ] && break; sleep 0.1; done; echo ran >> kept";
     model.to("chat-one").calls("call_a", "subagent", &hands_over("Writes", "task-a")).says("it writes");
@@ -328,8 +324,7 @@ fn a_subagent_keeps_the_tier_it_was_sent_out_in() {
     run.send("chat-one");
     run.wait("the subagent", |rt| helpers(rt).contains("Writes") && shows(rt, "it writes"));
 
-    press(&mut run.rt, TIER_BUTTON);
-    press(&mut run.rt, READ_ONLY);
+    choose_tier(&mut run.rt, PermissionTier::ReadOnly);
     model
         .to("chat-two")
         .calls("call_read_only", "shell", &shell("echo ran >> later".to_owned()))
@@ -355,7 +350,7 @@ fn a_stop_in_the_chat_reaches_its_subagents() {
     let machine = machine("subagent-stop");
     let model = &machine.gateway;
     let mut run = Run::start(&machine);
-    run.begins(AUTO);
+    run.begins(PermissionTier::Auto);
     model.to("chat-one").calls("call_a", "subagent", &hands_over("Thinks", "task-a"));
     model.to("chat-one").calls("call_b", "subagent", &hands_over("Installs", "task-b")).says("both work");
     let held = model.to("task-a").holds();
@@ -365,7 +360,7 @@ fn a_stop_in_the_chat_reaches_its_subagents() {
     held.say("let me see");
     run.wait("both at work", |rt| {
         let helpers = helpers(rt);
-        helpers.contains("Thinks") && helpers.contains("Installs") && node(rt, "conversation/streaming").is_none()
+        helpers.contains("Thinks") && helpers.contains("Installs") && rests(rt)
     });
     press(&mut run.rt, STOP);
     run.wait("the end of the work", |rt| {
@@ -396,11 +391,11 @@ fn the_card_of_a_subagent_goes_with_the_engine_that_asked() {
     let machine = machine("subagent-crash");
     let model = &machine.gateway;
     let mut run = Run::start(&machine);
-    run.begins(ASK);
+    run.begins(PermissionTier::Ask);
     model.to("chat-one").calls("call_a", "subagent", &hands_over("Installs", "task-a")).says("it works");
     model.to("task-a").calls("call_shell", "shell", &writes("crashed"));
     run.send("chat-one");
-    run.answers("subagent: general", "allow-once");
+    run.answers(HANDS_OVER, "allow-once");
     run.wait("the card", |rt| asked(rt).contains("echo ran >> crashed") && shows(rt, "it works"));
     machine.engine_crashes();
     model.to("and now").says("here I am");
@@ -417,7 +412,7 @@ fn a_chat_that_is_taken_back_ends_its_subagents() {
     let machine = machine("subagent-edit");
     let model = &machine.gateway;
     let mut run = Run::start(&machine);
-    run.begins(AUTO);
+    run.begins(PermissionTier::Auto);
     model.to("chat-one").calls("call_a", "subagent", &hands_over("Thinks", "task-a")).says("it works");
     let held = model.to("task-a").holds();
     run.send("chat-one");

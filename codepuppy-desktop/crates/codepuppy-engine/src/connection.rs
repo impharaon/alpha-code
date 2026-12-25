@@ -36,6 +36,7 @@ pub(crate) mod connectors;
 pub(crate) mod directories;
 mod files;
 pub(crate) mod history;
+mod left_work;
 mod offers;
 mod records;
 mod user_files;
@@ -138,6 +139,7 @@ struct Connection {
     phase: Mutex<ConnectionPhase>,
     /// The prompts of automation runs the engine was told to stop.
     stopped: Mutex<BTreeSet<MessageId>>,
+    left: left_work::Left,
 }
 
 /// A shared handle of one connection; the ports are implemented on it.
@@ -176,6 +178,7 @@ impl EngineConnectionHandle {
                 projector,
                 phase: Mutex::new(ConnectionPhase::Open),
                 stopped: Mutex::default(),
+                left: left_work::Left::default(),
             }),
         })
     }

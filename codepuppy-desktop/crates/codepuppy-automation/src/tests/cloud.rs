@@ -151,7 +151,7 @@ fn only_the_account_of_a_schedule_changes_it_or_says_what_became_of_it() {
     assert_eq!(service.turns_in_cloud(true, Some(&account("acct_a"))), (vec![turn], None));
     // Whatever was paused here, it goes on there.
     service.set_paused(true, &harness.ctx()).unwrap();
-    assert!(!service.is_paused(&id));
+    assert!(!service.summary().task(&id).unwrap().is_paused);
 
     // What ran for one of them says nothing about how far back the other one has to look.
     let ran = run("job_1", START - 1, CloudJobState::Completed);

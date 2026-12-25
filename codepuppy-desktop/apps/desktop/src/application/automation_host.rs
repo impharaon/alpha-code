@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, Question, RecoveredRun,
-    RunFailureReason, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome,
-    UnattendedRun, UnattendedRunsPort,
+    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, Question, Ran,
+    RecoveredRun, RunFailureReason, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, Summary, TaskEdit,
+    TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId,
@@ -474,12 +474,17 @@ const BY_HAND: EngineDemand = EngineDemand::automation(ActivationPolicy::OnDeman
 #[derive(Clone, Debug)]
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
+    /// What the pages of every window say of it, made once with the copy.
+    summary: Arc<Summary>,
     questions: Vec<StagedPromptRef>,
     is_read: bool,
     recovered: Vec<RecoveredRun>,
     zone: LocalZone,
     wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
+    /// How often all the runs of a task were read.
+    #[cfg(test)]
+    pub(super) histories_read: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What became of a question to a model.
@@ -574,6 +579,7 @@ impl AutomationHost {
     /// A copy of the current state for readers.
     pub fn view(&self) -> AutomationView {
         AutomationView {
+            summary: Arc::new(self.service.as_ref().map(AutomationService::summary).unwrap_or_default()),
             service: self.service.clone(),
             questions: self.questions.iter().map(|question| question.staged.clone()).collect(),
             is_read: self.is_read,
@@ -581,6 +587,8 @@ impl AutomationHost {
             zone: self.zone.clone(),
             wakes: self.wakes.clone(),
             watch: Arc::clone(&self.watch),
+            #[cfg(test)]
+            histories_read: Arc::default(),
         }
     }
 
@@ -971,6 +979,19 @@ impl AutomationView {
     /// The ledger the view copied, or `None` while it is unreadable.
     pub fn service(&self) -> Option<&AutomationService> {
         self.service.as_ref().ok()
+    }
+
+    /// What the pages say of the automations, or `None` while the ledger is unreadable.
+    pub(crate) fn summary(&self) -> Option<&Summary> {
+        self.service.as_ref().ok().map(|_| &*self.summary)
+    }
+
+    /// All the runs of a task, the newest first, for the table that lists them. What else is said of them is in
+    /// [`Self::summary`].
+    pub(crate) fn runs_of(&self, id: &AutomationId) -> Vec<Ran<'_>> {
+        #[cfg(test)]
+        self.histories_read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.service.as_ref().map(|service| service.runs_of(id)).unwrap_or_default()
     }
 
     /// Whether the ledger was read, so that what is not in it is not there.

@@ -916,7 +916,7 @@ fn a_run_begins_in_the_place_of_the_record_that_it_could_not() {
         run
     };
     let record = only(&service);
-    assert_eq!((record.phase, record.was_sent), (RunPhase::Failed { reason }, false));
+    assert_eq!((record.phase, record.was_accepted), (RunPhase::Failed { reason }, false));
     assert_eq!(service.due_at(harness.clock.now_utc(), &harness.zone), DueWork::Start, "its slot stays due");
 
     harness.clock.advance_millis(60_000);
@@ -926,7 +926,7 @@ fn a_run_begins_in_the_place_of_the_record_that_it_could_not() {
     harness.engine.restart();
     service.tick(&harness.ctx()).unwrap();
     let runs = only(&service);
-    assert!(matches!(runs.phase, RunPhase::Running { .. }) && runs.was_sent, "{runs:?}");
+    assert!(matches!(runs.phase, RunPhase::Running { .. }) && runs.was_accepted, "{runs:?}");
     assert_eq!((runs.slot, harness.engine.execution_count()), (due_at, 1));
 }
 
@@ -951,7 +951,7 @@ fn a_run_that_waits_can_be_cancelled_and_one_nobody_confirms_goes_on_waiting() {
     assert_eq!(service.run(&run).unwrap().phase, RunPhase::WaitsForEngine, "nothing was paused");
     service.set_paused(true, &harness.ctx()).unwrap();
     assert_eq!(service.run(&run).unwrap().phase, RunPhase::Cancelled);
-    assert!(!service.run(&run).unwrap().was_sent);
+    assert!(!service.run(&run).unwrap().was_accepted);
     service.set_paused(false, &harness.ctx()).unwrap();
     let run = begin(&mut service);
     harness.engine.restart();

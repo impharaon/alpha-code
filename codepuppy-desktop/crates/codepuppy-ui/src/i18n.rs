@@ -1483,6 +1483,7 @@ messages! {
     AutomationCancelRun = "automation.cancel-run" { zh: "取消运行", en: "Cancel run" }
     AutomationHistoryLabel = "automation.history.label" { zh: "运行记录", en: "Run history" }
     AutomationRunPending = "automation.run.pending" { zh: "等待运行", en: "Pending" }
+    AutomationRunUnknown = "automation.run.unknown" { zh: "待确认", en: "Unconfirmed" }
     AutomationRunRunning = "automation.run.running" { zh: "运行中", en: "Running" }
     AutomationRunSucceeded = "automation.run.succeeded" { zh: "已完成", en: "Succeeded" }
     AutomationRunFailed = "automation.run.failed" { zh: "失败", en: "Failed" }

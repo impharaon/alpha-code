@@ -196,7 +196,7 @@ fn head(task: &TaskView) -> Node {
 
 /// The three numbers under the head.
 fn facts(task: &TaskView) -> Node {
-    let has_runs = !task.runs.rows.is_empty();
+    let has_runs = task.succeeded.is_some();
     let value = |key: &'static str, words: ChoiceLabel, note: Message| {
         let mut lines = nodes![Text::new(key, words).medium()];
         if has_runs {

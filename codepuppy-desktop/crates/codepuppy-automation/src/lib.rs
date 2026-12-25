@@ -7,6 +7,7 @@
 //!   steered. A receipt lost across a crash is resolved read-only by the staged reference, so a
 //!   slot executes at most once (AC-11). A run ends with its turn and the cloud jobs it started.
 //!   Opening a run's report never dispatches anything.
+//! - [`summary`]: what the pages say of the tasks, read off the ledger in one pass.
 //!
 //! Nobody is there to answer what a run asks for, so its engine has to know the run as unattended
 //! before the turn starts ([`UnattendedRunsPort`]). A run works in the fenced automatic tier and in no
@@ -23,6 +24,7 @@ pub mod local_time;
 pub mod plan;
 pub mod runner;
 pub mod schedule;
+pub mod summary;
 pub mod words;
 
 pub use cron::{Cron, CronDays, CronLimits};
@@ -34,6 +36,7 @@ pub use runner::{
     RunFailureReason, RunPhase, RunRecord, TaskEdit, TaskOptions, TickReport, run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
+pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
 pub use words::{Said, SaidTime, read_schedule};
 
 use codepuppy_contracts::entities::{
@@ -218,6 +221,11 @@ impl StagedProbe {
     /// Whether nothing of the item is at work or to come.
     pub(crate) const fn is_over(&self) -> bool {
         matches!(self, Self::Absent | Self::Finished { .. })
+    }
+
+    /// Whether the engine has the item or had it.
+    pub(crate) const fn has_it(&self) -> bool {
+        matches!(self, Self::Pending { .. } | Self::Running { .. } | Self::Finished { .. })
     }
 
     /// The turn it got.

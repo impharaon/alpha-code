@@ -315,9 +315,9 @@ pub struct RunRecord {
     /// It had to wait first ([`RunPhase::WaitsForEngine`]), so it began later than it was due.
     #[serde(default)]
     pub waited_for_engine: bool,
-    /// An engine was asked to take it. One that nobody was asked for has neither a chat nor a time it took.
+    /// An engine has or had it, as that engine said. One that none ever had has neither a chat nor a time it took.
     #[serde(default)]
-    pub was_sent: bool,
+    pub was_accepted: bool,
     /// The project it worked in, which its task may have left since; `None` for the engine's own folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<CanonicalDirectory>,
@@ -340,6 +340,18 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    /// How long it took, once it is over.
+    pub fn took_millis(&self) -> Option<i64> {
+        let took = self.updated_at.epoch_millis().saturating_sub(self.started_at.epoch_millis());
+        (self.phase.is_terminal() && self.was_accepted && took >= 0).then_some(took)
+    }
+
+    /// Its chat with the project that is in, for the user to go on in once it is over.
+    pub fn chat(&self) -> Option<(&SessionId, &CanonicalDirectory)> {
+        let is_there = self.phase.is_terminal() && self.was_accepted;
+        self.project.as_ref().filter(|_| is_there).map(|project| (&self.staged.session_id, project))
+    }
+
     /// Whether nothing ever started for its slot.
     fn is_unstarted(&self) -> bool {
         matches!(self.phase, RunPhase::Failed { reason: RunFailureReason::NotStarted | RunFailureReason::NotReady })
@@ -501,9 +513,13 @@ impl AutomationService {
         self.document.runs.iter().find(|run| &run.run_id == run_id)
     }
 
-    /// Runs of `automation`, oldest first.
-    pub fn history(&self, automation: &AutomationId) -> Vec<&RunRecord> {
-        self.document.runs.iter().filter(|run| &run.automation == automation).collect()
+    pub(crate) fn entries(&self) -> &[TaskEntry] {
+        &self.document.tasks
+    }
+
+    /// The runs made here, in the order they were put on record.
+    pub(crate) fn runs(&self) -> &[RunRecord] {
+        &self.document.runs
     }
 
     /// Whether the user paused all tasks.
@@ -816,7 +832,7 @@ impl AutomationService {
                 phase: RunPhase::Failed { reason },
                 stop_wanted: false,
                 waited_for_engine: false,
-                was_sent: false,
+                was_accepted: false,
                 project: None,
                 started_at: at,
                 updated_at: at,
@@ -868,7 +884,7 @@ impl AutomationService {
             slot: slot.slot,
             catch_up: slot.catch_up,
             waited_for_engine: phase == RunPhase::WaitsForEngine,
-            was_sent: false,
+            was_accepted: false,
             project: None,
             staged,
             phase,
@@ -931,13 +947,16 @@ impl AutomationService {
             return Err(DomainError::UnattendedUnconfirmed);
         };
         let now = ctx.clock.now_utc();
-        (run.started_at, run.updated_at, run.was_sent, run.project) = (now, now, true, workspace_directory);
+        (run.started_at, run.updated_at, run.project) = (now, now, workspace_directory);
         if let Err(error) = self.record(run, ctx) {
             self.tell_unattended(ctx);
             return Err(error);
         }
         match engine.stage(&request) {
-            Ok(()) => self.set_phase(&run_id, RunPhase::Staged, ctx),
+            Ok(()) => {
+                self.has_arrived(&run_id);
+                self.set_phase(&run_id, RunPhase::Staged, ctx);
+            }
             Err(MutationFailure::Definite { .. }) => {
                 self.set_phase(&run_id, RunPhase::Failed { reason: RunFailureReason::EngineRefused }, ctx);
             }
@@ -995,6 +1014,7 @@ impl AutomationService {
         let waits = matches!(outcome, TurnOutcome::Completed { .. }) || self.is_unwanted(run);
         let waits = waits && run.waits_for_cloud(&BTreeSet::new());
         let phase = if waits { run.waiting_for_cloud(None) } else { RunPhase::settled(outcome) };
+        self.has_arrived(run_id);
         self.set_phase(run_id, phase, ctx);
         Ok(self.phase_of(run_id))
     }
@@ -1280,6 +1300,9 @@ impl AutomationService {
         abandoned: &BTreeSet<CloudJobId>,
         ctx: &AutomationContext<'_>,
     ) {
+        if probe.has_it() {
+            self.has_arrived(run_id);
+        }
         let Some(run) = self.run(run_id) else { return };
         let session_id = run.staged.session_id.clone();
         let is_unwanted = stopped == Some(RunPhase::Cancelled);
@@ -1325,6 +1348,14 @@ impl AutomationService {
         };
         if run.phase != next {
             self.set_phase(run_id, next, ctx);
+        }
+    }
+
+    /// An engine said that it has the run, which stays true whatever becomes of it. The phase that goes with it is
+    /// written with it.
+    fn has_arrived(&mut self, run_id: &AutomationRunId) {
+        if let Some(run) = self.document.runs.iter_mut().find(|run| &run.run_id == run_id) {
+            run.was_accepted = true;
         }
     }
 

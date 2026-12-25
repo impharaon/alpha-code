@@ -403,3 +403,85 @@ fn a_clear_of_the_data_leaves_nothing_of_the_logs_and_the_log_goes_on_after_it()
     assert!(log.contains("Engine starts for engine.restart: "), "{log}");
     assert!(!log.contains("UpdateUnsupported") && !log.contains(" starts\n"), "{log}");
 }
+
+/// Exported diagnostics never contain account names, user names, project paths or file names in any log line
+/// or in the archive manifest, while keeping the diagnostic words and line numbers they are read for.
+#[test]
+fn exported_diagnosis_strips_user_name_project_path_and_file_name_from_every_log() {
+    let desktop = Desktop::new("logs-no-paths");
+    let (host, window, mut rt) = desktop.open(Surface::Settings);
+    let diagnostics = host.runtime_diagnostics();
+    diagnostics.note(|| {
+        String::from(
+            "startup failed: --workspace /Users/zora_kestrel/nebula-ledger \
+             file=\"/Users/zora_kestrel/nebula-ledger/My Notes/quarterly-plan.md\" \
+             account=zora.kestrel@acme.example user=zora_kestrel",
+        )
+    });
+    diagnostics.engine_printed(
+        EngineGeneration::new(2),
+        "watching /Users/zora_kestrel/nebula-ledger/quarterly-plan.md:42: \
+         tilde=~/nebula-ledger/quarterly-plan.md \
+         win=C:\\Users\\zora_kestrel\\nebula-ledger\\quarterly-plan.md \
+         uri=file:///Users/zora_kestrel/nebula-ledger/quarterly-plan.md",
+    );
+    diagnostics.engine_printed(
+        EngineGeneration::new(2),
+        r#"{"cwd":"/Users/zora_kestrel/nebula-ledger","file":"quarterly-plan.md","user":"zora_kestrel","email":"zora.kestrel@acme.example"}"#,
+    );
+    diagnostics.engine_printed(
+        EngineGeneration::new(2),
+        "GET http://127.0.0.1:4096/v1/files?path=%2FUsers%2Fzora_kestrel%2Fnebula-ledger%2Fquarterly-plan.md&by=zora.kestrel%40acme.example",
+    );
+    let engine_logs = desktop.root.path.join("opencode/data/opencode/log");
+    fs::create_dir_all(&engine_logs).unwrap();
+    fs::write(
+        engine_logs.join("opencode.log"),
+        concat!(
+            "INFO service=watcher dir=/Users/zora_kestrel/nebula-ledger file=quarterly-plan.md\n",
+            "WARN failed for zora.kestrel@acme.example at /home/zora_kestrel/nebula-ledger/quarterly-plan.md:19: EACCES\n",
+            "INFO user=zora_kestrel path=./nebula-ledger/quarterly-plan.md\n",
+            "INFO escaped=\\/Users\\/zora_kestrel\\/nebula-ledger\\/quarterly-plan.md\n",
+        ),
+    )
+    .unwrap();
+
+    asks_for_a_place(&host, window, &mut rt);
+    let place = desktop.outside.folder.path.join("redacted.zip");
+    rt.resolve_file_dialog(Some(place.clone())).unwrap();
+    redraw(&mut rt);
+    poll_until(&host, "the export", |host| host.logs_export() != LogsExport::Exporting);
+    assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });
+
+    let opened = desktop.outside.folder.path.join("opened-redacted");
+    unpacked(&place, &opened);
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut archived = Vec::new();
+    walk(&opened, &mut archived);
+    assert!(archived.len() >= 4, "{archived:?}");
+
+    let forbidden = ["zora_kestrel", "zora.kestrel@acme.example", "nebula-ledger", "quarterly-plan.md"];
+    let mut all_text = String::new();
+    for file in &archived {
+        let name = file.strip_prefix(&opened).unwrap().to_string_lossy();
+        let text = fs::read_to_string(file).unwrap_or_else(|_| panic!("unreadable {name}"));
+        for leak in forbidden {
+            assert!(!text.contains(leak), "{name} leaked {leak:?}:\n{text}");
+        }
+        all_text.push_str(&text);
+    }
+    assert!(all_text.contains("service=watcher"), "{all_text}");
+    assert!(all_text.contains(":42:"), "{all_text}");
+    assert!(all_text.contains(":19: EACCES"), "{all_text}");
+    assert!(all_text.contains("Code Puppy 0."), "{all_text}");
+}

@@ -250,12 +250,14 @@ pub struct SharedText {
 impl SharedText {
     /// `line` without what nobody else may read: what [`scrub_diagnostic_line`] takes out, whatever else
     /// goes by the name of a credential or looks like the key of a service, what an address holds to sign in
-    /// with, private keys and phone numbers.
+    /// with, private keys, phone numbers, email/account identifiers, and file system paths.
     pub fn scrub(&mut self, line: &str) -> String {
         let line = self.without_private_keys(line);
         // `key` alone names a part of the window or of a record as often.
-        let is_secret = |name: &str| !name.eq_ignore_ascii_case("key") && is_credential(name);
-        let line = scrub_key_values(&scrub_addresses(&line), is_secret);
+        let is_secret =
+            |name: &str| (!name.eq_ignore_ascii_case("key") && is_credential(name)) || is_private_field(name);
+        let line = scrub_key_values(&scrub_addresses(&scrub_file_urls(&line)), is_secret);
+        let line = scrub_paths(&scrub_emails(&line));
         scrub_phone_numbers(&scrub_issued(&scrub_diagnostic_line(&line)))
     }
 
@@ -372,13 +374,519 @@ fn scrub_queries(input: &str) -> String {
     out
 }
 
-/// Whether `name` holds in an address what lets somebody in: more than anywhere else.
+/// Whether `name` holds in an address what lets somebody in or identifies a user/path: more than anywhere else.
 fn signs_in(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     is_credential(name)
+        || is_private_field(name)
         || matches!(lower.as_str(), "code" | "sig" | "sign" | "signature" | "ticket")
         || lower.starts_with("x-amz-")
         || lower.starts_with("x-goog-")
+}
+
+/// Members whose value identifies the user's account, home directory, project path, or file name.
+fn is_private_field(name: &str) -> bool {
+    const FIELDS: &[&str] = &[
+        "user",
+        "username",
+        "user_name",
+        "user-name",
+        "account",
+        "accountname",
+        "account_name",
+        "account-name",
+        "email",
+        "mail",
+        "useremail",
+        "user_email",
+        "user-email",
+        "accountemail",
+        "account_email",
+        "account-email",
+        "home",
+        "homedir",
+        "home_dir",
+        "home-dir",
+        "workspace",
+        "workspacedir",
+        "workspace_dir",
+        "workspace-dir",
+        "workspacepath",
+        "workspace_path",
+        "workspace-path",
+        "project",
+        "projectdir",
+        "project_dir",
+        "project-dir",
+        "projectpath",
+        "project_path",
+        "project-path",
+        "worktree",
+        "cwd",
+        "dir",
+        "directory",
+        "folder",
+        "dataroot",
+        "data_root",
+        "data-root",
+        "path",
+        "filepath",
+        "file_path",
+        "file-path",
+        "file",
+        "filename",
+        "file_name",
+        "file-name",
+        "attachment",
+        "attachments",
+        "sourcepath",
+        "source_path",
+        "source-path",
+        "targetpath",
+        "target_path",
+        "target-path",
+    ];
+    FIELDS.iter().any(|field| field.eq_ignore_ascii_case(name))
+}
+
+/// `file://...` and percent-encoded `file%3A%2F%2F...` URLs carry local paths and user names.
+fn scrub_file_urls(input: &str) -> String {
+    const SCHEMES: [&str; 2] = ["file://", "file%3A%2F%2F"];
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        let matched = SCHEMES
+            .iter()
+            .find(|scheme| rest.len() >= scheme.len() && rest.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes()));
+        let boundary = i == 0 || !input.as_bytes()[i - 1].is_ascii_alphanumeric();
+        if let Some(scheme) = matched.filter(|_| boundary) {
+            let quoted = enclosing_quote(input, i);
+            let raw_end = path_span_end(input, i + scheme.len(), quoted);
+            let end = trim_path_tail(input, i, raw_end);
+            out.push_str(&input[copied..i]);
+            out.push_str(REDACTED);
+            copied = end;
+            i = end;
+            continue;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// Email addresses in plain (`a@b.example`) or percent-encoded (`a%40b.example`) form.
+fn scrub_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep_len = if bytes[i] == b'@' {
+            1
+        } else if bytes.get(i..i + 3).is_some_and(|s| s.eq_ignore_ascii_case(b"%40")) {
+            3
+        } else {
+            i += input[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        // Walk backwards across the local part (never across percent-encoded delimiters like `%2F`/`%3D`).
+        let mut local_start = i;
+        while local_start > copied {
+            let b = bytes[local_start - 1];
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')) {
+                break;
+            }
+            local_start -= 1;
+        }
+        while local_start < i && bytes[local_start] == b'.' {
+            local_start += 1;
+        }
+        let domain_start = i + sep_len;
+        let mut domain_end = domain_start;
+        while domain_end < bytes.len() {
+            let b = bytes[domain_end];
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
+                break;
+            }
+            domain_end += 1;
+        }
+        while domain_end > domain_start && matches!(bytes[domain_end - 1], b'.' | b'-') {
+            domain_end -= 1;
+        }
+        let local = &input[local_start..i];
+        let domain = &input[domain_start..domain_end];
+        if !local.is_empty() && is_email_domain(domain) {
+            out.push_str(&input[copied..local_start]);
+            out.push_str(REDACTED);
+            copied = domain_end;
+            i = domain_end;
+        } else {
+            i += sep_len;
+        }
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+fn is_email_domain(domain: &str) -> bool {
+    let mut labels = domain.split('.');
+    let Some(first) = labels.next() else { return false };
+    let mut count = 1usize;
+    let mut last = first;
+    if first.is_empty() || first.starts_with('-') || first.ends_with('-') {
+        return false;
+    }
+    for label in labels {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        count += 1;
+        last = label;
+    }
+    count >= 2 && (2..=24).contains(&last.len()) && last.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Absolute Unix/Windows/UNC paths, tilde home paths, relative `./`/`../` paths, JSON-escaped `\/` paths,
+/// and percent-encoded `%2F` paths, preserving non-file URLs (`https://...`), HTTP routes (`GET /v1/...`),
+/// key names (`key=models/effort`), and trailing `:line[:col]` markers.
+fn scrub_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < input.len() {
+        // Leave non-file URL scheme + host + route path intact; stop at `?` or `#` so query values are scanned.
+        if let Some(after_url) = skip_non_file_url(input, i) {
+            i = after_url;
+            continue;
+        }
+        if let Some(raw_end) = match_path_at(input, bytes, i) {
+            let end = trim_path_tail(input, i, raw_end);
+            if end > i {
+                out.push_str(&input[copied..i]);
+                out.push_str(REDACTED);
+                copied = end;
+                i = end;
+                continue;
+            }
+        }
+        i += input[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// If `i` begins a non-file URL (`http://`, `https://`, `ws://`, `codepuppy://`, or `%3A%2F%2F` form), returns
+/// the byte index right before its query/fragment (or end of URL), so the URL's own route is kept while its
+/// query parameters are still inspected for paths.
+fn skip_non_file_url(input: &str, i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'+' | b'-' | b'.')) {
+        return None;
+    }
+    if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let mut scheme_end = i + 1;
+    while scheme_end < bytes.len()
+        && (bytes[scheme_end].is_ascii_alphanumeric() || matches!(bytes[scheme_end], b'+' | b'-' | b'.'))
+    {
+        scheme_end += 1;
+    }
+    let scheme = &input[i..scheme_end];
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = &input[scheme_end..];
+    let (sep_len, encoded) = if rest.starts_with("://") {
+        (3, false)
+    } else if rest.len() >= 9 && rest.as_bytes()[..9].eq_ignore_ascii_case(b"%3A%2F%2F") {
+        (9, true)
+    } else {
+        return None;
+    };
+    let after_sep = scheme_end + sep_len;
+    let body = &input[after_sep..];
+    let limit = address_end(body);
+    let stops: &[&str] = if encoded { &["?", "#", "&", "%3F", "%23", "%26"] } else { &["?", "#"] };
+    let stop = first_of(&body[..limit], stops).map_or(limit, |(at, _)| at);
+    Some(after_sep + stop)
+}
+
+#[derive(Clone, Copy)]
+enum QuoteKind {
+    Single(u8),
+    Escaped(u8),
+}
+
+fn enclosing_quote(input: &str, start: usize) -> Option<QuoteKind> {
+    let bytes = input.as_bytes();
+    let &prev = bytes.get(start.checked_sub(1)?)?;
+    if !matches!(prev, b'"' | b'\'') {
+        return None;
+    }
+    if start >= 2 && bytes[start - 2] == b'\\' {
+        Some(QuoteKind::Escaped(prev))
+    } else {
+        Some(QuoteKind::Single(prev))
+    }
+}
+
+fn is_path_delimiter_before(input: &str, bytes: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = bytes[i - 1];
+    prev.is_ascii_whitespace()
+        || matches!(
+            prev,
+            b'=' | b':' | b'(' | b'[' | b'{' | b'"' | b'\'' | b'`' | b',' | b';' | b'<' | b'|' | b'&' | b'?'
+        )
+        || (prev == b'\\' && i >= 2 && matches!(bytes[i - 2], b'"' | b'\''))
+        || input[..i].ends_with("%3D")
+        || input[..i].ends_with("%3d")
+}
+
+fn is_known_root_segment(segment: &str) -> bool {
+    const ROOTS: &[&str] = &[
+        "users",
+        "home",
+        "volumes",
+        "library",
+        "applications",
+        "private",
+        "var",
+        "tmp",
+        "opt",
+        "etc",
+        "usr",
+        "mnt",
+        "srv",
+        "root",
+        "workspace",
+        "workspaces",
+        "projects",
+        "repos",
+        "data",
+        "code",
+    ];
+    ROOTS.iter().any(|root| root.eq_ignore_ascii_case(segment))
+}
+
+fn preceded_by_http_verb(prefix: &str) -> bool {
+    const VERBS: &[&str] = &["GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "HEAD ", "OPTIONS "];
+    VERBS.iter().any(|verb| {
+        prefix.strip_suffix(verb).is_some_and(|before| {
+            before.is_empty() || !before.as_bytes()[before.len() - 1].is_ascii_alphanumeric()
+        })
+    })
+}
+
+fn match_path_at(input: &str, bytes: &[u8], i: usize) -> Option<usize> {
+    if !is_path_delimiter_before(input, bytes, i) {
+        return None;
+    }
+    let rest = &input[i..];
+    let quoted = enclosing_quote(input, i);
+
+    // 1. Windows drive path: C:\..., C:/..., C:\\..., C:\/...
+    if bytes.get(i).is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(i + 1) == Some(&b':')
+        && matches!(bytes.get(i + 2), Some(b'\\' | b'/'))
+        && (i == 0 || !matches!(bytes[i - 1], b':' | b'/'))
+    {
+        let sep_end = if bytes.get(i + 2) == Some(&b'\\') && matches!(bytes.get(i + 3), Some(b'\\' | b'/')) {
+            i + 4
+        } else {
+            i + 3
+        };
+        let end = path_span_end(input, sep_end, quoted);
+        return (end > sep_end).then_some(end);
+    }
+
+    // 2. Windows UNC path: \\host\share... or \\\\host\\share...
+    if rest.starts_with(r"\\") {
+        let prefix = if rest.starts_with(r"\\\\") { 4 } else { 2 };
+        if bytes.get(i + prefix).is_some_and(u8::is_ascii_alphanumeric) {
+            let end = path_span_end(input, i + prefix, quoted);
+            let span = &input[i + prefix..end];
+            if span.contains('\\') && !span.ends_with('\\') {
+                return Some(end);
+            }
+        }
+    }
+
+    // 3. Tilde home path: ~/..., ~\..., ~user/...
+    if bytes.get(i) == Some(&b'~') {
+        let mut cursor = i + 1;
+        while cursor < bytes.len()
+            && cursor - (i + 1) < 32
+            && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'-' | b'.'))
+        {
+            cursor += 1;
+        }
+        if matches!(bytes.get(cursor), Some(b'/' | b'\\')) {
+            let sep_end = if bytes.get(cursor) == Some(&b'\\') && matches!(bytes.get(cursor + 1), Some(b'\\' | b'/')) {
+                cursor + 2
+            } else {
+                cursor + 1
+            };
+            let end = path_span_end(input, sep_end, quoted);
+            if end > sep_end {
+                return Some(end);
+            }
+        }
+    }
+
+    // 4. Relative dot paths: ./..., ../..., .\..., ..\...
+    for prefix in ["./", "../", r".\", r"..\", r".\/", r"..\/"] {
+        if rest.starts_with(prefix) {
+            let end = path_span_end(input, i + prefix.len(), quoted);
+            if end > i + prefix.len() {
+                return Some(end);
+            }
+        }
+    }
+
+    // 5. Unix absolute path: /... or JSON-escaped \/...
+    let unix_sep = if rest.starts_with('/') {
+        Some((1, "/"))
+    } else if rest.starts_with(r"\/") {
+        Some((2, r"\/"))
+    } else {
+        None
+    };
+    if let Some((sep_len, sep)) = unix_sep {
+        let end = path_span_end(input, i + sep_len, quoted);
+        if end > i + sep_len {
+            let body = &input[i + sep_len..end];
+            if let Some((first, tail)) = body.split_once(sep) {
+                let first_ok = !first.is_empty() && first != "." && first != "..";
+                let tail_ok = !tail.is_empty();
+                let known_root = is_known_root_segment(first);
+                if first_ok && tail_ok && (known_root || !preceded_by_http_verb(&input[..i])) {
+                    return Some(end);
+                }
+            }
+        }
+    }
+
+    // 6. Percent-encoded Unix absolute path: %2F<seg1>%2F<seg2>...
+    if rest.len() >= 3
+        && rest.as_bytes()[..3].eq_ignore_ascii_case(b"%2F")
+        && !(i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"%3A"))
+    {
+        let end = path_span_end(input, i + 3, None);
+        if end > i + 3 {
+            let body = &input[i + 3..end];
+            if let Some((at, _)) = first_of(body, &["%2F"]) {
+                let first = &body[..at];
+                let tail = &body[at + 3..];
+                if !first.is_empty() && !tail.is_empty() {
+                    return Some(end);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn is_path_stop_char(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | ',' | ';' | '&' | '?' | '#')
+}
+
+/// Byte index where a path starting before `cursor` ends. Inside matching quotes, spaces are allowed until the
+/// closing quote or an inline `:line` marker.
+fn path_span_end(input: &str, mut cursor: usize, quoted: Option<QuoteKind>) -> usize {
+    let bytes = input.as_bytes();
+    match quoted {
+        Some(QuoteKind::Single(quote)) => {
+            while cursor < input.len() {
+                let byte = bytes[cursor];
+                if byte == quote || matches!(byte, b'\r' | b'\n') {
+                    break;
+                }
+                if byte == b':' && line_marker_ahead(bytes, cursor) {
+                    break;
+                }
+                if byte == b'\\' && cursor + 1 < bytes.len() && bytes[cursor + 1] == quote {
+                    break;
+                }
+                cursor += input[cursor..].chars().next().map_or(1, char::len_utf8);
+            }
+            cursor
+        }
+        Some(QuoteKind::Escaped(quote)) => {
+            while cursor < input.len() {
+                let byte = bytes[cursor];
+                if matches!(byte, b'\r' | b'\n') {
+                    break;
+                }
+                if byte == b'\\' && bytes.get(cursor + 1) == Some(&quote) {
+                    break;
+                }
+                if byte == b':' && line_marker_ahead(bytes, cursor) {
+                    break;
+                }
+                cursor += input[cursor..].chars().next().map_or(1, char::len_utf8);
+            }
+            cursor
+        }
+        None => {
+            while cursor < input.len() {
+                let Some(ch) = input[cursor..].chars().next() else { break };
+                if is_path_stop_char(ch) {
+                    break;
+                }
+                cursor += ch.len_utf8();
+            }
+            cursor
+        }
+    }
+}
+
+/// Whether `bytes[at..]` begins a `:line` marker followed by `:`, space, quote, or end-of-line.
+fn line_marker_ahead(bytes: &[u8], at: usize) -> bool {
+    if bytes.get(at) != Some(&b':') {
+        return false;
+    }
+    let mut p = at + 1;
+    while bytes.get(p).is_some_and(u8::is_ascii_digit) {
+        p += 1;
+    }
+    if p == at + 1 {
+        return false;
+    }
+    matches!(bytes.get(p), None | Some(b':' | b' ' | b'\t' | b'"' | b'\'' | b',' | b')' | b']' | b'\r' | b'\n'))
+}
+
+/// Strips trailing sentence punctuation (`.`, `:`) and `:line[:col]` suffixes from a matched path span so
+/// diagnostic line numbers stay readable.
+fn trim_path_tail(input: &str, start: usize, mut end: usize) -> usize {
+    let bytes = input.as_bytes();
+    loop {
+        if end <= start {
+            return start;
+        }
+        if matches!(bytes[end - 1], b':' | b'.') {
+            end -= 1;
+            continue;
+        }
+        // Strip trailing `:<digits>` (e.g. `:120` or `:42:10`).
+        let mut digits = end;
+        while digits > start && bytes[digits - 1].is_ascii_digit() {
+            digits -= 1;
+        }
+        if digits < end && digits > start && bytes[digits - 1] == b':' {
+            end = digits - 1;
+            continue;
+        }
+        return end;
+    }
 }
 
 /// The keys services issue, whatever they go by.
@@ -511,13 +1019,45 @@ mod tests {
             ("https://a.example/cb?code=c%261&n=1", "https://a.example/cb?code=[REDACTED]&n=1"),
             (
                 "https://a.example/?at=https%3A%2F%2Fb.example&by=ann%40c.example",
-                "https://a.example/?at=https%3A%2F%2Fb.example&by=ann%40c.example",
+                "https://a.example/?at=https%3A%2F%2Fb.example&by=[REDACTED]",
+            ),
+            (
+                "https://a.example/?at=https%3A%2F%2Fb.example&tag=v1%402",
+                "https://a.example/?at=https%3A%2F%2Fb.example&tag=v1%402",
             ),
             ("(https://ann:pw@a.example/),https://b.example", "(https://[REDACTED]@a.example/),https://b.example"),
             ("https://a.example/https://ann:p,w@b.example", "https://a.example/https://[REDACTED]@b.example"),
             ("call +1 (415) 555-0132 now", "call [REDACTED] now"),
             ("call +44(0)20 7946 0958.", "call [REDACTED]."),
             ("sent to (+86) 138-0013-8000", "sent to ([REDACTED]"),
+            (
+                "/Users/zora_kestrel/nebula-ledger/quarterly-plan.md:120: 已连接 3 个工具服务",
+                "[REDACTED]:120: 已连接 3 个工具服务",
+            ),
+            (
+                "failed for zora.kestrel@acme.example at ~/nebula-ledger/quarterly-plan.md:42:10",
+                "failed for [REDACTED] at [REDACTED]:42:10",
+            ),
+            (
+                r#"open "/Users/zora_kestrel/My Nebula/quarterly-plan.md" and C:\Users\zora_kestrel\nebula-ledger\quarterly-plan.md"#,
+                r#"open "[REDACTED]" and [REDACTED]"#,
+            ),
+            (
+                r#"{"cwd":"/Users/zora_kestrel/nebula-ledger","file":"quarterly-plan.md","user":"zora_kestrel","email":"zora.kestrel@acme.example"}"#,
+                r#"{"cwd":"[REDACTED]","file":"[REDACTED]","user":"[REDACTED]","email":"[REDACTED]"}"#,
+            ),
+            (
+                "file:///Users/zora_kestrel/nebula-ledger/quarterly-plan.md and ./nebula-ledger/quarterly-plan.md",
+                "[REDACTED] and [REDACTED]",
+            ),
+            (
+                "GET http://127.0.0.1:4096/v1/files?path=%2FUsers%2Fzora_kestrel%2Fnebula-ledger%2Fquarterly-plan.md",
+                "GET http://127.0.0.1:4096/v1/files?path=[REDACTED]",
+            ),
+            (
+                r"escaped=\/Users\/zora_kestrel\/nebula-ledger\/quarterly-plan.md",
+                "escaped=[REDACTED]",
+            ),
         ];
         for (line, expected) in cases {
             assert_eq!(scrub(line), expected, "{line}");
@@ -531,7 +1071,7 @@ mod tests {
             "2026-12-24T05:54:01.123Z exit code: 1, 1766563200000 ms, 15.13800138000",
             "max_tokens=4096 tokens=12 key=models/effort",
             "request 5f1e13800138000a failed, see https://a.example/docs?page=2#top",
-            "/Users/ann/Library/Logs/x.log:120: 已连接 3 个工具服务",
+            "GET /v1/models 200 OK",
             "",
         ] {
             assert_eq!(scrub(line), line);

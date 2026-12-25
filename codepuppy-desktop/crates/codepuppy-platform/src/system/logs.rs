@@ -320,6 +320,39 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_leaves_no_user_name_project_path_or_file_name_anywhere() {
+        let root = Root::new("redacted-paths");
+        root.write(
+            "host/main.log",
+            "failed at /Users/zora_kestrel/nebula-ledger/quarterly-plan.md:12: for zora.kestrel@acme.example\n",
+        );
+        root.write(
+            "host/run-1/engine.log",
+            r#"{"cwd":"/Users/zora_kestrel/nebula-ledger","file":"quarterly-plan.md","user":"zora_kestrel"}"#,
+        );
+        let to = root.0.join("diag.zip");
+        let (host, none) = (root.0.join("host"), root.0.join("none"));
+        let about = BTreeMap::from([
+            ("version", String::from("0.4.0")),
+            ("account", String::from("zora.kestrel@acme.example")),
+            ("workspace", String::from("/Users/zora_kestrel/nebula-ledger")),
+        ]);
+        let archive = SystemLogArchive::new(root.0.join("scratch"), Arc::new(SystemClock::new()));
+        archive.export(&[("host", &host), ("engine", &none)], &about, &CopyPlace::chosen_now(to.clone())).unwrap();
+
+        let opened = root.0.join("opened");
+        let ditto = Command::new("/usr/bin/ditto").args(["-x", "-k"]).args([&to, &opened]).status();
+        assert!(ditto.unwrap().success());
+        for rel in ["host/main.log", "host/run-1/engine.log", "manifest.json"] {
+            let text = fs::read_to_string(opened.join(rel)).unwrap();
+            for leak in ["zora_kestrel", "zora.kestrel@acme.example", "nebula-ledger", "quarterly-plan.md"] {
+                assert!(!text.contains(leak), "{rel} leaked {leak:?}:\n{text}");
+            }
+        }
+        assert!(fs::read_to_string(opened.join("host/main.log")).unwrap().contains("[REDACTED]:12:"));
+    }
+
+    #[test]
     fn a_place_that_cannot_be_written_says_so_and_gets_nothing() {
         let root = Root::new("closed");
         root.write("host/main.log", "started\n");

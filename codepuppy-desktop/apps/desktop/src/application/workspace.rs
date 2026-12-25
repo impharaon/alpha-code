@@ -4517,9 +4517,9 @@ mod tests {
     #[test]
     fn a_film_is_over_when_its_page_or_its_chat_is_left() {
         let folder = Folder::new("film", &[("notes.md", "# notes")]);
-        let film = include_bytes!("../../../../tests/samples/platform-sample.mp4");
-        std::fs::write(folder.0.join("film.mp4"), film).unwrap();
-        let digest = Sha256Digest::hash_bytes(film);
+        let film = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/samples/platform-sample.mp4");
+        run_tool("/bin/cp", &[film, "film.mp4"], &folder.0);
+        let digest = Sha256Digest::hash_bytes(include_bytes!("../../../../tests/samples/platform-sample.mp4"));
         let views = Arc::new(SilentViews::default());
         let ours = Arc::clone(&views);
         let host = real_host(Some(&folder), |environment| {

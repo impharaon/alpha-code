@@ -205,6 +205,10 @@ messages! {
         zh: "对应节点或模型已不可用，已暂停",
         en: "Its endpoint or model is unavailable and paused"
     }
+    ModelsSelectedKeyMissing = "models.selected.key-missing" {
+        zh: "没有它的密钥，已暂停。请在「模型与服务商」里填写",
+        en: "Its key is missing and it is paused. Enter it in Models and providers."
+    }
     ModelsSendNoModel = "models.send.no-model" {
         zh: "暂无可发送的模型，请先选择一个模型",
         en: "There is no model to send with. Choose a model first."
@@ -327,6 +331,10 @@ messages! {
     ProvidersTestNoKey = "providers.test.no-key" { zh: "还没有保存密钥", en: "No key is saved yet" }
     ProvidersTestAddress = "providers.test.address" { zh: "地址不能用", en: "The address can’t be used" }
     ProvidersTestKey = "providers.test.key" { zh: "密钥里有不能用的字符", en: "The key has characters it can’t have" }
+    ProvidersTestKeyRefused = "providers.test.key-refused" { zh: "密钥没有被接受", en: "The key was not accepted" }
+    ProvidersTestKeyNotAllowed = "providers.test.key-not-allowed" { zh: "这个密钥没有权限", en: "The key has no access" }
+    ProvidersTestNoModel = "providers.test.no-model" { zh: "没有这个模型", en: "There is no such model" }
+    ProvidersTestNotThere = "providers.test.not-there" { zh: "地址不对", en: "The address is wrong" }
     ProvidersTestUnfinished = "providers.test.unfinished" { zh: "测试没有完成", en: "The test didn’t finish" }
 
     // ── settings ────────────────────────────────────────────────────────────────────────
@@ -928,6 +936,14 @@ messages! {
     AccountSignInIncomplete = "account.sign-in.incomplete" {
         zh: "这次登录没有完成，请重新登录",
         en: "This sign-in wasn’t completed. Sign in again."
+    }
+    AccountSignInLeft = "account.sign-in-left" {
+        zh: "已退出登录，但这台电脑上保存的登录信息没能删除，之后会自动重试",
+        en: "You are signed out, but the sign-in stored on this computer couldn’t be removed. It will be tried again."
+    }
+    AccountSignInMayReturn = "account.sign-in-may-return" {
+        zh: "已退出登录，但这台电脑上保存的登录信息没能删除，重新打开后可能仍是登录状态",
+        en: "You are signed out, but the sign-in stored on this computer couldn’t be removed. You may be signed in again after a restart."
     }
     AccountNotKept = "account.not-kept" {
         zh: "已登录，但不确定有没有存到这台电脑，下次打开可能要重新登录",
@@ -1672,12 +1688,12 @@ messages! {
     AutomationRunStopped = "automation.run.stopped" { zh: "已停止", en: "Stopped" }
     AutomationRunSkipped = "automation.run.skipped" { zh: "已跳过", en: "Skipped" }
     AutomationRunWaits = "automation.run.waits" {
-        zh: "你收回了一个文件夹权限，正在进行的任务结束后，这次运行会按新的权限开始",
-        en: "You took back access to a folder. This run starts with the new permissions once the work in progress has ended."
+        zh: "正在进行的任务还在用改动前的设置，它结束后，这次运行会按新的设置开始",
+        en: "The work in progress still uses the settings from before your change. This run starts with the new ones once that has ended."
     }
     AutomationRunWaited = "automation.run.waited" {
-        zh: "上次运行比计划时间晚开始：你收回了一个文件夹权限，它等到能按新的权限运行时才开始",
-        en: "The last run started later than planned: you had taken back access to a folder, and it waited until it could run with the new permissions."
+        zh: "上次运行比计划时间晚开始：它等到能按你改过的设置运行时才开始",
+        en: "The last run started later than planned: it waited until it could run with the settings you had changed."
     }
     AutomationRunTimedOut = "automation.run.timed-out" { zh: "超时", en: "Timed out" }
     AutomationResultShow = "automation.result.show" { zh: "查看结果", en: "View result" }
@@ -2467,9 +2483,13 @@ impl Message {
     }
 
     /// The message for why a send cannot go out: the kept selection's reason, the preflight's,
-    /// or that there is no model at all.
-    pub const fn send_block(reason: SendBlockReason) -> Message {
+    /// or that there is no model at all. `misses_key` says that it is the user's key of the selected model
+    /// that is not there.
+    pub const fn send_block(reason: SendBlockReason, misses_key: bool) -> Message {
         match reason {
+            SendBlockReason::Selected(SelectedInvalidReason::ProviderGone) if misses_key => {
+                Self::ModelsSelectedKeyMissing
+            }
             SendBlockReason::Selected(reason) => Self::selected_invalid(reason),
             SendBlockReason::Preflight(reason) => Self::preflight(reason),
             SendBlockReason::NoModel => Self::ModelsSendNoModel,

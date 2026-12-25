@@ -19,6 +19,7 @@ mod wave2;
 
 use std::path::Path;
 
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_ui::Message;
@@ -138,6 +139,43 @@ fn the_page_shows_what_the_account_has_and_paid_for_and_saves_the_bills() {
     world.nothing_left_this_computer();
 }
 
+/// The costs of today are those of the day the answer came on, and what is shown of a moment is what the clock
+/// on the wall showed then, on whichever side of a day it is turned on.
+#[test]
+fn the_day_is_that_of_the_answer_and_every_moment_has_the_clock_of_its_own() {
+    let world = world("account-midnight");
+    let midnight = (NOW / DAY_MS + 1) * DAY_MS;
+    let moment = |at: i64| UtcTimestamp::from_epoch_millis(at);
+    world.clock.move_to_offset(420);
+    world.clock.turn_at(moment(midnight - 2 * DAY_MS), 480);
+    world.clock.turn_at(moment(midnight + 2 * DAY_MS), 180);
+    world.clock.advance_millis(u32::try_from(midnight - NOW - 1_000).unwrap());
+    let mut late = line(10, "usage_settled", ("wallet", -700), 0, Some("model.invoke.chat"));
+    late["created_at"] = json!(midnight + 1_000);
+    world.platform.state().ledger["transactions"].as_array_mut().unwrap().insert(0, late);
+    world.platform.state().account_errors.insert(LEDGER.to_owned(), 403);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    // 5,520 minutes from now the clock has been turned back.
+    assert!(says(&rt, "· resets on 12-26"), "{:?}", drawn(&rt));
+
+    // The day ends while the question is on its way.
+    let gate = std::sync::Arc::new(StepGate::default());
+    world.platform.state().account_errors.clear();
+    world.platform.state().account_reads = Some(gate.clone());
+    press_only(&mut rt, "account/bills:retry");
+    until(&mut rt, "the question", |_| gate.entered() == 1);
+    world.clock.advance_millis(2_000);
+    gate.open();
+    refresh(&mut rt);
+    for words in ["Today:¥7.00(Chat ¥7.00)", "12-22:¥12.50(Chat ¥12.50)", "12-23 08:00", "12-22 12:00", "12-18 11:00"]
+    {
+        assert!(says(&rt, words), "{words} in {:?}", drawn(&rt));
+    }
+    assert_eq!(gate.overstayed(), 0);
+}
+
 #[test]
 fn whoever_has_no_plan_and_no_bills_sees_a_way_to_a_plan() {
     let world = world("account-empty");
@@ -182,7 +220,13 @@ fn what_is_not_answered_is_said_where_it_belongs_and_can_be_asked_for_again() {
     refresh(&mut rt);
     assert_eq!(balance(&rt), "¥1,000.00");
 
-    // What was read stays when a later question is not answered.
+    // What was read stays when a later question is not answered. A line says that it is not new, where it
+    // stands, and its button asks once more.
+    let old = |rt: &Runtime<WindowShell>| {
+        ["account/overview-old:retry", "account/ledger-old:retry"].map(|again| element(rt, again).is_some())
+    };
+    let not_new = "Not refreshed: The account service answered with an error (http-5xx)";
+    assert_eq!(old(&rt), [false, false]);
     refuse(SUMMARY, 503);
     refuse(LEDGER, 503);
     let before = world.platform.count(SUMMARY);
@@ -190,6 +234,24 @@ fn what_is_not_answered_is_said_where_it_belongs_and_can_be_asked_for_again() {
     assert!(world.platform.count(SUMMARY) > before);
     assert_eq!(balance(&rt), "¥1,000.00");
     assert!(element(&rt, "account/bills-export").is_some() && error(&rt).is_none());
+    assert_eq!(old(&rt), [true, true], "{:?}", drawn(&rt));
+    assert!(says(&rt, not_new), "{:?}", drawn(&rt));
+    world.platform.state().wallets.insert("acct_a".into(), 90_000);
+    world.platform.state().account_errors.remove(SUMMARY);
+    press(&mut rt, "account/overview-old:retry");
+    refresh(&mut rt);
+    assert_eq!((balance(&rt).as_str(), old(&rt)), ("¥900.00", [false, true]), "the bills are still the old ones");
+    press(&mut rt, "account/ledger-old:retry");
+    refresh(&mut rt);
+    assert!(says(&rt, not_new) && old(&rt)[1], "it still does not answer");
+    world.platform.state().account_errors.insert(LEDGER.to_owned(), 0);
+    press(&mut rt, "account/ledger-old:retry");
+    refresh(&mut rt);
+    assert!(says(&rt, "Not refreshed: The account service can’t be reached right now"), "{:?}", drawn(&rt));
+    world.platform.state().account_errors.clear();
+    press(&mut rt, "account/ledger-old:retry");
+    refresh(&mut rt);
+    assert_eq!(old(&rt), [false, false], "{:?}", drawn(&rt));
 }
 
 #[test]
@@ -246,6 +308,11 @@ fn the_account_is_read_again_when_somebody_looks_and_after_what_costs_something(
         rt.window_focus(true);
         refresh(rt);
     };
+    // The question is on its way for as long as it takes; then it is the one that was to come.
+    let has_asked = |rt: &mut Runtime<WindowShell>, count: usize| {
+        until(rt, "the question", |rt| asked() >= count && host_of(rt).pending_background_jobs() == 0);
+        assert_eq!(asked(), count, "{:?}", world.platform.state().asked);
+    };
 
     // A window that comes back asks when what it shows is older than half a minute.
     let before = asked();
@@ -253,13 +320,12 @@ fn the_account_is_read_again_when_somebody_looks_and_after_what_costs_something(
     assert_eq!(asked(), before, "it was asked for just now");
     world.clock.advance_millis(31_000);
     back(&mut rt);
-    assert_eq!(asked(), before + 1, "{:?}", world.platform.state().asked);
+    has_asked(&mut rt, before + 1);
     // Whoever opens the menu looks at it.
     world.platform.state().wallets.insert("acct_a".into(), 90_000);
     press(&mut rt, ACCOUNT_KEY);
-    refresh(&mut rt);
-    assert_eq!(asked(), before + 2);
-    assert!(says(&rt, "¥900.00"), "{:?}", drawn(&rt));
+    has_asked(&mut rt, before + 2);
+    until(&mut rt, "the new balance", |rt| says(rt, "¥900.00"));
     press(&mut rt, ACCOUNT_KEY);
 
     // Where one pays: the next look is a new question, however soon it is.
@@ -267,9 +333,9 @@ fn the_account_is_read_again_when_somebody_looks_and_after_what_costs_something(
     let before = asked();
     press(&mut rt, "account/top-up");
     back(&mut rt);
-    assert_eq!(asked(), before + 1);
+    has_asked(&mut rt, before + 1);
     back(&mut rt);
-    assert_eq!(asked(), before + 1, "once");
+    has_asked(&mut rt, before + 1);
 
     // A turn costs something.
     go(&mut rt, Surface::Conversation);

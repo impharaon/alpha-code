@@ -303,7 +303,7 @@ impl HostCore {
         let (store, changes) = (self.shell.app_state.clone(), self.shell.unwritten.clone());
         let write = move || {
             for change in changes {
-                store_app_state(&store, &AppStateCommand::ChangeSidebar(change));
+                store_app_state(&store, &AppStateCommand::ChangeSidebar(change)).ok();
             }
             Box::new(|own: &mut Own<'_, ShellScope>, _, _: &mut Effects| {
                 own.is_writing = false;

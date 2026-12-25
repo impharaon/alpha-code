@@ -147,19 +147,20 @@ impl HostCore {
         let key = self.draft_key(drawing.window).filter(|_| drawing.state.shows(Surface::Conversation))?;
         let why = self.conversation.unsent(&key)?;
         let still = matches!(why, Unsent::Refused(_)) || self.stopped_send(drawing.window, drawing.models).is_some();
-        why.notice().filter(|_| still)
+        why.notice(drawing.models.missing_key.is_some()).filter(|_| still)
     }
 }
 
 impl Unsent {
-    /// What a window says of it beside the chat, if anything.
-    pub(super) fn notice(&self) -> Option<HostError> {
+    /// What a window says of it beside the chat, if anything. `misses_key` says that the key of the chosen model is
+    /// not there.
+    pub(super) fn notice(&self, misses_key: bool) -> Option<HostError> {
         let stopped = match self {
             Self::Refused(error) => return Some(error.clone()),
             Self::Stopped(stopped) => *stopped,
         };
         match stopped {
-            SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),
+            SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason, misses_key))),
             SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
             SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
             SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),

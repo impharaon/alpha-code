@@ -59,6 +59,9 @@ pub struct ManualClock {
     wall_millis: AtomicI64,
     monotonic_nanos: AtomicU64,
     local_offset: AtomicI32,
+    /// The moments the clock on the wall is turned at, in their order, and how many seconds it is ahead of UTC from
+    /// then on.
+    turned: Mutex<Vec<(UtcTimestamp, i32)>>,
     local_zone: Mutex<Option<String>>,
 }
 
@@ -78,6 +81,11 @@ impl ManualClock {
         self.local_offset.store(minutes.saturating_mul(60), Ordering::SeqCst);
     }
 
+    /// Has the clock on the wall turned at `moment`, after those before: from then on it is `minutes` ahead of UTC.
+    pub fn turn_at(&self, moment: UtcTimestamp, minutes: i32) {
+        self.turned.lock().unwrap_or_else(PoisonError::into_inner).push((moment, minutes.saturating_mul(60)));
+    }
+
     /// The same for a place in the zone called `name`.
     pub fn move_to_zone(&self, name: &str, minutes: i32) {
         self.move_to_offset(minutes);
@@ -94,8 +102,10 @@ impl ClockPort for ManualClock {
         MonotonicInstant::from_nanos(self.monotonic_nanos.load(Ordering::SeqCst))
     }
 
-    fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
-        self.local_offset.load(Ordering::SeqCst)
+    fn local_offset_seconds(&self, at: UtcTimestamp) -> i32 {
+        let turned = self.turned.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = turned.iter().rfind(|(since, _)| *since <= at);
+        last.map_or_else(|| self.local_offset.load(Ordering::SeqCst), |(_, seconds)| *seconds)
     }
 
     fn local_zone_name(&self) -> Option<String> {

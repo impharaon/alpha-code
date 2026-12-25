@@ -312,21 +312,24 @@ impl Look {
 
 /// Writes one thing down for the next start. The lanes write to the same document, so one that was
 /// changed meanwhile is read again. A document that cannot be read is kept as it is. Returns what is stored
-/// then, `None` when that is not known. Off the frame only.
-pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateCommand) -> Option<AppStateV1> {
+/// then, or why it is not. Off the frame only.
+pub(super) fn store_app_state(
+    store: &AppStateFileStore,
+    command: &AppStateCommand,
+) -> Result<AppStateV1, AppStateWriteError> {
     for _ in 0..STORE_ATTEMPTS {
-        let document = store.read().ok()?;
+        let document = store.read().map_err(AppStateWriteError::Read)?;
         let state = document.state();
         let next = state.apply(command.clone());
         if next == state {
-            return Some(state);
+            return Ok(state);
         }
         match store.apply(app_state_revision(&document), command.clone()) {
             Err(AppStateWriteError::Conflict) => {}
-            written => return written.is_ok().then_some(next),
+            written => return written.map(|_| next),
         }
     }
-    None
+    Err(AppStateWriteError::Conflict)
 }
 
 impl WorkspaceScope {
@@ -838,7 +841,7 @@ impl HostCore {
             // One that cannot be stored leaves the next start without a folder.
             let state = store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
             Box::new(move |own, _, _| {
-                if let Some(state) = state {
+                if let Ok(state) = state {
                     own.folders.know(state.recent_workspaces);
                 }
                 None
@@ -3163,7 +3166,7 @@ mod tests {
                     let (store, together) = (store.clone(), &together);
                     scope.spawn(move || {
                         together.wait();
-                        store_app_state(&store, &command);
+                        store_app_state(&store, &command).unwrap();
                     });
                 }
             });

@@ -18,7 +18,7 @@
 
 use std::time::Instant;
 
-use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration};
+use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration, ServiceAt, SignInLeft};
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
 use codepuppy_contracts::primitives::MutationFailure;
@@ -66,6 +66,8 @@ pub(super) struct AccountScope {
     reads: AccountReads,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     wipe: EpochWipe,
+    /// How many times in a row something could not be removed since the account changed last.
+    refused_wipes: usize,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
     /// The window of the website's pages about the account, while it is open.
     wallet: Option<wallet::WalletWindow>,
@@ -111,9 +113,14 @@ enum EpochWipe {
     Settled,
     /// The account lane is still to be asked.
     Due,
-    /// Something could not be removed. The next account change and the end of the host try again.
-    Failed,
+    /// Something could not be removed then. It is tried again after each pause of [`WIPE_AGAIN_AFTER`], at the
+    /// next account change, at the end of the host and by the next start.
+    Failed(MonotonicInstant),
 }
+
+/// How many seconds pass before what could not be removed is tried again: whatever holds it has ended soon, or
+/// not for a long while.
+const WIPE_AGAIN_AFTER: [u64; 6] = [10, 30, 120, 600, 3_600, 3_600];
 
 impl AccountScope {
     /// The persisted identity is restored first: every other domain starts at the account epoch it settles
@@ -152,6 +159,7 @@ impl AccountScope {
             reads: AccountReads::default(),
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipe::Settled,
+            refused_wipes: 0,
             wallet_page: parts.wallet_page,
             wallet: None,
             egress: parts.egress,
@@ -222,13 +230,32 @@ impl AccountScope {
     }
 
     /// Notes with the change to `epoch` what the wipe that followed it removed.
-    fn epochs_wiped(&mut self, epoch: AccountEpoch, report: EpochWipeReport) {
-        if !report.failures.is_empty() && self.wipe == EpochWipe::Settled {
-            self.wipe = EpochWipe::Failed;
+    fn epochs_wiped(&mut self, epoch: AccountEpoch, (report, left): (EpochWipeReport, bool), now: MonotonicInstant) {
+        if left || !report.failures.is_empty() {
+            self.wipe_failed(now);
         }
         if let Some(change) = self.epoch_log.iter_mut().rfind(|change| change.epoch == epoch) {
             change.wiped.wiped.extend(report.wiped);
             change.wiped.failures.extend(report.failures);
+        }
+    }
+
+    /// Something of an ended epoch may still be there. One that is due again since is not put off.
+    fn wipe_failed(&mut self, now: MonotonicInstant) {
+        if self.wipe == EpochWipe::Settled {
+            self.wipe = EpochWipe::Failed(now);
+            self.refused_wipes += 1;
+        }
+    }
+
+    /// Whether the account lane is to be asked for the wipe now.
+    fn wipes_now(&self, now: impl FnOnce() -> MonotonicInstant) -> bool {
+        match self.wipe {
+            EpochWipe::Settled => false,
+            EpochWipe::Due => true,
+            EpochWipe::Failed(at) => WIPE_AGAIN_AFTER
+                .get(self.refused_wipes.saturating_sub(1))
+                .is_some_and(|pause| now().saturating_elapsed_since(at) >= pause * 1_000_000_000),
         }
     }
 }
@@ -244,11 +271,23 @@ enum AccountChange {
 
 /// What a change of the sign-in, or the restore of the stored one, came to.
 pub(super) enum AccountDone {
-    Restored { unreadable: Vec<LayoutKey>, pending_nonce: Option<String>, epoch: AccountEpoch },
-    Started { edition: AccountEditionChoice, nonce: String },
+    Restored {
+        unreadable: Vec<LayoutKey>,
+        pending_nonce: Option<String>,
+        epoch: AccountEpoch,
+    },
+    Started {
+        edition: AccountEditionChoice,
+        nonce: String,
+    },
     Cancelled,
-    SignedOut,
-    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
+    /// What of the sign-in could not be removed is still stored.
+    SignedOut {
+        left: Option<SignInLeft>,
+    },
+    SignedIn {
+        not_kept: Option<MutationFailure<StorageFailure>>,
+    },
 }
 
 /// What a change of the sign-in works with, on whichever thread it runs.
@@ -268,11 +307,11 @@ impl AccountSeams {
                 Ok(AccountDone::Cancelled)
             }
             AccountChange::SignOut(shown) => {
-                if shown == self.service.snapshot().epoch {
-                    // The tokens are gone in memory even when the file could not be removed.
-                    let _ = self.service.sign_out();
+                let is_shown = shown == self.service.snapshot().epoch;
+                if is_shown {
+                    self.service.sign_out();
                 }
-                Ok(AccountDone::SignedOut)
+                Ok(AccountDone::SignedOut { left: self.service.sign_in_left().filter(|_| is_shown) })
             }
             AccountChange::Callback(callback) => {
                 let exchange = self.service.accept_pkce_callback(callback)?;
@@ -393,7 +432,7 @@ impl HostCore {
         let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
-        let mut not_kept = None;
+        let (mut not_kept, mut left) = (None, None);
         let outcome = match ended {
             Ok(AccountDone::Started { edition, nonce }) => {
                 account.edition = edition;
@@ -416,7 +455,10 @@ impl HostCore {
                 account.pending_nonce = None;
                 return Ok(None);
             }
-            Ok(AccountDone::SignedOut) => None,
+            Ok(AccountDone::SignedOut { left: still_there }) => {
+                left = still_there;
+                None
+            }
             Err(error) => {
                 if !snapshot.sign_in_pending {
                     account.pending_nonce = None;
@@ -446,6 +488,10 @@ impl HostCore {
             self.restore_cloud();
             // Without a cloud connection the balance stays unknown, and the page says so.
             if self.shows_account() { self.account_page_opened() } else { self.look_at_account() }
+        }
+        if let Some(left) = left {
+            // Whoever signed out hears that it is over here, and what is not.
+            return Err(HostError::OperationRefused(status::sign_in_left(left)));
         }
         Ok(outcome)
     }
@@ -572,25 +618,39 @@ impl HostCore {
     }
 
     /// Hands the wipe that is due to the account lane of a staged start, else does it here. A lane that
-    /// refuses it is asked again by the next poll and at the end of the host.
+    /// refuses it is asked again by the next poll and at the end of the host, and so is a disk, after a while.
     pub(super) fn wipe_ended_epochs(&mut self) {
-        if self.account.wipe != EpochWipe::Due {
+        let clock = Arc::clone(&self.kernel.clock);
+        if !self.account.wipes_now(|| clock.monotonic()) {
             return;
         }
+        if self.account.wipe == EpochWipe::Due {
+            self.account.refused_wipes = 0;
+        }
         self.account.wipe = EpochWipe::Settled;
-        let Some(sink) = self.account.web_surfaces.clone() else { return };
+        let left = self.account.service().filter(|service| service.sign_in_left().is_some()).cloned();
+        let sink = self.account.web_surfaces.clone();
+        if left.is_none() && sink.is_none() {
+            return;
+        }
+        let wipe = move || {
+            let is_left = left.is_some_and(|service| service.remove_what_is_left().is_some());
+            (sink.map(|sink| sink.wipe_ended_epochs()).unwrap_or_default(), is_left)
+        };
         let epoch = self.account.published_epoch;
         if !self.start.is_staged() {
-            return self.account.epochs_wiped(epoch, sink.wipe_ended_epochs());
+            return self.account.epochs_wiped(epoch, wipe(), clock.monotonic());
         }
+        let begun = clock.monotonic();
         let wipe = move || -> Settle<AccountScope> {
-            let wiped = sink.wipe_ended_epochs();
+            let wiped = wipe();
+            let ended = clock.monotonic();
             Box::new(move |own, _, _| {
-                own.epochs_wiped(epoch, wiped);
+                own.epochs_wiped(epoch, wiped, ended);
                 None
             })
         };
-        let wipe = Job::on(LaneName::Account, wipe).if_lost(|own, _, _| own.wipe = EpochWipe::Failed);
+        let wipe = Job::on(LaneName::Account, wipe).if_lost(move |own, _, _| own.wipe_failed(begun));
         if self.submit(wipe).is_err() {
             self.account.wipe = EpochWipe::Due;
         }
@@ -599,7 +659,7 @@ impl HostCore {
     /// Tries what is still to be wiped once more and waits for it until `deadline`: no session of an
     /// ended epoch outlives the host. Returns whether something is left on the disk.
     pub(super) fn finish_epoch_wipe(&mut self, deadline: Instant) -> bool {
-        if self.account.wipe == EpochWipe::Failed {
+        if matches!(self.account.wipe, EpochWipe::Failed(_)) {
             self.account.wipe = EpochWipe::Due;
         }
         self.wipe_ended_epochs();
@@ -608,9 +668,9 @@ impl HostCore {
         self.account.wipe != EpochWipe::Settled
     }
 
-    /// Provider ids the BYOK key table holds a key for.
-    pub(super) fn keyed_providers(&self) -> Vec<codepuppy_contracts::models::ProviderId> {
-        self.account.host.as_ref().map(|account| account.service.snapshot().byok_providers).unwrap_or_default()
+    /// The services the user added that have a key, each at the address it is for.
+    pub(super) fn keyed_services(&self) -> BTreeSet<ServiceAt> {
+        self.account.service().map(|service| service.byok_status().services.into_keys().collect()).unwrap_or_default()
     }
 }
 

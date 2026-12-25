@@ -222,7 +222,7 @@ fn open_projects(ports: &EngineRuntimePorts, runs: &[UnattendedRun]) -> bool {
 
 impl UnattendedRunsPort for UnattendedList<'_> {
     fn takes_runs(&self) -> bool {
-        self.on_demand.is_none_or(|engine| !engine.has_a_folder_taken_back(self.demand.purpose))
+        self.on_demand.is_none_or(|engine| !engine.is_outdated_at_work(self.demand))
     }
 
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
@@ -231,7 +231,7 @@ impl UnattendedRunsPort for UnattendedList<'_> {
         if let Some(on_demand) = self.on_demand {
             self.on_confirmed(on_demand, &runs, |_| ())?;
         }
-        // It may have been taken back just now, or from the engine a run was sent to and has not begun on.
+        // The user may have changed something just now, or since a run was sent to this engine and has not begun.
         if !self.takes_runs() {
             return None;
         }
@@ -885,7 +885,7 @@ impl AutomationHost {
         if held.is_empty() {
             return;
         }
-        let leaves = on_demand.has_a_folder_taken_back(SCHEDULED.purpose);
+        let leaves = on_demand.is_outdated_at_work(SCHEDULED);
         let is_over = |run: &RunRecord| run.phase.is_terminal() || (leaves && run.phase == RunPhase::Staged);
         for run in
             service.snapshot().runs.into_iter().filter(is_over).filter(|run| held.contains(&run.staged.session_id))

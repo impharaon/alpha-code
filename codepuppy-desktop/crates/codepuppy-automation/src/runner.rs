@@ -256,7 +256,7 @@ pub enum RunFailureReason {
 pub enum RunPhase {
     /// On record and sent to nobody: another run is at work or came before it.
     Queued,
-    /// On record and sent to nobody: the engine that runs still has a permission the user took back. The run
+    /// On record and sent to nobody: the engine that runs is without what the user changed since. The run
     /// starts on the one that takes its place.
     WaitsForEngine,
     /// Ids minted and recorded; staging sent or about to be sent.

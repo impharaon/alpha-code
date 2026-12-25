@@ -184,8 +184,8 @@ impl CustomProvidersV1 {
     }
 
     /// The id of a new endpoint called `name`: what the name has of small letters, digits, `.`, `_` and `-`,
-    /// and a number after it while that is the id of something else (`newProviderId`).
-    pub fn new_id(&self, name: &str) -> String {
+    /// and a number after it while that is the id of something else (`newProviderId`), or of one of `taken`.
+    pub fn new_id(&self, name: &str, taken: &BTreeSet<ProviderId>) -> String {
         let mut id = String::new();
         for letter in name.chars().flat_map(char::to_lowercase) {
             if letter.is_ascii_lowercase() || letter.is_ascii_digit() || matches!(letter, '.' | '_') {
@@ -198,7 +198,8 @@ impl CustomProvidersV1 {
         let id: String = id.trim_end_matches('-').chars().take(MAX_NAMED_ID_CHARS).collect();
         let base = if id.is_empty() { UNNAMED_ID.to_owned() } else { id };
         let is_free = |id: &String| {
-            !is_reserved_provider_id(id) && !self.entries.iter().any(|entry| entry.provider_id.as_str() == id)
+            let mut others = self.entries.iter().map(|entry| &entry.provider_id).chain(taken);
+            !is_reserved_provider_id(id) && !others.any(|other| other.as_str() == id)
         };
         let numbered = (2_u32..).map(|number| format!("{base}-{number}"));
         std::iter::once(base.clone()).chain(numbered).find(is_free).unwrap_or(base)

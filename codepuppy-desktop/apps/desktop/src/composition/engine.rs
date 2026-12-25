@@ -1138,9 +1138,15 @@ impl LazyEngine {
         }
     }
 
-    /// Whether the engine that runs for `purpose` still has a folder open the user took back. Work nobody
-    /// attends does not begin on it.
-    pub(crate) fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
+    /// Whether the engine that runs for `demand` is still at work without what the user changed since: it calls
+    /// models with a key or at an address they replaced or removed, or has a folder open they took back. Work
+    /// nobody attends does not begin on it. One without work is stopped here.
+    pub(crate) fn is_outdated_at_work(&self, demand: EngineDemand) -> bool {
+        self.key(demand.purpose).is_ok_and(|key| self.outdated_at_work(&key, demand))
+    }
+
+    /// Whether the engine that runs for `purpose` still has a folder open the user took back.
+    fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
         let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
         running.is_some_and(|(.., instance)| self.activator.has_a_folder_taken_back(instance))
     }

@@ -31,7 +31,8 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{
-    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides,
+    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, KeyMark, KeySource,
+    ProcessEndpointOverrides, ServiceAt,
 };
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
@@ -901,6 +902,11 @@ fn open_wallet_view(host: &DesktopHost, carrier: &ProductionCarrier) -> PathBuf 
     carrier.backend().surface(wallet).unwrap().storage.unwrap()
 }
 
+fn allow(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// What the wallet's web view leaves in `storage` while its account is signed in to it.
 fn sign_wallet_in(storage: &Path) -> PathBuf {
     std::fs::create_dir(storage.join("Cookies")).unwrap();
@@ -1023,6 +1029,57 @@ fn a_wipe_the_disk_refuses_is_tried_again_and_never_on_the_ui_thread() {
         assert!(wiped_on.iter().all(|thread| *thread != ui), "a wipe on the UI thread");
         assert_eq!(*disk.ended_on.lock().unwrap(), [ui, ui], "a sign-in and a sign-out");
     }
+}
+
+/// AC-13: what the disk did not give up at the sign-out is removed while the application stays open, without
+/// another sign-in, and what is still there at its end by the next start. It is not asked for ever.
+#[test]
+fn a_wallet_session_that_stayed_goes_while_the_application_runs_or_with_the_next_start() {
+    let root = TempRoot::new("g6-wallet-stays", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, rt) = restored_host(&root, &outside);
+    let wipes = |host: &DesktopHost| host.epoch_log().last().unwrap().wiped.clone();
+    let signs_out_and_stays = |storage: &Path| {
+        let session = sign_wallet_in(storage);
+        allow(session.parent().unwrap(), 0o500);
+        sign_out(&host, window);
+        poll_until(&host, "word of the wipe", |host| !wipes(host).failures.is_empty());
+        assert!(session.exists());
+        session
+    };
+    sign_in(&host, &outside, window, SUBJECT);
+    let session = signs_out_and_stays(&open_wallet_view(&host, &carrier));
+    // Not at every frame.
+    for _ in 0..50 {
+        host.run_due_work();
+    }
+    assert_eq!((wipes(&host).failures.len(), host.pending_background_jobs()), (1, 0));
+    // The user leaves the computer: nothing but the time goes on.
+    allow(session.parent().unwrap(), 0o700);
+    outside.clock.advance_millis(60_000);
+    poll_until(&host, "the next try", |host| {
+        host.run_due_work();
+        !wipes(host).wiped.is_empty()
+    });
+    assert!(!session.exists());
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
+
+    // One that never goes is asked for a few times, and once more at the end.
+    sign_in(&host, &outside, window, SUBJECT);
+    let session = signs_out_and_stays(&open_wallet_view(&host, &carrier));
+    for _ in 0..200 {
+        outside.clock.advance_millis(3_600_000);
+        host.run_due_work();
+        poll_until(&host, "the wipe", |host| host.pending_background_jobs() == 0);
+    }
+    let tries = wipes(&host).failures.len();
+    assert!((2..=10).contains(&tries), "{tries} tries");
+    assert_eq!(host.shutdown(Duration::from_secs(10)).unconfirmed_work, 1);
+    drop((rt, host, carrier));
+    allow(session.parent().unwrap(), 0o700);
+    let (_host, _carrier, _, _rt) = restored_host(&root, &outside);
+    assert!(!session.exists(), "the next start removes it");
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
 }
 
 /// AC-13: the epoch starts over with every run. Account A leaves a wallet session and is not restored;
@@ -2512,13 +2569,16 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
     assert_eq!(given(epoch()), (None, BTreeMap::new()), "nobody is signed in: no route without a credential");
 
     let account = host.account_service().unwrap();
-    for (provider, key) in [("deepseek", "sk-direct"), ("relay", "sk-relay")] {
-        let (provider, api_key) = (ProviderId::new(provider).unwrap(), Redacted::new(key.to_owned()));
-        account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
-    }
+    let provider = |id: &str| ProviderId::new(id).unwrap();
+    let key = |key: &str| Redacted::new(key.to_owned());
+    account.apply(AccountCommand::SetByokKey { provider: provider("deepseek"), api_key: key("sk-direct") }).unwrap();
+    let service = ServiceAt { provider: provider("relay"), address: "https://relay.example.com/v1".to_owned() };
+    account.apply(AccountCommand::SetServiceKey { service, api_key: key("sk-relay") }).unwrap();
+    // The key of a service goes by its address, too (`customProviderSecretName`).
+    let relay = "custom-provider--relay@3aa5cfb6a8890ef63315e017a3b59973a210c04d810917426ca73dc4714b3618";
     let own = BTreeMap::from([
         ("DEEPSEEK_API_KEY".to_owned(), "sk-direct".to_owned()),
-        ("custom-provider--relay".to_owned(), "sk-relay".to_owned()),
+        (relay.to_owned(), "sk-relay".to_owned()),
     ]);
     assert_eq!(given(epoch()), (None, own.clone()));
 
@@ -2580,6 +2640,39 @@ fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
         assert_eq!(switching.join().unwrap().get(), first.get() + SWITCHES);
     });
     assert!(whole > SWITCHES, "only {whole} reads were compared");
+}
+
+/// AC-07: the application itself, and a run without a window alike, finds a key the user has in the environment,
+/// and the address of a service they pinned there. Only a process of its own can have variables, so the test
+/// starts itself again.
+#[test]
+fn the_application_itself_finds_a_key_in_the_environment() {
+    let name = "the_application_itself_finds_a_key_in_the_environment";
+    const INNER: &str = "CODEPUPPY_G6_EXPORTED_KEY";
+    if std::env::var_os(INNER).is_none() {
+        let home = TempRoot::new("g6-exported-home", BuildChannel::Dev);
+        std::fs::create_dir_all(&home.path).unwrap();
+        let mut inner = Command::new(std::env::current_exe().unwrap());
+        inner.args(["--exact", name, "--nocapture"]).env(INNER, "1").env("DEEPSEEK_API_KEY", "sk-exported-4321");
+        inner.env("CODEPUPPY_ACCOUNT_URL", "https://exported.invalid");
+        for variable in ["HOME", "CFFIXED_USER_HOME"] {
+            inner.env(variable, &home.path);
+        }
+        let ran = inner.output().unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let root = TempRoot::new("g6-exported", BuildChannel::Dev);
+    let host = production_host(None, root.claim()).unwrap();
+    let account = host.account_service().unwrap();
+    let deepseek = ProviderId::new("deepseek").unwrap();
+    let mark = KeyMark { source: KeySource::Environment, end: String::from("4321") };
+    assert_eq!(account.byok_status().marks.get(&deepseek), Some(&mark));
+    let key = account.byok_key(&deepseek).map(|key| key.expose_secret().clone());
+    assert_eq!(key.as_deref(), Some("sk-exported-4321"));
+    let account = host.resolve_endpoints().unwrap().preferred.account;
+    assert_eq!(account.as_str(), "https://exported.invalid");
 }
 
 #[test]

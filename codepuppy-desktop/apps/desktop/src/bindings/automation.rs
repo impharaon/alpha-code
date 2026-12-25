@@ -822,7 +822,7 @@ fn result_label(run: &RunRecord, locale: Locale) -> Option<String> {
     let said = |zh: &str, en: &str| Some(String::from(if locale == Locale::ZhCn { zh } else { en }));
     match &run.phase {
         RunPhase::Queued => said("等前面的任务结束", "Waiting for the run before it to end"),
-        RunPhase::WaitsForEngine => said("等新的文件夹权限生效", "Waiting for the new folder permissions"),
+        RunPhase::WaitsForEngine => said("等改过的设置生效", "Waiting for the changed settings"),
         RunPhase::PendingStage | RunPhase::Staged | RunPhase::Running { .. } => None,
         RunPhase::Succeeded { .. } => run.summary.clone().or_else(|| said("已完成", "Done")),
         RunPhase::Cancelled => said("你停止了这次运行", "You stopped this run"),

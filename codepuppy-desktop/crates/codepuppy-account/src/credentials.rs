@@ -305,31 +305,77 @@ impl PkceChallengeState {
     }
 }
 
-/// Bring-your-own provider keys. Only the configured provider set leaves this table.
+/// A service the user added, at the address a key of it was given for. The key goes to no other address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ServiceAt {
+    pub provider: ProviderId,
+    pub address: String,
+}
+
+/// Bring-your-own keys. Only whom they are for leaves this table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ByokKeyTable(BTreeMap<ProviderId, Redacted<String>>);
+pub struct ByokKeyTable {
+    /// Of the providers the application knows, with their addresses.
+    providers: BTreeMap<ProviderId, Redacted<String>>,
+    /// Of the services the user added. One that moves has a key at both addresses until it has moved: which of
+    /// them counts says the address it is stored with.
+    services: BTreeMap<ServiceAt, Redacted<String>>,
+}
+
+/// The trimmed key; an empty one is refused.
+fn provider_key(api_key: &Redacted<String>) -> Result<Redacted<String>, CredentialError> {
+    let trimmed = api_key.expose_secret().trim();
+    if trimmed.is_empty() { Err(CredentialError::EmptyProviderKey) } else { Ok(Redacted::new(trimmed.to_owned())) }
+}
 
 impl ByokKeyTable {
     /// Stores the trimmed key; an empty key is refused.
     pub fn set(&mut self, provider: ProviderId, api_key: Redacted<String>) -> Result<(), CredentialError> {
-        let trimmed = api_key.expose_secret().trim();
-        if trimmed.is_empty() {
-            return Err(CredentialError::EmptyProviderKey);
-        }
-        self.0.insert(provider, Redacted::new(trimmed.to_owned()));
+        self.providers.insert(provider, provider_key(&api_key)?);
         Ok(())
     }
 
     pub fn remove(&mut self, provider: &ProviderId) -> bool {
-        self.0.remove(provider).is_some()
+        self.providers.remove(provider).is_some()
     }
 
     pub fn key(&self, provider: &ProviderId) -> Option<&Redacted<String>> {
-        self.0.get(provider)
+        self.providers.get(provider)
     }
 
     pub fn configured_providers(&self) -> Vec<ProviderId> {
-        self.0.keys().cloned().collect()
+        self.providers.keys().cloned().collect()
+    }
+
+    /// Stores the key of a service the user added, on the terms of [`Self::set`].
+    pub fn set_service(&mut self, service: ServiceAt, api_key: Redacted<String>) -> Result<(), CredentialError> {
+        self.services.insert(service, provider_key(&api_key)?);
+        Ok(())
+    }
+
+    /// The key that was given for `service` at its address.
+    pub fn service_key(&self, service: &ServiceAt) -> Option<&Redacted<String>> {
+        self.services.get(service)
+    }
+
+    /// The keys of the services the user added.
+    pub fn services(&self) -> impl Iterator<Item = (&ServiceAt, &Redacted<String>)> {
+        self.services.iter()
+    }
+
+    /// Forgets the keys of all services but those of `kept`.
+    pub fn keep_services(&mut self, kept: &BTreeSet<ServiceAt>) {
+        self.services.retain(|service, _| kept.contains(service));
+    }
+
+    /// Puts `before` back where `service` still has `stored`.
+    pub fn undo_service(&mut self, service: ServiceAt, stored: &Redacted<String>, before: Option<Redacted<String>>) {
+        if self.services.get(&service) == Some(stored) {
+            match before {
+                Some(before) => drop(self.services.insert(service, before)),
+                None => drop(self.services.remove(&service)),
+            }
+        }
     }
 }
 
@@ -373,10 +419,12 @@ pub struct EnvironmentKey {
 pub struct ByokKeyStatus {
     /// The revision this is true of; a status of a lower one is out of date.
     pub revision: CredentialRevision,
-    /// Built-in providers by display id (`deepseek`) and custom endpoints by their own.
+    /// The providers the application knows, by display id (`deepseek`).
     pub configured: BTreeSet<ProviderId>,
     /// Of each of them which key it is.
     pub marks: BTreeMap<ProviderId, KeyMark>,
+    /// Which key a service the user added has at an address.
+    pub services: BTreeMap<ServiceAt, KeyMark>,
 }
 
 /// Names that load code into a starting process, switch TLS verification off or flip a

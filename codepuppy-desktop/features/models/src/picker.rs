@@ -163,6 +163,8 @@ pub struct PickerProps {
     /// The active variant; `None` is the model's default level.
     pub variant: Option<ReasoningVariantId>,
     pub send_block: Option<SendBlockReason>,
+    /// The selected model is one of a provider whose key the user has not entered, or not any more.
+    pub misses_key: bool,
     pub recovery: Option<RecoveryLink>,
     pub custom_providers: Vec<CustomProviderRow>,
     /// Every built-in provider; empty until it is known which of them have a key.
@@ -395,7 +397,7 @@ pub(crate) fn view_picker(props: &PickerProps) -> Node {
         children.push(variant_node(props));
     }
     if let Some(reason) = props.send_block {
-        children.push(Node::Alert { key: BLOCKED_KEY, message: Message::send_block(reason).key() });
+        children.push(Node::Alert { key: BLOCKED_KEY, message: Message::send_block(reason, props.misses_key).key() });
         if let Some(link) = props.recovery {
             children.push(recovery_node(RECOVERY_KEY, link));
         }

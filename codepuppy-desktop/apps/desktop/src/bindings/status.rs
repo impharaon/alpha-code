@@ -4,7 +4,7 @@
 //! "Try again" is for what is over with the next press, and says nothing to anybody else.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError};
+use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError, SignInLeft};
 use codepuppy_automation::DomainError as AutomationDomainError;
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 use codepuppy_contracts::primitives::MutationFailure;
@@ -415,6 +415,14 @@ pub const fn sign_in_not_kept(failure: &MutationFailure<StorageFailure>) -> Mess
         | StorageFailure::Unreadable
         | StorageFailure::Interrupted
         | StorageFailure::Other => Message::AccountNotKept,
+    }
+}
+
+/// What a window says of a sign-in that is over here and could not be removed from this computer.
+pub const fn sign_in_left(left: SignInLeft) -> Message {
+    match left {
+        SignInLeft::Noted => Message::AccountSignInLeft,
+        SignInLeft::Unnoted => Message::AccountSignInMayReturn,
     }
 }
 

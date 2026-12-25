@@ -2229,10 +2229,14 @@ impl ExtensionsHost {
         self.supervisor.notify_system_wake(clock);
     }
 
-    /// What the supervisor makes of the attempts now.
-    #[cfg(test)]
-    pub(super) fn judge_attempts(&mut self, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
-        self.supervisor.tick(clock)
+    /// What the supervisor makes of the code of the packages in `engines`, those that run, each with how often it
+    /// gave a sign of life so far. It is for [`Self::record`] to keep, which needs the disk.
+    pub(super) fn look_at_code(
+        &mut self,
+        engines: &BTreeMap<EngineGeneration, u64>,
+        clock: &dyn ClockPort,
+    ) -> Vec<SupervisorEvent> {
+        self.supervisor.look(engines, clock)
     }
 
     /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
@@ -2242,15 +2246,31 @@ impl ExtensionsHost {
         clock: &dyn ClockPort,
         reason_given: Option<HostCodeTripReason>,
     ) -> Vec<SupervisorEvent> {
-        let at = clock.now_utc();
-        self.observe(at);
         let events = self.supervisor.report_crash(report, clock);
-        for event in &events {
-            if let SupervisorEvent::AttemptFailed { attempt, .. } = event {
-                self.record_phase(attempt, HostCodePhase::Failed).ok();
+        self.record(&events, clock.now_utc(), reason_given);
+        events
+    }
+
+    /// Records what the supervisor found `at` that time.
+    pub(super) fn record(
+        &mut self,
+        events: &[SupervisorEvent],
+        at: UtcTimestamp,
+        reason_given: Option<HostCodeTripReason>,
+    ) {
+        self.observe(at);
+        for event in events {
+            match event {
+                SupervisorEvent::AttemptFailed { attempt, .. } => {
+                    self.record_phase(attempt, HostCodePhase::Failed).ok();
+                }
+                SupervisorEvent::AttemptHealthy { attempt } => {
+                    self.record_phase(attempt, HostCodePhase::Healthy).ok();
+                }
+                _ => {}
             }
         }
-        for event in &events {
+        for event in events {
             let SupervisorEvent::PackageQuarantined {
                 package,
                 state: QuarantineState::Tripped { reason, tripped_at, .. },
@@ -2281,7 +2301,6 @@ impl ExtensionsHost {
         // all the same.
         self.save_quarantines(at).ok();
         self.note_turned();
-        events
     }
 
     /// Lets a quarantined package load again: the ledger clears the trip and the engine reads the

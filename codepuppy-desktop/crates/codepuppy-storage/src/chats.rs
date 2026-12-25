@@ -3,7 +3,7 @@
 //! those of the released client (`packages/ui-mac/src/main/db-safety.ts`).
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +58,9 @@ pub enum ChatsError {
     /// SQLite refused, or the copy did not pass its check. It is not kept.
     #[error("the copy is not whole")]
     NotWhole,
+    /// Something came to the place since the user chose it, and stays.
+    #[error("the place is taken")]
+    Taken,
     #[error(transparent)]
     Storage(#[from] StorageFailure),
 }
@@ -169,7 +172,7 @@ impl ChatsDatabase {
     /// Copies it into the backups folder, under the time `at`, and returns the copy. Only the newest ones stay.
     pub fn back_up(&self, at: UtcTimestamp) -> Result<PathBuf, ChatsError> {
         let copy = self.backups_folder()?.join(format!("{PREFIX}{}{SUFFIX}", stamp(at)?));
-        self.copy_to(&copy, true)?;
+        self.copy_to(&copy, true, true)?;
         let copies = self.copies()?;
         for old in copies.iter().rev().skip(KEEP) {
             remove(old)?;
@@ -178,24 +181,37 @@ impl ChatsDatabase {
         Ok(copy)
     }
 
-    /// Copies it to `target`, which the user chose. What is there is replaced once the copy is whole.
-    pub fn export(&self, target: &Path) -> Result<(), ChatsError> {
-        self.copy_to(target, false)
+    /// Copies it to `target`, which the user chose. What is there is replaced once the copy is whole, if it
+    /// `may_replace` something.
+    pub fn export(&self, target: &Path, may_replace: bool) -> Result<(), ChatsError> {
+        self.copy_to(target, false, may_replace)
     }
 
-    /// Writes a whole copy to `target`: SQLite writes it beside, and it takes the place only when it passes
-    /// its check.
-    fn copy_to(&self, target: &Path, is_own: bool) -> Result<(), ChatsError> {
+    /// Writes a whole copy to `target`: SQLite writes it beside, under a name nobody else uses, and it takes the
+    /// place only when it passes its check.
+    fn copy_to(&self, target: &Path, is_own: bool, may_replace: bool) -> Result<(), ChatsError> {
         if !self.exists() {
             return Err(ChatsError::Nothing);
         }
-        let unfinished = beside(target, ".tmp");
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let unfinished = target.with_file_name(format!(".codepuppy-{}-{name}.tmp", std::process::id()));
         remove(&unfinished)?;
         let copied = self.copy_whole(&unfinished).and_then(|()| {
             if is_own {
                 self.hardening.restrict_to_owner(&unfinished).map_err(|error| io_error(&error))?;
             }
-            fs::rename(&unfinished, target).map_err(|error| io_error(&error))
+            if !may_replace {
+                // A rename asks nobody, so the name is taken first.
+                File::create_new(target).map_err(|error| match error.kind() {
+                    ErrorKind::AlreadyExists => ChatsError::Taken,
+                    _ => io_error(&error),
+                })?;
+            }
+            let named = fs::rename(&unfinished, target).map_err(|error| io_error(&error));
+            if named.is_err() && !may_replace {
+                remove(target).ok();
+            }
+            named
         });
         if copied.is_err() {
             remove(&unfinished).ok();

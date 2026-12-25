@@ -122,6 +122,10 @@ name = "kept_chats"
 path = "../../tests/scenarios/kept_chats.rs"
 
 [[test]]
+name = "plugin_code"
+path = "../../tests/scenarios/plugin_code.rs"
+
+[[test]]
 name = "own_notices"
 path = "../../tests/scenarios/own_notices.rs"
 
@@ -211,6 +215,13 @@ harness = false
 [[test]]
 name = "on_screen_t05"
 path = "../../tests/scenarios/on_screen_t05.rs"
+harness = false
+test = false
+
+# It adds a notice, plays a sound, puts this computer to sleep or opens an application, whichever is named.
+[[test]]
+name = "on_screen_system"
+path = "../../tests/scenarios/on_screen_system.rs"
 harness = false
 test = false
 

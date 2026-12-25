@@ -1380,6 +1380,9 @@ impl HostCore {
         session: Option<SessionId>,
     ) {
         let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return };
+        if let Some(session) = &session {
+            self.chat_is_in(window, session);
+        }
         if current.as_ref().is_some_and(|chat| chat.workspace == workspace) {
             let is_left = current.as_ref().is_some_and(|chat| chat.session != session);
             if let Some(state) = self.windows.get_mut(&window) {

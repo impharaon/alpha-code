@@ -1660,6 +1660,11 @@ impl ManagedEngineActivator {
         self.supervisor.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
     }
 
+    /// The engine that runs as `instance`.
+    fn known(&self, instance: EngineInstanceId) -> Option<Arc<KnownEngine>> {
+        lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known))
+    }
+
     /// The installation a start of now uses.
     fn installed(&self) -> Result<&EngineInstall, StartFailure> {
         let install = &self.config.install;
@@ -2248,6 +2253,16 @@ impl EngineActivatorPort for ManagedEngineActivator {
         lock(&self.running).remove(&instance);
     }
 
+    fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
+        Some(self.known(instance)?.running.get()?.0.heartbeats())
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        if let Some((process, _)) = self.known(instance).as_ref().and_then(|known| known.running.get()) {
+            process.give_up();
+        }
+    }
+
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
         *lock(&self.desk.watcher) = Some(watcher);
     }
@@ -2299,9 +2314,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     /// endpoint it reads as it starts, and whom it works for: a sign-in restored under the epoch the
     /// engine was started in makes it another's. Its fence never gets narrower.
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        let Some(engine) = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known)) else {
-            return true;
-        };
+        let Some(engine) = self.known(instance) else { return true };
         let sources = &self.desk.credentials;
         let Some(models) = sources.models(engine.account_epoch) else { return false };
         if self.keeps_a_folder(&engine) || sources.policy_account(engine.account_epoch) != engine.policy_account {
@@ -2351,7 +2364,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
-        lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
+        self.known(instance).is_some_and(|engine| self.keeps_a_folder(&engine))
     }
 
     fn variable(&self, instance: EngineInstanceId, name: &str) -> Option<String> {

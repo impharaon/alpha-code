@@ -10,7 +10,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::activity::{JobPhase, RunActivity, RunPhase};
+use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
 use crate::artifact::ArtifactRef;
 use crate::jobs::{CloudContext, CloudJobService, PendingRun};
 use crate::schedules::{About, read};
@@ -32,6 +32,9 @@ pub struct DueRun {
     pub job: CloudJobId,
     pub order: TaskOrder,
     pub phase: JobPhase,
+    /// What kind of work it is, as the cloud says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Why it made nothing, as the cloud says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
@@ -88,14 +91,16 @@ pub struct MadeFile {
 }
 
 impl DueRun {
-    pub(crate) fn of(run: &PendingRun, phase: JobPhase, failure: Option<String>, now: UtcTimestamp) -> Option<Self> {
+    /// `run` that ended `now` as `status` says; `None` for one nobody ordered files of.
+    pub(crate) fn of(run: &PendingRun, status: &JobStatus, now: UtcTimestamp) -> Option<Self> {
         Some(Self {
             request_id: run.request_id.clone(),
             epoch: run.epoch,
             job: run.job()?.clone(),
             order: run.order.clone()?,
-            phase,
-            failure,
+            phase: status.phase,
+            kind: status.kind.clone(),
+            failure: status.failure.clone(),
             created_at: run.created_at,
             ended_at: now,
         })
@@ -110,6 +115,7 @@ impl DueRun {
             job: run.job.clone()?,
             order: run.order.clone()?,
             phase,
+            kind: run.kind.clone(),
             failure: run.failure.clone(),
             created_at: run.created_at,
             ended_at: run.ended_at?,
@@ -123,6 +129,7 @@ impl DueRun {
             tool: FirstPartyCloudTool::Dispatch,
             job: Some(self.job.clone()),
             phase: RunPhase::Job(self.phase),
+            kind: self.kind.clone(),
             created_at: self.created_at,
             order: Some(self.order.clone()),
             failure: self.failure.clone(),

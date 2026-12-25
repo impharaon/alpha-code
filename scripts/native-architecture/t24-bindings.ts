@@ -735,7 +735,7 @@ export const IPC: Record<string, Binding> = {
     unserved: 1,
     proof: {
       says: [
-        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });",
         "unpacked(&place, &opened);",
         "listening, apiKey=[REDACTED], for [REDACTED]",
       ],
@@ -929,7 +929,7 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       says: [
         "asks_for_a_place(&host, window, &mut rt);",
-        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });",
         "apiKey=[REDACTED], for [REDACTED]",
       ],
     },
@@ -1394,7 +1394,14 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         "assert_eq!(begin(12), HostCodeBeginReply::Refused(HostCodeError::Quarantined));",
       ],
     },
-    seen: ["allow_consent", "begin_host_code", "customization/detail-crashed", "SupervisorEvent"],
+    seen: [
+      "allow_consent",
+      "begin_host_code",
+      "customization/detail-crashed",
+      "SupervisorEvent",
+      "hangs_and_is_ended",
+      "heartbeats",
+    ],
     says: { hold: "host-code-supervisor", gap: "第三方插件" },
     component: "插件接口",
     consumers: [

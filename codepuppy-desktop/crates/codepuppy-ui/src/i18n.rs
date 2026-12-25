@@ -516,6 +516,7 @@ messages! {
     SettingsLogsExport = "settings.logs.export" { zh: "导出诊断日志", en: "Export diagnostic logs" }
     SettingsLogsExportNow = "settings.logs.export-now" { zh: "导出", en: "Export" }
     SettingsLogsSavedIn = "settings.logs.saved-in" { zh: "已存到「{}」文件夹：", en: "Saved in the {} folder: " }
+    SettingsLogsLeftOut = "settings.logs.left-out" { zh: "；没能放进去的：{}", en: ". Left out: {}" }
     SettingsDownloads = "settings.logs.downloads" { zh: "下载", en: "Downloads" }
     SettingsEngineRestart = "settings.engine.restart" { zh: "重启本地引擎", en: "Restart the local engine" }
     SettingsEngineRestartNow = "settings.engine.restart-now" { zh: "重启", en: "Restart" }
@@ -2346,6 +2347,10 @@ messages! {
     LogsNotExported = "logs.not-exported" {
         zh: "导出没有完成，可以再试一次",
         en: "The export didn't finish. You can try again"
+    }
+    LogsIncomplete = "logs.incomplete" {
+        zh: "日志已导出，但有一部分没能放进去，压缩包里的清单列出了是哪些",
+        en: "The logs were exported, but some couldn't be included. The list in the archive names them"
     }
     UpdateInstalling = "update.installing" { zh: "正在安装更新 {}…", en: "Installing update {}…" }
     UpdateFailed = "update.failed" { zh: "更新没成功", en: "The update didn't go through" }

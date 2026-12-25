@@ -139,6 +139,8 @@ async function inTest(route, body) {
   if (route === "cut") for (const stream of streams) stream.destroy()
   if (route === "host") return [200, await askHost()]
   if (route === "exit") process.exit(3)
+  // What a plugin that does not return makes of the engine it runs in.
+  if (route === "hang") for (;;);
   return [200, {}]
 }
 

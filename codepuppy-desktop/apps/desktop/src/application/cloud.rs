@@ -2506,7 +2506,8 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         let cloud = Cloud::start(move |line| {
             let status = |job: &str, status: &str| {
-                format!(r#"{{"schema_version":1,"job_id":"{job}","status":"{status}"}}"#).into_bytes()
+                let kind = if job == "job_1" { "a-kind-of-tomorrow" } else { "code-review" };
+                format!(r#"{{"schema_version":1,"job_id":"{job}","status":"{status}","kind":"{kind}"}}"#).into_bytes()
             };
             match line {
                 DISPATCH => (202, status(&format!("job_{}", made.fetch_add(1, Ordering::SeqCst)), "queued")),
@@ -2536,14 +2537,52 @@ mod tests {
         center.answer(NotificationPermission::Allowed);
         let told = center.shown();
         let mut said: Vec<_> = told.iter().map(|notice| (notice.title.as_str(), notice.body.as_str())).collect();
-        said.sort_unstable_by_key(|(_, job)| *job);
-        assert_eq!(said, [("云任务已完成", "job_0"), ("云任务失败", "job_1")]);
+        said.sort_unstable();
+        assert_eq!(said, [("云任务失败", "云端任务"), ("云任务已完成", "代码审查")]);
         look();
         assert_eq!(center.shown().len(), 2, "once");
 
         center.click(&told[0]);
         let links: Vec<_> = host.later_launches().into_iter().flat_map(|launch| launch.links).collect();
         assert_eq!(links, ["codepuppy://extensions"]);
+    }
+
+    /// The files of a job may come much later than its end, also after a restart; the user heard of the end when it was.
+    #[test]
+    fn a_job_that_ended_in_an_earlier_run_of_the_application_is_not_told_of_again() {
+        let cloud = Cloud::start(|line| {
+            let status = |status: &str| {
+                format!(r#"{{"schema_version":1,"job_id":"job_1","status":"{status}","kind":"docs"}}"#).into_bytes()
+            };
+            match line {
+                DISPATCH => (202, status("queued")),
+                "GET /v1/cloud/jobs/job_1" => (200, status("completed")),
+                // Its files are not to be had for now.
+                _ => (503, Vec::new()),
+            }
+        });
+        let (files, project) = (Arc::new(Files::default()), Folder::new("told-before"));
+        let starts = || connected_with(&cloud, files.clone(), clock());
+        let told = |name: &str, connected| {
+            let (host, _engine) = application(name, connected);
+            let center = Center::with(NotificationPermission::Allowed);
+            host.notify_by(center.notices());
+            host.core.borrow_mut().follow_account_cloud().unwrap();
+            for _ in 0..2 {
+                host.flush_background();
+                host.poll_background();
+            }
+            center.shown().into_iter().map(|notice| notice.body).collect::<Vec<_>>()
+        };
+        let first = starts();
+        let folder = CanonicalDirectory::new(project.0.to_str().unwrap()).unwrap();
+        let order = codepuppy_cloud::TaskOrder { kind: Some(String::from("docs")), folder, session: None };
+        let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"docs"}"#.to_vec());
+        first.0.desk(first.1).unwrap().send(&CloudToolCall { order: Some(order), ..task }).unwrap();
+        assert_eq!(told("jobs-told-first", first), ["写文档"]);
+        let second = starts();
+        assert_eq!(second.0.read().unwrap().activity(second.1).len(), 1, "its files are still to come");
+        assert!(told("jobs-told-later", second).is_empty());
     }
 
     #[test]

@@ -22,7 +22,7 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
@@ -234,6 +234,8 @@ pub struct PlatformState {
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
     pub issued: usize,
+    /// When the tokens end that are issued now, in seconds; a day after [`NOW`] unless a test says so.
+    pub tokens_end: Option<i64>,
     /// Tokens the platform does not take any more, although they have not expired.
     pub expired: BTreeSet<String>,
     /// How many refused requests have to be in flight before the first one is told.
@@ -447,8 +449,12 @@ pub fn subject_of(token: &str) -> String {
 
 /// An access token as the platform issues it, unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
+    access_token_until(subject, purpose, serial, NOW / 1000 + 86_400)
+}
+
+fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": NOW / 1000 + 86_400,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -460,8 +466,9 @@ impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
         let serial = self.issued;
+        let end = self.tokens_end.unwrap_or(NOW / 1000 + 86_400);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), serial)))
+            (scope.wire().to_owned(), Value::String(access_token_until(subject, scope.wire(), serial, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({
@@ -908,6 +915,12 @@ pub struct EngineState {
     pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
+    /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
+    pub hung: bool,
+    /// How often it gave one.
+    pub beats: u64,
+    /// The engines the host ended because they gave none any more.
+    pub ended_hung: Vec<EngineGeneration>,
     /// The repositories it knows, as it lists them.
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
@@ -1035,6 +1048,11 @@ impl Engine {
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
             let mut state = held.lock().unwrap();
+            while state.hung {
+                drop(state);
+                thread::sleep(Duration::from_millis(5));
+                state = held.lock().unwrap();
+            }
             let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
             let gate = renames.or_else(|| state.lists.clone().filter(|_| asked.line == "GET /api/credential"));
             let reply = Self::answer(&mut state, asked);
@@ -1480,7 +1498,9 @@ impl Engine {
             state.asking.clear();
             state.chats.values_mut().for_each(|chat| chat.running = false);
             let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
-            (EngineInstanceId(at as u64 + 1), start.generation)
+            let ended = (EngineInstanceId(at as u64 + 1), start.generation);
+            state.hung = false;
+            ended
         };
         self.disconnect_engine(instance);
         let watcher = self.watcher.lock().unwrap().clone();
@@ -1576,6 +1596,23 @@ impl EngineActivatorPort for Engine {
         drop(connections);
     }
 
+    fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+        let mut state = self.state();
+        state.beats += u64::from(!state.hung);
+        Some(state.beats)
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        let hung = {
+            let mut state = self.state();
+            let generation = state.starts[instance.0 as usize - 1].generation;
+            state.ended_hung.push(generation);
+            state.starts.len() as u64 == instance.0
+        };
+        assert!(hung, "only the last one can hang");
+        self.crash();
+    }
+
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
         *self.watcher.lock().unwrap() = Some(watcher);
     }
@@ -1667,8 +1704,18 @@ impl World {
 
     /// The same for the claim the engine was made for.
     pub fn compose_on(&self, engine: Arc<dyn EngineActivatorPort>, instance: RunningInstance) -> ComposedHost {
+        self.compose_by(self.clock.clone(), engine, instance)
+    }
+
+    /// The same by another clock.
+    pub fn compose_by(
+        &self,
+        clock: Arc<dyn ClockPort>,
+        engine: Arc<dyn EngineActivatorPort>,
+        instance: RunningInstance,
+    ) -> ComposedHost {
         let service = || Some(self.platform.url.clone());
-        let (clock, ids) = (self.clock.clone(), self.ids.clone());
+        let ids = self.ids.clone();
         let desk =
             EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
         let seams = HostSeams {

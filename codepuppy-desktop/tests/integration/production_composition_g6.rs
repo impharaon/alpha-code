@@ -1565,6 +1565,119 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(processes_of(&entry), 0);
 }
 
+/// Code of a plugin that does not return, in a real engine process: nothing in there hears that it is to stop, and the
+/// whole process stands still. The host ends it, holds the plugin back it was loading, and the next prompt runs in
+/// another engine.
+#[test]
+fn an_engine_process_that_hangs_in_the_code_of_a_plugin_is_ended_and_the_chat_goes_on_in_another() {
+    let (root, outside) = (TempRoot::new("g6-hangs", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let (guard, runtime_digest) = (host_code("guard"), Sha256Digest::hash_bytes(b"guard runtime"));
+    // It gives a sign of life every tenth of a second and loads the plugin once the folder is there to say so.
+    let begin = json!({
+        "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
+        "entryId": PLUGIN_ENTRY, "directory": folder,
+        "digest": { "kind": "pinned", "runtimeDigest": prefixed(&runtime_digest) },
+    });
+    let (entry, go, hangs) = (folder.join("engine.mjs"), folder.join("go"), folder.join("hangs"));
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let beat = r#"port.postMessage({ type: "engine.heartbeat", refusals: [] })"#;
+    assert_eq!(script.matches(beat).count(), 1);
+    let loads = format!(
+        r#"{beat}
+        const {{ existsSync, unlinkSync, writeFileSync }} = await import("node:fs")
+        setInterval(() => {beat}, 100)
+        setInterval(() => {{
+          if (!existsSync({go:?})) return
+          unlinkSync({go:?})
+          waiting.push({{ left: 1, received: [], answers: {{ resolve: ({{ received }}) => {{
+            if (!received[0].result.ok) return
+            writeFileSync({hangs:?}, "")
+            for (;;);
+          }} }} }})
+          port.postMessage({begin})
+        }}, 5)"#
+    );
+    let script = script.replace(beat, &loads);
+    let opening = "return server.listen(message.port, message.hostname, () => {";
+    assert_eq!(script.matches(opening).count(), 1);
+    std::fs::write(&entry, script.replace(opening, &opening.replace("() =>", "async () =>"))).unwrap();
+    let install_of = EngineInstall {
+        runtime: node(),
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig {
+        install: install_of,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    host.install_package(&install(&guard, false, true)).unwrap();
+    let published = std::fs::read(root.compose().runtime_snapshot.path()).unwrap();
+    let published: Value = serde_json::from_slice(&published).unwrap();
+    let load_target = Path::new(published["packages"][0]["entries"][0]["hostCode"]["loadTarget"].as_str().unwrap());
+    std::fs::create_dir_all(load_target).unwrap();
+    std::fs::write(load_target.join("server.mjs"), "export default async () => ({})").unwrap();
+    save_own_key(&host, "sk-own");
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+    let engine = activator.process(EnginePurpose::Interactive).unwrap();
+
+    // The time of the host is the test's: a sign of life of the process may come at any look.
+    let looks = |times: u32| {
+        for _ in 0..times {
+            outside.clock.advance_millis(5_000);
+            host.poll_background();
+        }
+    };
+    for _ in 0..20 {
+        let before = engine.heartbeats();
+        poll_until(&host, "a sign of life", |_| engine.heartbeats() > before);
+        looks(1);
+    }
+    assert_eq!((engine.state(), processes_of(&entry)), (RuntimeState::Ready, 1), "an engine that lives is left alone");
+    std::fs::write(&go, "").unwrap();
+    poll_until(&host, "the plugin that does not return", |_| hangs.exists());
+    let silent = engine.heartbeats();
+    looks(5);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!((engine.heartbeats(), processes_of(&entry)), (silent, 1));
+    looks(2);
+    poll_until(&host, "the end of the process", |_| processes_of(&entry) == 0);
+    let guard = pid("acme:guard");
+    poll_until(&host, "the plugin that is held back", |host| {
+        matches!(host.package_state(&guard, &InstallScope::Global), Some(PackageRuntimeState::Quarantined(_)))
+    });
+
+    press_send(&host, window, "go on");
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("", 1), "{:?}", host.job_error(window));
+    let next = activator.process(EnginePurpose::Interactive).unwrap();
+    assert_ne!(next.pid(), engine.pid());
+    std::fs::write(&go, "").unwrap();
+    poll_until(&host, "the answer to the load", |_| !go.exists());
+    let before = next.heartbeats();
+    poll_until(&host, "the engine that goes on", |_| next.heartbeats() > before + 3);
+    assert_eq!(host.shutdown(Duration::from_secs(20)).owned_children_remaining, 0);
+    assert_eq!(processes_of(&entry), 0);
+}
+
 /// The server that speaks the engine's protocol, where the turn of a prompt "take your time" ends once
 /// the file `go` is there. It prints the last letters of every key it is started with or handed later.
 fn patient_engine(go: &Path) -> String {

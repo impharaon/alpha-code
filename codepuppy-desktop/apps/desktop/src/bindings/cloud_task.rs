@@ -32,7 +32,8 @@ pub(crate) struct Shown<'a> {
     pub(crate) is_told: bool,
 }
 
-/// What the work of `kind` is called; the platform may know more of them than this build.
+/// What the work of `kind` is called, in the words of the released client (`main/activity-ipc.ts`). The platform may
+/// know more of them than this build, and the number of a job tells nobody which one it is.
 pub(crate) fn kind_name(kind: Option<&str>) -> Message {
     match kind {
         Some("research") => Message::CloudKindResearch,

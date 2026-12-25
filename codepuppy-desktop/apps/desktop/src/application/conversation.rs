@@ -8,6 +8,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationFieldKind, ElicitationPrompt, ElicitationResolution};
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
+use codepuppy_platform::package_managers::Work;
 use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
@@ -1015,8 +1016,9 @@ impl HostCore {
                 // What is allowed: which folder is written, and by whom.
                 let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
                 let goes = asked.installs.iter().map(|to| {
-                    let folder = to.folder.display().to_string();
-                    catalog.install_goes_to(to.manager, &to.packages, &folder, to.is_theirs)
+                    let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
+                    let is_new = to.work == Work::Installs;
+                    catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs)
                 });
                 let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
                 card.scope_detail = lines.join("\n").trim().to_owned();

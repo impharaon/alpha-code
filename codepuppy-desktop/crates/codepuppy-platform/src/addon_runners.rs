@@ -35,11 +35,6 @@ impl std::fmt::Debug for AddonLaunch {
 }
 
 impl AddonRunners {
-    /// Whether `program` is run by these. Any other runs as it was declared.
-    pub fn are_for(program: &str) -> bool {
-        matches!(program, "uvx" | "npx")
-    }
-
     /// How `program` is started with `argv` among `variables`; `None` for one these are not for.
     pub fn launch(
         &self,
@@ -126,6 +121,5 @@ mod tests {
         // One that has no path at all still finds the programs, and nothing of the folder it runs in.
         assert_eq!(started("npx", &[], &[]).unwrap().2, ["PATH=/app/runners:/app/node/bin"]);
         assert_eq!(started("blender", &["--install"], &user), None);
-        assert_eq!(["uvx", "npx", "uv", "blender"].map(AddonRunners::are_for), [true, true, false, false]);
     }
 }

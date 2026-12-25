@@ -12,6 +12,7 @@ mod asked;
 mod command;
 mod destinations;
 mod homebrew;
+mod homes;
 mod installer;
 mod installs;
 mod managers;
@@ -33,6 +34,7 @@ use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
@@ -42,14 +44,17 @@ use crate::addon_runners::{AddonLaunch, AddonRunners};
 use crate::crypto::{OsSecretSource, constant_time_eq, mint_token, sha256};
 use crate::fs_identity::canonical_path;
 use crate::network::UserProxy;
+use crate::process::end_group;
 use crate::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES};
 pub use asked::ShellCommand;
 use claims::{ClaimService, Peer, ProcessIdentity};
 use destinations::Awaited;
-pub use destinations::{Called, Destination, Landed, may_write, words_of};
+pub use destinations::{Called, Destination, Landed, Work, may_write};
 pub use homebrew::HomebrewInstallation;
-pub use managers::{cargo_caches, package_manager_variables, told_by_the_user, usual_places};
-use run::Run;
+pub use homes::{HOMEBREW, cargo_home, seek_places, tool_homes, tool_variables};
+pub use managers::told_by_the_user;
+use managers::{Manager, is_run_by_the_application};
+use run::{Run, Running};
 
 /// How the helper begins the request for its command.
 pub(crate) const PROCESS_REQUEST: &[u8] = b"POST /codepuppy/package-manager/process HTTP/1.1\r\n";
@@ -222,18 +227,18 @@ impl Drop for EnginePackageManagers {
 }
 
 impl EnginePackageManagers {
-    /// Takes on what of `plan` stands in `command`, may leave, and starts with a program the fence protects. The
-    /// rest stays in the fence, so a lease may name nothing. An error when there is no service. `awaited` are the
-    /// installations of the command: [`Self::finish`] says what came of them.
-    pub fn authorize(
-        &self,
-        command: &ShellCommand<'_>,
-        plan: Vec<PlannedCommand>,
-        awaited: Vec<Destination>,
-    ) -> io::Result<PackageLease> {
+    /// What of `plan` stands in `command`, may leave, and starts with a program the fence protects. The rest stays in
+    /// the fence.
+    pub fn taken(&self, command: &ShellCommand<'_>, plan: Vec<PlannedCommand>) -> Vec<PlannedCommand> {
         let engine = &self.0;
         let confirmed = command.confirmed(plan, &engine.setup.variables).into_iter();
-        let ours = confirmed.filter_map(|told| engine.bound(told, command.is_open));
+        confirmed.filter_map(|told| engine.bound(told, command.is_open)).collect()
+    }
+
+    /// Takes on `ours`, which may be none. An error when there is no service. `awaited` is what the
+    /// command installs and changes: [`Self::finish`] says what came of it.
+    pub fn authorize(&self, ours: Vec<PlannedCommand>, awaited: Vec<Destination>) -> io::Result<PackageLease> {
+        let engine = &self.0;
         let mut lease = PackageLease {
             execution_id: fresh_id()?,
             nodes: Vec::new(),
@@ -299,20 +304,39 @@ impl EnginePackageManagers {
     pub fn finish(&self, execution: &str) -> Vec<Landed> {
         self.cancel(execution, PackageStop::Cancelled);
         let awaited = self.0.ledger().awaited.remove(execution).unwrap_or_default();
-        awaited.into_iter().map(|awaited| awaited.landed(&self.0.setup.variables)).collect()
+        let mut landed: Vec<Landed> = Vec::new();
+        for of in awaited.into_iter().filter_map(|awaited| awaited.landed(&self.0.setup.variables)) {
+            // Two that go to one folder have the same to say of it.
+            if !landed.iter().any(|known| (&known.folder, &known.programs) == (&of.folder, &of.programs)) {
+                landed.push(of);
+            }
+        }
+        landed
     }
 
-    /// Ends everything that runs for this engine. Nothing is started any more.
+    /// Ends everything that runs for this engine, the shells of its installations included: an engine that broke down
+    /// ends none of them, and they would go on with the folders open that were opened for them. Nothing is started any
+    /// more.
     pub fn close(&self, reason: PackageStop) {
-        let (ended, service) = {
+        let (ended, shells, service) = {
             let mut ledger = self.0.ledger();
             ledger.is_open = false;
             ledger.awaited.clear();
-            (std::mem::take(&mut ledger.executions), ledger.service.take())
+            let ended = std::mem::take(&mut ledger.executions);
+            let shells: Vec<_> = ended.values().filter_map(|execution| execution.shell?.running()).collect();
+            ledger.running += shells.len();
+            (ended, shells, ledger.service.take())
         };
         ended.into_values().for_each(|execution| execution.stop(reason));
         self.0.changed.notify_all();
         drop(service);
+        for shell in shells {
+            let engine = Arc::clone(&self.0);
+            thread::spawn(move || {
+                let _running = Running(&engine);
+                end_group(shell, run::GRACE);
+            });
+        }
     }
 
     /// Whether everything that was started has ended, which is waited for until `within` has passed.
@@ -476,8 +500,7 @@ impl Engine {
         if command.kind != PlannedKind::Addon {
             return self.can_start(&command).then_some(command);
         }
-        let is_named_alone = !Path::new(&command.program).is_absolute() && !AddonRunners::are_for(&command.program);
-        if is_named_alone {
+        if !Path::new(&command.program).is_absolute() && !is_run_by_the_application(&command.program) {
             // What the shell finds first may have been put there by anybody in the fence.
             let variables = self.variables(&command, None);
             let found = homebrew::first_executable(&command.program, &command.cwd, &variables)?;
@@ -488,6 +511,19 @@ impl Engine {
             command.program = found.to_str()?.to_owned();
         }
         Some(command)
+    }
+
+    /// Whether the installation `program argv` of `manager` runs outside the fence when a command says just that.
+    fn runs(&self, manager: &Manager, program: &str, argv: &[String], cwd: &Path) -> bool {
+        self.can_start(&PlannedCommand {
+            node_id: String::new(),
+            kind: if manager.name() == "brew" { PlannedKind::Homebrew } else { PlannedKind::Install },
+            program: program.to_owned(),
+            argv: argv.to_vec(),
+            cwd: cwd.to_path_buf(),
+            assignments: Vec::new(),
+            unset: Vec::new(),
+        })
     }
 
     fn can_start(&self, command: &PlannedCommand) -> bool {
@@ -502,7 +538,7 @@ impl Engine {
         let executable = match command.kind {
             PlannedKind::Install => return installer::installer(program, argv, cwd, &variables, installations),
             PlannedKind::Homebrew => homebrew::brew(program, cwd, &variables, installations)?,
-            PlannedKind::Addon if AddonRunners::are_for(program) => {
+            PlannedKind::Addon if is_run_by_the_application(program) => {
                 let AddonLaunch { executable, args, variables } =
                     (self.setup.addons)()?.launch(program, argv, variables)?;
                 return Some(Launch { executable, args, variables });

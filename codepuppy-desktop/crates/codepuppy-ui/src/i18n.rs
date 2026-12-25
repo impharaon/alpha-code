@@ -3237,18 +3237,34 @@ impl I18nCatalog {
         }
     }
 
-    /// Where `manager` installs `packages` when the user allows it. `is_theirs` says whether they may write there.
-    pub fn install_goes_to(&self, manager: &str, packages: &[String], folder: &str, is_theirs: bool) -> String {
+    /// The `folders` where `manager` installs `packages` when the user allows it, or changes them where they are not
+    /// `is_new`. `is_theirs` says whether they may write there.
+    pub fn install_goes_to(
+        &self,
+        manager: &str,
+        is_new: bool,
+        packages: &[String],
+        folders: &[String],
+        is_theirs: bool,
+    ) -> String {
         match self.locale {
             Locale::ZhCn => {
+                let folder = folders.join(" 和 ");
                 let what = if packages.is_empty() { String::new() } else { format!("把 {} ", packages.join("、")) };
                 let refused = if is_theirs { "" } else { "，但你的账号不能写入那里" };
-                format!("{manager} 会{what}装到 {folder}{refused}")
+                match is_new {
+                    true => format!("{manager} 会{what}装到 {folder}{refused}"),
+                    false => format!("{manager} 会改动 {folder}{refused}"),
+                }
             }
             Locale::EnUs => {
+                let folder = folders.join(" and ");
                 let what = if packages.is_empty() { String::new() } else { format!(" {}", packages.join(", ")) };
                 let refused = if is_theirs { "" } else { ", where your account may not write" };
-                format!("{manager} will install{what} in {folder}{refused}")
+                match is_new {
+                    true => format!("{manager} will install{what} in {folder}{refused}"),
+                    false => format!("{manager} will change {folder}{refused}"),
+                }
             }
         }
     }

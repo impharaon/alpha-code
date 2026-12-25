@@ -43,7 +43,7 @@ use codepuppy_permissions::egress_documents::{
     EgressSite, EgressSitesDocument, LogLines, log_lines,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
-use codepuppy_permissions::free_writes::OpenPlace;
+use codepuppy_permissions::free_writes::{OpenPlace, OpenWrites};
 use codepuppy_permissions::partitions::partitions_of;
 use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt, persistable_rules_for_call};
 use codepuppy_permissions::{
@@ -469,6 +469,11 @@ impl ApprovalDesk {
         }
     }
 
+    /// Where what the pending `request` installs goes, as its card shows it.
+    pub fn installs_of(&self, request: &ApprovalRequestId) -> Vec<Destination> {
+        self.get(request).map(|pending| pending.installs.clone()).unwrap_or_default()
+    }
+
     /// Looks up whether `account` allowed the pending `request` for good in the project it came from. A
     /// document that cannot be read allows nothing: the user is asked. Reads that document and nothing else.
     pub fn look_up_rule(
@@ -884,11 +889,9 @@ pub struct WriteFence {
 }
 
 impl WriteFence {
-    /// Whether everything of `place` is open.
-    pub fn opens(&self, place: &OpenPlace) -> bool {
-        let lies_in = |folder: &str| Path::new(place.path()).starts_with(folder);
-        let is_open = |free: &OpenPlace| matches!(free, OpenPlace::Folder(folder) if lies_in(folder)) || free == place;
-        self.writable.iter().any(|folder| lies_in(folder.as_str())) || self.free.iter().any(is_open)
+    /// What it leaves open.
+    pub fn open(&self) -> OpenWrites<'_> {
+        OpenWrites { writable: &self.writable, free: &self.free }
     }
 
     /// Whether `real` is one of the places nobody is asked about.
@@ -966,22 +969,26 @@ impl SidecarWrites {
         WorkspaceWriteProbeReply { outcome, detail: detail.map(str::to_owned) }
     }
 
-    /// What it takes to write each target. `real_directory` is the folder an approval would open.
+    /// What it takes to write each target. `real_directory` is what an approval would open: the folder, or what is
+    /// new right in the home.
     pub fn write_scope(&self, request: &WriteScopeRequest, fence: Option<&WriteFence>) -> WriteScopeReply {
         let protected = (self.protected)();
         let targets = request.targets.iter().map(|target| {
-            let directory = planned_path(&target.directory);
-            let outcome = match (fence, planned_path(&target.absolute), &directory) {
+            let (real, directory) = (planned_path(&target.absolute), planned_path(&target.directory));
+            let is_there = |real: &String| Path::new(real).symlink_metadata().is_ok();
+            let is_new = real.as_ref().is_some_and(|real| protected.opens_alone(real, is_there(real)));
+            let opened = if is_new { real.clone() } else { directory };
+            let outcome = match (fence, real, &opened) {
                 (None, ..) => WriteScopeOutcome::NoFence,
                 (Some(fence), Some(real), Some(directory)) => match protected.standing(&real, &fence.writable) {
                     WriteStanding::Protected => WriteScopeOutcome::Protected,
                     _ if fence.is_free(&real) => WriteScopeOutcome::Fixed,
                     WriteStanding::Writable => WriteScopeOutcome::Writable,
-                    // The card opens the folder. One that holds a protected location opens without it. Where the user may
-                    // not write themselves nothing is opened by their word.
-                    WriteStanding::AroundProtected | WriteStanding::Outside
-                        if protected.may_open(directory) && may_write(Path::new(directory)) =>
-                    {
+                    // Where the user may not write themselves nothing is opened by their word. A file of theirs in the
+                    // folder of somebody else is one they may.
+                    _ if ![directory, &real].map(Path::new).into_iter().any(may_write) => WriteScopeOutcome::NoRight,
+                    // The card opens it. A folder that holds a protected location opens without that.
+                    WriteStanding::AroundProtected | WriteStanding::Outside if protected.may_open(directory) => {
                         WriteScopeOutcome::NeedsApproval
                     }
                     WriteStanding::AroundProtected | WriteStanding::Outside => WriteScopeOutcome::Ineligible,
@@ -992,8 +999,8 @@ impl SidecarWrites {
             WriteScopeTarget {
                 absolute: target.absolute.clone(),
                 outcome,
-                real_directory: directory.unwrap_or_else(|| target.directory.clone()),
-                kind: WriteApprovalKind::Directory,
+                real_directory: opened.unwrap_or_else(|| target.directory.clone()),
+                kind: if is_new { WriteApprovalKind::NewPath } else { WriteApprovalKind::Directory },
             }
         });
         let targets = targets.collect();

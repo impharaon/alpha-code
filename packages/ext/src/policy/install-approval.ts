@@ -5,23 +5,27 @@
 // unattended run, a tier that never asks — gives main nothing, and the command keeps the fence. In memory only, bounded.
 //
 // What came of it is kept here too: main says where the programs are once the command has ended, and an install that failed keeps
-// its approval, so that the same command in the same chat is tried again without another card.
+// the approval of its card, so that the same command in the same chat and folder is tried again without another one. What a saved
+// 「始终允许」 or 启用 let run keeps nothing: it is taken back there, and then the next try is asked about (row 2 of the invariants).
 import type { PackageInstallOutcome } from "@opencode/plugin/codepuppy-package-manager"
 
 const LIMIT = 256
+/** How a command ended: `stopped` by the user, or by itself. */
+export type CommandEnd = "worked" | "failed" | "stopped"
 type Call = { sessionID: string; messageID: string; callID: string }
-/** `requests` is what its card stands for: the whole line, and each of its installs. */
-type Approval = { commands: readonly (readonly string[])[]; requests: readonly (readonly string[])[] }
+/** `requests` is what its card stands for, in `cwd`: the whole line, and each of its installs. None where nobody saw one. */
+type Approval = { commands: readonly (readonly string[])[]; cwd: string; requests: readonly (readonly string[])[]; isSaved: () => boolean }
 const approvals = new Map<string, Approval>()
 /** The approved calls whose command was started: only one that the user let run has a result. */
-const started = new Map<string, Approval["requests"]>()
+const started = new Map<string, Approval>()
 const outcomes = new Map<string, readonly PackageInstallOutcome[]>()
-/** By chat, the approved requests that failed. */
-const failed = new Map<string, Set<string>>()
+/** By chat and folder, the approved requests that failed, and the call that did last. */
+const failed = new Map<string, Map<string, Call>>()
 /** The folders of programs that main found on no PATH of the user. */
 const folders = new Set<string>()
 
 const keyOf = (call: Call) => JSON.stringify([call.sessionID, call.messageID, call.callID])
+const placeOf = (sessionID: string, cwd: string) => JSON.stringify([sessionID, cwd])
 
 function keep<Value>(all: Map<string, Value>, key: string, value: Value) {
   all.delete(key)
@@ -32,9 +36,12 @@ function keep<Value>(all: Map<string, Value>, key: string, value: Value) {
   }
 }
 
-/** `line` is every command of the request, `installs` those of them whose words are `commands`. */
-export function recordInstallApproval(call: Call, commands: readonly (readonly string[])[], line: readonly string[] = [], installs: readonly string[] = []) {
-  if (commands.length) keep(approvals, keyOf(call), { commands, requests: [line, ...installs.map((install) => [install])] })
+/**
+ * The user is asked about `call`, or allowed what it does before. `card` is what the card of it stands for in `cwd`: `line` is every
+ * command of the request, `installs` those of them whose words are `commands`; `isSaved` says whether the user allowed it for good.
+ */
+export function recordInstallApproval(call: Call, commands: readonly (readonly string[])[], card?: { cwd: string; line: readonly string[]; installs: readonly string[]; isSaved: () => boolean }) {
+  if (commands.length) keep(approvals, keyOf(call), { commands, cwd: card?.cwd ?? "", requests: card ? [card.line, ...card.installs.map((install) => [install])] : [], isSaved: card?.isSaved ?? (() => true) })
   else approvals.delete(keyOf(call))
 }
 
@@ -43,7 +50,7 @@ export function takeInstallApproval(call: Call): readonly (readonly string[])[] 
   const approval = approvals.get(key)
   approvals.delete(key)
   if (!approval) return []
-  keep(started, key, approval.requests)
+  keep(started, key, approval)
   return approval.commands
 }
 
@@ -54,27 +61,36 @@ export function recordInstallOutcome(call: Call, installs: readonly PackageInsta
 }
 
 /**
- * The call has ended. `succeeded` is undefined for a command that goes on in the background. A command the user stopped never gets
- * here, so stopping it takes the approval back. An install that stayed in the fence did not work, whatever the shell says of the rest
- * of the line. Returns what main found where its installs go.
+ * The call has ended. `end` is undefined for a command that goes on in the background: that one is settled once its result is there. One
+ * that worked needs no approval any more, and stopping one takes it back. An install that stayed in the fence did not work, whatever the shell says of the rest of the line.
+ * Returns what main found where its installs go.
  */
-export function settleInstall(call: Call, succeeded: boolean | undefined): readonly PackageInstallOutcome[] {
+export function settleInstall(call: Call, end: CommandEnd | undefined): readonly PackageInstallOutcome[] {
+  if (end === undefined) return []
   const key = keyOf(call)
-  const requests = (started.get(key) ?? []).map((request) => JSON.stringify(request))
+  const approval = started.get(key)
+  const [place, requests] = [placeOf(call.sessionID, approval?.cwd ?? ""), (approval?.requests ?? []).map((request) => JSON.stringify(request))]
   const installs = outcomes.get(key) ?? []
   started.delete(key)
   outcomes.delete(key)
-  const worked = succeeded && !installs.some((install) => install.fenced)
-  if (worked === false && requests.length) keep(failed, call.sessionID, new Set([...(failed.get(call.sessionID) ?? []), ...requests]))
-  if (worked) for (const request of requests) failed.get(call.sessionID)?.delete(request)
+  if (end === "failed" || (end === "worked" && installs.some((install) => install.fenced))) {
+    // The rule answers for the next try, for as long as the user lets it.
+    if (requests.length && !approval?.isSaved()) keep(failed, place, new Map([...(failed.get(place) ?? []), ...requests.map((request) => [request, call] as const)]))
+  } else for (const request of requests) failed.get(place)?.delete(request)
   return installs
 }
 
-/** Whether the user allowed this very request in this chat, or each install in it, and it failed and has not worked since. */
-export function approvedBefore(sessionID: string, request: readonly string[]): boolean {
-  const known = failed.get(sessionID)
-  if (known === undefined || !request.length) return false
-  return known.has(JSON.stringify(request)) || request.every((resource) => known.has(JSON.stringify([resource])))
+/**
+ * The calls whose card allowed this very request in this chat and folder, or each install in it, when they failed and it has not
+ * worked since. None when the user has to be asked.
+ */
+export function approvedBefore(sessionID: string, cwd: string, request: readonly string[]): readonly Call[] {
+  const known = failed.get(placeOf(sessionID, cwd))
+  if (known === undefined || !request.length) return []
+  const whole = known.get(JSON.stringify(request))
+  if (whole) return [whole]
+  const parts = request.map((resource) => known.get(JSON.stringify([resource])))
+  return parts.every((call) => call !== undefined) ? [...new Set(parts)] : []
 }
 
 /** Where shell commands find what was installed in a folder that is not on the PATH of the user. */

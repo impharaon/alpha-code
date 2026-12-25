@@ -15,7 +15,7 @@ use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::rules::{
     CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition, SavedAt,
 };
-use codepuppy_platform::restat_directory;
+use codepuppy_platform::plan_directory;
 use codepuppy_session::projects::folder_name;
 use codepuppy_ui::{ApprovalEscapeOutcome, I18nCatalog, handle_approval_escape};
 use feature_settings::SavedRuleView;
@@ -204,7 +204,7 @@ impl ApprovalHost {
             replies,
             policy,
             protected,
-            look_at: Arc::new(restat_directory),
+            look_at: Arc::new(plan_directory),
             answered: BTreeSet::new(),
             fence,
             fence_due: false,
@@ -800,6 +800,7 @@ impl HostCore {
         let remembers = matches!(choice, ApprovalChoice::Always { .. } | ApprovalChoice::AlwaysEverywhere);
         let (cloud, epoch) = (Arc::clone(self.cloud.host()), target.fence.account_epoch);
         let engine = self.server.engine().cloned();
+        let asking = engine.clone();
         let decided = Some((target.request.clone(), card));
         let decision = self.approvals.desk_job(window, decided, remembers, move |desk| {
             let protected = protected_for_user(protected());
@@ -816,7 +817,11 @@ impl HostCore {
                 directory: &directory,
                 protected: &protected,
             };
+            let installs = desk.installs_of(&target.request);
             let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
+            if let (Ok(Some(_)), Some(engine), true) = (&result, asking, remembers && !installs.is_empty()) {
+                engine.allowed_for_good(target.fence.engine_generation, &installs);
+            }
             if let (Ok(_), Some(project)) = (&result, agreed) {
                 cloud.allow_project(epoch, project);
             }

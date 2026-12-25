@@ -1451,7 +1451,9 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     let outside = Outside::new(CountingEngine::managed());
     let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
     let workspace = folder.join("home").join("code-puppy");
-    let (inside, elsewhere) = (workspace.join("out.txt"), Path::new("/usr/share/out.txt"));
+    let inside = workspace.join("out.txt");
+    // Outside the project and the temporary folders: one this user may write, and one the system keeps from them.
+    let [elsewhere, of_the_system] = ["/Users/Shared/out.txt", "/usr/share/out.txt"].map(Path::new);
     let (guard, runtime_digest) = (host_code("guard"), Sha256Digest::hash_bytes(b"guard runtime"));
     let of = |kind: &str, id: u32, mut body: Value| {
         body["type"] = json!(kind);
@@ -1475,6 +1477,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         of("codepuppy.write-scope.request", 3, json!({ "access": "write", "targets": [
             { "absolute": inside, "directory": workspace },
             { "absolute": elsewhere, "directory": elsewhere.parent() },
+            { "absolute": of_the_system, "directory": of_the_system.parent() },
         ] })),
         of("codepuppy.hub.view.request", 4, json!({ "directory": folder })),
         of("codepuppy.hub.status.request", 5, json!({ "directory": folder })),
@@ -1577,7 +1580,8 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(answer(2)["outcome"], if fenced { "writable" } else { "unknown" });
     let outcomes: Vec<&Value> =
         answer(3)["result"]["targets"].as_array().unwrap().iter().map(|to| &to["outcome"]).collect();
-    assert_eq!(outcomes, if fenced { ["writable", "needs-approval"] } else { ["no-fence", "no-fence"] });
+    // Nobody is asked for a folder their word cannot open, and the answer says that this is why.
+    assert_eq!(outcomes, if fenced { ["writable", "needs-approval", "no-right"] } else { ["no-fence"; 3] });
     assert_eq!(answer(4)["view"]["rows"][0]["id"], guard["id"], "{}", answer(4));
     assert_eq!(answer(5)["items"][0]["packageId"], guard["id"], "{}", answer(5));
     assert_eq!(answer(6)["code"], "unknown_entry", "{}", answer(6));

@@ -1,6 +1,6 @@
 // The registries a user installs from, on this computer: every package is made as it is asked for, and what its name
-// says is what it does. `registry.npmjs.org` answers behind TLS on the first port this prints; the second one is the
-// proxy a program of the user reaches it through, whatever host it asks for.
+// says is what it does. The registries of npm and yarn answer behind TLS on the first port this prints; the second one is
+// the proxy a program of the user reaches it through, whatever host it asks for.
 import { createHash } from "node:crypto"
 import { appendFileSync, existsSync, readFileSync } from "node:fs"
 import { createServer as createProxy } from "node:http"

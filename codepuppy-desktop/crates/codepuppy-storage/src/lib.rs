@@ -24,6 +24,7 @@ pub mod settings_store;
 #[cfg(test)]
 mod test_support;
 pub mod workspace_files;
+pub mod write_locations_store;
 
 pub use account_store::{CredentialFileStore, CredentialReadReport};
 pub use app_store::{AppStateFileStore, AppStateWriteError, app_state_revision};
@@ -59,3 +60,4 @@ pub use runtime_snapshot::{
 };
 pub use settings_store::SettingsFileStore;
 pub use workspace_files::{KeepPermissions, WorkspaceFileStore};
+pub use write_locations_store::WriteLocationsStore;

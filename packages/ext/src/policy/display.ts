@@ -15,8 +15,10 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { parseToolDisplaySnapshot, type ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { classifyNetFailure, engineNetFailurePath } from "../../../schema/src/codepuppy-net-failure"
 import type { ToolFacts } from "./identity"
+import type { CommandEnd } from "./install-approval"
+import { installsSoftware } from "./software-install"
 import type { PackageInstallOutcome } from "@opencode/plugin/codepuppy-package-manager"
-import { installOutcomeNote, NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
+import { INSTALL_CUT_OFF_NOTE, installOutcomeNote, NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_NO_RIGHT_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
 import { ShellResult } from "../../../core/src/shell/result"
 import { CODEPUPPY_OFFICE_CONNECTORS } from "../../host/shared/office-advisories"
 
@@ -126,11 +128,14 @@ function writeWasRefused(error: unknown, depth = 0): boolean {
 
 /**
  * The one place that decides which sentence the model gets about a refused write (design v6 §4.4, K2): the user approved
- * the folder after the fact → re-run only the failed part; refused (no approval, or the card was declined) → stop.
+ * the folder after the fact → re-run only the failed part; the system keeps the place from this user → stop, and say so;
+ * refused (no approval, or the card was declined) → stop.
  */
-export function refusedWriteNote(state: "approved" | "refused" | undefined): string | undefined {
-  return state === "approved" ? WRITE_APPROVED_RETRY_NOTE : state === "refused" ? WRITE_REFUSED_NOTE : undefined
+export function refusedWriteNote(state: WriteDecision | "refused" | undefined): string | undefined {
+  return state && { approved: WRITE_APPROVED_RETRY_NOTE, "no-right": WRITE_NO_RIGHT_NOTE, refused: WRITE_REFUSED_NOTE }[state]
 }
+/** What is known of the place a write was refused at: the user opened it after the fact, or nobody but the system can. */
+export type WriteDecision = "approved" | "no-right"
 
 // The closed set of error lines that name the refused object (design v6 §4.1, samples AB-P02 / AB-P06). Each captures an
 // absolute path verbatim; a relative path cannot be placed (a `cd` in the command moves its base) and is not taken.
@@ -240,19 +245,20 @@ function appendResultNote(event: Extract<GroundingEvent, { status: "completed" }
 
 /** Append a stop instruction without inventing a cause. This hook has no main-process open-register facts,
  * so neither a known path nor a project-relative EPERM can select the precise unopened-project snippet.
- * `approved`: the user approved the refused folder after the fact (BR-11), so the shell result gets the retry instruction.
+ * `decided`: after an approval of the refused folder (BR-11) the shell result gets the retry instruction.
  * Returns the sentence it appended. */
-export function attachWriteDenied(event: GroundingEvent, approved: boolean): string | undefined {
+export function attachWriteDenied(event: GroundingEvent, decided: WriteDecision | undefined): string | undefined {
   if (event.status === "error") {
     if (!FILE_WRITE_TOOLS.has(event.tool) || !writeWasRefused(event.error.error ?? event.error)) return
-    appendErrorNote(event, WRITE_REFUSED_NOTE)
-    return WRITE_REFUSED_NOTE
+    const note = refusedWriteNote(decided === "no-right" ? decided : "refused")!
+    appendErrorNote(event, note)
+    return note
   }
   if (event.tool !== "shell") return
   const output = (event.result.output as { output?: unknown } | undefined)?.output
   if (typeof output !== "string") return
   const refused = /operation not permitted/i.test(output)
-  const note = !approved && refused && onlyNonWriteRefusals(output) ? OPERATION_REFUSED_NOTE : refusedWriteNote(approved ? "approved" : refused ? "refused" : undefined)
+  const note = !decided && refused && onlyNonWriteRefusals(output) ? OPERATION_REFUSED_NOTE : refusedWriteNote(decided ?? (refused ? "refused" : undefined))
   if (!note) return
   appendResultNote(event, note, output)
   return note
@@ -284,18 +290,57 @@ function producedNothing(event: GroundingEvent, facts: ToolFacts): boolean {
   return run.killed === true || ShellResult.notice({ exit: run.exit, signal: run.signal, timeout: run.timeout }) !== undefined
 }
 
-/** Whether a shell command did what it was to do; undefined while it goes on in the background. */
-export function shellSucceeded(event: GroundingEvent, facts: ToolFacts): boolean | undefined {
+/** How a shell command ended; undefined while it goes on in the background. */
+export function shellEnd(event: GroundingEvent, facts: ToolFacts): CommandEnd | undefined {
   if (event.status === "completed" && (event.result.metadata as { status?: unknown } | undefined)?.status === "running") return undefined
-  return !producedNothing(event, facts)
+  if (event.status === "error" && event.error.metadata?.interrupted === true) return "stopped"
+  return producedNothing(event, facts) ? "failed" : "worked"
 }
 
-/** After the output of a command that installs programs: where they are, and whether they can be called. */
-export function attachInstallOutcome(event: GroundingEvent, installs: readonly PackageInstallOutcome[]) {
-  for (const install of installs) {
-    const note = installOutcomeNote(install)
+/** The same of a background command, by what the engine tells the model of its end. */
+export function backgroundShellEnd(state: string, text: string): CommandEnd {
+  if (state === "cancelled") return "stopped"
+  return state === "completed" && !/(?:^|\n)Exit code: [^\n]+$/.test(text) ? "worked" : "failed"
+}
+
+/** What is said of a command that installs programs: that it was stopped in the middle, where they are, and whether they can be called. */
+export function installNotes(command: unknown, end: CommandEnd | undefined, installs: readonly PackageInstallOutcome[]): string[] {
+  const isCutOff = end === "stopped" && installsSoftware(String(command ?? ""))
+  return [...(isCutOff ? [INSTALL_CUT_OFF_NOTE] : []), ...installs.map(installOutcomeNote)]
+}
+
+/** The same, after the output of the command. */
+export function attachInstallOutcome(event: GroundingEvent, end: CommandEnd | undefined, installs: readonly PackageInstallOutcome[]) {
+  for (const note of installNotes((event.input as { command?: unknown } | undefined)?.command, end, installs)) {
     if (event.status === "error") appendErrorNote(event, note)
     else appendResultNote(event, note, String((event.result.output as { output?: unknown } | undefined)?.output ?? ""))
+  }
+}
+
+type RequestPart = { type?: unknown; id?: unknown; name?: unknown; input?: { command?: unknown }; result?: { type?: unknown; value?: { error?: { type?: unknown; message?: unknown } } } }
+type RequestMessage = { content?: unknown; constructor: new (fields: object) => unknown }
+
+/**
+ * A call that ends with its engine has no `execute.after`: the next engine settles it. So what the model has to know of an install
+ * among them goes with each request.
+ */
+export function attachCutOffInstalls(messages: unknown[]) {
+  const partsOf = (message: unknown) => { const { content } = message as RequestMessage; return Array.isArray(content) ? content as RequestPart[] : [] }
+  const errorOf = (part: RequestPart) => (part.type === "tool-result" && part.name === "shell" && part.result?.type === "error" ? part.result.value?.error : undefined)
+  const isCutOff = (part: RequestPart) => { const error = errorOf(part); return error?.type === "aborted" && String(error.message).startsWith("Tool execution interrupted") }
+  const cutOff = new Set(messages.flatMap(partsOf).filter(isCutOff).map((part) => part.id))
+  if (!cutOff.size) return
+  const installs = new Set(messages.flatMap(partsOf).filter((part) => part.type === "tool-call" && cutOff.has(part.id) && installsSoftware(String(part.input?.command ?? ""))).map((part) => part.id))
+  for (const [index, message] of messages.entries()) {
+    const parts = partsOf(message)
+    if (!parts.some((part) => isCutOff(part) && installs.has(part.id))) continue
+    const content = parts.map((part) => {
+      const error = errorOf(part)
+      if (!isCutOff(part) || !installs.has(part.id)) return part
+      return { ...part, result: { ...part.result, value: { ...part.result!.value, error: { ...error, message: `${String(error!.message)}\n\n${INSTALL_CUT_OFF_NOTE}` } } } }
+    })
+    const { constructor } = message as RequestMessage
+    messages[index] = new constructor({ ...(message as object), content })
   }
 }
 
@@ -342,8 +387,8 @@ export function groundRefusal(error: unknown, facts: ToolFacts | undefined): unk
  * sentence (or, after an approval, the retry one) wins; otherwise the nothing-produced sentence. Never both. Returns the
  * sentence it appended — a registered static text the masking fallback keeps after its placeholder.
  */
-export function attachFailureGrounding(event: GroundingEvent, approved: boolean, facts: ToolFacts | undefined): string | undefined {
-  const written = attachWriteDenied(event, approved)
+export function attachFailureGrounding(event: GroundingEvent, decided: WriteDecision | undefined, facts: ToolFacts | undefined): string | undefined {
+  const written = attachWriteDenied(event, decided)
   if (written || !facts || !producedNothing(event, facts)) return written
   if (event.status === "error" && isUnansweredAsk(event.error)) return undefined
   if (event.status === "error") appendErrorNote(event, NOTHING_PRODUCED_NOTE)

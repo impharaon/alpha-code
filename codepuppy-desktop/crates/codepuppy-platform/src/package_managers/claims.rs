@@ -350,6 +350,11 @@ impl ProcessIdentity {
         Some(Self { pid, start: started(pid)? })
     }
 
+    /// Its number, as long as it runs.
+    pub fn running(&self) -> Option<u32> {
+        u32::try_from(self.pid).ok().filter(|_| started(self.pid) == Some(self.start))
+    }
+
     /// Whether the process that knocked descends from this one, and is still the program that did.
     pub fn is_above(&self, peer: &Peer) -> bool {
         if image_of(peer.pid) != Some(peer.version) {

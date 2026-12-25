@@ -10,19 +10,9 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_permissions::free_writes::{FreeWrite, OpenPlace};
+use codepuppy_permissions::write_locations::FoundPlace;
 
 use super::looks::{Look, Looks};
-
-/// A place of the list as it is now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FoundPlace {
-    /// As the list names it.
-    pub listed: OpenPlace,
-    /// Where it really is.
-    pub real: OpenPlace,
-    /// What is not there yet and has to be made for it, by real paths.
-    pub missing: Vec<String>,
-}
 
 /// A look for places that has begun.
 #[derive(Clone)]

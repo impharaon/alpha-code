@@ -66,7 +66,7 @@ use codepuppy_models::{
 use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
 use codepuppy_permissions::partitions::account_partition;
-use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
+use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
@@ -74,8 +74,8 @@ use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
 use codepuppy_platform::{
     CurlFileFetcher, FenceTarget, FileFetchPort, HomebrewInstallation, HostTarget, LoginShell, PackageManagerSetup,
-    RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, own_folder, packaged_resources,
-    prepare_channel_root, user_home, user_proxy,
+    RootOwnership, SystemClock, compile_seatbelt_profile, host_target, make_directory, own_executable, own_folder,
+    packaged_resources, prepare_channel_root, user_home, user_proxy,
 };
 use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
@@ -103,7 +103,7 @@ use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
     EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
-use super::free_places::{HOMEBREW, agree, agreed, places_for, tool_variables};
+use super::free_places::{self, HOMEBREW, places_for, program_folders, tool_variables};
 use super::launches::{AskingLaunch, Launches, Proxied};
 use super::local::{data_root_fence_of, protected_in};
 use super::local_reach::LocalReach;
@@ -1281,37 +1281,36 @@ impl LiveFence {
     }
 
     /// The same with `places` open too, for one command. What is protected stays closed in them.
-    pub fn profile_with(&self, places: &[OpenPlace]) -> Option<String> {
+    fn profile_with(&self, places: &[OpenPlace]) -> Option<String> {
         let opened = lock(&self.opened).directories.clone();
         self.inputs.compile_with(&opened, places).map(|(profile, _)| profile)
     }
 
     /// The places an installation that writes `writes` needs, `None` when one of them never opens.
     pub fn places_for(&self, writes: &[OpenPlace]) -> Option<Vec<OpenPlace>> {
-        let Prepared { home, data, data_root, .. } = &self.inputs.prepared;
-        let listed = protected_in(&self.inputs.layout, data_root, Some(home), Some(data))?;
-        places_for(writes, &listed, home)
+        places_for(writes, &self.listed()?, &self.inputs.prepared.home)
     }
 
-    /// Whether the user agreed to an installation that writes `places`: its card named them, or that of an earlier
-    /// one, which they allowed for good.
-    pub fn is_agreed(&self, places: &[OpenPlace], named: &[OpenPlace]) -> bool {
-        if places.iter().all(|place| named.contains(place)) {
-            agree(&self.inputs.layout, places);
-            return true;
-        }
-        let agreed = self.agreed();
-        places.iter().all(|place| agreed.contains(place))
+    /// What is protected now.
+    fn listed(&self) -> Option<ProtectedRoots> {
+        let Prepared { home, data, data_root, .. } = &self.inputs.prepared;
+        protected_in(&self.inputs.layout, data_root, Some(home), Some(data))
+    }
+
+    /// The profile of one command that `places` open for. `None` when they do not.
+    pub fn opened_for(&self, places: &[OpenPlace]) -> Option<String> {
+        if free_places::open(&self.inputs.layout, places) { self.profile_with(places) } else { None }
     }
 
     /// The places that were ever open to an installation.
-    pub fn agreed(&self) -> Vec<OpenPlace> {
-        agreed(&self.inputs.layout)
+    pub fn were_open(&self) -> Vec<OpenPlace> {
+        free_places::were_open(&self.inputs.layout)
     }
 
     /// Opens every one of `wanted` by one revision, which `revise` hands to the engine and hears back
     /// about; `in_force` is the fence the engine works under. One that may not be opened keeps the others
-    /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open.
+    /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open. A folder that is not
+    /// there is made first: nobody in the fence may make what lies on the way to it.
     fn open(
         &self,
         wanted: &[CanonicalDirectory],
@@ -1319,6 +1318,12 @@ impl LiveFence {
         revise: impl FnOnce(FenceRevision) -> RevisionDelivery,
     ) -> DirectoryOpened {
         let mut opened = lock(&self.opened);
+        let is_made = |directory: &CanonicalDirectory, listed: &ProtectedRoots| {
+            listed.is_right_in_home(directory.as_str()) || make_directory(directory)
+        };
+        if !self.listed().is_some_and(|listed| wanted.iter().all(|directory| is_made(directory, &listed))) {
+            return DirectoryOpened::Refused;
+        }
         let mut directories = opened.directories.clone();
         for directory in wanted {
             if !directories.contains(directory) {
@@ -1963,7 +1968,8 @@ impl ManagedEngineActivator {
         let provider_keys = told_apart(&models);
         // Without a fence every tool writes where it always did.
         let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
-        let tools = PackageManagerEnvironment::new(tools.into_iter().collect()).map_err(|_| refused())?;
+        let tools = tools.into_iter().chain(program_folders(&self.layout)).collect();
+        let tools = PackageManagerEnvironment::new(tools).map_err(|_| refused())?;
         let mut bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
         let services = install.services();
         let services =
@@ -2054,7 +2060,9 @@ impl ManagedEngineActivator {
                 addons: Arc::new(move || launches.addon_runners()),
             });
             let extensions = ExtensionRuntimeSnapshotStore::new(&self.layout, Arc::new(PlatformWriteHardening));
-            known.packages = opened.ok().map(|opened| PackageCommands::new(opened, extensions, Arc::clone(fence)));
+            let whose = (self.layout.clone(), known.policy_account.clone());
+            known.packages =
+                opened.ok().map(|opened| PackageCommands::new(opened, extensions, Arc::clone(fence), whose));
         }
         Ok(Plan { spec, known, fence })
     }
@@ -2173,6 +2181,12 @@ impl EngineLivePort for LiveConnection {
 
     fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
         self.known.packages.as_ref().map(|packages| packages.destinations(asked, cwd)).unwrap_or_default()
+    }
+
+    fn allowed_for_good(&self, installs: &[Destination]) {
+        if let Some(packages) = &self.known.packages {
+            packages.allowed_for_good(installs);
+        }
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {
@@ -2766,8 +2780,9 @@ pub(crate) mod tests {
         }
 
         // One that may not be opened keeps the others closed, wherever it stands; nothing is sent.
-        let gone = CanonicalDirectory::new(format!("{}/gone", parent.as_str())).unwrap();
-        for wanted in [[&three, &fence.inputs.prepared.data_root], [&gone, &three]] {
+        sh("touch \"$1/file\"", Path::new(parent.as_str()));
+        let never = CanonicalDirectory::new(format!("{}/file/never", parent.as_str())).unwrap();
+        for wanted in [[&three, &fence.inputs.prepared.data_root], [&never, &three]] {
             assert_eq!(open(&wanted, RevisionDelivery::Applied), DirectoryOpened::Refused, "{wanted:?}");
         }
         assert!(!writes(&three));

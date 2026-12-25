@@ -80,11 +80,11 @@ pub use launch::{
 };
 pub use packages::{
     ConnectorDeclaration, DynamicResources, HubInstallRef, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-    PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason, PackageManagerControl,
-    PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand,
-    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, SkillConsentResult, SkillFile, SkillFrontmatter,
-    SkillMismatch, SkillObservation, SkillResources, VideoAction, VideoClip, VideoCloudRequest, VideoSensitivity,
-    VideoUnderstandReply, VideoUnderstandRequest, WireBytes,
+    PackageFoldersQuestion, PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason,
+    PackageManagerControl, PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction,
+    SkillConsentCommand, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, SkillConsentResult, SkillFile,
+    SkillFrontmatter, SkillMismatch, SkillObservation, SkillResources, VideoAction, VideoClip, VideoCloudRequest,
+    VideoSensitivity, VideoUnderstandReply, VideoUnderstandRequest, WireBytes,
 };
 
 use connectors::{
@@ -1195,6 +1195,8 @@ pub enum WriteScopeOutcome {
     Writable,
     NeedsApproval,
     Ineligible,
+    /// The system does not let this user write there, so nothing they allow opens it.
+    NoRight,
     Protected,
     NoFence,
 }

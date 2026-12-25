@@ -247,6 +247,8 @@ pub struct PackageView {
     pub connector: Option<ConnectorFacts>,
     /// How the package's connector is reached, as its definition says.
     pub transport: Option<ConnectorTransport>,
+    /// The engine that runs could not load it as it is now.
+    pub failed_to_load: bool,
     /// Whether the supervisor holds the package's host code in quarantine.
     pub quarantined: bool,
     /// Whether the project of a project-scoped package has not answered the trust prompt yet.
@@ -307,6 +309,8 @@ pub struct ExtensionsView {
     pub turned: Vec<ConnectorTurn>,
     /// What the user changed about the abilities the engine brings itself.
     pub builtin: BuiltinPolicy,
+    /// The engine that runs could not load what changed last, and works by what was there before.
+    pub is_not_loaded: bool,
     /// The ledger cannot be read: the packages are those read last, or none.
     pub is_unreadable: bool,
 }
@@ -1227,6 +1231,8 @@ pub struct ExtensionsHost {
     /// The packages an engine that runs works by an earlier content of, by the number of the change that
     /// [asked it](ConnectorLauncher::load_packages) to load them again.
     unloaded: HashMap<PackageKey, u64>,
+    /// The last change an engine that runs could not load.
+    not_loaded: Option<u64>,
     /// Those that changed so in the ledger and are not published yet; `None` when nothing did.
     to_load: Option<ToLoad>,
     connectors: BTreeMap<PackageId, ConnectorFacts>,
@@ -1545,6 +1551,7 @@ impl ExtensionsHost {
             looks: 0,
             last_seen: now,
             unloaded: HashMap::new(),
+            not_loaded: None,
             to_load: None,
             connectors: BTreeMap::new(),
             reported: BTreeMap::new(),
@@ -1658,7 +1665,10 @@ impl ExtensionsHost {
         let builtin = self.committed.builtin.engine_config();
         match self.services.launcher.as_ref().and_then(|launcher| launcher.load_packages(builtin, is_code)) {
             Some(change) => self.unloaded.extend(packages.into_iter().map(|package| (package, change))),
-            None => self.unloaded.clear(),
+            None => {
+                self.unloaded.clear();
+                self.not_loaded = None;
+            }
         }
     }
 
@@ -1977,6 +1987,7 @@ impl ExtensionsHost {
             transport: self
                 .runtime_package(&package.key)
                 .and_then(|package| connectors_of(package).first().map(|connector| transport_of(&connector.endpoint))),
+            failed_to_load: self.failed_to_load(&package.key),
             quarantined: matches!(self.supervisor.quarantine_state(&package.key.id), QuarantineState::Tripped { .. }),
             awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
             needs_key: self.needs_key(&package.key),
@@ -2008,6 +2019,7 @@ impl ExtensionsHost {
             skills: self.asked_skills.clone(),
             turned: self.turned.clone(),
             builtin: self.committed.builtin.clone(),
+            is_not_loaded: self.not_loaded.is_some(),
             is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
         }
     }
@@ -2275,7 +2287,20 @@ impl ExtensionsHost {
     pub fn engine_loaded(&mut self, change: u64) -> bool {
         let waited = self.unloaded.len();
         self.unloaded.retain(|_, wanted| *wanted > change);
-        self.unloaded.len() < waited
+        let failed = self.not_loaded.take_if(|failed| *failed <= change);
+        self.unloaded.len() < waited || failed.is_some()
+    }
+
+    /// An engine that runs could not load the packages as they were with `change`. Returns whether that is news.
+    pub fn engine_failed(&mut self, change: u64) -> bool {
+        let news = self.not_loaded < Some(change);
+        self.not_loaded = self.not_loaded.max(Some(change));
+        news
+    }
+
+    /// Whether what waits for `package` is an engine that could not load it.
+    fn failed_to_load(&self, package: &PackageKey) -> bool {
+        self.unloaded.get(package).is_some_and(|wanted| Some(*wanted) <= self.not_loaded)
     }
 
     /// What the user changed about the abilities the engine brings itself.
@@ -3237,7 +3262,9 @@ impl ExtensionsHost {
                 ),
                 PackageRuntimeState::Active => (HubStateWord::Available, None),
                 PackageRuntimeState::PendingReload => {
-                    (HubStateWord::ReloadPending, reason(HubReasonCode::ReloadWaiting, None))
+                    let why =
+                        if row.failed_to_load { HubReasonCode::ReloadFailed } else { HubReasonCode::ReloadWaiting };
+                    (HubStateWord::ReloadPending, reason(why, None))
                 }
                 PackageRuntimeState::NeedsAuth => {
                     (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("needs authorization")))

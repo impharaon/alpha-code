@@ -1670,7 +1670,8 @@ mod tests {
     use codepuppy_engine::sidecar_wire::{
         HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
         HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ProjectConfigViewRequest, SkillConsentRequest,
+        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ProjectConfigViewRequest, ReloadOutcome,
+        SkillConsentRequest,
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
@@ -1709,6 +1710,7 @@ mod tests {
         CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
     };
     use crate::bindings::status::WINDOW_ERROR_KEY;
+    use crate::composition::managed_engine::tests::ReportingEngine;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -2079,8 +2081,8 @@ mod tests {
         keeps: std::sync::atomic::AtomicBool,
         /// The folders where the user has a connector of their own under every name.
         own: Mutex<Vec<CanonicalDirectory>>,
-        /// An engine runs that has loaded the packages.
-        has_loaded: std::sync::atomic::AtomicBool,
+        /// The engine that runs and has loaded the packages.
+        engine: Mutex<Option<ReportingEngine>>,
         /// What it was asked to load them again with.
         loads: Mutex<Vec<Value>>,
         /// How often that was for other code of a package.
@@ -2126,12 +2128,11 @@ mod tests {
         }
 
         fn load_packages(&self, builtin: serde_json::Map<String, Value>, is_new: bool) -> Option<u64> {
-            let mut loads = self.loads.lock().unwrap();
-            self.has_loaded.load(Ordering::SeqCst).then(|| {
-                self.code_changes.fetch_add(usize::from(is_new), Ordering::SeqCst);
-                loads.push(Value::Object(builtin));
-                loads.len() as u64
-            })
+            let engine = self.engine.lock().unwrap();
+            let engine = engine.as_ref()?;
+            self.code_changes.fetch_add(usize::from(is_new), Ordering::SeqCst);
+            self.loads.lock().unwrap().push(Value::Object(builtin));
+            Some(engine.is_asked(is_new))
         }
 
         fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
@@ -2215,6 +2216,27 @@ mod tests {
             rt.state.host().connect_customization(services).unwrap();
             settle(&mut rt);
             rt
+        }
+
+        /// An engine runs from now on that has loaded what `rt` has installed.
+        fn runs_engine(&self, rt: &Runtime<WindowShell>) {
+            let engine = ReportingEngine::new(&self.root.with_extension("engine"), host(rt).sidecar_answers());
+            *self.launcher.engine.lock().unwrap() = Some(engine);
+        }
+
+        /// Its extension reports how it took up `change`, which `then` is seen to follow from.
+        fn reports(
+            &self,
+            rt: &mut Runtime<WindowShell>,
+            (change, outcome): (u64, ReloadOutcome),
+            then: impl Fn(&Runtime<WindowShell>) -> bool,
+        ) {
+            self.launcher.engine.lock().unwrap().as_ref().unwrap().reports(change, outcome);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !then(rt) {
+                assert!(std::time::Instant::now() < deadline, "{change} {outcome:?}");
+                settle(rt);
+            }
         }
 
         /// The ledger opened beside the app, as another reader or a process that dies would.
@@ -3985,10 +4007,11 @@ mod tests {
     fn another_content_of_a_skill_counts_once_every_engine_that_runs_has_loaded_it() {
         let desk = Desk::new("load-again");
         let mut rt = desk.start();
-        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        desk.runs_engine(&rt);
         let asked = || desk.launcher.loads.lock().unwrap().clone();
-        let loaded = |rt: &Runtime<WindowShell>, change| {
-            host(rt).core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(change));
+        let is = |key: &PackageKey, wanted| {
+            let key = key.clone();
+            move |rt: &Runtime<WindowShell>| state(rt, &key) == Some(wanted)
         };
         let path = desk.root.join("other-tool/skills/notes/SKILL.md");
         let imports = |rt: &mut Runtime<WindowShell>, says: &str| {
@@ -4010,15 +4033,12 @@ mod tests {
         let edit = BuiltinEdit::Hide { agent: String::from("plan"), is_hidden: true };
         host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(&edit, clock.now_utc())).unwrap();
         assert_eq!(asked()[1..], [json!({ "agents": { "plan": { "hidden": true } } })]);
-        loaded(&rt, 0);
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload), "of an earlier change");
-        loaded(&rt, 1);
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active));
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), is(key, PackageRuntimeState::Active));
 
         // Without an engine there is nothing to wait for: the next one reads what is there.
         imports(&mut rt, "Write it down three times.");
         assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload));
-        desk.launcher.has_loaded.store(false, Ordering::SeqCst);
+        desk.launcher.engine.lock().unwrap().take().unwrap().ends();
         imports(&mut rt, "Never mind.");
         assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Active), 3));
         drop(rt);
@@ -4027,13 +4047,58 @@ mod tests {
         assert_eq!(Value::Object(builtin), json!({ "agents": { "plan": { "hidden": true } } }), "it is kept");
     }
 
+    /// An engine that could not load what changed goes on with what it had. That is said on every page there is
+    /// something of it, until an engine has it.
+    #[test]
+    fn what_an_engine_could_not_load_is_said_until_one_has_it() {
+        let desk = Desk::new("not-loaded");
+        let mut rt = desk.start();
+        let path = desk.root.join("other-tool/skills/notes/SKILL.md");
+        let imports = |rt: &mut Runtime<WindowShell>, says: &str| {
+            press(rt, "app/customize-skills");
+            import_file(rt, &path, format!("---\nname: notes\ndescription: Takes notes\n---\n\n{says}\n").as_bytes());
+            press(rt, "customization/consent:allow");
+            assert_eq!(error(rt), None);
+        };
+        imports(&mut rt, "Write it down.");
+        desk.runs_engine(&rt);
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+        let beside = format!("customization/installed/all/{}:status", key.id.as_str());
+        let word = |rt: &Runtime<WindowShell>| page(rt).component::<StatusMark>(&beside)?.label.as_ref().map(told);
+        let notice = |rt: &Runtime<WindowShell>| page(rt).find("customization/not-loaded").is_some();
+
+        imports(&mut rt, "Write it down twice.");
+        press(&mut rt, "app/customize-packages");
+        assert_eq!((word(&rt), notice(&rt)), (says(Message::CustomizationWordApplies), false));
+        desk.reports(&mut rt, (1, ReloadOutcome::Failed), notice);
+        assert_eq!(word(&rt), says(Message::CustomizationWordNotLoaded));
+        press(&mut rt, "app/customize-agents");
+        assert!(notice(&rt), "what counts for the engine is not only of one page");
+
+        // Its next try, or that of the engine in its place.
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), |rt| !notice(rt));
+        press(&mut rt, "app/customize-packages");
+        assert_eq!(word(&rt), None);
+
+        // The same of what is no package.
+        let edit = BuiltinEdit::Hide { agent: String::from("plan"), is_hidden: true };
+        host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(&edit, clock.now_utc())).unwrap();
+        desk.reports(&mut rt, (2, ReloadOutcome::Failed), notice);
+        desk.launcher.engine.lock().unwrap().as_ref().unwrap().ends();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while notice(&rt) {
+            assert!(std::time::Instant::now() < deadline, "the one that starts next has it");
+            settle(&mut rt);
+        }
+    }
+
     /// An engine takes the code of a package as it starts. Whatever changes which code that is has another take the
     /// place of the one that runs, and nothing else does (`hostCodeDefinitions` of the released client).
     #[test]
     fn other_code_of_a_package_counts_once_an_engine_was_started_with_it() {
         let desk = Desk::new("code-again");
         let mut rt = desk.start();
-        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        desk.runs_engine(&rt);
         press(&mut rt, "app/customize-packages");
         let id = superpowers().definition["id"].as_str().unwrap().to_owned();
         let key = PackageKey { id: PackageId::new(id).unwrap(), scope: InstallScope::Global };
@@ -4051,8 +4116,17 @@ mod tests {
             core.extensions_inline(|host, clock| host.set_component_enabled(&key, entry, is_on, clock.now_utc()))
                 .unwrap();
         };
-        host(&rt).core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(1));
-        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::Active));
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), |_| true);
+        settle(&mut rt);
+        assert_eq!(
+            state(&rt, &key),
+            Some(PackageRuntimeState::PendingReload),
+            "the engine is still the one without it"
+        );
+        desk.launcher.engine.lock().unwrap().take().unwrap().ends();
+        desk.runs_engine(&rt);
+        let is_active = |rt: &Runtime<WindowShell>| state(rt, &key) == Some(PackageRuntimeState::Active);
+        desk.reports(&mut rt, (0, ReloadOutcome::Waiting), is_active);
         switch(&rt, part("skill:skills/using-superpowers/SKILL.md"), false);
         assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::Active), (1, 1)));
 
@@ -4111,7 +4185,7 @@ mod tests {
     fn the_abilities_of_the_engine_are_changed_on_the_page_and_stay_so() {
         let desk = Desk::new("builtin");
         let mut rt = desk.start();
-        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        desk.runs_engine(&rt);
         let review = "customization/builtin/command:review:menu";
         let text = |rt: &Runtime<WindowShell>| page(rt).component::<TextArea>(BUILTIN_TEXT_KEY).unwrap().value.clone();
         let says = |rt: &Runtime<WindowShell>, name: &str| {

@@ -32,7 +32,15 @@ pub fn name_of(package: &LedgerPackage, language: &str) -> String {
     named.filter(|name| !name.is_empty()).unwrap_or(bare).to_owned()
 }
 
-pub(super) const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
+/// How `package` stands.
+pub(super) const fn status_of(package: &PackageView) -> RuntimeStatus {
+    match package.state {
+        PackageRuntimeState::PendingReload if package.failed_to_load => RuntimeStatus::NotLoaded,
+        state => status(state, package.awaits_project_trust),
+    }
+}
+
+const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
     match state {
         PackageRuntimeState::Active => RuntimeStatus::Enabled,
         PackageRuntimeState::Disabled => RuntimeStatus::Disabled,
@@ -173,7 +181,7 @@ fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&
 }
 
 fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow) -> InstalledPackage {
-    let PackageView { package, state, connector, transport, awaits_project_trust, .. } = row;
+    let PackageView { package, connector, transport, .. } = row;
     let language = language(known.locale);
     let description = package.texts.as_ref().map(|texts| texts.text(language).description.as_str());
     let is_on = |id: &str| package.components.iter().any(|part| part.entry_id == id && part.enabled);
@@ -184,7 +192,7 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
     InstalledPackage {
         item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
         about,
-        status: status(*state, *awaits_project_trust),
+        status: status_of(row),
         needs_key: row.needs_key,
         has_options: !row.options.is_empty(),
         update: row.update.clone(),
@@ -355,6 +363,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         import_path: window.import_input().to_owned(),
         options,
         project_trust: project.filter(awaits_trust).cloned(),
+        is_not_loaded: view.is_not_loaded,
         notice,
         consent,
         requested,

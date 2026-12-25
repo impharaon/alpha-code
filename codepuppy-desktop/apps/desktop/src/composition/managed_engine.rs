@@ -395,6 +395,8 @@ struct KnownEngine {
     loaded: AtomicU64,
     /// It had nothing to do when it was asked to take up a change that only another engine does.
     waits_for_another: AtomicBool,
+    /// It could not load its configuration again the last time it was to.
+    failed_to_load: AtomicBool,
     gone: AtomicBool,
 }
 
@@ -812,6 +814,15 @@ impl EngineDesk {
         }
     }
 
+    /// Notes that the packages changed: the number of that, and the engines it is a change for.
+    fn note_change(&self, is_new: bool) -> (u64, Vec<Arc<KnownEngine>>) {
+        let change = self.changes.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if is_new {
+            lock(&self.code_changes).insert(change);
+        }
+        (change, lock(&self.engines).values().cloned().collect())
+    }
+
     /// The first change `engine` did not take and never will.
     fn missed_by(&self, engine: &KnownEngine) -> Option<u64> {
         let next = engine.loaded.load(Ordering::SeqCst).saturating_add(1);
@@ -824,7 +835,17 @@ impl EngineDesk {
         let missed = self.missed_by(engine).filter(|missed| *missed <= change);
         engine.loaded.fetch_max(missed.map_or(change, |missed| missed.saturating_sub(1)), Ordering::SeqCst);
         engine.waits_for_another.fetch_or(missed.is_some(), Ordering::SeqCst);
+        engine.failed_to_load.store(false, Ordering::SeqCst);
         self.tell_loaded();
+    }
+
+    /// `engine` could not load its configuration again for `change`. It may try a few times more by itself; the
+    /// next message has another engine in its place at the latest.
+    fn not_loaded(&self, engine: &KnownEngine, change: u64) {
+        engine.failed_to_load.store(true, Ordering::SeqCst);
+        if let Some(admitted) = self.admitted() {
+            aside(admitted, move |(answers, admitted)| answers.packages_not_loaded(&admitted, change)).ok();
+        }
     }
 
     /// Tells the host which change of the packages every engine works by. One that starts later reads them as
@@ -868,13 +889,12 @@ impl SidecarHost for EngineDesk {
                 (SidecarInbound::FolderReady(ready), Some(engine)) => {
                     lock(&engine.opened).push_back(ready.directory);
                 }
-                (SidecarInbound::Reloaded(report), Some(engine)) => {
-                    if let (EngineReload::Packages { change }, ReloadOutcome::Reloaded) =
-                        (report.request, report.outcome)
-                    {
-                        self.loaded(&engine, change);
+                (SidecarInbound::Reloaded(report), Some(engine)) => match (report.request, report.outcome) {
+                    (EngineReload::Packages { change }, ReloadOutcome::Reloaded) => self.loaded(&engine, change),
+                    (EngineReload::Packages { change }, ReloadOutcome::Failed) => self.not_loaded(&engine, change),
+                    (EngineReload::Packages { .. }, ReloadOutcome::Waiting) | (EngineReload::Credentials { .. }, _) => {
                     }
-                }
+                },
                 _ => {}
             }
             return;
@@ -1544,6 +1564,7 @@ impl ManagedEngineActivator {
             recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
             waits_for_another: AtomicBool::new(false),
+            failed_to_load: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         };
         let spec = ManagedEngineSpec {
@@ -1907,11 +1928,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn load_packages(&self, builtin: Map<String, Value>, is_new: bool) -> Option<u64> {
-        let change = self.desk.changes.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        if is_new {
-            lock(&self.desk.code_changes).insert(change);
-        }
-        let engines: Vec<_> = lock(&self.desk.engines).values().cloned().collect();
+        let (change, engines) = self.desk.note_change(is_new);
         if engines.is_empty() {
             return None;
         }
@@ -1922,7 +1939,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn has_earlier_code(&self, instance: EngineInstanceId) -> bool {
-        lock(&self.running).get(&instance).is_some_and(|engine| self.desk.missed_by(&engine.known).is_some())
+        lock(&self.running).get(&instance).is_some_and(|Running { known, .. }| {
+            self.desk.missed_by(known).is_some() || known.failed_to_load.load(Ordering::SeqCst)
+        })
     }
 
     fn waits_for_another(&self, instance: EngineInstanceId) -> bool {
@@ -1941,12 +1960,87 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
+    use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome, ReloadReport};
 
     use super::super::terminals::tests::sh;
     use super::*;
+
+    /// What answers the engines of a data root of its own at `root`, before the host took over.
+    fn desk(root: &Path) -> EngineDesk {
+        EngineDesk {
+            ownership: codepuppy_platform::claim_root(root).unwrap().unwrap(),
+            watcher: Mutex::default(),
+            answers: OnceLock::new(),
+            credentials: Arc::new(CredentialSources {
+                secrets: PathBuf::new(),
+                account: OnceLock::new(),
+                connectors: OnceLock::new(),
+            }),
+            diagnostics: OnceLock::new(),
+            engines: Mutex::default(),
+            changes: AtomicU64::default(),
+            code_changes: Mutex::default(),
+        }
+    }
+
+    /// An engine that starts.
+    fn engine(generation: EngineGeneration) -> KnownEngine {
+        KnownEngine {
+            generation,
+            account_epoch: AccountEpoch::new(0),
+            policy_account: AccountPartition::Anonymous,
+            taken_back: 0,
+            pinned: PinnedFiles::new(PathBuf::new(), PathBuf::new()),
+            tool_policy: PathBuf::new(),
+            fence: Mutex::default(),
+            sessions: Mutex::default(),
+            opened: Mutex::default(),
+            endpoint: None,
+            provider_keys: Sha256Digest::from_bytes([0; 32]),
+            handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
+            packages: None,
+            running: OnceLock::new(),
+            recovering: AtomicBool::new(false),
+            loaded: AtomicU64::default(),
+            waits_for_another: AtomicBool::new(false),
+            failed_to_load: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+        }
+    }
+
+    /// An engine that runs for the host of `answers`, whose extension says what the test does.
+    pub(crate) struct ReportingEngine(EngineDesk);
+
+    impl ReportingEngine {
+        const GENERATION: EngineGeneration = EngineGeneration::new(1);
+
+        pub(crate) fn new(root: &Path, answers: SidecarAnswers) -> Self {
+            let root = prepare_engine_directory(root).unwrap();
+            let desk = desk(Path::new(root.as_str()));
+            desk.answers.set(answers).ok();
+            lock(&desk.engines).insert(Self::GENERATION, Arc::new(engine(Self::GENERATION)));
+            Self(desk)
+        }
+
+        /// The packages changed; it is asked to load them again.
+        pub(crate) fn is_asked(&self, is_new: bool) -> u64 {
+            self.0.note_change(is_new).0
+        }
+
+        pub(crate) fn reports(&self, change: u64, outcome: ReloadOutcome) {
+            let report = ReloadReport { request: EngineReload::Packages { change }, outcome };
+            let message = SidecarInbound::Reloaded(report);
+            self.0.receive(SidecarCall { generation: Self::GENERATION, message, reply: None });
+        }
+
+        /// It ended, and none has taken its place.
+        pub(crate) fn ends(&self) {
+            self.0.forget(Self::GENERATION);
+            self.0.tell_loaded();
+        }
+    }
 
     /// The folder `name` of `root`, made and by its real path.
     fn folder(root: &Path, name: &str) -> CanonicalDirectory {
@@ -2041,42 +2135,9 @@ mod tests {
     #[test]
     fn what_an_engine_measured_counts_only_while_the_host_knows_that_engine() {
         let root = folder(&own_executable().unwrap().with_extension("measured-steps"), "data");
-        let desk = EngineDesk {
-            ownership: codepuppy_platform::claim_root(Path::new(root.as_str())).unwrap().unwrap(),
-            watcher: Mutex::default(),
-            answers: OnceLock::new(),
-            credentials: Arc::new(CredentialSources {
-                secrets: PathBuf::new(),
-                account: OnceLock::new(),
-                connectors: OnceLock::new(),
-            }),
-            diagnostics: OnceLock::new(),
-            engines: Mutex::default(),
-            changes: AtomicU64::default(),
-            code_changes: Mutex::default(),
-        };
+        let desk = desk(Path::new(root.as_str()));
         let [known, other] = [1, 2].map(EngineGeneration::new);
-        let engine = KnownEngine {
-            generation: known,
-            account_epoch: AccountEpoch::new(0),
-            policy_account: AccountPartition::Anonymous,
-            taken_back: 0,
-            pinned: PinnedFiles::new(PathBuf::new(), PathBuf::new()),
-            tool_policy: PathBuf::new(),
-            fence: Mutex::default(),
-            sessions: Mutex::default(),
-            opened: Mutex::default(),
-            endpoint: None,
-            provider_keys: Sha256Digest::from_bytes([0; 32]),
-            handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
-            packages: None,
-            running: OnceLock::new(),
-            recovering: AtomicBool::new(false),
-            loaded: AtomicU64::default(),
-            waits_for_another: AtomicBool::new(false),
-            gone: AtomicBool::new(false),
-        };
-        lock(&desk.engines).insert(known, Arc::new(engine));
+        lock(&desk.engines).insert(known, Arc::new(engine(known)));
         let step = PermissionStep {
             request_id: 1,
             step_id: "msg_one".to_owned(),

@@ -111,6 +111,8 @@ pub enum RuntimeStatus {
     Disabled,
     /// Committed, waiting for the engine to load it.
     PendingReload,
+    /// Committed, and the engine could not load it.
+    NotLoaded,
     NeedsAuth,
     /// The package asks to run something the user has not agreed to yet (ADR-040#host-code).
     NeedsConsent,
@@ -127,6 +129,7 @@ impl RuntimeStatus {
             Self::Enabled => (Message::CustomizationStatusEnabled, Status::Success),
             Self::Disabled => (Message::CustomizationWordOff, Status::Idle),
             Self::PendingReload => (Message::CustomizationWordApplies, Status::Running),
+            Self::NotLoaded => (Message::CustomizationWordNotLoaded, Status::Warning),
             Self::NeedsAuth if needs_key => (Message::CustomizationWordKey, Status::Warning),
             Self::NeedsAuth => (Message::CustomizationWordSignIn, Status::Warning),
             Self::NeedsConsent | Self::NeedsProjectTrust => (Message::CustomizationWordConfirm, Status::Warning),
@@ -475,6 +478,8 @@ pub struct ViewProps {
     pub options: Vec<OptionRow>,
     /// The open project whose own extensions wait for the user's trust.
     pub project_trust: Option<ProjectId>,
+    /// The engine could not load what changed last, and works by what was there before.
+    pub is_not_loaded: bool,
     pub notice: Option<NoticeView>,
     /// The install this window was asked to agree to.
     pub consent: Option<ConsentPrompt>,

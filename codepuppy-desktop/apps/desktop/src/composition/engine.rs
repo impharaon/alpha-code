@@ -278,7 +278,8 @@ pub trait EngineActivatorPort: Send + Sync {
     fn load_packages(&self, _builtin: serde_json::Map<String, serde_json::Value>, _is_new: bool) -> Option<u64> {
         None
     }
-    /// Whether the engine was started with other code of the packages than counts now.
+    /// Whether the engine was started with other code of the packages than counts now, or could not load what
+    /// else changed about them.
     fn has_earlier_code(&self, _instance: EngineInstanceId) -> bool {
         false
     }

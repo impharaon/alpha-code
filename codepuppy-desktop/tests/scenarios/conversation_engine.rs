@@ -432,6 +432,7 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
         press(&mut run.rt, "app/customize-skills");
         import_from(&mut run.rt, file.to_str().unwrap());
         press(&mut run.rt, "customization/consent:allow");
+        press(&mut run.rt, "app/customize-packages");
         let status = |rt: &Runtime<WindowShell>| {
             let [(key, _)] = &cards(rt, "customization/installed/all/")[..] else {
                 return Some(String::from("absent"));

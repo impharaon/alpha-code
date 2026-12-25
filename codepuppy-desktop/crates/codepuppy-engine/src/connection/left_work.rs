@@ -9,14 +9,13 @@
 use std::sync::Mutex;
 
 use codepuppy_contracts::entities::SessionId;
-use codepuppy_contracts::session::PromptDelivery;
 use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
 use super::history::{EngineReadError, TURN_PAGE, open_turn, read_active, read_inbox, read_list, read_messages};
 use crate::client::EngineRequest;
 use crate::client::wire::lock;
-use crate::session_shapes::{delivery_name, text};
+use crate::session_shapes::text;
 
 /// What tells the model about something that was left: the engine has a note once, however often it is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,25 +114,35 @@ impl EngineConnectionHandle {
             .any(|work| work.is_awaited && work.session == session.as_str() && !is_told(&work.note))
     }
 
-    /// Tells `session`, which `info` describes, what became of the calls and the work an engine left there: the notes
-    /// wait for the next message. `true` when that one has to steer to go to the model in one go with them. Another one
-    /// of the user that waits already goes first, and is steered instead.
-    pub(crate) fn tell_of_left_work(&self, session: &SessionId, info: &Value) -> Result<bool, EngineReadError> {
+    /// What `session`, which `info` describes, was not told yet of the calls and the work an engine left there. Nothing
+    /// while something runs there: that was told as it began.
+    fn untold(&self, session: &SessionId, info: &Value) -> Result<Vec<Note>, EngineReadError> {
         let left = lock(&self.inner.left.0);
         let due = left.iter().filter(|work| work.session == session.as_str() && !work.is_told);
         let mut notes: Vec<Note> = due.map(|work| work.note.clone()).collect();
         drop(left);
         let is_open = open_turn(info).is_some();
-        // What runs was told as it began.
         if (notes.is_empty() && !is_open) || read_active(self, session)? {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         if is_open {
             let (messages, _) = read_messages(self, session, TURN_PAGE, None)?;
             notes.extend(messages.iter().filter_map(Note::on_calls));
         }
+        Ok(notes)
+    }
+
+    /// Tells `session`, which `info` describes, what became of the calls and the work an engine left there: the notes
+    /// wait for the next message, which has to steer to go to the model in one go with them. What waits there now, them
+    /// included; `None` when there is nothing to tell.
+    pub(crate) fn tell_of_left_work(
+        &self,
+        session: &SessionId,
+        info: &Value,
+    ) -> Result<Option<Vec<Value>>, EngineReadError> {
+        let notes = self.untold(session, info)?;
         if notes.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         for Note { id, text } in &notes {
             let note = json!({ "id": id, "text": text, "resume": false });
@@ -143,12 +152,27 @@ impl EngineConnectionHandle {
         if !waiting.iter().any(|item| notes.iter().any(|note| text(item, "id") == Some(&note.id))) {
             let mut left = lock(&self.inner.left.0);
             left.iter_mut().filter(|work| notes.contains(&work.note)).for_each(|work| work.is_told = true);
-            return Ok(false);
+            return Ok(None);
         }
-        let first = waiting.iter().find(|item| text(item, "type") == Some("user")).and_then(|item| text(item, "id"));
-        let Some(first) = first else { return Ok(true) };
-        let steers = json!({ "delivery": delivery_name(PromptDelivery::Steer) });
-        self.done(&EngineRequest::patch(&["api", "session", session.as_str(), "inbox", first], &steers))?;
-        Ok(false)
+        Ok(Some(waiting))
     }
+
+    /// `session`, which `info` describes, is about to work without a message, and then nothing says any more that a turn
+    /// there was cut off: what is to be told of it is kept for the next message.
+    pub(crate) fn keep_left_work(&self, session: &SessionId, info: &Value) -> Result<(), EngineReadError> {
+        let notes = self.untold(session, info)?;
+        let mut left = lock(&self.inner.left.0);
+        for note in notes {
+            if !left.iter().any(|work| work.note == note) {
+                let session = session.as_str().to_owned();
+                left.push(LeftWork { session, note, is_awaited: false, is_told: false });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The message of the user that goes out next of what is `waiting`.
+pub(crate) fn next_of_user(waiting: &[Value]) -> Option<&str> {
+    waiting.iter().find(|item| text(item, "type") == Some("user")).and_then(|item| text(item, "id"))
 }

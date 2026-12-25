@@ -1,6 +1,6 @@
 import { HOST_CODE_TIMING } from "../shared/host-code"
 import { bindRuntimePluginHost, createRuntimePluginHost, runtimePluginRefusals } from "@opencode/plugin/codepuppy-runtime-plugins"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot, runtimeSnapshotCache } from "../shared/extension-runtime-snapshot-read"
 import { createHostCodeRequester } from "./host-code-requester"
 import { installRuntimePluginResolveGuard } from "./host-code-resolve-guard"
 // ADR-051:引擎进程不自封。导入引擎前安装默认 spawn floor 与沙盒文件工作进程;安装失败则不启动。
@@ -209,8 +209,10 @@ async function start(command: StartCommand) {
     publishCodePuppyCredentials(command.credentials)
     publishPluginMcpProxies(command.pluginMcpProxies ?? {})
     installCodePuppyCredentialSource(() => credentials.pull())
+    // 送达过的那一版,不是心跳时再读一次文件:那会比照它做事的各处更早。
+    let revision: number | undefined
     const heartbeat = setInterval(() => {
-      try { parentPort.postMessage({ type: "engine.heartbeat", refusals: runtimePluginRefusals() }) } catch { clearInterval(heartbeat) }
+      try { parentPort.postMessage({ type: "engine.heartbeat", refusals: runtimePluginRefusals(), revision }) } catch { clearInterval(heartbeat) }
     }, HOST_CODE_TIMING.heartbeat)
     heartbeat.unref()
     const snapshot = command.runtimeSnapshot ?? readRuntimeSnapshot(bootstrap.paths.globalRoot) ?? {
@@ -220,6 +222,8 @@ async function start(command: StartCommand) {
       projectTrust: [],
       enabledSkillDirs: [],
     }
+    revision = snapshot.revision
+    runtimeSnapshotCache().subscribe(bootstrap.paths.globalRoot, (index) => { revision = index?.revision })
     const hostCode = createHostCodeRequester((message) => parentPort.postMessage(message))
     parentPort.on("message", (event) => {
       hostCode.receive(event.data)

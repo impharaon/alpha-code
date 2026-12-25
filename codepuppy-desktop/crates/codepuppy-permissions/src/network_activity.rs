@@ -153,11 +153,6 @@ impl EngineWork {
         self.running.values()
     }
 
-    /// The sessions of what runs.
-    pub fn sessions(&self) -> impl Iterator<Item = &SessionId> {
-        self.running().map(|work| &work.session().session)
-    }
-
     /// The end of a shell may have overtaken its beginning.
     fn begin(&mut self, work: RunningWork) {
         if !work.shell().is_some_and(|shell| self.ended_shells.contains(shell)) {
@@ -169,11 +164,6 @@ impl EngineWork {
     pub fn is_for(&self, session: &SessionId) -> bool {
         let goes_back = |origin: &WorkOrigin| origin.lineage.contains(session);
         self.running().any(|work| work.session.session == *session || work.origin.as_ref().is_some_and(goes_back))
-    }
-
-    /// [`Self::basis_by_step`] by the tier each chat has now, for as long as nobody traces what runs.
-    pub fn basis(&self, tier: impl Fn(&SessionId) -> Option<PermissionTier>) -> Option<EgressPassBasis> {
-        self.basis_of(|work| tier(&work.session.session))
     }
 
     /// Why connections nobody allowed pass now: everything that runs goes back to a step that works without asking.
@@ -242,7 +232,7 @@ mod tests {
     }
 
     fn passes(work: &EngineWork) -> bool {
-        work.basis(tiers).is_some()
+        work.basis_of(|work| tiers(&work.session.session)).is_some()
     }
 
     #[test]

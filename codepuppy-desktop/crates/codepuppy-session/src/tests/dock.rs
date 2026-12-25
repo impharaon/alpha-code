@@ -5,7 +5,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 
 use super::timeline::live;
-use super::{key, session};
+use super::{dir, key, session};
 use crate::dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow};
 use crate::service::SessionService;
 use crate::timeline::{ExecutionStatus, LiveOutcome, TimelineEvent};
@@ -34,7 +34,7 @@ fn queued_session() -> SessionService {
 }
 
 fn asks(id: &str) -> Command {
-    Command::SendNow { key: key(1, Some("ses_1")), item: item(id) }
+    Command::SendNow { key: key(1, Some("ses_1")), directory: dir(), item: item(id) }
 }
 
 /// What the window asks the engine for by one press on `in_1`.
@@ -66,13 +66,13 @@ fn a_waiting_message_can_be_sent_at_once_whatever_the_chat_does() {
     {
         sessions.apply_live_event(session("ses_1"), live(1, seq as u64 + 2, event));
         let request = asked(&mut sessions).unwrap();
-        let expected =
-            SendNow { key: key(1, Some("ses_1")), session: session("ses_1"), item: item("in_1"), tier: None };
+        let (key, session) = (key(1, Some("ses_1")), session("ses_1"));
+        let expected = SendNow { key, session, directory: dir(), item: item("in_1"), tier: None, is_chosen: false };
         assert_eq!(request, expected);
         answer(&mut sessions, request, Ok(()));
     }
     assert_eq!(sessions.apply(asks("in_x")), Err(DomainError::Dock(DockRefusal::UnknownItem)));
-    let elsewhere = Command::SendNow { key: key(1, Some("ses_2")), item: item("in_1") };
+    let elsewhere = Command::SendNow { key: key(1, Some("ses_2")), directory: dir(), item: item("in_1") };
     assert_eq!(sessions.apply(elsewhere), Err(DomainError::UnknownSession));
 }
 
@@ -88,7 +88,8 @@ fn a_message_is_asked_for_once_until_the_engine_has_answered() {
 }
 
 /// The press submits what the window shows, like that of the send button. Until the engine has taken it the tier
-/// is only chosen, and what another window chose is not submitted here.
+/// is only chosen, and what another window chose is not submitted here. The tier is named each time: an engine that
+/// took the place of another one knows of none.
 #[test]
 fn a_message_sent_at_once_runs_in_the_tier_that_shows() {
     let mut sessions = queued_session();
@@ -97,16 +98,17 @@ fn a_message_sent_at_once_runs_in_the_tier_that_shows() {
         sessions.apply(Command::SelectTier { key: key.clone(), tier }).unwrap();
     }
     let request = asked(&mut sessions).unwrap();
-    assert_eq!(request.tier, Some(PermissionTier::ReadOnly));
+    assert_eq!((request.tier, request.is_chosen), (Some(PermissionTier::ReadOnly), true));
     answer(&mut sessions, request, Err(ControlFailure::Refused));
     assert!(sessions.snapshot().chosen_tiers.contains_key(&chat));
     let request = asked(&mut sessions).unwrap();
-    assert_eq!(request.tier, Some(PermissionTier::ReadOnly), "it is still not submitted");
+    assert_eq!((request.tier, request.is_chosen), (Some(PermissionTier::ReadOnly), true), "it is still not submitted");
     answer(&mut sessions, request, Ok(()));
     assert!(!sessions.snapshot().chosen_tiers.contains_key(&chat));
     let shown = |key| sessions.snapshot().tier(key);
     assert_eq!((shown(&chat), shown(&other)), (Some(PermissionTier::ReadOnly), Some(PermissionTier::FullUnsandboxed)));
-    assert_eq!(asked(&mut sessions).unwrap().tier, None, "the chat has it by now");
+    let request = asked(&mut sessions).unwrap();
+    assert_eq!((request.tier, request.is_chosen), (Some(PermissionTier::ReadOnly), false), "the chat has it by now");
 }
 
 #[test]

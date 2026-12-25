@@ -632,38 +632,43 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
     assert_eq!(outcome(&interrupt(), || error(503, "Busy")), Err(ControlFailure::Unconfirmed));
 }
 
-fn send_now(tier: Option<PermissionTier>) -> EngineControl {
+/// `msg_1` is sent at once, in `tier`, which the user chose since the message before if it `is_chosen`.
+fn send_now(tier: Option<PermissionTier>, is_chosen: bool) -> EngineControl {
     let session = SessionId::new("ses_1").unwrap();
     let key = codepuppy_session::DraftKey {
         window: codepuppy_contracts::entities::WindowId::new(1),
         workspace: WorkspaceId::new("ws_1").unwrap(),
         session: Some(session.clone()),
     };
-    EngineControl::SendNow(SendNow { key, session, item: InboxItemId::new("msg_1").unwrap(), tier })
+    let (directory, item) = (CanonicalDirectory::new("/work/repo").unwrap(), InboxItemId::new("msg_1").unwrap());
+    EngineControl::SendNow(SendNow { key, session, directory, item, tier, is_chosen })
 }
 
 /// The tier the user sees is in force before the message goes out. When it does not go out the chat keeps the one
-/// it had.
+/// it had, and one nobody chose anew leaves it with whom the message was sent to.
 #[test]
 fn a_waiting_message_goes_out_in_the_tier_that_shows() {
     const AGENT: &str = "POST /api/session/ses_1/agent";
     const GO_ON: &str = "POST /api/session/ses_1/interrupt?resume=true";
-    let asked = |tier: PermissionTier, had: Value, goes_on: bool| {
+    let asked_as = |tier: PermissionTier, is_chosen: bool, had: Value, goes_on: bool| {
         let server = LoopbackServer::start(move |request| match request.line().as_str() {
             "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": had })),
             GO_ON if !goes_on => error(500, "UnknownError"),
             GO_ON => ok(json!({ "interrupted": true })),
             _ => no_content(),
         });
-        let result = external(&server).control(&send_now(Some(tier)));
+        let result = external(&server).control(&send_now(Some(tier), is_chosen));
         let asked = server.requests();
         let agents =
             asked.iter().filter(|request| request.line() == AGENT).map(|request| request.json()["agent"].take());
         let first = asked.iter().map(Request::line).find(|line| [AGENT, GO_ON].contains(&&**line));
         (result.is_ok(), agents.collect::<Vec<_>>(), first)
     };
+    let asked = |tier, had, goes_on| asked_as(tier, true, had, goes_on);
     let (readonly, build) = (json!("codepuppy-readonly"), json!("build"));
     let agent = Some(AGENT.to_owned());
+    let as_sent = asked_as(PermissionTier::Auto, false, json!("plan"), true);
+    assert_eq!(as_sent, (true, vec![], Some(GO_ON.to_owned())), "the user picked that one for the message");
     assert_eq!(asked(PermissionTier::ReadOnly, Value::Null, true), (true, vec![readonly.clone()], agent.clone()));
     assert_eq!(asked(PermissionTier::Auto, readonly.clone(), true), (true, vec![build.clone()], agent.clone()));
     assert_eq!(asked(PermissionTier::ReadOnly, readonly.clone(), true), (true, vec![], Some(GO_ON.to_owned())));
@@ -678,7 +683,8 @@ fn a_waiting_message_ends_the_turn_and_goes_out() {
     const END: &str = "POST /api/session/ses_1/interrupt?resume=true";
     const CHANGE: &str = "PATCH /api/session/ses_1/inbox/msg_1";
     const LOOK: &str = "GET /api/session/ses_1/inbox";
-    let send = send_now(None);
+    const READ: &str = "GET /api/session/ses_1";
+    let send = send_now(None, false);
     // What the engine says to the interruption, to the change, and what waits there then.
     let asked = |ends: fn() -> Reply, changes: fn() -> Reply, waits: Option<&'static str>| {
         let server = LoopbackServer::start(move |request| match request.method.as_str() {
@@ -686,6 +692,7 @@ fn a_waiting_message_ends_the_turn_and_goes_out() {
                 assert_eq!(request.json(), json!({ "delivery": "steer" }));
                 changes()
             }
+            "GET" if request.line() == READ => ok(json!({ "id": "ses_1" })),
             "GET" => {
                 let entry = |delivery| json!({ "id": "msg_1", "sessionID": "ses_1", "delivery": delivery });
                 ok(waits.map(entry).into_iter().collect())
@@ -697,7 +704,7 @@ fn a_waiting_message_ends_the_turn_and_goes_out() {
     let ended = || ok(json!({ "interrupted": true }));
     let conflict = || error(409, "ConflictError");
     let lost = || error(500, "UnknownError");
-    let said = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>();
+    let said = |lines: &[&str]| [READ].iter().chain(lines).map(|line| (*line).to_owned()).collect::<Vec<_>>();
 
     assert_eq!(asked(ended, no_content, None), (Ok(()), said(&[END, CHANGE])));
     for refused in [conflict, lost] {
@@ -2045,6 +2052,52 @@ fn a_note_on_what_was_left_neither_overtakes_nor_holds_back_a_message() {
         let expected: Vec<String> = writes.into_iter().map(str::to_owned).collect();
         assert_eq!(sends(chat), (json!(delivery), expected), "{name}");
     }
+}
+
+/// A message that waited goes on in the chat of an engine that is gone: by itself, sent at once, or behind the sum the
+/// user has made of the chat. It goes to the model in one go with what became of the work, like any other one. A sum
+/// is no message: with none waiting nothing asks the model, and the next one tells it, though nothing in the chat says
+/// any more that a turn was cut off.
+#[test]
+fn whatever_goes_on_first_in_a_chat_an_engine_left_tells_what_became_of_its_work() {
+    let (note, end) = ("POST /api/session/ses_1/synthetic", "POST /api/session/ses_1/interrupt?resume=true");
+    let (sum, prompt) = ("POST /api/session/ses_1/compact", "POST /api/session/ses_1/prompt");
+    let steers = |id: &str| format!("PATCH /api/session/ses_1/inbox/{id}");
+    let waits = |ids: &[&str]| -> Vec<Value> {
+        ids.iter().map(|id| json!({ "id": id, "type": "user", "delivery": "queue" })).collect()
+    };
+    let left = |waiting: &[&str], is_active: bool| {
+        let (work, inbox) = (vec![left_subagent()], waits(waiting));
+        let chat = LeftChat { work, inbox, is_open: true, is_active, ..LeftChat::default() };
+        let chat = Arc::new(Mutex::new(chat));
+        let server = left_chat(&chat);
+        let engine = external(&server);
+        engine.look_for_left_work();
+        (chat, server, engine)
+    };
+    let (session, directory) = (SessionId::new("ses_1").unwrap(), CanonicalDirectory::new("/work/repo").unwrap());
+    let compact = EngineControl::Compact { session, directory, tier: None };
+    let said = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>();
+
+    let (_, server, engine) = left(&["msg_0", "msg_1"], false);
+    assert_eq!(engine.control(&send_now(None, false)), Ok(()));
+    assert_eq!(writes(&server), said(&[note, note, &steers("msg_1")]), "nothing runs that had to be ended");
+    let (_, server, engine) = left(&["msg_1"], true);
+    assert_eq!(engine.control(&send_now(None, false)), Ok(()));
+    assert_eq!(writes(&server), said(&[end, &steers("msg_1")]), "what runs was told as it began");
+
+    let (_, server, engine) = left(&["msg_0", "msg_1"], false);
+    assert_eq!(engine.control(&compact), Ok(()));
+    assert_eq!(writes(&server), said(&[note, note, sum, &steers("msg_0")]), "the first of them goes out behind it");
+    let (chat, server, engine) = left(&[], false);
+    assert_eq!(engine.control(&compact), Ok(()));
+    assert_eq!(writes(&server), said(&[sum]), "nothing is there that a turn could begin with");
+    // The engine worked, so no turn of the chat is open any more.
+    chat.lock().unwrap().is_open = false;
+    assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+    assert_eq!(sent_last(&server), (json!("steer"), said(&[sum, note, note, prompt])));
+    let told: Vec<_> = chat.lock().unwrap().notes.iter().map(|note| note["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(told, ["msg_left_8_ses_2", "msg_left_a1"]);
 }
 
 /// A chat that waits for what will not come says that it was cut off, until it was told. What the user goes on using

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{InboxItemId, SessionId, TurnId};
+use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId, SessionId, TurnId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 
@@ -55,10 +55,13 @@ pub struct SendNow {
     /// The chat of the window it was asked for in.
     pub key: DraftKey,
     pub session: SessionId,
+    /// The folder that chat works in.
+    pub directory: CanonicalDirectory,
     pub item: InboxItemId,
-    /// The tier that window shows, when nothing was sent in it since it was chosen: the press submits it, and the
-    /// message runs in it.
+    /// The tier that window shows: the message runs in it. `None` where nobody here knows one.
     pub tier: Option<PermissionTier>,
+    /// Nothing was sent in that tier since it was chosen: the press submits it.
+    pub is_chosen: bool,
 }
 
 /// The request to withdraw a queued follow-up before the engine delivers it.

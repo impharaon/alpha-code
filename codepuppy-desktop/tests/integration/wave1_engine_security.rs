@@ -431,7 +431,7 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
     // Sleep: an engine with such code in it that gives no sign of life for longer than it may is fine.
     let mut life = Life::default();
     let looked = Fact::Looked { engine: G1, runs_code: Some(true) };
-    for fact in [Fact::Starts(G1), Fact::Heard(G1, Vec::new()), Fact::Started(G1), looked, Fact::Slept] {
+    for fact in [Fact::Starts(G1), Fact::Heard(G1), Fact::Started(G1), looked, Fact::Slept] {
         life.take(fact, clock.monotonic());
     }
     clock.advance_millis(10 * 60_000);
@@ -2754,7 +2754,8 @@ mod launch_inputs {
                 let body = (!body.is_null()).then(|| body.to_string());
                 self.say(&json!({ "method": method, "path": path, "body": body }));
                 self.hears("answered", |answer| {
-                    self.heard("answered").len() > before && answer["path"] == path && answer["status"] == 200
+                    let is_done = matches!(answer["status"].as_u64(), Some(200 | 204));
+                    self.heard("answered").len() > before && answer["path"] == path && is_done
                 });
             }
 
@@ -2919,16 +2920,36 @@ mod launch_inputs {
             assert_eq!(extension.unfence(now, "ses_open", "/work/other", "shell"), no("unknown-session"));
 
             // `restore` (AC-12): this engine took the place of another one, and what waits in a chat goes out without
-            // a prompt of the user once it is summed up. The tier it was sent in is told before that.
+            // a prompt of the user once it is sent at once, or once the chat is summed up. The tier it was sent in is
+            // told before that.
             for (session, tier, answer) in [
                 ("ses_waiting", PermissionTier::FullUnsandboxed, YES),
                 ("ses_asking", PermissionTier::Ask, no("undeclared")),
             ] {
-                extension.request("POST", "/api/session", json!({ "id": session, "location": at_work }));
-                assert_eq!(asks(session, "shell"), no("undeclared"), "{session}: nobody said anything of it");
-                let compact = EngineControl::Compact { session: SessionId::new(session).unwrap(), tier: Some(tier) };
-                assert_eq!(engine.control.control(&compact), Ok(()));
-                assert_eq!(asks(session, "shell"), answer, "{session}");
+                for (is_summed_up, session) in [(false, format!("{session}_now")), (true, session.to_owned())] {
+                    extension.request("POST", "/api/session", json!({ "id": session, "location": at_work }));
+                    // As the engine before this one left it.
+                    let agent = json!({ "agent": tier.agent_name() });
+                    extension.request("POST", &format!("/api/session/{session}/agent"), agent);
+                    extension.steps(&session, &[]);
+                    assert_eq!(asks(&session, "shell"), no("undeclared"), "{session}: nobody said anything of it");
+                    let control = if is_summed_up {
+                        let directory = CanonicalDirectory::new("/work/repo").unwrap();
+                        EngineControl::Compact {
+                            session: SessionId::new(&*session).unwrap(),
+                            directory,
+                            tier: Some(tier),
+                        }
+                    } else {
+                        let item = format!("msg_{session}");
+                        let waits = json!({ "id": item, "text": "next", "delivery": "queue", "resume": false });
+                        extension.request("POST", &format!("/api/session/{session}/prompt"), waits);
+                        sent_at_once(&session, &item, tier, false)
+                    };
+                    assert_eq!(engine.control.control(&control), Ok(()));
+                    extension.steps(&session, &[]);
+                    assert_eq!(asks(&session, "shell"), answer, "{session}");
+                }
             }
 
             // The same chat once nobody watches it, and once somebody does again.
@@ -2980,6 +3001,16 @@ mod launch_inputs {
             bench.stop(&engine);
         }
 
+        /// `item`, which waits in `session`, is sent at once in `tier`, which the user chose since the message before
+        /// if it `is_chosen`.
+        fn sent_at_once(session: &str, item: &str, tier: PermissionTier, is_chosen: bool) -> EngineControl {
+            let session = SessionId::new(session).unwrap();
+            let workspace = WorkspaceId::new("ws_1").unwrap();
+            let key = DraftKey { window: WindowId::new(1), workspace, session: Some(session.clone()) };
+            let (directory, item) = (CanonicalDirectory::new("/work/repo").unwrap(), InboxItemId::new(item).unwrap());
+            EngineControl::SendNow(SendNow { key, session, directory, item, tier: Some(tier), is_chosen })
+        }
+
         /// The same for a message that waited and is sent at once, in the tier the chat shows by then.
         #[test]
         fn a_message_that_is_sent_at_once_takes_its_chat_along() {
@@ -2991,7 +3022,10 @@ mod launch_inputs {
             let declared = prompt("ses_chat", Some(UNSANDBOXED_AGENT));
             assert_eq!(engine.prompts.submit(&declared), PromptAdmission::Admitted);
             turn_ends(&engine);
-            let asks = || extension.unfence(engine.generation.get(), "ses_chat", "/work/repo", "shell");
+            let asks = || {
+                extension.steps("ses_chat", &[]);
+                extension.unfence(engine.generation.get(), "ses_chat", "/work/repo", "shell")
+            };
             assert_eq!(asks(), YES);
             for (item, tier, answer) in [
                 ("msg_1", PermissionTier::ReadOnly, no("undeclared")),
@@ -3000,15 +3034,49 @@ mod launch_inputs {
             ] {
                 let waits = json!({ "id": item, "text": "next", "delivery": "queue", "resume": false });
                 extension.request("POST", "/api/session/ses_chat/prompt", waits);
-                let session = SessionId::new("ses_chat").unwrap();
-                let workspace = WorkspaceId::new("ws_1").unwrap();
-                let key = DraftKey { window: WindowId::new(1), workspace, session: Some(session.clone()) };
-                let item = InboxItemId::new(item).unwrap();
-                let now = EngineControl::SendNow(SendNow { key, session, item, tier: Some(tier) });
-                assert_eq!(engine.control.control(&now), Ok(()));
+                assert_eq!(engine.control.control(&sent_at_once("ses_chat", item, tier, true)), Ok(()));
                 turn_ends(&engine);
                 assert_eq!(asks(), answer, "{tier:?}");
             }
+            bench.stop(&engine);
+        }
+
+        /// `steps`, `sameRoot`, `driven` and `staleChild` of the permission acceptance: the user takes the chat out of
+        /// the fence while a step of it and a subagent that step sent out are at work. Those stay in it.
+        #[test]
+        fn a_call_leaves_the_fence_by_the_step_it_is_of_and_not_by_what_the_chat_is_now() {
+            let (bench, outside) = (Bench::new("s3a1-steps"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            let host = bench.host(&outside);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            extension.hears("codepuppy.network.attached", |_| true);
+            let sends = |turn: &str, agent: &str| {
+                let message_id = MessageId::new(turn).unwrap();
+                let turn = PromptSubmissionSnapshot { message_id, ..prompt("ses_chat", Some(agent)) };
+                assert_eq!(engine.prompts.submit(&turn), PromptAdmission::Admitted);
+            };
+            let child = |id: &str| {
+                let body = json!({ "id": id, "parentID": "ses_chat", "location": { "directory": "/work/repo" } });
+                extension.request("POST", "/api/session", body);
+                extension.steps(id, &[])
+            };
+            sends("msg_turn_1", "codepuppy-ask");
+            let (asked, left) = (extension.steps("ses_chat", &["ses_left"]), child("ses_left"));
+            let by_command = child("ses_command");
+            sends("msg_turn_2", UNSANDBOXED_AGENT);
+            let (out, new) = (extension.steps("ses_chat", &["ses_new"]), child("ses_new"));
+
+            let now = engine.generation.get();
+            let asks = |session: &str, step: &str| extension.unfence_in(step, now, session, "/work/repo", "shell");
+            assert_eq!((asks("ses_chat", &out), asks("ses_new", &new)), (YES, YES));
+            for (session, step) in [("ses_chat", &asked), ("ses_left", &left), ("ses_command", &by_command)] {
+                assert_eq!(asks(session, step), no("undeclared"), "{session}");
+            }
+            assert_eq!(asks("ses_chat", "msg_nobody_has"), no("unknown-session"));
+            // The later step has the subagent go on: what it does from then on it does for that one.
+            extension.steps("ses_chat", &["ses_left"]);
+            let goes_on = extension.steps("ses_left", &[]);
+            assert_eq!((asks("ses_left", &goes_on), asks("ses_left", &left)), (YES, no("undeclared")));
             bench.stop(&engine);
         }
 
@@ -3815,6 +3883,56 @@ mod launch_inputs {
             runs(&["ses_run", "ses_ask"]);
             let _client = out.connect(SITE);
             poll_until(&host, "the question", |_| !out.desk.held().is_empty());
+            bench.stop(&engine);
+        }
+
+        /// AC-15 and BR-09 (`sameRoot`, `private`): the user has a chat work by itself while a step that asks is at
+        /// work in it. That step's connections are asked about as before. The assistant reads why one was refused.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_step_that_asks_still_does_when_its_chat_works_by_itself_and_the_engine_hears_of_refusals() {
+            let (bench, outside) = (Bench::new("s3a1-same-root"), Outside::new(CountingEngine::managed()));
+            let (extension, composition) = (Extension::of(&bench), bench.root.compose());
+            let way = Way::new(&composition, outside.clock.clone(), LeadsTo::the_test_server);
+            let seams = HostSeams { egress_listener: Some(way.desk.clone()), ..outside.seams() };
+            let (host, egress) = bench.host_with(seams, outside.config());
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            extension.hears("codepuppy.network.attached", |_| true);
+            let out = way.engine(Arc::clone(egress.proxy()));
+            let sends = |turn: &str, agent: Option<&str>| {
+                let message_id = MessageId::new(turn).unwrap();
+                let tier = Some(PermissionTier::from_agent_name(agent));
+                let turn = PromptSubmissionSnapshot { message_id, tier, ..prompt("ses_chat", agent) };
+                assert_eq!(engine.prompts.submit(&turn), PromptAdmission::Admitted);
+            };
+            let now = engine.generation.get();
+            let runs = |steps: &[&str]| {
+                let steps: Vec<_> = steps.iter().map(|step| ("ses_chat", "/work/repo", *step)).collect();
+                extension.runs_in(now, &steps);
+            };
+            sends("msg_turn_1", Some("codepuppy-ask"));
+            let asks = extension.steps("ses_chat", &[]);
+            runs(&[&asks]);
+            sends("msg_turn_2", None);
+            let by_itself = extension.steps("ses_chat", &[]);
+            let mut waiting = out.connect(SITE);
+            poll_until(&host, "the question", |_| !out.desk.held().is_empty());
+            let told = |state: &str| extension.hears("codepuppy.network.notice", |notice| notice["state"] == state);
+            assert_eq!(told("waiting")["activities"][0]["ref"]["messageID"], json!(asks));
+            runs(&[&asks, &by_itself]);
+            assert_eq!(out.desk.held().len(), 1, "one of the two asks, and nobody knows whose connection it is");
+            runs(&[&by_itself]);
+            out.tunnelled(&mut waiting);
+            assert_eq!(told("allowed")["requestID"], told("waiting")["requestID"]);
+
+            refusal(out.connect(OFFICE));
+            let refused = told("denied");
+            assert_eq!(
+                (&refused["detail"], refused["activities"].as_array().unwrap().len()),
+                (&json!("non-public"), 1)
+            );
+            assert_eq!(refused["sessions"][0]["sessionID"], "ses_chat");
+            assert!(out.desk.held().is_empty() && host.pending_approvals().is_empty());
             bench.stop(&engine);
         }
 

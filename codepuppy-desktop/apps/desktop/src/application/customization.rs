@@ -1887,9 +1887,10 @@ mod tests {
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
     use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
     use codepuppy_engine::sidecar_wire::{
-        HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
-        HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ReloadOutcome, SkillConsentRequest,
+        EngineHeartbeat, HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome,
+        HostCodeRequestId, HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallReply,
+        HubInstallRequest, HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, PluginRefusal,
+        ReloadOutcome, SkillConsentRequest,
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
@@ -2480,6 +2481,14 @@ mod tests {
             let engine = ReportingEngine::new(&self.root.with_extension("engine"), host(rt).sidecar_answers());
             *self.launcher.engine.lock().unwrap() = Some(engine);
             self.launcher.is_replaced();
+        }
+
+        /// The engine of `generation` says that it goes by the list of the packages as it is published now.
+        fn reads_the_list(&self, rt: &Runtime<WindowShell>, generation: EngineGeneration) {
+            let answers = host(rt).sidecar_answers();
+            let revision = self.published()["revision"].as_u64();
+            let beat = EngineHeartbeat { monotonic_ms: 1, active_turns: 0, refusals: Vec::new(), revision };
+            assert!(answers.engine_says(&answers.admit().unwrap(), generation, &beat));
         }
 
         /// Its extension reports how it took up `change`, which `then` is seen to follow from.
@@ -3574,6 +3583,7 @@ mod tests {
             Some(PackageRuntimeState::Active),
             "it is not the one the user works with"
         );
+        desk.reads_the_list(&rt, present);
         assert_eq!(loads(&mut rt, present), Some(PackageRuntimeState::Works));
         assert_eq!(loads(&mut rt, automation), Some(PackageRuntimeState::Works), "nor does it take that back");
 
@@ -3588,7 +3598,70 @@ mod tests {
         assert_eq!(refused, Some(HostReply::HostCodeBegin(because)));
         settle(&mut rt);
         assert_eq!(state(&rt, key), Some(PackageRuntimeState::NotLoaded));
+        desk.reads_the_list(&rt, next);
         assert_eq!(loads(&mut rt, next), Some(PackageRuntimeState::Works));
+    }
+
+    /// An engine says with each sign of life which published list of the packages it goes by and which plugins it did
+    /// not run. One that started while a package changed may have read the list before, however late it runs.
+    #[test]
+    fn the_page_of_a_package_goes_by_what_the_engine_says_with_its_signs_of_life() {
+        let desk = Desk::new("signs-of-life");
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        press(&mut rt, "app/customize-packages");
+        host(&rt).import_plugin(window, superpowers(), InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, "customization/consent:allow");
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let key = &PackageKey { id, scope: InstallScope::Global };
+        desk.runs_engine(&rt);
+        let load = load_request(&desk, key);
+        let answers = host(&rt).sidecar_answers();
+        let engine = AskingEngine { generation: desk.launcher.present().unwrap(), ..engine() };
+        let admitted = answers.answer(&engine, &SidecarInbound::HostCodeBegin(load.clone()));
+        let Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(attempt_id))) = admitted else {
+            panic!("{admitted:?}")
+        };
+        let (request_id, outcome) = (load.request_id.clone(), HostCodeOutcome::SetupComplete);
+        let settled = HostCodeSettleRequest { request_id, attempt_id, outcome };
+        answers.answer(&engine, &SidecarInbound::HostCodeSettle(settled)).unwrap();
+
+        let list = desk.published()["revision"].as_u64().unwrap();
+        let shows = |rt: &mut Runtime<WindowShell>, list: Option<u64>, not_run: &[PluginRefusal]| {
+            desk.launcher.engine.lock().unwrap().as_ref().unwrap().keeps_saying(list, not_run);
+            settle(rt);
+            state(rt, key)
+        };
+        assert_eq!(shows(&mut rt, Some(list - 1), &[]), Some(PackageRuntimeState::Active), "it read what was before");
+        assert_eq!(shows(&mut rt, Some(list), &[]), Some(PackageRuntimeState::Works));
+        assert_eq!(shows(&mut rt, None, &[]), Some(PackageRuntimeState::Active), "it can read none any more");
+        let refused = PluginRefusal {
+            package_id: key.id.clone(),
+            scope_key: String::new(),
+            entry_id: load.entry_id.clone(),
+            directory: "/projects/one".to_owned(),
+            code: HostCodeError::IntegrityMismatch,
+        };
+        let in_it = std::slice::from_ref(&refused);
+        assert_eq!(shows(&mut rt, Some(list), in_it), Some(PackageRuntimeState::NotLoaded));
+
+        // While somebody else is at the packages, the thread that reads the engine's pipe does not wait for them, and
+        // what was said meanwhile is told with a later sign of life.
+        let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
+        let is_busy = extensions.lock().unwrap();
+        let (says, said) = std::sync::mpsc::channel();
+        let launcher = Arc::clone(&desk.launcher);
+        std::thread::spawn(move || {
+            for list in [list + 1, list + 2] {
+                launcher.engine.lock().unwrap().as_ref().unwrap().says(Some(list), &[]);
+            }
+            says.send(()).ok();
+        });
+        assert_eq!(said.recv_timeout(PATIENCE), Ok(()), "it waits");
+        drop(is_busy);
+        shows(&mut rt, Some(list + 2), &[]);
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::NotLoaded), "nobody said that it runs by now");
     }
 
     /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button

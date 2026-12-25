@@ -523,10 +523,11 @@ pub enum Command {
         viewport: ViewportKey,
         anchor: ScrollAnchor,
     },
-    /// Sends a queued follow-up of the chat `key` at once, in the tier that shows: what the engine does now is
-    /// ended for it.
+    /// Sends a queued follow-up of the chat `key`, which works in `directory`, at once, in the tier that shows: what
+    /// the engine does now is ended for it.
     SendNow {
         key: DraftKey,
+        directory: CanonicalDirectory,
         item: InboxItemId,
     },
     /// The engine was asked for `request` and answered, or cannot any more.

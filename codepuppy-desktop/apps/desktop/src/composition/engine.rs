@@ -39,7 +39,7 @@ use codepuppy_engine::configuration::HandOver;
 pub use codepuppy_engine::life::Aspect;
 use codepuppy_engine::life::{End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
-use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, PluginRefusal, UnattendedSession};
+use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, SessionLine, UnattendedDelivery,
@@ -276,9 +276,9 @@ pub trait EngineActivatorPort: Send + Sync {
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport;
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
-    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can, and
-    /// the plugins it would not load as it did so last. `None` for one that gives none, whose silence means nothing.
-    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<(u64, Vec<PluginRefusal>)> {
+    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can.
+    /// `None` for one that gives none, whose silence means nothing.
+    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<u64> {
         None
     }
     /// Gives up an engine nothing comes from any more: [ending it](Self::deactivate_engine), which follows, waits for
@@ -668,10 +668,10 @@ impl Generations {
         generation: EngineGeneration,
         instance: EngineInstanceId,
     ) {
-        if let Some((signs, refused)) = activator.signs_of_life(instance) {
+        if let Some(signs) = activator.signs_of_life(instance) {
             let before = self.instances().get_mut(&generation).and_then(|engine| engine.signs.replace(signs));
             if before != Some(signs) {
-                self.note(Fact::Heard(generation, refused));
+                self.note(Fact::Heard(generation));
             }
         }
         let runs_code = self.answers.get().and_then(|answers| answers.runs_code(generation));
@@ -2228,10 +2228,15 @@ impl PromptReconcilePort for LazyEngine {
 
 impl EngineControlPort for LazyEngine {
     /// A transcript of an attached file starts the engine, and so does a change of a chat it keeps: of its name, of
-    /// what was said in it, or its end. Everything else addresses work of an engine that already runs: with none
-    /// running there is nothing to stop or steer, and none is started for it.
+    /// what was said in it, or its end, and a message that waits there. Everything else addresses work of an engine
+    /// that already runs: with none running there is nothing to stop, and none is started for it.
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
-        let ask = |engine: &EngineRuntimePorts| engine.control.control(request);
+        let ask = |engine: &EngineRuntimePorts| {
+            if let Some(folder) = request.goes_on_in() {
+                self.prepare(engine, Some(folder));
+            }
+            engine.control.control(request)
+        };
         let answer = match request {
             EngineControl::StartTranscript { .. } => {
                 let demand = EngineDemand {
@@ -2249,9 +2254,10 @@ impl EngineControlPort for LazyEngine {
                 self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
             }
             EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
+            // What the engine does now is ended for it, so it goes to the one that does it.
+            EngineControl::SendNow(_) => self.with_engine_at_work(EngineDemand::user("conversation.send"), ask).ok(),
             EngineControl::Interrupt { .. }
             | EngineControl::StopCommand { .. }
-            | EngineControl::SendNow(_)
             | EngineControl::CancelQueued { .. }
             | EngineControl::CancelTranscript { .. } => {
                 let demand = EngineDemand::user("conversation.control");

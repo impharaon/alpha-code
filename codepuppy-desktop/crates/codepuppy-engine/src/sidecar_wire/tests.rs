@@ -849,13 +849,18 @@ fn family_one_sidecar_messages_decode_and_fatal_errors_are_scrubbed() {
     };
     // It is a sign of life whatever it says of the plugins, and whether it says anything of them.
     for (refusals, refused) in [(refusals, vec![refused]), (json!({}), vec![]), (json!(null), vec![])] {
-        let said = json!({ "monotonicMs": 10, "activeTurns": 2, "refusals": refusals });
+        let said = json!({ "monotonicMs": 10, "activeTurns": 2, "refusals": refusals, "revision": 7 });
         let heartbeat = decode_inbound(&inbound(1, 2, "engine.heartbeat", said)).unwrap().message;
-        let expected = EngineHeartbeat { monotonic_ms: 10, active_turns: 2, refusals: refused };
+        let expected = EngineHeartbeat { monotonic_ms: 10, active_turns: 2, refusals: refused, revision: Some(7) };
         assert_eq!(heartbeat, SidecarInbound::Heartbeat(expected));
     }
-    let silent = decode_inbound(&inbound(1, 2, "engine.heartbeat", json!({ "monotonicMs": 10, "activeTurns": 2 })));
-    assert!(matches!(silent.unwrap().message, SidecarInbound::Heartbeat(beat) if beat.refusals.is_empty()));
+    for list in [json!({}), json!({ "revision": null }), json!({ "revision": -1 }), json!({ "revision": "7" })] {
+        let mut said = json!({ "monotonicMs": 10, "activeTurns": 2 });
+        said.as_object_mut().unwrap().extend(list.as_object().unwrap().clone());
+        let beat = decode_inbound(&inbound(1, 2, "engine.heartbeat", said)).unwrap().message;
+        let expected = EngineHeartbeat { monotonic_ms: 10, active_turns: 2, refusals: vec![], revision: None };
+        assert_eq!(beat, SidecarInbound::Heartbeat(expected), "{list}");
+    }
     let fatal = decode_inbound(&inbound(
         1,
         3,

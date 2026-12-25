@@ -13,10 +13,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, PackageId, ServerConnectionKey, ServerEndpoint,
-    ServerOwner, SessionId, WindowId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, PackageId, ServerConnectionKey,
+    ServerEndpoint, ServerOwner, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{IdMintPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseOwner, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope};
@@ -26,7 +27,7 @@ use codepuppy_engine::{
 };
 use codepuppy_extensions::definition::{LoginNeed, connector_definitions};
 use codepuppy_platform::BrowserError;
-use codepuppy_session::{HistorySnapshot, PromptTransportPort};
+use codepuppy_session::{DraftKey, EngineControl, EngineControlPort, HistorySnapshot, PromptTransportPort, SendNow};
 use codepuppy_storage::runtime_snapshot::{RuntimeEntry, RuntimePackage};
 use serde_json::json;
 
@@ -1064,9 +1065,10 @@ fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
 }
 
 /// `engineRestart`: the engine that follows one that is gone knows of no connector, whatever this process told the
-/// earlier one. It is told of them once more, before the prompt that needs them, and that prompt goes out once.
+/// earlier one. It is told of them once more, before whatever goes on first in the folder: a message, one that waited
+/// and is sent at once, or the sum of a chat, behind which what waits there goes out. That goes out once.
 #[test]
-fn an_engine_that_follows_one_that_is_gone_is_told_of_the_connectors_before_the_next_prompt() {
+fn an_engine_that_follows_one_that_is_gone_is_told_of_the_connectors_before_the_chat_goes_on() {
     let new_process = || Some(Runs { folders: vec!["/work/site"], ..Runs::default() });
     let engine = Engine::start(Said { runs: new_process(), ..Said::default() });
     let desk = desk("follows", &engine);
@@ -1082,11 +1084,35 @@ fn an_engine_that_follows_one_that_is_gone_is_told_of_the_connectors_before_the_
     assert_eq!(prompt("msg_1"), ["PUT notes in /work/site", "prompt"]);
     assert_eq!(prompt("msg_2"), ["prompt"], "it has it");
 
-    let before = desk.engine.running_generation();
-    desk.engine.end_running(EngineDemand::user("test"));
-    engine.said.lock().unwrap().runs = new_process();
-    assert_eq!(prompt("msg_3"), ["PUT notes in /work/site", "prompt"]);
-    assert!(desk.engine.running_generation() > before, "it is another one");
+    let (session, directory) = (SessionId::new("ses_1").unwrap(), CanonicalDirectory::new("/work/site").unwrap());
+    let key = DraftKey {
+        window: WindowId::new(1),
+        workspace: WorkspaceId::new("ws_1").unwrap(),
+        session: Some(session.clone()),
+    };
+    let waits = SendNow {
+        key,
+        session: session.clone(),
+        directory: directory.clone(),
+        item: InboxItemId::new("msg_0").unwrap(),
+        tier: Some(PermissionTier::Auto),
+        is_chosen: false,
+    };
+    let compact = EngineControl::Compact { session, directory, tier: None };
+    let goes_on = |control: &EngineControl| {
+        // Which is refused, as this engine has no chat.
+        desk.engine.control(control).unwrap_err();
+        engine.done()
+    };
+    let ways: [&dyn Fn() -> Vec<String>; 3] =
+        [&|| prompt("msg_3"), &|| goes_on(&EngineControl::SendNow(waits.clone())), &|| goes_on(&compact)];
+    for (at, goes_on) in ways.into_iter().enumerate() {
+        let before = desk.engine.running_generation();
+        desk.engine.end_running(EngineDemand::user("test"));
+        engine.said.lock().unwrap().runs = new_process();
+        assert_eq!(goes_on(), ["PUT notes in /work/site", "prompt"], "{at}");
+        assert!(desk.engine.running_generation() > before, "{at}: it is another one");
+    }
 }
 
 /// Two projects may each have a connector of one name, and one of them may stand in for one of all projects.

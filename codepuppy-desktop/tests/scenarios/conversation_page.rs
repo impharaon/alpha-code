@@ -1476,6 +1476,7 @@ fn a_chat_says_how_full_it_is_and_is_summed_up() {
     until(&mut rt, "the request", |_| world.engine.state().compacted == [session.clone()]);
     let compact = EngineControl::Compact {
         session: SessionId::new(session.as_str()).unwrap(),
+        directory: world.directory().clone(),
         tier: Some(PermissionTier::FullUnsandboxed),
     };
     poll_until(&host, "its answer", |host| host.engine_controls().last() == Some(&(compact.clone(), Ok(()))));

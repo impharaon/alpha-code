@@ -973,6 +973,16 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
         choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
     };
     is_offered(&mut run, "@marker", true);
+    // Nobody asks an engine to load an agent: it says itself which list of the packages it goes by.
+    packages(&mut run);
+    press(&mut run.rt, &rows[4]);
+    let is_ready = |rt: &Runtime<WindowShell>| {
+        let status = node(rt, "customization/detail-status");
+        let status =
+            status.and_then(|status| Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?)));
+        status.as_deref() == Some(Message::CustomizationWordReady.key())
+    };
+    run.wait("the engine has read it", is_ready);
     for package in [0, 1, 3, 4] {
         switches(&mut run, package);
     }
@@ -1318,6 +1328,70 @@ fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     assert_eq!(told(&machine).last().unwrap().len(), 4, "it is told once");
     assert_eq!(status(&run), unknown, "nobody looked: {:?}", drawn(&run.rt));
     assert_eq!(ran(&machine), "begun\nended\n");
+    run.quits();
+}
+
+/// `engineRestart`, `restore`: what waited is sent at once, before anything else happens in its chat on the engine that
+/// came. It goes out in the tier the chat was in, here outside the fence, and the model hears in one go with it what
+/// became of the command that was left.
+#[test]
+fn a_message_that_waited_is_sent_at_once_on_the_next_engine_as_on_the_one_before() {
+    let machine = machine("chat-now-anew");
+    let outside = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("unfenced-{}", std::process::id()));
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::FullUnsandboxed);
+    machine.gateway.calls_next("call_cut", "shell", &command_that_waits(&machine));
+    run.send("build it", SEND);
+    run.wait("the command", |_| ran(&machine) == "begun\n");
+    run.queues("keep it", &[]);
+    run.loses_its_engine();
+    let writes = json!({ "command": format!("echo kept >> '{}'", outside.display()), "description": "keep it" });
+    machine.gateway.calls_next("call_outside", "shell", &writes);
+    machine.gateway.says_next("it is kept");
+    run.asks_of("keep it", AT_ONCE);
+    run.wait("the answer", |rt| shows(rt, "it is kept") || element(rt, &card("allow-once")).is_some());
+    let written = std::fs::read_to_string(&outside).unwrap_or_default();
+    std::fs::remove_file(&outside).ok();
+    assert_eq!(written, "kept\n", "{:?}", drawn(&run.rt));
+    run.ends_with("it is kept");
+    let users = told(&machine);
+    let [asked, note, next] = users[1].as_slice() else { panic!("{users:?}") };
+    assert_eq!((asked.as_str(), next.as_str()), ("build it", "keep it"), "in one go");
+    assert!(note.contains("shell") && note.contains("nobody knows what became of them"), "{note}");
+    lets_it_end(&machine);
+    run.quits();
+}
+
+/// `engineRestart`: the first thing the next engine does for the chat is to sum it up, and what waited goes out behind
+/// that by itself. The sum says nothing of the command that was left, so the model hears of it with that message.
+#[test]
+fn what_waited_behind_the_sum_of_a_chat_goes_out_with_what_became_of_its_command() {
+    let machine = machine("chat-sum-anew");
+    let mut run = Run::start(&machine);
+    run.begins();
+    machine.gateway.says_next_of("first", 40_000);
+    run.send("the plan", SEND);
+    run.ends_with("first");
+    run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some());
+    machine.gateway.calls_next("call_cut", "shell", &command_that_waits(&machine));
+    run.send("build it", SEND);
+    run.wait("the command", |_| ran(&machine) == "begun\n");
+    run.queues("and then", &[]);
+    run.loses_its_engine();
+    let before = told(&machine).len();
+    machine.gateway.says_next("## Objective\nwhat was said so far");
+    machine.gateway.says_next("then that");
+    press(&mut run.rt, CONTEXT_BUTTON);
+    press(&mut run.rt, COMPACT);
+    run.ends_with("then that");
+    let users = told(&machine);
+    assert_eq!(users.len(), before + 2, "the sum and one answer: {users:?}");
+    let last = users.last().unwrap();
+    assert_eq!(last.last().map(String::as_str), Some("and then"), "{last:?}");
+    assert!(last.iter().any(|text| text.contains("nobody knows what became of them")), "{last:?}");
+    assert!(waiting(&run.rt).is_empty() && element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    lets_it_end(&machine);
     run.quits();
 }
 

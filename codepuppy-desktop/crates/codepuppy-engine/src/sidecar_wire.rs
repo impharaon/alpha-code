@@ -710,6 +710,9 @@ pub struct EngineHeartbeat {
     /// The plugins it would not run in some folder, as it is now.
     #[serde(default, deserialize_with = "readable")]
     pub refusals: Vec<PluginRefusal>,
+    /// The published list of packages it goes by, as it was told last; `None` where it can read none.
+    #[serde(default, deserialize_with = "counted")]
+    pub revision: Option<u64>,
 }
 
 /// A plugin the engine did not run in `directory`, and why (`RuntimePluginRefusal` of
@@ -732,6 +735,10 @@ fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<V
         _ => Vec::new(),
     };
     Ok(all.into_iter().filter_map(|one| serde_json::from_value(one).ok()).collect())
+}
+
+fn counted<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u64>, D::Error> {
+    Ok(Value::deserialize(from)?.as_u64())
 }
 
 /// Whether what a step's tools rest on still held from an earlier step.

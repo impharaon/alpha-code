@@ -411,22 +411,23 @@ impl SessionService {
             Command::SetScrollAnchor { viewport, anchor } => {
                 self.snapshot.viewports.insert(viewport, anchor);
             }
-            Command::SendNow { key, item } => {
+            Command::SendNow { key, directory, item } => {
                 let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
                 let last = self.snapshot.last_agents.get(&session);
                 let submitted = last.map(|last| PermissionTier::from_agent_name(last.agent.as_deref()));
-                let tier = self.snapshot.chosen_tiers.get(&key).copied().filter(|tier| submitted != Some(*tier));
+                let is_chosen = self.snapshot.chosen_tiers.get(&key).is_some_and(|tier| submitted != Some(*tier));
+                let tier = self.snapshot.tier(&key);
                 let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
-                let request = SendNow { key, session, item, tier };
+                let request = SendNow { key, session, directory, item, tier, is_chosen };
                 if let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? {
                     self.effects.push(SessionEffect::Dock(effect));
                 }
             }
-            Command::SendNowAnswered { request: SendNow { key, session, item, tier }, result } => {
+            Command::SendNowAnswered { request: SendNow { key, session, item, tier, is_chosen, .. }, result } => {
                 if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
                     timeline.dock_mut().send_now_answered(&item);
                 }
-                if let (Some(tier), Ok(())) = (tier, result) {
+                if let (Some(tier), Ok(())) = (tier.filter(|_| is_chosen), result) {
                     self.tier_submitted(&key, &session, &item, tier);
                 }
             }

@@ -35,9 +35,9 @@ use crate::client::wire::lock;
 use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
 use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
 use crate::sidecar_wire::{
-    BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineHeartbeat, EngineLaunch,
-    EngineRuntime, FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment,
-    PermissionStep, StartCommand, StartCommandInput, UnattendedSession, WireError,
+    BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineLaunch, EngineRuntime,
+    FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment, PermissionStep,
+    StartCommand, StartCommandInput, UnattendedSession, WireError,
 };
 use crate::sse::EngineEventStream;
 
@@ -448,18 +448,14 @@ impl ManagedEngineProcess {
         self.running.link.runtime()
     }
 
-    /// The last sign of life, which the engine gives only while it answers requests.
-    pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
-        self.running.link.heartbeat()
-    }
-
     /// How often the bridge in front of the engine asked it something over a socket of its own so far
     /// (`assets/pipe-parent-port.mjs`): once before it called the engine ready, and once for each heartbeat.
     pub fn bridge_checks(&self) -> u64 {
         u64::from(self.connection().is_some()) + self.heartbeats()
     }
 
-    /// How often it gave a sign of life so far.
+    /// How often it gave a sign of life so far, which it does only while it answers requests. The host is told what
+    /// it says with each.
     pub fn heartbeats(&self) -> u64 {
         self.running.link.heartbeats()
     }

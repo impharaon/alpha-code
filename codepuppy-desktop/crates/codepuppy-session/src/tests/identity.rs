@@ -1349,14 +1349,14 @@ fn probed_admitted_retry_keeps_old_submitted_tier_and_send_now_switches_to_chose
     let queued = QueuedPrompt { id: item.clone(), text: String::from("甲"), delivery: PromptDelivery::Queue };
     sessions.apply_live_event(ses, live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
     sessions.take_effects();
-    sessions.apply(Command::SendNow { key: chat, item }).unwrap();
+    sessions.apply(Command::SendNow { key: chat, directory: dir(), item }).unwrap();
     let effects = sessions.take_effects();
     assert!(
         matches!(
             effects.as_slice(),
-            [SessionEffect::Dock(DockEffect::SendNow(req))] if req.tier == Some(PermissionTier::Ask)
+            [SessionEffect::Dock(DockEffect::SendNow(req))] if req.tier == Some(PermissionTier::Ask) && req.is_chosen
         ),
-        "SendNow must carry tier = Some(Ask) so engine switches off FullUnsandboxed: {effects:?}"
+        "SendNow must carry the chosen Ask so engine switches off FullUnsandboxed: {effects:?}"
     );
 }
 

@@ -176,10 +176,9 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     const { buildOfficePage } = await import("../../packages/ext/scripts/build-office-page")
     await buildOfficePage(at(dirname(ENGINE_FILES.officePage)))
     writeFileSync(at(ENGINE_FILES.migrations), `${JSON.stringify({ ids: await engineMigrations() }, null, 2)}\n`)
-    signPrograms(input.out)
+    const repaired = signPrograms(input.out, JSON.parse(readFileSync(join(builtEngine, REPAIRED_FILES), "utf8")) as RepairedFile[])
     await checkServices(input.out)
     const engineVersion = JSON.parse(readFileSync(join(repository, "packages/core/package.json"), "utf8")).version as string
-    const repaired = JSON.parse(readFileSync(join(builtEngine, REPAIRED_FILES), "utf8")) as RepairedFile[]
     return { nodeVersion: placed.version, engineVersion, repaired }
   } finally {
     rmSync(work, { recursive: true, force: true })

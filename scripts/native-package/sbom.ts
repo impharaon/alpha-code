@@ -12,7 +12,7 @@ export interface RepairedFile {
   from: string
   /** The digest of the patch. */
   patch: string
-  /** The digest of what came out. */
+  /** The digest of what came out, and in a package that of the same file once it is signed. */
   sha256: string
 }
 

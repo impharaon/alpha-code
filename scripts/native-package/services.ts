@@ -2,7 +2,8 @@
 // what starts a connector, the search and the first copy of the catalogue. Which they are, how each is built, where it lies and what is
 // checked of it stands once, in `packages/ext/scripts/bundled-runtimes.manifest.ts`, for this package and the one of the older client.
 import { execFileSync } from "node:child_process"
-import { chmodSync, lstatSync, mkdirSync, readdirSync, symlinkSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, symlinkSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import { finalizeLauncherSignatures, launcherEntries } from "../../packages/ext/host/shared/connector-launchers-manifest.ts"
 import { readRipgrepPin } from "../../packages/ext/scripts/build-ripgrep.ts"
@@ -13,7 +14,7 @@ import { finalizeCuaSignatures } from "../../packages/ext/scripts/cua-runtime-ar
 import { finalizeVideoSignatures } from "../../packages/ext/scripts/video-runtime-artifacts.ts"
 import { bundleFiles, programsOf } from "./bundle-files"
 import { ENGINE_FILES, SERVICE_PROGRAMS, SERVICE_TARGET, type BundleFile } from "./candidate"
-import type { Component, License } from "./sbom"
+import type { Component, License, RepairedFile } from "./sbom"
 
 const packageDir = resolve(import.meta.dirname, "../../packages/ext")
 const services = { manifest: servicesOnSharedNode, target: SERVICE_TARGET, packageDir }
@@ -55,8 +56,12 @@ const ALLOWED: Readonly<Record<string, string>> = { [ENGINE_FILES.node]: entitle
 /**
  * Signs every program of the engine and of the services and then writes down what they became: the lists of the launchers and of the
  * video parts and the digests in the declarations of the servers are of the signed files. The application around them is signed last.
+ * Returns the `repaired` files as they are then. That each is the one we built is seen before: signed, it is another file either way.
  */
-export function signPrograms(engine: string) {
+export function signPrograms(engine: string, repaired: readonly RepairedFile[]): RepairedFile[] {
+  const digest = ({ path }: RepairedFile) => createHash("sha256").update(readFileSync(join(engine, path))).digest("hex")
+  const others = repaired.filter((file) => digest(file) !== file.sha256)
+  if (others.length > 0) throw new Error(`the engine holds another file than the one we built: ${others.map((file) => file.path).join(", ")}`)
   for (const { path } of programsOf(bundleFiles(engine))) {
     // The host answers it by the signature it was built with (`buildPackageManagerHelper`), and by no other.
     if (path === ENGINE_FILES.packages) continue
@@ -66,6 +71,7 @@ export function signPrograms(engine: string) {
   finalizeLauncherSignatures(engine)
   finalizeVideoSignatures(engine)
   finalizeCuaSignatures(engine, "darwin")
+  return repaired.map((file) => ({ ...file, sha256: digest(file) }))
 }
 
 /** Refuses an engine whose services are not what they say of themselves. */

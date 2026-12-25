@@ -502,7 +502,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       says: [
         'rail::of_folder(&mut rt, Message::WorkspaceReviewAll);',
-        '["-one", "+two"]',
+        'assert!(is_in(&rt, "one") && is_in(&rt, "two"), "what went and what came");',
         'press(&mut rt, &change(0, "stage"));',
         '"git has it staged"',
       ],
@@ -569,11 +569,11 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
-        'let Some(Node::RasterImage { width, height, rgba, .. }) = node(&run.rt, "workspace/preview-picture")',
+        'let Picture { width, height, rgba } = <&PreviewPicture>::try_from(&shown).unwrap().picture.clone();',
         '"it is not black");',
       ],
     },
-    seen: ["RasterImage", "workspace/preview-picture"],
+    seen: ["PreviewPicture", "RasterImage", "workspace/preview-picture"],
     says: { gap: "GIF" },
     published: /^(image-action|write-clipboard)$/,
   },

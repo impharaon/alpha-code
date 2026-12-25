@@ -81,10 +81,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     write(&folder.join("closed/plan.md"), b"the plan\n");
     let host = world.start();
     let mut rt = window(&host, Surface::Workspace);
-    let text = |rt: &Runtime<WindowShell>| match node(rt, "workspace/preview-text")? {
-        Node::TextInput { value, .. } => Some(value),
-        other => panic!("{other:?}"),
-    };
+    let text = rail::reads;
     let reason = |rt: &Runtime<WindowShell>| {
         ["workspace/preview-failed", "workspace/preview-blocked"].iter().find_map(|key| says(rt, key))
     };
@@ -92,7 +89,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     let (kept, away) = (folder.join("notes.md"), folder.join("notes.away"));
     rail::finds(&mut rt, "notes.md");
     std::fs::rename(&kept, &away).unwrap();
-    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "notes.md");
+    press(&mut rt, &rail::file("notes.md"));
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     assert_eq!(text(&rt), None);
     std::fs::rename(&away, &kept).unwrap();
@@ -109,7 +106,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     press(&mut rt, "workspace/files-read");
     rail::finds(&mut rt, "plan.md");
     allow(&folder.join("closed"), 0o000);
-    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "plan.md");
+    press(&mut rt, &rail::file("plan.md"));
     let closed = reason(&rt);
     allow(&folder.join("closed"), 0o700);
     assert_eq!(closed, Some(Message::WorkspaceFileNoPermission.key()));
@@ -119,7 +116,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
 
     // Back at the notes they are what is loaded again, not the file that was chosen last.
     std::fs::rename(&kept, &away).unwrap();
-    rail::of_file(&mut rt, Message::WorkspacePreviewBack);
+    rail::of_file(&mut rt, Message::WorkspaceFilePrevious);
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     std::fs::rename(&away, &kept).unwrap();
     press(&mut rt, "workspace/preview-reload");
@@ -152,7 +149,7 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
     ];
     for (happens, reason) in becomes {
         rail::enter(&mut rt, "notes.md");
-        until(&mut rt, "the text", |rt| node(rt, "workspace/preview-text").is_some());
+        until(&mut rt, "the text", |rt| rail::reads(rt).is_some());
         rail::of_file(&mut rt, Message::WorkspaceFileEdit);
         until(&mut rt, "the line", |rt| line(rt).as_deref() == Some("one"));
         press(&mut rt, feature_workspace::FOLDER_INPUT_KEY);
@@ -173,8 +170,8 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 
         // Another file is a way out, and the text is there when the window comes back to it.
         rail::enter(&mut rt, "other.md");
-        until(&mut rt, "the other file", |rt| node(rt, "workspace/preview-text").is_some());
-        rail::of_file(&mut rt, Message::WorkspacePreviewBack);
+        until(&mut rt, "the other file", |rt| rail::reads(rt).is_some());
+        rail::of_file(&mut rt, Message::WorkspaceFilePrevious);
         until(&mut rt, "the edit again", |rt| offers(rt, "workspace/draft-line", "1  one mine").is_some());
         choose(&mut rt, "workspace/draft-line", "1  one mine");
         until(&mut rt, "its line", |rt| line(rt).as_deref() == Some("one mine"));

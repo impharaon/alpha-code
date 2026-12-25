@@ -6,8 +6,7 @@
  * 和一份文档字节。没有 `window.api`、没有 Node、没有出网面 —— 渲染库即使被恶意文档带偏,
  * 能碰到的也只有这个空房间。
  *
- * 它与 renderer 主世界**没有任何共享代码**(除了 `shared/office-preview.ts` 里的纯常量与
- * `shared/file-viewer.ts` 的缩放形状校验,两者都零依赖),
+ * 它与 renderer 主世界**没有任何共享代码**(除了 `wire.ts` 里的纯常量与缩放形状校验,零依赖),
  * 所以这里不 import i18n、不 import Solid:多引一样东西,就是往这个房间里多搬一件家具。
  * 界面文案由 main 在装载时经 query 传入(渲染失败时右栏会盖上自己的兜底卡,见 file-viewer)。
  */
@@ -16,7 +15,7 @@ import {
   OFFICE_PREVIEW_DOCUMENT_PATH,
   officeSubtypeFromSearch,
   type OfficePreviewSubtype,
-} from "../shared/office-preview"
+} from "./wire"
 import { chartsOutcome } from "./charts"
 import { installOfficeZoom, type OfficeZoomOptions } from "./zoom"
 
@@ -98,7 +97,7 @@ async function renderPptx(bytes: Uint8Array): Promise<Rendered> {
   // billboard.js 与 d3-format 随能力包进 app.js 的离线 chunk,CSP 不放宽。
   const { enableFileViewerPptxCharts } = await import("@file-viewer/capability-pptx-charts")
   enableFileViewerPptxCharts()
-  const css = (await import("@file-viewer/pptx/styles.css", { with: { type: "text" } })).default as unknown as string
+  const css = (await import("@file-viewer/pptx/styles.css", { with: { type: "text" } })).default
   const style = document.createElement("style")
   style.textContent = css
   document.head.append(style)

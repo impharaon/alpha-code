@@ -13,16 +13,23 @@ use crate::i18n::Message;
 use crate::render::UiIntent;
 
 mod blocks;
+mod file;
+mod measures;
 mod parse;
 
 use blocks::Page;
-use parse::{blocks, each_words};
+use measures::{ANSWER, FILE};
+use parse::{Block, blocks, blocks_with_html, each_words};
 
 /// The longest text that is drawn, in letters. What is longer is cut there and counts as finished.
 const LONGEST: usize = 60_000;
 
-/// The widest an answer gets: longer lines are hard to read.
+/// The most blocks of a file that are drawn.
+const MOST_BLOCKS: usize = 2000;
+
+/// The widest an answer gets, and a file: longer lines are hard to read.
 const WIDEST: f32 = 760.0;
+const WIDEST_FILE: f32 = 656.0;
 
 /// The cursor after a text that is being written: there for half of the time.
 const BLINK: &[Beat] = &[
@@ -38,31 +45,43 @@ const BLINK: &[Beat] = &[
 /// While the text grows only its last block is made again: those before it stay as they are, at their place.
 ///
 /// A press on a link arrives as [`UiIntent::Choose`] with the key of the text and the number of the link;
-/// [`markdown_link`] tells its address.
+/// [`markdown_link`] tells its address, and [`markdown_file_link`] that of one in a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Markdown {
     pub key: &'static str,
     pub text: String,
     pub is_streaming: bool,
+    pub is_file: bool,
 }
 
 impl Markdown {
     pub fn new(key: &'static str, text: impl Into<String>) -> Markdown {
-        Markdown { key, text: text.into(), is_streaming: false }
+        Markdown { key, text: text.into(), is_streaming: false, is_file: false }
     }
 
     with! {
         /// Whether it is still being written: a cursor stands under it.
         fn streaming(is_streaming: bool) => is_streaming = is_streaming;
+        /// It is what a file says: set as a page that is read, with its notes, and its HTML as it is written.
+        fn file() => is_file = true;
     }
 }
 
 /// The address of the link with this number in `text`, as it was written: an address of the web, a
 /// `mailto:`, or the path of a file.
 pub fn markdown_link(text: &str, number: usize) -> Option<String> {
+    link_in(&blocks(shown(text)), number)
+}
+
+/// [`markdown_link`] of a text that is shown as a [`Markdown::file`].
+pub fn markdown_file_link(text: &str, number: usize) -> Option<String> {
+    link_in(&blocks_with_html(text), number)
+}
+
+fn link_in(blocks: &[Block], number: usize) -> Option<String> {
     let mut address = None;
-    each_words(&blocks(shown(text)), &mut |words| {
+    each_words(blocks, &mut |words| {
         let link = words.links.iter().find(|link| link.number == number);
         address = address.take().or_else(|| link.map(|link| link.address.clone()));
     });
@@ -81,6 +100,18 @@ fn number_of(link: &str) -> Option<usize> {
 /// What is drawn of `text`.
 fn shown(text: &str) -> &str {
     text.char_indices().nth(LONGEST).map_or(text, |(end, _)| &text[..end])
+}
+
+/// The blocks that are drawn of `text`, and whether there are more.
+fn drawn_blocks(text: &str, is_file: bool) -> (Vec<Block>, bool) {
+    if !is_file {
+        let shown = shown(text);
+        return (blocks(shown), shown.len() < text.len());
+    }
+    let mut blocks = file::of_file(blocks_with_html(text));
+    let is_cut = blocks.len() > MOST_BLOCKS;
+    blocks.truncate(MOST_BLOCKS);
+    (blocks, is_cut)
 }
 
 /// What the look of a text depends on besides the text.
@@ -105,26 +136,27 @@ impl Part for Markdown {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let key = self.key;
         let send = draw.memory.sender(key, &draw.send);
-        let version = (&self.text, self.is_streaming, look(draw), draw.memory.copied_in(key));
+        let version = (&self.text, self.is_streaming, self.is_file, look(draw), draw.memory.copied_in(key));
         memo(key, version, || {
-            let text = shown(&self.text);
-            let is_cut = text.len() < self.text.len();
+            let (blocks, is_cut) = drawn_blocks(&self.text, self.is_file);
             let press = LinkHandler::from_erased(move |state, link, _| {
                 if let Some(index) = number_of(link) {
                     send(state, UiIntent::Choose { listbox: key, index });
                 }
             });
-            let page = Page::new(draw, key, press);
-            let blocks = blocks(text);
+            let page = Page::new(draw, key, if self.is_file { &FILE } else { &ANSWER }, press);
             let mut last: Option<f32> = None;
             let drawn = blocks.iter().enumerate().map(|(index, block)| {
                 let (above, under) = page.room(block, 0);
-                let gap = last.replace(under).map_or(above, |last| last.max(above));
+                // Whatever the first block of a file asks for, the page has its own edge.
+                let first = if self.is_file { 0.0 } else { above };
+                let gap = last.replace(under).map_or(first, |last| last.max(above));
                 let key = format!("{key}:block{index}");
-                let version = (block, gap.to_bits(), look(draw), draw.memory.copied_in(&key));
+                let version = (block, self.is_file, gap.to_bits(), look(draw), draw.memory.copied_in(&key));
                 memo(key.clone(), version, || page.block(&key, block, 0).mt(gap))
             });
-            let mut whole = col().w_full().max_w(WIDEST).role(Role::Group.aria()).selection_group(true).children(drawn);
+            let widest = if self.is_file { WIDEST_FILE } else { WIDEST };
+            let mut whole = col().w_full().max_w(widest).role(Role::Group.aria()).selection_group(true).children(drawn);
             let under = last.unwrap_or_default();
             if self.is_streaming && !is_cut {
                 let accent = draw.palette().accent.color();

@@ -134,6 +134,7 @@ impl DesktopHost {
             state.links_ready = true;
             state.opening.extend(core.links.mark_ready(window).into_iter().map(Opening::Link));
             core.open_waiting(window);
+            core.observe_home(window);
         }
         if let Some(state) = core.windows.get_mut(&window) {
             state.columns.fit(width);

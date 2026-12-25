@@ -5,10 +5,8 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { chromium, type Browser } from "playwright-core"
-import { buildOfficePreview } from "../../scripts/build-office-preview"
-import { OFFICE_PREVIEW_ASSETS, OFFICE_PREVIEW_CSP, OFFICE_PREVIEW_DOCUMENT_PATH, OFFICE_PREVIEW_PREFIX } from "../shared/office-preview"
-
-const PACKAGE_ROOT = path.resolve(import.meta.dir, "../..")
+import { buildOfficePage } from "../scripts/build-office-page"
+import { OFFICE_PREVIEW_ASSETS, OFFICE_PREVIEW_DOCUMENT_PATH, OFFICE_PREVIEW_PREFIX, officePreviewCsp } from "./wire"
 
 const fixture = () =>
   new Uint8Array(
@@ -20,14 +18,14 @@ describe("真宿主页(构建产物 + 生产 CSP):图表画出来,项目符号�
   let browser: Browser
   let server: ReturnType<typeof Bun.serve>
   beforeAll(async () => {
-    outDir = await buildOfficePreview(PACKAGE_ROOT, fs.mkdtempSync(path.join(os.tmpdir(), "office-preview-build-")))
+    outDir = await buildOfficePage(fs.mkdtempSync(path.join(os.tmpdir(), "office-page-build-")))
     const document = fixture()
     server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
         const rel = decodeURIComponent(new URL(request.url).pathname).replace(/^\/+/, "")
-        const headers = { "Content-Security-Policy": OFFICE_PREVIEW_CSP, "X-Content-Type-Options": "nosniff" }
+        const headers = { "Content-Security-Policy": officePreviewCsp("codepuppy-preview"), "X-Content-Type-Options": "nosniff" }
         if (rel === OFFICE_PREVIEW_DOCUMENT_PATH)
           return new Response(document, { headers: { ...headers, "Content-Type": "application/octet-stream" } })
         const name = rel.startsWith(`${OFFICE_PREVIEW_PREFIX}/`) ? rel.slice(OFFICE_PREVIEW_PREFIX.length + 1) : ""

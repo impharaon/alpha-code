@@ -116,7 +116,7 @@ fn the_slice(case: &'static str, home: std::path::PathBuf) {
     let mut rt = opened(host.open_window(Surface::Workspace).headless(VIEWPORT, Env::new(false, 2.0)));
     fill(&mut rt, "workspace/folder-input", machine.world.directory().as_str());
     press(&mut rt, "workspace/open-folder");
-    until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+    until(&mut rt, "the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-appearance");
     press(&mut rt, "settings/theme-option#1");

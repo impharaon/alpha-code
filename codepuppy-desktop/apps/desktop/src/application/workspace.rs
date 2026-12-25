@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::McpAppViewId;
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_platform::pty::interactive_shell;
+use codepuppy_platform::pty::{PtySessionSpec, interactive_shell};
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces, ViewContainer};
 use codepuppy_platform::{
     NativeWebViewBackend, PreviewDocumentSource, PtyError, PtyOutputChunk, PtySessionHandle, PtySize, WebSurfaceError,
@@ -22,7 +22,7 @@ use codepuppy_workspace::{
     FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, SaveState, TREE_ROWS, TreeFound, TreeLimits,
     TypedLine, WindowWork,
 };
-use feature_workspace::{ChangeAction, FileEdit, FilesShown, RailState, ReviewShown, WorkspaceTab};
+use feature_workspace::{ChangeAction, FileEdit, FilesShown, FilesState, RailState, ReviewShown, WorkspaceTab};
 
 use super::receipts::Scope;
 use super::*;
@@ -132,6 +132,8 @@ pub struct WorkspaceWindow {
     pub tree_row_limit: usize,
     pub selected_change: Option<String>,
     pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
+    /// The text in Markdown the window shows as it is written. Any other is shown as it reads.
+    pub source_of: Option<PreviewResourceRef>,
 }
 
 /// What a window keeps of the workspace page.
@@ -217,8 +219,8 @@ impl ChangedFiles {
 pub trait PreviewViewsPort: Send + Sync {
     /// Where the views load their documents from, on any thread.
     fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>);
-    /// The documents the views show as they are laid out.
-    fn laid_out_formats(&self) -> Vec<codepuppy_preview::OfficeFormat> {
+    /// The documents the views show as they are laid out, and what they play.
+    fn laid_out_formats(&self) -> Vec<codepuppy_preview::PageFormat> {
         Vec::new()
     }
     /// The documents a view laid out since this was asked last, or could not (`false`).
@@ -1132,9 +1134,7 @@ impl HostCore {
         let facts = chat.and_then(|chat| self.workspace.facts.get(&chat.workspace));
         let terminals = chat.map(|chat| self.workspace.terminals_of(window, &chat.workspace)).unwrap_or_default();
         let pane = self.workspace.previews.service.pane(window);
-        let name =
-            codepuppy_ui::I18nCatalog::new(state.summary.locale).text(codepuppy_ui::Message::WorkspaceTerminalTab);
-        let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals, name) };
+        let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals) };
         let mut props = workspace_binding::page_props(directory.as_ref(), &part.view, sources, pane.as_ref());
         let shown = props.selected_terminal;
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
@@ -1257,6 +1257,18 @@ impl HostCore {
         // Typed text is the window's alone, up to the last key.
         let typed = state.parts.workspace().typed.clone();
         Ok(Some((feature_workspace::ViewProps { typed, ..drawn.props.clone() }, stays)))
+    }
+
+    /// Where the file on `page`, which was pressed, is listed there. The row of a file is known by its name, so the
+    /// press on it goes with the row to the frame that was drawn since and brings the place it has in that one.
+    fn file_as_pressed(&self, window: WindowId, page: &feature_workspace::ViewProps, index: usize) -> Option<usize> {
+        let drawn = self.windows.get(&window)?.presented.as_ref().and_then(|drawn| drawn.workspace.as_ref());
+        let Some(drawn) = drawn else { return Some(index) };
+        let (FilesState::Listed(since), FilesState::Listed(then)) = (&drawn.props.files, &page.files) else {
+            return None;
+        };
+        let pressed = since.get(index)?;
+        then.iter().position(|file| file.path == pressed.path)
     }
 
     /// The user took the folder `directory` for `window`. A new chat goes there with everything that is written in
@@ -1638,6 +1650,11 @@ impl HostCore {
         Ok(())
     }
 
+    /// What the preview of `window` is on.
+    fn shown_resource(&self, window: WindowId) -> Option<PreviewResourceRef> {
+        self.workspace.previews.service.pane(window)?.current().map(|shown| shown.resource.clone())
+    }
+
     /// Closes the file that is open; its tab goes with it.
     fn close_preview(&mut self, window: WindowId) -> Result<(), HostError> {
         let mut own = self.own::<WorkspaceScope>();
@@ -1776,6 +1793,7 @@ fn park_page(view: WorkspaceWindow, previewed: Option<String>, typed: String) ->
         tab: _,
         review_shown: _,
         files_shown: _,
+        source_of: _,
         folder,
         folder_limits,
         tree_row_limit,
@@ -1792,6 +1810,7 @@ fn unpark_page(page: ParkedPage, was: &WorkspaceWindow) -> WorkspaceWindow {
         tab: was.tab,
         review_shown: was.review_shown,
         files_shown: was.files_shown,
+        source_of: None,
         folder: page.folder,
         folder_limits: page.folder_limits,
         tree_row_limit: page.tree_row_limit,
@@ -2006,6 +2025,15 @@ impl DesktopHost {
     pub fn workspace_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let pressed = self.core.borrow().pressed_page(window)?;
         let Some((page, stays)) = pressed else { return Ok(()) };
+        let intent = match intent {
+            UiIntent::Choose { listbox: feature_workspace::FILES_KEY, index } => {
+                match self.core.borrow().file_as_pressed(window, &page, index) {
+                    Some(index) => UiIntent::Choose { listbox: feature_workspace::FILES_KEY, index },
+                    None => return Ok(()),
+                }
+            }
+            intent => intent,
+        };
         match feature_workspace::intent_action(&page, intent) {
             Some(action) if stays || matches!(action, WorkspaceAction::SelectTab(_)) => {
                 self.workspace_action(window, action)
@@ -2081,6 +2109,11 @@ impl DesktopHost {
             }
             WorkspaceAction::Zoom(step) => core.zoom_preview(window, step)?,
             WorkspaceAction::CopyImage => core.copy_image(window)?,
+            WorkspaceAction::ShowSource(shows) => {
+                let shown = core.shown_resource(window).filter(|_| shows);
+                core.own::<WorkspaceScope>().view(window)?.source_of = shown;
+            }
+            WorkspaceAction::OpenLink(link) => core.follow_link_of_file(window, &link)?,
         }
         core.kernel.redraw();
         Ok(())
@@ -2118,7 +2151,7 @@ mod tests {
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
-    use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk, PtySessionSpec};
+    use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk};
     use codepuppy_ui::Message;
     use codepuppy_ui::host::{Mods, Runtime};
     use codepuppy_workspace::{FileFailure, FileReplacePort, FolderFilesPort, GitError, TreeRow};
@@ -2179,9 +2212,16 @@ mod tests {
         (composition.desktop_host(config, environment), terminals)
     }
 
+    /// The page of `window` has room for a terminal, which nothing here draws.
+    pub(super) fn has_room(host: &DesktopHost, window: WindowId) {
+        let act = codepuppy_ui::TerminalAct::Fits { columns: 80, rows: 24 };
+        host.terminal_act(window, UiIntent::Terminal { terminal: feature_workspace::TERMINAL_SCREEN_KEY, act });
+    }
+
     /// A window with one new terminal.
     fn terminal(host: &DesktopHost) -> (WindowId, ResourceLease) {
         let window = host.open_window(Surface::Workspace).window();
+        has_room(host, window);
         host.workspace_action(window, WorkspaceAction::NewTerminal).unwrap();
         (window, host.window_leases(window).remove(0))
     }
@@ -2325,7 +2365,7 @@ mod tests {
         draw(rt);
     }
 
-    fn props(host: &DesktopHost, window: WindowId) -> feature_workspace::ViewProps {
+    pub(super) fn props(host: &DesktopHost, window: WindowId) -> feature_workspace::ViewProps {
         let core = host.core.borrow();
         core.workspace_page_props(window, core.windows.get(&window).unwrap())
     }
@@ -2399,7 +2439,7 @@ mod tests {
 
     fn shown_text(host: &DesktopHost, window: WindowId) -> Option<String> {
         match page_state(host, window) {
-            PreviewPaneState::Ready { body: PreviewBodyView::Text { text }, .. } => Some(text),
+            PreviewPaneState::Ready { body: PreviewBodyView::Text { text, .. }, .. } => Some(text.to_string()),
             _ => None,
         }
     }
@@ -2571,9 +2611,9 @@ mod tests {
         folder.remove("a.txt");
         press(&mut two, "workspace/tab-files");
         assert_eq!(files(&host, first), ["b.txt", "c.txt"]);
-        press_as_drawn(&mut one, &format!("{}#1", feature_workspace::FILE_OPTION_KEY));
-        host.flush_background();
-        assert_eq!(shown_text(&host, first).as_deref(), Some("b\n"));
+        press_as_drawn(&mut one, &codepuppy_ui::components::tree_row_key(feature_workspace::FILES_KEY, "b.txt"));
+        draw(&mut one);
+        assert_eq!(shown_text(&host, first).as_deref(), Some("b\n"), "{:?}", props(&host, first).preview);
     }
 
     #[test]
@@ -3358,7 +3398,7 @@ mod tests {
         choose(&mut page.rt, page.window, feature_workspace::WAY_KEY, 0);
         page.open("b.txt");
         assert_eq!((props(&page.host, page.window).draft, props(&page.host, page.window).typed.as_str()), (None, ""));
-        page.press_entry(Message::WorkspacePreviewBack);
+        page.press_entry(Message::WorkspaceFilePrevious);
         let row = line_row(&page.host, page.window, "one mine");
         choose(&mut page.rt, page.window, feature_workspace::DRAFT_KEY, row);
         page.stays_for(gone, FAILED);
@@ -3455,7 +3495,7 @@ mod tests {
         host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("b.txt") }).unwrap();
         draw(&mut page.rt);
         assert_eq!(said(&host, window), [Message::WorkspaceFileChangedOutside.key()], "in the status bar");
-        page.press_entry(Message::WorkspacePreviewBack);
+        page.press_entry(Message::WorkspaceFilePrevious);
         let row = line_row(&host, window, "one mine");
         choose(&mut page.rt, window, feature_workspace::DRAFT_KEY, row);
         page.stays_for(Message::WorkspaceFileChangedOutside, FAILED);
@@ -3746,6 +3786,7 @@ mod tests {
         });
         let open = || {
             let window = host.open_window(Surface::Workspace).window();
+            has_room(&host, window);
             host.workspace_intent(window, UiIntent::Command(feature_workspace::NEW_TERMINAL_COMMAND)).unwrap();
             host.flush_background();
             assert_eq!(props(&host, window).terminals.len(), 1, "a window sees no terminal of another");
@@ -3986,8 +4027,8 @@ mod tests {
             ("xlsxwriter.xlsx", "workspace/preview-pages", "Region     │ Total\n华东       │ 42\n"),
             ("quartz.pdf", "workspace/preview-pages", "第二行 with 中文"),
             ("reportlab.pdf", "workspace/preview-pages", "━━ 2 ━━\n\nPage two – café"),
-            ("pillow.png", "workspace/preview-image", "image/png · 48 × 32 · "),
-            ("drawing.svg", "workspace/preview-image", "image/svg+xml · 30 × 20 · "),
+            ("pillow.png", feature_workspace::PICTURE_KEY, "image/png · 48 × 32 · "),
+            ("drawing.svg", "workspace/preview-image-words", "image/svg+xml · 30 × 20 · "),
             ("drawing.svg", "workspace/preview-image-words", "架构图"),
         ];
         for (name, key, says) in expected {
@@ -3997,8 +4038,8 @@ mod tests {
             // It is drawn, and what is drawn says it.
             assert!(rt.find(feature_workspace::PREVIEW_SURFACE_KEY).is_some() && rt.find(key).is_some(), "{name}");
             let nodes = rt.accessibility_tree().nodes;
-            let drawn = nodes.iter().find(|(_, node)| node.author_id() == Some(key)).unwrap().1.value().unwrap();
-            assert!(drawn.contains(says), "{name}: {drawn}");
+            let says_it = |said: Option<&str>| said.is_some_and(|said| said.contains(says));
+            assert!(nodes.iter().any(|(_, node)| says_it(node.value()) || says_it(node.label())), "{name}: {says}");
             // The view that draws the pages or the pixels still gets the verified bytes themselves.
             let current = host.preview_pane(window).unwrap().status;
             let codepuppy_preview::PreviewStatus::Ready(ready) = current else { panic!("{name}") };
@@ -4020,12 +4061,11 @@ mod tests {
     fn picture(host: &DesktopHost, window: WindowId) -> Option<((u32, u32), usize, String)> {
         let page = feature_workspace::view(&props(host, window));
         assert_eq!(page.validate(), Ok(()));
-        let codepuppy_ui::Node::RasterImage { width, height, rgba, .. } = page.find(feature_workspace::PICTURE_KEY)?
-        else {
-            panic!("the picture is no picture")
-        };
-        let colours: BTreeSet<&[u8]> = rgba.chunks(4).collect();
-        Some(((*width, *height), colours.len(), codepuppy_platform::crypto::sha256(rgba).to_hex()))
+        let picture = page.find(feature_workspace::PICTURE_KEY)?;
+        let picture = &<&codepuppy_ui::components::PreviewPicture>::try_from(picture).unwrap().picture;
+        let colours: BTreeSet<&[u8]> = picture.rgba.chunks(4).collect();
+        let digest = codepuppy_platform::crypto::sha256(&picture.rgba).to_hex();
+        Some(((picture.width, picture.height), colours.len(), digest))
     }
 
     #[test]
@@ -4077,7 +4117,7 @@ mod tests {
         // A cut one says what it is and shows neither its own pixels nor those of the one before.
         open(&mut rt, "cut.png");
         assert_eq!(picture(&host, window), None);
-        assert!(rt.find("workspace/preview-image").is_some() && rt.find("workspace/preview-picture-failed").is_some());
+        assert!(rt.find("workspace/preview-picture-failed").is_some());
         assert_eq!(role(&rt, feature_workspace::PICTURE_KEY), None);
 
         // Pixels that arrive after the window went on are dropped.
@@ -4312,8 +4352,8 @@ mod tests {
     impl PreviewViewsPort for SilentViews {
         fn serve_documents(&self, _: Arc<dyn PreviewDocumentSource>) {}
 
-        fn laid_out_formats(&self) -> Vec<codepuppy_preview::OfficeFormat> {
-            vec![codepuppy_preview::OfficeFormat::Docx]
+        fn laid_out_formats(&self) -> Vec<codepuppy_preview::PageFormat> {
+            vec![codepuppy_preview::PageFormat::Office(codepuppy_preview::OfficeFormat::Docx)]
         }
 
         fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -4359,6 +4399,9 @@ mod tests {
             draw(rt);
         };
         let shown = || *views.shown.lock().unwrap();
+        // The page says that the text stands in for the document.
+        let said = codepuppy_ui::I18nCatalog::new(Locale::default()).text(Message::WorkspacePreviewNotLaidOut);
+        let stands_in = |rt: &Runtime<WindowShell>| rt.elements().iter().any(|info| info.text.as_deref() == Some(said));
 
         open(&mut rt, "python-docx.docx");
         // Its place is known once it was drawn.
@@ -4383,16 +4426,16 @@ mod tests {
         // The next one cannot be laid out: what it says is read instead, and the page says why.
         open(&mut rt, "textutil.docx");
         ends(&mut rt, false);
-        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_some());
+        assert!(rt.find("workspace/preview-pages").is_some() && stands_in(&rt));
         assert!(rt.find("workspace/preview-zoom").is_none() && shown().is_none());
         // Neither can one no view opens for.
         views.opens_none.store(true, Ordering::SeqCst);
         open(&mut rt, "python-docx.docx");
         draw(&mut rt);
-        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_some());
+        assert!(rt.find("workspace/preview-pages").is_some() && stands_in(&rt));
         // What the views do not lay out at all is read as text without a word about it.
         open(&mut rt, "openpyxl.xlsx");
-        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_none());
+        assert!(rt.find("workspace/preview-pages").is_some() && !stands_in(&rt));
     }
 
     fn ready_document(body: PreviewBodyView) -> PreviewPaneState {

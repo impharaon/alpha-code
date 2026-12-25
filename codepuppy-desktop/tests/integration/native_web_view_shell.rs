@@ -165,6 +165,9 @@ impl Started {
         let document = include_bytes!("../../crates/codepuppy-preview/samples/python-docx-filled.docx");
         std::fs::write(world.folder.path.join("filled.docx"), document).unwrap();
         std::fs::write(world.folder.path.join("none.docx"), "no document").unwrap();
+        let film = include_bytes!("../samples/platform-sample.mp4");
+        std::fs::write(world.folder.path.join("film.mp4"), film).unwrap();
+        std::fs::write(world.folder.path.join("none.mp4"), &film[..64]).unwrap();
         let instance = world.root.claim();
         let ownership = instance.ownership().clone();
         let composed = world.compose_on(world.engine.clone(), instance);
@@ -494,15 +497,15 @@ fn a_preview(window: &Window) -> bool {
 
 /// Puts the page that lays out documents where a package has it: this program is the application here.
 fn package_the_office_page() {
-    let runtimes = std::env::current_exe().unwrap().parent().unwrap().join("runtimes");
+    let runtimes = std::env::current_exe().unwrap().parent().unwrap().join("runtimes/engine");
     std::fs::create_dir_all(&runtimes).unwrap();
-    let page = runtimes.join("office-preview");
+    let page = runtimes.join("office-page");
     // The one of an earlier run leads to where the page lay then.
     std::fs::remove_file(&page).ok();
     std::os::unix::fs::symlink(office_page::office_page(), page).unwrap();
 }
 
-/// A Word document of one page, laid out by the view. What is no document at all is not, and is said.
+/// A Word document of one page and a film, shown by the view. What is no document at all is not, and is said.
 /// Returns whether all of it was looked at.
 fn a_document(window: &Window) -> bool {
     const REGION: &str = feature_workspace::PREVIEW_SURFACE_KEY;
@@ -527,8 +530,12 @@ fn a_document(window: &Window) -> bool {
         until("it is larger", || size() == Some(PageZoom::Percent(110)));
         assert!(window.draws_in(REGION) && !window.page_has(LAYING_OUT), "nothing is laid out again for that");
         open("none.docx");
-        seen = shows("what is no document is said", || window.page_has("workspace/preview-problem"));
+        seen = shows("what is no document is said", || window.page_has("workspace/preview-failed"));
         seen = seen && shows("and has no view", || !window.draws_in(REGION));
+        open("film.mp4");
+        seen = seen && shows("the film is there", || window.draws_in(REGION) && !window.page_has(LAYING_OUT));
+        open("none.mp4");
+        seen = seen && shows("what cannot be played is said", || window.page_has("workspace/preview-unsupported"));
     }
     window.ask(|shell| shell.host().preview_command(PreviewCommand::Close { window: shell.window() })).unwrap();
     window.go(Surface::Account);

@@ -509,8 +509,24 @@ messages! {
         en: "Code Puppy needs your permission to open this folder."
     }
     WorkspaceAuthorize = "workspace.authorize" { zh: "授权访问", en: "Grant access" }
-    WorkspacePreviewBack = "workspace.preview.back" { zh: "后退", en: "Back" }
-    WorkspacePreviewForward = "workspace.preview.forward" { zh: "前进", en: "Forward" }
+    WorkspacePreviewMode = "workspace.preview.mode" { zh: "显示模式", en: "Display mode" }
+    WorkspacePreviewSource = "workspace.preview.source" { zh: "源码", en: "Source" }
+    WorkspacePreviewRowsCut = "workspace.preview.rows-cut" {
+        zh: "只显示前 500 行",
+        en: "Only the first 500 rows are shown"
+    }
+    WorkspacePreviewPartShown = "workspace.preview.part-shown" {
+        zh: "内容较多，只显示了一部分",
+        en: "This is long: only a part of it is shown"
+    }
+    WorkspacePreviewNoJson = "workspace.preview.no-json" {
+        zh: "JSON 格式有误，按文本显示",
+        en: "This is no valid JSON: shown as text"
+    }
+    WorkspacePreviewExcerpt = "workspace.preview.excerpt" {
+        zh: "只显示了文件开头的节选",
+        en: "Only the beginning of the file is shown"
+    }
     WorkspacePreviewNotAuthorised = "workspace.preview.not-authorised" {
         zh: "没有访问这个文件的权限，未显示预览",
         en: "You don’t have access to this file, so no preview is shown."
@@ -626,7 +642,6 @@ messages! {
         zh: "新建一个，或在输入框里让助手替你跑命令。",
         en: "Create one, or ask the assistant to run commands for you from the composer."
     }
-    WorkspaceTerminalNumbered = "workspace.terminal.numbered" { zh: "终端 {number}", en: "Terminal {number}" }
     WorkspaceTerminalRunning = "workspace.terminal.running" { zh: "运行中", en: "Running" }
     WorkspaceTerminalIdle = "workspace.terminal.idle" { zh: "空闲", en: "Idle" }
     WorkspaceTerminalFenced = "workspace.terminal.fenced" {
@@ -1449,6 +1464,11 @@ messages! {
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
 
     HomeGreeting = "home.greeting" { zh: "我们要处理什么？", en: "What shall we work on?" }
+    ConfigurationNotInEffect = "configuration.not-in-effect" {
+        zh: "全局配置未生效",
+        en: "Global configuration is not active"
+    }
+    ConfigurationOpen = "configuration.open" { zh: "打开配置", en: "Open configuration" }
 
     // The sidebar with the chats of every project (`shell/chat-sidebar.tsx` of the released client).
     ShellProjects = "shell.projects" { zh: "项目", en: "Projects" }
@@ -1665,6 +1685,7 @@ messages! {
     CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
     CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
+    CodeUnnamed = "code.unnamed" { zh: "代码", en: "Code" }
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }

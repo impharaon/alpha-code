@@ -25,6 +25,7 @@ impl HostCore {
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
+            self.observe_home(window);
         }
         if surface == Surface::Account && before != surface {
             self.account_page_opened();

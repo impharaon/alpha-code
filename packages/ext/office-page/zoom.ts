@@ -10,7 +10,7 @@
  * - xlsx:画布不缩放,只记模式。
  */
 
-import { railPreviewZoomOf, type RailPreviewZoom } from "../shared/file-viewer"
+import { railPreviewZoomOf, type RailPreviewZoom } from "./wire"
 
 /** 查看器的公开入口;另读写它的 fitScale / userZoomPercent 两个字段(见文件头)。 */
 export type PptxZoomTarget = { setZoom(percent: number): Promise<void>; refreshLayout?(): void }

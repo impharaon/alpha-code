@@ -39,7 +39,7 @@ use codepuppy_platform::{
     SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError,
     WebSurfaceHandle, own_executable, packaged_resources,
 };
-use codepuppy_preview::{OfficeFormat, PreviewReadPort, Snapshot};
+use codepuppy_preview::{PageFormat, PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
 use codepuppy_storage::{
     CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, relative_path, resolve_data_layout,
@@ -491,8 +491,8 @@ impl PreviewViewsPort for PaneViews {
         self.carrier.backend().serve_documents(source);
     }
 
-    fn laid_out_formats(&self) -> Vec<OfficeFormat> {
-        OfficeFormat::ALL.into_iter().filter(|format| self.carrier.backend().lays_out(*format)).collect()
+    fn laid_out_formats(&self) -> Vec<PageFormat> {
+        PageFormat::all().filter(|format| self.carrier.backend().lays_out(*format)).collect()
     }
 
     fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -516,7 +516,8 @@ impl PreviewViewsPort for PaneViews {
 /// The page that lays out Office documents, which is packaged with the application around `executable`. A
 /// package without it shows their text.
 fn office_page(executable: &Path) -> Option<PathBuf> {
-    let page = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes)).join("office-preview");
+    let runtimes = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes));
+    let page = runtimes.join("engine").join("office-page");
     page.join("host.html").is_file().then_some(page)
 }
 

@@ -42,7 +42,6 @@ pub fn user_home() -> Result<PathBuf, PlatformError> {
 
 /// Where Windows keeps what is this user's on this computer only: the same directory in every shell of
 /// theirs, which the temporary one is not.
-#[cfg(any(not(unix), test))]
 pub(crate) fn local_data_dir() -> Option<PathBuf> {
     absolute_var("LOCALAPPDATA").or_else(|| Some(absolute_var("USERPROFILE")?.join("AppData").join("Local")))
 }
@@ -58,6 +57,19 @@ pub fn default_data_root(channel: BuildChannel) -> Result<DataRootLayout, Platfo
     };
     let root = DataRoot::new(base.join(native_data_dir(channel)))?;
     Ok(DataRootLayout { channel, root })
+}
+
+/// Where a newer release of the application waits until it is put in place. It is outside the data root: a
+/// clear takes nothing of it, and what the system removes there is fetched again.
+pub fn updates_dir(channel: BuildChannel) -> Result<PathBuf, PlatformError> {
+    let caches = if cfg!(target_os = "macos") {
+        user_home()?.join("Library").join("Caches")
+    } else if cfg!(target_os = "windows") {
+        local_data_dir().ok_or(PlatformError::HomeUnknown)?
+    } else {
+        absolute_var("XDG_CACHE_HOME").map_or_else(|| user_home().map(|home| home.join(".cache")), Ok)?
+    };
+    Ok(caches.join(native_data_dir(channel)).join("updates"))
 }
 
 /// Failure to prepare a channel data root.

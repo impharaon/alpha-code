@@ -13,26 +13,35 @@ use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::admission::InstallRefusal;
+use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::{ConversionRefusal, ConvertedPlugin};
 use codepuppy_extensions::definition::PackageTexts;
+use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
-use codepuppy_ui::Message;
+use codepuppy_storage::packages_db::{LedgerScope, PackageKey, TrustDecision};
 use codepuppy_ui::components::{Toast, ToastLook};
+use codepuppy_ui::system::PowerChange;
+use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
-    BuiltinChange, CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, PageDialog, Reading, Shown,
-    SkillRef, option_field,
+    BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
+    OptionValue, PageDialog, Reading, Shown, SkillRef, option_field,
 };
 
 use super::extensions_host::{
     AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallEnd,
-    InstallStep, PackageFetch, PackageView, ShownFile, Verdict,
+    InstallStep, PackageFetch, PackageView, ShownFile,
 };
 use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
+use crate::bindings::customization::failure_words;
 use crate::bindings::sidebar::PackageList;
 use crate::windows::PageTextField;
+
+mod project_trust;
+
+use self::project_trust::ProjectAsked;
+pub(crate) use self::project_trust::ProjectQuestion;
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
 pub(super) struct ExtensionsScope {
@@ -55,6 +64,10 @@ pub(super) struct ExtensionsScope {
     clock: Arc<dyn ClockPort>,
     /// When idle connectors were last looked for.
     swept: Option<MonotonicInstant>,
+    /// The folders of the windows as the connectors were last told of them.
+    shown: BTreeSet<CanonicalDirectory>,
+    /// When the engines were last looked at for code that does not return.
+    looked: Option<MonotonicInstant>,
     /// The packages whose files are on their way.
     fetching: usize,
     /// The presses that wait for an install another one began.
@@ -93,7 +106,7 @@ pub struct Said {
     pub look: ToastLook,
     pub message: Message,
     /// What the message names or counts.
-    pub about: Option<String>,
+    pub about: Option<ChoiceLabel>,
 }
 
 impl Said {
@@ -103,7 +116,7 @@ impl Said {
 
     /// That `message` was done with the package called `name`.
     const fn done(message: Message, name: String) -> Said {
-        Said { look: ToastLook::Success, message, about: Some(name) }
+        Said { look: ToastLook::Success, message, about: Some(ChoiceLabel::Text(name)) }
     }
 }
 
@@ -124,6 +137,8 @@ pub struct CustomizationWindow {
     /// What the window searches for.
     search: String,
     dialog: Option<PageDialog>,
+    /// How many dialogs were opened so far. An answer is for the one its press was made in.
+    opened: u64,
     /// What the window typed for the options of the package that is shown and has not saved, by option.
     option_drafts: BTreeMap<String, Redacted<String>>,
     /// The path of a file to import the window typed.
@@ -136,6 +151,8 @@ pub struct CustomizationWindow {
     said: Option<Said>,
     /// Until when the page tells it, once it was shown.
     said_until: Option<MonotonicInstant>,
+    /// What the window asks about the project of its chat, whichever page it shows.
+    project: ProjectAsked,
 }
 
 impl WindowPart for CustomizationWindow {
@@ -147,7 +164,7 @@ impl WindowPart for CustomizationWindow {
         if self.shown == Shown::List && self.channel == CustomizationChannel::default() {
             put_back(&mut self.search, left.search);
             (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
-            (self.dialog, self.option_drafts) = (left.dialog, left.option_drafts);
+            (self.dialog, self.opened, self.option_drafts) = (left.dialog, left.opened, left.option_drafts);
             self.builtin_text = left.builtin_text;
         }
     }
@@ -156,6 +173,11 @@ impl WindowPart for CustomizationWindow {
 impl CustomizationWindow {
     pub const fn channel(&self) -> CustomizationChannel {
         self.channel
+    }
+
+    /// What the window asks about the project of its chat.
+    pub const fn project_question(&self) -> Option<&ProjectQuestion> {
+        self.project.question()
     }
 
     pub const fn shown(&self) -> &Shown {
@@ -178,8 +200,36 @@ impl CustomizationWindow {
         self.dialog
     }
 
+    /// The dialog the field keyed `key` is in, and what it is about.
+    pub fn dialog_of(&self, key: &str) -> Option<(&Shown, PageDialog)> {
+        let is_in = |dialog: &PageDialog| match dialog {
+            PageDialog::Options => option_field(key).is_some(),
+            PageDialog::Import => key == IMPORT_INPUT_KEY,
+            PageDialog::Rewrite(_) => key == BUILTIN_TEXT_KEY,
+            PageDialog::DisableDefault | PageDialog::Defaults => false,
+        };
+        Some((&self.shown, self.dialog.filter(is_in)?))
+    }
+
     pub fn search(&self) -> &str {
         &self.search
+    }
+
+    fn open(&mut self, dialog: PageDialog) {
+        self.dialog = Some(dialog);
+        self.opened += 1;
+    }
+
+    /// The dialog that is open, for [`Self::close`]. `None` when none is.
+    fn open_one(&self) -> Option<u64> {
+        self.dialog.map(|_| self.opened)
+    }
+
+    /// Closes the dialog `one`, unless it is no longer the one that is open.
+    fn close(&mut self, one: Option<u64>) {
+        if one == self.open_one() {
+            self.dialog = None;
+        }
     }
 
     /// Shows `shown`. What was typed for the options of another package is gone.
@@ -267,6 +317,8 @@ pub(super) enum ExtensionsEffect {
     TellAgain(Vec<ConnectorTurn>),
     /// Something ended that other presses may wait for.
     AnswerJoined,
+    /// The user's own configuration may say something else now, and the engines that run are to work by it.
+    FollowConfiguration,
 }
 
 /// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
@@ -288,6 +340,8 @@ impl ExtensionsRestore {
             return;
         }
         put_ledger(host, self.source.open(), self.snapshot.clone(), self.generation, self.clock.as_ref());
+        // Whoever waits for what is installed waits for these as well: the first engine has them.
+        host.lock().unwrap_or_else(PoisonError::into_inner).install_preinstalled(self.clock.now_utc());
     }
 }
 
@@ -318,6 +372,10 @@ enum Step {
 
 /// The least time between two looks at the idle connectors.
 const SWEEP_NANOS: u64 = 1_000_000_000;
+
+/// The least time between two looks at the engines: as often as one gives a sign of life
+/// (`HOST_CODE_TIMING` of `packages/schema/src/codepuppy-runtime-plugins.ts`).
+const LOOK_NANOS: u64 = 5_000_000_000;
 
 pub(crate) const fn language(locale: Locale) -> &'static str {
     match locale {
@@ -362,6 +420,8 @@ impl ExtensionsScope {
             runtime_snapshot,
             clock,
             swept: None,
+            shown: BTreeSet::new(),
+            looked: None,
             fetching: 0,
             joined: Vec::new(),
             presses: 0,
@@ -623,6 +683,10 @@ impl HostCore {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
+            ExtensionsEffect::FollowConfiguration => {
+                // A lane that is full is asked again when the document is read again.
+                self.submit(self.extensions.view_job(ExtensionsHost::follow_configuration, |_, ()| None))?;
+            }
         }
         Ok(())
     }
@@ -705,6 +769,12 @@ impl HostCore {
     /// The data root was emptied: `view` is what is installed there now.
     pub(super) fn extensions_cleared(&mut self, look: ExtensionsLook) {
         self.extensions.show(look);
+        if self.extensions.lock().has_preinstalled() {
+            // It is as new now. A lane that does not take it leaves that to the next start.
+            let clock = Arc::clone(&self.extensions.clock);
+            let again = move |host: &mut ExtensionsHost| host.install_preinstalled(clock.now_utc());
+            self.submit(self.extensions.view_job(again, |_, ()| None)).ok();
+        }
     }
 
     /// `window` typed `text` as the path of a file to import.
@@ -772,7 +842,8 @@ impl HostCore {
         let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
         let generation = self.server.generation();
         let open = Job::on(LaneName::Host, move || {
-            let look = put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            let ((), look) = act_and_look(&host, |host| host.install_preinstalled(clock.now_utc()));
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
                 own.is_read = true;
                 own.show(look);
@@ -848,6 +919,8 @@ impl HostCore {
     /// and reclaims idle ones once in a while, as their limit is minutes.
     pub(super) fn sweep_connectors(&mut self) -> bool {
         let settled = self.settle_turned_connectors();
+        self.show_open_folders();
+        self.ask_about_projects();
         self.run_connectors_in_opened_folders();
         self.keep_catalog();
         let settled = self.forget_told() | settled;
@@ -901,6 +974,18 @@ impl HostCore {
             }
         }
         host.saw(shown);
+    }
+
+    /// Has the connectors know which folders the windows show, once they show others.
+    fn show_open_folders(&mut self) {
+        let shown: BTreeSet<_> = self.open_folders().collect();
+        // A busy ledger is asked again with the next turn.
+        if shown != self.extensions.shown
+            && let Ok(host) = self.extensions.host.try_lock()
+        {
+            host.show(shown.clone());
+            self.extensions.shown = shown;
+        }
     }
 
     /// Has the connectors that are on run in the folders the engine has just opened: it knows none of them
@@ -993,6 +1078,55 @@ impl HostCore {
         self.extensions.show(look);
         self.kernel.redraw();
         result
+    }
+
+    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke, in that order.
+    pub(super) fn tell_supervisor(&mut self, change: PowerChange) {
+        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.kernel.clock));
+        let tell = move || {
+            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+            match change {
+                PowerChange::WillSleep => host.system_sleeps(),
+                PowerChange::Woke { .. } => host.system_woke(clock.as_ref()),
+            }
+            nothing::<ExtensionsScope>()
+        };
+        self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place()).ok();
+    }
+
+    /// Looks once in a while whether the engines that run still give a sign of life: code of a package that does
+    /// not return holds up every chat, and no engine ends by itself for that. Such an engine is ended, and what
+    /// comes after that is as after any other loss of it.
+    pub(super) fn follow_plugin_code(&mut self) {
+        let now = self.kernel.clock.monotonic();
+        if self.extensions.looked.is_some_and(|last| now.saturating_elapsed_since(last) < LOOK_NANOS) {
+            return;
+        }
+        let Some(engine) = self.server.engine().cloned() else { return };
+        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.kernel.clock));
+        let found = {
+            // Whoever holds it is done soon.
+            let Ok(mut host) = host.try_lock() else { return };
+            host.look_at_code(&engine.signs_of_life(), clock.as_ref())
+        };
+        self.extensions.looked = Some(now);
+        if found.is_empty() {
+            return;
+        }
+        let record = move || -> Settle<ExtensionsScope> {
+            let ((), look) = act_and_look(&host, |host| host.record(&found, clock.now_utc(), None));
+            // Only now: the next engine finds held back what is not to be loaded any more.
+            for event in found {
+                if let SupervisorEvent::GenerationFailed { generation, .. } = event {
+                    engine.end_hung(generation);
+                }
+            }
+            Box::new(move |own, _, _| {
+                own.show(look);
+                None
+            })
+        };
+        self.queue(Job::on(LaneName::Host, record).within(&[]).lost_untold().in_a_kept_place()).ok();
     }
 
     /// Queues a ledger change of `window`'s press on the background lane; a lane that cannot take
@@ -1106,10 +1240,10 @@ impl HostCore {
         })
     }
 
-    /// Asks the user to sign in with a connector's service and records what they connected, for the account
-    /// that was signed in as they were asked.
-    fn authorize_connector(&mut self, press: Press, key: PackageKey) -> Job<ExtensionsScope> {
-        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key);
+    /// Asks the user to sign in with the service of the connector `part`, or of the first that waits for it, and
+    /// records what they connected, for the account that was signed in as they were asked.
+    fn authorize_connector(&mut self, press: Press, key: PackageKey, part: Option<String>) -> Job<ExtensionsScope> {
+        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key, part.as_deref());
         self.extensions.step(press, ask, move |_, pending, effects| {
             let sign_in = move || pending.run();
             effects.go_on(press.outside(LaneName::ConnectorSignIn, sign_in, move |own, granted, effects| {
@@ -1123,12 +1257,14 @@ impl HostCore {
         })
     }
 
-    /// Asks a connector whether it answers and says so in the window that pressed.
-    fn test_connection(&mut self, press: Press, key: PackageKey) -> Job<ExtensionsScope> {
+    /// Has the connector `part`, or all of the package, start and answer, and says what came of it in the window
+    /// that pressed.
+    fn test_connection(&mut self, press: Press, key: PackageKey, part: Option<String>) -> Job<ExtensionsScope> {
         let window = press.window;
         let project = self.chat_project(window).map(|(_, workspace, directory)| (workspace, directory));
-        let ask =
-            move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.connection_test(&key, window, project.as_ref());
+        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| {
+            host.connection_test(&key, part.as_deref(), window, project.as_ref())
+        };
         self.extensions.step(press, ask, move |own, test, effects| {
             let lane = own.outside_lane(LaneName::Cloud);
             effects.go_on(press.outside(
@@ -1137,14 +1273,19 @@ impl HostCore {
                 move |own, outcome, effects| {
                     let record = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.record_test(outcome);
                     effects.go_on(own.step(press, record, |_, verdict, _| {
-                        let (look, message) = match verdict {
-                            Verdict::Healthy => (ToastLook::Success, Message::CustomizationConnectorHealthy),
-                            Verdict::NeedsAuth => (ToastLook::Warning, Message::CustomizationNeedsAuth),
-                            Verdict::Failed | Verdict::Unknown => {
-                                (ToastLook::Error, Message::CustomizationConnectorFailed)
-                            }
+                        let said = match verdict {
+                            Verdict::Healthy => Said::new(ToastLook::Success, Message::CustomizationConnectorHealthy),
+                            Verdict::NeedsAuth => Said::new(ToastLook::Warning, Message::CustomizationNeedsAuth),
+                            Verdict::Unknown => Said::new(ToastLook::Error, Message::CustomizationCannotTest),
+                            Verdict::Failed(failure) => match failure.and_then(failure_words) {
+                                Some(reason) => Said {
+                                    about: Some(reason.into()),
+                                    ..Said::new(ToastLook::Error, Message::CustomizationTestFailedBecause)
+                                },
+                                None => Said::new(ToastLook::Error, Message::CustomizationConnectorFailed),
+                            },
                         };
-                        Step::Ends(Some(Said::new(look, message)))
+                        Step::Ends(Some(said))
                     }));
                     Step::GoesOn
                 },
@@ -1180,8 +1321,7 @@ impl HostCore {
 
     /// The options of the entry `window` has selected.
     fn selected_options(&self, window: WindowId) -> Option<&[OptionRow]> {
-        let state = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Customization)?;
-        let selected = state.parts.extensions().selected()?;
+        let selected = self.windows.get(&window)?.parts.extensions().selected()?;
         let mut rows = self.extensions.view.packages.iter().map(|row| (&row.package.key, &row.options));
         rows.find(|(key, _)| key.id == selected.id && key.scope == selected.scope).map(|(_, options)| &**options)
     }
@@ -1189,6 +1329,12 @@ impl HostCore {
     /// The text field of an option on the page of `window` that is keyed `key`, with what typing goes on
     /// from: what is not shown is typed anew.
     pub(super) fn option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
+        self.windows.get(&window).filter(|state| state.shows(Surface::Customization))?;
+        self.kept_option_text(window, key)
+    }
+
+    /// [`Self::option_text`], whether the window shows the page or not.
+    pub(super) fn kept_option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
         let field = option_field(key)?;
         let row = self.selected_options(window)?.get(field).filter(|row| row.kind != OptionKind::Switch)?;
         let draft = self.windows.get(&window)?.parts.extensions().option_drafts.get(&row.key);
@@ -1214,26 +1360,28 @@ impl HostCore {
     /// has it.
     fn save_options(&mut self, press: Press, item: ItemRef) -> Result<Job<ExtensionsScope>, HostError> {
         let window = press.window;
-        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = state.parts.extensions().option_drafts.clone();
+        let page = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.parts.extensions();
+        let (dialog, typed) = (page.open_one(), page.option_drafts.clone());
         let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
             host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
         };
-        Ok(self.extensions.step(press, save, move |own, saved, _| {
+        let save = self.extensions.step(press, save, move |own, saved, _| {
             if let Some(page) = own.window(window).filter(|page| page.selected() == Some(&item)) {
                 // What was typed since is not saved yet.
                 page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
                 if page.option_drafts.is_empty() {
-                    page.dialog = None;
+                    page.close(dialog);
                 }
             }
             Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
-        }))
+        });
+        // A key among them is the account's, and is not stored once that has gone.
+        Ok(save.for_its_account())
     }
 
     /// Changes the abilities the engine brings itself. The dialog the change was made in stays until the ledger
-    /// has it.
+    /// has it, and longer when something else was typed there since.
     fn change_builtin(&mut self, press: Press, change: BuiltinChange) -> Job<ExtensionsScope> {
         let said = match change {
             BuiltinChange::Defaults => Message::CustomizationBuiltinRestored,
@@ -1241,10 +1389,13 @@ impl HostCore {
         };
         let edit = customization_binding::builtin_edit(change);
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.edit_builtin(&edit, clock.now_utc());
-        let asked = |dialog: &PageDialog| !matches!(dialog, PageDialog::Options | PageDialog::Import);
+        let page = self.windows.get(&press.window).map(|state| state.parts.extensions());
+        let asked = page.map(|page| (page.open_one(), page.builtin_text.clone()));
         self.extensions.step(press, save, move |own, (), _| {
-            if let Some(page) = own.window(press.window) {
-                page.dialog = page.dialog.filter(|open| !asked(open));
+            if let (Some(page), Some((dialog, typed))) = (own.window(press.window), asked)
+                && page.builtin_text == typed
+            {
+                page.close(dialog);
             }
             Step::Ends(Some(Said::new(ToastLook::Success, said)))
         })
@@ -1255,7 +1406,8 @@ impl HostCore {
     fn import_file(&mut self, press: Press) -> Result<Job<ExtensionsScope>, HostError> {
         let window = press.window;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = state.parts.extensions().import_input.clone();
+        let page = state.parts.extensions();
+        let (dialog, typed) = (page.open_one(), page.import_input.clone());
         let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
         let path = Path::new(folder).join(typed.trim());
         if !path.is_absolute() {
@@ -1273,7 +1425,7 @@ impl HostCore {
             }));
             if let Some(page) = own.window(window).filter(|page| page.import_input == typed) {
                 page.import_input.clear();
-                page.dialog = page.dialog.filter(|open| *open != PageDialog::Import);
+                page.close(dialog);
             }
             Step::GoesOn
         }))
@@ -1301,7 +1453,9 @@ impl HostCore {
             is_checking: self.is_checking(),
             locale: self.kernel.locale,
         };
-        customization_binding::props(&facts, state.parts.extensions())
+        let mut props = customization_binding::props(&facts, state.parts.extensions());
+        props.cloud_tasks = self.cloud_task_views(window);
+        props
     }
 }
 
@@ -1319,7 +1473,7 @@ fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
         (0, gone) => (ToastLook::Info, Message::CustomizationNotListed, Some(gone)),
         (newer, _) => (ToastLook::Info, Message::CustomizationUpdatesFound, Some(newer)),
     };
-    Said { look, message, about: about.map(|count| count.to_string()) }
+    Said { look, message, about: about.map(|count| count.to_string().into()) }
 }
 
 /// The install of a converted plugin, which is called what its author calls it.
@@ -1361,6 +1515,10 @@ impl DesktopHost {
     /// background worker, so the press never waits for the disk; the page shows the committed rows
     /// until it lands, and its failure is named in the window.
     pub fn customization_action(&self, window: WindowId, action: CustomizationAction) -> Result<(), HostError> {
+        let action = match action {
+            CustomizationAction::Task(action) => return self.cloud_task_action(window, action),
+            other => other,
+        };
         let key = |item: ItemRef| PackageKey { id: item.id, scope: item.scope };
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
@@ -1381,7 +1539,7 @@ impl DesktopHost {
             CustomizationAction::ShowTab(tab) => page.tab = tab,
             CustomizationAction::ClearSearch => page.search.clear(),
             CustomizationAction::Open(dialog) => {
-                page.dialog = Some(dialog);
+                page.open(dialog);
                 if let PageDialog::Rewrite(at) = dialog {
                     let own = customization_binding::builtin(&core.extensions.view.builtin).into_iter().nth(at);
                     core.type_builtin(window, own.and_then(|own| own.text).unwrap_or_default());
@@ -1396,7 +1554,7 @@ impl DesktopHost {
                 if page.selected() != Some(&item) {
                     page.show(Shown::Package(item));
                 }
-                page.dialog = Some(PageDialog::Options);
+                page.open(PageDialog::Options);
             }
             CustomizationAction::CloseDialog => {
                 page.dialog = None;
@@ -1433,7 +1591,10 @@ impl DesktopHost {
             CustomizationAction::GrantProjectTrust(project) => {
                 let directory =
                     core.chat_project(window).map(|(_, _, directory)| directory).ok_or(HostError::NoWorkspace)?;
-                core.extensions_job(window, None, move |host, now| host.grant_project_trust(project, directory, now))?;
+                let trust = move |host: &mut ExtensionsHost, now| {
+                    host.decide_project_trust(project, directory, TrustDecision::Trusted, now)
+                };
+                core.extensions_job(window, None, trust)?;
             }
             CustomizationAction::ResetQuarantine(item) => {
                 core.extensions_job(window, None, move |host, _| host.reset_quarantine(&item.id))?;
@@ -1503,16 +1664,17 @@ impl DesktopHost {
                     Ok(())
                 })?;
             }
-            CustomizationAction::AuthorizeConnector(item) => {
+            CustomizationAction::AuthorizeConnector { item, part } => {
                 let press = core.press_in(window)?;
-                let sign_in = core.authorize_connector(press, key(item));
+                let sign_in = core.authorize_connector(press, key(item), part);
                 core.begin_press(press, Awaited::Other, sign_in)?;
             }
-            CustomizationAction::TestConnection(item) => {
+            CustomizationAction::TestConnection { item, part } => {
                 let press = core.press_in(window)?;
-                let test = core.test_connection(press, key(item));
+                let test = core.test_connection(press, key(item), part);
                 core.begin_press(press, Awaited::Other, test)?;
             }
+            CustomizationAction::Task(_) => {}
         }
         Ok(())
     }
@@ -1622,11 +1784,6 @@ impl DesktopHost {
     pub fn manifest_scans(&self) -> u64 {
         self.core.borrow().extensions.lock().manifest_scans()
     }
-
-    /// What the engine adapter knows about a connector.
-    pub fn report_connector(&self, id: PackageId, facts: ConnectorFacts) {
-        self.core.borrow_mut().extensions_inline(|host, _| host.report_connector(id, facts));
-    }
 }
 
 #[cfg(test)]
@@ -1654,7 +1811,7 @@ mod tests {
     use codepuppy_engine::sidecar_wire::{
         HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
         HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ProjectConfigViewRequest, SkillConsentRequest,
+        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ReloadOutcome, SkillConsentRequest,
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
@@ -1663,36 +1820,40 @@ mod tests {
     use codepuppy_extensions::connection::{
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
     };
+    use codepuppy_extensions::connector_failure::ConnectorFailure;
     use codepuppy_extensions::conversion::local::{LocalFile, convert};
     use codepuppy_extensions::conversion::verify_files;
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
-    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
+    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
-        CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, HttpVerb, SystemClock, TransportFailure,
+        CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, SystemClock, TransportFailure,
     };
     use codepuppy_storage::packages_db::ConnectionRecord;
     use codepuppy_storage::{PackagesDb, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
-        ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
+        Button, ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
         menu_item_key, open_key,
     };
-    use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
+    use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use feature_customization::{
-        ADD_KEY, BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, CONSENT_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE,
-        option_input, option_switch,
+        ADD_KEY, BUILTIN_SAVE_KEY, CONSENT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch,
     };
     use serde_json::{Value, json};
 
+    use super::super::input::tests::system_ended;
     use super::*;
     use crate::application::extensions_host::{
-        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
+        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
+        ConnectorSignIns, applies,
     };
+    use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
+    use crate::composition::managed_engine::tests::ReportingEngine;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -1700,13 +1861,11 @@ mod tests {
     const DAY: i64 = 86_400_000;
     const ORIGIN: &str = "https://codepuppy.cn";
     const SEED: &str = "codepuppy-desktop/tests/samples/catalog-v2";
-    const SERVER: &str = "https://mcp.supabase.com/mcp";
-    const TOKEN: &str = "held-by-the-authorizer";
     const GENERATION: EngineGeneration = EngineGeneration::new(1);
     const ACCOUNT: AccountEpoch = AccountEpoch::new(1);
     /// `idle_reaper.rs`: how long a connection may stay unused.
     const IDLE_MS: u32 = 300_000;
-    const PATIENCE: Duration = Duration::from_secs(10);
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     fn repo(path: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(path)
@@ -1734,9 +1893,21 @@ mod tests {
     struct Signatures;
 
     impl ManifestSignatureVerifier for Signatures {
-        fn verify_ed25519(&self, _key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-            decode_base64(&signature_of(message)).as_deref() == Some(signature)
+        fn verify_ed25519(&self, key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+            // Whoever signed a document says so in it.
+            let signer = serde_json::from_slice::<Value>(message).unwrap()["keyId"].take();
+            let is_signer = [BUILTIN_CATALOG_KEY, NEXT_CATALOG_KEY].into_iter().any(|own| {
+                decode_base64(own).unwrap().ends_with(key) && signer.as_str().is_none_or(|id| id == key_id(own))
+            });
+            is_signer && decode_base64(&signature_of(message)).as_deref() == Some(signature)
         }
+    }
+
+    /// A key the published trust names beside the one the app knows.
+    const NEXT_CATALOG_KEY: &str = "MCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn key_id(key: &str) -> String {
+        TrustRoot::from_spki_base64(key).unwrap().key_id.as_str().to_owned()
     }
 
     /// One published package: its definition and its ZIP.
@@ -1789,7 +1960,18 @@ mod tests {
         /// A published package that runs code of its own, which the user has to agree to: the files of
         /// [`superpowers`], as they are in the ZIP.
         fn with_code() -> Offer {
-            let ConvertedPlugin { definition, files } = superpowers();
+            Self::of(sample("opencode"))
+        }
+
+        /// A published package whose command has the name of one the application brings.
+        fn with_a_command_of_ours() -> Offer {
+            let mut plugin = sample("claude:feature-dev");
+            let mut entries = plugin.definition["entries"].as_array_mut().unwrap().iter_mut();
+            entries.find(|entry| entry["kind"] == "command").unwrap()["sourceName"] = json!("review");
+            Self::of(plugin)
+        }
+
+        fn of(ConvertedPlugin { definition, files }: ConvertedPlugin) -> Offer {
             let long = |value: usize| u32::try_from(value).unwrap().to_le_bytes();
             let (mut zip, mut listed) = (Vec::new(), Vec::new());
             for (path, content) in &files {
@@ -1836,7 +2018,6 @@ mod tests {
     #[derive(Default)]
     struct Web {
         files: Mutex<HashMap<String, Vec<u8>>>,
-        handshakes: AtomicUsize,
         /// The addresses that were asked, in order.
         asked: Mutex<Vec<String>>,
         /// The address that does not answer for as long as it is this one.
@@ -1845,6 +2026,8 @@ mod tests {
         once: Mutex<HashMap<String, Vec<u8>>>,
         /// The catalogs, by sequence, that the trust document takes back.
         revoked: Mutex<Vec<u32>>,
+        /// Whether [`NEXT_CATALOG_KEY`] signs what is published.
+        signs_with_next: std::sync::atomic::AtomicBool,
     }
 
     impl Web {
@@ -1886,7 +2069,8 @@ mod tests {
         /// Publishes the `sequence`-th catalog the way alpha-web does (`catalog-channels.ts`).
         fn publish(&self, sequence: u32, offers: &[Offer]) {
             let base = format!("{ORIGIN}/catalog/v2");
-            let key = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY).unwrap().key_id;
+            let is_next = self.signs_with_next.load(Ordering::SeqCst);
+            let key = key_id(if is_next { NEXT_CATALOG_KEY } else { BUILTIN_CATALOG_KEY });
             let iso = |millis| format_iso_utc(UtcTimestamp::from_epoch_millis(millis));
             let version = format!("2025-12-06.{sequence}");
             for offer in offers {
@@ -1906,12 +2090,14 @@ mod tests {
                 document.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
                 document.to_string().into_bytes()
             };
-            let trusted = json!({
-                "keyId": key.as_str(),
-                "publicKey": BUILTIN_CATALOG_KEY,
-                "status": "active",
-                "notBefore": iso(NOW - DAY),
-                "notAfter": iso(NOW + 300 * DAY),
+            let trusted = [BUILTIN_CATALOG_KEY, NEXT_CATALOG_KEY].map(|public| {
+                json!({
+                    "keyId": key_id(public),
+                    "publicKey": public,
+                    "status": "active",
+                    "notBefore": iso(NOW - DAY),
+                    "notAfter": iso(NOW + 300 * DAY),
+                })
             });
             let revoked = self.revoked.lock().unwrap();
             let revoked = revoked.iter().map(|sequence| {
@@ -1919,7 +2105,7 @@ mod tests {
                 json!({ "sha256": sha256, "reason": "published by mistake", "revokedAt": iso(NOW) })
             });
             let revoked: Vec<_> = revoked.collect();
-            let trust = document("trust", json!({ "keys": [trusted], "revokedTargets": revoked }));
+            let trust = document("trust", json!({ "keys": trusted, "revokedTargets": revoked }));
             let advisories = document("advisories", json!({ "records": [] }));
             let target = json!({
                 "catalogVersion": version,
@@ -1947,23 +2133,6 @@ mod tests {
                 let headers = vec![(String::from("content-type"), String::from("application/json"))];
                 Ok(HttpResponse { status, headers, body })
             };
-            if request.url().as_str() == SERVER {
-                assert_eq!(request.verb(), HttpVerb::Post);
-                self.handshakes.fetch_add(1, Ordering::SeqCst);
-                if !request.has_bearer() {
-                    return answer(401, b"{}".to_vec());
-                }
-                let reply = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "cp-l5-mcp", "version": "1.0.0" }
-                    }
-                });
-                return answer(200, reply.to_string().into_bytes());
-            }
             let url = request.url().as_str();
             self.asked.lock().unwrap().push(url.to_owned());
             let asked = std::time::Instant::now();
@@ -1988,11 +2157,14 @@ mod tests {
         stays: std::sync::atomic::AtomicBool,
         turn: std::sync::atomic::AtomicU64,
         asked: AtomicUsize,
+        /// The connector and the address they were asked for last.
+        last: Mutex<Option<(String, String)>>,
     }
 
     impl ConnectorAuthorizerPort for SignIn {
         fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
             self.asked.fetch_add(1, Ordering::SeqCst);
+            *self.last.lock().unwrap() = Some((request.entry_id.clone(), request.login.server_url.clone()));
             if self.closes.load(Ordering::SeqCst) {
                 return Err(AuthorizationFailure::Cancelled);
             }
@@ -2003,10 +2175,6 @@ mod tests {
                 reuse_key: String::from("supabase:someone"),
                 expires_at: None,
             })
-        }
-
-        fn bearer(&self, _account: &AuthorizedAccount) -> Option<Redacted<String>> {
-            Some(Redacted::new(TOKEN.to_owned()))
         }
     }
 
@@ -2055,6 +2223,8 @@ mod tests {
     struct Launcher {
         started: AtomicUsize,
         stopped: Arc<AtomicUsize>,
+        /// What the start of a connector ends in, by its name; any other runs.
+        ends: Mutex<BTreeMap<&'static str, &'static str>>,
         /// The connectors that went on or off, as it was told.
         turned: Mutex<Vec<(String, bool)>>,
         /// The connectors that were on when it was told last, each with the credentials it is given.
@@ -2063,19 +2233,17 @@ mod tests {
         keeps: std::sync::atomic::AtomicBool,
         /// The folders where the user has a connector of their own under every name.
         own: Mutex<Vec<CanonicalDirectory>>,
-        /// An engine runs that has loaded the packages.
-        has_loaded: std::sync::atomic::AtomicBool,
+        /// The engine that runs and has loaded the packages.
+        engine: Mutex<Option<ReportingEngine>>,
         /// What it was asked to load them again with.
         loads: Mutex<Vec<Value>>,
+        /// How often that was for other code of a package.
+        code_changes: AtomicUsize,
     }
 
     struct Instance(Arc<AtomicUsize>);
 
     impl ConnectorInstance for Instance {
-        fn answers(&self) -> bool {
-            true
-        }
-
         fn stop(&self, _within_ms: u32) -> StopReport {
             self.0.fetch_add(1, Ordering::SeqCst);
             StopReport::Released
@@ -2093,11 +2261,19 @@ mod tests {
     }
 
     impl ConnectorLauncher for Launcher {
-        fn launch(&self, _: &ConnectorLaunch, _: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
+        fn launch(
+            &self,
+            launch: &ConnectorLaunch,
+            _: &StartContext,
+        ) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
             self.started.fetch_add(1, Ordering::SeqCst);
             // Long enough for whoever asks at the same time to find it starting.
             std::thread::sleep(Duration::from_millis(80));
-            Ok(Arc::new(Instance(Arc::clone(&self.stopped))))
+            let name = launch.entry().unwrap().host_name.as_deref().unwrap();
+            match self.ends.lock().unwrap().get(name) {
+                Some(code) => Err(StartFailure::clean(code)),
+                None => Ok(Arc::new(Instance(Arc::clone(&self.stopped)))),
+            }
         }
 
         fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
@@ -2107,12 +2283,12 @@ mod tests {
             left.cloned().collect()
         }
 
-        fn load_packages(&self, builtin: serde_json::Map<String, Value>) -> Option<u64> {
-            let mut loads = self.loads.lock().unwrap();
-            self.has_loaded.load(Ordering::SeqCst).then(|| {
-                loads.push(Value::Object(builtin));
-                loads.len() as u64
-            })
+        fn load_packages(&self, builtin: serde_json::Map<String, Value>, is_new: bool) -> Option<u64> {
+            let engine = self.engine.lock().unwrap();
+            let engine = engine.as_ref()?;
+            self.code_changes.fetch_add(usize::from(is_new), Ordering::SeqCst);
+            self.loads.lock().unwrap().push(Value::Object(builtin));
+            Some(engine.is_asked(is_new))
         }
 
         fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
@@ -2192,10 +2368,32 @@ mod tests {
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
+                preinstalled: None,
             };
             rt.state.host().connect_customization(services).unwrap();
             settle(&mut rt);
             rt
+        }
+
+        /// An engine runs from now on that has loaded what `rt` has installed.
+        fn runs_engine(&self, rt: &Runtime<WindowShell>) {
+            let engine = ReportingEngine::new(&self.root.with_extension("engine"), host(rt).sidecar_answers());
+            *self.launcher.engine.lock().unwrap() = Some(engine);
+        }
+
+        /// Its extension reports how it took up `change`, which `then` is seen to follow from.
+        fn reports(
+            &self,
+            rt: &mut Runtime<WindowShell>,
+            (change, outcome): (u64, ReloadOutcome),
+            then: impl Fn(&Runtime<WindowShell>) -> bool,
+        ) {
+            self.launcher.engine.lock().unwrap().as_ref().unwrap().reports(change, outcome);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !then(rt) {
+                assert!(std::time::Instant::now() < deadline, "{change} {outcome:?}");
+                settle(rt);
+            }
         }
 
         /// The ledger opened beside the app, as another reader or a process that dies would.
@@ -2369,7 +2567,7 @@ mod tests {
         let host = host(rt);
         let core = host.core.borrow();
         let row = core.extensions.view.packages.iter().find(|row| &row.package.key == key)?;
-        row.connector.map(|facts| facts.health)
+        row.connector
     }
 
     /// Refreshes the catalog on the page of the packages, installs its first entry and shows its page.
@@ -2410,7 +2608,7 @@ mod tests {
         // A connector that waits for its authorization is not asked, and is not called broken.
         choose(&mut rt, Message::CustomizationTestConnection);
         assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
-        assert_eq!((notice(&rt), desk.web.handshakes.load(Ordering::SeqCst)), (None, 0));
+        assert_eq!((notice(&rt), desk.launcher.started.load(Ordering::SeqCst)), (None, 0));
 
         // A sign-in the user closes authorizes nothing.
         desk.user.closes.store(true, Ordering::SeqCst);
@@ -2425,7 +2623,7 @@ mod tests {
         assert!(rt.find("customization/detail:authorize").is_none(), "nothing is left to authorize");
         let [connection] = &desk.connections()[..] else { panic!("one authorization") };
         assert_eq!(connection.package.as_ref(), Some(&key));
-        assert!(connection.record_json.contains("someone@example.com") && !connection.record_json.contains(TOKEN));
+        assert!(connection.record_json.contains("someone@example.com"));
 
         choose(&mut rt, Message::CustomizationTestConnection);
         assert_eq!((error(&rt), notice(&rt)), (None, says(Message::CustomizationConnectorHealthy)));
@@ -2510,6 +2708,37 @@ mod tests {
         assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
     }
 
+    /// The key the app knows signs the trust that names another one, and that one all that follows.
+    #[test]
+    fn the_last_good_catalog_is_there_after_a_start_also_when_a_key_signed_it_that_came_later() {
+        let desk = Desk::new("rotated");
+        let offers = [Offer::connector(false), Offer::with_code()];
+        desk.web.publish(3, &offers[..1]);
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
+        desk.web.signs_with_next.store(true, Ordering::SeqCst);
+        for (sequence, count) in [(4, 2), (5, 1)] {
+            desk.web.publish(sequence, &offers[..count]);
+            refresh(&mut rt);
+            assert_eq!((error(&rt), offered(&rt).len()), (None, count));
+        }
+        // Twice: what is kept of a kept one is no less.
+        for _ in 0..2 {
+            drop(rt);
+            rt = desk.start();
+            press(&mut rt, "app/customize-packages");
+            assert_eq!(offered(&rt).len(), 1);
+        }
+        desk.web.publish(6, &offers);
+        refresh(&mut rt);
+        drop(rt);
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        assert_eq!(offered(&rt).len(), 2);
+    }
+
     #[test]
     fn without_services_a_press_is_refused_by_name_and_never_left_loading() {
         let desk = Desk::new("alone");
@@ -2581,15 +2810,17 @@ mod tests {
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
         install_connector(&mut rt);
-        press(&mut rt, "customization/detail:authorize");
         let host = host(&rt);
         let turn = || {
             host.poll_background();
             host.flush_background();
             std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
         };
-        let own = |is_on| vec![(String::from("supabase"), is_on), (String::from("codepuppy-video"), is_on)];
-        assert_eq!(turn(), own(true), "a newly installed package's connectors went on");
+        let video = |is_on| (String::from("codepuppy-video"), is_on);
+        assert_eq!(turn(), [video(true)], "what waits for nothing goes on without the sign-in of the other");
+        press(&mut rt, "customization/detail:authorize");
+        assert_eq!(turn(), [(String::from("supabase"), true)]);
+        let own = |is_on| vec![(String::from("supabase"), is_on), video(is_on)];
 
         let left =
             || host.pending_approvals().into_iter().map(|asked| asked.request.as_str().to_owned()).collect::<Vec<_>>();
@@ -2657,6 +2888,42 @@ mod tests {
         assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
     }
 
+    /// The code of a package that is being loaded as the lid closes is not held to the hours it slept through.
+    #[test]
+    fn the_supervisor_of_the_code_of_packages_hears_of_the_sleep_and_of_the_wake() {
+        let desk = Desk::new("told-of-the-sleep");
+        let rt = desk.start();
+        let host = host(&rt);
+        host.begin_host_code(BeginAttempt {
+            attempt_id: HostCodeAttemptId::new("hca_1").unwrap(),
+            package_id: PackageId::new("superpowers").unwrap(),
+            generation: GENERATION,
+            started_at: desk.clock.now_utc(),
+        })
+        .unwrap();
+        // The engine lives; what it loads does not come to an end.
+        let beats = std::cell::Cell::new(0);
+        let judged = |after: u32| {
+            desk.clock.advance_millis(after);
+            host.flush_background();
+            beats.set(beats.get() + 1);
+            let engines = BTreeMap::from([(GENERATION, beats.get())]);
+            host.core.borrow_mut().extensions_inline(|host, clock| host.look_at_code(&engines, clock))
+        };
+        assert_eq!(judged(0), []);
+        host.power_changed(PowerChange::WillSleep);
+        assert_eq!(judged(20_000), [], "nothing is judged while the computer sleeps");
+        assert_eq!(judged(20_000), []);
+        assert_eq!(judged(20_000), []);
+        host.power_changed(PowerChange::Woke { for_user: true });
+        assert_eq!(judged(0), [], "nor by the time that went by");
+        for _ in 0..11 {
+            assert_eq!(judged(5_000), []);
+        }
+        let failed = SupervisorEvent::GenerationFailed { generation: GENERATION, reason: TripReason::HandshakeTimeout };
+        assert!(judged(5_000).contains(&failed), "it has the time it is given at any other start");
+    }
+
     /// The connector `notes` of a file of another tool: a process that is given a key.
     fn notes_plugin() -> ConvertedPlugin {
         let servers =
@@ -2685,7 +2952,7 @@ mod tests {
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
             host.save_options(&key, &typed, now).unwrap();
             if trusted {
-                host.grant_project_trust(project, path.clone(), now).unwrap();
+                host.decide_project_trust(project, path.clone(), TrustDecision::Trusted, now).unwrap();
             }
             key
         })
@@ -2751,7 +3018,7 @@ mod tests {
         assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::NeedsConsent), Vec::new()));
         let InstallScope::Project { project_id } = key.scope.clone() else { panic!("a project's") };
         host.core.borrow_mut().extensions_inline(|host, clock| {
-            host.grant_project_trust(project_id, folder, clock.now_utc()).unwrap();
+            host.decide_project_trust(project_id, folder, TrustDecision::Trusted, clock.now_utc()).unwrap();
         });
         assert_eq!((state(&rt, &key), held()), (Some(PackageRuntimeState::Active), vec!["FAKE-a".to_owned()]));
     }
@@ -2797,6 +3064,8 @@ mod tests {
         let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
         let of_a = notes_in(&rt, "a", &folder, true);
         drop(host.open_window_in(folder.clone()));
+        // What home reads of the configuration is not a change of a package.
+        host.flush_background();
         let turn = || {
             look(&host);
             std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
@@ -2892,16 +3161,16 @@ mod tests {
             choose(&mut rt, Message::CustomizationTestConnection);
             assert_eq!((error(&rt), notice(&rt)), (None, says(Message::CustomizationConnectorHealthy)));
         }
-        assert_eq!((started(), stopped()), (1, 0), "a second test uses the instance that runs");
+        assert_eq!((started(), stopped()), (4, 2), "each test has both of its connectors start and answer anew");
         let authorized = desk.connections();
         let shown = status(&rt);
 
         desk.clock.advance_millis(IDLE_MS - 1);
         host(&rt).reclaim_idle_connectors();
-        assert_eq!((health(&rt, &key), stopped()), (Some(ConnectorHealth::Connected), 0));
+        assert_eq!((health(&rt, &key), stopped()), (Some(ConnectorHealth::Connected), 2));
         desk.clock.advance_millis(2);
         let waited = std::time::Instant::now();
-        while health(&rt, &key) != Some(ConnectorHealth::Dormant) || stopped() == 0 {
+        while health(&rt, &key) != Some(ConnectorHealth::Dormant) || stopped() < 4 {
             assert!(waited.elapsed() < PATIENCE, "the idle instance was not reclaimed");
             // The loop of the host looks again by itself.
             desk.clock.advance_millis(1_000);
@@ -2912,21 +3181,80 @@ mod tests {
         assert_eq!((status(&rt), desk.connections()), (shown, authorized), "it still is what it was");
         assert!(rt.find("customization/detail:authorize").is_none(), "nobody has to sign in again");
 
-        // Two ask at once: they share the one start.
+        // Two ask at once: they share the one start of each.
         let window = rt.state.window();
         let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
         let asked: Vec<_> =
-            (0..2).map(|_| extensions.lock().unwrap().connection_test(&key, window, None).unwrap()).collect();
+            (0..2).map(|_| extensions.lock().unwrap().connection_test(&key, None, window, None).unwrap()).collect();
         let asking: Vec<_> = asked.into_iter().map(|test| std::thread::spawn(move || test.run())).collect();
         for asking in asking {
             let outcome = asking.join().unwrap();
             assert_eq!(extensions.lock().unwrap().record_test(outcome), Ok(Verdict::Healthy));
         }
-        assert_eq!((started(), stopped()), (2, 1));
+        assert_eq!((started(), stopped()), (6, 4));
         drop(rt);
 
         let rt = desk.start();
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::Active), "nor after a restart");
+    }
+
+    /// One package brings two services that announce no sign-in: one works, the other asks for one once it is
+    /// started.
+    #[test]
+    fn each_connector_of_a_package_is_tested_and_signed_in_to_by_itself() {
+        let desk = Desk::new("two-services");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        let servers = json!({ "mcpServers": {
+            "docs": { "type": "http", "url": "https://docs.example/mcp" },
+            "notes": { "type": "http", "url": "https://notes.example/mcp" },
+        } });
+        let plugin = convert("/home/me/two.json", LocalFile::Servers(servers)).unwrap();
+        host(&rt).import_plugin(rt.state.window(), plugin, InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, &format!("{CONSENT_KEY}:allow"));
+        open_installed(&mut rt);
+        let package = host(&rt).core.borrow().extensions.view.packages[0].package.key.id.clone();
+        let package = package.as_str();
+        let row = |name: &str| format!("customization/installed/all/{package}/mcp:{name}");
+        let words = |rt: &Runtime<WindowShell>, name| {
+            let status = page(rt).component::<StatusMark>(&format!("{}:status", row(name))).cloned();
+            let ChoiceLabel::Message(word) = status.unwrap().label.unwrap() else { panic!("a word of ours") };
+            word
+        };
+        let offers = |rt: &Runtime<WindowShell>, name: &str, button: &str| {
+            page(rt).component::<Button>(&format!("{}:{button}", row(name))).is_some()
+        };
+        let (ready, sign_in) = (Message::CustomizationWordReady.key(), Message::CustomizationWordSignIn.key());
+        desk.launcher.ends.lock().unwrap().insert("notes", CONNECTOR_NEEDS_SIGN_IN);
+
+        press(&mut rt, &format!("{}:test", row("docs")));
+        assert_eq!(notice(&rt), says(Message::CustomizationConnectorHealthy));
+        assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 1, "nobody asked for the other");
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready; 2]);
+
+        press(&mut rt, &format!("{}:test", row("notes")));
+        assert_eq!(notice(&rt), says(Message::CustomizationNeedsAuth));
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready, sign_in]);
+        assert!(offers(&rt, "docs", "test") && offers(&rt, "notes", "authorize"));
+
+        press(&mut rt, &format!("{}:authorize", row("notes")));
+        let asked = desk.user.last.lock().unwrap().clone().unwrap();
+        assert_eq!((asked.0.as_str(), asked.1.as_str()), ("mcp:notes", "https://notes.example/mcp"));
+        let [connection] = &desk.connections()[..] else { panic!("one sign-in") };
+        assert!(connection.record_json.contains("mcp:notes") && !connection.record_json.contains("mcp:docs"));
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready; 2]);
+
+        // The engine's own word for what is missing reaches the row and the message.
+        desk.launcher.ends.lock().unwrap().insert("notes", ConnectorFailure::ProgramMissing.code());
+        press(&mut rt, &format!("{}:test", row("notes")));
+        let because = "本次测试失败：缺少启动它需要的程序";
+        assert_eq!(notice(&rt).as_deref(), Some(because));
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready, Message::CustomizationConnectorFailed.key()]);
+        let shown = page(&rt);
+        let shown = shown.component::<SettingRow>(&row("notes")).unwrap();
+        assert_eq!(shown.description, Some(ChoiceLabel::Text(because.to_owned())));
+        assert_eq!(status(&rt), says(Message::CustomizationConnectorFailed), "nor is the package called ready");
     }
 
     /// The engine that asks the host in these tests.
@@ -2941,8 +3269,13 @@ mod tests {
 
     /// The kernel's conversion of `obra/superpowers`: a skill and an engine plugin module.
     fn superpowers() -> ConvertedPlugin {
+        sample("opencode")
+    }
+
+    /// What the kernel made of a real plugin.
+    fn sample(name: &str) -> ConvertedPlugin {
         let samples = json_file("codepuppy-desktop/crates/codepuppy-extensions/testdata/converted-plugins.json");
-        let sample = &samples["samples"]["opencode"];
+        let sample = &samples["samples"][name];
         let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
         ConvertedPlugin {
             definition: serde_json::from_slice(&bytes(&sample["definition"])).unwrap(),
@@ -3055,6 +3388,41 @@ mod tests {
         assert!(matches!(begin(&rt, &load), HostCodeBeginReply::Admitted(_)), "it loads again");
     }
 
+    /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button
+    /// does it where it can, on the page of the package where that says how it goes.
+    #[test]
+    fn a_package_that_waits_for_a_sign_in_is_a_problem_whose_button_signs_in() {
+        let desk = Desk::new("problem");
+        let offer = Offer::connector(false);
+        let key = offer.key();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        let listed = |rt: &Runtime<WindowShell>| {
+            let host = host(rt);
+            let core = host.core.borrow();
+            let state = core.windows.get(&rt.state.window()).unwrap();
+            let words = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+            let problems = core.problem_views(state).into_iter();
+            let title = words.filled(Message::ProblemNeedsSignIn, "音视频理解");
+            problems.map(|problem| (problem.title == title, problem.action)).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&rt), []);
+        install_connector(&mut rt);
+        assert_eq!(listed(&rt), [(true, Message::ProblemSignIn)]);
+        choose(&mut rt, Message::CustomizationTurnOn);
+        assert_eq!((state(&rt, &key), listed(&rt)), (Some(PackageRuntimeState::Disabled), Vec::new()), "it is off");
+        choose(&mut rt, Message::CustomizationTurnOn);
+
+        host(&rt).set_surface(rt.state.window(), Surface::Conversation);
+        settle(&mut rt);
+        press(&mut rt, PROBLEMS_KEY);
+        press(&mut rt, "app/problems-list/app/package/all/package:video-solve");
+        assert_eq!((error(&rt), desk.user.asked.load(Ordering::SeqCst)), (None, 1));
+        assert_eq!(status(&rt), says(Message::CustomizationWordReady), "on its own page");
+        assert_eq!(listed(&rt), []);
+        assert!(rt.find(PROBLEMS_KEY).is_none());
+    }
+
     #[test]
     fn a_project_package_and_the_projects_own_settings_wait_for_the_users_trust() {
         let desk = Desk::new("trust");
@@ -3068,19 +3436,45 @@ mod tests {
         press(&mut rt, "customization/consent:allow");
         open_installed(&mut rt);
         assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordConfirm)));
-        let trusted = |rt: &Runtime<WindowShell>, directory: &CanonicalDirectory| {
-            let request = ProjectConfigViewRequest { directory: directory.clone() };
-            match ask(rt, SidecarInbound::ProjectConfigView(request)) {
-                HostReply::ProjectConfigView(view) => view.trusted(),
-                other => panic!("{other:?}"),
-            }
-        };
-        assert!(!trusted(&rt, &directory));
+        desk.runs_engine(&rt);
+        let decided = || desk.published()["projectTrust"].clone();
+        let loads = || desk.launcher.loads.lock().unwrap().len();
+        assert_eq!((decided(), loads()), (json!([]), 0));
 
         press(&mut rt, "customization/project-trust-allow");
-        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordReady)));
-        assert!(trusted(&rt, &directory));
-        assert!(!trusted(&rt, &CanonicalDirectory::new("/tmp/cp-hub-elsewhere").unwrap()), "only this project");
+        // The engine that runs has the code of the plugin only with its next start.
+        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordApplies)));
+        let decided = decided();
+        let [only] = &decided.as_array().unwrap()[..] else { panic!("only this project: {decided}") };
+        assert_eq!((&only["projectPath"], &only["decision"]), (&json!(directory.as_str()), &json!("trusted")));
+        assert_eq!(loads(), 1);
+    }
+
+    /// An engine that runs is asked to take up a project's own settings when the user allowed them, and nothing when
+    /// they did not: it has none of them.
+    #[test]
+    fn an_engine_that_runs_takes_up_a_project_once_the_user_allowed_it() {
+        let desk = Desk::new("trusted-anew");
+        let mut rt = desk.start();
+        desk.runs_engine(&rt);
+        let loads = || desk.launcher.loads.lock().unwrap().len();
+        let decide = |rt: &Runtime<WindowShell>, folder: &str, decision| {
+            let path = CanonicalDirectory::new(folder).unwrap();
+            let project = ProjectId::new(Sha256Digest::hash_bytes(folder.as_bytes()).to_hex()).unwrap();
+            let decide = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
+                host.decide_project_trust(project, path, decision, clock.now_utc())
+            };
+            host(rt).core.borrow_mut().extensions_inline(decide).unwrap();
+        };
+        decide(&rt, "/tmp/cp-hub-words", TrustDecision::Denied);
+        assert_eq!(loads(), 0);
+        decide(&rt, "/tmp/cp-hub-programs", TrustDecision::Trusted);
+        assert_eq!(loads(), 1);
+        decide(&rt, "/tmp/cp-hub-programs", TrustDecision::Trusted);
+        assert_eq!(loads(), 1, "that is nothing new");
+        decide(&rt, "/tmp/cp-hub-programs", TrustDecision::Denied);
+        assert_eq!(loads(), 2, "it may not keep what is no longer allowed");
+        settle(&mut rt);
     }
 
     #[test]
@@ -3230,6 +3624,25 @@ mod tests {
         assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::NeedsAuth)));
         assert!(on_record(&desk, &key) && desk.published_package(&key).is_some());
         assert!(page(&rt).find("customization/request").is_none());
+    }
+
+    /// As in the released client (`acceptedCatalogPackage`).
+    #[test]
+    fn a_published_package_with_a_command_of_ours_is_not_installed() {
+        let desk = Desk::new("catalog-command");
+        let offer = Offer::with_a_command_of_ours();
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        let install = first_offer(&rt);
+        press(&mut rt, &install);
+        assert_eq!(failure(&rt), Some(Message::CustomizationCannotRun.key()));
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let HostReply::HubInstall(reply) = ask(&rt, SidecarInbound::HubInstall(request)) else { panic!() };
+        assert_eq!(reply, HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        assert!(!on_record(&desk, &offer.key()) && desk.web.times(&offer.address()) == 0);
     }
 
     #[test]
@@ -3608,7 +4021,7 @@ mod tests {
         press_only(&mut rt, &install);
         until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
 
-        host(&rt).settings_action(rt.state.window(), SettingsAction::ClearData).unwrap();
+        host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
         let pressed = std::time::Instant::now();
         until(&mut rt, "the clear goes on", |rt| {
             let phase = host(rt).clear_phase();
@@ -3963,13 +4376,14 @@ mod tests {
     /// The extension of an engine follows most of a change by itself. For the rest the engine loads its
     /// configuration again (`ledgerDelta` of the released client).
     #[test]
-    fn another_content_of_a_skill_counts_once_every_engine_that_runs_has_loaded_it() {
+    fn a_skill_that_came_went_or_changed_counts_once_every_engine_that_runs_has_loaded_it() {
         let desk = Desk::new("load-again");
         let mut rt = desk.start();
-        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        desk.runs_engine(&rt);
         let asked = || desk.launcher.loads.lock().unwrap().clone();
-        let loaded = |rt: &Runtime<WindowShell>, change| {
-            host(rt).core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(change));
+        let is = |key: &PackageKey, wanted| {
+            let key = key.clone();
+            move |rt: &Runtime<WindowShell>| state(rt, &key) == Some(wanted)
         };
         let path = desk.root.join("other-tool/skills/notes/SKILL.md");
         let imports = |rt: &mut Runtime<WindowShell>, says: &str| {
@@ -3978,34 +4392,140 @@ mod tests {
             press(rt, "customization/consent:allow");
             assert_eq!(error(rt), None);
         };
-        imports(&mut rt, "Write it down.");
-        let [key] = &imported(&desk)[..] else { panic!("one package") };
-        assert_eq!(
-            (state(&rt, key), asked()),
-            (Some(PackageRuntimeState::Active), vec![]),
-            "a new one is there at once"
+        // It reads what a package says of its agents by itself.
+        press(&mut rt, "app/customize-agents");
+        import_file(
+            &mut rt,
+            &desk.root.join("other-tool/agents/reader.md"),
+            b"---\ndescription: Reads\n---\n\nRead.\n",
         );
+        press(&mut rt, "customization/consent:allow");
+        let [agent] = &imported(&desk)[..] else { panic!("one package") };
+        assert_eq!((state(&rt, agent), asked()), (Some(PackageRuntimeState::Active), vec![]));
 
+        imports(&mut rt, "Write it down.");
+        let mut both = imported(&desk);
+        both.retain(|key| key != agent);
+        let [key] = &both[..] else { panic!("one more package") };
+        let (loads, is_active) = (PackageRuntimeState::PendingReload, is(key, PackageRuntimeState::Active));
+        assert_eq!((state(&rt, key), asked()), (Some(loads), vec![json!({})]), "a new one");
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), &is_active);
         imports(&mut rt, "Write it down twice.");
-        assert_eq!((state(&rt, key), asked()), (Some(PackageRuntimeState::PendingReload), vec![json!({})]));
+        assert_eq!((state(&rt, key), asked().len()), (Some(loads), 2));
         let edit = BuiltinEdit::Hide { agent: String::from("plan"), is_hidden: true };
         host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(&edit, clock.now_utc())).unwrap();
-        assert_eq!(asked()[1..], [json!({ "agents": { "plan": { "hidden": true } } })]);
-        loaded(&rt, 0);
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload), "of an earlier change");
-        loaded(&rt, 1);
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active));
+        assert_eq!(asked()[2..], [json!({ "agents": { "plan": { "hidden": true } } })]);
+        desk.reports(&mut rt, (2, ReloadOutcome::Reloaded), &is_active);
+        let switch = |rt: &Runtime<WindowShell>, is_on| {
+            let host = host(rt);
+            let mut core = host.core.borrow_mut();
+            core.extensions_inline(|host, clock| host.set_enabled(key, is_on, clock.now_utc())).unwrap();
+        };
+        switch(&rt, false);
+        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Disabled), 4));
+        switch(&rt, true);
+        assert_eq!((state(&rt, key), asked().len()), (Some(loads), 5), "and on");
 
         // Without an engine there is nothing to wait for: the next one reads what is there.
-        imports(&mut rt, "Write it down three times.");
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload));
-        desk.launcher.has_loaded.store(false, Ordering::SeqCst);
+        desk.launcher.engine.lock().unwrap().take().unwrap().ends();
         imports(&mut rt, "Never mind.");
-        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Active), 3));
+        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Active), 5));
         drop(rt);
         let rt = desk.start();
         let builtin = host(&rt).core.borrow().extensions.view.builtin.engine_config();
         assert_eq!(Value::Object(builtin), json!({ "agents": { "plan": { "hidden": true } } }), "it is kept");
+    }
+
+    /// An engine that could not load what changed goes on with what it had. That is said on every page there is
+    /// something of it, until an engine has it.
+    #[test]
+    fn what_an_engine_could_not_load_is_said_until_one_has_it() {
+        let desk = Desk::new("not-loaded");
+        let mut rt = desk.start();
+        let path = desk.root.join("other-tool/skills/notes/SKILL.md");
+        let imports = |rt: &mut Runtime<WindowShell>, says: &str| {
+            press(rt, "app/customize-skills");
+            import_file(rt, &path, format!("---\nname: notes\ndescription: Takes notes\n---\n\n{says}\n").as_bytes());
+            press(rt, "customization/consent:allow");
+            assert_eq!(error(rt), None);
+        };
+        imports(&mut rt, "Write it down.");
+        desk.runs_engine(&rt);
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+        let beside = format!("customization/installed/all/{}:status", key.id.as_str());
+        let word = |rt: &Runtime<WindowShell>| page(rt).component::<StatusMark>(&beside)?.label.as_ref().map(told);
+        let notice = |rt: &Runtime<WindowShell>| page(rt).find("customization/not-loaded").is_some();
+
+        imports(&mut rt, "Write it down twice.");
+        press(&mut rt, "app/customize-packages");
+        assert_eq!((word(&rt), notice(&rt)), (says(Message::CustomizationWordApplies), false));
+        desk.reports(&mut rt, (1, ReloadOutcome::Failed), notice);
+        assert_eq!(word(&rt), says(Message::CustomizationWordNotLoaded));
+        press(&mut rt, "app/customize-agents");
+        assert!(notice(&rt), "what counts for the engine is not only of one page");
+
+        // Its next try, or that of the engine in its place.
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), |rt| !notice(rt));
+        press(&mut rt, "app/customize-packages");
+        assert_eq!(word(&rt), None);
+
+        // The same of what is no package.
+        let edit = BuiltinEdit::Hide { agent: String::from("plan"), is_hidden: true };
+        host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(&edit, clock.now_utc())).unwrap();
+        desk.reports(&mut rt, (2, ReloadOutcome::Failed), notice);
+        desk.launcher.engine.lock().unwrap().as_ref().unwrap().ends();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while notice(&rt) {
+            assert!(std::time::Instant::now() < deadline, "the one that starts next has it");
+            settle(&mut rt);
+        }
+    }
+
+    /// An engine takes the code of a package as it starts. Whatever changes which code that is has another take the
+    /// place of the one that runs, and nothing else does (`hostCodeDefinitions` of the released client).
+    #[test]
+    fn other_code_of_a_package_counts_once_an_engine_was_started_with_it() {
+        let desk = Desk::new("code-again");
+        let mut rt = desk.start();
+        desk.runs_engine(&rt);
+        press(&mut rt, "app/customize-packages");
+        let id = superpowers().definition["id"].as_str().unwrap().to_owned();
+        let key = PackageKey { id: PackageId::new(id).unwrap(), scope: InstallScope::Global };
+        host(&rt).import_plugin(rt.state.window(), superpowers(), InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, "customization/consent:allow");
+        let asked = || (desk.launcher.loads.lock().unwrap().len(), desk.launcher.code_changes.load(Ordering::SeqCst));
+        assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), (1, 1)));
+
+        // Its skill the engine takes up as it runs.
+        let part = |entry: &str| (key.clone(), entry.to_owned());
+        let switch = |rt: &Runtime<WindowShell>, (key, entry): (PackageKey, String), is_on| {
+            let host = host(rt);
+            let mut core = host.core.borrow_mut();
+            core.extensions_inline(|host, clock| host.set_component_enabled(&key, entry, is_on, clock.now_utc()))
+                .unwrap();
+        };
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), |_| true);
+        settle(&mut rt);
+        assert_eq!(
+            state(&rt, &key),
+            Some(PackageRuntimeState::PendingReload),
+            "the engine is still the one without it"
+        );
+        desk.launcher.engine.lock().unwrap().take().unwrap().ends();
+        desk.runs_engine(&rt);
+        let is_active = |rt: &Runtime<WindowShell>| state(rt, &key) == Some(PackageRuntimeState::Active);
+        desk.reports(&mut rt, (0, ReloadOutcome::Waiting), is_active);
+        switch(&rt, part("skill:skills/using-superpowers/SKILL.md"), false);
+        assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), (2, 1)));
+
+        let code = plugin_entry(&desk, &key)["entry"]["id"].as_str().unwrap().to_owned();
+        for (is_on, asked_by_then) in [(false, (3, 2)), (true, (4, 3))] {
+            switch(&rt, part(&code), is_on);
+            assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), asked_by_then));
+        }
+        host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.uninstall(&key, clock.now_utc())).unwrap();
+        assert_eq!((state(&rt, &key), asked()), (None, (5, 4)), "it ran in the engine until now");
     }
 
     /// A press never waits for the ledger. While its lane is busy the window goes on drawing what is on record,
@@ -4039,13 +4559,20 @@ mod tests {
         press_entry(&mut rt, switch);
         assert_eq!(host(&rt).pending_background_jobs(), 2, "the press only queued the change");
         assert_eq!(on_record(&rt), before);
+        let release_next = host(&rt).core.borrow_mut().hold_lane(LaneName::Host);
         press_entry(&mut rt, remove);
         assert_eq!(on_record(&rt), before);
         assert_eq!(desk.published(), published, "nothing was written yet");
 
         release.send(()).unwrap();
+        until(&mut rt, "switched off", |rt| state(rt, &key) == Some(PackageRuntimeState::Disabled));
+        assert_eq!((error(&rt), status(&rt)), (None, says(Message::CustomizationWordOff)));
+        let entries = desk.published_package(&key).unwrap()["entries"].take();
+        assert!(entries.as_array().unwrap().iter().all(|entry| entry["enabled"] == json!(false)), "{entries}");
+
+        release_next.send(()).unwrap();
         settle(&mut rt);
-        assert_eq!((error(&rt), state(&rt, &key), status(&rt)), (None, None, None), "switched off, then removed");
+        assert_eq!((error(&rt), state(&rt, &key), status(&rt)), (None, None, None), "and then removed");
         assert_eq!(desk.published_package(&key), None);
     }
 
@@ -4054,7 +4581,7 @@ mod tests {
     fn the_abilities_of_the_engine_are_changed_on_the_page_and_stay_so() {
         let desk = Desk::new("builtin");
         let mut rt = desk.start();
-        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        desk.runs_engine(&rt);
         let review = "customization/builtin/command:review:menu";
         let text = |rt: &Runtime<WindowShell>| page(rt).component::<TextArea>(BUILTIN_TEXT_KEY).unwrap().value.clone();
         let says = |rt: &Runtime<WindowShell>, name: &str| {
@@ -4103,6 +4630,73 @@ mod tests {
         assert_eq!(desk.launcher.loads.lock().unwrap().last(), Some(&json!({})));
     }
 
+    /// What is saved is what the dialog said as it was pressed. What is typed since stays in it, and so does a
+    /// dialog that was opened since, whatever it is for.
+    #[test]
+    fn a_late_answer_closes_only_the_dialog_it_is_for() {
+        let desk = Desk::new("late-answer");
+        let mut offer = Offer::connector(false);
+        let folder =
+            json!({ "type": "string", "title": "Folder", "description": "", "required": false, "sensitive": false });
+        offer.definition["options"] = json!({ "a_folder": folder });
+        let item = ItemRef { id: offer.key().id, scope: offer.key().scope };
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        let act = |rt: &Runtime<WindowShell>, action| host(rt).customization_action(window, action).unwrap();
+        // While the change waits, what the user does meanwhile, and then its answer.
+        let answered_after = |rt: &mut Runtime<WindowShell>, change, meanwhile: &dyn Fn(&Runtime<WindowShell>)| {
+            let release = host(rt).core.borrow_mut().hold_lane(LaneName::Host);
+            act(rt, change);
+            meanwhile(rt);
+            release.send(()).unwrap();
+            settle(rt);
+            assert_eq!(error(rt), None);
+        };
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        act(&rt, CustomizationAction::Install(item.clone()));
+        settle(&mut rt);
+
+        let review = "customization/builtin/command:review:menu";
+        let text = |rt: &Runtime<WindowShell>| Some(page(rt).component::<TextArea>(BUILTIN_TEXT_KEY)?.value.clone());
+        let saves = |rt: &Runtime<WindowShell>| {
+            let host = host(rt);
+            let core = host.core.borrow();
+            let props = core.customization_props(window, core.windows.get(&window).unwrap());
+            feature_customization::intent_action(&props, UiIntent::Command("customization.builtin.save")).unwrap()
+        };
+        press(&mut rt, "app/customize-skills");
+        choose_in(&mut rt, review, Message::CustomizationRewrite);
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "先看接口");
+        let change = saves(&rt);
+        answered_after(&mut rt, change, &|rt| {
+            assert!(host(rt).handle_ime(window, &Ime::Commit(String::from("再看测试")), Some(BUILTIN_TEXT_KEY)));
+        });
+        assert_eq!(text(&rt).as_deref(), Some("先看接口再看测试"), "it was not saved yet");
+        press(&mut rt, "customization/builtin-cancel");
+        choose_in(&mut rt, review, Message::CustomizationRewriteAgain);
+        assert_eq!(text(&rt).as_deref(), Some("先看接口"));
+
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "和测试");
+        let change = saves(&rt);
+        answered_after(&mut rt, change, &|rt| {
+            act(rt, CustomizationAction::CloseDialog);
+            act(rt, CustomizationAction::Open(PageDialog::Defaults));
+        });
+        assert!(page(&rt).find("customization/builtin-defaults").is_some(), "nobody answered it");
+        act(&rt, CustomizationAction::CloseDialog);
+
+        act(&rt, CustomizationAction::OpenOptions(item.clone()));
+        settle(&mut rt);
+        type_text(&mut rt, option_input(0), "/tmp");
+        answered_after(&mut rt, CustomizationAction::SaveOptions(item), &|rt| {
+            act(rt, CustomizationAction::CloseDialog);
+            act(rt, CustomizationAction::Open(PageDialog::Import));
+        });
+        assert!(page(&rt).find(IMPORT_INPUT_KEY).is_some(), "the path was not typed yet");
+    }
+
     #[test]
     fn a_file_that_cannot_be_imported_is_named_so_and_its_path_can_be_corrected() {
         let desk = Desk::new("import-refused");
@@ -4131,6 +4725,78 @@ mod tests {
         .unwrap();
         press(&mut rt, IMPORT_KEY);
         assert_eq!((error(&rt), page(&rt).find("customization/consent").is_some()), (None, true));
+    }
+
+    /// The page is left by a key command, by the press on a notice or for another field while letters are composed
+    /// in a field of a dialog: they stay in the field they were written in, and never go into that of another
+    /// dialog that has the same key.
+    #[test]
+    fn unfinished_letters_stay_with_the_dialog_they_were_written_in() {
+        let desk = Desk::new("options-composed");
+        let mut offer = Offer::connector(false);
+        let option = |title: &str, secret: bool| json!({ "type": "string", "title": title, "description": title, "required": false, "sensitive": secret });
+        offer.definition["options"] = json!({ "a_folder": option("Folder", false), "b_key": option("Key", true) });
+        let mut second = offer.clone();
+        (second.definition["id"], second.definition["name"]) = (json!("package:second"), json!("second"));
+        let [own, other] = [&offer, &second].map(|offer| ItemRef { id: offer.key().id, scope: offer.key().scope });
+        desk.web.publish(1, &[offer, second]);
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        let act = |rt: &mut Runtime<WindowShell>, action: CustomizationAction| {
+            host(rt).customization_action(window, action).unwrap();
+            settle(rt);
+        };
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        act(&mut rt, CustomizationAction::Install(own.clone()));
+        act(&mut rt, CustomizationAction::Install(other.clone()));
+        act(&mut rt, CustomizationAction::OpenOptions(own.clone()));
+        assert_eq!(error(&rt), None);
+        let compose = |rt: &mut Runtime<WindowShell>, at: &str| {
+            press_only(rt, at);
+            rt.ime(Ime::Preedit(String::from("zi ti"), None, Vec::new()));
+            rt.frame(0.0);
+        };
+
+        compose(&mut rt, option_input(0));
+        host(&rt).set_surface(window, Surface::Settings);
+        assert!(system_ended(&mut rt), "the system goes on with it");
+        host(&rt).set_surface(window, Surface::Customization);
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("zi ti"), "left by a key command");
+
+        compose(&mut rt, option_input(0));
+        rt.update(|_, tx| tx.focus(option_input(1), true));
+        assert!(system_ended(&mut rt));
+        compose(&mut rt, option_input(1));
+        host(&rt).set_surface(window, Surface::Settings);
+        assert!(system_ended(&mut rt));
+        host(&rt).set_surface(window, Surface::Customization);
+        settle(&mut rt);
+        let both = |rt: &Runtime<WindowShell>| [0, 1].map(|at| field(rt, option_input(at)).unwrap());
+        assert_eq!(both(&rt), ["zi tizi ti", ""], "a secret one keeps no dots");
+
+        compose(&mut rt, option_input(0));
+        host(&rt).customization_action(window, CustomizationAction::OpenOptions(other)).unwrap();
+        system_ended(&mut rt);
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "the other package was never typed for");
+        act(&mut rt, CustomizationAction::OpenOptions(own));
+        compose(&mut rt, option_input(0));
+        press(&mut rt, "customization/options-cancel");
+        press(&mut rt, "customization/detail-options");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "what was given up is not there again");
+        press(&mut rt, "customization/options-cancel");
+
+        // The words for one ability of the engine are not those for the next.
+        press(&mut rt, "app/customize-agents");
+        act(&mut rt, CustomizationAction::Open(PageDialog::Rewrite(0)));
+        compose(&mut rt, BUILTIN_TEXT_KEY);
+        host(&rt).customization_action(window, CustomizationAction::Open(PageDialog::Rewrite(1))).unwrap();
+        system_ended(&mut rt);
+        settle(&mut rt);
+        let words = page(&rt).component::<TextArea>(BUILTIN_TEXT_KEY).unwrap().value.clone();
+        assert_eq!(words, "");
     }
 
     /// `PluginOption` of the kernel: a number is one, and what does not fit saves none of the form.

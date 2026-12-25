@@ -21,7 +21,7 @@ import path from "node:path"
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-mcp-first-use-"))
 const STATE = path.join(ROOT, "engine-state")
 
-const { Effect, Fiber, Layer, Stream } = await import("effect")
+const { Clock, Duration, Effect, Fiber, Layer, Stream } = await import("effect")
 const { Document, Info } = await import("@opencode/schema/config")
 const { ConfigMCP } = await import("@opencode/schema/config/mcp")
 const { Config } = await import("@opencode/core/config")
@@ -137,7 +137,7 @@ const statusOf = (name: string) =>
   Effect.gen(function* () {
     return (yield* (yield* Mcp.Service).servers()).find((server: any) => server.name === name)?.status
   })
-const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 10_000) =>
+const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 30_000) =>
   Effect.gen(function* () {
     const deadline = Date.now() + ms
     while (Date.now() < deadline) {
@@ -265,9 +265,23 @@ describe("a step that begins while a connector's process is stopped for its repl
     }),
   )
 
+  // A step waits for a starting connector two seconds at most (STARTUP_GRACE_MS). On a busy machine the fixture's own process can
+  // take longer than that to come up, so this case runs at a tenth of the clock: it asks whether the step waits, not how fast the machine is.
+  const live = Clock.Clock.defaultValue()
+  const millis = () => Math.floor(live.currentTimeMillisUnsafe() / 10)
+  const nanos = () => live.currentTimeNanosUnsafe() / 10n
+  const unhurried: import("effect").Clock.Clock = {
+    currentTimeMillisUnsafe: millis,
+    currentTimeMillis: Effect.sync(millis),
+    currentTimeNanosUnsafe: nanos,
+    currentTimeNanos: Effect.sync(nanos),
+    monotonicTimeNanosUnsafe: () => live.monotonicTimeNanosUnsafe(),
+    monotonicTimeNanos: live.monotonicTimeNanos,
+    sleep: (duration) => live.sleep(Duration.times(duration, 10)),
+  }
   const before = files("--before")
   const after = files("--after")
-  testEffect(stepLayer({})).live("changed by the user: the step waits for the changed one and the call answers from it", () =>
+  testEffect(stepLayer({}).pipe(Layer.provide(Layer.succeed(Clock.Clock, unhurried)))).live("changed by the user: the step waits for the changed one and the call answers from it", () =>
     Effect.gen(function* () {
       const mcp = yield* Mcp.Service
       yield* used(before)
@@ -275,7 +289,7 @@ describe("a step that begins while a connector's process is stopped for its repl
       yield* stopping(before.lingering)
       expect(yield* run(yield* step)).toBe("read_docx")
       yield* Fiber.join(changing)
-    }),
+    }).pipe(Effect.provideService(Clock.Clock, unhurried)),
   )
 
   const off = files("--off", { CODEPUPPY_MCP_LINGER_MS: "1500" })

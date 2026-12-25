@@ -11,6 +11,7 @@
 //! never overwrite endpoints it did not see.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
@@ -21,12 +22,12 @@ use codepuppy_contracts::primitives::LeaseGeneration;
 
 use crate::catalog_wire::{
     ByokCatalogV2, ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, decode_byok_catalog_v2,
-    decode_model_catalog_v4, model_traits_index, project_byok_providers,
+    decode_model_catalog_v4, model_traits_index, packaged_byok_catalog, project_byok_providers,
 };
 use crate::custom_providers::{CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::resolve::{
     ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_source,
-    model_variants, preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
+    model_variants, own_default, preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
 };
 use crate::variants::resolve_active_variant;
 use crate::{
@@ -62,6 +63,9 @@ pub struct CatalogFacts {
     pub configured_providers: Vec<ProviderId>,
     /// Engine-side ids of local catalog BYOK providers with a configured local key (#595).
     pub local_keyed_byok_providers: Vec<ProviderId>,
+    /// The lists `catalog` was put together from, with the names, limits and prices a page shows.
+    pub platform_list: Option<Arc<PlatformCatalogV4>>,
+    pub byok_list: Option<Arc<ByokCatalogV2>>,
 }
 
 /// The platform model a new chat runs on while the user saved no default: what the shipped desktop declares
@@ -73,9 +77,23 @@ impl CatalogFacts {
     /// What this build knows before it read or fetched any catalog.
     pub fn shipped() -> CatalogFacts {
         let default_platform_model = ModelId::new(DEFAULT_PLATFORM_MODEL).ok();
-        CatalogFacts {
+        let start = CatalogFacts {
             catalog: Some(ModelCatalog { default_platform_model, ..ModelCatalog::default() }),
             ..CatalogFacts::default()
+        };
+        match packaged_byok_catalog() {
+            Some(byok) => start.with_byok(byok),
+            None => start,
+        }
+    }
+
+    /// These facts with `byok` as the list of direct providers. Everything else stays.
+    pub fn with_byok(&self, byok: ByokCatalogV2) -> CatalogFacts {
+        let current = self.catalog.clone().unwrap_or_default();
+        CatalogFacts {
+            catalog: Some(ModelCatalog { byok_providers: project_byok_providers(&byok), ..current }),
+            byok_list: Some(Arc::new(byok)),
+            ..self.clone()
         }
     }
 
@@ -91,6 +109,7 @@ impl CatalogFacts {
                 .clone()
                 .or_else(|| ProviderId::new(PLATFORM_PROVIDER_ID).ok()),
             catalog: Some(ModelCatalog { byok_providers: current.byok_providers, ..assembled }),
+            platform_list: Some(Arc::new(platform.clone())),
             ..self.clone()
         }
     }
@@ -159,6 +178,11 @@ impl ModelsService {
         &self.snapshot
     }
 
+    /// The lists of models as they are known now.
+    pub const fn catalog_facts(&self) -> &CatalogFacts {
+        &self.catalog
+    }
+
     /// A changed endpoint list or platform catalog was saved while `engine`, if any, had started: an
     /// engine reads them when it starts, so this one goes on with the models as they were.
     pub const fn models_saved_after(&mut self, engine: Option<LeaseGeneration>) {
@@ -182,7 +206,10 @@ impl ModelsService {
             (Some(picked), _) => (Some(picked.clone()), Some(ChoiceSource::Explicit)),
             (None, Some(SessionBinding::Model(model))) => (Some(self.key_of(model)), Some(ChoiceSource::Session)),
             (None, Some(SessionBinding::Unknown)) => (None, Some(ChoiceSource::Session)),
-            (None, None) => (None, None),
+            (None, None) => match own_default(saved) {
+                Some(own) => (Some(self.key_of(own)), Some(ChoiceSource::SavedDefault)),
+                None => (None, None),
+            },
         };
         let reference = selected.as_ref().map(ModelKey::engine_ref);
         let missing_key = reference.as_ref().and_then(|reference| self.missing_key(&reference.provider_id));
@@ -192,7 +219,7 @@ impl ModelsService {
         };
         // Nothing account-dependent is decided before the facts of this epoch arrive.
         let default = account.map_or(DefaultResolution::Wait, |_| resolve_default_model(&ctx));
-        // The default is a new chat's alone.
+        // The automatic default is a new chat's alone.
         let target = reference.or_else(|| default_ref(&default).filter(|_| bound.is_none()));
         let preflight = match account {
             None => Some(PreflightBlockReason::NotReady),
@@ -274,9 +301,10 @@ impl ModelsService {
                 self.advance_epoch(facts.epoch)?;
                 self.account = Some(facts);
             }
-            Command::CatalogChanged(catalog) => self.catalog = catalog,
+            Command::CatalogChanged(catalog) => self.take_catalog(catalog),
             Command::ConfiguredByokChanged(configured) => self.configured_byok = Some(configured),
-            Command::PlatformCatalogArrived(platform) => self.take_platform_catalog(&platform),
+            Command::PlatformCatalogArrived(platform) => self.take_catalog(self.catalog.with_platform(&platform)),
+            Command::ByokCatalogArrived(byok) => self.take_byok_catalog(byok),
             Command::StoredModelsArrived(stored) => self.take_stored(stored),
             Command::PreferenceChanged(preferred) => self.preferred = preferred,
             Command::LastUsed(model) => self.last_used = Some(model),
@@ -317,9 +345,21 @@ impl ModelsService {
         Ok(())
     }
 
-    fn take_platform_catalog(&mut self, platform: &PlatformCatalogV4) {
-        self.catalog = self.catalog.with_platform(platform);
-        self.traits.platform = model_traits_index(Some(platform), None).platform;
+    fn take_catalog(&mut self, catalog: CatalogFacts) {
+        let traits = model_traits_index(catalog.platform_list.as_deref(), catalog.byok_list.as_deref());
+        if catalog.platform_list.is_some() {
+            self.traits.platform = traits.platform;
+        }
+        if catalog.byok_list.is_some() {
+            self.traits.byok = traits.byok;
+        }
+        self.catalog = catalog;
+    }
+
+    fn take_byok_catalog(&mut self, arrived: ByokCatalogV2) {
+        if let Some(newer) = arrived.in_place_of(self.catalog.byok_list.as_deref()) {
+            self.take_catalog(self.catalog.with_byok(newer));
+        }
     }
 
     /// Fills in what this run does not know yet. What it learned itself is newer than anything stored.
@@ -328,11 +368,11 @@ impl ModelsService {
         let platform_known = known.is_some_and(|catalog| !catalog.platform_models.is_empty());
         let byok_known = known.is_some_and(|catalog| !catalog.byok_providers.is_empty());
         if let Some(platform) = stored.platform.filter(|_| !platform_known) {
-            self.take_platform_catalog(&platform);
+            self.take_catalog(self.catalog.with_platform(&platform));
         }
-        if let Some(byok) = stored.byok.filter(|_| !byok_known) {
-            self.catalog.catalog.get_or_insert_default().byok_providers = project_byok_providers(&byok);
-            self.traits.byok = model_traits_index(None, Some(&byok)).byok;
+        // The one this build comes with is known before anything was read, and may be the older of the two.
+        if let Some(byok) = stored.byok.filter(|_| !byok_known || self.catalog.byok_list.is_some()) {
+            self.take_byok_catalog(byok);
         }
         self.custom = self.custom.take().or(stored.custom);
         self.configured_byok = self.configured_byok.take().or(stored.configured_byok);

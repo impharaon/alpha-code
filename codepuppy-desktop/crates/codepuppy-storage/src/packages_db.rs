@@ -10,6 +10,7 @@
 
 mod records;
 mod schema;
+mod skills;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -394,9 +395,9 @@ fn new_tx_id(transaction: &Transaction<'_>) -> Result<TxId, PackagesDbError> {
     TxId::parse(transaction.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?)
 }
 
-fn package_row(transaction: &Transaction<'_>, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
+fn package_row(connection: &Connection, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
     let (scope, scope_key) = scope_columns(&key.scope);
-    Ok(transaction
+    Ok(connection
         .query_row(
             "SELECT pkg, preinstalled FROM packages WHERE package_id = ?1 AND scope = ?2 AND scope_key = ?3",
             params![key.id.as_str(), scope, scope_key],
@@ -957,13 +958,14 @@ impl PackagesDb {
         })
     }
 
-    /// Turns the component `entry` of a package on or off, and the package on with it. Host code follows its
-    /// consent and its crashes: it goes on here only with both in order.
+    /// Turns the component `entry` of a package on or off, and the package as `package_enabled` says. Host code
+    /// follows its consent and its crashes: it goes on here only with both in order.
     pub fn set_component_enabled_tx(
         &self,
         package: &PackageKey,
         entry: &str,
         enabled: bool,
+        package_enabled: bool,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
         self.commit_with_projection(TxOp::SetState, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
@@ -978,11 +980,9 @@ impl PackagesDb {
             if changed == 0 {
                 return Err(PackagesDbError::NotInstalled);
             }
-            if enabled {
-                let state = DesiredState::Enabled.column();
-                let set = "UPDATE packages SET desired_state = ?2, updated_at = ?3 WHERE pkg = ?1";
-                transaction.execute(set, params![pkg, state, iso_utc(at)])?;
-            }
+            let state = DesiredState::from_enabled(package_enabled).column();
+            let set = "UPDATE packages SET desired_state = ?2, updated_at = ?3 WHERE pkg = ?1 AND desired_state <> ?2";
+            transaction.execute(set, params![pkg, state, iso_utc(at)])?;
             Ok(())
         })
     }
@@ -1061,6 +1061,17 @@ impl PackagesDb {
                  ON CONFLICT (connection_id) DO UPDATE SET pkg = excluded.pkg, record_json = excluded.record_json",
                 params![record.connection_id, pkg, record.record_json],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Takes back every credential the packages were given and every authorization of their connectors. The
+    /// packages and what else is set for them stay. The files of the credentials go when it is
+    /// [finished](Self::finish).
+    pub fn forget_credentials_tx(&self, at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::SaveConfig, AfterCommit::PACKAGE_CHANGE, at, |transaction| {
+            transaction.execute("DELETE FROM package_secrets", [])?;
+            transaction.execute("DELETE FROM connections", [])?;
             Ok(())
         })
     }
@@ -1276,6 +1287,27 @@ impl PackagesDb {
     /// Whether the user removed the preinstalled package `id`.
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, PackagesDbError> {
         tombstoned(&self.lock(), id)
+    }
+
+    /// The version of the installed `package`, which is empty for one that names none. `None` for one that is not
+    /// installed.
+    pub fn installed_version(&self, package: &PackageKey) -> Result<Option<String>, PackagesDbError> {
+        Ok(self.definition_text(package, "$.version")?.map(Option::unwrap_or_default))
+    }
+
+    /// The text at `path` in the definition of the installed `package`, if it is installed and has one there.
+    fn definition_text(&self, package: &PackageKey, path: &str) -> Result<Option<Option<String>>, PackagesDbError> {
+        let connection = self.lock();
+        let Some((pkg, _)) = package_row(&connection, package)? else { return Ok(None) };
+        let text = "SELECT json_extract(manifest_json, ?2) FROM packages WHERE pkg = ?1";
+        Ok(Some(connection.query_row(text, params![pkg, path], |row| row.get(0))?))
+    }
+
+    /// The programs of the user the installed `package` says it needs. None for one that is not installed.
+    pub fn programs_needed_by(&self, package: &PackageKey) -> Result<Vec<String>, PackagesDbError> {
+        let named = self.definition_text(package, "$.presentation.runtimeDep")?.flatten().unwrap_or_default();
+        let programs = named.split(|c: char| c == ',' || c.is_whitespace()).filter(|program| !program.is_empty());
+        Ok(programs.map(str::to_owned).collect())
     }
 
     /// The recorded decision about a project's own extensions.
@@ -1512,9 +1544,10 @@ impl codepuppy_extensions::Ports for PackagesDb {
         scope: &InstallScope,
         entry: &str,
         enabled: bool,
+        package_enabled: bool,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let package = PackageKey { id: id.clone(), scope: scope.clone() };
-        self.set_component_enabled_tx(&package, entry, enabled, now())
+        self.set_component_enabled_tx(&package, entry, enabled, package_enabled, now())
             .map(|_owed| ())
             .map_err(|error| MutationFailure::definite(error.storage_failure()))
     }

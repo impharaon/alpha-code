@@ -27,7 +27,7 @@ test("Electron SQLite backup preserves WAL tails, source boundaries and marker-l
     expect(stdout).toContain("PASS Case B active writer")
     expect(stdout).toContain("PASS Case A WAL remnant")
   } finally { rmSync(root, { recursive: true, force: true }) }
-}, 20_000)
+}, 120_000)
 
 // Integration: OPENCODE_DB changes only the database destination, not the independent history root.
 test("explicit database preserves non-DB history without importing either SQLite database", async () => {

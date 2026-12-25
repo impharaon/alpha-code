@@ -16,7 +16,10 @@ use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
+use feature_customization::{PageDialog, Shown};
 use feature_models::CustomProviderField;
+use feature_models::providers::PLATFORM_SEARCH_KEY;
+use feature_settings::ProblemView;
 
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
@@ -25,6 +28,7 @@ use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
+use crate::runtime::RuntimeDiagnostics;
 use crate::shell::SystemAsk;
 
 /// Window size of a real window, in points.
@@ -55,7 +59,10 @@ pub struct PresentedWorkspace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresentedPage {
     Settings(Box<PresentedSettings>),
+    /// The page of the models with the picker.
     Models(Box<feature_models::ViewProps>),
+    /// The page 「模型与服务商」, in the same place.
+    Providers(Box<feature_models::providers::ProvidersProps>),
     Customization(Box<feature_customization::ViewProps>),
     Automations(Box<feature_automation::ViewProps>),
 }
@@ -111,6 +118,8 @@ pub struct Presented {
     pub draft: Option<DraftKey>,
     /// Where the entries of the sidebar led.
     pub sidebar: Sidebar,
+    /// What does not work, as the title bar listed it: a press finds its problem by position.
+    pub problems: Vec<ProblemView>,
     /// The lines of the list the composer had open: a press finds its line by position.
     pub offers: Option<Vec<Offer>>,
     /// What the rail beside the chat was drawn from while it was open.
@@ -138,9 +147,12 @@ pub struct ChatSlot {
 /// Something a window was asked to open and has not opened yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Opening {
-    /// The folder the window starts in.
-    Folder(CanonicalDirectory),
-    Link(DeepLinkRoute),
+    /// The folder the window starts in. `by_user` says that they named it.
+    Folder { directory: CanonicalDirectory, by_user: bool },
+    /// The page a link names. A chat of another folder the user goes to themselves (`by_user`) is one too.
+    Link { route: DeepLinkRoute, by_user: bool },
+    /// The file at `path` of `folder`, which the user has the window go to work in.
+    File { folder: CanonicalDirectory, path: String },
 }
 
 /// What is shown of `typed` in a field for a key: a dot for each character.
@@ -152,7 +164,11 @@ pub(crate) fn dots(typed: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
+    /// The search over the models of the platform.
+    PlatformSearch,
     WorkspaceFolder,
+    /// What is written about a line of the changes.
+    LineComment,
     Attachment,
     /// What a window writes for an automation.
     Automation(feature_automation::TextInput),
@@ -171,6 +187,11 @@ pub(crate) enum PageTextField {
         field: usize,
         secret: bool,
     },
+    /// The field at this index of the forms the Customization Center shows for tasks in the cloud.
+    CloudTask {
+        field: usize,
+        is_long: bool,
+    },
     /// The words the user puts in place of those of an ability of the engine.
     Builtin,
     /// What the chat is to be called that the dialog asks about.
@@ -184,7 +205,9 @@ impl PageTextField {
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::CustomProvider(field) => field.key(),
+            Self::PlatformSearch => PLATFORM_SEARCH_KEY,
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
+            Self::LineComment => feature_workspace::TURN_COMMENT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
             Self::Automation(input) => input.key(),
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
@@ -192,6 +215,7 @@ impl PageTextField {
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
             Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
@@ -202,7 +226,8 @@ impl PageTextField {
     pub(crate) const fn is_multiline(self) -> bool {
         match self {
             Self::Automation(input) => input.is_multiline(),
-            Self::Builtin => true,
+            Self::CloudTask { is_long, .. } => is_long,
+            Self::Builtin | Self::LineComment => true,
             _ => false,
         }
     }
@@ -218,6 +243,8 @@ impl PageTextField {
 pub(crate) enum TextOwner {
     Question(ElicitationRequestId),
     Automation(AutomationId),
+    /// Of this dialog of the Customization Center, about what it shows there.
+    Dialog(Shown, PageDialog),
 }
 
 /// What the input method composes in a text field that is no draft and no setting.
@@ -327,10 +354,16 @@ impl WindowState {
 
     fn text_on(&self, page: Surface, key: &str) -> Option<(PageTextField, &str)> {
         match page {
+            Surface::Models if key == PLATFORM_SEARCH_KEY => {
+                Some((PageTextField::PlatformSearch, self.parts.models().platform_query()))
+            }
             Surface::Models => {
                 let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;
                 Some((PageTextField::CustomProvider(field), form.text(field)))
+            }
+            Surface::Workspace if key == feature_workspace::TURN_COMMENT_KEY => {
+                self.parts.workspace().comment_text().map(|text| (PageTextField::LineComment, text))
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
                 .then_some((PageTextField::WorkspaceFolder, self.parts.workspace().typed())),
@@ -418,14 +451,19 @@ impl LeftInWindow {
 }
 
 /// The open windows.
-#[derive(Default)]
 pub(crate) struct WindowManager {
     windows: BTreeMap<WindowId, WindowState>,
     /// How often something changed that not every window shows.
     changes: u64,
+    /// Has the log of what the windows said.
+    diagnostics: Arc<RuntimeDiagnostics>,
 }
 
 impl WindowManager {
+    pub(crate) fn new(diagnostics: Arc<RuntimeDiagnostics>) -> Self {
+        Self { windows: BTreeMap::new(), changes: 0, diagnostics }
+    }
+
     pub(crate) fn insert(&mut self, window: WindowId, state: WindowState) {
         self.windows.insert(window, state);
     }
@@ -489,8 +527,22 @@ impl WindowManager {
     /// `window` says why something failed, until a later press of it is accepted.
     pub(crate) fn tell(&mut self, window: WindowId, error: HostError) {
         if let Some(state) = self.windows.get_mut(&window) {
+            self.diagnostics.note(|| format!("window {} says: {error}", window.get()));
             state.job_error = Some(error);
             self.redraw(window);
+        }
+    }
+
+    /// `window` says why a press of it failed; a press that was taken takes back what an earlier one said.
+    pub(crate) fn answer(&mut self, window: WindowId, result: Result<(), HostError>) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        match result.err() {
+            error if error == state.job_error => {}
+            Some(error) => self.tell(window, error),
+            None => {
+                state.job_error = None;
+                self.redraw(window);
+            }
         }
     }
 

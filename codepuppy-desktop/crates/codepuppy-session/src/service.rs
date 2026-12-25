@@ -14,20 +14,23 @@
 //! history snapshot, proves its prompt was admitted: a kept submission with that id settles, and
 //! its draft is cleared only if it still equals what was sent (AC-08).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, ElicitationRequestId, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::ports::{IdMintPort, TimestampedIdMint};
+use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
-    AmbiguousSendCause, DefiniteSendError, ElicitationOwner, PromptAdmission, PromptPartSnapshotV1,
+    AmbiguousSendCause, CommentedLine, DefiniteSendError, ElicitationOwner, PromptAdmission, PromptPartSnapshotV1,
     PromptSubmissionSnapshot, SendFailure,
 };
 
-use crate::composer::{CallKind, ENGINE_AGENT, Picked, SentCommand, SlashCall, Then, mention_parts, slash_call};
-use crate::dock::{CancelQueuedRequest, request_stop};
+use crate::comments::{Claim, OpenClaims, without_comments};
+use crate::composer::{
+    CallKind, ENGINE_AGENT, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts, slash_call,
+};
+use crate::dock::{CancelQueuedRequest, SendNow, request_stop};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
@@ -37,7 +40,7 @@ use crate::timeline::{
     HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
-use crate::unsent::{ShownChats, TypedTexts};
+use crate::unsent::{ShownChats, TypedTexts, UnsentText};
 use crate::{
     AttachmentRef, CallsUnread, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports,
     PromptReconcilePort, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
@@ -77,6 +80,8 @@ pub struct PreparedPrompt {
     command: Option<SentCommand>,
     /// Which text of the chat it was made from.
     typed: Option<u64>,
+    /// The comments on lines it takes along.
+    comments: Claim,
 }
 
 impl PreparedPrompt {
@@ -137,28 +142,30 @@ pub struct PromptReceipt {
     pub probed: Option<ReconcileOutcome>,
     /// The command it went out as.
     pub command: Option<SentCommand>,
+    /// Whether it went out as something it calls; `None` while nobody knows.
+    pub called: Option<bool>,
     /// Nothing was sent, and why.
     pub held_back: Option<HeldBack>,
 }
 
 impl From<PromptAdmission> for PromptReceipt {
     fn from(admission: PromptAdmission) -> Self {
-        Self { admission, probed: None, command: None, held_back: None }
+        Self { admission, probed: None, command: None, called: None, held_back: None }
     }
 }
 
 impl PromptReceipt {
     /// The send ended without an answer: it may have reached the engine or not.
-    pub const fn unanswered() -> Self {
+    pub fn unanswered() -> Self {
         let failure =
             SendFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousSendCause::DurabilityUnconfirmed };
-        Self { admission: PromptAdmission::Rejected { failure }, probed: None, command: None, held_back: None }
+        Self::from(PromptAdmission::Rejected { failure })
     }
 
     /// Nothing was sent, because of `why`.
-    pub const fn held_back(why: HeldBack) -> Self {
+    pub fn held_back(why: HeldBack) -> Self {
         let failure = SendFailure::Definite { error: DefiniteSendError::Conflict };
-        Self { admission: PromptAdmission::Rejected { failure }, probed: None, command: None, held_back: Some(why) }
+        Self { held_back: Some(why), ..Self::from(PromptAdmission::Rejected { failure }) }
     }
 
     /// Whether the engine definitely refused it: certain, whoever asks and whenever.
@@ -180,23 +187,29 @@ pub fn send_prepared(
     earlier: Option<&SentCommand>,
 ) -> PromptReceipt {
     let Some((name, said)) = slash_call(&submission.text) else {
-        return looked_up(ports, submission, None, ports.submit(submission));
+        return looked_up(ports, submission, None, ports.submit(submission), false);
     };
     if let Some(earlier) = earlier {
         let found = probe_submission(ports, submission, Some(earlier));
         if found != ReconcileOutcome::Absent {
             let command = Some(earlier.clone());
-            return PromptReceipt { probed: Some(found), command, ..PromptReceipt::unanswered() };
+            return PromptReceipt { probed: Some(found), command, called: Some(true), ..PromptReceipt::unanswered() };
         }
     }
     let kind = match earlier {
         Some(_) => Some(CallKind::Command),
-        None => match ports.called(&submission.directory, name) {
-            Ok(kind) => kind,
-            Err(CallsUnread) => return PromptReceipt::held_back(HeldBack::CommandUnread),
-        },
+        None => {
+            let picked = submission.parts.iter().find_map(|part| match part {
+                PromptPartSnapshotV1::Call { kind } => Some(*kind),
+                _ => None,
+            });
+            match ports.called(&submission.directory, name, picked) {
+                Ok(kind) => kind,
+                Err(CallsUnread) => return PromptReceipt::held_back(HeldBack::CommandUnread),
+            }
+        }
     };
-    let Some(kind) = kind else { return looked_up(ports, submission, None, ports.submit(submission)) };
+    let Some(kind) = kind else { return looked_up(ports, submission, None, ports.submit(submission), false) };
     let command = match kind {
         CallKind::Skill => None,
         CallKind::Command => match earlier.cloned().or_else(|| ports.before_command(submission, name)) {
@@ -204,20 +217,22 @@ pub fn send_prepared(
             command => command,
         },
     };
-    let admission = ports.call(submission, &SlashCall { kind, name, said });
-    looked_up(ports, submission, command, admission)
+    let admission = ports.call(&without_comments(submission), &SlashCall { kind, name, said });
+    looked_up(ports, submission, command, admission, true)
 }
 
-/// The receipt of `submission`, which went out as `command` and came back with `admission`.
+/// The receipt of `submission`, which went out as `command` and came back with `admission`. `called`: it went to
+/// something it calls.
 fn looked_up(
     ports: &dyn Ports,
     submission: &PromptSubmissionSnapshot,
     command: Option<SentCommand>,
     admission: PromptAdmission,
+    called: bool,
 ) -> PromptReceipt {
     let ambiguous = matches!(admission, PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } });
     let probed = ambiguous.then(|| probe_submission(ports, submission, command.as_ref()));
-    PromptReceipt { probed, command, ..PromptReceipt::from(admission) }
+    PromptReceipt { probed, command, called: Some(called), ..PromptReceipt::from(admission) }
 }
 
 /// Read-only check of a sent submission, which went out as `command` if it is one. One without a session id
@@ -234,15 +249,39 @@ pub fn probe_submission(
     }
 }
 
+/// What was in the composer as the user began to edit a message.
+#[derive(Clone, Debug)]
+struct Aside {
+    draft: Draft,
+    /// The text of the message, as it came there.
+    edited: String,
+    /// The user takes the edit back.
+    is_undone: bool,
+}
+
+impl Aside {
+    /// `now` is as the edit began: nobody wrote or attached anything.
+    fn is_untouched(&self, now: &Draft) -> bool {
+        now.text == self.edited && now.attachments.is_empty()
+    }
+}
+
 /// Owns the session drafts, submission state and timelines for one application instance.
 #[derive(Debug, Default)]
 pub struct SessionService {
-    snapshot: Snapshot,
+    pub(crate) snapshot: Snapshot,
     trusted: TrustedBindingSet,
     effects: Vec<SessionEffect>,
     started: Vec<StartedChat>,
+    /// The commands nobody knows the outcome of whose chat has something new.
+    lost: BTreeSet<MessageId>,
     shown: ShownChats,
     typed: TypedTexts,
+    /// The drafts whose place the text of an old message took.
+    aside: BTreeMap<DraftKey, Aside>,
+    /// How many comments were written on lines.
+    pub(crate) comments_written: u64,
+    pub(crate) open_claims: OpenClaims,
 }
 
 impl SessionService {
@@ -265,6 +304,11 @@ impl SessionService {
         std::mem::take(&mut self.started)
     }
 
+    /// The messages to be looked for since this was asked last ([`probe_submission`]): their chat has something new.
+    pub fn take_lost(&mut self) -> Vec<MessageId> {
+        std::mem::take(&mut self.lost).into_iter().collect()
+    }
+
     pub fn apply(&mut self, command: Command) -> Result<&Snapshot, DomainError> {
         match command {
             Command::EditDraft { key, text } => self.edit_draft(key, |draft| draft.text = text),
@@ -285,14 +329,18 @@ impl SessionService {
             }
             Command::DiscardDraft { key } => {
                 self.snapshot.drafts.remove(&key);
+                self.snapshot.comments.remove(&key);
                 self.typed.discarded(&key);
+                self.aside.remove(&key);
                 self.release_attachments(&key);
             }
             Command::UnsentRead { texts } => self.snapshot.unsent_read(texts, &mut self.shown),
             Command::ChatShown { key } => {
-                if let Some(text) = self.snapshot.unsent_for(&key, &mut self.shown) {
+                if let Some(UnsentText { text, mentions }) = self.snapshot.unsent_for(&key, &mut self.shown) {
                     // It is the text that was typed there, and no newer one.
-                    self.snapshot.drafts.entry(key.clone()).or_default().text = text;
+                    let draft = self.snapshot.drafts.entry(key.clone()).or_default();
+                    draft.text = text;
+                    mentions.into_iter().for_each(|mention| draft.mention(mention));
                     self.typed.given(key);
                 }
             }
@@ -327,11 +375,23 @@ impl SessionService {
             Command::SetScrollAnchor { viewport, anchor } => {
                 self.snapshot.viewports.insert(viewport, anchor);
             }
-            Command::RequestSteer { session, item } => {
+            Command::SendNow { key, item } => {
+                let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
+                let last = self.snapshot.last_agents.get(&session);
+                let submitted = last.map(|last| PermissionTier::from_agent_name(last.agent.as_deref()));
+                let tier = self.snapshot.chosen_tiers.get(&key).copied().filter(|tier| submitted != Some(*tier));
                 let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
-                let (dock, status) = timeline.dock_and_status_mut();
-                if let Some(effect) = dock.request_steer(&session, &item, status).map_err(DomainError::Dock)? {
+                let request = SendNow { key, session, item, tier };
+                if let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? {
                     self.effects.push(SessionEffect::Dock(effect));
+                }
+            }
+            Command::SendNowAnswered { request: SendNow { key, session, item, tier }, result } => {
+                if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
+                    timeline.dock_mut().send_now_answered(&item);
+                }
+                if let (Some(tier), Ok(())) = (tier, result) {
+                    self.tier_submitted(&key, &session, &item, tier);
                 }
             }
             Command::RequestStop { session } => {
@@ -399,9 +459,10 @@ impl SessionService {
         {
             self.settle_seen(&message_id);
             if !is_known && !self.snapshot.is_admitted(&message_id) {
-                self.settle_command(&session, &[message_id], true);
+                self.look_for_commands(&session);
             }
         }
+        self.settle_undone(&session);
         outcome
     }
 
@@ -427,7 +488,8 @@ impl SessionService {
         for message_id in &report.user_messages {
             self.settle_seen(message_id);
         }
-        self.settle_command(&session, &report.user_messages, false);
+        self.look_for_commands(&session);
+        self.settle_undone(&session);
         Ok(report)
     }
 
@@ -457,12 +519,12 @@ impl SessionService {
         origin: PromptOrigin,
         ids: &dyn IdMintPort,
     ) -> Result<PreparedPrompt, DomainError> {
-        self.prepare_after(None, key, directory, origin, ids)
+        self.prepare_after(None, key, directory, origin, ids, &|_| false)
     }
 
     /// [`Self::prepare_prompt_submission`] while `waiting`, the last one prepared for `key`, still waits to be
     /// sent. It is the same message as long as nothing was changed, and one more message of the same chat
-    /// otherwise.
+    /// otherwise. `is_outdated` says of a commented line whether its turn or its file changed since.
     pub fn prepare_after(
         &self,
         waiting: Option<&PreparedPrompt>,
@@ -470,17 +532,23 @@ impl SessionService {
         directory: CanonicalDirectory,
         origin: PromptOrigin,
         ids: &dyn IdMintPort,
+        is_outdated: &dyn Fn(&CommentedLine) -> bool,
     ) -> Result<PreparedPrompt, DomainError> {
-        let draft = self.snapshot.drafts.get(key).cloned().ok_or(DomainError::NoDraft)?;
+        let has_comments = !self.snapshot.comments_of(key).is_empty();
+        let draft = self.snapshot.drafts.get(key).cloned().or_else(|| has_comments.then(Draft::default));
+        let draft = draft.ok_or(DomainError::NoDraft)?;
         let latest = self.snapshot.latest_submission(key);
         let previous = waiting.map(PreparedPrompt::submission).or(latest.map(|record| &record.submission));
+        let parts = self.prompt_parts(key, &draft, previous);
+        let (parts, comments) = self.snapshot.with_comments(key, &draft.text, parts, is_outdated);
         let input = PromptInput {
             directory,
             session_id: key.session.clone(),
             origin,
             text: draft.text.clone(),
-            parts: self.prompt_parts(key, &draft, previous),
+            parts,
             agent: self.agent_to_name(key, &draft),
+            tier: self.snapshot.tier(key),
             model: draft.model.clone(),
             variant: draft.variant.clone(),
         };
@@ -494,7 +562,7 @@ impl SessionService {
         let command = latest.filter(|record| is_same(&record.submission)).and_then(|record| record.command.clone());
         let starts_chat = key.session.is_none();
         let typed = self.typed.of(key);
-        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat, command, typed })
+        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat, command, typed, comments })
     }
 
     /// `prepared` runs on `model`, which was not known yet as it was prepared. The draft it is of says so too
@@ -520,28 +588,12 @@ impl SessionService {
     /// there since.
     pub fn give_back(&mut self, prepared: PreparedPrompt) {
         let PreparedPrompt { key, confirmed: Draft { text, attachments, mentions, .. }, .. } = prepared;
-        self.edit_draft(key, |draft| {
-            if draft.text.trim().is_empty() {
-                draft.text = text;
-            } else if !draft.text.starts_with(&text) && !draft.text.ends_with(&text) {
-                draft.text = format!("{text}\n\n{}", draft.text);
-            }
-            for file in attachments {
-                if !draft.attachments.iter().any(|kept| kept.url == file.url) {
-                    draft.attachments.push(file);
-                }
-            }
-            for mention in mentions {
-                if !draft.mentions.contains(&mention) {
-                    draft.mentions.push(mention);
-                }
-            }
-        });
+        self.edit_draft(key, |draft| draft.put_before(text, attachments, mentions));
     }
 
     /// Records that `prepared` is on its way to the engine. Its draft stays until it is settled.
     pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
-        let PreparedPrompt { key, submission, confirmed, starts_chat, command, typed } = prepared;
+        let PreparedPrompt { key, submission, confirmed, starts_chat, command, typed, comments } = prepared;
         let message_id = submission.message_id.clone();
         self.supersede_latest(&key, &message_id);
         self.snapshot.forget_timed_out(&ElicitationOwner::Global);
@@ -566,15 +618,16 @@ impl SessionService {
         let state = SubmissionState::Sending;
         let chat = key.session.clone();
         let is_stopped = false;
-        let record = SubmissionRecord { key, submission, confirmed, state, unconfirmed, command, typed, is_stopped };
+        let record =
+            SubmissionRecord { key, submission, confirmed, state, unconfirmed, command, typed, is_stopped, comments };
         self.snapshot.submissions.insert(message_id, record);
-        self.snapshot.keep_text(&chat, typed, "", &mut self.typed);
+        self.snapshot.keep_text(&chat, typed, &Draft::default(), &mut self.typed);
     }
 
     /// The text of a message sent from the draft of `key` that did not arrive, as far as anybody knows, is unsent
     /// again.
-    fn keep_unsent_again(&mut self, key: &DraftKey, text: &str, typed: Option<u64>) {
-        self.snapshot.keep_text(&key.session, typed, text, &mut self.typed);
+    fn keep_unsent_again(&mut self, key: &DraftKey, sent: &Draft, typed: Option<u64>) {
+        self.snapshot.keep_text(&key.session, typed, sent, &mut self.typed);
         self.snapshot.keep_unsent(key, &mut self.typed);
     }
 
@@ -586,7 +639,7 @@ impl SessionService {
         if record.state != SubmissionState::Sending {
             return;
         }
-        let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
+        let (key, sent, typed) = (record.key.clone(), record.confirmed.clone(), record.typed);
         match record.unconfirmed {
             Some(cause) => record.state = SubmissionState::Unconfirmed { cause },
             None => {
@@ -598,7 +651,7 @@ impl SessionService {
                 }
             }
         }
-        self.keep_unsent_again(&key, &text, typed);
+        self.keep_unsent_again(&key, &sent, typed);
     }
 
     /// The user stops what a message on its way to `session` calls. `None` when there is none, or it was stopped
@@ -636,6 +689,7 @@ impl SessionService {
             let before = (session.clone(), command.messages.clone());
             self.snapshot.commands.insert(message_id.clone(), before);
         }
+        self.message_called(message_id, receipt.called);
         if self.snapshot.is_admitted(message_id) {
             return self.settle_admitted(message_id);
         }
@@ -657,7 +711,7 @@ impl SessionService {
                 record.state = SubmissionState::Unconfirmed { cause };
                 record.command = command.or(record.command.take());
                 // The files may have reached the engine.
-                self.keep_unsent_again(&key, &confirmed.text, typed);
+                self.keep_unsent_again(&key, &confirmed, typed);
                 self.mark_files_sent(&key, &message_id, &confirmed);
                 return Ok(SubmitOutcome::Unconfirmed { message_id, cause, recovery: ambiguous_recovery(cause) });
             }
@@ -669,7 +723,7 @@ impl SessionService {
         if self.snapshot.latest.get(&key) != Some(&message_id) {
             self.snapshot.submissions.remove(&message_id);
         }
-        self.keep_unsent_again(&key, &confirmed.text, typed);
+        self.keep_unsent_again(&key, &confirmed, typed);
         Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
     }
 
@@ -776,7 +830,7 @@ impl SessionService {
         if let Some(pick) = self.snapshot.picked_models.remove(from) {
             self.snapshot.picked_models.entry(to.clone()).or_insert(pick);
         }
-        if !self.snapshot.drafts.contains_key(to)
+        if self.snapshot.drafts.get(to).is_none_or(Draft::is_blank)
             && let Some(draft) = self.snapshot.drafts.remove(from)
         {
             self.snapshot.media.rebind(from, to);
@@ -788,12 +842,20 @@ impl SessionService {
     }
 
     /// The user edits the message `message` of the chat of `key` to send it again. The chat goes back to before
-    /// it, which is the engine's to do; the composer gets its text then. `None` when there is nothing to edit,
-    /// or this chat already moves.
-    pub fn edit_message(&mut self, key: &DraftKey, message: &MessageId) -> Option<EngineControl> {
+    /// it, which is the engine's to do; the composer gets its text then, which goes on mentioning the files it did.
+    /// `address` is the address of a file by its path in the folder of the chat. `None` when there is nothing to
+    /// edit, or this chat already moves.
+    pub fn edit_message(
+        &mut self,
+        key: &DraftKey,
+        message: &MessageId,
+        address: impl Fn(&str) -> String,
+    ) -> Option<EngineControl> {
         let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
-        let text = self.snapshot.timeline(session)?.written_in(message)?;
-        let edited = Some((text, self.snapshot.drafts.get(key).cloned().unwrap_or_default()));
+        let chat = self.snapshot.timeline(session)?;
+        let text = chat.written_in(message)?;
+        let mentions = files_named_in(&text, chat.sent_with(message), address);
+        let edited = Some((text, mentions, self.snapshot.drafts.get(key).cloned().unwrap_or_default()));
         self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), edited });
         Some(EngineControl::Revert { session: session.clone(), message: message.clone() })
     }
@@ -804,21 +866,79 @@ impl SessionService {
         let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
         self.snapshot.timeline(session)?.checkpoint()?;
         self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), edited: None });
+        self.set_undone(session, true);
         Some(EngineControl::Unrevert { session: session.clone() })
     }
 
-    /// The text of the edited message takes the place of the draft, with its files. A chat that was not taken
-    /// back leaves both as they are, and so does one whose user typed or attached something since: the message
-    /// can be edited again.
+    /// The text of the edited message takes the place of the draft and its files, which are put aside for as long as
+    /// it is edited. A chat that was not taken back leaves both as they are, and so does one whose user typed or
+    /// attached something since: the message can be edited again.
     fn checkpoint_answered(&mut self, session: &SessionId, result: Result<(), ControlFailure>) {
         let Some(MovingChat { key, edited }) = self.snapshot.moving.remove(session) else { return };
-        if let Some((text, before)) = edited.filter(|_| result.is_ok()) {
-            self.edit_draft(key, |draft| {
-                if (&draft.text, &draft.attachments) == (&before.text, &before.attachments) {
-                    draft.text = text;
-                    draft.attachments.clear();
-                }
-            });
+        let Some((text, mentions, before)) = edited else {
+            match result {
+                Ok(()) => self.edits_undone(session),
+                // Its chat says what became of it.
+                Err(ControlFailure::Unconfirmed) => {}
+                Err(ControlFailure::Refused | ControlFailure::EngineOffline) => self.set_undone(session, false),
+            }
+            return;
+        };
+        let now = self.snapshot.drafts.get(&key).cloned().unwrap_or_default();
+        if result.is_err() || (&now.text, &now.attachments) != (&before.text, &before.attachments) {
+            return;
+        }
+        let draft = match self.aside.remove(&key) {
+            Some(aside) if aside.is_untouched(&now) => aside.draft,
+            // What was made of the last message that was edited is unsent as well.
+            Some(Aside { draft: Draft { text, attachments, mentions, .. }, .. }) => {
+                let mut both = now;
+                both.put_before(text, attachments, mentions);
+                both
+            }
+            None => now,
+        };
+        self.aside.insert(key.clone(), Aside { draft, edited: text.clone(), is_undone: false });
+        self.edit_draft(key, |draft| {
+            draft.text = text;
+            draft.attachments.clear();
+            draft.mentions = mentions;
+        });
+    }
+
+    /// The chat `session` is at its end again: every composer has what was there before an old message was edited in
+    /// it, with what the user wrote since behind that.
+    fn edits_undone(&mut self, session: &SessionId) {
+        let of_session = |key: &&DraftKey| key.session.as_ref() == Some(session);
+        let keys: Vec<DraftKey> = self.aside.keys().filter(of_session).cloned().collect();
+        keys.into_iter().for_each(|key| self.end_edit(key));
+    }
+
+    /// Whether the user takes the edits of the chat `session` back.
+    fn set_undone(&mut self, session: &SessionId, is_undone: bool) {
+        let of_session = self.aside.iter_mut().filter(|(key, _)| key.session.as_ref() == Some(session));
+        of_session.for_each(|(_, aside)| aside.is_undone = is_undone);
+    }
+
+    /// Puts what was in the composer of `key` before the edit there again.
+    fn end_edit(&mut self, key: DraftKey) {
+        let Some(aside) = self.aside.remove(&key) else { return };
+        self.edit_draft(key, |now| {
+            if now.text == aside.edited {
+                now.text.clear();
+                now.mentions.clear();
+            }
+            let Draft { text, attachments, mentions, .. } = aside.draft;
+            now.put_before(text, attachments, mentions);
+        });
+    }
+
+    /// The user took an edit back and nobody heard what became of it: the chat `session` says it.
+    fn settle_undone(&mut self, session: &SessionId) {
+        let of_session = |(key, aside): (&DraftKey, &Aside)| aside.is_undone && key.session.as_ref() == Some(session);
+        let is_at_end = || self.snapshot.timeline(session).is_some_and(|chat| chat.checkpoint().is_none());
+        if self.aside.iter().any(of_session) && is_at_end() {
+            self.edits_undone(session);
         }
     }
 
@@ -826,7 +946,8 @@ impl SessionService {
     /// are behind those it had and its files beside them, with their transcripts under way. What was picked
     /// since counts instead of what was picked before.
     pub fn go_on_after(&mut self, since: SessionService) {
-        let SessionService { snapshot: since, effects, started, .. } = since;
+        let SessionService { snapshot: since, effects, started, aside, .. } = since;
+        self.aside.extend(aside);
         for (key, draft) in since.drafts {
             self.edit_draft(key, |had| {
                 let before = had.text.trim();
@@ -838,17 +959,14 @@ impl SessionService {
                         had.attachments.push(file);
                     }
                 }
-                for mention in draft.mentions {
-                    if !had.mentions.contains(&mention) {
-                        had.mentions.push(mention);
-                    }
-                }
+                draft.mentions.into_iter().for_each(|mention| had.mention(mention));
                 had.agent = draft.agent.or(had.agent.take());
                 if draft.model.is_some() {
                     (had.model, had.variant) = (draft.model, draft.variant);
                 }
             });
         }
+        self.comments_join(since.comments);
         let cancelled = self.snapshot.media.go_on_after(since.media);
         self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch).chain(effects));
         self.snapshot.picked_models.extend(since.picked_models);
@@ -863,10 +981,6 @@ impl SessionService {
         let before = draft.text.clone();
         edit(&mut draft);
         let is_typed = draft.text != before;
-        if is_typed {
-            let Draft { text, mentions, .. } = &mut draft;
-            mentions.retain(|mention| text.contains(&mention.written));
-        }
         if draft != Draft::default() {
             self.snapshot.drafts.insert(key.clone(), draft);
         }
@@ -882,8 +996,8 @@ impl SessionService {
         let Picked { text, mention, then } = picked;
         self.edit_draft(key, |draft| {
             draft.text = text;
-            if let Some(mention) = mention.filter(|mention| !draft.mentions.contains(mention)) {
-                draft.mentions.push(mention);
+            if let Some(mention) = mention {
+                draft.mention(mention);
             }
             if let Then::WorkAs(agent) = then {
                 draft.agent = Some(agent);
@@ -929,14 +1043,16 @@ impl SessionService {
         }
     }
 
-    /// Lets go of the prefetches of attachments no longer in the draft of `key`.
+    /// Lets go of the prefetches of attachments no longer in the draft of `key`, nor in the one put aside.
     fn release_attachments(&mut self, key: &DraftKey) {
         let kept: BTreeSet<&str> = self
             .snapshot
             .drafts
             .get(key)
-            .map(|draft| draft.attachments.iter().map(|attachment| attachment.url.as_str()).collect())
-            .unwrap_or_default();
+            .into_iter()
+            .chain(self.aside.get(key).map(|aside| &aside.draft))
+            .flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.as_str()))
+            .collect();
         let cancelled = self.snapshot.media.release(key, &kept);
         self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch));
     }
@@ -1011,27 +1127,16 @@ impl SessionService {
         }
     }
 
-    /// The engine shows `messages` of the user in `session`, in their order. One that nobody wrote here was made
-    /// by a command, for the engine takes no id with one: the command that is on its way there when it comes in
-    /// (`is_live`), or whose answer never came and that did not find it in the chat, was admitted.
-    fn settle_command(&mut self, session: &SessionId, messages: &[MessageId], is_live: bool) {
-        let is_made_in =
-            |messages: &[MessageId]| messages.iter().any(|id| !TimestampedIdMint::is_formed_here(id.as_str()));
-        let made_one = |record: &&SubmissionRecord| match (&record.state, &record.command) {
-            (SubmissionState::Sending, _) => {
-                is_live && is_made_in(messages) && slash_call(&record.submission.text).is_some()
-            }
-            (SubmissionState::Unconfirmed { .. }, Some(command)) => {
-                let known = messages.iter().rposition(|id| command.messages.contains(id.as_str()));
-                is_made_in(messages.get(known.map_or(0, |at| at + 1)..).unwrap_or_default())
-            }
-            (SubmissionState::Unconfirmed { .. } | SubmissionState::Rejected { .. }, _) => false,
+    /// The chat `session` has something new. Nothing in it says which message a command made, for the engine takes no
+    /// id with one: a command whose answer never came is looked for by what the engine keeps of it.
+    fn look_for_commands(&mut self, session: &SessionId) {
+        let is_lost = |record: &&SubmissionRecord| {
+            let is_unknown = matches!(record.state, SubmissionState::Unconfirmed { .. });
+            is_unknown && record.command.is_some() && record.submission.session_id.as_ref() == Some(session)
         };
-        let of_session = |record: &&SubmissionRecord| record.submission.session_id.as_ref() == Some(session);
-        let made = self.snapshot.submissions.values().filter(of_session).find(made_one);
-        if let Some(sent) = made.map(|record| record.submission.message_id.clone()) {
-            self.settle_seen(&sent);
-        }
+        let lost =
+            self.snapshot.submissions.values().filter(is_lost).map(|record| record.submission.message_id.clone());
+        self.lost.extend(lost);
     }
 
     /// An outcome learned outside a submit call (event stream). Replays are idempotent.
@@ -1046,8 +1151,8 @@ impl SessionService {
             PromptAdmission::Rejected { failure: SendFailure::Definite { error } } => {
                 let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
                 record.state = SubmissionState::Rejected { error };
-                let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
-                self.keep_unsent_again(&key, &text, typed);
+                let (key, sent, typed) = (record.key.clone(), record.confirmed.clone(), record.typed);
+                self.keep_unsent_again(&key, &sent, typed);
             }
             PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } } => {
                 if !self.snapshot.submissions.contains_key(message_id) {
@@ -1103,6 +1208,18 @@ impl SessionService {
         }
     }
 
+    /// The user submitted `tier` in the chat `key` with the queued message `item`, which is older than what was sent
+    /// after it: every message that starts from now on runs in the tier.
+    fn tier_submitted(&mut self, key: &DraftKey, session: &SessionId, item: &InboxItemId, tier: PermissionTier) {
+        if self.snapshot.chosen_tiers.get(key) == Some(&tier) {
+            self.snapshot.chosen_tiers.remove(key);
+        }
+        let known = self.snapshot.last_agents.get(session).map(|last| last.message_id.clone());
+        let Some(message_id) = MessageId::new(item.as_str()).ok().max(known) else { return };
+        let agent = tier.agent_name().map(str::to_owned);
+        self.snapshot.last_agents.insert(session.clone(), LastAgent { message_id, agent });
+    }
+
     /// The history of `session` says what its last prompt went to. What this host sent since counts more,
     /// and the engine's own agent stays that, by whatever name it answered.
     fn found_agent(&mut self, session: &SessionId, mut last: LastAgent) {
@@ -1127,10 +1244,10 @@ impl SessionService {
     }
 
     /// Records the admitted message once in the session projection and clears the draft it was sent
-    /// from only if that still equals it. Other windows are never touched. The first message of a new
-    /// chat makes it a session.
+    /// from only while that still is the one it was: the same words typed again are another. Other windows are
+    /// never touched. The first message of a new chat makes it a session.
     fn record_admitted(&mut self, admitted: &SubmissionRecord) -> bool {
-        let SubmissionRecord { key, submission, confirmed, typed, .. } = admitted;
+        let SubmissionRecord { key, submission, confirmed, typed, comments, .. } = admitted;
         let message_id = &submission.message_id;
         if let Some(session) = &submission.session_id {
             let admitted = self.snapshot.admitted.entry(session.clone()).or_default();
@@ -1155,11 +1272,14 @@ impl SessionService {
             self.snapshot.latest.remove(key);
         }
         self.mark_files_sent(key, message_id, confirmed);
-        self.snapshot.keep_text(&key.session, *typed, "", &mut self.typed);
-        let cleared = self.snapshot.drafts.get(key) == Some(confirmed);
+        self.comments_sent(message_id, key, comments.clone());
+        self.snapshot.keep_text(&key.session, *typed, &Draft::default(), &mut self.typed);
+        let cleared = self.typed.of(key) == *typed && self.snapshot.drafts.get(key) == Some(confirmed);
         if cleared {
             self.snapshot.drafts.remove(key);
             self.release_attachments(key);
+            // The edited message went out. What waited for that is still unsent.
+            self.end_edit(key.clone());
         }
         self.snapshot.keep_unsent(key, &mut self.typed);
         if let Some(session) = submission.session_id.as_ref().filter(|_| key.session.is_none()) {

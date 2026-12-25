@@ -99,7 +99,7 @@ fn classify_upload(answer: &Result<CloudAnswer, MutationFailure<CloudFailure>>) 
         Ok(_) => Some(200),
         Err(MutationFailure::Definite { error }) => match error {
             CloudFailure::Unauthorized => Some(401),
-            CloudFailure::PaymentRequired => Some(402),
+            CloudFailure::PaymentRequired { .. } => Some(402),
             CloudFailure::Forbidden => Some(403),
             CloudFailure::NotFound => Some(404),
             CloudFailure::Conflict => Some(409),

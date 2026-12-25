@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_account::Edition;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, ScheduleSpec};
 use codepuppy_contracts::entities::{
     ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, CloudJobId, EngineGeneration, SessionId,
     ToolOrigin,
@@ -92,11 +92,9 @@ fn hourly(name: &str) -> AutomationTask {
         prompt: String::from("brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -220,7 +218,7 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     host.flush_background();
     let shown = |status: &PreviewStatus| match status {
         PreviewStatus::Ready(ready) => match &ready.body {
-            PreviewBody::Text { text, .. } => Some(text.clone()),
+            PreviewBody::Text { text, .. } => Some(text.to_string()),
             _ => None,
         },
         _ => None,
@@ -645,6 +643,7 @@ fn a_worker_that_dies_inside_a_decision_is_named_and_the_card_comes_back() {
     let directory = host.chat(window).unwrap().directory;
     ask(&host, "apr_died", &session, &directory);
     ask(&host, "apr_next", &session, &directory);
+    host.flush_background();
 
     let gate = replies.hold();
     replies.die.store(true, std::sync::atomic::Ordering::SeqCst);

@@ -3,16 +3,16 @@
 
 use std::sync::Arc;
 
-use codepuppy_ui::{DiffFile, DiffLine, DiffLineTint, DiffRow, I18nCatalog, Message, diff_count};
-use codepuppy_workspace::{GitChangeKind, GitLineKind, ReviewFile, ReviewLine, ReviewShown, ReviewView};
+use codepuppy_ui::{DiffFile, DiffLine, DiffLineTint, DiffRow, Message};
+use codepuppy_workspace::{GitChangeKind, GitLineKind, ReviewFile, ReviewLine, ReviewNote, ReviewShown, ReviewView};
 use feature_workspace::{TurnChangesView, TurnPlace};
 
-/// `files` as `view` has them, in `catalog`'s words. `has_room` says whether two sides fit.
-pub fn changes(files: &[ReviewFile], view: &ReviewView, has_room: bool, catalog: &I18nCatalog) -> TurnChangesView {
+/// `files` as `view` has them, with a row for what stands under a line. `has_room` says whether two sides fit.
+pub fn changes(files: &[ReviewFile], view: &ReviewView, notes: &[ReviewNote], has_room: bool) -> TurnChangesView {
     let count = |of: fn(&ReviewFile) -> u32| files.iter().map(of).fold(0, u32::saturating_add);
     let paths: Vec<Arc<str>> = files.iter().map(|file| Arc::from(file.path.as_str())).collect();
     let (rows, places): (Vec<DiffRow>, Vec<TurnPlace>) = view
-        .rows(files, has_room)
+        .rows(files, notes, has_room)
         .into_iter()
         .filter_map(|row| {
             let place = TurnPlace { path: Arc::clone(paths.get(row.file)?), segment: row.segment };
@@ -21,16 +21,14 @@ pub fn changes(files: &[ReviewFile], view: &ReviewView, has_room: bool, catalog:
         .unzip();
     TurnChangesView {
         files: files.len(),
-        summary: format!(
-            "{} · {}",
-            catalog.text(Message::WorkspaceTurnFiles).replace("{count}", &files.len().to_string()),
-            diff_count(count(|file| file.additions), count(|file| file.deletions)),
-        ),
+        additions: count(|file| file.additions),
+        deletions: count(|file| file.deletions),
         split: view.split && has_room,
         can_split: has_room,
         all_open: view.is_all_open(files),
         rows: rows.into(),
         places: places.into(),
+        notes: Vec::new(),
     }
 }
 
@@ -63,6 +61,8 @@ fn shown(row: &ReviewShown<'_>, view: &ReviewView) -> DiffRow {
         ReviewShown::Pair(old, new) => {
             DiffRow::Pair(old.map(|line| diff_line(line, line.old)), new.map(|line| diff_line(line, line.new)))
         }
+        ReviewShown::Notes(notes) => DiffRow::Notes(notes.clone()),
+        ReviewShown::PairNotes(sides) => DiffRow::PairNotes(sides.clone()),
         ReviewShown::Fold { count, opens } => DiffRow::Fold { count: *count, opens: *opens },
         ReviewShown::TooLarge => DiffRow::Note { message: Message::WorkspaceTurnTooLarge.key() },
         ReviewShown::NoText => DiffRow::Note { message: Message::WorkspaceTurnNoText.key() },

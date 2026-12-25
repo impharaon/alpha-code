@@ -19,6 +19,7 @@ pub mod bootstrap;
 pub mod commands;
 pub mod composition;
 pub mod navigation;
+pub mod recovery;
 pub mod runtime;
 pub mod shell;
 pub mod waiting;
@@ -26,18 +27,26 @@ pub mod windows;
 
 /// Per-feature read-only projections and action forwarding.
 pub mod bindings {
+    pub mod about;
     pub mod account;
     pub mod automation;
+    pub mod broken;
+    pub mod build_identity;
+    pub(crate) mod cloud_task;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
     pub mod gone;
     pub mod models;
     pub mod palette;
+    pub mod problems;
+    pub mod project_trust;
+    pub(crate) mod providers;
     pub mod review;
     pub mod settings;
     pub mod sidebar;
     pub mod status;
+    pub mod updates;
     pub(crate) mod wall_time;
     pub mod workspace;
 }
@@ -47,7 +56,7 @@ pub use application::notices::{NoticeClicks, Notices};
 pub use application::pages::Place;
 pub use application::{
     BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
-    UserFiles, Woken,
+    UpdateState, UserFiles, Woken,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{
@@ -66,6 +75,7 @@ pub use composition::{
     SettingsPortsBox, StartOrder, WalletPagePort, compose, compose_with_sealer,
 };
 pub use navigation::Surface;
+pub use recovery::{RecoveryAction, RecoveryWindow, Trouble};
 pub use runtime::TaskSubmitError;
 pub use shell::{WALLET_SIZE, WalletShell, WindowShell};
 pub use waiting::WaitingWindow;

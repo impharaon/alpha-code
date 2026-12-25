@@ -1,6 +1,7 @@
 //! The account state machine: PKCE sign-in, the account-epoch fence and single-flight renewal
 //! (AC-13), plus credential storage semantics.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Barrier};
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
@@ -12,14 +13,14 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 
 use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
-use crate::credentials::{AllowedEnvSecrets, ByokKeyTable};
+use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySource, ServiceAt};
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
 use crate::service::{
     ModelAccess, PkceCallback, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId,
-    RestoredAccount, SignInGrant, StoredAuth,
+    RestoredAccount, SignInGrant, SignInLeft, StoredAuth,
 };
-use crate::{AuthState, Command, CredentialSlot, CredentialWriter, DomainError};
+use crate::{AuthState, Command, CredentialSlot, CredentialTable, CredentialWriter, DomainError};
 
 const CLOUD: TokenPurpose = TokenPurpose::PlatformAccess { scope: PlatformPurposeScope::CloudDispatch };
 
@@ -375,12 +376,13 @@ fn a_cold_start_restores_the_stored_identity_tokens_keys_and_discovery() {
         epoch,
         identity: identity("a"),
         edition: Some(Edition::Cn),
-        table: crate::CredentialTable::from_issued(issued("a", at(900_000), true)).unwrap(),
+        table: CredentialTable::from_issued(issued("a", at(900_000), true)).unwrap(),
     };
     let mut byok = ByokKeyTable::default();
     byok.set(ProviderId::new("deepseek").unwrap(), secret("sk-restored")).unwrap();
     let restored = RestoredAccount {
         auth: Some(auth),
+        over_before: None,
         pending_sign_in: None,
         byok,
         env_secrets: AllowedEnvSecrets::default(),
@@ -637,6 +639,60 @@ fn ep06_a_saved_or_removed_provider_key_is_in_force_at_once_and_only_its_provide
     assert_eq!(h.service.byok_status(), removed);
 }
 
+/// A service the user added keeps a key for each address it was given one for. Nobody gets one for an address it
+/// was not given for, and a move that is taken back leaves the keys as they were.
+#[test]
+fn the_key_of_a_service_is_for_its_address_until_it_has_moved() {
+    let h = harness();
+    let (process, manual) = (ProcessEndpointOverrides::default(), EndpointOverridesV1::default());
+    let at = |address: &str| ServiceAt { provider: ProviderId::new("relay").unwrap(), address: address.to_owned() };
+    let set = |address: &str, key: &str| {
+        h.service.apply(Command::SetServiceKey { service: at(address), api_key: secret(key) }).map(|_| ())
+    };
+    let undo = |address: &str, stored: &str, before: Option<&str>| {
+        let (service, stored, before) = (at(address), secret(stored), before.map(secret));
+        h.service.apply(Command::UndoServiceKey { service, stored, before }).unwrap();
+    };
+    let given = || -> Vec<(String, String)> {
+        let access = h.service.model_access(h.service.current_epoch(), &process, &manual).unwrap();
+        assert!(access.provider_keys.is_empty(), "no provider the application knows");
+        let keys = access.service_keys.into_iter();
+        keys.map(|(service, key)| (service.address, key.expose_secret().clone())).collect()
+    };
+    let pair = |address: &str, key: &str| (address.to_owned(), key.to_owned());
+    set("https://a.test/v1", " sk-raw-a ").unwrap();
+    set("https://b.test/v1", "sk-raw-b").unwrap();
+    let both = [pair("https://a.test/v1", "sk-raw-a"), pair("https://b.test/v1", "sk-raw-b")];
+    assert_eq!(given(), both);
+    assert_eq!(h.service.service_key(&at("https://b.test/v1")).unwrap().expose_secret(), "sk-raw-b");
+    assert_eq!(h.service.service_key(&at("https://c.test/v1")), None);
+    let status = h.service.byok_status();
+    assert_eq!((status.configured.len(), status.services.len()), (0, 2));
+    assert_eq!(status.services[&at("https://a.test/v1")].end, "aw-a");
+    assert!(!format!("{status:?}").contains("sk-raw"));
+    assert_eq!(h.service.snapshot().byok_providers, [ProviderId::new("relay").unwrap()], "it is one service");
+
+    // It did not move, or got another key and was not stored with it.
+    undo("https://b.test/v1", "sk-raw-b", None);
+    set("https://a.test/v1", "sk-raw-c").unwrap();
+    undo("https://a.test/v1", "sk-raw-c", Some("sk-raw-a"));
+    assert_eq!(given(), both[..1]);
+    // A key that was stored since is no part of what is taken back.
+    set("https://a.test/v1", "sk-raw-d").unwrap();
+    undo("https://a.test/v1", "sk-raw-c", Some("sk-raw-a"));
+    assert_eq!(given(), [pair("https://a.test/v1", "sk-raw-d")]);
+
+    // It has moved.
+    set("https://b.test/v1", "sk-raw-b").unwrap();
+    h.service.apply(Command::KeepServiceKeys([at("https://b.test/v1")].into())).unwrap();
+    assert_eq!(given(), both[1..]);
+    set("https://b.test/v1", " ").unwrap_err();
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::Other)));
+    set("https://c.test/v1", "sk-raw-e").unwrap_err();
+    h.service.apply(Command::KeepServiceKeys(BTreeSet::new())).unwrap_err();
+    assert_eq!(given(), both[1..], "what could not be stored is not in force");
+}
+
 #[test]
 fn the_credential_revision_moves_with_everything_models_are_called_with_and_nothing_else() {
     let h = harness();
@@ -670,6 +726,54 @@ fn the_credential_revision_moves_with_everything_models_are_called_with_and_noth
     h.service.forget_all_credentials();
     moved("a credentials clear", true);
     assert!(h.service.byok_status().configured.is_empty());
+}
+
+#[test]
+fn a_key_of_the_environment_is_used_until_one_is_saved_and_only_its_end_is_told() {
+    let h = harness();
+    let provider = |id: &str| ProviderId::new(id).unwrap();
+    let named = |id: &str, name: &str, exported: Option<&str>| EnvironmentKey {
+        provider: provider(id),
+        name: EnvSecretName::parse(name).unwrap(),
+        exported: exported.map(secret),
+    };
+    h.service.look_for_keys_in(vec![
+        named("deepseek", "DEEPSEEK_API_KEY", None),
+        named("moonshot", "MOONSHOT_API_KEY", Some("sk-exported-7777")),
+        named("minimax", "MINIMAX_API_KEY", Some("  ")),
+    ]);
+    let marks = || -> Vec<(String, KeySource, String)> {
+        let marks = h.service.byok_status().marks.into_iter();
+        marks.map(|(id, mark)| (id.as_str().to_owned(), mark.source, mark.end)).collect()
+    };
+    let mark = |id: &str, source, end: &str| (id.to_owned(), source, end.to_owned());
+    let exported = mark("moonshot", KeySource::Environment, "7777");
+    assert_eq!(marks(), std::slice::from_ref(&exported));
+
+    // The file names it too: what the process was started with goes before it.
+    let mut env_secrets = AllowedEnvSecrets::default();
+    env_secrets.set(EnvSecretName::parse("DEEPSEEK_API_KEY").unwrap(), secret("sk-file-8888"));
+    env_secrets.set(EnvSecretName::parse("MOONSHOT_API_KEY").unwrap(), secret("sk-file-9999"));
+    let before = h.service.byok_status().revision;
+    h.service.restore_signed_in(RestoredAccount { env_secrets, ..RestoredAccount::default() });
+    assert!(h.service.byok_status().revision > before);
+    assert_eq!(marks(), [mark("deepseek", KeySource::Environment, "8888"), exported.clone()]);
+    assert_eq!(h.service.byok_key(&provider("deepseek")).unwrap().expose_secret(), "sk-file-8888");
+
+    // A saved key takes its place, and taking that away brings it back.
+    let api_key = secret("sk-saved-1234");
+    h.service.apply(Command::SetByokKey { provider: provider("deepseek"), api_key }).unwrap();
+    assert_eq!(marks(), [mark("deepseek", KeySource::Saved, "1234"), exported]);
+    let (process, manual) = (ProcessEndpointOverrides::default(), EndpointOverridesV1::default());
+    let access = h.service.model_access(h.service.current_epoch(), &process, &manual).unwrap();
+    let given: Vec<&str> = access.provider_keys.iter().map(|(_, key)| key.expose_secret().as_str()).collect();
+    assert_eq!(given, ["sk-saved-1234", "sk-exported-7777"]);
+    h.service.apply(Command::RemoveByokKey { provider: provider("deepseek") }).unwrap();
+    assert_eq!(h.service.byok_key(&provider("deepseek")).unwrap().expose_secret(), "sk-file-8888");
+
+    // One that is no longer than what is told of it is not told.
+    h.service.apply(Command::SetByokKey { provider: provider("own"), api_key: secret("abcd") }).unwrap();
+    assert_eq!(h.service.byok_status().marks[&provider("own")].end, "••");
 }
 
 /// The start reads the stored keys on another thread, so what it read can be older than an edit.
@@ -1040,5 +1144,69 @@ fn a_website_that_refuses_the_credentials_is_asked_once_more_with_renewed_ones()
         assert_eq!(session.map(|session| session.ticket.expose_secret().clone()), expected.map(str::to_owned));
         assert_eq!(*website.shown.lock().unwrap(), shown);
         assert_eq!(website.issuer.asked(), 1);
+    }
+}
+
+// ── a stored sign-in that cannot be removed ─────────────────────────────────────────────────
+
+/// What a run that ended under `epoch` left of the sign-in of `tag`.
+fn left_of(tag: &str, epoch: AccountEpoch, over_before: Option<AccountEpoch>) -> RestoredAccount {
+    let table = CredentialTable::from_issued(issued(tag, at(900_000), true)).unwrap();
+    let auth = StoredAuth { epoch, identity: identity(tag), edition: None, table };
+    RestoredAccount { auth: Some(auth), over_before, ..RestoredAccount::default() }
+}
+
+#[test]
+fn a_sign_in_that_is_over_and_cannot_be_removed_is_noted_and_stays_due() {
+    let denied = MutationFailure::definite(StorageFailure::PermissionDenied);
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    assert_eq!(h.service.sign_in_left(), None);
+    h.store.keep(true);
+    let ended = h.service.sign_out();
+    assert_eq!((ended.persisted, ended.snapshot.auth_state), (Err(denied.clone()), AuthState::SignedOut));
+    assert_eq!(h.service.sign_in_left(), Some(SignInLeft::Noted));
+    assert_eq!(h.store.events().last(), Some(&StoreEvent::NotedOver(epoch.next())));
+    assert_eq!(h.service.remove_what_is_left(), Some(SignInLeft::Noted), "it is held still");
+    h.store.fail_with(Some(denied));
+    assert_eq!(h.service.remove_what_is_left(), Some(SignInLeft::Unnoted), "nor can anything be written");
+    h.store.fail_with(None);
+    h.store.keep(false);
+    assert_eq!(h.service.remove_what_is_left(), None);
+    assert_eq!(h.store.events().last(), Some(&StoreEvent::Cleared(CredentialSlot::Auth)));
+    let events = h.store.events();
+    assert_eq!((h.service.remove_what_is_left(), h.store.events()), (None, events), "and nothing is left to do");
+
+    // The issuer ends one, and another one is stored in its place.
+    let epoch = h.sign_in("b", None);
+    h.store.keep(true);
+    let ticket =
+        initiated(h.service.begin_or_join_renewal(epoch, CLOUD, h.service.snapshot().credential_generation).unwrap());
+    let refused = RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+    h.service.settle_renewal(ticket, epoch, refused).unwrap();
+    assert_eq!(h.service.sign_in_left(), Some(SignInLeft::Noted));
+    h.sign_in("c", None);
+    assert_eq!(h.service.sign_in_left(), None);
+}
+
+#[test]
+fn a_noted_sign_in_is_not_taken_up_again_and_every_later_one_is() {
+    let (stored, over) = (AccountEpoch::new(4), AccountEpoch::new(5));
+    let h = harness();
+    let restored = h.service.restore_signed_in(left_of("a", stored, Some(over)));
+    assert_eq!((restored.auth_state, restored.account, restored.epoch), (AuthState::SignedOut, None, over));
+    assert_eq!(h.service.sign_in_left(), Some(SignInLeft::Noted));
+    assert!(h.service.credential_for(CLOUD).is_err());
+    let epoch = h.sign_in("b", None);
+    assert!(epoch > over, "or the note would be about this one too");
+    // It went at last and the note did not: the next one is still none it is about.
+    let h = harness();
+    h.service.restore_signed_in(RestoredAccount { over_before: Some(over), ..RestoredAccount::default() });
+    assert_eq!((h.service.sign_in_left(), h.sign_in("b", None) > over), (None, true));
+    for (stored, over) in [(over, Some(over)), (stored, None)] {
+        let h = harness();
+        let restored = h.service.restore_signed_in(left_of("a", stored, over));
+        assert_eq!((restored.auth_state, restored.epoch), (AuthState::SignedIn, stored), "{over:?}");
+        assert_eq!(h.service.sign_in_left(), None);
     }
 }

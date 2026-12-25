@@ -239,6 +239,7 @@ fn unread(key: &'static str, why: Message, retry: impl Into<UiIntent>, is_busy: 
 
 pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     let mut children = nodes![head(props), Divider::new("customization/head-line")];
+    children.extend(props.is_not_loaded.then(prompt::not_loaded));
     children.extend(props.project_trust.as_ref().map(|_| prompt::project_trust()));
     children.extend(prompt::skills(&props.skills));
     let groups = groups(props);

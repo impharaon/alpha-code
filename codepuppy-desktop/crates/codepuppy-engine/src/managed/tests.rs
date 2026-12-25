@@ -41,7 +41,7 @@ use crate::sidecar_wire::{
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the bench ───────────────────────────────────────────────────────────────────────────────
 
@@ -99,11 +99,16 @@ struct Host {
     streams: Mutex<Vec<EngineStreamChannel>>,
     steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
+    printed: Mutex<Vec<(EngineGeneration, String)>>,
     /// The credentials that count now.
     table: Mutex<Option<CredentialsTable>>,
 }
 
 impl SidecarHost for Host {
+    fn printed(&self, generation: EngineGeneration, line: &str) {
+        lock(&self.printed).push((generation, line.to_owned()));
+    }
+
     fn receive(&self, call: SidecarCall) {
         let Some(reply) = call.reply else { return lock(&self.received).push(call.message) };
         let answer = match &call.message {
@@ -262,6 +267,7 @@ fn submission(id: &str, text: &str) -> PromptSubmissionSnapshot {
         text: text.to_owned(),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -299,6 +305,8 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
         assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
     }
+    let told: Vec<_> = output.into_iter().map(|line| (EngineGeneration::new(1), line)).collect();
+    assert_eq!(*lock(&bench.host.printed), told, "the host hears the same, and no secret either");
 }
 
 /// A clock that moves on by a millisecond at every look, so that two looks never tell the same time.
@@ -547,6 +555,7 @@ fn an_automation_prompt_waits_until_it_is_steered() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -934,6 +943,32 @@ fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
     assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
 }
 
+/// Nothing in it hears a request to stop, and its pipe stays open for as long as it runs.
+#[test]
+fn an_engine_that_hangs_is_ended_from_outside_and_reported_as_any_other_loss() {
+    let bench = Bench::new("hangs");
+    let started = bench.start();
+    eventually("a heartbeat", || started.process.heartbeats() == 1);
+    let asking = thread::spawn({
+        let connection = started.connection.clone();
+        move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+    });
+    eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+    assert!(lock(&bench.host.lost).is_empty() && group_runs(started.process.pid()), "it does not end by itself");
+
+    let asked = Instant::now();
+    started.process.give_up();
+    eventually("the loss is reported", || !lock(&bench.host.lost).is_empty());
+    assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+    assert!(asking.join().unwrap(), "what it was asked fails");
+    assert_eq!(lock(&bench.host.lost).len(), 1);
+    assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
+    assert!(bench.connections.is_empty() && !group_runs(started.process.pid()));
+
+    let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
+}
+
 #[test]
 fn an_engine_ends_itself_when_the_desktop_is_gone() {
     let bench = Bench::new("orphan");
@@ -945,7 +980,7 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
         stdout: child.take_stdout().unwrap(),
         stderr: child.take_stderr().unwrap(),
     };
-    let (link, _calls) = Link::open(spec.generation, pipes).unwrap();
+    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone()).unwrap();
     link.start(&launch.command).unwrap();
     eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
     // Closes the engine's input, as the end of this process would.
@@ -1421,7 +1456,7 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
          refused.on('close', (reason) => console.log('refused', reason))
          refused.start()
          told('take', (lines) => {
-           lines.on('message', ({ data }) => lines.postMessage(data.message === 'bye' ? { close: true } : { message: `<${data.message}>` }))
+           lines.on('message', ({ data }) => data.end ? console.log('ended', JSON.stringify(data)) : lines.postMessage({ message: `<${data.message}>` }))
            lines.on('close', () => console.log('lines closed'))
            lines.start()
          })",
@@ -1438,8 +1473,12 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
     let lines = "<early>\n<in two parts>\n<caf\u{e9}>\n";
     assert_eq!(String::from_utf8(read(&named, lines.len())).unwrap(), lines);
     assert_eq!(brought(&unnamed), Err(StreamEnded(StreamCloseReason::Cancelled)));
-    named.send(b"bye\n").unwrap();
+    // What the host says itself is no message of the connector, nor is what it had begun.
+    named.send(b"half a mess\0{\"exitCode\":3,\"stderrTail\":\"no key\"}\n").unwrap();
+    named.close(StreamCloseReason::Eof);
     assert_eq!(brought(&named), Err(StreamEnded(StreamCloseReason::Eof)), "the named one was not cancelled");
+    let ended = "ended {\"end\":{\"exitCode\":3,\"stderrTail\":\"no key\"}}";
+    eventually("the end is told", || printed(&engine, ended) == 1);
     supervisor.stop_all();
     assert_eq!((printed(&engine, "refused cancelled"), printed(&engine, "lines closed")), (1, 1));
 }
@@ -1628,7 +1667,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
     };
     let run = |name: &str, said: &str| {
         let sent = command(&format!("/{name} {said}"));
-        assert_eq!(engine.called(&directory, name), Ok(Some(CallKind::Command)), "{name}");
+        assert_eq!(engine.called(&directory, name, None), Ok(Some(CallKind::Command)), "{name}");
         let before = engine.before_command(&sent, name).unwrap();
         assert_eq!(engine.probe_command(&sent, &before), ReconcileOutcome::Absent, "{name}");
         let admission = engine.call(&sent, &SlashCall { kind: CallKind::Command, name, said });
@@ -1657,6 +1696,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };

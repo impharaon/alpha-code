@@ -434,6 +434,16 @@ impl SessionTimeline {
         Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.trim().is_empty())
     }
 
+    /// The files that went along with the message `id` and have a name, each with its address.
+    pub fn sent_with(&self, id: &MessageId) -> Vec<(&str, &str)> {
+        let parts = self.message(id).into_iter().flat_map(|message| &message.parts);
+        let named = parts.filter_map(|part| match &part.content {
+            PartContent::Attachment(file) => Some((file.url.as_str(), file.filename.as_deref()?)),
+            _ => None,
+        });
+        named.collect()
+    }
+
     /// The highest sequence applied in the current generation; it never moves back within one.
     pub const fn last_seq(&self) -> Option<EventSeq> {
         self.last_seq
@@ -447,8 +457,8 @@ impl SessionTimeline {
         &self.dock
     }
 
-    pub(crate) fn dock_and_status_mut(&mut self) -> (&mut SessionDock, &ExecutionStatus) {
-        (&mut self.dock, &self.status)
+    pub(crate) fn dock_mut(&mut self) -> &mut SessionDock {
+        &mut self.dock
     }
 
     pub const fn awaiting_snapshot(&self) -> bool {
@@ -771,11 +781,7 @@ impl SessionTimeline {
             }
             TimelineEvent::ExecutionStarted { turn_id } => self.set_status(seq, ExecutionStatus::Running { turn_id }),
             TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => {
-                let outcome = self.set_status(seq, ExecutionStatus::Idle);
-                if outcome == LiveOutcome::Applied {
-                    self.dock.settle_idle();
-                }
-                outcome
+                self.set_status(seq, ExecutionStatus::Idle)
             }
             TimelineEvent::CheckpointMoved { message_id } => self.move_checkpoint(seq, message_id),
             TimelineEvent::HistoryCut { message_id } => {

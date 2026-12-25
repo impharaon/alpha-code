@@ -36,6 +36,37 @@ pub fn restrict_file_to_owner(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether the file `metadata` is of can be run. Windows goes by its name instead.
+pub(crate) fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Lets a file be run by whoever may read it.
+pub fn make_executable(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        let mode = permissions.mode();
+        permissions.set_mode(mode | (mode & 0o444) >> 2);
+        std::fs::set_permissions(path, permissions)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Restricts a directory to the current user (`0700` on Unix, owner-only DACL on Windows).
 pub fn restrict_directory_to_owner(directory: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -62,6 +93,20 @@ fn apply_windows_owner_only(path: &Path) -> io::Result<()> {
         .stderr(std::process::Stdio::null())
         .status()?;
     if status.success() { Ok(()) } else { Err(io::Error::from(io::ErrorKind::PermissionDenied)) }
+}
+
+/// Has the files `one` and `other` of one volume change places in one step, so that whoever takes one's place holds
+/// what it had until then. Not every file system can.
+pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        rune_update::tx::macos::renamex_swap(one, other)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (one, other);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// Makes a completed rename inside `directory` durable.
@@ -128,6 +173,14 @@ mod tests {
         }
         sync_directory(&dir).unwrap();
         drop(file);
+        if cfg!(target_os = "macos") {
+            let other = dir.join("other.tmp");
+            assert_eq!(exchange(&path, &other).unwrap_err().kind(), io::ErrorKind::NotFound);
+            std::fs::write(&other, "other").unwrap();
+            exchange(&path, &other).unwrap();
+            let now = [&path, &other].map(|file| std::fs::read_to_string(file).unwrap());
+            assert_eq!(now, ["other", ""], "they have changed places");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

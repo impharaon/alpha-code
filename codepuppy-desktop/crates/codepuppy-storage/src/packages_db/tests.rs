@@ -246,7 +246,7 @@ fn the_extensions_port_commits_the_enabled_state_of_one_scope_durably() {
 }
 
 #[test]
-fn a_component_goes_off_alone_and_takes_its_package_with_it_when_it_goes_on() {
+fn a_component_is_switched_and_its_package_as_it_is_told() {
     let (_root, _layout, _hardening, db) = open("db-component-switch");
     installed(&db, "pkg.alpha", &LedgerScope::Global);
     let package = key("pkg.alpha", &LedgerScope::Global);
@@ -260,14 +260,17 @@ fn a_component_goes_off_alone_and_takes_its_package_with_it_when_it_goes_on() {
     let off = |parts: &[(String, bool)]| -> Vec<(String, bool)> {
         parts.iter().map(|(id, on)| (id.clone(), *on && *id != entry)).collect()
     };
-    let switch = |on| db.finish(db.set_component_enabled_tx(&package, &entry, on, AT).unwrap(), AT).unwrap();
-    switch(false);
-    assert_eq!(read(&db), (true, off(&all)), "its package and the other parts stay on");
-    db.finish(db.set_package_enabled_tx(&package, false, AT).unwrap(), AT).unwrap();
-    switch(true);
+    let switch = |on, with| {
+        db.finish(db.set_component_enabled_tx(&package, &entry, on, with, AT).unwrap(), AT).unwrap();
+    };
+    switch(false, true);
+    assert_eq!(read(&db), (true, off(&all)), "the other parts stay on");
+    switch(true, false);
+    assert_eq!(read(&db), (false, all.clone()), "what becomes of the package is not decided here");
+    switch(true, true);
     assert_eq!(read(&db), (true, all));
-    let absent = db.set_component_enabled_tx(&package, "skill:absent", true, AT);
-    assert_eq!(absent, Err(PackagesDbError::NotInstalled));
+    let absent = db.set_component_enabled_tx(&package, "skill:absent", true, false, AT);
+    assert_eq!((absent, read(&db).0), (Err(PackagesDbError::NotInstalled), true));
 }
 
 #[test]
@@ -347,6 +350,26 @@ fn an_installed_package_has_the_names_of_its_definition() {
     });
     let said = |zh: &str, en: &str| Some([zh, en].map(String::from));
     assert_eq!(names.collect::<Vec<_>>(), [said("音视频", "Video"), said("plain", "plain"), None]);
+}
+
+#[test]
+fn an_installed_package_says_which_programs_of_the_user_it_needs() {
+    let (_root, _layout, _hardening, db) = open("db-programs");
+    let (id, scope) = ("pkg.one", LedgerScope::Global);
+    let needing = |named: &str| format!(r#"{{"name":"one","presentation":{{"runtimeDep":"{named}"}}}}"#);
+    for (definition, needed) in [
+        (needing("git, jq  node"), &["git", "jq", "node"][..]),
+        (needing(""), &[]),
+        (String::from(r#"{"name":"one"}"#), &[]),
+    ] {
+        let named = PackageInstall { manifest_json: definition, ..install(id, scope.clone(), 10) };
+        let prepared = db.begin(TxOp::Install, AT).unwrap();
+        db.finish(db.install_package_tx(&prepared, &named, AT).unwrap(), AT).unwrap();
+        assert_eq!(db.programs_needed_by(&key(id, &scope)).unwrap(), needed);
+    }
+    assert_eq!(db.installed_version(&key(id, &scope)).unwrap().as_deref(), Some(""));
+    let nobody = key("pkg.nobody", &scope);
+    assert!(db.programs_needed_by(&nobody).unwrap().is_empty() && db.installed_version(&nobody).unwrap().is_none());
 }
 
 #[test]
@@ -477,6 +500,28 @@ fn a_saved_configuration_replaces_what_it_names_and_leaves_no_old_credential_beh
     let committed = db.uninstall_package_tx(&alpha, AT).unwrap();
     db.finish(committed, AT).unwrap();
     assert_eq!((credential_files(&layout), saved(&db)), (0, (Vec::new(), Vec::new())));
+}
+
+/// Every credential goes with the notes of the sign-ins, and nothing else that is set for a package.
+#[test]
+fn the_credentials_of_all_packages_go_together_and_their_options_stay() {
+    let (_root, layout, _, db) = open("db-forget");
+    for id in ["pkg.alpha", "pkg.beta"] {
+        installed(&db, id, &LedgerScope::Global);
+        let package = key(id, &LedgerScope::Global);
+        let entered = config(&[("limit", "3")], &[("need_a", "one")]);
+        db.finish(db.save_package_config(&package, &entered, AT).unwrap(), AT).unwrap();
+        let (connection_id, record_json) = (format!("sign-in:{id}"), String::from("{}"));
+        db.upsert_connection_tx(&ConnectionRecord { connection_id, package: Some(package), record_json }, AT).unwrap();
+    }
+    assert_eq!((credential_files(&layout), db.connections().unwrap().len()), (2, 2));
+    let committed = db.forget_credentials_tx(AT).unwrap();
+    assert!(committed.after_commit().runtime_snapshot, "the snapshot names the credentials");
+    db.finish(committed, AT).unwrap();
+    let limit = || (String::from("limit"), String::from("3"));
+    assert_eq!(saved(&db), (vec![limit(), limit()], Vec::new()));
+    assert_eq!((credential_files(&layout), db.connections().unwrap().len()), (0, 0));
+    assert_eq!(db.installed_packages().unwrap().len(), 2);
 }
 
 #[test]

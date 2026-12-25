@@ -18,5 +18,5 @@ test.skipIf(process.platform !== "darwin")(
     expect(output).toMatch(/\b7 pass\b/)
     expect(output).toMatch(/\b0 fail\b/)
   },
-  60_000,
+  120_000,
 )

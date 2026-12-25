@@ -92,6 +92,8 @@ pub enum MenuAction {
     ShowPage,
     ShowSettings,
     Scheme(ThemeChoice),
+    /// Looks for a newer release of the application.
+    CheckForUpdates,
     Help,
     CopyVersion,
 }
@@ -203,8 +205,9 @@ fn panel(props: &MenuProps) -> Vec<Node> {
         Spacer::new("account/menu-appearance-rest"),
         Segmented::new(SCHEME_KEY, Message::AccountMenuAppearance, SCHEMES.map(|(_, words)| words), chosen).sm(),
     ]);
+    let updates = way("account/menu-updates", IconName::Refresh, Message::AccountMenuUpdates, Command::CheckForUpdates);
     let help = way("account/menu-help", IconName::CircleHelp, Message::AccountMenuHelp, HELP_COMMAND);
-    let ways = nodes![settings.press(Command::SurfaceSettings), scheme, help];
+    let ways = nodes![settings.press(Command::SurfaceSettings), scheme, updates, help];
     let ways = is_signed_in.then(|| page.into()).into_iter().chain(ways).collect();
 
     let version =
@@ -249,6 +252,7 @@ pub fn intent_action(props: &MenuProps, intent: UiIntent) -> Option<MenuAction> 
         COPY_VERSION_COMMAND => Some(MenuAction::CopyVersion),
         _ => match Command::from_id_str(id) {
             Some(Command::SurfaceSettings) => Some(MenuAction::ShowSettings),
+            Some(Command::CheckForUpdates) => Some(MenuAction::CheckForUpdates),
             Some(Command::AccountSignIn) => (props.account == MenuAccount::SignedOut)
                 .then_some(MenuAction::Account(FeatureAction::SignIn(props.edition))),
             Some(Command::AccountSignOut) => {

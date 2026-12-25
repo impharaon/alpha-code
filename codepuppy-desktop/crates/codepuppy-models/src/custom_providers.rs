@@ -12,6 +12,8 @@
 //! machine, a DNS name or dotted IPv4 host and a valid port. A URL that embeds a user name or
 //! password is refused too, so no credential reaches this state in plain text.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher};
 
@@ -25,6 +27,10 @@ pub const PLATFORM_PROVIDER_ID: &str = "codepuppy";
 
 const BYOK_ENGINE_SUFFIX: &str = "-byok";
 const MAX_PROVIDER_ID_CHARS: usize = 64;
+/// How long an id made from a name is, without the number that may follow it.
+const MAX_NAMED_ID_CHARS: usize = 60;
+/// The id of an endpoint whose name has nothing an id can have.
+const UNNAMED_ID: &str = "custom";
 const DEFAULT_HTTPS_PORT: u32 = 443;
 const DIGEST_DOMAIN: &[u8] = b"codepuppy.custom-providers.v1";
 
@@ -56,12 +62,23 @@ impl CustomProviderEntryV1 {
         self.enabled && self.has_credential
     }
 
+    /// The host it is on, with its port when that is not the usual one.
+    pub fn host(&self) -> &str {
+        let rest = self.base_url.split_once("://").map_or(self.base_url.as_str(), |(_, rest)| rest);
+        rest.split(['/', '?', '#']).next().unwrap_or(rest)
+    }
+
     pub fn serves(&self, model_id: &ModelId) -> bool {
         self.models.iter().any(|model| &model.id == model_id)
     }
 
     pub fn model(&self, model_id: &ModelId) -> Option<&CustomModelEntryV1> {
         self.models.iter().find(|model| &model.id == model_id)
+    }
+
+    /// The model a test of the endpoint asks.
+    pub fn tested(&self) -> Option<&ModelId> {
+        self.models.first().map(|model| &model.id)
     }
 
     /// The engine references of this endpoint's models.
@@ -164,6 +181,37 @@ impl CustomProvidersV1 {
     /// Whether `provider_id` names one of these endpoints, usable or not.
     pub fn contains(&self, provider_id: &ProviderId) -> bool {
         self.get(provider_id).is_some()
+    }
+
+    /// The id of a new endpoint called `name`: what the name has of small letters, digits, `.`, `_` and `-`,
+    /// and a number after it while that is the id of something else (`newProviderId`), or of one of `taken`.
+    pub fn new_id(&self, name: &str, taken: &BTreeSet<ProviderId>) -> String {
+        let mut id = String::new();
+        for letter in name.chars().flat_map(char::to_lowercase) {
+            if letter.is_ascii_lowercase() || letter.is_ascii_digit() || matches!(letter, '.' | '_') {
+                id.push(letter);
+            } else if !id.ends_with('-') {
+                id.push('-');
+            }
+        }
+        let id = id.trim_start_matches(['-', '.', '_']);
+        let id: String = id.trim_end_matches('-').chars().take(MAX_NAMED_ID_CHARS).collect();
+        let base = if id.is_empty() { UNNAMED_ID.to_owned() } else { id };
+        let is_free = |id: &String| {
+            let mut others = self.entries.iter().map(|entry| &entry.provider_id).chain(taken);
+            !is_reserved_provider_id(id) && !others.any(|other| other.as_str() == id)
+        };
+        let numbered = (2_u32..).map(|number| format!("{base}-{number}"));
+        std::iter::once(base.clone()).chain(numbered).find(is_free).unwrap_or(base)
+    }
+
+    /// These endpoints with those of `off` switched off, and all others on.
+    #[must_use]
+    pub fn switched(mut self, off: &BTreeSet<ProviderId>) -> Self {
+        for entry in &mut self.entries {
+            entry.enabled = !off.contains(&entry.provider_id);
+        }
+        self
     }
 
     /// The entries the engine can be given, in order.

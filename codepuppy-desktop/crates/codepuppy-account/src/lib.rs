@@ -5,7 +5,7 @@
 //! resolver; [`claims`] the typed account models; [`overview`] what the account has, for display;
 //! [`credentials`] the purpose-keyed, redacted credential tables; [`service`] the
 //! [`AccountService`] state machine with the account-epoch fence and the single-flight renewal
-//! coalescer; [`gateway`] the sign-in network need
+//! coalescer, and `renewal` when credentials are renewed ahead of their end; [`gateway`] the sign-in network need
 //! ([`AccountGateway`]) and the PKCE encoding; [`sealing`] the key-store need
 //! ([`CredentialSealer`]). The domain performs no I/O: time comes from a `ClockPort`, every
 //! durable write goes through [`Ports`], and `codepuppy-platform` implements the two needs.
@@ -16,10 +16,12 @@ pub mod credentials;
 pub mod environments;
 pub mod gateway;
 pub mod overview;
+mod renewal;
 pub mod sealing;
 pub mod service;
 
 use std::any::Any;
+use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
 use codepuppy_contracts::layout::LayoutKey;
@@ -33,13 +35,13 @@ pub use claims::{
 };
 pub use credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
-    CredentialRevision, CredentialTable, EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope,
-    TokenPurpose,
+    CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource,
+    PkceChallengeState, PlatformPurposeScope, ServiceAt, TokenPurpose,
 };
 pub use environments::{
     DiscoveredEndpoints, Edition, EndpointError, EndpointInputs, EndpointKey, EndpointSet, EndpointSource, EndpointUrl,
-    EnvironmentTier, EnvironmentsError, EnvironmentsV1, ModelRoute, ProcessEndpointOverrides, RegistryPolicy,
-    RouteMode, RouteSelection,
+    EnvironmentTier, EnvironmentsError, EnvironmentsV1, GITHUB_RELAY_HOST, ModelRoute, ProcessEndpointOverrides,
+    RegistryPolicy, RouteMode, RouteSelection,
 };
 pub use gateway::{
     AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, WalletSession, base64url,
@@ -49,8 +51,8 @@ pub use overview::{AccountOverview, ActivePlan, QuotaWindow};
 pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
     AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange, PlatformModels, RefreshFailure,
-    RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, StoredAuth,
-    StoredKeysReader,
+    RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, SignInLeft,
+    StoredAuth, StoredKeysReader,
 };
 
 /// Authentication state of the current identity.
@@ -110,6 +112,20 @@ pub enum Command {
     RemoveByokKey {
         provider: ProviderId,
     },
+    /// Stores the key of a service the user added, for that address and no other. A key it has at another one
+    /// stays until [`Self::KeepServiceKeys`]: the service may still be stored with that address.
+    SetServiceKey {
+        service: ServiceAt,
+        api_key: Redacted<String>,
+    },
+    /// The service was not stored with the key `stored`: `before` is its key again, unless it has another by now.
+    UndoServiceKey {
+        service: ServiceAt,
+        stored: Redacted<String>,
+        before: Option<Redacted<String>>,
+    },
+    /// Forgets the keys of all services but these.
+    KeepServiceKeys(BTreeSet<ServiceAt>),
     SetEnvSecret {
         name: EnvSecretName,
         value: Redacted<String>,
@@ -229,6 +245,9 @@ pub trait Ports: Any + Send + Sync {
     fn store(&self, record: CredentialRecord<'_>) -> Persisted;
     /// Removes the slot; removing an absent slot succeeds.
     fn clear(&self, slot: CredentialSlot) -> Persisted;
+    /// Notes apart from the slot that a stored sign-in of an epoch before `epoch` is over, for one that could not be
+    /// removed. The note goes with it, or with the next one that is stored.
+    fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted;
     /// Keeps the last accepted login discovery for the next start (a rebuildable cache, not a
     /// credential). Best effort: the in-memory discovery stays authoritative when this fails.
     fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted;

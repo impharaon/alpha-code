@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use codepuppy_ui::components::{Button, EmptyState, IconButton, InlineNotice, Item, Stack, TerminalTabs};
+use codepuppy_ui::components::{Button, IconButton, InlineNotice, Item, RailEmpty, RailPage, Stack, TerminalTabs};
 use codepuppy_ui::{IconName, Message, Node, TerminalFoot, Tone, nodes};
 
 use crate::{CLOSE_TERMINALS_KEY, NEW_TERMINAL_COMMAND, TERMINAL_SCREEN_KEY, TERMINALS_KEY, ViewProps};
@@ -14,8 +14,7 @@ const FIRST: &str = "workspace/terminal-new";
 pub(crate) fn view(props: &ViewProps) -> Node {
     if props.terminals.is_empty() {
         let new = Button::new(FIRST, Message::WorkspaceTerminalNew).sm().icon(IconName::Plus);
-        return EmptyState::new("workspace/terminal-none", Message::WorkspaceTerminalNone)
-            .icon(IconName::Terminal)
+        return RailEmpty::new("workspace/terminal-none", RailPage::Terminal, Message::WorkspaceTerminalNone)
             .description(Message::WorkspaceTerminalNoneNext)
             .actions(nodes![new.press(NEW_TERMINAL_COMMAND)])
             .into();

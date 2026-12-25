@@ -8,12 +8,14 @@
 //! - [`catalog_wire`] decodes `ModelCatalogV4` (Postel read) and `ByokCatalogV2` (strict) and
 //!   projects them onto the resolution inputs, keeping pricing out of them (#679).
 //! - [`variants`] keeps only the nine reasoning scalars of a variant and decides the active one.
+//! - [`refresh`] says when a list is asked for and when its failure is told.
 //! - [`custom_providers`] is the user's custom endpoint list and its engine projection digest.
 #![forbid(unsafe_code)]
 
 pub mod catalog_wire;
 pub mod custom_providers;
 pub mod recovery;
+pub mod refresh;
 pub mod resolve;
 pub mod service;
 pub mod variants;
@@ -31,13 +33,14 @@ pub use catalog_wire::{
     BYOK_ADAPTERS, ByokAdapter, ByokCatalogEntryV2, ByokCatalogV2, ByokModelV2, CatalogWireError, MinPlan, Modality,
     ModelCapabilities, ModelLimits, ModelTraits, ModelTraitsIndex, PlatformCatalogV4, PlatformModelV4, PricingDisplay,
     PricingMultiplier, ProviderProtocol, applied_platform_catalog, assemble_model_catalog, byok_adapter,
-    decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
+    decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, packaged_byok_catalog, project_byok_providers,
 };
 pub use custom_providers::{
     BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,
     CustomProviderProtocol, CustomProvidersV1, EngineProjectionTrigger, classify_base_url, is_reserved_provider_id,
 };
 pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, selected_recovery, send_recovery};
+pub use refresh::{ListFailure, ListRefresh};
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
     check_selected_model, is_byok_engine_id, keyed_byok_providers, missing_byok_key, model_choices, model_source,
@@ -154,14 +157,15 @@ pub struct Snapshot {
     pub choices: Vec<ModelChoice>,
     /// What decided the model of the chat; `None` while there is none.
     pub source: Option<ChoiceSource>,
-    /// The model the user picked for the chat, or the one its session works with; kept even when it is
-    /// not currently usable. `None` while the chat is on a default or its session's model is unknown.
+    /// The model the user picked for the chat, the one its session works with, or the one of a service of their own
+    /// they saved for new chats; kept even when it is not currently usable. `None` while the chat is on a default of
+    /// the platform or its session's model is unknown.
     pub selected: Option<ModelKey>,
     pub selected_invalid: Option<SelectedInvalidReason>,
     /// The built-in direct provider, by display id, whose key the selection needs and the user has not
     /// given. The selection is then invalid as well; this says what puts it right.
     pub missing_key: Option<ProviderId>,
-    /// What a new chat runs on when nobody picked a model for it.
+    /// What a new chat runs on when nothing is [`Self::selected`] for it.
     pub default: DefaultResolution,
     /// Preflight of the selection, or of the default when there is none.
     pub preflight: Option<PreflightBlockReason>,
@@ -248,6 +252,8 @@ pub enum Command {
     /// A platform catalog was fetched or read back: its models and their picker facts replace the
     /// ones before, and nothing else changes ([`CatalogFacts::with_platform`]).
     PlatformCatalogArrived(PlatformCatalogV4),
+    /// A list of direct providers was fetched. One that is not newer than the one in force changes nothing.
+    ByokCatalogArrived(ByokCatalogV2),
     /// What an earlier run stored was read at the start. It fills in only what this run does not know yet.
     StoredModelsArrived(StoredModels),
     /// The user's new-chat default model, parsed with [`preferred_model_ref`].

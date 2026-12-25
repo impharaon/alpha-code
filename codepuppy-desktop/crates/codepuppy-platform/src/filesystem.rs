@@ -15,11 +15,12 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{ChildStdout, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure};
 use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant};
@@ -29,9 +30,12 @@ use codepuppy_workspace::{
 };
 
 use crate::fs_identity::{
-    ContainedFile, ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
+    ContainedFile, ContainmentError, canonical_path, directory_identity, identity_of, open_contained_file,
+    resolve_contained_file,
 };
+use crate::hardening::{exchange, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
+use crate::system::new_file::with_own_name;
 use crate::{HostTarget, host_target};
 
 /// Default bytes per preview chunk.
@@ -424,10 +428,15 @@ fn pinned_file(root: &CanonicalDirectory, relative: &str) -> Result<ContainedFil
 }
 
 fn read_up_to(contained: &ContainedFile, ceiling: u64) -> Result<Vec<u8>, PreviewReadError> {
-    let (file, _) = open_contained_file(contained)?;
+    read_with_mode(contained, ceiling).map(|(bytes, _)| bytes)
+}
+
+/// The bytes of a file and whether it can be run.
+fn read_with_mode(contained: &ContainedFile, ceiling: u64) -> Result<(Vec<u8>, bool), PreviewReadError> {
+    let (file, metadata) = open_contained_file(contained)?;
     let mut bytes = Vec::new();
     file.take(ceiling.saturating_add(1)).read_to_end(&mut bytes).map_err(unread)?;
-    if bytes.len() as u64 > ceiling { Err(PreviewReadError::TooLarge) } else { Ok(bytes) }
+    if bytes.len() as u64 > ceiling { Err(PreviewReadError::TooLarge) } else { Ok((bytes, is_executable(&metadata))) }
 }
 
 /// The real path of the regular file the user named with `path`, wherever its links lead, and its bytes.
@@ -440,13 +449,20 @@ pub fn read_named_file(path: &Path, ceiling: u64) -> Result<(PathBuf, Vec<u8>), 
     Ok((contained.file, bytes))
 }
 
-/// The bytes of every file below `folder`, by its path in it with `/` between names. A folder with more
-/// than `entries` files and folders or `ceiling` bytes, or with one that cannot be read, is refused as a
-/// whole.
-pub fn read_folder(folder: &Path, entries: usize, ceiling: u64) -> Result<BTreeMap<String, Vec<u8>>, PreviewReadError> {
+/// What a folder holds, each file by its path in it with `/` between names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderFiles {
+    pub files: BTreeMap<String, Vec<u8>>,
+    /// Those of them that can be run.
+    pub programs: BTreeSet<String>,
+}
+
+/// The files below `folder`. One with more than `entries` files and folders or `ceiling` bytes, or with one that
+/// cannot be read, is refused as a whole.
+pub fn read_folder(folder: &Path, entries: usize, ceiling: u64) -> Result<FolderFiles, PreviewReadError> {
     let root = directory_identity(folder).map_err(unread)?.canonical;
     let root = canonical_directory(&root).ok_or(PreviewReadError::NotContained)?;
-    let (mut files, mut unread) = (BTreeMap::new(), vec![String::new()]);
+    let (mut found_files, mut unread) = (FolderFiles::default(), vec![String::new()]);
     let (mut entries, mut ceiling) = (entries, ceiling);
     while let Some(folder) = unread.pop() {
         let found = folder_entries(&root, &folder, entries)?;
@@ -459,13 +475,16 @@ pub fn read_folder(folder: &Path, entries: usize, ceiling: u64) -> Result<BTreeM
             if kind == TreeRowKind::Folder {
                 unread.push(path);
             } else {
-                let bytes = read_pinned_file(&root, &path, ceiling)?;
+                let (bytes, is_program) = read_with_mode(&pinned_file(&root, &path)?, ceiling)?;
                 ceiling -= bytes.len() as u64;
-                files.insert(path, bytes);
+                if is_program {
+                    found_files.programs.insert(path.clone());
+                }
+                found_files.files.insert(path, bytes);
             }
         }
     }
-    Ok(files)
+    Ok(found_files)
 }
 
 const GIT_READ_TIMEOUT: Duration = Duration::from_secs(20);
@@ -479,6 +498,9 @@ const DIFF_LINES: usize = 2_000;
 const DIFF_LINE_CHARS: usize = 2_000;
 /// Bytes of new files read to count their lines, over one listing.
 const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Bytes of changed files read to know them again, over one listing. A file beyond it is known by its size and
+/// by when it was written.
+const SEEN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The git changes of one workspace: what the working tree holds against what is staged.
 ///
@@ -499,8 +521,17 @@ impl WorkspaceGit {
     /// Every changed file of the workspace, by path.
     pub fn changes(&self) -> Result<Vec<GitChange>, GitError> {
         self.inside_a_repository()?;
-        let compared = ["diff", "--raw", "--numstat", "-z", "--no-renames", "--relative", "--no-ext-diff"];
-        let mut found = tracked_changes(&self.read(&compared)?);
+        let compared = |shown| self.read(&["diff", shown, "-z", "--no-renames", "--relative", "--no-ext-diff"]);
+        let mut found = tracked_changes(&compared("--raw")?);
+        // Before the lines are counted: what is written meanwhile is then another file than the one that is
+        // shown, and stays.
+        let mut unread = SEEN_BYTES;
+        for change in found.values_mut().filter(|change| change.kind != GitChangeKind::Deleted) {
+            change.seen = self.seen(&change.path, &mut unread).0;
+        }
+        if !found.is_empty() {
+            count_lines(&mut found, &compared("--numstat")?);
+        }
         let listed = self.read(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         let mut budget = NEW_FILE_BYTES;
         for path in records(&listed).map(str::to_owned) {
@@ -508,12 +539,13 @@ impl WorkspaceGit {
             if path.ends_with('/') {
                 continue;
             }
-            let content = read_pinned_file(&self.root, &path, budget).unwrap_or_default();
-            budget = budget.saturating_sub(content.len() as u64);
+            let (seen, content) = self.seen(&path, &mut unread);
+            let content = if content.len() as u64 > budget { Vec::new() } else { content };
+            budget -= content.len() as u64;
             let ends = content.iter().filter(|byte| **byte == b'\n').count();
             let lines = ends + usize::from(content.last().is_some_and(|last| *last != b'\n'));
             let additions = if content.contains(&0) { 0 } else { u32::try_from(lines).unwrap_or(u32::MAX) };
-            let change = GitChange { path: path.clone(), kind: GitChangeKind::Added, additions, deletions: 0 };
+            let change = GitChange { path: path.clone(), kind: GitChangeKind::Added, additions, deletions: 0, seen };
             found.insert(path, change);
         }
         Ok(found.into_values().collect())
@@ -537,22 +569,125 @@ impl WorkspaceGit {
         }
     }
 
-    /// Stages what the working tree holds at `relative`, a deletion included.
-    pub fn stage(&self, relative: &str) -> Result<(), GitError> {
-        self.change(relative, &["add", "--"])
-    }
-
-    /// Puts back what is staged at `relative`. Git refuses a file it does not know, which is not
-    /// deleted.
-    pub fn revert(&self, relative: &str) -> Result<(), GitError> {
-        self.change(relative, &["checkout", "--"])
-    }
-
-    fn change(&self, relative: &str, command: &[&str]) -> Result<(), GitError> {
+    /// Stages the file that was `seen` at `relative`, a deletion included.
+    pub fn stage(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
-        let (status, _) = self.run(&[command, &[&path]].concat(), GIT_WRITE_TIMEOUT)?;
+        self.change(&path, seen, "add")?;
+        // Nothing is written over, but git may have read what another program saved meanwhile.
+        if self.is_as_seen(&path, seen) { Ok(()) } else { Err(GitError::Changed) }
+    }
+
+    /// Puts back what is staged at `relative` in place of the file that was `seen` there. Git refuses a file
+    /// it does not know, which is not deleted.
+    pub fn revert(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        let path = self.contained(relative)?;
+        self.inside_a_repository()?;
+        let staged = self.read(&["ls-files", "-s", "-z", "--", &path])?;
+        let place = self.place(&path);
+        let is_folder = place.symlink_metadata().is_ok_and(|stat| stat.is_dir());
+        let is_empty = || place.read_dir().is_ok_and(|mut entries| entries.next().is_none());
+        // Git takes a folder that lies in the place of a deleted file away with all it holds.
+        if seen.is_none() && is_folder && !is_empty() {
+            return Err(GitError::Changed);
+        }
+        match staged.get(..7) {
+            Some(mode @ (b"100644 " | b"100755 ")) if seen.is_none() || !is_folder => {
+                self.put_back(&path, seen, mode == b"100755 ")
+            }
+            // What git keeps of a link or a repository of its own is not the content of a file.
+            _ => self.change(&path, seen, "checkout"),
+        }
+    }
+
+    /// Writes what is staged at `path` beside the file that was `seen` there and gives it its place. What another
+    /// program saves meanwhile, however long the filters of the repository take, goes back to that place.
+    fn put_back(&self, path: &str, seen: Option<&RevisionToken>, runs: bool) -> Result<(), GitError> {
+        if !self.is_as_seen(path, seen) {
+            return Err(GitError::Changed);
+        }
+        let failed = |error: std::io::Error| match error.kind() {
+            ErrorKind::NotFound | ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => GitError::Changed,
+            kind => GitError::NotRun(failure_of(kind)),
+        };
+        let place = self.place(path);
+        let folder = place.parent().ok_or(GitError::Outside)?;
+        std::fs::create_dir_all(folder).map_err(failed)?;
+        let create = |beside: &Path| std::fs::File::options().write(true).create_new(true).open(beside);
+        let (beside, file) = with_own_name(folder, create).map_err(failed)?;
+        let staged = format!(":./{path}");
+        let done = self.write_out(&["cat-file", "--filters", &staged], file).and_then(|()| {
+            if runs {
+                make_executable(&beside).map_err(failed)?;
+            }
+            // Unlike a rename, neither of these ends a file nobody has looked at.
+            let placed = if seen.is_some() {
+                exchange(&beside, &place)
+            } else {
+                if place.is_dir() {
+                    // Git keeps no folders: an empty one in the place of the file is nothing.
+                    std::fs::remove_dir(&place).map_err(failed)?;
+                }
+                std::fs::hard_link(&beside, &place)
+            };
+            let was = Path::new(path).with_file_name(beside.file_name().unwrap_or_default());
+            match placed {
+                Ok(()) if seen.is_none() || self.is_as_seen(&was.to_string_lossy(), seen) => Ok(()),
+                Ok(()) => std::fs::rename(&beside, &place).map_err(failed).and(Err(GitError::Changed)),
+                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => {
+                    Err(GitError::Changed)
+                }
+                // Not every file system can: here git does it, right after another look.
+                Err(_) => self.change(path, seen, "checkout"),
+            }
+        });
+        std::fs::remove_file(&beside).ok();
+        done
+    }
+
+    /// Has git do `command` to the file that was `seen` at `path`.
+    fn change(&self, path: &str, seen: Option<&RevisionToken>, command: &str) -> Result<(), GitError> {
+        if !self.is_as_seen(path, seen) {
+            return Err(GitError::Changed);
+        }
+        let (status, _) = self.run(&[command, "--", path], GIT_WRITE_TIMEOUT)?;
         if status.success() { Ok(()) } else { Err(GitError::Refused) }
+    }
+
+    fn place(&self, path: &str) -> PathBuf {
+        Path::new(self.root.as_str()).join(path)
+    }
+
+    /// Whether the file at `path` still is the one that was `seen` there.
+    fn is_as_seen(&self, path: &str, seen: Option<&RevisionToken>) -> bool {
+        if seen.is_none() {
+            // The deletion of a file is staged also when a folder has taken its place.
+            return self.place(path).symlink_metadata().map_or(true, |stat| stat.is_dir());
+        }
+        // It may have been listed after so many others that it was not read.
+        [SEEN_BYTES, 0].iter_mut().any(|unread| self.seen(path, unread).0.as_ref() == seen)
+    }
+
+    /// What lies at `path` now, and its bytes while `unread` lasts. A link counts as what it says, as for git.
+    fn seen(&self, path: &str, unread: &mut u64) -> (Option<RevisionToken>, Vec<u8>) {
+        let place = self.place(path);
+        let Ok(stat) = place.symlink_metadata() else { return (None, Vec::new()) };
+        // A repository of its own.
+        if stat.is_dir() {
+            return (Some(RevisionToken::of_bytes(b"a folder")), Vec::new());
+        }
+        if let Ok(target) = place.read_link() {
+            let says = target.into_os_string().into_encoded_bytes();
+            return (Some(RevisionToken::of_bytes(&[b"a link to ", &*says].concat())), says);
+        }
+        if stat.len() <= *unread
+            && let Ok(bytes) = read_pinned_file(&self.root, path, *unread)
+        {
+            *unread -= bytes.len() as u64;
+            return (Some(RevisionToken::of_bytes(&bytes)), bytes);
+        }
+        let stamp = format!("a file {:?} {} {:?}", identity_of(&place, &stat).ok(), stat.len(), stat.modified().ok());
+        (Some(RevisionToken::of_bytes(stamp.as_bytes())), Vec::new())
     }
 
     /// `relative` once it is sure to name something inside the workspace. The file may be missing or
@@ -597,6 +732,28 @@ impl WorkspaceGit {
     }
 
     fn run(&self, args: &[&str], timeout: Duration) -> Result<(ExitStatus, Vec<u8>), GitError> {
+        let (status, printed) = self.run_with(args, timeout, |pipe| read_at_most(pipe, GIT_OUTPUT_BYTES))?;
+        let (printed, whole) = printed.unwrap_or_default();
+        if whole { Ok((status, printed)) } else { Err(GitError::TooLarge) }
+    }
+
+    /// Fills `file` with what git prints, however much that is.
+    fn write_out(&self, args: &[&str], mut file: std::fs::File) -> Result<(), GitError> {
+        let copy = move |mut pipe| std::io::copy(&mut pipe, &mut file);
+        match self.run_with(args, GIT_WRITE_TIMEOUT, copy)? {
+            (_, Some(Err(error))) => Err(GitError::NotRun(failure_of(error.kind()))),
+            (status, Some(Ok(_))) if status.success() => Ok(()),
+            _ => Err(GitError::Refused),
+        }
+    }
+
+    /// `take` gets what git prints, on a thread of its own.
+    fn run_with<T: Send + 'static>(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        take: impl FnOnce(ChildStdout) -> T + Send + 'static,
+    ) -> Result<(ExitStatus, Option<T>), GitError> {
         const PASSED: &[&str] = &[
             "HOME",
             "PATH",
@@ -627,7 +784,7 @@ impl WorkspaceGit {
         let failed = |error: std::io::Error| GitError::NotRun(failure_of(error.kind()));
         let mut child = ManagedChild::spawn(&spec).map_err(failed)?;
         drop(child.take_stdin());
-        let answer = child.take_stdout().map(|pipe| thread::spawn(move || read_at_most(pipe, GIT_OUTPUT_BYTES)));
+        let answer = child.take_stdout().map(|pipe| thread::spawn(move || take(pipe)));
         // Read so that git never waits for it, and shown nowhere.
         let complaint = child.take_stderr().map(|pipe| thread::spawn(move || read_at_most(pipe, 0)));
         let deadline = Instant::now() + timeout;
@@ -644,8 +801,7 @@ impl WorkspaceGit {
         if let Some(complaint) = complaint {
             complaint.join().ok();
         }
-        let (printed, whole) = answer.and_then(|answer| answer.join().ok()).unwrap_or_default();
-        if whole { Ok((status, printed)) } else { Err(GitError::TooLarge) }
+        Ok((status, answer.and_then(|answer| answer.join().ok())))
     }
 }
 
@@ -662,12 +818,12 @@ impl FolderGitPort for PlatformFolderGit {
         WorkspaceGit::new(root.clone())?.hunks(path)
     }
 
-    fn stage(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
-        WorkspaceGit::new(root.clone())?.stage(path)
+    fn stage(&self, root: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        WorkspaceGit::new(root.clone())?.stage(path, seen)
     }
 
-    fn revert(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
-        WorkspaceGit::new(root.clone())?.revert(path)
+    fn revert(&self, root: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        WorkspaceGit::new(root.clone())?.revert(path, seen)
     }
 
     fn prefix(&self, root: &CanonicalDirectory) -> Result<String, GitError> {
@@ -726,32 +882,35 @@ fn records(printed: &[u8]) -> impl Iterator<Item = &str> {
         .filter(|text| !text.is_empty())
 }
 
-/// The files of `git diff --raw --numstat -z --no-renames`: `:mode mode id id STATUS`, then the
-/// path, for each file and after those `added TAB deleted TAB path` (`-` for bytes that are no text).
+/// The files of `git diff --raw -z --no-renames`: `:mode mode id id STATUS`, then the path, for each.
 fn tracked_changes(printed: &[u8]) -> BTreeMap<String, GitChange> {
     let mut found: BTreeMap<String, GitChange> = BTreeMap::new();
     let mut records = records(printed);
-    while let Some(record) = records.next() {
-        if let Some(raw) = record.strip_prefix(':') {
-            let Some(path) = records.next() else { break };
-            let kind = match raw.rsplit(' ').next().and_then(|status| status.chars().next()) {
-                Some('A') => GitChangeKind::Added,
-                Some('D') => GitChangeKind::Deleted,
-                _ => GitChangeKind::Modified,
-            };
-            let change = GitChange { path: path.to_owned(), kind, additions: 0, deletions: 0 };
-            // A conflicted file is reported a second time.
-            found.entry(path.to_owned()).or_insert(change);
-        } else {
-            let mut fields = record.splitn(3, '\t');
-            let mut count = || fields.next().and_then(|count| count.parse().ok()).unwrap_or(0);
-            let (additions, deletions) = (count(), count());
-            if let Some(change) = fields.next().and_then(|path| found.get_mut(path)) {
-                (change.additions, change.deletions) = (additions, deletions);
-            }
-        }
+    while let Some(raw) = records.next() {
+        let Some(path) = records.next() else { break };
+        let kind = match raw.rsplit(' ').next().and_then(|status| status.chars().next()) {
+            Some('A') => GitChangeKind::Added,
+            Some('D') => GitChangeKind::Deleted,
+            _ => GitChangeKind::Modified,
+        };
+        let change = GitChange { path: path.to_owned(), kind, additions: 0, deletions: 0, seen: None };
+        // A conflicted file is reported a second time.
+        found.entry(path.to_owned()).or_insert(change);
     }
     found
+}
+
+/// Enters what `git diff --numstat -z --no-renames` says about the files in `found`: `added TAB deleted TAB path`
+/// for each, with `-` for bytes that are no text.
+fn count_lines(found: &mut BTreeMap<String, GitChange>, printed: &[u8]) {
+    for record in records(printed) {
+        let mut fields = record.splitn(3, '\t');
+        let mut count = || fields.next().and_then(|count| count.parse().ok()).unwrap_or(0);
+        let (additions, deletions) = (count(), count());
+        if let Some(change) = fields.next().and_then(|path| found.get_mut(path)) {
+            (change.additions, change.deletions) = (additions, deletions);
+        }
+    }
 }
 
 /// The hunks of the unified diff of one file.

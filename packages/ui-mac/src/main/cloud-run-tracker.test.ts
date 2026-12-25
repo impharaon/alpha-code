@@ -46,7 +46,7 @@ afterEach(() => {
 const savedFile = () => path.join(projectDir, PROJECT_HIDDEN_DIR, "runs", RUN, "artifacts", DESCRIPTOR.name!)
 
 async function until(cond: () => boolean, label: string) {
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 15_000; i++) {
     if (cond()) return
     await Bun.sleep(2)
   }

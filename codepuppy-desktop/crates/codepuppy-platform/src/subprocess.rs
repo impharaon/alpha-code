@@ -37,7 +37,7 @@ pub(crate) struct RunOutput {
 pub(crate) enum RunError {
     /// The tool could not be started.
     Spawn(io::ErrorKind),
-    /// The deadline passed; the tool was killed.
+    /// The deadline passed, or nobody waits for it any more; the tool was killed.
     TimedOut,
     /// Waiting on the tool failed.
     Wait(io::ErrorKind),
@@ -55,6 +55,11 @@ pub(crate) struct ToolRun<'a> {
 /// Runs the tool, writes `stdin`, then closes it and collects stdout until exit or the deadline. A
 /// tool past its deadline is killed and left, whatever still holds it or its pipes.
 pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
+    run_while(tool, &mut || true)
+}
+
+/// [`run`] for as long as `goes_on`, which is asked again and again while the tool works.
+pub(crate) fn run_while(tool: ToolRun<'_>, goes_on: &mut dyn FnMut() -> bool) -> Result<RunOutput, RunError> {
     let mut child = Command::new(tool.program)
         .args(&tool.args)
         .stdin(Stdio::piped())
@@ -73,7 +78,7 @@ pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
         })
     });
     let deadline = Instant::now() + tool.timeout;
-    let status = wait_until(&mut child, deadline)?;
+    let status = wait_until(&mut child, deadline, goes_on)?;
     if let Some(handle) = writer {
         let _ = handle.join();
     }
@@ -146,11 +151,11 @@ fn follow(mut pipe: impl Read + Send + 'static, cap: usize) -> mpsc::Receiver<Ve
     told
 }
 
-fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, RunError> {
+fn wait_until(child: &mut Child, deadline: Instant, goes_on: &mut dyn FnMut() -> bool) -> Result<ExitStatus, RunError> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if Instant::now() >= deadline || !goes_on() => {
                 kill(child);
                 return Err(RunError::TimedOut);
             }

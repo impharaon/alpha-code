@@ -1,6 +1,6 @@
 //! Minimal JSONC support for the user capability document: strict validation (comments and
-//! trailing commas allowed) and edits of single top-level members that leave every other byte
-//! of the document, comments included, exactly as the user wrote it.
+//! trailing commas allowed) and edits of single members that leave every other byte of the
+//! document, comments included, exactly as the user wrote it.
 
 use serde_json::{Map, Value};
 
@@ -90,26 +90,64 @@ fn skip_string(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// Index just past the comment that starts at `start`; `None` when none does.
+fn skip_comment(text: &str, start: usize) -> Option<usize> {
+    let rest = text.as_bytes().get(start..)?;
+    let length = match rest {
+        [b'/', b'/', ..] => rest.iter().position(|byte| *byte == b'\n'),
+        [b'/', b'*', ..] => text.get(start + 2..).and_then(|rest| rest.find("*/")).map(|close| close + 4),
+        _ => return None,
+    };
+    Some(length.map_or(text.len(), |length| start + length))
+}
+
 /// Skips white space and comments.
 fn skip_trivia(text: &str, mut index: usize) -> usize {
     let bytes = text.as_bytes();
     loop {
-        match bytes.get(index) {
-            Some(byte) if byte.is_ascii_whitespace() => index += 1,
-            Some(b'/') if bytes.get(index + 1) == Some(&b'/') => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
-            Some(b'/') if bytes.get(index + 1) == Some(&b'*') => {
-                match text.get(index + 2..).and_then(|rest| rest.find("*/")) {
-                    Some(close) => index += close + 4,
-                    None => return bytes.len(),
-                }
-            }
-            _ => return index,
+        if bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+            index += 1;
+        } else if let Some(end) = skip_comment(text, index) {
+            index = end;
+        } else {
+            return index;
         }
     }
+}
+
+/// The comments of `text`, each as it is written.
+pub fn comments(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let (mut found, mut index) = (Vec::new(), 0);
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            index = skip_string(bytes, index).unwrap_or(bytes.len());
+        } else if let Some(end) = skip_comment(text, index) {
+            found.extend(text.get(index..end).map(str::trim_end));
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    found
+}
+
+/// Whether two values say the same in the same order, however each is laid out.
+pub fn says_the_same(one: &str, other: &str) -> Result<bool, JsoncError> {
+    let said = |text: &str| -> Result<Vec<u8>, JsoncError> {
+        let strict = to_strict(text)?.into_bytes();
+        let (mut said, mut index) = (Vec::with_capacity(strict.len()), 0);
+        while index < strict.len() {
+            let end = if strict[index] == b'"' { skip_string(&strict, index) } else { Some(index + 1) };
+            let part = &strict[index..end.ok_or(JsoncError::Malformed)?];
+            if !part[0].is_ascii_whitespace() {
+                said.extend_from_slice(part);
+            }
+            index += part.len();
+        }
+        Ok(said)
+    };
+    Ok(one == other || said(one)? == said(other)?)
 }
 
 /// Index just past the value that starts at `start`.
@@ -247,15 +285,23 @@ fn render_value(value: &Value, indent: &str, newline: &str) -> String {
     pretty.split('\n').collect::<Vec<_>>().join(&format!("{newline}{indent}"))
 }
 
-fn render_member(key: &str, value: &Value, indent: &str, newline: &str) -> String {
-    let quoted = serde_json::to_string(key).unwrap_or_else(|_| String::from("\"\""));
-    format!("{quoted}: {}", render_value(value, indent, newline))
-}
-
 fn find_member<'a>(root: &'a Root, key: &str) -> Result<Option<&'a Member>, DuplicateKey> {
     let mut matches = root.members.iter().filter(|member| member.key == key);
     let first = matches.next();
     if matches.next().is_some() { Err(DuplicateKey) } else { Ok(first) }
+}
+
+/// The members of the object `text`, in the order they are written, each with its value as it is written.
+pub fn members(text: &str) -> Result<Vec<(String, &str)>, EditError> {
+    let root = scan_root(text)?;
+    let mut members: Vec<(String, &str)> = Vec::with_capacity(root.members.len());
+    for Member { key, value_start, value_end, .. } in root.members {
+        if members.iter().any(|(earlier, _)| *earlier == key) {
+            return Err(EditError::Duplicate(DuplicateKey));
+        }
+        members.push((key, text.get(value_start..value_end).unwrap_or_default()));
+    }
+    Ok(members)
 }
 
 fn splice(text: &str, start: usize, end: usize, replacement: &str) -> String {
@@ -268,31 +314,64 @@ fn splice(text: &str, start: usize, end: usize, replacement: &str) -> String {
 
 /// Sets top-level `key` to `value`: replaces the existing value in place, or appends a member.
 pub fn set_member(text: &str, key: &str, value: &Value) -> Result<String, EditError> {
+    let newline = newline_of(text);
+    put_member(text, "", key, |indent| render_value(value, indent, newline))
+}
+
+/// Writes `value`, as it is written in another document, at `path` below the root; `None` takes the member
+/// out. The objects it is in have to be there.
+pub fn write_at(text: &str, path: &[String], value: Option<&str>) -> Result<String, EditError> {
+    write_below(text, "", path, value)
+}
+
+/// The same in the object `text`, whose own line is indented by `outer`.
+fn write_below(text: &str, outer: &str, path: &[String], value: Option<&str>) -> Result<String, EditError> {
+    let (key, below) = path.split_first().ok_or(JsoncError::NotAnObject)?;
+    if below.is_empty() {
+        return match value {
+            Some(value) => put_member(text, outer, key, |_| value.to_owned()),
+            None => remove_member(text, key),
+        };
+    }
+    let root = scan_root(text)?;
+    let member = find_member(&root, key).map_err(EditError::Duplicate)?.ok_or(JsoncError::NotAnObject)?;
+    let inner = text.get(member.value_start..member.value_end).unwrap_or_default();
+    let inner = write_below(inner, indent_before(text, member.key_start).unwrap_or(outer), below, value)?;
+    Ok(splice(text, member.value_start, member.value_end, &inner))
+}
+
+/// Sets `key` of the object `text`, whose own line is indented by `outer`, to what `value` writes for a
+/// member at an indentation.
+fn put_member(text: &str, outer: &str, key: &str, value: impl Fn(&str) -> String) -> Result<String, EditError> {
     let root = scan_root(text)?;
     let newline = newline_of(text);
     if let Some(member) = find_member(&root, key).map_err(EditError::Duplicate)? {
-        let indent = indent_before(text, member.key_start).unwrap_or_default();
-        return Ok(splice(text, member.value_start, member.value_end, &render_value(value, indent, newline)));
+        let indent = indent_before(text, member.key_start).unwrap_or(outer);
+        return Ok(splice(text, member.value_start, member.value_end, &value(indent)));
     }
     let indent = root
         .members
         .first()
         .and_then(|first| indent_before(text, first.key_start))
         .filter(|indent| !indent.is_empty())
-        .unwrap_or("  ")
-        .to_owned();
-    let rendered = render_member(key, value, &indent, newline);
+        .map_or_else(|| format!("{outer}  "), str::to_owned);
+    let quoted = serde_json::to_string(key).unwrap_or_else(|_| String::from("\"\""));
+    let rendered = format!("{quoted}: {}", value(&indent));
     let Some(last) = root.members.last() else {
         let inner = text.get(root.open + 1..root.close).unwrap_or_default();
         if inner.trim().is_empty() {
-            return Ok(splice(text, root.open + 1, root.close, &format!("{newline}{indent}{rendered}{newline}")));
+            let rendered = format!("{newline}{indent}{rendered}{newline}{outer}");
+            return Ok(splice(text, root.open + 1, root.close, &rendered));
         }
         return Ok(splice(text, root.open + 1, root.open + 1, &format!("{newline}{indent}{rendered}")));
     };
+    let shares_line = |first: &Member| !text.get(root.open..first.key_start).unwrap_or_default().contains('\n');
+    let gap =
+        if root.members.first().is_some_and(shares_line) { String::from(" ") } else { format!("{newline}{indent}") };
     Ok(match last.comma {
         // Keep the document's trailing-comma style.
-        Some(comma) => splice(text, comma + 1, comma + 1, &format!("{newline}{indent}{rendered},")),
-        None => splice(text, last.value_end, last.value_end, &format!(",{newline}{indent}{rendered}")),
+        Some(comma) => splice(text, comma + 1, comma + 1, &format!("{gap}{rendered},")),
+        None => splice(text, last.value_end, last.value_end, &format!(",{gap}{rendered}")),
     })
 }
 
@@ -393,6 +472,35 @@ mod tests {
         assert_eq!(remove_member("{\"a\": 1, \"b\": 2}", "b").unwrap(), "{\"a\": 1 }");
         let trailing_note = "{\n  \"a\": 1,\n  \"b\": 2, // about b\n  \"c\": 3\n}";
         assert_eq!(remove_member(trailing_note, "b").unwrap(), "{\n  \"a\": 1,\n  // about b\n  \"c\": 3\n}");
+    }
+
+    #[test]
+    fn a_member_below_the_root_is_written_as_it_stands_in_the_other_document() {
+        let at = |path: &str| path.split('.').map(str::to_owned).collect::<Vec<_>>();
+        let text = "{\n  \"mcp\": {\n    // ours\n    \"servers\": {},\n    \"timeout\": 1\n  },\n}\n";
+        let server = "{ \"type\": \"local\" /* here */ }";
+        let one = write_at(text, &at("mcp.servers.a"), Some(server)).unwrap();
+        assert_eq!(one, text.replace("{}", &format!("{{\n      \"a\": {server}\n    }}")));
+        let two = write_at(&one, &at("mcp.servers.b"), Some("{}")).unwrap();
+        assert_eq!(two, one.replace(server, &format!("{server},\n      \"b\": {{}}")));
+        assert_eq!(write_at(&two, &at("mcp.servers.b"), None).unwrap(), one);
+        assert_eq!(write_at(&one, &at("mcp.timeout"), Some("[1, 2]")).unwrap(), one.replace(": 1", ": [1, 2]"));
+        // What stands on one line stays on it.
+        let inline = "{ \"mcp\": { \"servers\": { \"a\": {} } } }";
+        assert_eq!(
+            write_at(inline, &at("mcp.servers.b"), Some("1")).unwrap(),
+            inline.replace("{} }", "{}, \"b\": 1 }")
+        );
+        assert!(write_at(text, &at("agents.a"), Some("{}")).is_err(), "there is no object to write it into");
+    }
+
+    #[test]
+    fn comments_are_told_from_what_a_document_says() {
+        let text = "{ // one\r\n  \"url\": \"http://x/*no*/\", /* two\n lines */ \"a\": [1, 2,] // three";
+        assert_eq!(comments(text), ["// one", "/* two\n lines */", "// three"]);
+        assert_eq!(says_the_same("{ \"a\": [1, 2,] /* x */ }", "{\"a\":[1,2]}"), Ok(true));
+        assert_eq!(says_the_same("{\"a\": 1, \"b\": 2}", "{\"b\": 2, \"a\": 1}"), Ok(false), "the order counts");
+        assert_eq!(says_the_same("\"a b\"", "\"ab\""), Ok(false));
     }
 
     #[test]

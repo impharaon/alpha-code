@@ -7,28 +7,29 @@
 //! user's own is broken.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../support/runtimes.rs"]
+mod runtimes;
 #[path = "../support/desktop.rs"]
 mod support;
 
 use std::fs;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{MessageId, PartId, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
-use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell};
+use codepuppy_desktop::{Place, Surface};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
-use codepuppy_session::timeline::{
-    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, ReasoningPart,
-    TextPart,
-};
+use codepuppy_settings::runtimes::{RuntimeId, RuntimeState};
 use codepuppy_settings::{Command as SettingsCommand, DocumentState};
-use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::components::Component;
+use codepuppy_ui::host::Env;
 use codepuppy_ui::{Locale, Node, ThemeChoice};
 use feature_models::DRAFT_KEY;
+use runtimes::{DOCUMENTS_BYTES, PlayedRuntimes};
 use support::*;
 
 const PLATFORM_PIN: &str = "https://platform.pinned.test";
@@ -46,7 +47,7 @@ fn seeded_document() -> Vec<u8> {
 
 fn selected_choice(page: &Node, listbox: &str) -> Option<usize> {
     match page.find(listbox)? {
-        Node::Listbox { choices, .. } => choices.iter().position(|choice| choice.selected),
+        Node::Component(Component::Segmented(segments)) => segments.chosen,
         _ => None,
     }
 }
@@ -72,7 +73,6 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
     // The full page shows one section at a time: window 2 edits the font on its appearance tab.
-    press(&mut rt2, "settings/tab-appearance");
     let base = host.presented(id1).unwrap().settings.unwrap();
     assert_eq!(host.presented(id2).unwrap().settings.unwrap().revision, base.revision);
     assert_eq!((base.value.general.followup, base.value.appearance.font_size), (PromptDelivery::Queue, 14));
@@ -91,7 +91,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
         }
     });
     // Window 1: follow-up Queue → Steer. Window 2, still showing the old revision: font 14 → 16.
-    press(&mut rt1, "settings/followup-steer");
+    press(&mut rt1, "settings/followup#1");
     type_font_size(&mut rt2, 16);
     settle_writes(&mut rt2);
     background.join().unwrap();
@@ -177,8 +177,8 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let id = window.window();
     let mut rt = runtime(window, false);
     let page = host.presented(id).unwrap().places.remove(&Place::Page).unwrap();
-    assert!(matches!(page.find("settings/health"), Some(Node::Alert { .. })));
-    assert!(page.find("settings/followup").is_none(), "no editable values without a valid ui");
+    assert!(matches!(page.find("settings/health"), Some(Node::Component(Component::Banner(_)))));
+    assert_eq!(selected_choice(&page, "settings/followup"), Some(0), "the defaults stand in for what is not valid");
     assert!(!element(&rt, "settings/repair").unwrap().disabled);
 
     // A background requester keeps the invalid ui byte-exact.
@@ -204,7 +204,7 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let document = read_json(&settings_path);
     assert_eq!(document["updater"]["ready"]["version"], "0.3.3");
     assert_eq!(document["endpoints"]["web"], "https://pinned.test");
-    assert!(element(&rt, "settings/repair").unwrap().disabled);
+    assert!(element(&rt, "settings/repair").is_none(), "there is nothing to repair");
     assert!(element(&rt, "settings/followup").is_some());
 }
 
@@ -245,81 +245,6 @@ fn the_engine_keeps_its_last_good_config_and_a_projection_never_rewrites_the_use
     assert_eq!(documents.collect::<Vec<_>>(), [last_good.file_name().unwrap()]);
 }
 
-/// The reasoning preference decides what every conversation shows. It is read from the committed
-/// document: an edit still on its way to the disk changes nothing, one that landed changes every open
-/// window, and a restart keeps it.
-#[test]
-fn the_committed_reasoning_preference_shows_and_hides_summaries_in_every_conversation() {
-    const SUMMARY: &str = "先读文字稿，再按议题归纳";
-    const ANSWER: &str = "会议有三个议题";
-    const TOGGLE: &str = "settings/show-reasoning-summaries";
-
-    let part = |id: &str, payload| HistoryPart { id: PartId::new(id).unwrap(), payload };
-    let history = || HistorySnapshot {
-        generation: GENERATION,
-        seq: EventSeq::new(1),
-        messages: vec![HistoryMessage {
-            id: MessageId::new("msg_answer").unwrap(),
-            role: MessageRole::Assistant,
-            turn_id: None,
-            parts: vec![
-                part("prt_reasoning", PartPayload::Reasoning(ReasoningPart { summary: SUMMARY.to_owned() })),
-                part("prt_text", PartPayload::Text(TextPart { text: ANSWER.to_owned() })),
-            ],
-        }],
-        execution: HistoryExecution::Idle,
-        inbox: Vec::new(),
-        checkpoint: None,
-        last_agent: None,
-        last_model: None,
-    };
-    let session = SessionId::new("ses_reasoning").unwrap();
-    let chat = |host: &DesktopHost| {
-        let shell = host.open_window(Surface::Conversation);
-        // No engine is attached to read the history from; it is handed over instead.
-        host.open_chat_session(shell.window(), Some(session.clone())).ok();
-        host.session_history(session.clone(), history()).unwrap();
-        runtime(shell, false)
-    };
-    // Draws a frame as it is, without waiting for what is still being written.
-    let shows = |rt: &mut Runtime<WindowShell>| {
-        rt.invalidate();
-        rt.frame(0.0);
-        let drawn = |text: &str| rt.elements().into_iter().any(|info| info.text.as_deref() == Some(text));
-        assert!(drawn(ANSWER), "the answer is shown whatever the preference is");
-        drawn(SUMMARY)
-    };
-
-    let stored = MemorySettings::default();
-    let gate = Arc::new(CommitGate::default());
-    let settings = GatedSettings { inner: stored.clone(), gate: Arc::clone(&gate) };
-    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
-    let root = TempRoot::new("reasoning", BuildChannel::Dev);
-    let environment = environment_with_settings(Box::new(settings), Box::new(registration.clone()), None);
-    let host = host_in(&root, config(Locale::ZhCn), environment);
-    let (mut first, mut second) = (chat(&host), chat(&host));
-    let mut editor = runtime(host.open_window(Surface::Settings), false);
-    assert!(!shows(&mut first), "summaries are hidden until the user asks for them");
-
-    CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
-    press_only(&mut editor, TOGGLE);
-    gate.wait_entered();
-    assert!(!shows(&mut first), "an edit that has not landed is not in force");
-    assert!(!gate.rescued(), "a frame waited for the commit");
-    gate.open();
-    settle_writes(&mut editor);
-    assert!(shows(&mut first) && shows(&mut second), "every open conversation follows the commit");
-    drop((first, second, editor, host));
-
-    let environment = environment_with_settings(Box::new(stored), Box::new(registration), None);
-    let host = host_in(&root, config(Locale::ZhCn), environment);
-    let mut reopened = chat(&host);
-    let mut editor = runtime(host.open_window(Surface::Settings), false);
-    assert!(shows(&mut reopened), "the preference survives a restart");
-    press(&mut editor, TOGGLE);
-    assert!(!shows(&mut reopened), "turned off, the summaries are hidden again");
-}
-
 /// A settings commit stuck in storage (a slow fsync) never holds up a frame, typing in another
 /// window, or a read of the published settings; the commit lands once storage returns.
 #[test]
@@ -342,7 +267,6 @@ fn a_stalled_settings_commit_never_blocks_a_frame() {
     let mut rt2 = runtime(typist, false);
     let before = host.settings_snapshot().ui.unwrap().value.appearance.font_size;
     assert_ne!(before, 16);
-    press(&mut rt1, "settings/tab-appearance");
 
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
     type_font_size(&mut rt1, 16);
@@ -384,13 +308,11 @@ fn edits_queued_before_the_first_lands_all_commit() {
     let editor = host.open_window(Surface::Settings);
     let id = editor.window();
     let mut rt = runtime(editor, false);
-    press(&mut rt, "settings/tab-appearance");
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
-    press_only(&mut rt, "settings/font-size-increase");
+    press_only(&mut rt, "settings/font-size:more");
     gate.wait_entered();
-    press_only(&mut rt, "settings/font-size-increase");
-    press_only(&mut rt, "settings/tab-general");
-    press_only(&mut rt, "settings/followup-steer");
+    press_only(&mut rt, "settings/font-size:more");
+    press_only(&mut rt, "settings/followup#1");
     assert!(!gate.rescued(), "a press waited for the commit");
     assert_eq!(host.pending_settings_writes(), 3);
     gate.open();
@@ -399,11 +321,21 @@ fn edits_queued_before_the_first_lands_all_commit() {
     assert_eq!(ui.appearance.font_size, 16, "the second step went on from the first");
     assert_eq!(ui.general.followup, PromptDelivery::Steer);
     let page = host.page(id).unwrap();
-    assert!(page.find("settings/error").is_none(), "no queued edit was refused");
+    assert_eq!(refused_rows(&page), Vec::<&str>::new(), "no queued edit was refused");
+}
+
+/// The rows of the first page of the settings that say why their last change was not saved.
+fn refused_rows(page: &Node) -> Vec<&'static str> {
+    let rows = ["settings/followup:row", "settings/release-notes:row", "settings/font-size:row"];
+    let is_refused = |key: &&str| match page.find(key) {
+        Some(Node::Component(Component::SettingRow(row))) => row.error.is_some(),
+        other => panic!("{key}: {other:?}"),
+    };
+    rows.into_iter().filter(is_refused).collect()
 }
 
 /// A refusal belongs to the edit it refused: an older edit of the same window that commits after
-/// it does not take the refusal off the page.
+/// it does not take the refusal off its row.
 #[test]
 fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
     use feature_settings::FeatureAction as SettingsAction;
@@ -418,11 +350,12 @@ fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
         environment_with_settings(Box::new(settings), Box::new(registration), None),
     );
     let id = host.open_window(Surface::Settings).window();
-    let refusal = |host: &codepuppy_desktop::DesktopHost| host.page(id).unwrap().find("settings/error").is_some();
+    let refusal =
+        |host: &codepuppy_desktop::DesktopHost| refused_rows(&host.page(id).unwrap()) == ["settings/font-size:row"];
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(10));
 
     // One commit is stuck in storage and the writer's queue behind it is full: the next edit of the
-    // same window is refused at once and the page says so.
+    // same window is refused at once and its row says so.
     host.settings_action(id, SettingsAction::SetFontSize(17)).unwrap();
     gate.wait_entered();
     let mut queued = 0;
@@ -433,7 +366,7 @@ fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
     }
     assert!(!gate.rescued(), "a refused edit never waits");
 
-    // The older edits land. They are what the page shows now, and the refused one stays refused.
+    // The older edits land. The refused one stays refused.
     gate.open();
     host.flush_settings();
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 18, "the accepted edits committed");
@@ -445,12 +378,13 @@ fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
     assert!(!refusal(&host));
 }
 
-/// The window a user gets is no taller than its size. What the appearance page offers is inside it
+/// The window a user gets is no taller than its size. What the first page of the settings offers is inside it
 /// at the usual font sizes, and at the largest one, where the page is taller than the window, the
 /// page scrolls to it: nobody is left with a size they cannot change back.
 #[test]
-fn every_appearance_control_is_within_reach_in_the_window_a_user_gets() {
-    const LAST: &str = "settings/theme-option#2";
+fn every_control_of_the_settings_is_within_reach_in_the_window_a_user_gets() {
+    const LAST: &str = "settings/open-files-with";
+    const DARK: &str = "settings/theme#1";
     for size in [codepuppy_desktop::WINDOW_SIZE, (1280.0, 720.0)] {
         let root = TempRoot::new("reach", BuildChannel::Dev);
         let settings = Box::new(MemorySettings::default());
@@ -460,26 +394,73 @@ fn every_appearance_control_is_within_reach_in_the_window_a_user_gets() {
         let window = shell.window();
         let mut rt = shell.headless(size, Env::new(false, 2.0));
         rt.frame(0.0);
-        press(&mut rt, "settings/tab-appearance");
         for font_size in [8, 14, 17] {
             type_font_size(&mut rt, font_size);
             settle_writes(&mut rt);
             assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, font_size);
-            assert_eq!(out_of_view(&rt, &APPEARANCE_CONTROLS), Vec::<&str>::new(), "{font_size} in {size:?}");
+            assert_eq!(out_of_view(&rt, &GENERAL_CONTROLS), Vec::<&str>::new(), "{font_size} in {size:?}");
         }
 
         type_font_size(&mut rt, 72);
         settle_writes(&mut rt);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 72);
-        assert!(out_of_view(&rt, &APPEARANCE_CONTROLS).contains(&LAST));
-        for control in APPEARANCE_CONTROLS {
+        assert!(out_of_view(&rt, &GENERAL_CONTROLS).contains(&LAST));
+        for control in GENERAL_CONTROLS {
             scroll_to(&mut rt, control);
         }
-        press(&mut rt, LAST);
+        scroll_to(&mut rt, "settings/tab-appearance");
+        press(&mut rt, "settings/tab-appearance");
+        scroll_to(&mut rt, DARK);
+        press(&mut rt, DARK);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.color_scheme, ThemeChoice::Dark);
         assert_eq!(host.presented(window).unwrap().theme.choice, ThemeChoice::Dark);
-        scroll_to(&mut rt, "settings/font-size-decrease");
-        press(&mut rt, "settings/font-size-decrease");
+        press(&mut rt, "settings/tab-general");
+        scroll_to(&mut rt, "settings/font-size:less");
+        press(&mut rt, "settings/font-size:less");
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 71);
     }
+}
+
+/// What the page 运行环境 shows of the parts the application fetches: every window has the same, a look and a fetch
+/// hold nobody up, and quitting gives up what is on its way.
+#[test]
+fn the_large_parts_are_looked_at_and_fetched_while_the_windows_go_on() {
+    let root = TempRoot::new("large-parts", BuildChannel::Dev);
+    let played = PlayedRuntimes::new();
+    let mut outside = environment(None);
+    outside.runtimes = Some(Arc::new(played.clone()));
+    let host = host_in(&root, config(Locale::ZhCn), outside);
+    let _window = host.open_window(Surface::Settings);
+    let states = || host.runtimes().into_iter().map(|status| status.state).collect::<Vec<_>>();
+    // A frame hears of what changed since the last one, and of nothing else.
+    let waits_for = |wanted: [RuntimeState; 2]| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !(host.poll_background() && states() == wanted) {
+            assert!(Instant::now() < until, "{:?} is not {wanted:?}", states());
+            thread::sleep(Duration::from_millis(2));
+        }
+        while host.poll_background() {
+            assert!(Instant::now() < until, "every frame draws again, and nothing changed");
+        }
+    };
+    assert_eq!(states(), [], "nobody looked");
+    assert!(!host.fetch_runtime(RuntimeId::Documents));
+    host.look_at_runtimes().unwrap();
+    waits_for([RuntimeState::Missing, RuntimeState::Missing]);
+
+    played.hold();
+    assert!(host.fetch_runtime(RuntimeId::Documents));
+    waits_for([RuntimeState::Fetching(DOCUMENTS_BYTES / 2), RuntimeState::Missing]);
+    assert!(host.stop_runtime(RuntimeId::Documents));
+    waits_for([RuntimeState::Missing, RuntimeState::Missing]);
+    played.go_on();
+    assert!(host.fetch_runtime(RuntimeId::Speech));
+    waits_for([RuntimeState::Missing, RuntimeState::Ready]);
+
+    played.hold();
+    assert!(host.fetch_runtime(RuntimeId::Documents));
+    waits_for([RuntimeState::Fetching(DOCUMENTS_BYTES / 2), RuntimeState::Ready]);
+    let report = host.shutdown(Duration::from_secs(5));
+    assert_eq!((report.unconfirmed_work, report.work_not_begun), (0, 0));
+    waits_for([RuntimeState::Missing, RuntimeState::Ready]);
 }

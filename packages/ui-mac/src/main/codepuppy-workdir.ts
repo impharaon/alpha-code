@@ -1,5 +1,5 @@
-import { resolveProjectArtifactPath, sanitizeArtifactName, foldedArtifactNameKey, reserveArtifactSavedName } from "../shared/project-artifact-path"
-export { sanitizeArtifactName, foldedArtifactNameKey, reserveArtifactSavedName } from "../shared/project-artifact-path"
+import { resolveProjectArtifactPath, sanitizeArtifactName, foldedArtifactNameKey, reserveArtifactSavedName } from "../../../ext/host/shared/project-artifact-path"
+export { sanitizeArtifactName, foldedArtifactNameKey, reserveArtifactSavedName } from "../../../ext/host/shared/project-artifact-path"
 // alpha project workdir (`.codepuppy/`) writer — ADR-019. Main-process only, but electron-free and
 // root-parameterized so the whole surface is unit-testable against a temp dir.
 //

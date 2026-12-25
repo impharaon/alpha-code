@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
-use codepuppy_ui::system::{KeptAwake, LoginItemPort, LoginItemState, SystemLoginItem};
+use codepuppy_ui::system::{LoginItemPort, LoginItemState, SystemLoginItem};
 
 const ROLE: &str = "CODEPUPPY_SYSTEM_CHECK_ROLE";
 const ON_THIS_SCREEN: &str = "CODEPUPPY_LOGIN_ITEM_CHECK";
@@ -126,29 +126,11 @@ fn an_application_is_turned_on_and_off_again() {
     assert!(said.contains("turn: "), "it took its part: {said}");
 }
 
-#[test]
-fn the_computer_stays_awake_as_long_as_work_runs() {
-    let why = format!("CodePuppy check {}", std::process::id());
-    let is_held = || {
-        let held = Command::new("/usr/bin/pmset").args(["-g", "assertions"]).output().unwrap();
-        let held = String::from_utf8_lossy(&held.stdout).into_owned();
-        let mut lines = held.lines().filter(|line| line.contains(&why));
-        lines.next().map(|line| line.contains("PreventUserIdleSystemSleep"))
-    };
-    assert_eq!(is_held(), None);
-    let work = KeptAwake::hold(&why).unwrap();
-    let more = KeptAwake::hold(&why).unwrap();
-    assert_eq!(is_held(), Some(true), "the computer, not its screen");
-    drop(work);
-    assert_eq!(is_held(), Some(true), "other work still runs");
-    drop(more);
-    assert_eq!(is_held(), None);
-}
-
 /// The application writes down what it is asked to open.
 #[test]
 fn a_file_is_opened_with_the_application_that_was_chosen() {
-    const IDENTIFIER: &str = "com.tide.codepuppy.adapter-check.opens";
+    // Of this run alone: a copy that lies about from another one would be asked instead.
+    let identifier = format!("com.tide.codepuppy.adapter-check.opens.{}", std::process::id());
     let bundle = Bundle::new("opens");
     let opened = bundle.root.join("opened");
     let script = format!(
@@ -160,7 +142,7 @@ fn a_file_is_opened_with_the_application_that_was_chosen() {
     fs::write(&source, script).unwrap();
     tool("/usr/bin/osacompile", &["-o"], &[&bundle.app, &source]);
     let plist = bundle.app.join("Contents/Info.plist");
-    tool("/usr/bin/plutil", &["-replace", "CFBundleIdentifier", "-string", IDENTIFIER], &[&plist]);
+    tool("/usr/bin/plutil", &["-replace", "CFBundleIdentifier", "-string", &identifier], &[&plist]);
     tool("/usr/bin/plutil", &["-replace", "LSBackgroundOnly", "-bool", "YES"], &[&plist]);
     // Else the system would offer it for every file.
     tool("/usr/bin/plutil", &["-remove", "CFBundleDocumentTypes"], &[&plist]);
@@ -169,7 +151,7 @@ fn a_file_is_opened_with_the_application_that_was_chosen() {
 
     let file = bundle.root.join("报告 1.txt");
     fs::write(&file, "x").unwrap();
-    SystemFiles::default().open(Handed::Own(&file), Some(IDENTIFIER)).unwrap();
+    SystemFiles::default().open(Handed::Own(&file), Some(&identifier)).unwrap();
     let until = Instant::now() + PATIENCE;
     while !opened.exists() && Instant::now() < until {
         thread::sleep(Duration::from_millis(50));

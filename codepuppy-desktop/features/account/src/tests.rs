@@ -38,6 +38,7 @@ fn account() -> SignedInView {
         name: Some(String::from("w***@example.test")),
         reauth_required: false,
         overview: Loaded::Ready(found(Some(plan()))),
+        overview_old: None,
         spend: Loaded::Ready(SpendView {
             days: days.into_iter().chain([Message::AccountToday.into()]).collect(),
             sources: vec![(Message::AccountSpendChat, vec![120, 0, 45]), (Message::AccountSpendWeb, vec![0, 30, 5])],
@@ -46,6 +47,7 @@ fn account() -> SignedInView {
             bill(22, Message::AccountSpendChat, Some(Message::LedgerUsage), "−¥0.45", -45),
             bill(21, Message::LedgerPayment, None, "+¥1,000.00", 100_000),
         ]),
+        ledger_old: None,
     }
 }
 
@@ -165,6 +167,11 @@ fn every_state_of_the_page_and_the_menu_has_its_words_in_both_languages() {
         AccountViewState::SignedIn(Box::new(SignedInView { reauth_required: true, ..failed.clone() })),
         AccountViewState::SignedIn(Box::new(failed)),
         AccountViewState::SignedIn(Box::new(loading)),
+        AccountViewState::SignedIn(Box::new(SignedInView {
+            overview_old: Some(Message::AccountServiceUnreachable.into()),
+            ledger_old: Some(Message::AccountServiceUnreachable.into()),
+            ..account()
+        })),
     ];
     let pages = states.map(|state| view(&props(state)));
     let trouble = [None, Some(WalletTrouble::SignInOver), Some(WalletTrouble::Failed(Message::AccountUnreachable))];
@@ -248,6 +255,18 @@ fn what_failed_says_why_and_is_asked_for_again_beside_what_is_there() {
     let rt = runtime(view(&no_bills), Locale::ZhCn);
     assert!(rt.find("account/identity").is_some() && rt.find("account/bills-export").is_none());
     assert_eq!(asks(&no_bills, "account/bills:retry"), again(AccountRead::Ledger));
+
+    // What was read before stays, and says that it is not new.
+    let why = || Some(ChoiceLabel::Text(String::from("刷新失败：暂时连不上账户服务")));
+    let old = SignedInView { overview_old: why(), ledger_old: why(), ..account() };
+    let props = signed_in(old.clone());
+    let rt = runtime(view(&props), Locale::ZhCn);
+    assert!(rt.find("account/identity").is_some() && rt.find("account/bills-export").is_some());
+    assert_eq!(asks(&props, "account/overview-old:retry"), again(AccountRead::Overview));
+    assert_eq!(asks(&props, "account/ledger-old:retry"), again(AccountRead::Ledger));
+    // Only one thing is to be done once the sign-in is over.
+    let over = signed_in(SignedInView { reauth_required: true, ..old });
+    assert!(!is_drawn(&over, "account/overview-old:retry") && !is_drawn(&over, "account/ledger-old:retry"));
 }
 
 #[test]

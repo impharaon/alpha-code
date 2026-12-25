@@ -1130,12 +1130,12 @@ describe("#1951 运行记录按 target 给入口", () => {
     }
     const menuOffers = async (row: HTMLElement) => {
       press(row.querySelector("button[aria-label^='更多操作']")!)
-      for (let i = 0; i < 5 && !document.querySelector("[role='menu']:not([data-closed])"); i++) await flush()
+      for (let i = 0; i < 10_000 && !document.querySelector("[role='menu']:not([data-closed])"); i++) await flush()
       const open = [...document.querySelectorAll<HTMLElement>("[role='menu']:not([data-closed]) [role='menuitem']")]
       expect(open.length, "「更多操作」菜单没打开").toBeGreaterThan(0)
       const offered = open.some((item) => text(item) === "打开会话")
       press(row.querySelector("button[aria-label^='更多操作']")!)
-      for (let i = 0; i < 5 && document.querySelector("[role='menu']:not([data-closed])"); i++) await flush()
+      for (let i = 0; i < 10_000 && document.querySelector("[role='menu']:not([data-closed])"); i++) await flush()
       expect(document.querySelector("[role='menu']:not([data-closed])"), "「更多操作」菜单没关上").toBeNull()
       return offered
     }

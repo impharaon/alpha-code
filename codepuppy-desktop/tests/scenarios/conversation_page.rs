@@ -31,7 +31,7 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::components::palette_row_key;
 use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHED_FILES, ATTACHMENT_INPUT, CHOOSE_FILES, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON,
@@ -39,7 +39,6 @@ use feature_conversation::{
     OFFERS, OFFERS_MARKED, OFFERS_NONE, REVERTED, REVERTED_DETAIL, STOP, TIER_BADGE, UNDO_EDIT, elicitation_page,
     offer_lines,
 };
-use feature_settings::FeatureAction as SettingsAction;
 use production::poll_until;
 use serde_json::{Value, json};
 use support::*;
@@ -228,7 +227,7 @@ fn damaged_and_cleared_texts_are_none() {
     let world = World::new("chat-drafts-damaged");
     let kept = kept_texts(&world);
     std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
-    std::fs::write(&kept, b"{\"v\":1,\"newChat\":").unwrap();
+    std::fs::write(&kept, b"{\"v\":2,\"newChat\":").unwrap();
     let host = world.start();
     let mut rt = window(&host);
     assert_eq!(value(&rt, COMPOSER), "");
@@ -239,7 +238,7 @@ fn damaged_and_cleared_texts_are_none() {
     let rt = window(&host);
     assert_eq!(value(&rt, COMPOSER), "a new idea");
     assert!(kept.is_file());
-    host.settings_action(id_of(&rt), SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(id_of(&rt), ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     quit(host, vec![rt]);
     assert!(!kept.exists(), "the clear leaves nothing behind");
@@ -300,7 +299,8 @@ fn an_old_message_is_edited_and_sent_again() {
     let said = format!("{} and saturday", TALK[0]);
     press(&mut rt, "conversation/send");
     until(&mut rt, "the chat from there on", |rt| rows(rt) == [said.as_str()]);
-    assert!(says(&rt, REVERTED).is_none() && value(&rt, COMPOSER).is_empty());
+    assert!(says(&rt, REVERTED).is_none());
+    assert_eq!(value(&rt, COMPOSER), "half a thought", "what was not sent is still there to be sent");
     world.engine.say(&session, "nothing");
     world.engine.end_turn(&session);
     until(&mut rt, "the answer", |rt| rows(rt) == [said.as_str(), "nothing"]);
@@ -337,6 +337,47 @@ fn a_chat_that_was_taken_back_goes_on_from_its_end_again() {
     until(&mut rt, "the end of the chat", |rt| says(rt, REVERTED).is_none());
     assert_eq!((value(&rt, COMPOSER).as_str(), rows(&rt)), (TALK[2], TALK.map(String::from).to_vec()));
     assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+    quit(host, vec![rt]);
+}
+
+/// What was typed and attached waits while an old message is edited in its place: the edit is taken back, or goes out.
+#[test]
+fn an_unsent_text_and_its_file_are_there_again_after_an_edit() {
+    let world = World::new("chat-edit-aside");
+    let host = world.start();
+    let mut rt = window(&host);
+    let session = talk(&world, &mut rt);
+    std::fs::write(PathBuf::from(world.directory().as_str()).join("table.csv"), "a,b").unwrap();
+    fill(&mut rt, COMPOSER, "half a thought");
+    attach(&mut rt, "table.csv");
+    let edits = |rt: &mut Runtime<WindowShell>| {
+        let edit = edit_button(rt, TALK[2]);
+        press(rt, &edit);
+        until(rt, "the text of the message", |rt| value(rt, COMPOSER) == TALK[2] && attached(rt).is_empty());
+        until(rt, "the way back", |rt| says(rt, REVERTED).is_some());
+    };
+    edits(&mut rt);
+    press(&mut rt, UNDO_EDIT);
+    until(&mut rt, "what was there", |rt| value(rt, COMPOSER) == "half a thought" && attached(rt).len() == 1);
+    until(&mut rt, "the end of the chat", |rt| says(rt, REVERTED).is_none());
+
+    // The user looks at another chat and comes back.
+    press(&mut rt, NEW_CHAT);
+    until(&mut rt, "a new chat", |rt| value(rt, COMPOSER).is_empty());
+    go_back_to(&host, &mut rt, &session);
+    until(&mut rt, "the unsent text", |rt| value(rt, COMPOSER) == "half a thought");
+
+    edits(&mut rt);
+    fill(&mut rt, COMPOSER, " exactly");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the edited message", |_| world.engine.prompts_of(&format!("{} exactly", TALK[2])) == 1);
+    until(&mut rt, "what was there", |rt| value(rt, COMPOSER) == "half a thought" && attached(rt).len() == 1);
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the unsent message", |_| world.engine.prompts_of("half a thought") == 1);
+    assert_eq!(went_along(&world), ["table.csv"]);
+    until(&mut rt, "an empty composer", |rt| value(rt, COMPOSER).is_empty());
     quit(host, vec![rt]);
 }
 
@@ -507,6 +548,43 @@ fn a_command_is_picked_from_the_list_and_run() {
     quit(host, vec![rt]);
 }
 
+/// A folder can have a command that is called like one of its skills. The list shows both, and the one that was
+/// picked runs.
+#[test]
+fn of_a_skill_and_a_command_of_one_name_the_picked_one_runs() {
+    let world = World::new("chat-commands-named-alike");
+    furnish(&world);
+    let print = json!([{ "name": "pdf", "description": "Prints it", "template": "Print to PDF:" }]);
+    world.engine.state().has.insert("command", print);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let alike = |rt: &Runtime<WindowShell>| {
+        offered(rt).into_iter().filter(|(text, _)| text.starts_with("/pdf")).collect::<Vec<_>>()
+    };
+    let pick = |rt: &mut Runtime<WindowShell>, says: &str| {
+        empty(rt, COMPOSER);
+        fill(rt, COMPOSER, "/pd");
+        until(rt, "both of the name", |rt| alike(rt).len() == 2);
+        let (_, control) = alike(rt).into_iter().find(|(text, _)| text.contains(says)).unwrap();
+        press(rt, &control);
+        fill(rt, COMPOSER, says);
+    };
+    pick(&mut rt, "Prints it");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message of the command", |rt| shows(rt, "Print to PDF: Prints it"));
+    let session = host.chat(id_of(&rt)).unwrap().session.unwrap();
+    world.engine.end_turn(session.as_str());
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    pick(&mut rt, "Reads a document");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the prompt", |_| world.engine.prompts_of("Reads a document") == 1);
+    assert_eq!(last_prompt(&world)["skills"], json!([{ "id": "pdf" }]));
+    assert_eq!(world.engine.state().commanded.len(), 1);
+    quit(host, vec![rt]);
+}
+
 /// A command the engine does not run is said to have failed, and its text is in the composer again. Any other
 /// text with a `/` is a message.
 #[test]
@@ -564,8 +642,6 @@ fn a_command_whose_answer_is_lost_runs_once() {
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
 
     world.engine.state().falls_silent = true;
-    // Nor does it say that the message is there, which would be as good as its answer.
-    world.engine.cut_streams();
     give(&mut rt, "to production");
     until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());
     assert_eq!(
@@ -710,7 +786,7 @@ fn a_command_at_work_holds_up_neither_the_end_nor_a_clear() {
         until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
         let session = host.chat(id_of(&rt)).unwrap().session.unwrap();
         if is_cleared {
-            host.settings_action(id_of(&rt), SettingsAction::ClearData).unwrap();
+            host.clear_as_asked(id_of(&rt), ClearLevel::Data).unwrap();
             poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
         }
         let report = host.shutdown(PATIENCE);
@@ -726,28 +802,56 @@ fn a_command_at_work_holds_up_neither_the_end_nor_a_clear() {
     }
 }
 
-/// The message of a command proves that it went out, before its answer and without one: as the engine tells of
-/// it, and in the history of the chat once the engine is heard again.
+/// A subagent that is done tells its chat so while a command is on its way there. That is not the answer to the
+/// command: one the engine refuses is there to be sent again. One whose answer is lost is found by what it made, once
+/// the engine is heard again.
 #[test]
-fn the_message_of_a_command_confirms_it() {
+fn a_command_goes_by_its_own_answer_and_not_by_what_else_the_chat_gets() {
     let world = World::new("chat-commands-seen");
     furnish(&world);
     let host = world.start();
     let mut rt = window(&host);
     ready_to_chat(&world, &mut rt, "acct_a");
     let session = sent(&world, &mut rt, "hello");
-    world.engine.state().holds_answer = true;
+    world.engine.state().asks_first = Some("per_first");
     fill(&mut rt, COMPOSER, "/deploy to staging");
     press(&mut rt, "conversation/send");
+    until(&mut rt, "the command", |_| world.engine.state().waiting.len() == 1);
+    let tells = |id: &str| {
+        let metadata = json!({ "source": "subagent" });
+        let said = json!({ "text": "<report/>", "description": "The review is done", "metadata": metadata });
+        let item = json!({ "id": id, "type": "synthetic", "payload": said, "delivery": "queue" });
+        let mut state = world.engine.state();
+        state.publish(
+            "session.inbox.enqueued",
+            &json!({ "sessionID": session, "inboxID": id, "item": item }),
+            &session,
+        );
+        state.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": id }), &session);
+        let stored = json!({ "id": id, "type": "synthetic", "time": { "created": 1 }, "text": "<report/>",
+            "description": "The review is done", "metadata": metadata });
+        state.chats.get_mut(&session).unwrap().messages.push(stored);
+    };
+    tells("msg_notice_1");
+    until(&mut rt, "the report", |rt| shows(rt, "The review is done"));
+    assert_eq!((says(&rt, "conversation/rejected"), value(&rt, COMPOSER).as_str()), (None, "/deploy to staging"));
+    let waiting = world.engine.state().waiting.remove(0);
+    let refusal = json!({ "_tag": "CommandExecutionError", "message": "the server of the prompt is gone" });
+    waiting.answer.send(Reply::Json(500, refusal)).unwrap();
+    until(&mut rt, "that it was refused", |rt| says(rt, "conversation/rejected").is_some());
+    assert_eq!(value(&rt, COMPOSER), "/deploy to staging", "it is there to be sent again");
+    assert_eq!(world.engine.state().commanded.len(), 0);
+
+    world.engine.state().holds_answer = true;
+    press(&mut rt, "conversation/send");
     until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    assert!(is_at_work(&rt) && value(&rt, COMPOSER) == "/deploy to staging");
+    world.engine.state().held.remove(0).send(Reply::Json(204, Value::Null)).unwrap();
     until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
-    assert!(is_at_work(&rt) && world.engine.state().held.len() == 1);
-    world.engine.state().held.clear();
     world.engine.end_turn(&session);
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
 
     world.engine.state().falls_silent = true;
-    world.engine.cut_streams();
     fill(&mut rt, COMPOSER, "/deploy to production");
     press(&mut rt, "conversation/send");
     until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());
@@ -756,6 +860,42 @@ fn the_message_of_a_command_confirms_it() {
     until(&mut rt, "that it ran", |rt| value(rt, COMPOSER).is_empty());
     assert!(node(&rt, "conversation/reconcile").is_none());
     assert_eq!(world.engine.state().commanded.len(), 2);
+    quit(host, vec![rt]);
+}
+
+/// The answer that was on its way ends for the message. When the engine then does not let it go, it waits on and
+/// the next press sends it, as it sends one that a stop left waiting.
+#[test]
+fn a_waiting_message_can_be_sent_at_once_again_after_a_press_that_failed() {
+    const QUEUE: &str = "conversation/queue";
+    let world = World::new("chat-now-again");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "hello");
+    let turns = |outcome: &str| {
+        let state = world.engine.state();
+        state.chats[&session].messages.iter().filter(|message| message["outcome"] == outcome).count()
+    };
+    for text in ["first", "second"] {
+        fill(&mut rt, COMPOSER, text);
+        press(&mut rt, "conversation/send-queue");
+        until(&mut rt, "the queue", |rt| entries(rt, QUEUE).last().is_some_and(|last| last == text));
+    }
+    world.engine.state().keeps_next_queued = true;
+    press(&mut rt, &action_list_key(QUEUE, 0, "steer"));
+    until(&mut rt, "that it failed", |rt| element(rt, WINDOW_ERROR_KEY).is_some());
+    assert_eq!((entries(&rt, QUEUE), turns("interrupted")), (vec!["first".to_owned(), "second".to_owned()], 1));
+    press(&mut rt, &action_list_key(QUEUE, 0, "steer"));
+    until(&mut rt, "the message", |rt| entries(rt, QUEUE) == ["second"] && node(rt, STOP).is_some());
+    assert!(shows(&rt, "first") && turns("interrupted") == 1);
+
+    press(&mut rt, STOP);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    assert_eq!(entries(&rt, QUEUE), ["second"]);
+    press(&mut rt, &action_list_key(QUEUE, 0, "steer"));
+    until(&mut rt, "the message", |rt| entries(rt, QUEUE).is_empty() && node(rt, STOP).is_some());
+    assert_eq!(turns("interrupted"), 2, "the one that was stopped is not stopped again");
     quit(host, vec![rt]);
 }
 
@@ -815,6 +955,84 @@ fn what_an_at_sign_names_goes_along() {
     assert_eq!(body["agents"], json!([{ "name": "general", "mention": mention }]));
     let uri = format!("file://{}/src/report.rs", world.directory().as_str());
     assert_eq!(body["files"], json!([{ "uri": uri, "name": "report.rs" }]));
+    quit(host, vec![rt]);
+}
+
+/// The files the last prompt took along.
+fn went_along(world: &World) -> Vec<String> {
+    let files = last_prompt(world)["files"].as_array().cloned().unwrap_or_default();
+    files.iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect()
+}
+
+/// The files that go along are those the text names as it is sent: not one whose name another one begins with, and one
+/// that was taken out and brought back again. That holds in another window and after a
+/// restart, where the text is there again too.
+#[test]
+fn a_file_goes_along_exactly_where_the_text_names_it() {
+    let world = World::new("chat-mentioned");
+    furnish(&world);
+    world.engine.state().files = ["notes.md", "notes.md.txt"].map(String::from).to_vec();
+    let folder = PathBuf::from(world.directory().as_str());
+    ["notes.md", "notes.md.txt"].iter().for_each(|name| std::fs::write(folder.join(name), name).unwrap());
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let chat = sent(&world, &mut rt, "the first message");
+    let mention = |rt: &mut Runtime<WindowShell>, name: &str| {
+        fill(rt, COMPOSER, "@notes");
+        until(rt, name, |rt| offered(rt).iter().any(|(text, _)| text == name));
+        let file = offered(rt).into_iter().find(|(text, _)| text == name).unwrap().1;
+        press(rt, &file);
+    };
+    let sends = |rt: &mut Runtime<WindowShell>, text: &str| {
+        assert_eq!(value(rt, COMPOSER), text);
+        press(rt, "conversation/send");
+        until(rt, text, |_| world.engine.prompts_of(text) > 0);
+        world.engine.end_turn(&chat);
+        until(rt, "the end of the turn", |rt| node(rt, "conversation/stop").is_none());
+        went_along(&world)
+    };
+    mention(&mut rt, "notes.md");
+    mention(&mut rt, "notes.md.txt");
+    assert_eq!(sends(&mut rt, "@notes.md @notes.md.txt "), ["notes.md", "notes.md.txt"]);
+
+    // The name of the one was made that of the other by hand.
+    mention(&mut rt, "notes.md");
+    hit(&mut rt, Key::Backspace);
+    fill(&mut rt, COMPOSER, ".txt please");
+    assert_eq!(sends(&mut rt, "@notes.md.txt please"), [""; 0], "nobody picked that one");
+
+    // Taken out and brought back.
+    mention(&mut rt, "notes.md");
+    fill(&mut rt, COMPOSER, "is mine");
+    key(&mut rt, Key::Command('a'), Mods::CMD);
+    hit(&mut rt, Key::Backspace);
+    assert_eq!(value(&rt, COMPOSER), "");
+    key(&mut rt, Key::Command('z'), Mods::CMD);
+    assert_eq!(sends(&mut rt, "@notes.md is mine"), ["notes.md"]);
+
+    // Said again in other words.
+    let (row, _) = drawn(&rt).into_iter().rfind(|(_, said)| said == "@notes.md is mine").unwrap();
+    press(&mut rt, &row.replace(":body", ":edit"));
+    until(&mut rt, "the text again", |rt| value(rt, COMPOSER) == "@notes.md is mine");
+    fill(&mut rt, COMPOSER, ", too");
+    assert_eq!(sends(&mut rt, "@notes.md is mine, too"), ["notes.md"]);
+
+    mention(&mut rt, "notes.md");
+    fill(&mut rt, COMPOSER, "again");
+    let mut other = window(&host);
+    go_back_to(&host, &mut other, &chat);
+    assert_eq!(sends(&mut other, "@notes.md again"), ["notes.md"], "the other window shows the same text");
+    empty(&mut rt, COMPOSER);
+    mention(&mut rt, "notes.md");
+    fill(&mut rt, COMPOSER, "after a restart");
+    quit(host, vec![rt, other]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &chat);
+    until(&mut rt, "the text again", |rt| !value(rt, COMPOSER).is_empty());
+    assert_eq!(sends(&mut rt, "@notes.md after a restart"), ["notes.md"]);
     quit(host, vec![rt]);
 }
 

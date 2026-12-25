@@ -125,7 +125,7 @@ test("the seed decoder refuses what the lock could not pin: duplicates, a non-pr
 })
 
 test("the committed seed and lock in this tree pass the offline check", () => {
-  expect(verifyPreinstallSeedIntegrity(new URL("../../resources", import.meta.url).pathname)).toEqual([])
+  expect(verifyPreinstallSeedIntegrity(new URL("../../../ext/resources", import.meta.url).pathname)).toEqual([])
 })
 
 test("a catalog package without a payload URL installs from the seed ZIP, never a download, and only with the seed's exact manifest", async () => {

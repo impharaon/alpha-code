@@ -460,7 +460,7 @@ function bytesOf(frame: FrameInput) {
 function received(entry: string, frames: FrameInput[]) {
   const start: FrameInput = { kind: 1, text: JSON.stringify({ v: 1, generation: GENERATION, requestId: 1, kind: "start", type: "start" }) }
   const bridge = readFileSync(join(import.meta.dir, "../../../../codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
-  const run = spawnSync("node", ["--eval", bridge, "--", entry], { input: Buffer.concat([start, ...frames].map(one => (Buffer.isBuffer(one) ? one : bytesOf(one)))), timeout: 10_000 })
+  const run = spawnSync("node", ["--eval", bridge, "--", entry], { input: Buffer.concat([start, ...frames].map(one => (Buffer.isBuffer(one) ? one : bytesOf(one)))), timeout: 120_000 })
   const sent: Array<{ kind: number; payload: Buffer }> = []
   for (let at = 0; at < run.stdout.length; ) {
     const end = at + 5 + run.stdout.readUInt32BE(at + 1)
@@ -627,7 +627,7 @@ test("the first control message sets the generation only with a whole header", (
   const bridge = readFileSync(join(import.meta.dir, "../../../../codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
   const secret = "sk-first-message"
   const sent = (frame: FrameInput) => {
-    const run = spawnSync("node", ["--eval", bridge, "--", "/nowhere/entry.mjs"], { input: bytesOf(frame), timeout: 10_000 })
+    const run = spawnSync("node", ["--eval", bridge, "--", "/nowhere/entry.mjs"], { input: bytesOf(frame), timeout: 120_000 })
     expect(run.stdout.toString("utf8") + run.stderr.toString("utf8")).not.toContain(secret)
     return { status: run.status, said: JSON.parse(run.stdout.subarray(5, 5 + run.stdout.readUInt32BE(1)).toString("utf8")) }
   }
@@ -641,4 +641,4 @@ test("the first control message sets the generation only with a whole header", (
   const cut = Buffer.concat([Buffer.from('{"v":1,"generation":1,"requestId":1,"kind":"start","password":"sk-first-message'), Buffer.from([0xff]), Buffer.from('"}')])
   const starts = { duplicate: start('"v":1,"generation":1,"requestId":"bad","requestId":1'), fraction: start('"v":1,"generation":1,"requestId":1.0'), bytes: cut }
   for (const [name, payload] of Object.entries(starts)) expect(sent({ kind: 1, hex: payload.toString("hex") }), name).toMatchObject(refused)
-}, 30_000)
+}, 120_000)

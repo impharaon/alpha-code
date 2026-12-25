@@ -55,6 +55,11 @@ impl Over<'_> {
     /// the page.
     pub(super) fn mount(self, draw: &Draw<'_>, panel: El, room: El) -> El {
         let scrim = el().fill(draw.palette().scrim.color()).transition(Transition::none());
+        // The window hears of nothing that is pasted while a dialog is over it.
+        let panel = match draw.memory.paste() {
+            Some(handler) => panel.on_paste_content_handler(handler),
+            None => panel,
+        };
         let mut dialog = rune_headless::Dialog::new(self.key)
             .open(true)
             .content_key(self.key)

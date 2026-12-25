@@ -119,7 +119,7 @@ const OWNED_PACKAGES = (() => {
 
 const IS_TEST_CODE = /\.(test|cases|spec|live-cases)\.(ts|tsx)$/
 const BYTE_COPIES = [
-  /^packages\/ui-mac\/resources\/catalog-v2\/.*\.json$/,
+  /^packages\/ext\/resources\/catalog-v2\/.*\.json$/,
   /^packages\/ui-mac\/test-fixtures\/catalog-v2\/.*\.json$/,
   /^packages\/[^/]+\/vendor\//,
   /^packages\/ui-mac\/src\/renderer\/extensions\/codepuppy-catalog\.snapshot\.json$/,

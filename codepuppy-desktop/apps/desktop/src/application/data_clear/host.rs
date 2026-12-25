@@ -2,6 +2,9 @@
 //!
 //! [`DesktopHost::begin_clear`], [`DesktopHost::report_clear`] and [`DesktopHost::complete_clear`] go
 //! through the same state as a clear a window presses for, and may wait.
+//!
+//! The question of a window is of the clear alone ([`Own`]), and so is which step comes next. Doing a step is the
+//! host's: every use case ends its work, gives up what it has of the data root and shows what is left of it.
 
 use std::time::{Duration, Instant};
 
@@ -15,6 +18,45 @@ use crate::application::*;
 use crate::bindings::dialog::ClearQuestion;
 use crate::runtime::ResourceKind;
 
+impl Own<'_, ClearScope> {
+    /// Asks in `window` what is to be cleared.
+    pub(in crate::application) fn ask_what_to_clear(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.question(window, Some(ClearQuestion::What))
+    }
+
+    /// Closes the question of `window`. Nothing is cleared.
+    pub(in crate::application) fn clear_nothing(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.question(window, None)
+    }
+
+    /// Asks in `window` whether what `level` covers is to be cleared. Returns what counts how much that is, where the
+    /// question says it.
+    fn ask_to_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<Option<Job<ClearScope>>, HostError> {
+        self.question(window, Some(ClearQuestion::about(level)))?;
+        if level != ClearLevel::Data {
+            return Ok(None);
+        }
+        let wiper = self.wiper.clone();
+        let count = move || -> Settle<ClearScope> {
+            let bytes = wiper.bytes();
+            Box::new(move |own, _, _| {
+                let asked = own.window(window).and_then(|part| part.question.as_mut());
+                if let Some(ClearQuestion::Data(much)) = asked {
+                    *much = Some(bytes);
+                }
+                None
+            })
+        };
+        Ok(Some(Job::on(LaneName::Files, count).asked_in(window).within(&[]).lost_untold()))
+    }
+
+    fn question(&mut self, window: WindowId, question: Option<ClearQuestion>) -> Result<(), HostError> {
+        self.window(window).ok_or(HostError::UnknownWindow)?.question = question;
+        self.redraw(window);
+        Ok(())
+    }
+}
+
 impl HostCore {
     pub(in crate::application) fn clear_effect(&mut self, done: ClearDone) -> Result<(), HostError> {
         match done {
@@ -23,52 +65,21 @@ impl HostCore {
         Ok(())
     }
 
-    /// Asks in `window` whether what `level` covers is to be cleared. How much that is follows once it was counted.
+    /// Asks in `window` whether what `level` covers is to be cleared. How much that is follows once it was counted;
+    /// where it cannot be, the question says that all of it goes.
     pub(in crate::application) fn ask_to_clear(
         &mut self,
         window: WindowId,
         level: ClearLevel,
     ) -> Result<(), HostError> {
-        let asked = Some(ClearQuestion { level, bytes: None });
-        self.own::<ClearScope>().window(window).ok_or(HostError::UnknownWindow)?.question = asked;
-        self.windows.redraw(window);
-        if level == ClearLevel::Data {
-            let wiper = self.data_clear.wiper.clone();
-            let count = move || -> Settle<ClearScope> {
-                let bytes = wiper.bytes();
-                Box::new(move |own, _, _| {
-                    let asked = own.window(window).and_then(|part| part.question.as_mut());
-                    if let Some(asked) = asked.filter(|asked| asked.level == ClearLevel::Data) {
-                        asked.bytes = Some(bytes);
-                    }
-                    None
-                })
-            };
-            // Where it cannot be counted the question says that all of it goes.
-            self.submit(Job::on(LaneName::Files, count).asked_in(window).within(&[]).lost_untold()).ok();
+        if let Some(count) = self.own::<ClearScope>().ask_to_clear(window, level)? {
+            self.submit(count).ok();
         }
         Ok(())
     }
 
-    /// Closes the question of `window`. Nothing is cleared.
-    pub(in crate::application) fn clear_nothing(&mut self, window: WindowId) -> Result<(), HostError> {
-        self.own::<ClearScope>().window(window).ok_or(HostError::UnknownWindow)?.question = None;
-        self.windows.redraw(window);
-        Ok(())
-    }
-
-    /// Starts the clear the question of `window` was about.
-    pub(in crate::application) fn clear_as_asked(
-        &mut self,
-        window: WindowId,
-        level: ClearLevel,
-    ) -> Result<(), HostError> {
-        self.clear_nothing(window)?;
-        self.press_clear(window, level)
-    }
-
     /// Starts the clear `window` pressed for and returns at once.
-    pub(in crate::application) fn press_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
+    fn press_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
         self.kernel.lanes.engine.has_room()?;
         let answers = (level == ClearLevel::Data).then(|| self.cloud.answering().shut());
         let running = Running { answers, ..self.running(level) };
@@ -85,7 +96,7 @@ impl HostCore {
     fn running(&self, level: ClearLevel) -> Running {
         Running {
             engine: self.server.engine().cloned(),
-            ownership: self.root_ownership(),
+            ownership: self.kernel.root_ownership(),
             pty: self.workspace.terminals().cloned().filter(|_| level == ClearLevel::Data),
             answers: None,
         }
@@ -107,6 +118,7 @@ impl HostCore {
         if !self.data_clear.is_running() {
             // What waited for the end of the clear goes on.
             self.models_known();
+            self.register_when_due();
         }
     }
 
@@ -143,6 +155,7 @@ impl HostCore {
                     }
                     drop(running);
                 }
+                ClearEffect::ShowExtensions(look) => self.extensions_cleared(look),
                 ClearEffect::Show { domains, running } => {
                     self.show_what_is_left(domains);
                     drop(running);
@@ -178,14 +191,14 @@ impl HostCore {
         self.absorb_settings();
         self.settings.pending() > 0
             || self.conversation.is_starting()
-            || self.has_writes()
+            || self.kernel.holds_up_a_clear()
             || self.server.engine().is_some_and(|engine| !engine.registry().is_dormant(ResourceKind::Engine))
     }
 
     /// Does on this thread what `leave` allows, once nothing could write any more. `is_done` is whether the
-    /// clear is over with that: whether the credentials went, and nobody lost sight of it before. Waits for
-    /// nobody: what is still written stays, and the clear is not done. Off the frame only, or without a worker
-    /// to do it.
+    /// clear is over with that: whether the credentials went that are not removed here, those of the account and
+    /// the sign-ins engines keep, and nobody lost sight of it before. Waits for nobody: what is still written
+    /// stays, and the clear is not done. Off the frame only, or without a worker to do it.
     fn clear_here(
         &mut self,
         leave: WipeAuthorization,
@@ -193,7 +206,10 @@ impl HostCore {
     ) -> Result<ClearPhase, HostError> {
         let writes = Arc::clone(&self.kernel.writes);
         let (done, domains) = if leave.level() == ClearLevel::Credentials {
-            (is_done, None)
+            let root = self.cleared_root();
+            let forgotten = [root.forget_keys(&leave), root.forget_wallets()] == [true, true];
+            self.extensions_cleared(root.look());
+            (is_done.and(went(forgotten)), None)
         } else if let Some(_alone) = writes.shut(Instant::now()) {
             // What was begun since the windows forgot the rest.
             self.leave_data_root(true);
@@ -233,6 +249,7 @@ impl HostCore {
         } else {
             self.workspaces_cleared();
             self.arrangement_cleared();
+            self.language_cleared();
             let ids = self.windows.ids();
             let windows = self.windows.values_mut().map(WindowState::reset_for_data_clear);
             Some(Left { chats, windows: ids.into_iter().zip(windows).collect() })
@@ -245,6 +262,7 @@ impl HostCore {
         let Some(Left { chats, windows }) = self.data_clear.left.take() else { return };
         self.workspaces_returned();
         self.arrangement_returned();
+        self.language_returned();
         for (window, left) in windows {
             let writes = self.draft_key(window).is_some_and(|key| !self.message_written(&key).is_empty());
             if let Some(state) = self.windows.get_mut(&window) {
@@ -261,6 +279,7 @@ impl HostCore {
     fn cleared_root(&self) -> ClearedRoot {
         ClearedRoot {
             wiper: self.data_clear.wiper.clone(),
+            engine_database: self.data_clear.engine_database.clone(),
             settings: self.settings.store(),
             registration: Arc::clone(self.models.registration()),
             custom: self.models.endpoint_store().clone(),
@@ -298,6 +317,13 @@ impl HostCore {
 }
 
 impl DesktopHost {
+    /// Starts the clear the question of `window` was about.
+    pub fn clear_as_asked(&self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        core.own::<ClearScope>().clear_nothing(window)?;
+        core.press_clear(window, level)
+    }
+
     /// Where the data clear is.
     pub fn clear_phase(&self) -> ClearPhase {
         self.core.borrow().data_clear.clear.phase().clone()
@@ -360,10 +386,10 @@ impl DesktopHost {
     }
 
     /// Wipes once every writer drained: the clear refuses before that. A credentials clear drops
-    /// every credential in memory and on disk and starts a new account epoch. A data clear also
-    /// removes everything inside the data root, and nothing outside it, then shows every window
-    /// the first-run state: default settings, no memory, no typed drafts. Nothing goes while an engine or a
-    /// terminal still runs.
+    /// every credential in memory and on disk, those of the connectors and of the wallet pages too, and starts a
+    /// new account epoch. A data clear also removes everything inside the data root, and nothing outside it, then
+    /// shows every window the first-run state: default settings, no memory, no typed drafts. Nothing goes while an
+    /// engine or a terminal still runs.
     pub fn complete_clear(&self, generation: ClearGeneration) -> Result<ClearPhase, HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
@@ -378,15 +404,22 @@ impl DesktopHost {
             core.stop_calls();
             core.finish_all();
         }
+        let level = authorization.level();
+        // An engine starts for whoever is signed in, so before that account goes.
+        let signed_out = match level {
+            ClearLevel::Credentials => {
+                core.cleared_root().sign_out_of_connectors(core.server.engine().map(AsRef::as_ref))
+            }
+            ClearLevel::Data => None,
+        };
         // Whatever runs by now ends first, or nothing goes.
-        if !core.running(authorization.level()).end(Instant::now() + TERMINALS_WITHIN) {
+        if !core.running(level).end(Instant::now() + TERMINALS_WITHIN) {
             let stopped = core.data_clear.clear.coordinator.stopped(authorization, ClearSubsystem::EngineSidecars);
             let phase = stopped.cloned();
             core.data_clear.clear.answer_again();
             core.kernel.redraw();
             return Ok(phase?);
         }
-        let level = authorization.level();
         let credentials_gone = core.account.service().is_some_and(|account| forget_account(account, level));
         if authorization.level() == ClearLevel::Data {
             if let Some(shut) = &core.data_clear.clear.answers_shut {
@@ -394,6 +427,6 @@ impl DesktopHost {
             }
             core.leave_data_root(false);
         }
-        core.clear_here(authorization, went(credentials_gone))
+        core.clear_here(authorization, went(credentials_gone && signed_out.unwrap_or(true)))
     }
 }

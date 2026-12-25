@@ -19,22 +19,26 @@ use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
-    KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    KeyEvent, KeyPlatform, MenuItem, Mods, PasteContentHandler, PowerEvent, Runtime, Titlebar, Tx, WindowSpec, col,
+    open_window,
 };
-use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
+use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page, power_change};
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
-    ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts,
-    dress_app, name_menus, press_scope, render_node, render_node_in, window_frame,
+    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Locale,
+    Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame,
+    WindowParts, dress_app, key_in_place, name_menus, press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
+use crate::application::cloud::tasks::TaskKey;
 use crate::application::pages::Place;
-use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
+use crate::application::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
+use crate::application::{DesktopHost, Frame, HostError, LinkOutcome, OpenFrame};
+use crate::bindings::gone;
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::{PageTextField, WINDOW_SIZE};
@@ -54,6 +58,10 @@ pub(crate) enum SystemAsk {
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
     Focus(&'static str),
+    /// The same for a row of a list, or a part of one, which is scrolled into view.
+    FocusPart(String),
+    /// The row with this key gets the keyboard, in the middle of what is seen of its list. The path leads to it.
+    Centre { path: String, row: String },
     /// What is keyed so is scrolled into view.
     Reveal(String),
     /// The window goes full screen, or comes back.
@@ -62,10 +70,24 @@ pub(crate) enum SystemAsk {
     CopyPicture(Vec<u8>),
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
+    /// The user chooses the folder for what this task in the cloud makes.
+    TaskFolder(TaskKey),
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`.
     SaveText { name: String, text: String },
+    /// The user says where `wanted` goes, beginning in `directory` and called `name` unless they say otherwise.
+    Place { wanted: Placed, title: String, directory: PathBuf, name: String },
+    /// The application quits.
+    Quit,
+}
+
+/// What a function of the application makes a file of, once the user said where it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placed {
+    Logs,
+    /// A copy of the database of the chats.
+    Chats,
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -390,6 +412,8 @@ pub struct WindowShell {
     screen: Option<Screen>,
     /// The user's own shortcuts the menu shows.
     menu_keybinds: BTreeMap<String, String>,
+    /// The language of the menu.
+    menu_locale: Locale,
     /// Whether the window filled its display when it was last drawn.
     full_screen: Cell<bool>,
     /// Editing of the text field that has the focus.
@@ -408,15 +432,18 @@ pub struct WindowShell {
 
 impl WindowShell {
     pub(crate) fn new(host: DesktopHost, window: WindowId) -> WindowShell {
+        let slots = NativeSlots::default();
+        slots.hear_paste(PasteContentHandler::new(window_paste));
         WindowShell {
             host,
             window,
             screen: None,
             menu_keybinds: BTreeMap::new(),
+            menu_locale: Locale::default(),
             full_screen: Cell::new(false),
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
-            slots: NativeSlots::default(),
+            slots,
             has_dialog: false,
             drawn: Cell::new(false),
             once_drawn: None,
@@ -463,9 +490,7 @@ impl WindowShell {
     /// starts what keeps the host going while no window draws.
     pub fn app(self, title: &'static str) -> App<WindowShell> {
         let screen = Screen::new(title);
-        if let Some(summary) = self.host.window(self.window) {
-            name_menus(summary.locale);
-        }
+        name_menus(self.locale());
         let reached = screen.clone();
         self.host.wake_on_launch(move || reached.wake());
         let worked = screen.clone();
@@ -479,6 +504,7 @@ impl WindowShell {
     /// This window as one of the windows of `screen`.
     fn on_screen(mut self, screen: Screen) -> App<WindowShell> {
         self.menu_keybinds = self.host.keybinds();
+        self.menu_locale = self.locale();
         self.screen = Some(screen.clone());
         let (window, menu) = (self.window, self.menu());
         let app = self
@@ -486,6 +512,7 @@ impl WindowShell {
             .standard_menus()
             .on_open_url(window_link)
             .on_reopen(window_reopen)
+            .on_power(window_power)
             .on_close_request(window_close_request)
             .on_close(window_closed);
         let app = menu.into_iter().fold(app, App::menu_item);
@@ -503,6 +530,7 @@ impl WindowShell {
         dress_app(spec.with_state(self))
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
             .on_key_capture(typed_key)
+            .on_modifiers(|shell, mods, _| shell.host.hold_modifiers(shell.window, mods))
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
                 quits(&shell.host, shell.screen.as_ref(), || finished.finish());
@@ -519,9 +547,14 @@ impl WindowShell {
 
     /// The menu entries of this window, in its language and with the user's shortcuts.
     fn menu(&self) -> Vec<MenuItem<WindowShell>> {
-        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         let registry = CommandRegistry::from_overrides(&self.menu_keybinds);
-        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu, window_about)
+        let catalog = I18nCatalog::new(self.menu_locale);
+        DesktopMenu::items(&registry, KeyPlatform::current(), &catalog, window_menu, window_about)
+    }
+
+    /// The language of this window.
+    fn locale(&self) -> Locale {
+        self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default()
     }
 
     /// The buttons of the narrow bar while the window shows `surface`.
@@ -543,13 +576,17 @@ impl WindowShell {
         MODES.into_iter().map(button).collect()
     }
 
-    /// Shows a shortcut the user changed in the menu.
+    /// Shows a shortcut the user changed in the menu, and the language they picked.
     fn refresh_menu(&mut self) {
-        let keybinds = self.host.keybinds();
-        if self.screen.is_none() || keybinds == self.menu_keybinds {
+        let (keybinds, locale) = (self.host.keybinds(), self.locale());
+        if self.screen.is_none() || (&keybinds, locale) == (&self.menu_keybinds, self.menu_locale) {
             return;
         }
-        self.menu_keybinds = keybinds;
+        if locale != self.menu_locale {
+            // What the system calls the entries every application has.
+            name_menus(locale);
+        }
+        (self.menu_keybinds, self.menu_locale) = (keybinds, locale);
         let menu = self.menu();
         if let Some(handle) = self.screen.as_ref().and_then(|screen| screen.windows().get(&self.window).cloned()) {
             // A platform without menus says so here; the shortcuts work without one.
@@ -572,7 +609,10 @@ impl WindowShell {
     /// A link that arrived while the application runs. It lands at once, and the window it landed in
     /// comes forward: whoever opened it is looking at another application (ADR-017).
     fn take_link(&self, link: &str) {
-        let landed = self.host.ingest_deep_link(link);
+        self.link_landed(self.host.ingest_deep_link(link));
+    }
+
+    fn link_landed(&self, landed: Result<LinkOutcome, HostError>) {
         let own = match &landed {
             Ok(
                 LinkOutcome::Delivered(window)
@@ -595,14 +635,15 @@ impl WindowShell {
 
     /// The application was started again: the folder that launch names opens in a window of its own,
     /// its links land, and without either the application comes forward. Whoever started it hears so then.
-    fn take_launch(&self, LaterLaunch { workspace, links, receipt }: LaterLaunch) {
+    fn take_launch(&self, LaterLaunch { workspace, links, is_click, receipt }: LaterLaunch) {
         let nothing_asked = workspace.is_none() && links.is_empty();
         if let Some(folder) = workspace {
             self.host.open_window_in(folder);
             self.show_new_windows();
         }
+        let land = if is_click { DesktopHost::follow_notice } else { DesktopHost::ingest_deep_link };
         for link in &links {
-            self.take_link(link);
+            self.link_landed(land(&self.host, link));
         }
         if nothing_asked && let Some(screen) = &self.screen {
             screen.bring_forward(screen.front().unwrap_or(self.window));
@@ -655,13 +696,20 @@ fn about_panel() -> AboutPanel {
         .name("Code Puppy")
         .version(env!("CARGO_PKG_VERSION"))
         .build("")
-        .copyright("© 2025 opencode (MIT). Code Puppy fork build.")
+        .copyright(crate::bindings::about::COPYRIGHT)
         .credits("Built on OpenCode (MIT) — https://github.com/anomalyco/opencode")
 }
 
 fn window_about(_: &mut WindowShell, _: &mut Tx) {
     // Only a platform that has no such panel, and there is no such entry, refuses.
     about_panel().show().ok();
+}
+
+/// The computer sleeps or wakes. Every window hears of it.
+fn window_power(shell: &mut WindowShell, event: PowerEvent, _: &mut Tx) {
+    if let Some(change) = power_change(event) {
+        shell.host.power_changed(change);
+    }
 }
 
 /// The Dock icon was clicked, or the application opened again. Rune brings the window forward itself; one
@@ -740,10 +788,6 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
         }
         Frame::Open(open) => {
             let OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch } = *open;
-            let theme = match shell.host.settings_snapshot().ui {
-                Some(ui) => theme.with_fonts(&ui.value.appearance),
-                None => theme,
-            };
             theme.dress(cx);
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
@@ -757,7 +801,17 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     let take = move |shell: &mut WindowShell, intent| {
                         shell.host.take(shell.window, place, surface, intent);
                     };
-                    (place, render_node_in(node, context, parts, take))
+                    if !holds_a_page(place) {
+                        return (place, render_node_in(node, context, parts, take));
+                    }
+                    let drawn = unless_it_fails(place, Step::Screen, || render_node_in(node, context, parts, take));
+                    (
+                        place,
+                        drawn.unwrap_or_else(|| {
+                            shell.host.page_failed(shell.window, place, surface);
+                            render_node_in(&instead_of(place), context, parts, take)
+                        }),
+                    )
                 })
                 .collect();
             // What is about the account is drawn under its account epoch: a press on a frame of an earlier
@@ -818,23 +872,16 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             // While an input method has something open, for whichever chat, Rune asks no window but only what has
             // the focus: what is typed is heard here. A key that was left has changed nothing, and is left again.
             .on_key_preview(typed_key)
-            .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
-                if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
-                    return;
-                }
-                // Everything else hears of text only.
-                let text = content.text();
-                if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
-                    return;
-                }
-                shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
-            })
+            .on_paste_content(window_paste)
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
             })
             .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
+                shell.host.window_in_front(shell.window, is_focused);
                 if is_focused {
                     shell.host.window_focused();
+                } else {
+                    shell.host.follow_recording(shell.window, None);
                 }
             })
             // Runs before what the press does: a press puts the caret back, whatever it is on.
@@ -848,6 +895,10 @@ impl WindowShell {
     /// Rune makes a press of the space bar and Return on what has the focus.
     fn handle_key(&mut self, event: &KeyEvent, tx: &Tx) -> bool {
         let focused = tx.focused();
+        // The keys of a shortcut that is recorded are nothing else, whatever they do otherwise.
+        if self.host.record_key(self.window, event, focused, (tx.key_base(), key_in_place(tx))) {
+            return true;
+        }
         // A terminal hears every key that is not the window's own, Escape too.
         if self.host.key_in_terminal(self.window, event, focused) {
             return true;
@@ -869,7 +920,7 @@ impl WindowShell {
     /// Has the system do `ask` for the window. While a dialog is open another one is not asked for: the
     /// first press is what it answers.
     fn have_done(&mut self, ask: SystemAsk, tx: &mut Tx) {
-        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
+        let locale = self.locale();
         match ask {
             SystemAsk::Copy { text, is_chat: false } => tx.copy(text),
             SystemAsk::Copy { text, is_chat: true } => tx.copy_then(text, |shell: &mut Self, copied, _| {
@@ -891,11 +942,41 @@ impl WindowShell {
             SystemAsk::OpenLink(link) => {
                 open_page(tx, &link);
             }
-            // A terminal says by its cursor that it has the keyboard.
-            SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
+            // A terminal says by its cursor that it has the keyboard, and the page of a chat that is gone is there
+            // to be read.
+            SystemAsk::Focus(key) => {
+                let has_ring = ![feature_workspace::TERMINAL_SCREEN_KEY, gone::NEW_KEY].contains(&key);
+                tx.focus_when_shown(key, has_ring);
+            }
+            SystemAsk::FocusPart(key) => {
+                tx.scroll_into_view(key.clone());
+                tx.focus_when_shown(key, true);
+            }
+            SystemAsk::Centre { path, row } => {
+                // At once: a glide goes only as far as the piece around lines that were not made yet.
+                tx.scroll_center_in_instant(RAIL_KEY, path);
+                tx.focus_when_shown(row, true);
+            }
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
-            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }
+            // The form it is for goes on as if none was chosen.
+            SystemAsk::TaskFolder(task) if self.has_dialog => {
+                self.host.task_folder_chosen(self.window, task, Ok(None));
+            }
+            SystemAsk::TaskFolder(task) => {
+                let title = I18nCatalog::new(locale).text(Message::CloudTaskFolder).to_owned();
+                self.has_dialog = true;
+                let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+                tx.open_folder(options, move |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.task_folder_chosen(shell.window, task, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::Quit => tx.quit(),
+            SystemAsk::ChooseFolder { .. }
+            | SystemAsk::SaveCopy { .. }
+            | SystemAsk::SaveText { .. }
+            | SystemAsk::Place { .. }
                 if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
                 let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();
@@ -925,6 +1006,13 @@ impl WindowShell {
                         Ok(None) => {}
                         Err(_) => shell.host.text_not_saved(shell.window),
                     }
+                });
+            }
+            SystemAsk::Place { wanted, title, directory, name } => {
+                self.has_dialog = true;
+                choose_place(tx, title, directory, name, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.placed(shell.window, wanted, place);
                 });
             }
         }
@@ -979,6 +1067,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
         tx.focus(at, tx.focus_visible());
     }
     shell.host.follow_terminal_focus(shell.window, tx.focused());
+    shell.host.follow_recording(shell.window, tx.focused());
     shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
     for ask in shell.host.take_asks(shell.window) {
@@ -1010,6 +1099,19 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let taken = shell.host.handle_ime(shell.window, event, focused);
     shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);
     taken
+}
+
+/// What is pasted goes to what has the focus, on the page and in a dialog over it.
+fn window_paste(shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx) {
+    if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
+        return;
+    }
+    // Everything else hears of text only.
+    let text = content.text();
+    if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
+        return;
+    }
+    shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
 }
 
 /// The text that has the focus hears a key before anything else, on the page and in a dialog over it: Rune
@@ -1080,6 +1182,20 @@ mod tests {
         fn asked(&self) -> Option<String> {
             self.handle.shared.core.take_window().window.map(|asked| format!("{asked:?}"))
         }
+    }
+
+    /// The language is that of the menu as well, from the moment it is picked.
+    #[test]
+    fn the_menu_is_in_the_language_that_is_picked() {
+        let mut live = Live::start("language");
+        let (host, window) = (live.rt.state.host.clone(), live.rt.state.window);
+        for (locale, chat) in [(Locale::EnUs, "New chat"), (Locale::ZhCn, "新建对话")] {
+            host.settings_action(window, feature_settings::FeatureAction::SetLanguage(locale)).unwrap();
+            live.rt.update(|shell, _| shell.refresh_menu());
+            let menu = live.rt.state.menu();
+            assert!(menu.iter().any(|entry| entry.title() == chat), "{locale:?}");
+        }
+        host.flush_background();
     }
 
     /// A way a window is brought back, by its name.

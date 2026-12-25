@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use rune::StateAccess;
+use rune::{PasteContentHandler, StateAccess};
 
-use super::changes::Changes;
+use super::changes::{Changes, Notes, Written};
 use super::code::Document;
 use crate::DiffRow;
 use crate::render::UiIntent;
@@ -42,10 +42,12 @@ struct Held {
     /// The files that are shown, made ready line by line.
     documents: BTreeMap<String, Rc<Document>>,
     /// The changed files that are shown, made ready row by row.
-    changes: BTreeMap<String, Rc<Changes>>,
+    changes: BTreeMap<String, (Rc<Changes>, Rc<Written>)>,
     /// The way a press leaves the page, for what stays while the page is made again. What stays holds it: the
     /// way out of a popup holds this memory.
     senders: BTreeMap<String, Weak<RefCell<Send>>>,
+    /// What the window does with what is pasted.
+    paste: Option<PasteContentHandler>,
 }
 
 thread_local! {
@@ -57,6 +59,15 @@ impl Memory {
     /// The memory of a page drawn without a window: a test, a picture.
     pub fn loose() -> Memory {
         LOOSE.with(Memory::clone)
+    }
+
+    pub fn hear_paste(&self, handler: PasteContentHandler) {
+        self.0.borrow_mut().paste = Some(handler);
+    }
+
+    /// What the window does with what is pasted.
+    pub fn paste(&self) -> Option<PasteContentHandler> {
+        self.0.borrow().paste.clone()
     }
 
     pub fn is_open(&self, key: &str) -> bool {
@@ -150,19 +161,19 @@ impl Memory {
         self.0.borrow_mut().documents.remove(key);
     }
 
-    /// The changes `key` shows, made ready once for as long as they are the same.
-    pub fn changes(&self, key: &str, rows: &Arc<[DiffRow]>) -> Rc<Changes> {
+    /// The changes `key` shows and what is written in them, made ready once for as long as they are the same.
+    pub fn changes(&self, key: &str, rows: &Arc<[DiffRow]>, notes: Notes<'_>) -> (Rc<Changes>, Rc<Written>) {
         let mut held = self.0.borrow_mut();
-        let before = held.changes.get(key);
-        match before {
-            Some(changes) if changes.is_of(rows) => Rc::clone(changes),
-            _ => {
-                let version = before.map_or(0, |changes| changes.version() + 1);
-                let changes = Rc::new(Changes::new(rows, version));
-                held.changes.insert(key.to_owned(), Rc::clone(&changes));
-                changes
+        let (changes, written) = match held.changes.remove(key) {
+            Some((changes, written)) => {
+                let changes = if changes.is_of(rows) { changes } else { Rc::new(changes.next(rows)) };
+                let written = if written.is_of(notes) { written } else { Rc::new(written.next(notes)) };
+                (changes, written)
             }
-        }
+            None => (Rc::new(Changes::new(rows, 0)), Rc::new(Written::new(notes, 0))),
+        };
+        held.changes.insert(key.to_owned(), (Rc::clone(&changes), Rc::clone(&written)));
+        (changes, written)
     }
 
     pub fn forget_changes(&self, key: &str) {

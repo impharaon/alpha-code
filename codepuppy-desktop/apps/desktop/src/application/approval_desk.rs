@@ -898,6 +898,17 @@ impl WriteFence {
     fn is_free(&self, real: &str) -> bool {
         self.free.iter().any(|place| place.holds(real))
     }
+
+    /// Whether what runs in it may have a part in what is at `place`: it writes there, in it, or at a folder above
+    /// it, which can be exchanged for another then. So it is with a place that cannot be told, too.
+    pub fn reaches(&self, place: &Path) -> bool {
+        // What is there may be a link, which counts as itself here.
+        let folder = place.parent().and_then(Path::to_str).and_then(planned_path);
+        let Some((folder, name)) = folder.zip(place.file_name().and_then(|name| name.to_str())) else { return true };
+        let real = format!("{}/{name}", folder.trim_end_matches('/'));
+        let roots = self.writable.iter().map(|root| OpenPlace::Folder(root.as_str().to_owned()));
+        roots.chain(self.free.iter().cloned()).any(|place| place.reaches(&real))
+    }
 }
 
 /// Answers what a running engine asks about writing somewhere. The answer is what its fence and the

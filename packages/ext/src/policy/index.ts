@@ -306,15 +306,19 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const backgroundOutcomes = new Map<string, WriteDecision | "refused">()
   // What is said of their installs.
   const backgroundInstalls = new Map<string, readonly string[]>()
+  type RefusedWriteRequest = { id: string; sessionID: string; action: string; source?: { type: string; messageID: string; id: string } }
+  const withdrawnCard = (request: Omit<RefusedWriteRequest, "id">) => request.action === "external_directory" && request.source?.type === "tool"
+    && withdrawnRefusedWrites.has(toolCallKey({ sessionID: request.sessionID, messageID: request.source.messageID, id: request.source.id }))
+  // Reject is the only reply that cannot grant; the engine retracts the card with a replied event.
+  const retractCard = (request: RefusedWriteRequest) => context.permission.reply({ sessionID: request.sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
+  // One look, no waiting: a card the engine has not listed yet is denied by the evaluate hook, or retracted when the engine announces it
+  // (`permission.asked`, below). The mark goes with the card's decision, which the engine always gives (reply, ask limit or shutdown).
   const withdrawRefusedWriteCard = async (sessionID: string, card: RefusedWriteCard) => {
     for (const key of card.keys) if (refusedWriteCards.get(key) === card) refusedWriteCards.delete(key)
-    const owner = toolCallKey({ sessionID, ...card.owner })
-    withdrawnRefusedWrites.add(owner)
+    withdrawnRefusedWrites.add(toolCallKey({ sessionID, ...card.owner }))
     const listed = await context.permission.list({ sessionID } as never).catch(() => [])
-    const pending = ((listed as { data?: unknown }).data ?? listed) as readonly { id: string; action: string; source?: { type: string; messageID: string; id: string } }[]
-    const request = pending.find((item) => item.action === "external_directory" && item.source?.type === "tool" && item.source.messageID === card.owner.messageID && item.source.id === card.owner.id)
-    // Reject is the only reply that cannot grant; the engine retracts the card with a replied event.
-    if (request) await context.permission.reply({ sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
+    const pending = ((listed as { data?: unknown }).data ?? listed) as readonly RefusedWriteRequest[]
+    for (const request of pending) if (withdrawnCard(request)) await retractCard(request)
   }
   /** AB3: offer the card for the folders `output` names; resolves "approved" once main reads every one as writable. */
   const approveRefusedWrites = async (call: RefusedWriteCall, output: string, signal?: AbortSignal) =>
@@ -521,12 +525,12 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   await context.permission.hook("evaluate", async (event, { signal }) => {
     const selected = await profile(event.sessionID, event.agent)
     externalRead.evaluate(event)
-    // v7 BR-11: an after-the-fact card whose calls all stopped before the engine created the request is not shown.
-    if (event.action === "external_directory" && event.source?.type === "tool" && withdrawnRefusedWrites.has(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }))) { event.effect = "deny"; return }
     // #2000: a subagent's session takes the tier of the step that started it (execution.ts), as its fence decision does.
     const tier = executionBindings?.get(event.sessionID)?.tier ?? event.agent
     const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope, tier)
     if (directoryAsked === "no-right" && event.source?.type === "tool") refusedWrites.set(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }), "no-right")
+    // v7 BR-11: an after-the-fact card whose calls all stopped by now (main has answered for it) is not shown.
+    if (withdrawnCard(event)) { event.effect = "deny"; return }
     if (isCodePuppyPolicyRequest(event.metadata)) {
       // BR-10: an assistant-initiated install asks in every tier — no allow rule, saved approval or tier skips it.
       if (isInstallAsk(event.metadata) && event.effect !== "deny") event.effect = "ask"
@@ -634,8 +638,10 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
   const terminalEvents = new AbortController()
   void (async () => {
-    for await (const event of context.event.subscribe({ types: ["session.tool.success", "session.tool.failed"], signal: terminalEvents.signal }))
+    for await (const event of context.event.subscribe({ types: ["session.tool.success", "session.tool.failed", "permission.asked"], signal: terminalEvents.signal }))
       {
+        // v7 BR-11: the calls stopped between the evaluate hook's look and the engine's request.
+        if (event.type === "permission.asked") { if (withdrawnCard(event.data)) void retractCard(event.data); continue }
         const call = { sessionID: event.data.sessionID, messageID: event.data.assistantMessageID, id: event.data.id }
         secrets.release(call)
         externalRead.end(call)

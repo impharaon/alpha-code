@@ -11,9 +11,9 @@ use codepuppy_platform::package_managers::Work;
 use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
-use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
-    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, StartedChat,
+    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, SendNow, StartedChat,
     SubmissionRecord, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
@@ -32,6 +32,7 @@ use crate::composition::engine::{EngineDemand, EngineHold};
 use crate::shell::DropTarget;
 use crate::windows::PageTextField;
 
+mod comments;
 mod composer;
 mod files;
 mod inspect;
@@ -85,8 +86,8 @@ pub(crate) struct ConversationWindow {
     choosing_tier: bool,
     /// What the window searches the past chats for; `None` while their list is closed.
     chat_search: Option<String>,
-    /// The tool cards this window opened or folded against what the settings say.
-    turned_cards: BTreeSet<PartId>,
+    /// The tool cards this window opened.
+    opened_cards: BTreeSet<PartId>,
     /// The list over the composer.
     list: ComposerList,
     /// The user wants to choose files for this chat in the dialog of the system.
@@ -120,7 +121,7 @@ impl WindowPart for ConversationWindow {
         put_back(&mut self.attachment_input, left.attachment_input);
         self.choosing_tier |= left.choosing_tier;
         self.chat_search = self.chat_search.take().or(left.chat_search);
-        self.turned_cards.extend(left.turned_cards);
+        self.opened_cards.extend(left.opened_cards);
         self.list.take_back(left.list);
         self.chooses_files = self.chooses_files.take().or(left.chooses_files);
         self.context_of = self.context_of.take().or(left.context_of);
@@ -303,6 +304,11 @@ impl ConversationScope {
             // Progress of a transcript no draft holds any more changes nothing.
             self.session.apply(codepuppy_session::Command::TranscriptProgress { prefetch: key.clone(), state }).ok();
         }
+        if let EngineControl::SendNow(request) = &control {
+            let answered = codepuppy_session::Command::SendNowAnswered { request: request.clone(), result };
+            // Hearing back cannot fail.
+            self.session.apply(answered).ok();
+        }
         self.controls.push((control, result));
     }
 
@@ -318,7 +324,7 @@ impl ConversationScope {
             Err(_),
             EngineControl::Interrupt { session, .. }
             | EngineControl::StopCommand { session, .. }
-            | EngineControl::SetDelivery { session, .. }
+            | EngineControl::SendNow(SendNow { session, .. })
             | EngineControl::CancelQueued { session, .. }
             | EngineControl::Revert { session, .. }
             | EngineControl::Unrevert { session },
@@ -650,6 +656,7 @@ impl HostCore {
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
+        let ended_by_itself = matches!(event.event, TimelineEvent::ExecutionIdle);
         let name = self.conversation.snapshot().chat_name(&session);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
         self.show_new_name(&session, name.as_deref());
@@ -665,6 +672,9 @@ impl HostCore {
                 self.read_account(AccountRead::Overview);
                 self.usage_due(&session);
                 self.server.requests_are_due(&session, self.approvals.view());
+            }
+            if ended_by_itself {
+                self.turn_over(&session);
             }
         }
         // No press waits for these; the control log says what became of them.
@@ -712,6 +722,7 @@ impl HostCore {
     /// blind.
     pub(super) fn drain_session_effects(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         self.follow_started_chats();
+        self.look_for_lost();
         let effects = self.conversation.session.take_effects();
         let sent = approval_desk::controls_of(effects).into_iter().map(|control| self.send_control(window, control));
         sent.fold(Ok(()), Result::and)
@@ -811,10 +822,13 @@ impl HostCore {
         taken
     }
 
-    /// Whether the chat of `window` has anything to send: a text or a file.
+    /// Whether the chat of `window` has anything to send: a text, a file or a comment.
     pub(super) fn has_a_draft(&self, window: WindowId) -> bool {
-        let draft = self.draft_key(window).and_then(|key| self.conversation.snapshot().drafts.get(&key));
-        draft.is_some_and(|draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty())
+        let Some(key) = self.draft_key(window) else { return false };
+        let snapshot = self.conversation.snapshot();
+        let is_written =
+            |draft: &codepuppy_session::Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
+        snapshot.drafts.get(&key).is_some_and(is_written) || !snapshot.comments_of(&key).is_empty()
     }
 
     /// The chat `window` wants to choose files for, once for every press.
@@ -960,21 +974,13 @@ impl HostCore {
         self.start_engine_for(window, owner, "conversation.open", Wanted::History(session.clone()))
     }
 
-    pub(super) fn conversation_props(
-        &self,
-        window: WindowId,
-        state: &WindowState,
-        settings: &SettingsSnapshot,
-    ) -> feature_conversation::ViewProps {
+    pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
         let approval = self.approvals.view().shown_in(state);
         let snapshot = self.conversation.snapshot();
-        // The committed preference: an edit applies once it landed.
-        let general = ui_value(settings).general;
-        let show_reasoning = general.show_reasoning_summaries;
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
-        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit, show_reasoning);
+        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit);
         match self.waiting_send(window) {
             Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
@@ -1015,6 +1021,7 @@ impl HostCore {
             checkpoint.detail = discards.map(|discards| catalog.discarded_messages(discards));
         }
         props.attachment_input.clone_from(&part.attachment_input);
+        props.comments = self.comment_chips(key.as_ref());
         self.show_record(window, &mut props);
         props.offers = self.open_offers(window).map(|open| {
             let tier = props.tier.unwrap_or_default();
@@ -1028,12 +1035,7 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            let folds = conversation_binding::ToolCardFolds {
-                shell_expanded: general.shell_tool_parts_expanded,
-                edit_expanded: general.edit_tool_parts_expanded,
-                turned: &part.turned_cards,
-            };
-            conversation_binding::show_rows(&mut props, snapshot, &viewport, folds);
+            conversation_binding::show_rows(&mut props, snapshot, &viewport, &part.opened_cards);
         }
         props
     }
@@ -1196,7 +1198,7 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
             (LaneName::Prompt, false)
         }
         EngineControl::Interrupt { .. } | EngineControl::StopCommand { .. } => (LaneName::Control, true),
-        EngineControl::SetDelivery { .. } | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
+        EngineControl::SendNow(_) | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
         // They may start the engine first, which no stop waits for.
         EngineControl::Rename { .. } | EngineControl::Delete { .. } => (LaneName::Engine, false),
     };
@@ -1233,7 +1235,7 @@ impl DesktopHost {
         let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let mut props = core.conversation_props(window, state, &core.settings.shared_snapshot());
+            let mut props = core.conversation_props(window, state);
             if state.presented.is_some() {
                 // The press was made on the list as it was drawn.
                 props.chats = state.pressed(|drawn| drawn.chats.as_ref()).cloned();
@@ -1257,7 +1259,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
         let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let page = core.conversation_props(window, state, &core.settings.shared_snapshot());
+        let page = core.conversation_props(window, state);
         let anchor = conversation_binding::anchor_after(&page, core.conversation.snapshot(), &session, scroll);
         let viewport = ViewportKey { window, session };
         core.conversation.session.apply(codepuppy_session::Command::SetScrollAnchor { viewport, anchor })?;
@@ -1311,10 +1313,10 @@ impl DesktopHost {
             }
             ConversationAction::SteerQueued(item) => {
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
                 core.control_ready(false)?;
                 core.kernel.redraw();
-                core.conversation.session.apply(codepuppy_session::Command::RequestSteer { session, item })?;
+                core.conversation.session.apply(codepuppy_session::Command::SendNow { key, item })?;
                 return core.drain_session_effects(Some(window));
             }
             ConversationAction::CancelQueued(item) => {
@@ -1327,6 +1329,10 @@ impl DesktopHost {
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
+            ConversationAction::OpenBlock { info, source } => {
+                let mut core = self.core.borrow_mut();
+                return core.open_answer_block(window, info, &source);
+            }
             ConversationAction::OpenLink(link) => return self.core.borrow_mut().follow_link(window, &link),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.
@@ -1353,6 +1359,11 @@ impl DesktopHost {
             ConversationAction::ExportJson => return self.core.borrow_mut().export_chat(window, RecordFormat::Json),
             ConversationAction::RemoveAttachment(index) => {
                 return self.core.borrow_mut().remove_attachment(window, index);
+            }
+            ConversationAction::ShowComment(id) => return self.show_comment(window, id),
+            ConversationAction::RemoveComment(id) => {
+                self.core.borrow_mut().remove_comment(window, id);
+                return Ok(());
             }
             ConversationAction::ToggleTiers => {
                 let mut core = self.core.borrow_mut();
@@ -1392,8 +1403,8 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 let mut own = core.own::<ConversationScope>();
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
-                if !part.turned_cards.remove(&card) {
-                    part.turned_cards.insert(card);
+                if !part.opened_cards.remove(&card) {
+                    part.opened_cards.insert(card);
                 }
                 core.windows.redraw(window);
                 return Ok(());
@@ -1409,7 +1420,9 @@ impl DesktopHost {
         let is_running =
             |session| core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running);
         let stops = key.session.as_ref().is_some_and(is_running);
-        let Some(control) = core.conversation.session.edit_message(&key, message) else { return Ok(()) };
+        let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
+        let address = |path: &str| conversation_binding::address_in(&folder, path);
+        let Some(control) = core.conversation.session.edit_message(&key, message, address) else { return Ok(()) };
         // What a command would still say has no place after a message that is taken back. Where it cannot be stopped
         // the edit is refused for the same reason.
         core.stop_call(window).ok();

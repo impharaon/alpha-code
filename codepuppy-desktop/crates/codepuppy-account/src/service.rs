@@ -13,26 +13,28 @@
 //! committed one is told the renewal already happened. [`AccountService::renew`] runs the whole
 //! exchange for a caller that can wait: it asks the issuer or waits for the one who does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, UtcTimestamp};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 
 use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialGeneration, CredentialRevision,
-    CredentialTable, EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope, TokenPurpose,
+    CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource, PkceChallengeState,
+    PlatformPurposeScope, ServiceAt, TokenPurpose,
 };
 use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
     ProcessEndpointOverrides, RouteSelection,
 };
 use crate::gateway::{AccountGateway, GatewayError, WalletSession};
+use crate::renewal::RenewalPlan;
 use crate::{AuthState, Command, CredentialRecord, CredentialSlot, DomainError, Persisted, Ports, Snapshot};
 
 /// Longest wait for a renewal another caller runs. Its request has a shorter deadline.
@@ -63,10 +65,21 @@ pub struct StoredAuth {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RestoredAccount {
     pub auth: Option<StoredAuth>,
+    /// A stored sign-in of an epoch before this one is over ([`crate::Ports::note_sign_in_over`]).
+    pub over_before: Option<AccountEpoch>,
     pub pending_sign_in: Option<PkceChallengeState>,
     pub byok: ByokKeyTable,
     pub env_secrets: AllowedEnvSecrets,
     pub discovery: Option<DiscoveredEndpoints>,
+}
+
+/// A stored sign-in that is over and could not be removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInLeft {
+    /// It is noted: no later start takes it up.
+    Noted,
+    /// Nor could that be written, so the next start may.
+    Unnoted,
 }
 
 /// The browser callback of a pending sign-in.
@@ -114,8 +127,10 @@ pub struct PlatformModels {
 pub struct ModelAccess {
     /// `None` while the account holds no valid credential for models.
     pub platform: Option<PlatformModels>,
-    /// The user's own key of each provider that has one.
+    /// The user's own key of each provider the application knows that has one.
     pub provider_keys: Vec<(ProviderId, Redacted<String>)>,
+    /// The key of each service the user added, with the address it is for.
+    pub service_keys: Vec<(ServiceAt, Redacted<String>)>,
 }
 
 /// Identifier of one open renewal.
@@ -189,6 +204,8 @@ struct State {
     auth: AuthState,
     edition: Option<Edition>,
     credentials: CredentialTable,
+    /// What is still stored of a sign-in that is over.
+    left: Option<SignInLeft>,
     generation: CredentialGeneration,
     revision: CredentialRevision,
     discovery: Option<DiscoveredEndpoints>,
@@ -198,12 +215,16 @@ struct State {
     /// cleared them itself. Until then an empty table says nothing about the stored one.
     byok_known: bool,
     env_secrets: AllowedEnvSecrets,
+    /// Under which names of the environment the key of a provider may stand.
+    environment_keys: Vec<EnvironmentKey>,
     status: Option<AccountStatusV1>,
     renewals: BTreeMap<(AccountEpoch, TokenPurpose), RenewalSlot>,
     /// Tickets displaced from their slot by a failure on a newer generation, with their epoch.
     /// Their adapter call is still in flight; settling one only ever reports `Superseded`.
     retired: BTreeMap<RenewalTicketId, AccountEpoch>,
     next_ticket: u64,
+    /// When the credentials are renewed although nobody was refused.
+    plan: RenewalPlan,
 }
 
 impl State {
@@ -217,17 +238,56 @@ impl State {
         self.status = None;
         self.renewals.clear();
         self.retired.clear();
+        self.plan = RenewalPlan::default();
+    }
+
+    /// Holds the credentials of `table`, issued at `now`.
+    fn hold(&mut self, table: CredentialTable, now: UtcTimestamp) {
+        self.plan.issued(now, table.platform_ends_at());
+        self.credentials = table;
+        self.generation = self.generation.next();
     }
 
     /// Takes over the provider keys read from storage. They may have been read before an edit or a clear of
     /// this run, which then stands, also when it left no key.
     fn take_stored_keys(&mut self, stored: ByokKeyTable) {
         // Finding none decides nothing: a staged start restores nothing first and reads the files later.
-        if !self.byok_known && !stored.configured_providers().is_empty() {
+        if !self.byok_known && stored != ByokKeyTable::default() {
             self.byok = stored;
             self.byok_known = true;
             self.revision = self.revision.next();
         }
+    }
+
+    /// Makes `secrets` those of the environment file. One no provider is called with changes nothing for models.
+    fn take_env_secrets(&mut self, secrets: AllowedEnvSecrets) {
+        let before = std::mem::replace(&mut self.env_secrets, secrets);
+        let mut names = self.environment_keys.iter().map(|named| &named.name);
+        if names.any(|name| before.value(name) != self.env_secrets.value(name)) {
+            self.revision = self.revision.next();
+        }
+    }
+
+    /// The key of every provider that has one. A saved one goes before one of the environment.
+    fn provider_keys(&self) -> BTreeMap<ProviderId, (KeySource, &Redacted<String>)> {
+        let of_environment = self.environment_keys.iter().filter_map(|named| {
+            let key = named.exported.as_ref().or_else(|| self.env_secrets.value(&named.name))?;
+            let is_there = !key.expose_secret().trim().is_empty();
+            is_there.then(|| (named.provider.clone(), (KeySource::Environment, key)))
+        });
+        let mut keys: BTreeMap<_, _> = of_environment.collect();
+        let saved = self.byok.configured_providers().into_iter();
+        keys.extend(saved.filter_map(|provider| {
+            let key = self.byok.key(&provider)?;
+            Some((provider, (KeySource::Saved, key)))
+        }));
+        keys
+    }
+
+    /// Whom the user has a key of: of the providers the application knows, and of the services they added.
+    fn keyed(&self) -> Vec<ProviderId> {
+        let services = self.byok.services().map(|(service, _)| service.provider.clone());
+        self.provider_keys().into_keys().chain(services).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
     fn snapshot(&self, other_edition: Edition) -> Snapshot {
@@ -245,7 +305,7 @@ impl State {
             edition: self.edition,
             credential_generation: self.generation,
             configured_purposes: self.credentials.purposes(),
-            byok_providers: self.byok.configured_providers(),
+            byok_providers: self.keyed(),
             env_variable_names: self.env_secrets.names(),
             summary: self
                 .identity
@@ -323,6 +383,7 @@ impl AccountService {
                 auth: AuthState::SignedOut,
                 edition: None,
                 credentials: CredentialTable::default(),
+                left: None,
                 generation: CredentialGeneration::default(),
                 revision: CredentialRevision::default(),
                 discovery: None,
@@ -330,10 +391,12 @@ impl AccountService {
                 byok: ByokKeyTable::default(),
                 byok_known: false,
                 env_secrets: AllowedEnvSecrets::default(),
+                environment_keys: Vec::new(),
                 status: None,
                 renewals: BTreeMap::new(),
                 retired: BTreeMap::new(),
                 next_ticket: 0,
+                plan: RenewalPlan::default(),
             }),
             settled: Condvar::new(),
         }
@@ -372,30 +435,45 @@ impl AccountService {
         self.stored_keys.set(reader).ok();
     }
 
+    /// Says under which names of the environment the keys of providers may stand.
+    pub fn look_for_keys_in(&self, environment: Vec<EnvironmentKey>) {
+        self.state().environment_keys = environment;
+    }
+
     /// Restores what a previous run stored, once at a cold start. Only state this process has not
     /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
     /// A restored identity continues under the newer of its stored epoch and the current one.
     pub fn restore_signed_in(&self, restored: RestoredAccount) -> Snapshot {
-        let RestoredAccount { auth, pending_sign_in, byok, env_secrets, discovery } = restored;
+        let RestoredAccount { auth, over_before, pending_sign_in, byok, env_secrets, discovery } = restored;
         let mut state = self.state();
-        if let Some(stored) = auth
-            && state.identity.is_none()
-            && state.auth == AuthState::SignedOut
-        {
-            state.epoch = state.epoch.max(stored.epoch);
-            state.identity = Some(stored.identity);
-            state.edition = stored.edition;
-            state.credentials = stored.table;
-            state.generation = state.generation.next();
-            state.revision = state.revision.next();
-            state.auth = AuthState::SignedIn;
+        if state.identity.is_none() && state.auth == AuthState::SignedOut {
+            if let Some(over) = over_before {
+                // Whoever signs in from here on is none the note is about, should it stay.
+                state.epoch = state.epoch.max(over);
+            }
+            match auth {
+                // The user signed out of it, and it could not be removed then.
+                Some(stored) if over_before.is_some_and(|over| stored.epoch < over) => {
+                    state.left = Some(SignInLeft::Noted);
+                }
+                Some(stored) => {
+                    state.epoch = state.epoch.max(stored.epoch);
+                    state.identity = Some(stored.identity);
+                    state.edition = stored.edition;
+                    state.credentials = stored.table;
+                    state.generation = state.generation.next();
+                    state.revision = state.revision.next();
+                    state.auth = AuthState::SignedIn;
+                }
+                None => {}
+            }
         }
         if state.pkce.is_none() {
             state.pkce = pending_sign_in;
         }
         state.take_stored_keys(byok);
         if state.env_secrets.names().is_empty() {
-            state.env_secrets = env_secrets;
+            state.take_env_secrets(env_secrets);
         }
         if state.discovery.is_none() {
             state.discovery = discovery;
@@ -452,7 +530,8 @@ impl AccountService {
         state.env_secrets = AllowedEnvSecrets::default();
         let mut persisted = Ok(());
         for slot in CredentialSlot::ALL {
-            let cleared = self.ports.clear(slot);
+            let cleared =
+                if slot == CredentialSlot::Auth { self.end_stored(&mut state) } else { self.ports.clear(slot) };
             if persisted.is_ok() {
                 persisted = cleared;
             }
@@ -500,10 +579,9 @@ impl AccountService {
         state.identity = Some(grant.identity);
         state.auth = AuthState::SignedIn;
         state.edition = grant.edition;
-        state.credentials = table;
-        state.generation = state.generation.next();
+        state.hold(table, self.clock.now_utc());
         self.accept_discovery(&mut state, grant.discovery);
-        let persisted = self.store_auth(&state);
+        let persisted = self.store_auth(&mut state);
         Ok(self.applied(&state, persisted))
     }
 
@@ -516,17 +594,47 @@ impl AccountService {
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
-        let persisted = self.ports.clear(CredentialSlot::Auth);
+        let persisted = self.end_stored(&mut state);
         self.applied(&state, persisted)
     }
 
-    fn store_auth(&self, state: &State) -> Persisted {
-        self.ports.store(CredentialRecord::Auth {
+    /// Removes the stored sign-in, whose epoch has ended: who signed out stays signed out in every later run. One
+    /// that cannot be removed is noted to be over and stays due for [`Self::remove_what_is_left`].
+    fn end_stored(&self, state: &mut State) -> Persisted {
+        let removed = self.ports.clear(CredentialSlot::Auth);
+        state.left = removed.is_err().then(|| match self.ports.note_sign_in_over(state.epoch) {
+            Ok(()) => SignInLeft::Noted,
+            Err(_) => SignInLeft::Unnoted,
+        });
+        removed
+    }
+
+    /// What is still stored of a sign-in that is over.
+    pub fn sign_in_left(&self) -> Option<SignInLeft> {
+        self.state().left
+    }
+
+    /// Tries once more to remove what is still stored of a sign-in that is over. Returns what is left then.
+    pub fn remove_what_is_left(&self) -> Option<SignInLeft> {
+        let mut state = self.state();
+        if state.left.is_some() {
+            self.end_stored(&mut state).ok();
+        }
+        state.left
+    }
+
+    fn store_auth(&self, state: &mut State) -> Persisted {
+        let stored = self.ports.store(CredentialRecord::Auth {
             epoch: state.epoch,
             identity: state.identity.as_ref(),
             edition: state.edition,
             table: &state.credentials,
-        })
+        });
+        if stored.is_ok() {
+            // It took the place of whatever was stored.
+            state.left = None;
+        }
+        stored
     }
 
     /// The credential for exactly `purpose`, refused when absent or expired.
@@ -577,6 +685,7 @@ impl AccountService {
         state.next_ticket = state.next_ticket.saturating_add(1);
         let ticket_id = RenewalTicketId(state.next_ticket);
         state.renewals.insert((epoch, purpose), RenewalSlot { ticket: ticket_id, target_generation: current });
+        state.plan.asked(self.clock.now_utc());
         Ok(RenewalAction::Initiate { ticket_id, refresh_token })
     }
 
@@ -615,24 +724,24 @@ impl AccountService {
         }
         match outcome {
             RenewalOutcome::Renewed { credentials, discovery } => {
-                let table = CredentialTable::from_issued(credentials)?;
-                state.credentials = table;
-                state.generation = state.generation.next();
+                let table = CredentialTable::from_issued(credentials).inspect_err(|_| state.plan.was_useless())?;
+                state.hold(table, self.clock.now_utc());
                 state.revision = state.revision.next();
                 self.accept_discovery(&mut state, discovery);
-                let persisted = self.store_auth(&state);
+                let persisted = self.store_auth(&mut state);
                 Ok(RenewalSettlement::Committed { generation: state.generation, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {
                 state.next_epoch();
                 state.auth = AuthState::ReauthRequired;
-                let persisted = self.ports.clear(CredentialSlot::Auth);
+                let persisted = self.end_stored(&mut state);
                 Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })
             }
-            RenewalOutcome::Failed(
-                MutationFailure::Definite { error: RefreshFailure::UnusableResponse }
-                | MutationFailure::Ambiguous { .. },
-            ) => Ok(RenewalSettlement::Retained),
+            RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::UnusableResponse }) => {
+                state.plan.was_useless();
+                Ok(RenewalSettlement::Retained)
+            }
+            RenewalOutcome::Failed(MutationFailure::Ambiguous { .. }) => Ok(RenewalSettlement::Retained),
         }
     }
 
@@ -662,6 +771,17 @@ impl AccountService {
             RenewalSettlement::Retained => Err(DomainError::RenewalFailed),
             RenewalSettlement::ReauthRequired { .. } => Err(DomainError::ReauthRequired),
         }
+    }
+
+    /// What [`Self::renew`] is asked with as soon as the credentials that are held are to be renewed ahead of
+    /// their end; `None` until then, and while somebody renews them already.
+    pub fn renewal_due(&self) -> Option<(AccountEpoch, CredentialGeneration)> {
+        let now = self.clock.now_utc();
+        let state = self.state();
+        let ends_at = state.credentials.platform_ends_at()?;
+        let can_renew = state.auth == AuthState::SignedIn && state.credentials.refresh_token().is_some();
+        let is_due = can_renew && state.renewals.is_empty() && state.plan.is_due(now, ends_at);
+        is_due.then_some((state.epoch, state.generation))
     }
 
     /// Waits until the renewal `ticket` of `epoch` ended.
@@ -721,6 +841,15 @@ impl AccountService {
                 keys.remove(&provider);
                 Ok(())
             }),
+            Command::SetServiceKey { service, api_key } => self.edit_byok(|keys| keys.set_service(service, api_key)),
+            Command::UndoServiceKey { service, stored, before } => self.edit_byok(|keys| {
+                keys.undo_service(service, &stored, before);
+                Ok(())
+            }),
+            Command::KeepServiceKeys(kept) => self.edit_byok(|keys| {
+                keys.keep_services(&kept);
+                Ok(())
+            }),
             Command::SetEnvSecret { name, value } => self.edit_env(|secrets| secrets.set(name, value)),
             Command::RemoveEnvSecret { name } => self.edit_env(|secrets| {
                 secrets.remove(&name);
@@ -763,19 +892,34 @@ impl AccountService {
         let mut next = state.env_secrets.clone();
         edit(&mut next);
         self.ports.store(CredentialRecord::EnvAllowlist(&next)).map_err(DomainError::CredentialStore)?;
-        state.env_secrets = next;
+        state.take_env_secrets(next);
         Ok(self.applied(&state, Ok(())))
     }
 
     /// Which providers have a key now, for whoever shows or judges that without the keys.
     pub fn byok_status(&self) -> ByokKeyStatus {
         let state = self.state();
-        ByokKeyStatus { revision: state.revision, configured: state.byok.configured_providers().into_iter().collect() }
+        let keys = state.provider_keys().into_iter();
+        let marks: BTreeMap<_, _> =
+            keys.map(|(provider, (source, key))| (provider, KeyMark::of(source, key))).collect();
+        let services =
+            state.byok.services().map(|(service, key)| (service.clone(), KeyMark::of(KeySource::Saved, key)));
+        ByokKeyStatus {
+            revision: state.revision,
+            configured: marks.keys().cloned().collect(),
+            marks,
+            services: services.collect(),
+        }
     }
 
     /// The configured key of a BYOK provider, for the adapter that sends it.
     pub fn byok_key(&self, provider: &ProviderId) -> Option<Redacted<String>> {
-        self.state().byok.key(provider).cloned()
+        self.state().provider_keys().get(provider).map(|(_, key)| (*key).clone())
+    }
+
+    /// The key that was given for `service` at its address, for the adapter that sends it there.
+    pub fn service_key(&self, service: &ServiceAt) -> Option<Redacted<String>> {
+        self.state().byok.service_key(service).cloned()
     }
 
     /// The value of an allowlisted environment secret, for the adapter that injects it.
@@ -829,8 +973,11 @@ impl AccountService {
             base_url: route.model_route().base_url,
             credential: token.access_token.clone(),
         });
-        let keyed = state.byok.configured_providers().into_iter();
-        let provider_keys = keyed.filter_map(|provider| state.byok.key(&provider).cloned().map(|key| (provider, key)));
-        Ok(ModelAccess { platform, provider_keys: provider_keys.collect() })
+        let keyed = state.provider_keys().into_iter();
+        Ok(ModelAccess {
+            platform,
+            provider_keys: keyed.map(|(provider, (_, key))| (provider, key.clone())).collect(),
+            service_keys: state.byok.services().map(|(service, key)| (service.clone(), key.clone())).collect(),
+        })
     }
 }

@@ -192,6 +192,10 @@ fn a_tab_is_closed_by_its_own_button_which_tab_passes_by() {
     assert_eq!(read(&rt, &close).label(), Some("关闭 build.rs"));
     press_at(&mut rt, &close);
     assert_eq!(sent(&mut rt), [GO], "the tab under the button is not chosen");
+    // The line of the chosen one goes on under its button.
+    let line = rt.elements().into_iter().find(|info| info.fill == Palette::LIGHT.primary.color()).expect("a line");
+    let button = element(&rt, &close_key(LIST, 1)).rect;
+    assert_eq!(line.rect[0] + line.rect[2], button[0] + button[2]);
 }
 
 #[test]

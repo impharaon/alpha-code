@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::support::{dir, target};
 
 const DATA: &str = "/Users/a/Library/Application Support/U";
-const CREDENTIALS: [&str; 3] = ["credentials", "runtimes/connector-runtime", "Crashpad"];
+const CREDENTIALS: [&str; 3] = ["credentials", "Crashpad", "Partitions"];
 
 fn listed() -> ProtectedRoots {
     let configuration = ["state/engine/engine-global", "opencode/data/opencode/codepuppy-tool-policy"];
@@ -198,6 +198,24 @@ fn a_place_that_leads_to_the_home_or_to_something_protected_is_not_free() {
         (folder("/Users/a/.config"), true),
     ] {
         assert_eq!(protected.may_be_free(&place, "/Users/a"), free, "{place:?}");
+    }
+}
+
+/// Limits of `child-process-write-fence`: the home and the data of Code Puppy are no projects as a whole.
+#[test]
+fn a_folder_of_the_user_is_a_project_and_their_home_or_the_data_root_is_none() {
+    let protected = listed();
+    for (folder, project) in [
+        ("/Users/a/work/shop", true),
+        ("/Volumes/disk", true),
+        ("/Users/a", false),
+        ("/Users", false),
+        ("/", false),
+        (DATA, false),
+        ("/Users/a/Library", false),
+        ("/Users/a/.config/opencode/plugins", false),
+    ] {
+        assert_eq!(protected.may_be_project(folder, "/Users/a"), project, "{folder}");
     }
 }
 

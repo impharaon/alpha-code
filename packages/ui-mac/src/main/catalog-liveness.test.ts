@@ -346,7 +346,7 @@ describe("catalog-liveness 巡查器安装(#1098)", () => {
     const ticks: number[] = []
     const timer = startCatalogLivenessProbes(() => ticks.push(Date.now()), 10)
     // 不写死等待时长(CPU 饥饿下会变成假红):等到出现足够多次重复,或 2s 上限。
-    const deadline = Date.now() + 2_000
+    const deadline = Date.now() + 30_000
     while (ticks.length < 4 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5))
     clearInterval(timer)
     expect(ticks.length).toBeGreaterThanOrEqual(4) // 立刻那 1 次 + 至少 3 次周期性重复

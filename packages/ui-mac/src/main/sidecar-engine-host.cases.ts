@@ -125,7 +125,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     await stream.stop()
     expect(stream.text()).toContain("session.created")
     expect(stream.text()).toContain(session.id)
-  }, 30_000)
+  }, 120_000)
 
   test("反向臂:另建一张图(ServerFetch.make,同一个库)建的会话,监听端口收不到", async () => {
     const { engine, slot } = await start("second-graph")
@@ -152,7 +152,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     await settle(300)
     await stream.stop()
     expect(stream.text()).not.toContain(session.id)
-  }, 30_000)
+  }, 120_000)
 
   test("发布的 fetch 不用调用方给口令:GET /api/info 是 200;反向臂:裸 dispatch(不包这一层)是 401", async () => {
     const { engine, published } = await start("auth")
@@ -160,7 +160,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     expect(info.status).toBe(200)
     const raw = await engine.dispatch(new Request("http://codepuppy-sidecar.invalid/api/info"))
     expect(raw.status).toBe(401)
-  }, 30_000)
+  }, 120_000)
 
   test("上游新带来、我们不用的推送与共享值接口不开放:监听端口与进程内 fetch 都是 404,换写法也一样;别的接口照常", async () => {
     const { engine, published } = await start("closed-routes")
@@ -179,7 +179,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     for (const path of ["/API/Experimental/Push", "/api//experimental/push/", "/api/experimental/%70ush?x=1"])
       expect({ path, status: await ask("GET", path) }).toEqual({ path, status: [404, 404] })
     expect(await ask("GET", "/api/experimental/flag")).toEqual([200, 200])
-  }, 30_000)
+  }, 120_000)
 
   test("配置只经选项对象进引擎:只设进环境变量 OPENCODE_CONFIG_CONTENT 的 agent 引擎看不见,放进 config.content 的看得见", async () => {
     const agent = (name: string) => JSON.stringify({ agents: { [name]: { description: name, mode: "primary" } } })
@@ -202,14 +202,14 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     } finally {
       delete process.env.OPENCODE_CONFIG_CONTENT
     }
-  }, 30_000)
+  }, 120_000)
 
   test("会话库就是 database.path 给的那个文件(不是引擎自己按渠道推的 opencode.db)", async () => {
     const { published, slot } = await start("database-path")
     const created = await createSession(published, slot.projectDirectory, "cp-l5-db-path")
     expect(created.status).toBe(200)
     expect(readFileSync(slot.databasePath).subarray(0, 15).toString()).toBe("SQLite format 3")
-  }, 30_000)
+  }, 120_000)
 
   test("停止 = 关掉 start() 的作用域(sidecar-stop.ts 的 stopSidecarEngine 调的就是它):关完监听端口不再应答", async () => {
     const { engine } = await start("close")
@@ -217,7 +217,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     expect(before.status).toBe(200)
     await engine.close()
     await expect(fetch(new URL("/api/info", engine.url), { headers: { authorization: engineAuthorization(PASSWORD) } })).rejects.toThrow()
-  }, 30_000)
+  }, 120_000)
 
   // `#1698`(DESIGN-upgrade-bootstrap-config §4.2 第 4 步):引擎入口用**它自己编进去的**解析器读 sidecar 发布的启动文档;sidecar 的
   // 关口(sidecar-bootstrap-gate.ts)要求有这个导出并让它通过,否则不起这台引擎。

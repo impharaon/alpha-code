@@ -7,8 +7,9 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission};
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
+use crate::composer::{CallKind, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
-use crate::service::{PromptReceipt, SessionService};
+use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
 use crate::{AttachmentRef, Command, DraftKey, ReconcileOutcome, UnsentTexts};
 
 fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -160,6 +161,47 @@ fn what_becomes_of_a_message_ends_no_newer_text() {
     assert_eq!(kept(&sessions).of(None), Some("another idea"));
 }
 
+/// The same words typed again where they were sent from, before they left as well as while they were on their way,
+/// are another text: it stays in the draft and on the disk, and is a message of its own.
+#[test]
+fn the_same_words_typed_again_outlive_the_message_that_had_them() {
+    let ids = SequentialIdMint::default();
+    let prepare = |sessions: &SessionService, chat: &DraftKey| {
+        sessions.prepare_prompt_submission(chat, dir(), PromptOrigin::Composer, &ids).unwrap()
+    };
+    let type_again = |sessions: &mut SessionService, chat: &DraftKey| {
+        write(sessions, chat, "");
+        write(sessions, chat, "go on");
+    };
+    for (slot, before_it_is_sent) in [(Some("ses_1"), true), (Some("ses_1"), false), (None, true), (None, false)] {
+        let mut sessions = run_with(UnsentTexts::default());
+        let chat = key(1, slot);
+        write(&mut sessions, &chat, "go on");
+        let sent = prepare(&sessions, &chat);
+        let submission = sent.submission().clone();
+        if before_it_is_sent {
+            type_again(&mut sessions, &chat);
+        }
+        sessions.begin_prompt_submission(sent);
+        if !before_it_is_sent {
+            type_again(&mut sessions, &chat);
+        }
+        assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("go on"), "a restart now would lose it");
+        let outcome = sessions.settle_prompt_submission(&submission.message_id, PromptAdmission::Admitted.into());
+        assert!(matches!(outcome, Ok(SubmitOutcome::Admitted { draft_cleared: false, .. })), "{outcome:?}");
+
+        let chat = DraftKey { session: submission.session_id.clone(), ..chat };
+        assert_eq!(sessions.snapshot().drafts[&chat].text, "go on");
+        assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("go on"));
+        let next = prepare(&sessions, &chat);
+        let message = next.submission().message_id.clone();
+        assert_ne!(message, submission.message_id);
+        sessions.begin_prompt_submission(next);
+        sessions.settle_prompt_submission(&message, PromptAdmission::Admitted.into()).unwrap();
+        assert_eq!((sessions.snapshot().drafts.get(&chat), &kept(&sessions)), (None, &UnsentTexts::default()));
+    }
+}
+
 /// A text a window was given is the one that was typed: sent from there it does not come back.
 #[test]
 fn a_text_that_was_given_to_another_window_ends_as_it_is_sent_there() {
@@ -246,6 +288,21 @@ fn a_new_chat_takes_what_is_written_in_it_to_another_folder() {
     assert_eq!(texts(&sessions), ["another", "tidy up"]);
 }
 
+/// A new chat whose text was taken out again has nothing of its own, whatever that text mentioned.
+#[test]
+fn a_new_chat_moves_to_where_a_text_was_taken_out_again() {
+    let mut sessions = SessionService::new();
+    let (from, to) = (key(1, None), DraftKey { workspace: WorkspaceId::new("ws_other").unwrap(), ..key(1, None) });
+    let of = Mentioned::Subagent { name: String::from("general") };
+    let mention = Some(Mention { written: String::from("@general"), of });
+    let picked = Picked { text: String::from("@general "), mention, then: Then::Type };
+    sessions.apply(Command::PickOffer { key: to.clone(), picked }).unwrap();
+    write(&mut sessions, &to, "");
+    write(&mut sessions, &from, "tidy up");
+    sessions.apply(Command::NewChatMoved { from, to: to.clone() }).unwrap();
+    assert_eq!(sessions.snapshot().drafts[&to].text, "tidy up");
+}
+
 /// A file that comes or goes is no word typed: what another window typed in the chat stays its text.
 #[test]
 fn a_file_changes_no_kept_text() {
@@ -256,14 +313,49 @@ fn a_file_changes_no_kept_text() {
     assert_eq!(kept(&sessions).of(Some(&session("ses_1"))), Some("one"));
 }
 
+/// What a text mentions is of the text: whoever finds it again sends it along.
+#[test]
+fn a_text_that_is_there_again_still_mentions_what_was_picked_for_it() {
+    let mut before = run_with(UnsentTexts::default());
+    let chat = key(1, Some("ses_1"));
+    let file = |name: &str| Mention {
+        written: format!("@{name}"),
+        of: Mentioned::File { url: format!("file:///work/{name}"), name: name.to_owned() },
+    };
+    for (text, name) in [("see @a.md ", "a.md"), ("see @a.md and @b.md ", "b.md")] {
+        let picked = Picked { text: text.to_owned(), mention: Some(file(name)), then: Then::Type };
+        before.apply(Command::PickOffer { key: chat.clone(), picked }).unwrap();
+    }
+    write(&mut before, &chat, "see @b.md ");
+    let mut sessions = run_with(kept(&before));
+    for window in [7, 8] {
+        let chat = key(window, Some("ses_1"));
+        assert_eq!(shown(&mut sessions, &chat), "see @b.md ");
+        assert_eq!(sessions.snapshot().drafts[&chat].mentions, [file("b.md")]);
+    }
+    // So does what it calls, of which there may be another one of the name.
+    let called = Mention { written: String::from("/review"), of: Mentioned::Called { kind: CallKind::Command } };
+    let picked = Picked { text: String::from("/review "), mention: Some(called.clone()), then: Then::Type };
+    before.apply(Command::PickOffer { key: chat.clone(), picked }).unwrap();
+    write(&mut before, &chat, "/review the plan");
+    let mut sessions = run_with(kept(&before));
+    assert_eq!(shown(&mut sessions, &chat), "/review the plan");
+    assert_eq!(sessions.snapshot().drafts[&chat].mentions, [called]);
+}
+
 #[test]
 fn a_document_that_cannot_be_read_keeps_nothing() {
-    for damaged in
-        [&b""[..], b"[]", b"{\"v\":1,\"newChat\":", b"{\"v\":2,\"newChat\":\"x\"}", b"{\"v\":1,\"newChat\":3}"]
-    {
+    for damaged in [
+        &b""[..],
+        b"[]",
+        b"{\"v\":2,\"newChat\":",
+        b"{\"v\":3,\"newChat\":{\"text\":\"x\"}}",
+        b"{\"v\":2,\"newChat\":3}",
+    ] {
         assert_eq!(UnsentTexts::decode(damaged), UnsentTexts::default());
     }
-    let read = UnsentTexts::decode(br#"{"v":1,"newChat":"x","chats":{"ses_1":"","ses_2":"y"}}"#);
+    let read =
+        UnsentTexts::decode(br#"{"v":2,"newChat":{"text":"x"},"chats":{"ses_1":{"text":""},"ses_2":{"text":"y"}}}"#);
     assert_eq!((read.of(None), read.of(Some(&session("ses_1")))), (Some("x"), None));
     assert_eq!(UnsentTexts::decode(&read.encode()), read);
 }

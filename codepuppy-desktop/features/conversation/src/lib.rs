@@ -10,6 +10,7 @@
 //! focus (#1478): the timeline, tabs and composer stay usable.
 #![forbid(unsafe_code)]
 
+mod comments;
 mod elicitation;
 
 use std::ops::Range;
@@ -18,10 +19,11 @@ use codepuppy_contracts::entities::{
     InboxItemId, MessageId, PartId, PreviewResourceRef, RiskClassification, SessionId,
 };
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::components::{Markdown, markdown_link};
+use codepuppy_contracts::session::{CommentId, PromptDelivery};
+use codepuppy_ui::components::{Markdown, markdown_block, markdown_link};
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
 
+pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
     ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
@@ -407,8 +409,6 @@ pub struct ViewProps {
     pub anchor: TimelineAnchor,
     /// The rows in view: those of [`viewport`].
     pub timeline: Vec<TimelineItemView>,
-    /// Whether reasoning is among the rows.
-    pub show_reasoning_summaries: bool,
     pub execution: ExecutionView,
     pub queued: Vec<QueuedPromptView>,
     /// Where the chat goes on from when that is not its end.
@@ -420,6 +420,8 @@ pub struct ViewProps {
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
     pub attachments: Vec<AttachmentChipView>,
+    /// What goes along about lines of the changes.
+    pub comments: Vec<CommentChipView>,
     /// The list over the composer; `None` while it is closed.
     pub offers: Option<OffersView>,
     /// `None` while it is not known.
@@ -453,7 +455,6 @@ impl ViewProps {
             total_rows: 0,
             anchor: TimelineAnchor::FollowTail,
             timeline: Vec::new(),
-            show_reasoning_summaries: false,
             execution: ExecutionView::Idle,
             queued: Vec::new(),
             checkpoint: None,
@@ -462,6 +463,7 @@ impl ViewProps {
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
+            comments: Vec::new(),
             offers: None,
             context: None,
             info: None,
@@ -480,7 +482,7 @@ impl ViewProps {
     /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
     fn can_send(&self) -> bool {
         let is_free = matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused);
-        (is_free || self.waits()) && !self.draft.trim().is_empty()
+        (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
     /// Whether there is a running answer to end, or a message that waits to take back.
@@ -595,6 +597,7 @@ pub enum FeatureAction {
     Stop,
     /// Check read-only whether the last send was accepted.
     ReconcileNow,
+    /// Send a queued follow-up at once, whatever the chat does now.
     SteerQueued(InboxItemId),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
@@ -603,6 +606,11 @@ pub enum FeatureAction {
     /// Leave the chat as it was before it was taken back.
     UndoEdit,
     OpenPreview(PreviewResourceRef),
+    /// Open a block of an answer by itself in the preview: its text, and the words after its fence.
+    OpenBlock {
+        info: String,
+        source: String,
+    },
     /// Open what a link of an answer names.
     OpenLink(String),
     AnswerApproval(ApprovalAnswer),
@@ -622,6 +630,9 @@ pub enum FeatureAction {
     ExportJson,
     /// Take the attachment at this index of [`ViewProps::attachments`] off the draft.
     RemoveAttachment(usize),
+    /// Go to the line this one of [`ViewProps::comments`] is about.
+    ShowComment(CommentId),
+    RemoveComment(CommentId),
     /// Open the tier selector, or close it again.
     ToggleTiers,
     /// Send the next messages of this chat in this tier.
@@ -657,6 +668,8 @@ struct SlotKeys {
     risk: &'static str,
     status: &'static str,
     body: &'static str,
+    /// The buttons that open a figure of the answer by itself.
+    figures: &'static str,
     detail: &'static str,
     actions: &'static str,
     /// The button that edits the message, and the command only it has.
@@ -672,6 +685,7 @@ macro_rules! slot_keys {
             risk: concat!("conversation/item-", $slot, ":risk"),
             status: concat!("conversation/item-", $slot, ":status"),
             body: concat!("conversation/item-", $slot, ":body"),
+            figures: concat!("conversation/item-", $slot, ":figures"),
             detail: concat!("conversation/item-", $slot, ":detail"),
             actions: concat!("conversation/item-", $slot, ":actions"),
             edit: concat!("conversation/item-", $slot, ":edit"),
@@ -757,7 +771,7 @@ fn row_node(keys: &'static SlotKeys, item: &TimelineItemView, moving: bool) -> N
     let text = |content: &str| Node::Text { key: keys.body, text: content.to_owned() };
     let children = match item {
         TimelineItemView::AssistantText { text: content, is_streaming } => {
-            vec![Markdown::new(keys.body, content).streaming(*is_streaming).into()]
+            vec![Markdown::new(keys.body, content).streaming(*is_streaming).opens(keys.figures).into()]
         }
         TimelineItemView::UserText { text: content, .. } => vec![
             text(content),
@@ -1187,6 +1201,7 @@ pub fn view(props: &ViewProps) -> Node {
     }
     children.extend(attachments_node(props));
     children.extend(attached_files_node(props));
+    children.extend(comments::node(&props.comments));
     children.push(attach_node(props));
     children.extend(props.offers.as_ref().map(offers_node));
     children.push(Node::Textbox {
@@ -1265,12 +1280,11 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         },
         UiIntent::Choose { listbox, index } if listbox == QUEUE => {
             let queued = props.queued.get(index / QUEUE_BUTTONS.len())?;
-            if index % QUEUE_BUTTONS.len() == 0 {
-                (props.running() && queued.delivery == PromptDelivery::Queue)
-                    .then(|| FeatureAction::SteerQueued(queued.id.clone()))
+            Some(if index % QUEUE_BUTTONS.len() == 0 {
+                FeatureAction::SteerQueued(queued.id.clone())
             } else {
-                Some(FeatureAction::CancelQueued(queued.id.clone()))
-            }
+                FeatureAction::CancelQueued(queued.id.clone())
+            })
         }
         UiIntent::Choose { listbox, index } if OFFER_GROUPS.iter().any(|keys| keys.lines == listbox) => {
             let groups = &props.offers.as_ref()?.groups;
@@ -1282,6 +1296,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
             (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))
         }
+        UiIntent::Choose { listbox: COMMENTS, .. } => comments::intent_action(&props.comments, intent),
         UiIntent::Choose { listbox: TIERS, index } => {
             let tier = PermissionTier::ALL.get(index).copied();
             tier.filter(|_| props.choosing_tier).map(FeatureAction::SelectTier)
@@ -1291,6 +1306,12 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
+        UiIntent::Choose { listbox, index } if SLOTS.iter().any(|keys| keys.figures == listbox) => {
+            let TimelineItemView::AssistantText { text, .. } = mounted(props, |keys| keys.figures == listbox)? else {
+                return None;
+            };
+            markdown_block(text, index).map(|(info, source)| FeatureAction::OpenBlock { info, source })
+        }
         UiIntent::Choose { listbox, index } => {
             match mounted(props, |keys| [keys.body, keys.actions].contains(&listbox))? {
                 TimelineItemView::AssistantText { text, .. } => markdown_link(text, index).map(FeatureAction::OpenLink),

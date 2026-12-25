@@ -1,20 +1,23 @@
 //! Models use cases: drafts and sends from the models page, the picker, custom endpoints and the
 //! platform catalog.
 //!
-//! An endpoint the user saves goes to two places, one after the other: its document on the host lane,
-//! then its key into the account's key table on the account lane, behind the restore of the stored
-//! keys. The window's form stays open until both are stored, so nothing typed is lost before that. The key
-//! of a built-in provider takes the second way alone.
+//! An endpoint the user saves goes to two places, one after the other: its key into the account's key table on
+//! the account lane, behind the restore of the stored keys, then its document on the host lane. The table keeps a
+//! key for each address, so the document decides at one stroke which address an endpoint has and with it which key:
+//! until it is written, and whenever it cannot be, the pair before stays in force. The key of an address no endpoint
+//! has any more goes after that. The window's form stays open until both are stored, so nothing typed is lost before
+//! that. The key of a built-in provider takes the first way alone.
 //!
 //! Which providers have a key is the account domain's to say. The catalog facts of the host name them for
 //! the pages, so no frame asks the account while it seals one.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use codepuppy_account::{PlatformPurposeScope, TokenPurpose};
+use codepuppy_account::{ByokKeyStatus, PlatformPurposeScope, ServiceAt, TokenPurpose};
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::models::{EngineModelFacts, ProviderId, ReasoningVariantId};
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_models::custom_providers::CustomProviderError;
@@ -35,6 +38,12 @@ use super::workspace::store_app_state;
 use super::*;
 use crate::composition::PlatformWriteHardening;
 use crate::composition::engine::EngineDemand;
+use crate::windows::PresentedPage;
+
+mod providers;
+
+pub(crate) use self::providers::ServiceTest;
+use self::providers::{Lists, ProvidersWindow};
 
 /// Asks for the engine to learn which models it offers.
 pub(super) const DISCOVERY: EngineDemand = EngineDemand {
@@ -70,8 +79,16 @@ struct CustomEndpoints {
     list: CustomListState,
     /// The latest list queued for saving and not yet saved; the next edit builds on it.
     pending: Option<CustomProvidersV1>,
+    /// Those the user switched off, which the document does not say.
+    switched_off: BTreeSet<ProviderId>,
+    /// How many changes of that are on their way to the disk.
+    switching: usize,
     /// Counts accepted saves; only the latest one clears `pending`.
     seq: u64,
+    /// The endpoints that are being saved with a key, by the save of a form, with its window.
+    keyed_saves: BTreeMap<u64, (WindowId, ServiceAt)>,
+    /// The window for which an engine is started once the keys no endpoint has any more are gone.
+    registers: Option<WindowId>,
     /// Why the last save failed.
     error: Option<HostError>,
 }
@@ -90,7 +107,11 @@ pub(super) struct ModelsScope {
     start_catalog: CatalogFacts,
     published_preference: Option<Option<EngineModelRef>>,
     custom: CustomEndpoints,
-    /// Keeps the model used last for the next run.
+    /// When the lists of the platform are asked for.
+    lists: Lists,
+    /// What may be said of the keys; nothing until they were read.
+    keys: ByokKeyStatus,
+    /// Keeps the model used last, and which endpoints are switched off, for the next run.
     app_state: AppStateFileStore,
     /// What an engine said it registers for the account that is signed in was looked up, or could not be.
     is_registration_read: bool,
@@ -121,9 +142,17 @@ pub(crate) struct ModelsWindow {
     picker_query: String,
     /// The custom endpoint the window is adding or editing; `None` while its form is closed.
     form: Option<CustomProviderForm>,
+    /// What it does on the page of the providers.
+    providers: ProvidersWindow,
 }
 
 impl WindowPart for ModelsWindow {
+    /// The window stays on its page.
+    fn forget(&mut self) -> Self {
+        let kept = Self { providers: self.providers.emptied(), ..Self::default() };
+        std::mem::replace(self, kept)
+    }
+
     fn take_back(&mut self, left: Self, _: bool) {
         self.early_pick = self.early_pick.take().or(left.early_pick);
         self.form = self.form.take().or(left.form);
@@ -139,24 +168,50 @@ impl ModelsWindow {
     pub(crate) const fn form(&self) -> Option<&CustomProviderForm> {
         self.form.as_ref()
     }
+
+    /// Opens `form` in the place of what was typed, or closes it.
+    fn open_form(&mut self, form: Option<CustomProviderForm>) {
+        self.form = form;
+        self.providers.dialog_changed();
+    }
+
+    /// Changes what is typed into the open form.
+    fn change_form(&mut self, change: impl FnOnce(&mut CustomProviderForm)) {
+        if let Some(form) = self.form.as_mut() {
+            change(form);
+            self.providers.dialog_changed();
+        }
+    }
 }
 
 /// What the models do for others, and for their own receipts.
 pub(super) enum ModelsEffect {
     /// Asks the platform which models it offers the account.
     FetchCatalog,
-    /// The platform answered with this catalog.
-    CatalogFetched(Vec<u8>),
+    /// The platform answered with this catalog, or did not.
+    CatalogFetched(Result<Vec<u8>, CatalogFetchError>),
+    /// The list of the providers a user can bring a key of is wanted from now on.
+    WantProviders,
+    /// The platform answered with that list, or did not.
+    ProvidersFetched(Result<Vec<u8>, CatalogFetchError>),
+    /// The network gave no answer just before it would have been asked for its catalog.
+    Unreached,
     /// The models on disk are others than those an engine that runs now has read.
     Outdated,
     /// Save `seq` of the endpoint document ended.
     ListSaved { seq: u64, written: WrittenCustomList },
-    /// The save of a form ended for the endpoint document; its key follows.
-    FormWritten(Box<FormWritten>),
-    /// The save of a form is over.
-    FormEnded { save: FormSave, stored: Result<(), HostError> },
+    /// The key of a form was stored, or not; its endpoint follows.
+    FormKeyed { save: Box<FormSave>, stored: Result<(), HostError> },
+    /// The endpoint of a form was written, or not.
+    FormWritten { save: Box<FormSave>, seq: u64, written: WrittenCustomList },
+    /// An endpoint moved, went or did not get there: the keys none has any more go.
+    LooseKeys,
+    /// They are gone, or could not go.
+    LooseKeysGone,
     /// A change of the key of a built-in provider is over.
     KeyEdited { edit: KeyEdit, stored: Result<(), HostError> },
+    /// A switch was written down, or not: these are off by what is stored. Nobody may have heard.
+    SwitchStored(Option<BTreeSet<ProviderId>>),
     /// The endpoint document was read.
     Restored { custom: StoredCustomProviders },
     /// The endpoint document was read for the save of the form of `window`.
@@ -165,13 +220,6 @@ pub(super) enum ModelsEffect {
     RestoreLost,
     /// What an engine registered for this account was looked up, when the engine had said so `seen` times.
     RegistrationRead { found: Registered, seen: u64 },
-}
-
-/// How the endpoint of a form was written, with the key that was typed beside it.
-pub(super) struct FormWritten {
-    save: FormSave,
-    key: Option<Redacted<String>>,
-    written: WrittenCustomList,
 }
 
 /// The custom endpoint document as it was read.
@@ -183,12 +231,17 @@ type Registered = Result<EngineModelsSnapshot, CatalogError>;
 /// The endpoint list a save put on disk, or why it is not known to be there.
 type WrittenCustomList = Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>>;
 
-/// The save of what `window` typed into its form, as save `seq` of the endpoint document.
+/// Save `seq` of the form of `window`.
 #[derive(Clone)]
 pub(super) struct FormSave {
     window: WindowId,
     seq: u64,
-    provider: ProviderId,
+    /// What was typed when it was asked for.
+    form: CustomProviderForm,
+    /// The endpoint it makes.
+    service: ServiceAt,
+    /// The key that was stored for it, and the one that was there before.
+    key: Option<(Redacted<String>, Option<Redacted<String>>)>,
 }
 
 /// A change of the key of the built-in provider `provider`, asked for in `window`: the save `save` of its
@@ -200,11 +253,28 @@ pub(super) struct KeyEdit {
     save: Option<u64>,
 }
 
+/// The platform catalog an earlier run kept, as it was read back.
+struct StoredCatalog {
+    read: Result<RawReadOutcome, StorageFailure>,
+    written_at: Option<UtcTimestamp>,
+}
+
+impl StoredCatalog {
+    fn at(path: &Path) -> Self {
+        Self { read: codepuppy_storage::read_raw(path), written_at: codepuppy_storage::written_at(path) }
+    }
+}
+
 /// Reads `bytes` as the platform catalog, whether they were just fetched or kept by an earlier run.
 /// Only `ModelCatalogV4` is one.
 fn platform_catalog(bytes: &[u8]) -> Result<PlatformCatalogV4, HostError> {
     let decoded = std::str::from_utf8(bytes).ok().and_then(|text| decode_model_catalog_v4(text).ok());
     decoded.ok_or(HostError::Models(ModelsError::Catalog(CatalogError::Invalid)))
+}
+
+/// The endpoints the user switched off in an earlier run.
+fn switched_off(left: &AppStateFileStore) -> BTreeSet<ProviderId> {
+    left.read().map(|document| document.state().services_off).unwrap_or_default()
 }
 
 /// Nobody heard how a save ended: what is on the disk is read back.
@@ -216,7 +286,10 @@ fn unheard() -> WrittenCustomList {
 }
 
 /// The list `stored` holds, with the keys of `keyed`; `None` without a document. Else what is wrong with it.
-fn list_in(stored: &StoredCustomProviders, keyed: &[ProviderId]) -> Result<Option<CustomProvidersV1>, CustomListState> {
+fn list_in(
+    stored: &StoredCustomProviders,
+    keyed: &BTreeSet<ServiceAt>,
+) -> Result<Option<CustomProvidersV1>, CustomListState> {
     match stored {
         Ok(None) => Ok(None),
         Ok(Some(document)) => {
@@ -263,9 +336,15 @@ impl ModelsScope {
                 store: endpoints,
                 list: CustomListState::NotRead,
                 pending: None,
+                switched_off: BTreeSet::new(),
+                switching: 0,
                 seq: 0,
+                keyed_saves: BTreeMap::new(),
+                registers: None,
                 error: None,
             },
+            lists: Lists::default(),
+            keys: ByokKeyStatus::default(),
             app_state,
             is_registration_read: !is_staged,
             registration_of: (!is_staged).then_some(epoch),
@@ -329,11 +408,12 @@ impl ModelsScope {
 
     /// Takes the platform catalog an earlier run kept. Without one, or with one this build does not
     /// read, the next fetch brings it; the file is left as it is.
-    fn take_stored_catalog(&mut self, stored: Result<RawReadOutcome, StorageFailure>) {
-        if let Ok(RawReadOutcome::Bytes(bytes)) = stored
+    fn take_stored_catalog(&mut self, stored: StoredCatalog) {
+        if let Ok(RawReadOutcome::Bytes(bytes)) = stored.read
             && let Ok(platform) = platform_catalog(&bytes)
         {
             self.take_platform_catalog(platform);
+            self.lists.platform_at = stored.written_at;
         }
     }
 
@@ -376,6 +456,18 @@ impl ModelsScope {
         Err(HostError::Models(ModelsError::CustomProvider(refusal)))
     }
 
+    /// Shows the endpoints in `off` as switched off, and no other.
+    fn show_switches(&mut self, off: BTreeSet<ProviderId>) {
+        self.custom.pending = self.custom.pending.take().map(|list| list.switched(&off));
+        if let Some(list) = self.service.snapshot().custom_providers.clone() {
+            let shown = list.clone().switched(&off);
+            if shown != list {
+                self.service.apply(ModelsCommand::CustomProvidersChanged(shown)).ok();
+            }
+        }
+        self.custom.switched_off = off;
+    }
+
     /// Whether no engine ever said which models it offers.
     pub(super) fn is_unknown(&self) -> bool {
         matches!(self.service.snapshot().engine.facts, EngineModelFacts::NotReady)
@@ -403,14 +495,36 @@ impl Own<'_, ModelsScope> {
 impl HostCore {
     pub(super) fn models_effect(&mut self, effect: ModelsEffect) -> Result<(), HostError> {
         match effect {
-            ModelsEffect::FetchCatalog => self.fetch_platform_catalog(),
-            // One this build does not read changes nothing.
-            ModelsEffect::CatalogFetched(bytes) => drop(self.platform_catalog_arrived(&bytes)),
+            ModelsEffect::FetchCatalog => self.begin_platform_list(),
+            ModelsEffect::CatalogFetched(Ok(bytes)) => match self.platform_catalog_arrived(&bytes) {
+                Ok(()) => self.platform_list_came(true),
+                // One this build does not read leaves the one that is kept.
+                Err(HostError::Models(_)) => self.platform_list_came(false),
+                // Nobody had the time to keep it.
+                Err(_) => self.platform_list_missed(CatalogFetchError::Unavailable),
+            },
+            ModelsEffect::CatalogFetched(Err(error)) => self.platform_list_missed(error),
+            ModelsEffect::Unreached => self.platform_list_unreached(),
+            ModelsEffect::WantProviders => self.begin_provider_list(),
+            ModelsEffect::ProvidersFetched(found) => self.provider_list_came(found),
             ModelsEffect::Outdated => self.outdate_engine(),
             ModelsEffect::ListSaved { seq, written } => return self.custom_saved(seq, written),
-            ModelsEffect::FormWritten(done) => return self.custom_form_written(*done),
-            ModelsEffect::FormEnded { save, stored } => return self.custom_form_ended(&save, stored),
+            ModelsEffect::FormKeyed { save, stored } => return self.custom_form_keyed(*save, stored),
+            ModelsEffect::FormWritten { save, seq, written } => {
+                let stored = self.custom_saved(seq, written);
+                return self.custom_form_ended(&save, stored);
+            }
+            ModelsEffect::LooseKeys => self.forget_loose_keys(),
+            ModelsEffect::LooseKeysGone => self.register_when_due(),
             ModelsEffect::KeyEdited { edit, stored } => return self.provider_key_edited(&edit, stored),
+            ModelsEffect::SwitchStored(off) => {
+                let switching = &mut self.models.custom.switching;
+                *switching = switching.saturating_sub(1);
+                // Only the last one knows what became of all of them.
+                if let (0, Some(off)) = (*switching, off) {
+                    self.models.show_switches(off);
+                }
+            }
             ModelsEffect::Restored { custom } => self.endpoints_restored(custom),
             ModelsEffect::ReadToSave { window, custom } => {
                 self.endpoints_restored(custom);
@@ -454,19 +568,25 @@ impl HostCore {
         models.published_preference = None;
         models.custom.pending = None;
         models.custom.error = None;
+        models.custom.switched_off.clear();
+        models.custom.registers = None;
+        models.keys = ByokKeyStatus::default();
+        models.lists = Lists::default();
         let settings = self.settings.shared_snapshot();
         self.sync_preference(&settings);
         self.endpoints_restored(custom);
         // Missing engine facts are reported by the snapshot itself.
         self.registration_read(Some(engine));
+        self.keep_provider_list();
     }
 
     /// Reads the custom endpoint document on the host lane.
     pub(super) fn read_stored_endpoints(&mut self) -> Result<(), TaskSubmitError> {
-        let custom = self.models.custom.store.clone();
+        let (custom, left) = (self.models.custom.store.clone(), self.models.app_state.clone());
         let read = move || -> Settle<ModelsScope> {
-            let custom = custom.read_document();
-            Box::new(move |_, _, effects| {
+            let (custom, off) = (custom.read_document(), switched_off(&left));
+            Box::new(move |own, _, effects| {
+                own.custom.switched_off = off;
                 effects.look_again(ModelsEffect::Restored { custom });
                 None
             })
@@ -539,8 +659,8 @@ impl HostCore {
 
     /// `window` typed `text` in the field `field` of its form.
     pub(super) fn type_in_form(&mut self, window: WindowId, field: CustomProviderField, text: String) {
-        if let Some(form) = self.own::<ModelsScope>().form(window) {
-            form.set_text(field, text);
+        if let Some(part) = self.own::<ModelsScope>().window(window) {
+            part.change_form(|form| form.set_text(field, text));
         }
     }
 
@@ -549,7 +669,7 @@ impl HostCore {
     fn fetch_platform_catalog(&mut self) {
         let (Some(feed), Some((service, gateway))) = (self.models.catalog_feed.clone(), self.account.connection())
         else {
-            return;
+            return self.end_platform_list();
         };
         let (epoch, held) = (self.account.epoch(), service.snapshot().credential_generation);
         let fetch = move || -> Settle<ModelsScope> {
@@ -563,14 +683,16 @@ impl HostCore {
             };
             Box::new(move |_, _, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(Some(held)));
-                if let Ok(bytes) = found {
-                    effects.raise(ModelsEffect::CatalogFetched(bytes));
-                }
+                effects.raise(ModelsEffect::CatalogFetched(found));
                 None
             })
         };
-        // The next status asks again.
-        self.submit(Job::on(LaneName::Cloud, fetch).within(&[Scope::Account])).ok();
+        let fetch = Job::on(LaneName::Cloud, fetch).within(&[Scope::Account]).if_lost(|_, _, effects| {
+            effects.raise(ModelsEffect::CatalogFetched(Err(CatalogFetchError::Unavailable)));
+        });
+        if self.submit(fetch).is_err() {
+            self.platform_list_missed(CatalogFetchError::Unavailable);
+        }
     }
 
     /// What the chat of `key` brings to the resolution of its model, with the default `settings` have.
@@ -651,7 +773,7 @@ impl HostCore {
     fn keep_last_used(&mut self, model: ModelKey) {
         let store = self.models.app_state.clone();
         let keep = Job::on(LaneName::Host, move || {
-            store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model)));
+            store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model))).ok();
             nothing::<ModelsScope>()
         });
         self.submit(keep).ok();
@@ -661,11 +783,15 @@ impl HostCore {
     /// models domain judges by it. Before the stored keys are read nobody knows. A host without an engine
     /// of its own has the ones its catalog facts name.
     pub(super) fn sync_provider_keys(&mut self) {
-        if !self.start.account_known() || self.server.engine().is_none() {
+        if !self.start.account_known() {
             return;
         }
         let Some(account) = self.account.service() else { return };
-        let configured = account.byok_status().configured;
+        self.models.keys = account.byok_status();
+        let configured = self.models.keys.configured.clone();
+        if self.server.engine().is_none() {
+            return;
+        }
         self.models.catalog.local_keyed_byok_providers = keyed_byok_providers(&configured, None);
         // It only replaces what was known.
         self.models.service.apply(ModelsCommand::ConfiguredByokChanged(configured)).ok();
@@ -696,7 +822,8 @@ impl HostCore {
         self.edit_provider_key(edit, codepuppy_account::Command::RemoveByokKey { provider })
     }
 
-    /// Hands `command`, the change `edit` makes to the key table, to the account lane.
+    /// Hands `command`, the change `edit` makes to the key table, to the account lane. It is one of the account that
+    /// was there as it was asked for, and comes to nothing once that has gone.
     fn edit_provider_key(&mut self, edit: KeyEdit, command: codepuppy_account::Command) -> Result<(), HostError> {
         let service = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         let (window, unheard) = (edit.window, edit.clone());
@@ -710,7 +837,7 @@ impl HostCore {
         let store = Job::on(LaneName::Account, store).asked_in(window).if_lost(move |_, _, effects| {
             effects.look_again(ModelsEffect::KeyEdited { edit: unheard, stored: Err(HostError::Interrupted) });
         });
-        Ok(self.submit(store)?)
+        Ok(self.submit(store.for_its_account())?)
     }
 
     /// The key table was changed, or not. From here on the pages, the checks before a send and the engine
@@ -718,6 +845,7 @@ impl HostCore {
     fn provider_key_edited(&mut self, edit: &KeyEdit, ended: Result<(), HostError>) -> Result<(), HostError> {
         if ended.is_ok() {
             self.outdate_engine();
+            self.forget_tests(&edit.provider);
         }
         self.publish_account();
         self.hand_over_keys();
@@ -755,10 +883,10 @@ impl HostCore {
 
     /// Keeps each custom endpoint's key flag in step with the BYOK key table.
     pub(super) fn sync_custom_credentials(&mut self) {
-        let keyed = self.keyed_providers();
+        let keyed = self.keyed_services();
         let Some(list) = self.models.service.snapshot().custom_providers.clone() else { return };
         for entry in list.entries() {
-            let has_credential = keyed.contains(&entry.provider_id);
+            let has_credential = keyed.contains(&models_binding::place_of(entry));
             if entry.has_credential != has_credential {
                 let edit = CustomProviderEdit::SetCredential { provider_id: entry.provider_id.clone(), has_credential };
                 // The endpoint exists, so changing its key flag cannot fail.
@@ -782,6 +910,7 @@ impl HostCore {
             let written = write();
             Box::new(move |_, _, effects| {
                 effects.look_again(ModelsEffect::ListSaved { seq, written });
+                effects.look_again(ModelsEffect::LooseKeys);
                 None
             })
         };
@@ -790,6 +919,7 @@ impl HostCore {
         let save = Job::on(LaneName::Host, save).asked_in(window).lost_untold();
         self.submit(save.if_lost(move |_, _, effects| {
             effects.look_again(ModelsEffect::ListSaved { seq, written: unheard() });
+            effects.look_again(ModelsEffect::LooseKeys);
         }))?;
         self.models.custom_queued(seq, next);
         Ok(())
@@ -804,7 +934,7 @@ impl HostCore {
         if let Some(part) = self.own::<ModelsScope>().window(window) {
             let open = part.form.as_ref().and_then(|form| form.editing.as_ref());
             if open != Some(provider) {
-                part.form = Some(models_binding::form_of(entry));
+                part.open_form(Some(models_binding::form_of(entry)));
             }
         }
         Ok(())
@@ -834,7 +964,7 @@ impl HostCore {
         let store = self.models.custom.store.clone();
         let repair = move || -> Settle<ModelsScope> {
             // Another window may have done it and saved an endpoint since.
-            let is_damaged = list_in(&store.read_document(), &[]) == Err(CustomListState::Damaged);
+            let is_damaged = list_in(&store.read_document(), &BTreeSet::new()) == Err(CustomListState::Damaged);
             let aside = if is_damaged { store.set_aside() } else { Ok(()) };
             let custom = store.read_document();
             Box::new(move |_, _, effects| {
@@ -846,118 +976,228 @@ impl HostCore {
         Ok(self.submit(Job::on(LaneName::Host, repair).asked_in(window))?)
     }
 
-    /// Writes the endpoint `window` typed, then its key when there is one. A field the models domain does not
-    /// admit is named and nothing is written.
+    /// Stores the key that goes with the endpoint `window` typed when there is one, then the endpoint. A field the
+    /// models domain does not admit is named and nothing is written.
     fn save_typed_endpoint(&mut self, window: WindowId) -> Result<(), HostError> {
-        let Some(form) = self.own::<ModelsScope>().form(window).cloned().filter(|form| form.saving.is_none()) else {
+        let Some(mut form) = self.own::<ModelsScope>().form(window).cloned().filter(|form| form.saving.is_none())
+        else {
             return Ok(());
         };
         let list = self.models.latest_custom_list()?;
-        let (provider, next) = match models_binding::list_with(&list, &form) {
-            Ok(accepted) => accepted,
+        let taken = self.models.custom.keyed_saves.values().map(|(_, service)| service.provider.clone()).collect();
+        let service = match models_binding::list_with(&list, &form, &taken) {
+            Ok((provider, next)) => match next.get(&provider) {
+                Some(entry) => models_binding::place_of(entry),
+                None => return Ok(()),
+            },
             Err(field) => return Err(self.own::<ModelsScope>().refuse_form(window, field)),
         };
+        // Every job counts, so no other save has this number.
+        let seq = self.kernel.submitted;
+        // From here on it is this endpoint: what is typed next changes it.
+        form.editing = Some(service.provider.clone());
+        if let Some(open) = self.own::<ModelsScope>().form(window) {
+            open.editing.clone_from(&form.editing);
+            open.saving = Some(seq);
+            open.problem = None;
+        }
+        let key = models_binding::typed_key(&form)
+            .or_else(|| self.stored_key(window, &form).filter(|(at, _)| *at != service)?.1);
+        let save = FormSave { window, seq, form, service, key: None };
+        let begun = match key {
+            Some(key) => self.store_form_key(save.clone(), key),
+            None => self.form_write(save.clone()).and_then(|(seq, next, write)| {
+                self.submit(write)?;
+                self.models.custom_queued(seq, next);
+                Ok(())
+            }),
+        };
+        begun.or_else(|error| self.custom_form_ended(&save, Err(error)))
+    }
+
+    /// The key the `form` of `window` stands for without one, and the address it is stored for. It goes along to
+    /// an address that was typed, but not once another window gives the endpoint another key.
+    fn stored_key(&self, window: WindowId, form: &CustomProviderForm) -> Option<(ServiceAt, Option<Redacted<String>>)> {
+        let list = self.models.service.snapshot().custom_providers.as_ref()?;
+        let service = models_binding::place_of(list.get(form.editing.as_ref()?)?);
+        let mut saves = self.models.custom.keyed_saves.values();
+        let is_behind = form.is_behind || saves.any(|(of, saved)| *of != window && saved.provider == service.provider);
+        let goes_there = !is_behind || service.address == form.base_url.trim();
+        let key = self.account.service()?.service_key(&service).filter(|_| goes_there);
+        Some((service, key))
+    }
+
+    /// Puts `api_key` for the endpoint of `save` into the key table of the account it was typed under, and of no
+    /// other.
+    fn store_form_key(&mut self, mut save: FormSave, api_key: Redacted<String>) -> Result<(), HostError> {
+        let account = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
+        let (window, seq, service) = (save.window, save.seq, save.service.clone());
+        let lost = Box::new(save.clone());
+        let store = move || -> Settle<ModelsScope> {
+            let (service, before) = (save.service.clone(), account.service_key(&save.service));
+            let stored = account.apply(codepuppy_account::Command::SetServiceKey { service, api_key: api_key.clone() });
+            save.key = stored.is_ok().then_some((api_key, before));
+            let stored = stored.map(|_| ()).map_err(HostError::Account);
+            Box::new(move |_, _, effects| {
+                effects.settle(ModelsEffect::FormKeyed { save: Box::new(save), stored });
+                effects.look_again(ModelsEffect::LooseKeys);
+                None
+            })
+        };
+        let store = Job::on(LaneName::Account, store).asked_in(window).within(&[Scope::Account]).for_its_account();
+        self.submit(store.if_lost(move |_, _, effects| {
+            effects.settle(ModelsEffect::FormKeyed { save: lost, stored: Err(HostError::Interrupted) });
+            effects.look_again(ModelsEffect::LooseKeys);
+        }))?;
+        self.models.custom.keyed_saves.insert(seq, (window, service));
+        Ok(())
+    }
+
+    /// The write of the endpoint of `save` into the latest list: its number, the list and the job.
+    fn form_write(&mut self, save: FormSave) -> Result<(u64, CustomProvidersV1, Job<ModelsScope>), HostError> {
+        let list = self.models.latest_custom_list()?;
+        let (_, next) = models_binding::list_with(&list, &save.form, &BTreeSet::new())
+            .map_err(|field| self.own::<ModelsScope>().refuse_form(save.window, field))?;
         let (seq, write) = (self.models.custom.seq + 1, self.models.custom_write(&next));
-        let save = FormSave { window, seq, provider: provider.clone() };
-        let (lost, key) = (save.clone(), models_binding::typed_key(&form));
+        let window = save.window;
+        let save = Box::new(save);
+        let lost = save.clone();
         let store = move || -> Settle<ModelsScope> {
             let written = write();
             Box::new(move |_, _, effects| {
-                effects.settle(ModelsEffect::FormWritten(Box::new(FormWritten { save, key, written })));
+                effects.settle(ModelsEffect::FormWritten { save, seq, written });
+                effects.look_again(ModelsEffect::LooseKeys);
                 None
             })
         };
         let store = Job::on(LaneName::Host, store).asked_in(window).within(&[Scope::Account]);
         let store = store.if_lost(move |_, _, effects| {
-            let done = FormWritten { save: lost, key: None, written: unheard() };
-            effects.settle(ModelsEffect::FormWritten(Box::new(done)));
+            effects.settle(ModelsEffect::FormWritten { save: lost, seq, written: unheard() });
+            effects.look_again(ModelsEffect::LooseKeys);
         });
-        self.submit(store)?;
-        self.models.custom_queued(seq, next);
-        if let Some(form) = self.own::<ModelsScope>().form(window) {
-            form.saving = Some(seq);
-            form.problem = None;
-            // From here on the endpoint exists: what is typed next changes it.
-            form.editing = Some(provider);
-        }
-        Ok(())
+        Ok((seq, next, store))
     }
 
-    /// The document of a form save was written, or not. Its key follows the endpoint.
-    fn custom_form_written(&mut self, done: FormWritten) -> Result<(), HostError> {
-        let FormWritten { save, key, written } = done;
-        let stored = self.custom_saved(save.seq, written);
-        let (stored, key) = match (stored, key) {
-            (Ok(()), Some(key)) => (self.account.service().cloned().ok_or(HostError::AccountUnavailable), key),
-            (stored, _) => return self.custom_form_ended(&save, stored),
-        };
-        match stored {
-            Ok(service) => self.go_on(Self::custom_key_job(service, save, key)),
+    /// The key of a form save is stored, or not. Its endpoint follows, which puts the key into force.
+    fn custom_form_keyed(&mut self, save: FormSave, stored: Result<(), HostError>) -> Result<(), HostError> {
+        match stored.and_then(|()| self.form_write(save.clone())) {
+            Ok((seq, next, write)) => {
+                // Before it goes on: nobody may take it, which settles it at once.
+                self.models.custom_queued(seq, next);
+                self.go_on(write)
+            }
             Err(error) => self.custom_form_ended(&save, Err(error)),
         }
     }
 
-    /// Puts the key of a saved endpoint into the key table of the account it was typed under, and of no
-    /// other.
-    fn custom_key_job(service: Arc<AccountService>, save: FormSave, api_key: Redacted<String>) -> Job<ModelsScope> {
-        let (provider, window) = (save.provider.clone(), save.window);
-        let lost = save.clone();
-        let store = move || -> Settle<ModelsScope> {
-            let stored = service.apply(codepuppy_account::Command::SetByokKey { provider, api_key });
-            let stored = stored.map(|_| ()).map_err(HostError::Account);
-            Box::new(move |_, _, effects| {
-                effects.settle(ModelsEffect::FormEnded { save, stored });
-                None
-            })
-        };
-        let store = Job::on(LaneName::Account, store).asked_in(window).within(&[Scope::Account]);
-        store.if_lost(move |_, _, effects| {
-            effects.settle(ModelsEffect::FormEnded { save: lost, stored: Err(HostError::Interrupted) });
-        })
-    }
-
     /// A form save is over. The form closes once everything typed into it is stored; text typed since
-    /// keeps it open, and so does a failure.
+    /// keeps it open, and so does a failure, which leaves the endpoint the key it had.
     fn custom_form_ended(&mut self, save: &FormSave, ended: Result<(), HostError>) -> Result<(), HostError> {
+        self.models.custom.keyed_saves.remove(&save.seq);
+        if let Err(error) = &ended {
+            self.undo_form_key(save, error);
+        }
+        self.sync_provider_keys();
         self.sync_custom_credentials();
-        let exists = self.models.latest_custom_list().is_ok_and(|list| list.contains(&save.provider));
+        let provider = &save.service.provider;
+        let exists = self.models.latest_custom_list().is_ok_and(|list| list.contains(provider));
         if let Some(part) = self.own::<ModelsScope>().window(save.window) {
             let form = part.form.take();
             part.form = form.filter(|form| ended.is_err() || !form.is_saving(None, save.seq));
             if let (Err(error), Some(form)) = (&ended, part.form.as_mut()) {
                 if form.is_saving(None, save.seq) {
                     form.saving = None;
-                    form.problem = Some(problem_after(error));
+                    form.problem = form.problem.or(Some(problem_after(error)));
                 }
-                if !exists && form.editing.as_ref() == Some(&save.provider) {
+                if !exists && form.editing.as_ref() == Some(provider) {
                     form.editing = None;
                 }
             }
         }
         if ended.is_ok() {
-            self.register_own_models(save.window);
+            if save.key.is_some() {
+                self.change_forms_of(provider, |of, form| form.is_behind |= of != save.window);
+            }
+            self.forget_tests(provider);
+            self.models.custom.registers = Some(save.window);
         }
         ended
     }
 
-    /// Forgets the key of every endpoint of `before` that `now` no longer has. The newest window says
-    /// why a key could not be removed.
-    fn forget_removed_keys(&mut self, before: &CustomProvidersV1, now: &CustomProvidersV1) {
-        let keyed = self.keyed_providers();
-        let gone = before.entries().iter().map(|entry| &entry.provider_id);
-        let gone: Vec<ProviderId> = gone.filter(|id| !now.contains(id) && keyed.contains(id)).cloned().collect();
-        let Some(service) = self.account.service().cloned() else { return };
-        if gone.is_empty() {
+    /// `save` failed with `error`: its endpoint has the key again that it had before, unless a later save took the
+    /// key over or nobody can tell what is stored.
+    fn undo_form_key(&mut self, save: &FormSave, error: &HostError) {
+        let is_open = matches!(error, HostError::Interrupted | HostError::CustomProvidersNotSaved(None));
+        let queued = self.models.custom.pending.as_ref().and_then(|list| list.get(&save.service.provider));
+        let is_taken = queued.is_some_and(|entry| models_binding::place_of(entry) == save.service);
+        let (Some((stored, before)), Some(account)) = (save.key.clone(), self.account.service().cloned()) else {
+            return;
+        };
+        if is_open || is_taken {
             return;
         }
-        let window = self.windows.newest();
-        let forget = move || -> Settle<ModelsScope> {
-            let remove = |provider| service.apply(codepuppy_account::Command::RemoveByokKey { provider }).err();
-            let failures: Vec<AccountError> = gone.into_iter().filter_map(remove).collect();
-            Box::new(move |_, _, _| failures.into_iter().next().map(HostError::Account))
+        let undo = codepuppy_account::Command::UndoServiceKey { service: save.service.clone(), stored, before };
+        let undo = Job::on(LaneName::Account, move || {
+            // What cannot be taken back is for an address no endpoint has, or was typed for the one it has.
+            account.apply(undo).ok();
+            nothing::<ModelsScope>()
+        });
+        self.submit(undo).ok();
+    }
+
+    /// Changes the form of every window that has one open for the endpoint `provider`.
+    fn change_forms_of(&mut self, provider: &ProviderId, change: impl Fn(WindowId, &mut CustomProviderForm)) {
+        for window in self.windows.ids() {
+            let mut own = self.own::<ModelsScope>();
+            if own.form(window).is_some_and(|form| form.editing.as_ref() == Some(provider)) {
+                own.window(window).into_iter().for_each(|part| part.change_form(|form| change(window, form)));
+            }
+        }
+    }
+
+    /// Forgets the switch and the tests of every endpoint of `before` that `now` no longer has.
+    fn forget_removed(&mut self, before: &CustomProvidersV1, now: &CustomProvidersV1) {
+        for entry in before.entries().iter().filter(|entry| !now.contains(&entry.provider_id)) {
+            self.keep_switch(None, entry.provider_id.clone(), true).ok();
+            self.forget_tests(&entry.provider_id);
+        }
+    }
+
+    /// Forgets the keys of every address no endpoint has any more. One that is on its way to an endpoint stays, and
+    /// all of them while it is not known which endpoints there are. The window that saved hears why one could not
+    /// go, or the newest.
+    fn forget_loose_keys(&mut self) {
+        let custom = &self.models.custom;
+        let is_known = matches!(custom.list, CustomListState::Loaded | CustomListState::NotStored);
+        let lists = self.models.service.snapshot().custom_providers.iter().chain(&custom.pending);
+        let kept = lists.flat_map(CustomProvidersV1::entries).map(models_binding::place_of);
+        let kept: BTreeSet<ServiceAt> =
+            kept.chain(custom.keyed_saves.values().map(|(_, service)| service.clone())).collect();
+        let loose = is_known && !self.keyed_services().is_subset(&kept);
+        let Some(service) = self.account.service().cloned().filter(|_| loose) else {
+            return self.register_when_due();
         };
-        if let (Err(error), Some(window)) = (self.submit(Job::on(LaneName::Account, forget).asked_in(window)), window) {
+        let window = custom.registers.or_else(|| self.windows.newest());
+        let forget = move || -> Settle<ModelsScope> {
+            let gone = service.apply(codepuppy_account::Command::KeepServiceKeys(kept));
+            Box::new(move |_, _, effects| {
+                effects.look_again(ModelsEffect::LooseKeysGone);
+                gone.err().map(HostError::Account)
+            })
+        };
+        let forget = Job::on(LaneName::Account, forget).asked_in(window);
+        let forget = forget.if_lost(|_, _, effects| effects.look_again(ModelsEffect::LooseKeysGone));
+        if let (Err(error), Some(window)) = (self.submit(forget), window) {
             self.windows.tell(window, error.into());
+            self.register_when_due();
+        }
+    }
+
+    /// Has the models of a saved endpoint registered, now that the keys an engine starts with are the ones that
+    /// stay, or the clear is over that ran meanwhile.
+    pub(super) fn register_when_due(&mut self) {
+        if let Some(window) = self.models.custom.registers.take() {
+            self.register_own_models(window);
         }
     }
 
@@ -989,6 +1229,11 @@ impl HostCore {
     /// that it registers their models. What it registered arrives with [`Self::follow_engine`]. While
     /// the engine works nothing is asked: replacing it would end that work.
     pub(super) fn register_own_models(&mut self, window: WindowId) {
+        // A clear that runs removes what an engine would be started on; it is asked behind it.
+        if self.data_clear.is_running() {
+            self.models.custom.registers = Some(window);
+            return;
+        }
         let Some(engine) = self.server.engine().cloned() else { return };
         if self.engine_at_work() {
             return;
@@ -1003,22 +1248,55 @@ impl HostCore {
         self.submit(Job::on(LaneName::Engine, register).asked_in(window)).ok();
     }
 
-    /// Switches a custom endpoint on or off. The endpoint document has no switch, so this lasts
-    /// until the app quits; an endpoint starts switched on.
-    pub(super) fn toggle_custom(&mut self, provider_id: ProviderId, enabled: bool) -> Result<(), HostError> {
+    /// Switches a custom endpoint on or off. The endpoint document has no switch, so the state of the
+    /// application keeps which are off; an endpoint starts switched on.
+    pub(super) fn toggle_custom(
+        &mut self,
+        window: Option<WindowId>,
+        provider_id: ProviderId,
+        enabled: bool,
+    ) -> Result<(), HostError> {
         let refused = |error| HostError::Models(ModelsError::CustomProvider(error));
         let in_models =
             self.models.service.snapshot().custom_providers.as_ref().is_some_and(|list| list.contains(&provider_id));
         let pending = self.models.custom.pending.as_ref().filter(|pending| pending.contains(&provider_id));
-        let edit = CustomProviderEdit::SetEnabled { provider_id, enabled };
+        let edit = CustomProviderEdit::SetEnabled { provider_id: provider_id.clone(), enabled };
+        let is_pending = pending.is_some();
         if let Some(pending) = pending {
             // An endpoint queued for saving takes its switch along when it is saved.
             self.models.custom.pending = Some(pending.apply(edit.clone()).map_err(refused)?);
-            if !in_models {
-                return Ok(());
-            }
         }
-        self.models.service.apply(ModelsCommand::EditCustomProviders(edit))?;
+        if in_models || !is_pending {
+            self.models.service.apply(ModelsCommand::EditCustomProviders(edit))?;
+        }
+        self.keep_switch(window, provider_id, enabled)
+    }
+
+    /// Writes down on the host lane whether `service` is switched off. Where that is refused the switch goes
+    /// back to what is stored, which is what the next run finds, and `window` hears why.
+    fn keep_switch(&mut self, window: Option<WindowId>, service: ProviderId, enabled: bool) -> Result<(), HostError> {
+        let before = self.models.custom.switched_off.clone();
+        let off = &mut self.models.custom.switched_off;
+        let is_changed = if enabled { off.remove(&service) } else { off.insert(service.clone()) };
+        if !is_changed {
+            return Ok(());
+        }
+        let store = self.models.app_state.clone();
+        let keep = move || -> Settle<ModelsScope> {
+            let kept = store_app_state(&store, &AppStateCommand::SetServiceOff { service, is_off: !enabled });
+            let off = switched_off(&store);
+            Box::new(move |_, _, effects| {
+                effects.settle(ModelsEffect::SwitchStored(Some(off)));
+                kept.err().map(HostError::AppState)
+            })
+        };
+        let keep = Job::on(LaneName::Host, keep).asked_in(window);
+        let keep = keep.if_lost(|_, _, effects| effects.settle(ModelsEffect::SwitchStored(None)));
+        if let Err(refused) = self.submit(keep) {
+            self.models.show_switches(before);
+            return Err(refused.into());
+        }
+        self.models.custom.switching += 1;
         Ok(())
     }
 
@@ -1026,25 +1304,12 @@ impl HostCore {
     /// write is read back, so the list is never ahead of or behind the file. Returns why the save is
     /// not known to have worked.
     pub(super) fn custom_saved(&mut self, seq: u64, written: WrittenCustomList) -> Result<(), HostError> {
-        // The switches the user set last: the list still queued, else the models domain's.
-        let switches =
-            self.models.custom.pending.clone().or_else(|| self.models.service.snapshot().custom_providers.clone());
         if seq == self.models.custom.seq {
             self.models.custom.pending = None;
         }
         let failure = match written {
-            // Keys and switches are not part of the document; the ones in memory stay.
-            Ok(mut saved) => {
-                if let Some(current) = switches.as_ref() {
-                    for entry in current.entries() {
-                        let edit = CustomProviderEdit::SetEnabled {
-                            provider_id: entry.provider_id.clone(),
-                            enabled: entry.enabled,
-                        };
-                        // An endpoint the save removed has no switch to keep.
-                        saved = saved.apply(edit).unwrap_or(saved);
-                    }
-                }
+            // The keys are not part of the document; the ones in memory stay.
+            Ok(saved) => {
                 self.take_custom_list(saved);
                 self.sync_custom_credentials();
                 return Ok(());
@@ -1059,20 +1324,27 @@ impl HostCore {
         Err(failure)
     }
 
-    /// Makes `list`, which is on disk, the models domain's. The keys of the endpoints it no longer has
-    /// go, and an engine that read the list before is out of date.
+    /// Makes `list`, which is on disk, the models domain's. What is kept of the endpoints it no longer has
+    /// goes, and an engine that read the list before is out of date.
     fn take_custom_list(&mut self, list: CustomProvidersV1) {
         let before = self.models.service.snapshot().custom_providers.clone().unwrap_or_default();
         // What the start reads changes nothing: an engine that runs already read the same document.
         let known =
             std::mem::replace(&mut self.models.custom.list, CustomListState::Loaded) != CustomListState::NotRead;
         if known {
-            self.forget_removed_keys(&before, &list);
+            self.forget_removed(&before, &list);
+            for now in list.entries() {
+                let changed = before.get(&now.provider_id).filter(|before| *before != now);
+                changed.into_iter().for_each(|before| {
+                    self.change_forms_of(&now.provider_id, |_, form| models_binding::follow(form, before, now));
+                });
+            }
             if models_binding::document_of(&before) != models_binding::document_of(&list) {
                 self.outdate_engine();
             }
         }
         // A validated list always replaces the one before.
+        let list = list.switched(&self.models.custom.switched_off);
         self.models.service.apply(ModelsCommand::CustomProvidersChanged(list)).ok();
     }
 
@@ -1085,8 +1357,9 @@ impl HostCore {
     /// Reads what is stored about models here: the custom endpoint document, the platform catalog and
     /// what else an earlier run left, with the keys there are.
     pub(super) fn load_custom_providers(&mut self) {
+        self.models.custom.switched_off = switched_off(&self.models.app_state);
         self.read_custom_providers();
-        let stored = codepuppy_storage::read_raw(&self.platform_catalog_path());
+        let stored = StoredCatalog::at(&self.platform_catalog_path());
         self.models.take_stored_catalog(stored);
         self.sync_provider_keys();
         if let Some(engine) = self.server.engine() {
@@ -1101,7 +1374,7 @@ impl HostCore {
         let read = move || -> Settle<ModelsScope> {
             let stored = engine.map(|engine| engine.stored_models());
             let last_used = left.read().ok().and_then(|document| document.state().window.selected_model);
-            Box::new(move |own, _, _| {
+            Box::new(move |own, _, effects| {
                 // It fills in only what this run does not know yet.
                 if let Some(stored) = stored {
                     own.service.apply(ModelsCommand::StoredModelsArrived(stored)).ok();
@@ -1109,11 +1382,14 @@ impl HostCore {
                 if let Some(model) = last_used {
                     own.service.apply(ModelsCommand::LastUsed(model)).ok();
                 }
+                effects.look_again(ModelsEffect::WantProviders);
                 None
             })
         };
         // An engine tells what a full lane does not read.
-        self.queue(Job::on(LaneName::Host, read)).ok();
+        if self.queue(Job::on(LaneName::Host, read)).is_err() {
+            self.begin_provider_list();
+        }
     }
 
     /// Reads the custom endpoint document into the models domain. A missing document leaves the
@@ -1137,12 +1413,12 @@ impl HostCore {
         let (path, bytes) = (self.platform_catalog_path(), bytes.to_vec());
         let keep = move || -> Settle<ModelsScope> {
             let kept = matches!(codepuppy_storage::read_raw(&path), Ok(RawReadOutcome::Bytes(kept)) if kept == bytes);
-            // A catalog that could not be kept is fetched again; the file before stays whole.
-            let written = !kept
-                && codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening)
-                    .is_ok();
+            // A catalog that could not be kept is fetched again; the file before stays whole. The same one is
+            // written again too: the file says when the platform sent it.
+            let written =
+                codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening);
             Box::new(move |_, _, effects| {
-                if written {
+                if !kept && written.is_ok() {
                     effects.settle(ModelsEffect::Outdated);
                 }
                 None
@@ -1158,7 +1434,7 @@ impl HostCore {
     fn restore_platform_catalog(&mut self) {
         let (path, before) = (self.platform_catalog_path(), self.models.catalog.catalog.clone());
         let read = move || -> Settle<ModelsScope> {
-            let stored = codepuppy_storage::read_raw(&path);
+            let stored = StoredCatalog::at(&path);
             Box::new(move |own, _, _| {
                 if own.catalog.catalog == before {
                     own.take_stored_catalog(stored);
@@ -1206,7 +1482,7 @@ impl HostCore {
     }
 
     fn take_custom_document(&mut self, stored: StoredCustomProviders) {
-        match list_in(&stored, &self.keyed_providers()) {
+        match list_in(&stored, &self.keyed_services()) {
             Ok(Some(list)) => self.take_custom_list(list),
             Ok(None) => self.models.custom.list = CustomListState::NotStored,
             Err(state) => self.models.custom.list = state,
@@ -1257,7 +1533,7 @@ impl HostCore {
 }
 
 /// The model of new chats `settings` have.
-fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
+pub(super) fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
     settings.ui.as_ref().and_then(|ui| codepuppy_models::saved_default(&ui.value.models))
 }
 
@@ -1288,16 +1564,21 @@ impl DesktopHost {
         Ok(core.models.service.snapshot().clone())
     }
 
-    /// A press on the models page, its open picker included.
+    /// A press on the page 「模型与服务商」, or on the one with the picker, its open picker included.
     pub fn models_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.models());
-            match drawn {
-                Some(drawn) => feature_models::intent_action(drawn, intent),
-                None => {
+            match state.pressed(|drawn| drawn.page.as_ref()) {
+                Some(PresentedPage::Providers(drawn)) => feature_models::providers::intent_action(drawn, intent),
+                Some(PresentedPage::Models(drawn)) => feature_models::intent_action(drawn, intent),
+                _ if state.parts.models().shows_providers() => {
+                    let models = core.window_models(window, &settings);
+                    let props = core.providers_props(state, &settings, &models);
+                    feature_models::providers::intent_action(&props, intent)
+                }
+                _ => {
                     let models = core.window_models(window, &settings);
                     feature_models::intent_action(&core.models_props(window, state, &settings, &models), intent)
                 }
@@ -1329,7 +1610,9 @@ impl DesktopHost {
             PickerAction::SetSearchQuery(query) => part.picker_query = query,
             PickerAction::Select(model) => core.choose_model(window, model),
             PickerAction::SelectVariant(variant) => core.choose_variant(window, variant),
-            PickerAction::ToggleCustomProvider { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
+            PickerAction::ToggleCustomProvider { provider_id, enabled } => {
+                core.toggle_custom(Some(window), provider_id, enabled)?;
+            }
             // The removal is saved on the background worker; the models list follows the saved file.
             PickerAction::RemoveCustomProvider(provider_id) => {
                 core.submit_custom_edit(Some(window), CustomProviderEdit::Remove(provider_id))?;
@@ -1337,23 +1620,21 @@ impl DesktopHost {
             PickerAction::AddCustomProvider => {
                 // A form that is open for an endpoint already keeps what was typed.
                 let open = part.form.take().filter(|form| form.built_in.is_none());
-                part.form = Some(open.unwrap_or_default());
+                part.open_form(Some(open.unwrap_or_default()));
                 core.windows.show_picker(window, true);
                 core.switch_surface(window, Surface::Models);
             }
             PickerAction::EditCustomProvider(provider_id) => core.edit_custom_form(window, &provider_id)?,
             PickerAction::SetCustomProviderProtocol(protocol) => {
-                if let Some(form) = part.form.as_mut() {
-                    form.set_protocol(protocol);
-                }
+                part.change_form(|form| form.set_protocol(protocol));
             }
             PickerAction::SaveCustomProvider => core.save_custom_form(window)?,
-            PickerAction::CancelCustomProvider => part.form = None,
+            PickerAction::CancelCustomProvider => part.open_form(None),
             PickerAction::RepairCustomProviders => core.repair_endpoints(window)?,
             PickerAction::EditByokKey(provider) => {
                 let open = part.form.take();
                 let open = open.filter(|form| form.built_in.as_ref() == Some(&provider));
-                part.form = Some(open.unwrap_or_else(|| CustomProviderForm::for_key_of(provider)));
+                part.open_form(Some(open.unwrap_or_else(|| CustomProviderForm::for_key_of(provider))));
             }
             PickerAction::SaveByokKey => core.save_provider_key(window)?,
             PickerAction::RemoveByokKey(provider) => core.remove_provider_key(window, provider)?,
@@ -1369,7 +1650,9 @@ impl DesktopHost {
         // The edit changes the stored list, so that is read first.
         core.finish_endpoints()?;
         match edit {
-            CustomProviderEdit::SetEnabled { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
+            CustomProviderEdit::SetEnabled { provider_id, enabled } => {
+                core.toggle_custom(None, provider_id, enabled)?
+            }
             CustomProviderEdit::SetCredential { .. } => {
                 // A key flag follows the BYOK key table; it is never edited by hand.
                 return Err(HostError::Models(ModelsError::CustomProvider(CustomProviderError::NotLoaded)));
@@ -1393,9 +1676,11 @@ impl DesktopHost {
     /// Forwards a models page action to the models and session domains. Drafts and sends belong
     /// to the chat the window shows: its workspace and session slot.
     pub fn models_action(&self, window: WindowId, action: ModelsAction) -> Result<(), HostError> {
-        if let ModelsAction::Picker(action) = action {
-            return self.picker_action(window, action);
-        }
+        let action = match action {
+            ModelsAction::Picker(action) => return self.picker_action(window, action),
+            ModelsAction::Providers(action) => return self.providers_action(window, action),
+            other => other,
+        };
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         if !core.windows.contains_key(&window) {
@@ -1430,7 +1715,10 @@ impl DesktopHost {
             .ok_or(HostError::NoWorkspace)?;
         let settings = core.settings.shared_snapshot();
         let delivery = match action {
-            ModelsAction::TogglePicker | ModelsAction::Select(_) | ModelsAction::Picker(_) => return Ok(()),
+            ModelsAction::TogglePicker
+            | ModelsAction::Select(_)
+            | ModelsAction::Picker(_)
+            | ModelsAction::Providers(_) => return Ok(()),
             ModelsAction::AppendDraft(typed) => {
                 core.append_draft(&key, &typed)?;
                 core.composer_typed(window);
@@ -1471,8 +1759,8 @@ mod tests {
     };
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::PromptAdmission;
-    use codepuppy_models::EngineModelsSnapshot;
     use codepuppy_models::resolve::ModelCatalog;
+    use codepuppy_models::{EngineModelsSnapshot, ListFailure};
     use codepuppy_platform::{InMemoryMasterKeyStore, SystemBrowserOpener, SystemHttpClient};
     use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -1815,6 +2103,21 @@ mod tests {
         said: String,
     }
 
+    /// Nothing that was typed or answered there survives a clear of the data, and the window stays where it is.
+    #[test]
+    fn a_clear_leaves_a_window_on_the_page_of_the_providers() {
+        let root = Root::new();
+        let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        let mut core = host.core.borrow_mut();
+        core.show_providers(window);
+        core.search_platform(window, "flash".to_owned());
+        drop(core.own::<ModelsScope>().window(window).unwrap().forget());
+        let page = core.windows.get(&window).unwrap().parts.models();
+        assert_eq!((page.shows_providers(), page.platform_query()), (true, ""));
+    }
+
     impl Page {
         fn open(host: &DesktopHost) -> Page {
             let shell = host.open_window(Surface::Models);
@@ -1940,7 +2243,7 @@ mod tests {
     }
 
     fn keyed(host: &DesktopHost) -> Vec<String> {
-        let keyed = host.core.borrow().keyed_providers();
+        let keyed = host.account_service().unwrap().snapshot().byok_providers;
         keyed.iter().map(|provider| provider.as_str().to_owned()).collect()
     }
 
@@ -2052,7 +2355,12 @@ mod tests {
         page.press("models/picker");
         page.press("models/custom-add");
         // Each step fills in what the one before was refused for.
-        let steps = [("", "", Id), ("models/custom-id", "my-lab", Name), ("models/custom-name", "Lab", BaseUrl)];
+        let steps = [
+            ("", "", Name),
+            ("models/custom-id", "codepuppy", Id),
+            ("models/custom-id", "-lab", Name),
+            ("models/custom-name", "Lab", BaseUrl),
+        ];
         for (field, text, refused) in steps {
             if !field.is_empty() {
                 page.type_into(field, text);
@@ -2110,8 +2418,8 @@ mod tests {
         page.press("models/custom-save");
         let form = page.form().unwrap();
         let locked = FormProblem::NotSaved(codepuppy_ui::Message::AppKeychainUnavailable);
-        assert_eq!((form.problem, root.stored().len()), (Some(locked), 1));
-        assert_eq!(form.editing, Some(ProviderId::new("my-lab").unwrap()), "the endpoint exists by now");
+        assert_eq!((form.problem, root.stored().len()), (Some(locked), 0), "no endpoint without its key");
+        assert_eq!((form.id.as_str(), form.editing.clone()), ("my-lab", None));
         assert_eq!(form.api_key.expose_secret(), API_KEY);
         assert!(host.job_error(page.window).is_some() && !page.said.contains(API_KEY));
     }
@@ -2429,7 +2737,9 @@ mod tests {
                 engine: Some(Arc::new(Handle(Arc::clone(&engine)))),
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                environment_keys: Vec::new(),
                 user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
             };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             codepuppy_platform::prepare_channel_root(&root.layout()).unwrap();
@@ -2554,6 +2864,7 @@ mod tests {
             }),
             configured_providers: Vec::new(),
             local_keyed_byok_providers: vec![ProviderId::new(BYOK).unwrap()],
+            ..CatalogFacts::default()
         };
         let models = registered.iter().map(|(provider, model)| reference(provider, model)).collect();
         let facts = EngineModelsSnapshot { generation: GENERATION, facts: EngineModelFacts::Ready(models) };
@@ -2567,12 +2878,12 @@ mod tests {
         composition.desktop_host(config(root, account, catalog), environment)
     }
 
-    /// What the settings page offers as the model of new chats.
+    /// What the page of the providers offers as the model of new chats.
     fn settings_list(page: &Page) -> Vec<String> {
         let core = page.host.core.borrow();
         let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(core.windows.get(&page.window).unwrap(), &settings, &page.models());
-        props.new_chat_options.into_iter().map(|option| option.reference).collect()
+        let props = core.providers_props(core.windows.get(&page.window).unwrap(), &settings, &page.models());
+        props.new_chat.options.into_iter().map(|option| option.reference).collect()
     }
 
     /// The picker row of `key` in `page`: whether it has one, and why it cannot be chosen.
@@ -2747,6 +3058,26 @@ mod tests {
             assert!(page.shows("models/picker"));
         }
         assert_eq!(read(&root.catalog_path()).unwrap(), v3, "the file is left as it is");
+    }
+
+    /// `catalog-problem-watcher.tsx`: it is a problem only as long as there is none at all.
+    #[test]
+    fn only_a_platform_without_any_catalog_is_a_problem_and_the_first_that_comes_solves_it() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        let happens = |effect: ModelsEffect| {
+            let mut core = host.core.borrow_mut();
+            core.models_effect(effect).unwrap();
+            core.without_catalog()
+        };
+        let fails = |error| ModelsEffect::CatalogFetched(Err(error));
+        let unread = || ModelsEffect::CatalogFetched(Ok(b"{}".to_vec()));
+        assert_eq!(happens(fails(CatalogFetchError::Unreachable)), Some(ListFailure::Network));
+        assert_eq!(happens(unread()), Some(ListFailure::NeedsUpdate));
+        assert_eq!(happens(ModelsEffect::CatalogFetched(Ok(catalog_bytes(&["glm-5.3"])))), None);
+        assert_eq!(happens(fails(CatalogFetchError::Unavailable)), None, "the kept one is used");
+        assert_eq!(happens(unread()), None);
     }
 
     #[test]

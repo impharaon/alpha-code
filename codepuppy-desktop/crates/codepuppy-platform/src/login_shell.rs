@@ -25,6 +25,10 @@ use crate::{HostTarget, host_target};
 const ANSWER: Duration = Duration::from_secs(5);
 /// More than the system lets a program export.
 const ANSWER_BYTES: usize = 1024 * 1024;
+/// What the files of a shell may do that is only asked where it finds its programs: they write nothing and reach
+/// nobody.
+const WRITES_NOTHING: &str =
+    "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"/dev\"))";
 /// Where every program of the system is. The files of the shell add the rest.
 const PATH_OF_THE_SYSTEM: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// What a shell of a terminal has before it reads its files. Nothing else is told to it: it would say it again,
@@ -53,6 +57,12 @@ static OF_THE_USER: RwLock<ShellExports> = RwLock::new(ShellExports(BTreeMap::ne
 pub fn user_variable(name: &str) -> Option<OsString> {
     let exported = OF_THE_USER.read().unwrap_or_else(PoisonError::into_inner).0.get(name).map(OsString::from);
     exported.or_else(|| std::env::var_os(name))
+}
+
+/// The folders a new terminal of the user whose home is `home` looks for programs in, as their shell says it now;
+/// `None` when it adds none to those of the system or does not say. Used on a lane.
+pub fn search_path(home: &Path) -> Option<String> {
+    LoginShell::of_the_user(home)?.search_path()
 }
 
 /// Whether the files of a shell have no say about `name`: where this application and the engine keep what is
@@ -164,6 +174,10 @@ impl LoginShell {
 
     pub fn program(&self) -> &Path {
         &self.program
+    }
+
+    fn search_path(self) -> Option<String> {
+        self.fenced(WRITES_NOTHING, None).ask(|| true)?.0.remove("PATH")
     }
 
     /// What it exports: as the shell of a terminal that reads all of its files, or else as one that reads those
@@ -287,6 +301,18 @@ mod tests {
             }
             assert!(!format!("{exports:?} {shell:?}").contains("de_DE"));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn where_a_terminal_finds_its_programs_is_asked_and_nothing_is_written() {
+        let home = Home::new();
+        let text = "echo hello; echo x >\"$HOME/written\"\nexport PATH=\"$HOME/.local/bin:$PATH\"\n";
+        write(home.0.join(".zshrc"), text).unwrap();
+        let said = home.shell("/bin/zsh", &[]).search_path().unwrap();
+        assert!(said.starts_with(&format!("{}/.local/bin:", home.0.display())), "{said}");
+        assert!(!home.0.join("written").exists(), "a file was written");
+        assert_eq!(home.made("exit 1").search_path(), None);
     }
 
     #[test]

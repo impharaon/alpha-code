@@ -20,7 +20,7 @@ use codepuppy_contracts::models::{
 use codepuppy_contracts::settings::ModelSettings;
 
 use crate::catalog_wire::{BYOK_ADAPTERS, ModelTraits, ModelTraitsIndex, byok_adapter};
-use crate::custom_providers::CustomProvidersV1;
+use crate::custom_providers::{CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::{ModelChoice, SavedDefault};
 
 /// Suffix of the engine-side provider id of an injected BYOK direct node (`<id>-byok`).
@@ -102,7 +102,8 @@ pub struct ModelResolveCtx {
     /// Engine-side ids of local catalog BYOK providers with a configured local key; decided
     /// by local facts only and never filtered by the engine list (#595).
     pub local_keyed_byok_providers: Vec<ProviderId>,
-    /// The user's new-chat default model (`settings.ui.models.new_chat`, #2000).
+    /// The user's new-chat default model (`settings.ui.models.new_chat`, #2000). It decides here only when it is
+    /// one of the platform: see [`own_default`].
     pub preferred: Option<EngineModelRef>,
     pub catalog: Option<ModelCatalog>,
     /// The user's custom endpoints; `None` while unknown.
@@ -304,27 +305,29 @@ pub fn resolve_default_model(ctx: &ModelResolveCtx) -> DefaultResolution {
     DefaultResolution::None
 }
 
-/// The user's new-chat default, if it is usable right now (#2000). `None` falls through.
+/// The saved model of new chats, when it runs on a service of the user's own. It is judged like a pick: one that
+/// cannot run now stays and says why, and never becomes a model of the platform, which costs money.
+pub fn own_default(saved: &SavedDefault) -> Option<&EngineModelRef> {
+    saved.as_ref().filter(|saved| saved.provider_id.as_str() != PLATFORM_PROVIDER_ID)
+}
+
+/// The platform model the user saved for new chats, if it is usable right now (#2000). `None` falls through.
 fn preferred_model(
     reference: &EngineModelRef,
     ctx: &ModelResolveCtx,
     models: &[EngineModelRef],
 ) -> Option<DefaultResolution> {
-    let catalog = ctx.catalog.as_ref();
-    if is_platform(&reference.provider_id, ctx.platform_provider_id.as_ref()) {
-        let pick = catalog?.platform_models.iter().find(|model| model.id == reference.model_id)?;
-        if !ctx.logged_in || !has_provider(models, &reference.provider_id) {
-            return None;
-        }
-        if !ctx.account_usable {
-            return (ctx.account_verified == Some(false)).then_some(DefaultResolution::Wait);
-        }
-        return Some(platform_model(&reference.provider_id, pick));
-    }
-    if !models.contains(reference) || custom_verdict(reference, ctx) == Some(false) {
+    if !is_platform(&reference.provider_id, ctx.platform_provider_id.as_ref()) {
         return None;
     }
-    Some(direct_model(catalog, reference))
+    let pick = ctx.catalog.as_ref()?.platform_models.iter().find(|model| model.id == reference.model_id)?;
+    if !ctx.logged_in || !has_provider(models, &reference.provider_id) {
+        return None;
+    }
+    if !ctx.account_usable {
+        return (ctx.account_verified == Some(false)).then_some(DefaultResolution::Wait);
+    }
+    Some(platform_model(&reference.provider_id, pick))
 }
 
 /// The last check before submission. `None` lets the send through.

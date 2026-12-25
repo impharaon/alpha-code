@@ -6,10 +6,13 @@ use serde::{Deserialize, Serialize};
 pub use crate::entities::ElicitationRequestId;
 use crate::entities::{CanonicalDirectory, MessageId, SessionId};
 use crate::models::{EngineModelRef, ReasoningVariantId};
+use crate::permissions::PermissionTier;
 use crate::primitives::{AmbiguousCause, MutationFailure};
 
+mod comments;
 mod elicitation;
 
+pub use comments::{ChangeSide, CommentId, CommentedLine};
 pub use elicitation::{
     ElicitationAnswer, ElicitationCondition, ElicitationField, ElicitationFieldKind, ElicitationNumber,
     ElicitationOperator, ElicitationOption, ElicitationOwner, ElicitationPrompt, ElicitationResolution,
@@ -73,6 +76,20 @@ pub enum PromptPartSnapshotV1 {
         end: usize,
         text: String,
     },
+    /// The user picked what the text calls by its name, so it is this and nothing else of the name.
+    Call {
+        kind: CallKind,
+    },
+}
+
+/// What a message calls by the name after its `/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CallKind {
+    /// The model reads it, and what is said to it is the message.
+    Skill,
+    /// The engine makes the message of it.
+    Command,
 }
 
 /// Content and destination of a submission. Unchanged content reuses the same message id.
@@ -88,6 +105,9 @@ pub struct PromptSubmissionSnapshot {
     pub parts: Vec<PromptPartSnapshotV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The tier its chat showed as it was sent. `None`: the chat showed none and goes on as the engine has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<PermissionTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<EngineModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -4,19 +4,23 @@
 //     closure or a trait of it each has to write the name (or `Self` in one of its `impl` blocks) first, so none of them passes.
 //   use-case-state: the state of a use case is written in its own module only. The use cases are those of `use_cases!`; the
 //     module of one is where its state is defined, submodules included. Elsewhere the state may be read through a shared
-//     reference and changed through the methods its module offers, and is not named in any other way.
+//     reference and changed through the methods its module offers, and is not named in any other way. A method offered on
+//     `Own<Scope>` is called as `own::<Scope>().method(…)`; what `Own` has for every use case is for the module alone.
+//   host-core-method: `g5-methods.ts`.
 import { basename } from "node:path"
+import { LOOKED_THROUGH, misplaced, reachOf } from "./g5-methods"
 import { isTestOnlyFile, implHeader, parseItems, type RustItem, lineOf } from "./rust-items"
 import { lexRust, type RustToken, stripCfgTestTokens } from "./rules"
 
-export type HostRule = "host-core-reach" | "use-case-state"
+export type HostRule = "host-core-reach" | "use-case-state" | "host-core-method"
 type Report = (rule: HostRule, crate: string, location: string, message: string) => void
 type Source = { file: string; tokens: RustToken[]; items: Placed[] }
 /** An item with the type whose `impl` block it is in. */
-type Placed = { item: RustItem; owner?: string; trait?: string }
+type Placed = { item: RustItem; owner?: string; trait?: string; of?: RustItem }
 type UseCase = { state: string; window?: string; field: string; module?: string }
 
 const HOST = "DesktopHost"
+const KERNEL = "Kernel"
 /** What the host keeps for all of them: clock, ids and lanes, the staged start, waiting links and the windows. */
 const KERNEL_FIELDS = ["kernel", "start", "links", "windows"]
 
@@ -25,14 +29,14 @@ const is = (tok: RustToken | undefined, ...values: string[]) => !!tok && tok.kin
 /** Every item of a file: those of its inline modules and `impl` blocks too. */
 function itemsOf(tokens: RustToken[], file: string) {
   const found: Placed[] = []
-  const visit = (items: RustItem[], owner?: string, trait?: string) => {
+  const visit = (items: RustItem[], owner?: string, trait?: string, of?: RustItem) => {
     for (const item of items) {
-      found.push({ item, owner, trait })
+      found.push({ item, owner, trait, of })
       if (!item.body) continue
       if (item.kind === "mod") visit(parseItems(tokens, file, item.body[0] + 1, item.body[1]))
       if (item.kind !== "impl") continue
       const header = implHeader(tokens, item)
-      visit(parseItems(tokens, file, item.body[0] + 1, item.body[1]), header.selfType.at(-1), header.trait?.at(-1))
+      visit(parseItems(tokens, file, item.body[0] + 1, item.body[1]), header.selfType.at(-1), header.trait?.at(-1), item)
     }
   }
   visit(parseItems(tokens, file))
@@ -166,10 +170,25 @@ export function collectHostViolations(files: Map<string, string>, app: { name: s
     }
   }
 
+  const methods = sources.flatMap(({ file, tokens, items }) => items
+    .filter(({ item, owner }) => item.kind === "fn" && owner === core).map(({ item, trait }) => ({ file, tokens, item, trait })))
+  const fields = fieldsOf(kept.one.tokens, kept.item).map(field => field.name)
+  for (const { method: { file, item, trait }, touches } of reachOf(methods, fields, new Map(cases.map(one => [one.state, one.field])))) {
+    const why = trait || !LOOKED_THROUGH.includes(file.slice(within.length + 1)) ? undefined : misplaced(touches)
+    const one = sources.find(source => source.file === file)!
+    if (why) flag("host-core-method", one, item.head, item.name + " is a method of " + core + " and " + why)
+  }
+
   const isUseCase = (module: string) => cases.some(one => one.module === module)
   /** The functions of a file that let their caller write state of the host. */
   const lentBy = ({ tokens, items }: Source) => items.filter(({ item, owner, trait }) => item.kind === "fn" && item.visibility !== "private" && !trait
-    && (owner === undefined || owner === core || owner === HOST || owner === "Own" || keepers.has(owner)) && lendsOut(tokens, item))
+    && (owner === undefined || owner === core || owner === HOST || owner === KERNEL || owner === "Own" || keepers.has(owner)) && lendsOut(tokens, item))
+  /** The methods a module offers on what its use case has of the host. */
+  const offered = new Set(sources.flatMap(one => one.items.flatMap(({ item, owner, trait, of }) => {
+    if (owner !== "Own" || trait || !of?.body || item.kind !== "fn" || item.visibility === "private") return []
+    const states = namesIn(one.tokens, of.head, of.body[0]).filter(name => keepers.get(name)?.isState && keepers.get(name)!.one.module === moduleOf(one.file))
+    return states.map(state => state + "." + item.name)
+  })))
   /** What the files of the kernel lend each other. */
   const lent = new Set(sources.filter(one => one !== list.one && !isUseCase(moduleOf(one.file) ?? "")).flatMap(one => lentBy(one).map(({ item }) => item.name!)))
 
@@ -210,7 +229,8 @@ export function collectHostViolations(files: Map<string, string>, app: { name: s
         flag("use-case-state", one, idx, tok.value + " is the state of " + keeper.one.module + ", which alone writes it; read it by reference or ask " + keeper.one.module + " with an effect")
       }
 
-      if (own !== undefined && isUseCase(own) && lent.has(tok.value) && is(tokens[idx - 1], ".") && is(tokens[idx + 1], "(") && isHost(idx - 2)) {
+      const isOfKernel = is(tokens[idx - 2], "kernel") && is(tokens[idx - 3], ".") && isHost(idx - 4)
+      if (own !== undefined && isUseCase(own) && lent.has(tok.value) && is(tokens[idx - 1], ".") && is(tokens[idx + 1], "(") && (isHost(idx - 2) || isOfKernel)) {
         flag("host-core-reach", one, idx, tok.value + " of the kernel is what the kernel alone changes; " + own + " asks for what it needs of it")
       }
 
@@ -240,7 +260,13 @@ export function collectHostViolations(files: Map<string, string>, app: { name: s
       if (one === list!.one && idx > list!.body![0] && idx < list!.body![1]) return true
       if (one === kept!.one && inside(idx, kept!.item)) return true
       if (one === kept!.one && is(tokens[idx + 1], "::") && is(tokens[idx + 3], "(")) return true
-      return isShared(tokens, idx)
+      return isShared(tokens, idx) || (isState && isAsked(idx))
+    }
+    /** Whether the state is named to call a method its module offers: `own::<Scope>().method(`. */
+    function isAsked(idx: number) {
+      const isOwn = is(tokens[idx - 1], "<") && is(tokens[idx - 2], "::") && is(tokens[idx - 3], "own") && is(tokens[idx - 4], ".")
+      const isCall = [">", "(", ")", "."].every((part, at) => is(tokens[idx + 1 + at], part)) && is(tokens[idx + 6], "(")
+      return isOwn && isCall && offered.has(tokens[idx]!.value + "." + tokens[idx + 5]!.value)
     }
     /** Whether the value that ends at `idx` is the host: `self` in one of its `impl` blocks, a local for it or its cell. */
     function isHost(idx: number) {

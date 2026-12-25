@@ -10,7 +10,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId, SessionId};
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CanonicalDirectory, SessionId};
 
 use super::SystemFailure;
 
@@ -73,8 +73,15 @@ pub struct Notice {
 /// What a notification is about, and what a click on it opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotificationTarget {
-    Chat(SessionId),
-    Run { automation: AutomationId, run: AutomationRunId },
+    /// `folder` is where the chat is, when that is known: whoever is started by the click has read nothing yet.
+    Chat {
+        session: SessionId,
+        folder: Option<CanonicalDirectory>,
+    },
+    Run {
+        automation: AutomationId,
+        run: AutomationRunId,
+    },
     Page(NotificationPage),
 }
 
@@ -82,7 +89,6 @@ pub enum NotificationTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NotificationPage {
     Models,
-    Workspace,
     Customization,
     Automations,
     Account,
@@ -90,9 +96,8 @@ pub enum NotificationPage {
 }
 
 impl NotificationPage {
-    const ALL: [(Self, &'static str); 6] = [
+    const ALL: [(Self, &'static str); 5] = [
         (Self::Models, "models"),
-        (Self::Workspace, "workspace"),
         (Self::Customization, "customization"),
         (Self::Automations, "automations"),
         (Self::Account, "account"),
@@ -116,7 +121,10 @@ impl NotificationTarget {
     /// As the system keeps it beside the notification: a click may start the application long after it.
     fn written(&self) -> Vec<(&'static str, &str)> {
         match self {
-            Self::Chat(chat) => vec![(KIND, "chat"), (NAME, chat.as_str())],
+            Self::Chat { session, folder } => {
+                let within = folder.iter().map(|folder| (WITHIN, folder.as_str()));
+                [(KIND, "chat"), (NAME, session.as_str())].into_iter().chain(within).collect()
+            }
             Self::Run { automation, run } => {
                 vec![(KIND, "run"), (NAME, run.as_str()), (WITHIN, automation.as_str())]
             }
@@ -128,7 +136,10 @@ impl NotificationTarget {
     fn read<'a>(value: impl Fn(&str) -> Option<&'a str>) -> Option<Self> {
         let name = value(NAME)?;
         Some(match value(KIND)? {
-            "chat" => Self::Chat(SessionId::new(name).ok()?),
+            "chat" => {
+                let folder = value(WITHIN).and_then(|folder| CanonicalDirectory::new(folder).ok());
+                Self::Chat { session: SessionId::new(name).ok()?, folder }
+            }
             "run" => {
                 Self::Run { automation: AutomationId::new(value(WITHIN)?).ok()?, run: AutomationRunId::new(name).ok()? }
             }

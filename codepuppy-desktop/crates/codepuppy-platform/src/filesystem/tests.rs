@@ -365,9 +365,12 @@ fn a_folder_is_read_whole_or_not_at_all() {
         put(&scratch, path, content);
     }
     put(&scratch, ".git/HEAD", "ref");
-    let expected = files.map(|(path, content)| (path.to_owned(), content.as_bytes().to_vec()));
+    crate::make_executable(&scratch.path().join("scripts/lib/run.sh")).unwrap();
+    let read = files.map(|(path, content)| (path.to_owned(), content.as_bytes().to_vec()));
+    let programs = if cfg!(unix) { vec![String::from("scripts/lib/run.sh")] } else { Vec::new() };
+    let expected = FolderFiles { files: BTreeMap::from(read), programs: programs.into_iter().collect() };
     // Three files, two folders, six bytes.
-    assert_eq!(read_folder(scratch.path(), 5, 6), Ok(BTreeMap::from(expected)));
+    assert_eq!(read_folder(scratch.path(), 5, 6), Ok(expected));
     assert_eq!(read_folder(scratch.path(), 4, 6), Err(PreviewReadError::TooLarge));
     assert_eq!(read_folder(scratch.path(), 5, 5), Err(PreviewReadError::TooLarge));
     assert_eq!(read_folder(&scratch.path().join("gone"), 5, 6), Err(PreviewReadError::NotFound));
@@ -391,6 +394,16 @@ fn repository(tag: &str, files: &[(&str, &str)]) -> (Scratch, WorkspaceGit) {
         assert!(git.run(args, GIT_WRITE_TIMEOUT).unwrap().0.success(), "{args:?}");
     }
     (scratch, git)
+}
+
+/// Does this to the file at `path` as the list shows it now.
+fn act(
+    git: &WorkspaceGit,
+    action: fn(&WorkspaceGit, &str, Option<&RevisionToken>) -> Result<(), GitError>,
+    path: &str,
+) -> Result<(), GitError> {
+    let change = git.changes().unwrap().into_iter().find(|change| change.path == path).unwrap();
+    action(git, path, change.seen.as_ref())
 }
 
 fn listed(git: &WorkspaceGit) -> Vec<(String, GitChangeKind, u32, u32)> {
@@ -434,18 +447,120 @@ fn changes_are_listed_shown_staged_and_reverted_one_file_at_a_time() {
     assert_eq!(git.hunks("old.txt").unwrap()[0].lines, [(GitLineKind::Removed, String::from("old"))]);
 
     // `[1]` is a name here, not a pattern that would also reach `1.md`.
-    git.revert("报告 [1].md").unwrap();
+    act(&git, WorkspaceGit::revert, "报告 [1].md").unwrap();
     assert_eq!(std::fs::read_to_string(scratch.path().join("报告 [1].md")).unwrap(), "甲\n");
-    git.stage("src/lib.rs").unwrap();
-    git.stage("old.txt").unwrap();
+    act(&git, WorkspaceGit::stage, "src/lib.rs").unwrap();
+    act(&git, WorkspaceGit::stage, "old.txt").unwrap();
     assert_eq!(listed(&git), all[..1], "what is staged differs from the working tree no more");
     // Reverting puts back what was staged, not the last commit.
     put(&scratch, "src/lib.rs", "gone\n");
-    git.revert("src/lib.rs").unwrap();
+    act(&git, WorkspaceGit::revert, "src/lib.rs").unwrap();
     assert_eq!(std::fs::read_to_string(scratch.path().join("src/lib.rs")).unwrap(), "one\n2\nthree\nfour\n");
 
-    assert_eq!(git.revert("new/file.txt"), Err(GitError::Refused));
+    assert_eq!(act(&git, WorkspaceGit::revert, "new/file.txt"), Err(GitError::Refused));
     assert!(scratch.path().join("new/file.txt").exists(), "reverting a new file never deletes it");
+}
+
+#[test]
+fn what_was_saved_since_a_change_was_listed_is_neither_put_back_nor_staged() {
+    let (scratch, git) = repository("since", &[("a.txt", "a\n"), ("gone.txt", "gone\n"), ("large.bin", "large\n")]);
+    let read = |path: &str| std::fs::read_to_string(scratch.path().join(path)).unwrap();
+    let seen = |path: &str| git.changes().unwrap().into_iter().find(|change| change.path == path).unwrap().seen;
+    let staged = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+
+    put(&scratch, "a.txt", "mine\n");
+    let drawn = seen("a.txt");
+    // As long as before.
+    put(&scratch, "a.txt", "ours\n");
+    assert_eq!(git.revert("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(git.stage("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!((read("a.txt").as_str(), &*staged("a.txt")), ("ours\n", &b"a\n"[..]));
+    // Written again as it was, it is what was seen.
+    put(&scratch, "a.txt", "mine\n");
+    git.stage("a.txt", drawn.as_ref()).unwrap();
+    assert_eq!(&*staged("a.txt"), b"mine\n");
+
+    // A file that was deleted when it was listed, and is there again or has a folder in its place.
+    std::fs::remove_file(scratch.path().join("gone.txt")).unwrap();
+    assert_eq!(seen("gone.txt"), None);
+    put(&scratch, "gone.txt", "new\n");
+    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    std::fs::remove_file(scratch.path().join("gone.txt")).unwrap();
+    put(&scratch, "gone.txt/kept", "kept\n");
+    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(read("gone.txt/kept"), "kept\n");
+    git.stage("gone.txt", None).unwrap();
+
+    // One that is too large to be read for the list.
+    let large = |last: u8| {
+        let mut file = std::fs::File::create(scratch.path().join("large.bin")).unwrap();
+        file.set_len(SEEN_BYTES + 1).unwrap();
+        std::io::Write::write_all(&mut file, &[last]).unwrap();
+    };
+    large(1);
+    let drawn = seen("large.bin");
+    large(2);
+    assert_eq!(git.stage("large.bin", drawn.as_ref()), Err(GitError::Changed));
+    git.revert("large.bin", seen("large.bin").as_ref()).unwrap();
+    assert_eq!(read("large.bin"), "large\n");
+}
+
+/// Git may be at work on a file for long, as the filters of a repository do what they like. Here they have another
+/// program save it at that moment: that text is still there, and nothing says it was put back or staged.
+#[test]
+fn what_is_saved_while_git_works_on_a_file_stays() {
+    let files = [("a.txt", "a\n"), ("gone.txt", "gone\n"), (".gitattributes", "*.txt filter=slow\n")];
+    let (scratch, git) = repository("meanwhile", &files);
+    let place = |path: &str| scratch.path().join(path);
+    let read = |path: &str| std::fs::read_to_string(place(path)).unwrap();
+    let seen = |path: &str| git.changes().unwrap().into_iter().find(|change| change.path == path).unwrap().seen;
+    let saves = |kind: &str, path: &str| {
+        let filter = format!("cat; echo theirs > {path}.new; mv {path}.new {path}");
+        assert!(git.run(&["config", &format!("filter.slow.{kind}"), &filter], GIT_READ_TIMEOUT).unwrap().0.success());
+    };
+    put(&scratch, "a.txt", "mine\n");
+    let drawn = seen("a.txt");
+    saves("smudge", "a.txt");
+    assert_eq!(git.revert("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(read("a.txt"), "theirs\n");
+    std::fs::remove_file(place("gone.txt")).unwrap();
+    saves("smudge", "gone.txt");
+    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(read("gone.txt"), "theirs\n");
+    put(&scratch, "a.txt", "mine\n");
+    saves("clean", "a.txt");
+    assert_eq!(git.stage("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(read("a.txt"), "theirs\n");
+    let left: Vec<_> = std::fs::read_dir(scratch.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(!left.iter().any(|name| name.to_string_lossy().starts_with(".codepuppy")), "{left:?}");
+}
+
+/// What is put back is the file as git has it, and not only its text.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_put_back_is_as_git_has_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let files =
+        [("run.sh", "one\n"), ("deep/er/gone.txt", "gone\n"), ("a.txt", "a\n"), (".gitattributes", "a.txt eol=crlf\n")];
+    let (scratch, git) = repository("as-git-has-it", &files);
+    let place = |path: &str| scratch.path().join(path);
+    let runs = |path: &str, may: bool| {
+        std::fs::set_permissions(place(path), PermissionsExt::from_mode(if may { 0o755 } else { 0o644 })).unwrap();
+    };
+    let is_run = |path: &str| std::fs::metadata(place(path)).unwrap().permissions().mode() & 0o111 != 0;
+    runs("run.sh", true);
+    act(&git, WorkspaceGit::stage, "run.sh").unwrap();
+    runs("run.sh", false);
+    runs("a.txt", true);
+    put(&scratch, "a.txt", "mine\n");
+    std::fs::remove_dir_all(place("deep")).unwrap();
+    for path in ["run.sh", "a.txt", "deep/er/gone.txt"] {
+        act(&git, WorkspaceGit::revert, path).unwrap();
+    }
+    assert_eq!((is_run("run.sh"), is_run("a.txt")), (true, false));
+    assert_eq!(std::fs::read(place("a.txt")).unwrap(), b"a\r\n");
+    assert_eq!(std::fs::read(place("deep/er/gone.txt")).unwrap(), b"gone\n");
+    assert_eq!(listed(&git), []);
 }
 
 #[test]
@@ -459,7 +574,7 @@ fn git_never_reaches_outside_the_workspace_or_into_its_own_storage() {
     assert_eq!(listed(&inner), [(String::from("a.txt"), GitChangeKind::Modified, 1, 1)]);
     assert_eq!((git.prefix(), inner.prefix()), (Ok(String::new()), Ok(String::from("inner/"))));
     for path in ["../b.txt", "/etc/hosts", ".git/config", "sub/.GIT/config", "", "."] {
-        for refused in [inner.stage(path), inner.revert(path), inner.hunks(path).map(drop)] {
+        for refused in [inner.stage(path, None), inner.revert(path, None), inner.hunks(path).map(drop)] {
             assert_eq!(refused, Err(GitError::Outside), "{path}");
         }
     }
@@ -480,8 +595,8 @@ fn a_file_behind_a_link_out_of_the_workspace_is_neither_staged_nor_reverted() {
     put(&away, "a.txt", "theirs\n");
     std::fs::remove_dir_all(scratch.path().join("folder")).unwrap();
     std::os::unix::fs::symlink(away.path(), scratch.path().join("folder")).unwrap();
-    assert_eq!(git.stage("folder/a.txt"), Err(GitError::Outside));
-    assert_eq!(git.revert("folder/a.txt"), Err(GitError::Outside));
+    assert_eq!(git.stage("folder/a.txt", None), Err(GitError::Outside));
+    assert_eq!(git.revert("folder/a.txt", None), Err(GitError::Outside));
     assert_eq!(std::fs::read_to_string(away.path().join("a.txt")).unwrap(), "theirs\n");
 }
 

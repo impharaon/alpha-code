@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use codepuppy_contracts::layout::DataRootLayout;
 use codepuppy_platform::packaging::application_identifier;
 use codepuppy_platform::system::notifications::{
-    Notice, NotificationPermission, NotificationPort, NotificationTarget, SystemNotifications,
+    Notice, NotificationPage, NotificationPermission, NotificationPort, NotificationTarget, SystemNotifications,
 };
-use codepuppy_workspace::link_to_run;
+use codepuppy_workspace::{link_to_chat, link_to_run};
 
 use crate::bootstrap::{LaterLaunch, WINDOW_TITLE};
 
@@ -51,6 +51,17 @@ impl Notices {
     }
 }
 
+/// Where a click on what is about `page` leads. What is read of the chats and the engine is on the settings.
+const fn link_to(page: NotificationPage) -> &'static str {
+    match page {
+        NotificationPage::Models => "codepuppy://settings?section=models",
+        NotificationPage::Customization => "codepuppy://extensions",
+        NotificationPage::Automations => "codepuppy://automations",
+        NotificationPage::Account => "codepuppy://settings?section=account",
+        NotificationPage::Settings => "codepuppy://settings?section=diagnostics",
+    }
+}
+
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// What the clicks ask for that nobody took yet.
@@ -70,13 +81,13 @@ impl NoticeClicks {
 
     /// The user clicked the notice about `target`. Any thread.
     pub fn on(&self, target: &NotificationTarget) {
-        let links = match target {
-            NotificationTarget::Run { automation, run } => vec![link_to_run(automation, run)],
-            // Nothing tells of these yet. The application comes forward.
-            NotificationTarget::Chat(_) | NotificationTarget::Page(_) => Vec::new(),
+        let link = match target {
+            NotificationTarget::Run { automation, run } => link_to_run(automation, run),
+            NotificationTarget::Chat { session, folder } => link_to_chat(session, folder.as_ref()),
+            NotificationTarget::Page(page) => link_to(*page).to_owned(),
         };
         let mut clicked = self.lock();
-        clicked.launches.push(LaterLaunch { links, ..LaterLaunch::default() });
+        clicked.launches.push(LaterLaunch { links: vec![link], is_click: true, ..LaterLaunch::default() });
         let wake = clicked.wake.clone();
         drop(clicked);
         if let Some(wake) = wake {

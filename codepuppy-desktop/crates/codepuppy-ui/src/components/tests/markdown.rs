@@ -164,6 +164,31 @@ fn the_button_of_code_copies_it_and_says_so_for_a_moment() {
 }
 
 #[test]
+fn a_figure_is_opened_by_itself_once_all_of_it_is_there() {
+    let words = "看图：\n\n```mermaid\ngraph TD\n```\n\n```rust\nfn main() {}\n```\n\n```DataTable\n{}\n```";
+    let page = |is_streaming| nodes![Markdown::new(ANSWER, words).streaming(is_streaming).opens("figures")];
+    let button = |index: usize| format!("{}:open", block(index));
+    let shown = |rt: &Runtime<Window>| -> Vec<usize> {
+        let keys: Vec<_> = rt.elements().into_iter().filter_map(|info| info.key).collect();
+        (0..4).filter(|index| keys.contains(&button(*index))).collect()
+    };
+    let mut rt = window(page(true));
+    assert_eq!(shown(&rt), [1], "the last one is still written");
+    show(&mut rt, page(false));
+    assert_eq!(shown(&rt), [1, 3], "code is read where it stands");
+    assert_eq!(element(&rt, &button(3)).label.as_deref(), Some("在预览中打开"));
+    press_at(&mut rt, &button(3));
+    press_at(&mut rt, &button(1));
+    assert_eq!(sent(&mut rt), [choose("figures", 3), choose("figures", 1)]);
+    let told: Vec<_> = (0..5).map(|number| markdown_block(words, number)).collect();
+    let figure = |language: &str, source: &str| Some((text(language), text(source)));
+    assert_eq!(told, [None, figure("mermaid", "graph TD"), None, figure("DataTable", "{}"), None]);
+    // A page that opens none has no button for it.
+    show(&mut rt, answer(words));
+    assert_eq!(shown(&rt), [0_usize; 0]);
+}
+
+#[test]
 fn the_button_of_code_claims_nothing_when_the_clipboard_refuses_or_the_code_is_another() {
     let button = format!("{}:copy", block(0));
     let label = |rt: &Runtime<Window>| element(rt, &button).label.unwrap_or_default();

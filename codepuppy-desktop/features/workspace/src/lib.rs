@@ -10,6 +10,7 @@
 //! [`Message`].
 #![forbid(unsafe_code)]
 
+mod comments;
 mod files;
 mod preview;
 mod review;
@@ -19,13 +20,17 @@ mod turn;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
+use codepuppy_contracts::primitives::{LeaseId, ResourceLease, RevisionToken};
 use codepuppy_contracts::terminal::TerminalView;
+pub use comments::{
+    TURN_COMMENT_CANCEL_COMMAND, TURN_COMMENT_EDITOR_KEY, TURN_COMMENT_KEY, TURN_COMMENT_SAVE_COMMAND,
+    TURN_COMMENTS_KEY, TurnNote,
+};
 pub use turn::{
     TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
 };
 
-use codepuppy_ui::components::{Item, TabbedPage, Tabs};
+use codepuppy_ui::components::{Item, JsonRow, MarkdownFile, TabbedPage, Tabs, markdown_link};
 use codepuppy_ui::{Command, IconName, Message, Node, TerminalAct, UiIntent};
 
 /// Key of the tabs of the page.
@@ -42,14 +47,15 @@ pub const FOLDER_OPTION_KEY: &str = "workspace/folder-option";
 pub const WAY_KEY: &str = "workspace/way";
 /// Key of the menu of the open folder, behind a right click on [`WAY_KEY`].
 pub const FOLDER_MENU_KEY: &str = "workspace/folder-menu";
-/// Key of the list of files.
+/// Key of the list of files; the row of each has the key [`tree_row_key`](codepuppy_ui::components::tree_row_key)
+/// makes of it and the name.
 pub const FILES_KEY: &str = "workspace/files";
-/// Shared key of the rows of files (each gets `#<row>` appended when there are several).
-pub const FILE_OPTION_KEY: &str = "workspace/file";
 /// Key of the changed files list.
 pub const CHANGES_KEY: &str = "workspace/changes";
 /// Key of the unified diff lines of the selected change.
 pub const HUNKS_KEY: &str = "workspace/hunks";
+/// Key of the lines a save of the file that is edited changes.
+pub const DRAFT_DIFF_KEY: &str = "workspace/draft-diff";
 /// Key of the tabs of the terminals.
 pub const TERMINALS_KEY: &str = "workspace/terminals";
 /// Which terminal the button of its tab closes.
@@ -66,6 +72,10 @@ pub const PREVIEW_SURFACE_KEY: &str = "workspace/preview-surface";
 
 /// Key of the picture of an image, in [`PREVIEW_SURFACE_KEY`].
 pub const PICTURE_KEY: &str = "workspace/preview-picture";
+/// Key of the choice between a text in Markdown as it reads and as it is written.
+pub const READ_AS_KEY: &str = "workspace/preview-reads";
+/// Key of a text in Markdown as it reads, and of its links.
+pub const MARKDOWN_KEY: &str = "workspace/preview-markdown";
 /// Key of the menu of the file that is open.
 pub const FILE_MENU_KEY: &str = "workspace/file-menu";
 /// Key of the menu that says which changes are shown.
@@ -303,6 +313,8 @@ pub struct ChangedFileView {
     pub kind: ChangeKind,
     pub additions: u32,
     pub deletions: u32,
+    /// What the file held then, `None` when there was none.
+    pub seen: Option<RevisionToken>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -386,6 +398,8 @@ pub enum PreviewFormat {
     Markdown,
     Image,
     Office(OfficeKindView),
+    Sound,
+    Film,
     /// Documents and rich blocks in the networkless HTML preview sandbox.
     HtmlSandbox,
     McpApp,
@@ -402,6 +416,8 @@ impl PreviewFormat {
             Self::Office(OfficeKindView::Xlsx) => "XLSX",
             Self::Office(OfficeKindView::Pptx) => "PPTX",
             Self::Office(OfficeKindView::Pdf) => "PDF",
+            Self::Sound => "AUDIO",
+            Self::Film => "VIDEO",
             Self::HtmlSandbox => "HTML",
             Self::McpApp => "MCP",
         }
@@ -419,7 +435,10 @@ pub enum IntegrityBadge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewBodyView {
     Text {
-        text: String,
+        text: Arc<str>,
+        /// The file goes on after it.
+        more: bool,
+        laid: TextLaid,
     },
     /// The pages of an Office document or PDF, in [`PREVIEW_SURFACE_KEY`].
     Document {
@@ -433,6 +452,30 @@ pub enum PreviewBodyView {
     Image(ImageView),
     /// The native web view the preview domain places over [`PREVIEW_SURFACE_KEY`].
     NativeSurface,
+}
+
+/// How the words of a text stand on the page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TextLaid {
+    /// As the lines of the file.
+    #[default]
+    Lines,
+    /// As a file in Markdown reads. Its source is there as lines.
+    Page(MarkdownFile),
+    /// As the rows of a table, the first of them its head.
+    Table {
+        rows: Arc<[Vec<String>]>,
+        /// The file has more rows.
+        more: bool,
+    },
+    /// As the tree of a JSON document.
+    Tree {
+        rows: Vec<JsonRow>,
+        /// The document has more than these.
+        more: bool,
+    },
+    /// As lines, for the file is no JSON although its name says so.
+    NoJson,
 }
 
 /// What one page, sheet or slide says, laid out for a font of fixed width.
@@ -491,7 +534,8 @@ pub enum PreviewPaneState {
     Empty,
     Loading {
         format: Option<PreviewFormat>,
-        percent: Option<u8>,
+        /// How many bytes of it are read, and of how many where that is known.
+        read: Option<(u64, Option<u64>)>,
     },
     Ready {
         format: PreviewFormat,
@@ -537,6 +581,8 @@ pub struct PreviewPaneView {
     pub can_forward: bool,
     /// The file of the folder it is on, by its path in it; `None` for anything else.
     pub file: Option<String>,
+    /// The block of an answer it is on, by its language.
+    pub answer: Option<String>,
     /// What a native view shows can be made larger and smaller.
     pub zoom: Option<ZoomView>,
     /// The native view still lays the document out and shows nothing of it.
@@ -545,6 +591,11 @@ pub struct PreviewPaneView {
 }
 
 impl PreviewPaneView {
+    /// Whether it is on a block that is drawn and not read: it has no text to turn to.
+    fn is_drawn_block(&self) -> bool {
+        self.answer.as_ref().is_some_and(|language| !matches!(language.as_str(), "md" | "markdown"))
+    }
+
     /// What it is shown as, once that is known.
     const fn format(&self) -> Option<PreviewFormat> {
         match &self.state {
@@ -629,8 +680,10 @@ pub struct DraftView {
     pub saving: bool,
     /// Why the last save did not work.
     pub problem: Option<DraftProblemView>,
-    /// What a save changes in the file as it is known now: the lines that go, then those that come instead.
-    pub diff: Vec<DiffLineView>,
+    /// Everything a save changes in the file as it is known now.
+    pub diff: Vec<UnifiedDiffHunkView>,
+    /// The file holds no text any more, so nobody can say what a save changes.
+    pub incomparable: bool,
 }
 
 /// One row of [`DRAFT_KEY`].
@@ -737,6 +790,8 @@ pub struct ViewProps {
     /// The Finder shows the files of this computer.
     pub has_finder: bool,
     pub preview: PreviewPaneView,
+    /// A text in Markdown is shown as it is written.
+    pub shows_source: bool,
     pub edit: FileEdit,
     /// The edit of the file the preview shows.
     pub draft: Option<DraftView>,
@@ -768,6 +823,7 @@ impl ViewProps {
             folders: Vec::new(),
             has_finder: false,
             preview: PreviewPaneView::default(),
+            shows_source: false,
             edit: FileEdit::default(),
             draft: None,
         }
@@ -805,6 +861,40 @@ impl ViewProps {
     /// Whether the typed line names a folder: there is none yet, or another one is chosen.
     const fn types_folder(&self) -> bool {
         self.directory.is_none() || self.switching
+    }
+
+    /// Whether the file that is open is a text in Markdown, which is shown in two ways.
+    fn reads_markdown(&self) -> bool {
+        self.draft.is_none() && !self.preview.is_drawn_block() && self.markdown().is_some()
+    }
+
+    /// The address of the link with this number in a text in Markdown.
+    fn link_of_page(&self, number: usize) -> Option<String> {
+        let PreviewPaneState::Ready { body: PreviewBodyView::Text { text, laid, .. }, .. } = &self.preview.state else {
+            return None;
+        };
+        if let TextLaid::Page(file) = laid { file.link(number) } else { markdown_link(text, number) }
+    }
+
+    /// Whether a text in Markdown is seen as it reads.
+    fn draws_markdown(&self) -> bool {
+        self.draws_block() || (self.reads_markdown() && !self.shows_source)
+    }
+
+    /// Whether a block of an answer is seen as it is drawn there.
+    fn draws_block(&self) -> bool {
+        self.draft.is_none() && self.preview.is_drawn_block() && self.markdown().is_some()
+    }
+
+    fn markdown(&self) -> Option<&str> {
+        match &self.preview.state {
+            PreviewPaneState::Ready {
+                format: PreviewFormat::Markdown,
+                body: PreviewBodyView::Text { text, .. },
+                ..
+            } => Some(text),
+            _ => None,
+        }
     }
 
     /// Whether the typed line is one of the file that is edited.
@@ -863,8 +953,10 @@ pub enum FeatureAction {
     OpenFile {
         path: String,
     },
+    /// Do this to a changed file, which is the one that was `seen` ([`ChangedFileView::seen`]).
     Change {
         path: String,
+        seen: Option<RevisionToken>,
         action: ChangeAction,
     },
     /// Read what the last turn changed.
@@ -924,6 +1016,10 @@ pub enum FeatureAction {
     SaveCopy {
         path: String,
     },
+    /// Show a text in Markdown as it is written, or as it reads.
+    ShowSource(bool),
+    /// Follow this link of the text in Markdown, as it is written there.
+    OpenLink(String),
 }
 
 /// The line the user types in.
@@ -974,11 +1070,14 @@ pub fn view(props: &ViewProps) -> Node {
     let tabs = Tabs::new(TABS_KEY, Message::NavWorkspace, rail.tabs().map(item), chosen).gap(gap).actions(actions);
     let page = TabbedPage::new("workspace/root", shown.message(), tabs);
     match shown {
+        WorkspaceTab::Review if review::is_empty(props) => page.children(review::view(props)),
         WorkspaceTab::Review => page.scrolls().children(review::view(props)),
+        WorkspaceTab::Files if files::is_empty(props) => page.children(vec![files::view(props)]),
         WorkspaceTab::Files => page.scrolls().children(vec![files::view(props)]),
         WorkspaceTab::Terminal => page.children(vec![terminals::view(props)]),
-        WorkspaceTab::Preview if preview::fills(props) => page.children(preview::view(props)),
-        WorkspaceTab::Preview => page.scrolls().children(preview::view(props)),
+        WorkspaceTab::Preview if props.draws_block() => page.scrolls().subtle().children(preview::view(props)),
+        WorkspaceTab::Preview if preview::scrolls(props) => page.scrolls().children(preview::view(props)),
+        WorkspaceTab::Preview => page.children(preview::view(props)),
     }
     .into()
 }
@@ -1041,8 +1140,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(DISCARD_FILE_COMMAND) => {
             props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)
         }
-        UiIntent::Command(TURN_ALL_COMMAND | TURN_READ_COMMAND)
-        | UiIntent::Choose { listbox: TURN_LAYOUT_KEY, .. }
+        UiIntent::Command(
+            TURN_ALL_COMMAND | TURN_READ_COMMAND | TURN_COMMENT_SAVE_COMMAND | TURN_COMMENT_CANCEL_COMMAND,
+        )
+        | UiIntent::Choose { listbox: TURN_LAYOUT_KEY | TURN_COMMENTS_KEY, .. }
         | UiIntent::Diff { .. }
             if props.reviews(ReviewShown::Turn) =>
         {
@@ -1061,6 +1162,12 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         UiIntent::Choose { listbox: FILES_SHOWN_KEY, index } if open && props.is_on(WorkspaceTab::Files) => {
             FilesShown::ALL.get(index).copied().map(FeatureAction::ShowFiles)
+        }
+        UiIntent::Choose { listbox: READ_AS_KEY, index } if props.reads_markdown() => {
+            (index < 2).then_some(FeatureAction::ShowSource(index == 1))
+        }
+        UiIntent::Choose { listbox: MARKDOWN_KEY, index } if props.draws_markdown() => {
+            props.link_of_page(index).map(FeatureAction::OpenLink)
         }
         UiIntent::Choose { listbox: WAY_KEY, index } if props.lists(FilesShown::All) => {
             let names: Vec<&str> = files::folder_names(&props.folder).collect();

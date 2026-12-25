@@ -120,16 +120,17 @@ fn journey(locale: Locale, system_dark: bool) {
     assert_eq!(host.window(id1).unwrap().surface, Surface::Settings);
     assert_accessible(&rt1);
     press(&mut rt1, "settings/tab-appearance");
-    let dark_choice = if system_dark { "settings/theme-option#1" } else { "settings/theme-option#2" };
+    let dark_choice = if system_dark { "settings/theme#0" } else { "settings/theme#1" };
     press(&mut rt1, dark_choice);
     settle_writes(&mut rt1);
     let saved = host.settings_snapshot().ui.unwrap().value.appearance.color_scheme;
     assert_ne!(saved, ThemeChoice::System);
     assert_eq!(host.presented(id1).unwrap().theme.choice, saved);
+    press(&mut rt1, "settings/tab-general");
     type_font_size(&mut rt1, 16);
     settle_writes(&mut rt1);
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
-    press(&mut rt1, Surface::Models.tab_key());
+    show_models(&mut rt1);
     assert_eq!(host.window(id1).unwrap().surface, Surface::Models);
     key(&mut rt1, Key::Command('L'), Mods::CMD | Mods::SHIFT);
     let toggled = host.window(id1).unwrap().theme;
@@ -252,7 +253,7 @@ fn without_an_engine_a_send_says_nothing_was_sent_and_keeps_the_draft() {
 /// The data root it lives in is returned too: it must outlive the host.
 /// Why nothing can be sent from `window` now.
 fn blocked_in(host: &DesktopHost, window: WindowId) -> Option<Message> {
-    host.window_models(window).send_block.map(Message::send_block)
+    host.window_models(window).send_block.map(|reason| Message::send_block(reason, false))
 }
 
 fn blocked_send_host(

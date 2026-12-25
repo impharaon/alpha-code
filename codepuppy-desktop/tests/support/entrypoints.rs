@@ -22,10 +22,12 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY, CLEAR_DATA_KEY};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
@@ -51,6 +53,7 @@ use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::{Component, DirectoryRow, Menu, MenuEntry, StatusMark, Toasts, menu_item_key, open_key};
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
+use codepuppy_workspace::ClearLevel;
 use feature_conversation::COMPOSER;
 use feature_customization::{ADD_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
@@ -64,10 +67,14 @@ use crate::support::*;
 /// 2026-12-22T04:00:00Z: inside the validity of the shipped signed catalog.
 pub const NOW: i64 = 1_797_912_000_000;
 
-pub const PATIENCE: Duration = Duration::from_secs(10);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub const ACCOUNT_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
+);
+
+pub const JOB_CANCELLED: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-cancel-result.json"
 );
 
 pub const JOB_STATUS: &str = include_str!(
@@ -94,6 +101,11 @@ pub const KEYWORDS: &str = include_str!(
 
 pub const MODEL_CATALOG: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+);
+
+/// The providers a user can bring a key of, as the platform's own serializer writes them.
+pub const PROVIDER_LIST: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
 );
 
 /// The value of a recorded contract sample.
@@ -222,6 +234,8 @@ pub struct PlatformState {
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
     pub issued: usize,
+    /// When the tokens end that are issued now, in seconds; a day after [`NOW`] unless a test says so.
+    pub tokens_end: Option<i64>,
     /// Tokens the platform does not take any more, although they have not expired.
     pub expired: BTreeSet<String>,
     /// How many refused requests have to be in flight before the first one is told.
@@ -233,7 +247,8 @@ pub struct PlatformState {
     pub summary: Value,
     /// The page of the ledger.
     pub ledger: Value,
-    /// The status the account service refuses a question with, by the line of it; 0 ends its connection.
+    /// The status the account service refuses a question with, or the platform that for its models, by the line of
+    /// it; 0 ends the connection of the account service.
     pub account_errors: BTreeMap<String, u16>,
     /// While set, a question about the account waits here before it is answered.
     pub account_reads: Option<Arc<StepGate>>,
@@ -241,10 +256,23 @@ pub struct PlatformState {
     pub without_credit: BTreeSet<String>,
     /// The models the platform offers now, by their ids in the recorded catalog.
     pub models: Vec<String>,
+    /// What the platform says of the providers a user can bring a key of. `Null`: it has no such route.
+    pub providers: Value,
+    /// The model services by their host, each with the keys it takes.
+    pub services: BTreeMap<String, Vec<String>>,
+    /// What the model services were asked, in order: the host and path, the key, and the question.
+    pub service_asked: Vec<(String, String, Value)>,
+    /// While set, a model service waits here before it answers.
+    pub service_answers: Option<Arc<StepGate>>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
+    /// The job each dispatch got by the key it came with: it gets the same one again (alpha-platform
+    /// `packages/gateway/src/lib/cloud-core.ts`).
+    pub taken: BTreeMap<String, String>,
     /// What the cloud does by itself, and what becomes of the next changes of that.
     pub schedules: Schedules,
+    /// What becomes of the next requests with a line; the ones after them are answered.
+    pub next: BTreeMap<String, VecDeque<Fate>>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
@@ -272,21 +300,58 @@ pub type MadeFile = (&'static str, &'static str, &'static [u8]);
 /// `routes/cloud-schedules.ts` keep them (revision 1bb0924).
 #[derive(Default)]
 pub struct Schedules {
-    /// Each as `ScheduleView` shows it.
+    /// Each as `ScheduleView` shows it, with whose it is ([`OWNER`]).
     pub kept: Vec<Value>,
     /// What becomes of the next changes; the ones after them are done.
     pub fates: VecDeque<Fate>,
+    /// While set, a change waits here before it arrives.
+    pub gate: Option<Arc<StepGate>>,
     /// Every change that arrived: its line and what it said.
     pub changes: Vec<(String, Value)>,
     /// What they started: the schedule, the job and when.
     pub fired: Vec<(String, String, i64)>,
+    /// The times they started nothing: the schedule, when and what `schedule_runs.outcome` says of it.
+    pub passed_over: Vec<(String, i64, &'static str)>,
     /// The files of the jobs.
     pub files: BTreeMap<String, Vec<MadeFile>>,
     made: usize,
 }
 
+/// Whose a schedule is. The platform finds one only for that account, and never shows this.
+pub const OWNER: &str = "tenant";
+
 impl Schedules {
-    pub fn change(&mut self, asked: &Asked) -> Reply {
+    fn is_of(kept: &Value, subject: &str) -> bool {
+        kept[OWNER] == json!(subject)
+    }
+
+    fn view(kept: &Value) -> Value {
+        let mut view = kept.clone();
+        view.as_object_mut().unwrap().remove(OWNER);
+        view
+    }
+
+    /// Those of `subject`.
+    fn of(&self, subject: &str) -> Value {
+        json!({ "schedules": self.kept.iter().filter(|kept| Self::is_of(kept, subject)).map(Self::view).collect::<Vec<_>>() })
+    }
+
+    /// Every time the schedule at `path` came, the last one first.
+    fn runs(&self, path: &str, subject: &str) -> Reply {
+        let id = path.rsplit('/').nth(1).unwrap();
+        if !self.kept.iter().any(|kept| kept["id"] == json!(id) && Self::is_of(kept, subject)) {
+            return Reply::Json(404, json!({ "error": "schedule not found" }));
+        }
+        let fired = self.fired.iter().filter(|(of, ..)| of == id);
+        let fired = fired.map(|(_, job, at)| (*at, json!(job), "dispatched"));
+        let passed = self.passed_over.iter().filter(|(of, ..)| of == id);
+        let mut runs: Vec<_> = fired.chain(passed.map(|(_, at, outcome)| (*at, Value::Null, *outcome))).collect();
+        runs.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        let row = |(at, job, outcome)| json!({ "schedule_id": id, "job_id": job, "fired_at": at, "outcome": outcome });
+        Reply::Json(200, json!({ "runs": runs.into_iter().take(50).map(row).collect::<Vec<_>>() }))
+    }
+
+    pub fn change(&mut self, asked: &Asked, subject: &str) -> Reply {
         let fate = self.fates.pop_front().unwrap_or(Fate::Done);
         if fate == Fate::Lost {
             return Reply::Lost;
@@ -297,18 +362,19 @@ impl Schedules {
         }
         let (verb, path) = asked.line.split_once(' ').unwrap();
         let id = path.strip_prefix("/v1/cloud/schedules/");
-        let at = self.kept.iter().position(|kept| Some(kept["id"].as_str().unwrap()) == id);
+        let is_it = |kept: &Value| Some(kept["id"].as_str().unwrap()) == id && Self::is_of(kept, subject);
+        let at = self.kept.iter().position(is_it);
         let answer = match (verb, at) {
             ("POST", _) => {
                 self.made += 1;
                 self.kept.push(json!({
                     "id": format!("sch_{}", self.made), "name": asked.body["name"], "cron": asked.body["cron"],
-                    "tz": "Asia/Shanghai", "envelope": asked.body["envelope"],
+                    "tz": asked.body.get("tz").unwrap_or(&json!("Asia/Shanghai")), "envelope": asked.body["envelope"],
                     "enabled": asked.body.get("enabled").unwrap_or(&json!(true)), "next_fire_at": NOW + 3_600_000,
                     "last_job_id": null, "consecutive_failures": 0, "disabled_reason": null, "created_at": NOW,
-                    "updated_at": NOW,
+                    "updated_at": NOW, OWNER: subject,
                 }));
-                Reply::Json(201, self.kept.last().unwrap().clone())
+                Reply::Json(201, Self::view(self.kept.last().unwrap()))
             }
             (_, None) => Reply::Json(404, json!({ "error": "schedule not found" })),
             ("DELETE", Some(at)) => {
@@ -324,18 +390,20 @@ impl Schedules {
                     kept["consecutive_failures"] = json!(0);
                     kept["disabled_reason"] = Value::Null;
                 }
-                Reply::Json(200, self.kept[at].clone())
+                Reply::Json(200, Self::view(&self.kept[at]))
             }
         };
         if fate == Fate::AnswerLost { Reply::Lost } else { answer }
     }
 
-    /// The jobs since the time the query names.
-    fn since(&self, query: &str) -> Value {
+    /// The jobs of `subject` since the time the query names.
+    fn since(&self, query: &str, subject: &str) -> Value {
         let named = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
         assert_eq!(named("origin"), Some("schedule"));
         let since: i64 = named("since").unwrap().parse().unwrap();
-        let jobs = self.fired.iter().filter(|(.., at)| *at >= since);
+        let is_anothers =
+            |id: &String| self.kept.iter().any(|kept| kept["id"] == json!(id) && !Self::is_of(kept, subject));
+        let jobs = self.fired.iter().filter(|(of, _, at)| *at >= since && !is_anothers(of));
         let jobs = jobs.map(|(schedule, job, at)| json!({ "schedule_id": schedule, "job_id": job, "fired_at": at }));
         json!({ "jobs": jobs.collect::<Vec<_>>() })
     }
@@ -381,8 +449,12 @@ pub fn subject_of(token: &str) -> String {
 
 /// An access token as the platform issues it, unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
+    access_token_until(subject, purpose, serial, NOW / 1000 + 86_400)
+}
+
+fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": NOW / 1000 + 86_400,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -394,8 +466,9 @@ impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
         let serial = self.issued;
+        let end = self.tokens_end.unwrap_or(NOW / 1000 + 86_400);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), serial)))
+            (scope.wire().to_owned(), Value::String(access_token_until(subject, scope.wire(), serial, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({
@@ -420,6 +493,7 @@ impl Platform {
             models: vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()],
             summary: sample(ACCOUNT_SUMMARY),
             ledger: sample(LEDGER_PAGE),
+            providers: sample(PROVIDER_LIST),
             ..PlatformState::default()
         };
         let state = Arc::new(Mutex::new(state));
@@ -427,7 +501,35 @@ impl Platform {
         Platform { url: serve(move |asked| Self::answer(&held, asked)), state }
     }
 
+    /// What the model service at `place` (its host, and the path there) answers.
+    fn answer_as_service(state: &Mutex<PlatformState>, place: &str, asked: &Asked) -> Reply {
+        let key = asked.bearer.clone().or_else(|| asked.headers.get("x-api-key").cloned()).unwrap_or_default();
+        let (known, held, is_offline) = {
+            let mut state = state.lock().unwrap();
+            state.service_asked.push((place.to_owned(), key.clone(), asked.body.clone()));
+            let host = place.split('/').next().unwrap();
+            (state.services.get(host).cloned(), state.service_answers.clone(), state.offline)
+        };
+        if let Some(gate) = held {
+            gate.pass();
+        }
+        match known {
+            _ if is_offline => Reply::Lost,
+            None => Reply::Lost,
+            Some(keys) if keys.contains(&key) => {
+                Reply::Json(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" } }] }))
+            }
+            // Some repeat what they were sent.
+            Some(_) => {
+                Reply::Json(401, json!({ "error": { "message": format!("Incorrect API key provided: {key}") } }))
+            }
+        }
+    }
+
     pub fn answer(state: &Mutex<PlatformState>, asked: &Asked) -> Reply {
+        if let Some(place) = asked.line.split_once(' ').and_then(|(_, path)| path.strip_prefix("/service/")) {
+            return Self::answer_as_service(state, place, asked);
+        }
         let subject = asked.bearer.as_deref().map(subject_of);
         let (refused, dispatches) = {
             let mut state = state.lock().unwrap();
@@ -450,22 +552,50 @@ impl Platform {
             let file = state.lock().unwrap().catalog.get(file).cloned();
             return file.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
         }
+        let (gate, fate) = {
+            let mut state = state.lock().unwrap();
+            let is_change = path.starts_with("/v1/cloud/schedules") && !asked.line.starts_with("GET ");
+            let fate = state.next.get_mut(&asked.line).and_then(VecDeque::pop_front);
+            (state.schedules.gate.clone().filter(|_| is_change), fate)
+        };
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        let is_dispatch = asked.line == "POST /v1/cloud/jobs";
+        match fate {
+            Some(Fate::AnswerLost) if is_dispatch => {}
+            Some(Fate::Lost | Fate::AnswerLost) => return Reply::Lost,
+            Some(Fate::Refused(status, code)) => {
+                return Reply::Json(status, json!({ "error": "refused", "code": code }));
+            }
+            Some(Fate::Done) | None => {}
+        }
         if path.starts_with("/connector/") {
             // It serves who signed in, and only the engine holds that credential.
             return Reply::Json(401, Value::Null);
         }
-        if asked.line == "POST /v1/cloud/jobs" {
+        if is_dispatch {
             // Decided before the wait: it is the account that asked, whoever is signed in by then.
             let job = {
                 let mut state = state.lock().unwrap();
-                state.dispatched.push(asked.body.clone());
-                if asked.body.is_null() {
-                    state.uploaded.push(asked.bytes.clone());
+                let key = asked.headers.get("idempotency-key").map(|key| format!("{subject} {key}"));
+                match key.as_ref().and_then(|key| state.taken.get(key)).cloned() {
+                    Some(job) => job,
+                    None => {
+                        state.dispatched.push(asked.body.clone());
+                        if asked.body.is_null() {
+                            state.uploaded.push(asked.bytes.clone());
+                        }
+                        let job = format!("job_{}_{}", subject, state.dispatched.len());
+                        state.jobs.insert(job.clone(), json!("queued"));
+                        state.taken.extend(key.map(|key| (key, job.clone())));
+                        job
+                    }
                 }
-                let job = format!("job_{}_{}", subject, state.dispatched.len());
-                state.jobs.insert(job.clone(), json!("queued"));
-                job
             };
+            if fate == Some(Fate::AnswerLost) {
+                return Reply::Lost;
+            }
             if let Some(gate) = dispatches {
                 gate.pass();
             }
@@ -529,7 +659,12 @@ impl Platform {
                 let html = vec![("Content-Type", String::from("text/html"))];
                 Reply::Raw(200, html, state.wallet_page.clone().into_bytes())
             }
-            "GET /v1/models" => Reply::Json(200, state.models()),
+            "GET /v1/models" => match state.account_errors.get(&asked.line).copied() {
+                None => Reply::Json(200, state.models()),
+                Some(0) => Reply::Lost,
+                Some(status) => Reply::Json(status, json!({ "error": "refused" })),
+            },
+            "GET /v1/byok-catalog" if !state.providers.is_null() => Reply::Json(200, state.providers.clone()),
             "GET /api/chat-archive/keywords" => Reply::Json(200, sample(KEYWORDS)),
             "POST /api/chat-archive/turns" => {
                 let form = String::from_utf8_lossy(&asked.bytes);
@@ -538,11 +673,19 @@ impl Platform {
                 state.archive_forms.push(asked.bytes.clone());
                 Reply::Json(200, json!({}))
             }
-            "GET /v1/cloud/schedules" => Reply::Json(200, json!({ "schedules": state.schedules.kept })),
-            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked),
-            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query)),
+            "GET /v1/cloud/schedules" => Reply::Json(200, state.schedules.of(&subject)),
+            line if line.starts_with("GET /v1/cloud/schedules/") => state.schedules.runs(path, &subject),
+            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked, &subject),
+            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query, &subject)),
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
+            }
+            _ if asked.line.starts_with("POST /v1/cloud/jobs/") && path.ends_with("/cancel") => {
+                let job = path.rsplit('/').nth(1).unwrap();
+                state.jobs.insert(job.to_owned(), json!("cancelling"));
+                let mut said = sample(JOB_CANCELLED);
+                said["job_id"] = json!(job);
+                Reply::Json(202, said)
             }
             _ if path.starts_with("/v1/cloud/artifacts/") => state.schedules.content(path.rsplit('/').nth(1).unwrap()),
             line if line.starts_with("GET /v1/cloud/jobs/") => {
@@ -579,6 +722,12 @@ impl Platform {
         self.state().asked.iter().filter(|(asked, _)| asked == line).count()
     }
 
+    /// Every request in order but those for the list of the providers: every start asks for it, whoever is
+    /// signed in.
+    pub fn asked_on_purpose(&self) -> Vec<(String, Option<String>)> {
+        self.state().asked.iter().filter(|(line, _)| line != PROVIDER_LIST_LINE).cloned().collect()
+    }
+
     /// Whose credentials the requests for `line` carried.
     pub fn askers(&self, line: &str) -> Vec<String> {
         let state = self.state();
@@ -586,10 +735,19 @@ impl Platform {
     }
 }
 
+/// How the list of the providers a user can bring a key of is asked for.
+pub const PROVIDER_LIST_LINE: &str = "GET /v1/byok-catalog";
+
 /// Fixed addresses elsewhere, and where the platform of the test answers for them: the published
-/// catalog, and the server of the published connector.
-pub const ELSEWHERE: [(&str, &str); 2] =
-    [("https://codepuppy.cn/catalog/", "/catalog/"), ("https://mcp.supabase.com/", "/connector/")];
+/// catalog, the server of the published connector, and the services of models.
+pub const ELSEWHERE: [(&str, &str); 6] = [
+    ("https://codepuppy.cn/catalog/", "/catalog/"),
+    ("https://mcp.supabase.com/", "/connector/"),
+    ("https://api.deepseek.com/", "/service/api.deepseek.com/"),
+    ("https://api.minimaxi.com/", "/service/api.minimaxi.com/"),
+    ("https://llm.example.com/", "/service/llm.example.com/"),
+    ("https://next.example.com/", "/service/next.example.com/"),
+];
 
 /// The network of Production: its own client, except that this computer is all there is.
 pub struct ThisComputer {
@@ -612,7 +770,7 @@ impl HttpExchangePort for ThisComputer {
             return Err(TransportFailure::Unreachable);
         };
         let local = HttpUrl::parse(&local).unwrap();
-        self.client.exchange(&HttpRequest::new(request.verb(), local, request.timeout()))
+        self.client.exchange(&request.answered_at(local))
     }
 }
 
@@ -723,7 +881,8 @@ pub struct EngineState {
     pub models: Vec<(String, String)>,
     /// It does not read out what was said in a session.
     pub mute: bool,
-    /// The next command that is run falls silent about it: its answer is lost, and it is [`Self::mute`] from then on.
+    /// The next command that is run falls silent about it: its answer is lost, no stream tells of its message, and
+    /// it is [`Self::mute`] from then on.
     pub falls_silent: bool,
     /// It does not say which commands there are.
     pub hides_commands: bool,
@@ -736,6 +895,10 @@ pub struct EngineState {
     /// The next command is not answered once its message is there. The answer stays with the test.
     pub holds_answer: bool,
     pub held: Vec<Sender<Reply>>,
+    /// It does not say what became of the next change of a queued prompt, and changes nothing.
+    pub keeps_next_queued: bool,
+    /// It does not take the next model a chat is given.
+    pub refuses_next_model: bool,
     /// It cannot say what a turn changed.
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
@@ -744,8 +907,26 @@ pub struct EngineState {
     pub connectors: BTreeMap<String, &'static str>,
     /// Those of them that are a process on this computer: there is no service to sign in with.
     pub local: BTreeSet<String>,
+    /// Those that do not start, each with what it says of that.
+    pub breaks: BTreeMap<String, &'static str>,
+    /// Where an engine keeps its sign-ins. Those of this one are below, and the file only says that it has some.
+    pub database: PathBuf,
+    /// The sign-ins it keeps, each with the connector it is for.
+    pub sign_ins: BTreeMap<String, String>,
+    /// It does not let go of a sign-in.
+    pub clings: bool,
+    /// While set, its answers to what sign-ins it keeps wait here: what it says was so as it was asked.
+    pub lists: Option<Arc<StepGate>>,
+    /// The user agrees to a sign-in only as it is being given up.
+    pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
+    /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
+    pub hung: bool,
+    /// How often it gave one.
+    pub beats: u64,
+    /// The engines the host ended because they gave none any more.
+    pub ended_hung: Vec<EngineGeneration>,
     /// The repositories it knows, as it lists them.
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
@@ -775,7 +956,10 @@ pub struct Engine {
 fn taken_in(file: &Value) -> Value {
     let inline = file["uri"].as_str().and_then(|uri| uri.strip_prefix("data:")?.split_once(";base64,"));
     inline.map_or_else(
-        || file.clone(),
+        || {
+            let source = json!({ "type": "uri", "uri": file["uri"] });
+            json!({ "data": "", "mime": "text/plain", "source": source, "name": file["name"] })
+        },
         |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
     )
 }
@@ -819,6 +1003,10 @@ impl EngineState {
     /// Runs the command `body` names in the chat `id`: what it makes is a message.
     fn run(&mut self, id: &str, body: &Value) -> Reply {
         self.commanded.push(body.clone());
+        if self.falls_silent {
+            // Who listens again hears what comes after it.
+            self.streams.clear();
+        }
         let known = self.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
         let is_there = self.vanishing.take().is_none_or(|gone| body["name"] != gone);
         let Some(command) = known.iter().find(|known| is_there && known["name"] == body["name"]) else {
@@ -862,12 +1050,20 @@ impl Engine {
         let document = |key| data_root.join(codepuppy_storage::relative_path(key));
         let platform = ["deepseek-v4-flash", "deepseek-v4-pro"].map(|model| (PLATFORM.to_owned(), model.to_owned()));
         let rules = document(LayoutKey::PolicyCapabilityRules);
-        let state = EngineState { platform: platform.to_vec(), rules, ..EngineState::default() };
+        let root = TempRoot::borrowed(data_root.to_path_buf(), BuildChannel::Dev);
+        let database = root.compose().engine_storage.database;
+        let state = EngineState { platform: platform.to_vec(), rules, database, ..EngineState::default() };
         let state = Arc::new(Mutex::new(state));
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
             let mut state = held.lock().unwrap();
-            let gate = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            while state.hung {
+                drop(state);
+                thread::sleep(Duration::from_millis(5));
+                state = held.lock().unwrap();
+            }
+            let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            let gate = renames.or_else(|| state.lists.clone().filter(|_| asked.line == "GET /api/credential"));
             let reply = Self::answer(&mut state, asked);
             drop(state);
             gate.iter().for_each(|gate| gate.pass());
@@ -916,6 +1112,7 @@ impl Engine {
                 let chat = state.chats.entry(id.to_owned()).or_default();
                 if chat.location.is_null() {
                     chat.location = asked.body["location"].clone();
+                    chat.model = asked.body["model"].clone();
                 }
                 data(json!({ "id": id, "location": chat.location }))
             }
@@ -934,6 +1131,9 @@ impl Engine {
             ("GET", ["mcp"]) => {
                 let row = |(name, status): (&String, &&str)| {
                     let mut listed = json!({ "name": name, "status": { "status": status } });
+                    if *status == "failed" {
+                        listed["status"]["error"] = json!(state.breaks.get(name));
+                    }
                     if !state.local.contains(name) {
                         listed["integrationID"] = json!(name);
                     }
@@ -946,8 +1146,9 @@ impl Engine {
                 Reply::Json(204, Value::Null)
             }
             ("POST", ["experimental", "mcp", name, "connect"]) => {
+                let is_broken = state.breaks.contains_key(*name);
                 if let Some(status) = state.connectors.get_mut(*name).filter(|status| **status != "needs_auth") {
-                    *status = "connected";
+                    *status = if is_broken { "failed" } else { "connected" };
                 }
                 Reply::Json(204, Value::Null)
             }
@@ -959,10 +1160,29 @@ impl Engine {
             ("POST", ["integration", id, "connect", "oauth"]) => {
                 data(json!({ "attemptID": "con_1", "url": format!("https://{id}.example.test/authorize?state=s") }))
             }
-            ("GET", ["integration", id, "connect", "oauth", _]) => {
+            ("GET", ["integration", _, "connect", "oauth", _]) if state.agrees_late => {
+                data(json!({ "status": "pending" }))
+            }
+            ("GET" | "DELETE", ["integration", id, "connect", "oauth", _]) => {
                 // The user agreed on the page: the engine holds the token from now on.
                 state.connectors.insert((*id).to_owned(), "disabled");
+                state.sign_ins.insert(format!("cred_{id}"), (*id).to_owned());
+                write(&state.database, b"");
                 data(json!({ "status": "complete" }))
+            }
+            ("GET", ["credential"]) => {
+                let row = |(id, of): (&String, &String)| {
+                    let value = json!({ "type": "oauth", "methodID": "oauth", "access": "FAKE-access" });
+                    json!({ "id": id, "integrationID": of, "label": "default", "value": value, "active": true })
+                };
+                data(state.sign_ins.iter().map(row).collect())
+            }
+            ("DELETE", ["credential", _]) if state.clings => refused(500, "UnknownError"),
+            ("DELETE", ["credential", id]) => {
+                if let Some(of) = state.sign_ins.remove(*id) {
+                    state.connectors.insert(of, "needs_auth");
+                }
+                Reply::Json(204, Value::Null)
             }
             (_, ["session", id, rest @ ..]) | (_, ["experimental", "session", id, rest @ ..]) => {
                 if !state.chats.contains_key(*id) {
@@ -1009,8 +1229,10 @@ impl Engine {
         match (method, rest) {
             ("GET", []) => {
                 let mut info = json!({ "id": id, "location": chat.location });
-                if !chat.model.is_null() {
-                    info["model"] = chat.model.clone();
+                for (name, value) in [("model", &chat.model), ("agent", &chat.agent)] {
+                    if !value.is_null() {
+                        info[name] = value.clone();
+                    }
                 }
                 if !chat.revert.is_null() {
                     info["revert"] = chat.revert.clone();
@@ -1045,6 +1267,7 @@ impl Engine {
                 state.compacted.push(id.to_owned());
                 data(json!({ "id": state.mint("msg"), "sessionID": id, "type": "compaction" }))
             }
+            ("POST", ["model"]) if std::mem::take(&mut state.refuses_next_model) => refused(500, "UnknownError"),
             ("POST", ["model"]) => {
                 chat.model = asked.body["model"].clone();
                 done()
@@ -1125,17 +1348,26 @@ impl Engine {
                 if chat.running {
                     state.end_turn(id, "interrupted");
                 }
+                // It goes on with what steers, and leaves the rest waiting.
+                let steers = |queued: &Value| queued["delivery"] == "steer" && asked.query == "resume=true";
+                let waiting = state.chats[id].inbox.clone();
+                for queued in waiting.iter().filter(|queued| steers(queued)) {
+                    state.deliver(id, queued);
+                }
                 done()
             }
             ("GET", ["inbox"]) => data(chat.inbox.clone().into()),
+            ("PATCH", ["inbox", _]) if std::mem::take(&mut state.keeps_next_queued) => refused(500, "UnknownError"),
             ("PATCH", ["inbox", item]) => {
-                let Some(queued) = chat.inbox.iter_mut().find(|queued| queued["id"] == *item) else {
-                    return refused(409, "ConflictError");
-                };
-                queued["delivery"] = asked.body["delivery"].clone();
-                if asked.body["delivery"] == "steer" {
-                    let queued = queued.clone();
-                    state.deliver(id, &queued);
+                let delivery = &asked.body["delivery"];
+                let changes = |queued: &&mut Value| queued["id"] == *item && queued["delivery"] != *delivery;
+                let Some(queued) = chat.inbox.iter_mut().find(changes) else { return refused(409, "ConflictError") };
+                queued["delivery"] = delivery.clone();
+                let changed = json!({ "sessionID": id, "inboxID": item, "delivery": delivery });
+                let begins = (*delivery == "steer" && !chat.running).then(|| queued.clone());
+                state.publish("session.inbox.delivery.changed", &changed, id);
+                if let Some(item) = begins {
+                    state.deliver(id, &item);
                 }
                 done()
             }
@@ -1284,7 +1516,9 @@ impl Engine {
             state.asking.clear();
             state.chats.values_mut().for_each(|chat| chat.running = false);
             let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
-            (EngineInstanceId(at as u64 + 1), start.generation)
+            let ended = (EngineInstanceId(at as u64 + 1), start.generation);
+            state.hung = false;
+            ended
         };
         self.disconnect_engine(instance);
         let watcher = self.watcher.lock().unwrap().clone();
@@ -1380,6 +1614,23 @@ impl EngineActivatorPort for Engine {
         drop(connections);
     }
 
+    fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+        let mut state = self.state();
+        state.beats += u64::from(!state.hung);
+        Some(state.beats)
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        let hung = {
+            let mut state = self.state();
+            let generation = state.starts[instance.0 as usize - 1].generation;
+            state.ended_hung.push(generation);
+            state.starts.len() as u64 == instance.0
+        };
+        assert!(hung, "only the last one can hang");
+        self.crash();
+    }
+
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
         *self.watcher.lock().unwrap() = Some(watcher);
     }
@@ -1404,6 +1655,8 @@ pub struct World {
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
     pub ids: Arc<SequentialIdMint>,
+    /// What opens the user's files; nothing does unless a test says so.
+    pub user_files: UserFiles,
 }
 
 impl World {
@@ -1442,6 +1695,7 @@ impl World {
             keys: Arc::new(keys),
             clock: Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))),
             ids: Arc::default(),
+            user_files: UserFiles::default(),
         }
     }
 
@@ -1468,11 +1722,22 @@ impl World {
 
     /// The same for the claim the engine was made for.
     pub fn compose_on(&self, engine: Arc<dyn EngineActivatorPort>, instance: RunningInstance) -> ComposedHost {
+        self.compose_by(self.clock.clone(), engine, instance)
+    }
+
+    /// The same by another clock.
+    pub fn compose_by(
+        &self,
+        clock: Arc<dyn ClockPort>,
+        engine: Arc<dyn EngineActivatorPort>,
+        instance: RunningInstance,
+    ) -> ComposedHost {
         let service = || Some(self.platform.url.clone());
-        let (clock, ids) = (self.clock.clone(), self.ids.clone());
+        let ids = self.ids.clone();
         let desk =
             EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
         let seams = HostSeams {
+            system: SystemPorts::default(),
             clock,
             ids,
             secrets: Arc::new(CountingSecrets::default()),
@@ -1488,7 +1753,8 @@ impl World {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
-            user_files: UserFiles::default(),
+            environment_keys: Vec::new(),
+            user_files: self.user_files.clone(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()
@@ -1568,9 +1834,15 @@ pub fn node(rt: &Runtime<WindowShell>, key: &str) -> Option<Node> {
     host_of(rt).page(id_of(rt)).unwrap().find(key).cloned()
 }
 
+/// The word `label` names, unless it is a text.
+fn word(label: &ChoiceLabel) -> Option<&'static str> {
+    if let ChoiceLabel::Message(message) = label { Some(message) } else { None }
+}
+
 pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     match node(rt, key)? {
         Node::Badge { label: ChoiceLabel::Message(message), .. } => Some(message),
+        Node::Component(Component::Badge(badge)) => word(&badge.label),
         _ => None,
     }
 }
@@ -1586,16 +1858,33 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
         Some(Node::Component(Component::TextArea(area))) => area.value,
         Some(Node::Component(Component::TextField(field))) => field.value,
+        Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
         other => panic!("{key}: {other:?}"),
     }
+}
+
+/// Asks for a clear of `level` as the user does: 「清除数据…」 of the menu, and what is to go. The question whether it
+/// is to go waits for its answer.
+#[track_caller]
+pub fn ask_to_clear(rt: &mut Runtime<WindowShell>, level: ClearLevel) {
+    host_of(rt).run_command(id_of(rt), codepuppy_ui::Command::ClearData).unwrap();
+    let key = match level {
+        ClearLevel::Credentials => CLEAR_CREDENTIALS_KEY,
+        ClearLevel::Data => CLEAR_DATA_KEY,
+    };
+    until(rt, "what is to go", |rt| element(rt, key).is_some());
+    press_only(rt, key);
+    until(rt, "the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
 }
 
 /// Shows `surface` in the window by its tab.
 pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
     let shown = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), surface);
     match surface {
-        // Pages of the settings: their entries are in the sidebar there.
-        Surface::Models | Surface::Account if element(rt, surface.tab_key()).is_none() => {
+        // The page with the picker: its command leads there, and no entry.
+        Surface::Models => return show_models(rt),
+        // A page of the settings: its entry is in the sidebar there.
+        Surface::Account if element(rt, surface.tab_key()).is_none() => {
             press(rt, Surface::Settings.tab_key());
         }
         // The toggle of the rail is beside the chat, and closes it when it is open.
@@ -1606,6 +1895,15 @@ pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
         press(rt, surface.tab_key());
     }
     assert!(shown(rt), "{surface:?}");
+}
+
+/// Shows the page 「模型与服务商」, whose entry is in the sidebar of the settings.
+pub fn show_providers(rt: &mut Runtime<WindowShell>) {
+    let entry = Surface::Models.tab_key();
+    if element(rt, entry).is_none() {
+        press(rt, Surface::Settings.tab_key());
+    }
+    press(rt, entry);
 }
 
 /// Clicks into `field` and types `text` with the keyboard.
@@ -1642,10 +1940,15 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
     }
 }
 
-/// The message of a drawn notice or alert.
+/// The message of a drawn notice, alert or card, or of a page that has nothing to show.
 pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     match node(rt, key)? {
         Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
+        Node::Component(Component::PreviewCard(card)) => word(&card.title),
+        Node::Component(Component::RailEmpty(empty)) => word(&empty.title),
+        Node::Component(Component::InlineNotice(notice)) => word(&notice.words),
+        Node::Component(Component::Banner(banner)) => word(&banner.words),
+        Node::Component(Component::SettingRow(row)) => word(&row.error?),
         _ => None,
     }
 }
@@ -1801,6 +2104,16 @@ pub fn send(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> String 
     world.engine.session_of(text)
 }
 
+/// The platform's list of models does not come: the host tries three times more by itself before it tells anybody.
+pub fn gives_up_on_the_models(world: &World, rt: &mut Runtime<WindowShell>) {
+    for (asked, wait) in [(1, 3_000), (2, 10_000), (3, 30_000)] {
+        until(rt, "the question", |rt| {
+            world.platform.count("GET /v1/models") >= asked && host_of(rt).pending_background_jobs() == 0
+        });
+        world.clock.advance_millis(wait);
+    }
+}
+
 /// Waits until the host has taken in that the stream [`Engine::cut_streams`] broke is back. From then on
 /// its chats catch up once more and can be stopped only when they have. The engine says that its models
 /// changed, which no history repeats: whoever reads them again has heard of the new stream before.
@@ -1838,6 +2151,10 @@ impl PtySupervisor for PlainShells {
 
     fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
         self.0.resize(session, size)
+    }
+
+    fn takes_size(&self, session: PtySessionHandle) -> bool {
+        self.0.takes_size(session)
     }
 
     fn wake_on_output(&self, wake: Arc<dyn Fn() + Send + Sync>) {

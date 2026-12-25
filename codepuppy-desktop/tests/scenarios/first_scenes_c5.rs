@@ -63,7 +63,7 @@ const END: Duration = Duration::from_secs(20);
 
 const FLASH: (&str, &str) = ("DeepSeek V4 Flash", "deepseek-v4-flash");
 const PRO: (&str, &str) = ("DeepSeek V4 Pro", "deepseek-v4-pro");
-const DARK: &str = "settings/theme-option#2";
+const DARK: &str = "settings/theme#1";
 
 // ── the way to the engine ───────────────────────────────────────────────────────────────────
 
@@ -354,15 +354,14 @@ impl<'a> Run<'a> {
         go(&mut self.rt, Surface::Workspace);
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         press(&mut self.rt, "workspace/open-folder");
-        self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+        self.wait("the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
         go(&mut self.rt, Surface::Conversation);
     }
 
-    /// Saves `name` as the model of new chats on the settings page.
+    /// Saves `name` as the model of new chats.
     fn saves_model(&mut self, name: &str) {
-        go(&mut self.rt, Surface::Settings);
-        press(&mut self.rt, "settings/tab-models");
-        choose(&mut self.rt, "settings/new-chat-option", name);
+        show_providers(&mut self.rt);
+        pick_option(&mut self.rt, NEW_CHAT_MODEL, name);
     }
 
     /// Opens `session` from the list of the past chats, where it is number `at` from the latest one.

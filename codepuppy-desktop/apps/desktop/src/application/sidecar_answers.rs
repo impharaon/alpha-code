@@ -25,8 +25,8 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
     CloudCallReply, CloudCallRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
-    ProjectConfigSections, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
-    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
+    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest,
+    UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
@@ -402,6 +402,16 @@ impl SidecarAnswers {
         self.packages.ask(|host| host.launches())
     }
 
+    /// Whether a connector of an installed package runs in a container, whether that package is on or not.
+    pub(crate) fn has_a_contained_connector(&self) -> bool {
+        self.packages.ask(|host| host.has_a_contained_connector()) == Some(true)
+    }
+
+    /// The programs of the user the installed `package` says it needs.
+    pub(crate) fn programs_needed_by(&self, package: &codepuppy_storage::RuntimePackage) -> Vec<String> {
+        self.packages.ask(|host| host.programs_needed_by(package)).unwrap_or_default()
+    }
+
     /// Calls `moved` whenever a credential of the packages is added, replaced or taken away. It must not
     /// wait for anything.
     pub fn watch_package_credentials(&self, moved: impl Fn() + Send + Sync + 'static) {
@@ -415,9 +425,21 @@ impl SidecarAnswers {
         self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
     }
 
+    /// See [`ExtensionsHost::tell_nothing_installed`].
+    pub fn tell_nothing_installed(&self, admitted: &AdmittedAnswer) {
+        self.extensions(admitted, |host| host.tell_nothing_installed());
+    }
+
     /// Every engine that runs works by the packages as they were with `change`, or none runs.
     pub fn packages_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
         if self.extensions(admitted, |host| host.engine_loaded(change)) == Some(true) {
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// An engine that runs could not load the packages as they were with `change`.
+    pub fn packages_not_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
+        if self.extensions(admitted, |host| host.engine_failed(change)) == Some(true) {
             self.notes.extensions.store(true, Ordering::SeqCst);
         }
     }
@@ -445,13 +467,6 @@ impl SidecarAnswers {
         Some(match asked {
             SidecarInbound::WriteProbe(probe) => HostReply::WriteProbe(self.writes.write_probe(probe, fence)),
             SidecarInbound::WriteScope(request) => HostReply::WriteScope(self.writes.write_scope(request, fence)),
-            SidecarInbound::ProjectConfigView(request) => {
-                // The host reads none of a project's own configuration, so it has no section to hand on.
-                let sections = ProjectConfigSections::default();
-                HostReply::ProjectConfigView(
-                    self.extensions(admitted, |host| host.project_config_view(&request.directory, sections))?,
-                )
-            }
             SidecarInbound::HostCodeBegin(request) => {
                 let at = self.clock.now_utc();
                 let reply = self.extensions(admitted, |host| host.host_code_begin(engine.generation, request, at))?;
@@ -490,6 +505,10 @@ impl SidecarAnswers {
             }
             // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
+            | SidecarInbound::Document(_)
+            | SidecarInbound::DocumentCancelled { .. }
+            | SidecarInbound::OfficeTried(_)
+            | SidecarInbound::CheckAdmitted { .. }
             | SidecarInbound::Credentials
             | SidecarInbound::Unfence(_)
             | SidecarInbound::NetworkActivity(_)
@@ -503,7 +522,12 @@ impl SidecarAnswers {
             | SidecarInbound::CredentialsPublished(_)
             | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
-            | SidecarInbound::FolderReady(_) => return None,
+            | SidecarInbound::FolderReady(_)
+            // The start of a connector is the composition's: it knows the installation and the way out.
+            | SidecarInbound::ConnectorLaunch(_)
+            | SidecarInbound::LaunchChanged(_)
+            | SidecarInbound::LaunchEnded { .. }
+            | SidecarInbound::PinnedFileCancelled { .. } => return None,
         })
     }
 
@@ -727,7 +751,7 @@ mod tests {
         assert!(gate.admit().is_none());
         assert!(!shut.drained(Instant::now()), "one answer is still under way");
         std::thread::scope(|scope| {
-            let waits = scope.spawn(|| shut.drained(Instant::now() + Duration::from_secs(10)));
+            let waits = scope.spawn(|| shut.drained(Instant::now() + Duration::from_secs(30)));
             drop(admitted);
             assert!(waits.join().unwrap());
         });

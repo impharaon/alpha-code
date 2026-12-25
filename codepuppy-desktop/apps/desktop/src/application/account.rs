@@ -7,6 +7,8 @@
 //! What a signed-in account has in the cloud (membership, balance, bills, tasks: [`overview`]) and its wallet
 //! session are asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
 //!
+//! The credentials are renewed there, too, before they end ([`renewal`]).
+//!
 //! The wallet opens in a window of its own ([`wallet`]) with the session the website answers with for this
 //! account, in a partition of that account's own; the user's browser, which may be signed in as somebody
 //! else, takes no part in it.
@@ -16,7 +18,7 @@
 
 use std::time::Instant;
 
-use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration};
+use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration, ServiceAt, SignInLeft};
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
 use codepuppy_contracts::primitives::MutationFailure;
@@ -32,6 +34,7 @@ use crate::bindings::status;
 
 pub(crate) mod menu;
 pub(crate) mod overview;
+mod renewal;
 pub(crate) mod wallet;
 
 /// The account domain of a host and its sign-in seams.
@@ -57,10 +60,14 @@ pub(super) struct AccountScope {
     restored_epoch: Option<AccountEpoch>,
     /// The epoch whose membership and balance are being read.
     status_due: Option<AccountEpoch>,
+    /// The credentials are being renewed ahead of their end.
+    is_renewing: bool,
     /// What the account service said to the account of `published_epoch`.
     reads: AccountReads,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     wipe: EpochWipe,
+    /// How many times in a row something could not be removed since the account changed last.
+    refused_wipes: usize,
     wallet_page: Option<Arc<dyn WalletPagePort>>,
     /// The window of the website's pages about the account, while it is open.
     wallet: Option<wallet::WalletWindow>,
@@ -106,9 +113,14 @@ enum EpochWipe {
     Settled,
     /// The account lane is still to be asked.
     Due,
-    /// Something could not be removed. The next account change and the end of the host try again.
-    Failed,
+    /// Something could not be removed then. It is tried again after each pause of [`WIPE_AGAIN_AFTER`], at the
+    /// next account change, at the end of the host and by the next start.
+    Failed(MonotonicInstant),
 }
+
+/// How many seconds pass before what could not be removed is tried again: whatever holds it has ended soon, or
+/// not for a long while.
+const WIPE_AGAIN_AFTER: [u64; 6] = [10, 30, 120, 600, 3_600, 3_600];
 
 impl AccountScope {
     /// The persisted identity is restored first: every other domain starts at the account epoch it settles
@@ -143,9 +155,11 @@ impl AccountScope {
             epoch_log: Vec::new(),
             restored_epoch: None,
             status_due: None,
+            is_renewing: false,
             reads: AccountReads::default(),
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipe::Settled,
+            refused_wipes: 0,
             wallet_page: parts.wallet_page,
             wallet: None,
             egress: parts.egress,
@@ -176,6 +190,12 @@ impl AccountScope {
     /// Who is signed in.
     pub(super) fn signed_in(&self) -> Option<AccountId> {
         self.service().and_then(|service| service.snapshot().account.clone())
+    }
+
+    /// Whether nobody is signed in because what is stored of the sign-in could not be read.
+    pub(super) fn is_sign_in_unreadable(&self) -> bool {
+        let is_unread = |account: &AccountHost| account.unreadable.contains(&LayoutKey::Auth);
+        self.host.as_ref().is_some_and(is_unread) && self.signed_in().is_none()
     }
 
     /// The region the next sign-in uses.
@@ -210,13 +230,32 @@ impl AccountScope {
     }
 
     /// Notes with the change to `epoch` what the wipe that followed it removed.
-    fn epochs_wiped(&mut self, epoch: AccountEpoch, report: EpochWipeReport) {
-        if !report.failures.is_empty() && self.wipe == EpochWipe::Settled {
-            self.wipe = EpochWipe::Failed;
+    fn epochs_wiped(&mut self, epoch: AccountEpoch, (report, left): (EpochWipeReport, bool), now: MonotonicInstant) {
+        if left || !report.failures.is_empty() {
+            self.wipe_failed(now);
         }
         if let Some(change) = self.epoch_log.iter_mut().rfind(|change| change.epoch == epoch) {
             change.wiped.wiped.extend(report.wiped);
             change.wiped.failures.extend(report.failures);
+        }
+    }
+
+    /// Something of an ended epoch may still be there. One that is due again since is not put off.
+    fn wipe_failed(&mut self, now: MonotonicInstant) {
+        if self.wipe == EpochWipe::Settled {
+            self.wipe = EpochWipe::Failed(now);
+            self.refused_wipes += 1;
+        }
+    }
+
+    /// Whether the account lane is to be asked for the wipe now.
+    fn wipes_now(&self, now: impl FnOnce() -> MonotonicInstant) -> bool {
+        match self.wipe {
+            EpochWipe::Settled => false,
+            EpochWipe::Due => true,
+            EpochWipe::Failed(at) => WIPE_AGAIN_AFTER
+                .get(self.refused_wipes.saturating_sub(1))
+                .is_some_and(|pause| now().saturating_elapsed_since(at) >= pause * 1_000_000_000),
         }
     }
 }
@@ -232,11 +271,23 @@ enum AccountChange {
 
 /// What a change of the sign-in, or the restore of the stored one, came to.
 pub(super) enum AccountDone {
-    Restored { unreadable: Vec<LayoutKey>, pending_nonce: Option<String>, epoch: AccountEpoch },
-    Started { edition: AccountEditionChoice, nonce: String },
+    Restored {
+        unreadable: Vec<LayoutKey>,
+        pending_nonce: Option<String>,
+        epoch: AccountEpoch,
+    },
+    Started {
+        edition: AccountEditionChoice,
+        nonce: String,
+    },
     Cancelled,
-    SignedOut,
-    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
+    /// What of the sign-in could not be removed is still stored.
+    SignedOut {
+        left: Option<SignInLeft>,
+    },
+    SignedIn {
+        not_kept: Option<MutationFailure<StorageFailure>>,
+    },
 }
 
 /// What a change of the sign-in works with, on whichever thread it runs.
@@ -256,11 +307,11 @@ impl AccountSeams {
                 Ok(AccountDone::Cancelled)
             }
             AccountChange::SignOut(shown) => {
-                if shown == self.service.snapshot().epoch {
-                    // The tokens are gone in memory even when the file could not be removed.
-                    let _ = self.service.sign_out();
+                let is_shown = shown == self.service.snapshot().epoch;
+                if is_shown {
+                    self.service.sign_out();
                 }
-                Ok(AccountDone::SignedOut)
+                Ok(AccountDone::SignedOut { left: self.service.sign_in_left().filter(|_| is_shown) })
             }
             AccountChange::Callback(callback) => {
                 let exchange = self.service.accept_pkce_callback(callback)?;
@@ -381,7 +432,7 @@ impl HostCore {
         let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
-        let mut not_kept = None;
+        let (mut not_kept, mut left) = (None, None);
         let outcome = match ended {
             Ok(AccountDone::Started { edition, nonce }) => {
                 account.edition = edition;
@@ -404,7 +455,10 @@ impl HostCore {
                 account.pending_nonce = None;
                 return Ok(None);
             }
-            Ok(AccountDone::SignedOut) => None,
+            Ok(AccountDone::SignedOut { left: still_there }) => {
+                left = still_there;
+                None
+            }
             Err(error) => {
                 if !snapshot.sign_in_pending {
                     account.pending_nonce = None;
@@ -434,6 +488,10 @@ impl HostCore {
             self.restore_cloud();
             // Without a cloud connection the balance stays unknown, and the page says so.
             if self.shows_account() { self.account_page_opened() } else { self.look_at_account() }
+        }
+        if let Some(left) = left {
+            // Whoever signed out hears that it is over here, and what is not.
+            return Err(HostError::OperationRefused(status::sign_in_left(left)));
         }
         Ok(outcome)
     }
@@ -560,25 +618,39 @@ impl HostCore {
     }
 
     /// Hands the wipe that is due to the account lane of a staged start, else does it here. A lane that
-    /// refuses it is asked again by the next poll and at the end of the host.
+    /// refuses it is asked again by the next poll and at the end of the host, and so is a disk, after a while.
     pub(super) fn wipe_ended_epochs(&mut self) {
-        if self.account.wipe != EpochWipe::Due {
+        let clock = Arc::clone(&self.kernel.clock);
+        if !self.account.wipes_now(|| clock.monotonic()) {
             return;
         }
+        if self.account.wipe == EpochWipe::Due {
+            self.account.refused_wipes = 0;
+        }
         self.account.wipe = EpochWipe::Settled;
-        let Some(sink) = self.account.web_surfaces.clone() else { return };
+        let left = self.account.service().filter(|service| service.sign_in_left().is_some()).cloned();
+        let sink = self.account.web_surfaces.clone();
+        if left.is_none() && sink.is_none() {
+            return;
+        }
+        let wipe = move || {
+            let is_left = left.is_some_and(|service| service.remove_what_is_left().is_some());
+            (sink.map(|sink| sink.wipe_ended_epochs()).unwrap_or_default(), is_left)
+        };
         let epoch = self.account.published_epoch;
         if !self.start.is_staged() {
-            return self.account.epochs_wiped(epoch, sink.wipe_ended_epochs());
+            return self.account.epochs_wiped(epoch, wipe(), clock.monotonic());
         }
+        let begun = clock.monotonic();
         let wipe = move || -> Settle<AccountScope> {
-            let wiped = sink.wipe_ended_epochs();
+            let wiped = wipe();
+            let ended = clock.monotonic();
             Box::new(move |own, _, _| {
-                own.epochs_wiped(epoch, wiped);
+                own.epochs_wiped(epoch, wiped, ended);
                 None
             })
         };
-        let wipe = Job::on(LaneName::Account, wipe).if_lost(|own, _, _| own.wipe = EpochWipe::Failed);
+        let wipe = Job::on(LaneName::Account, wipe).if_lost(move |own, _, _| own.wipe_failed(begun));
         if self.submit(wipe).is_err() {
             self.account.wipe = EpochWipe::Due;
         }
@@ -587,7 +659,7 @@ impl HostCore {
     /// Tries what is still to be wiped once more and waits for it until `deadline`: no session of an
     /// ended epoch outlives the host. Returns whether something is left on the disk.
     pub(super) fn finish_epoch_wipe(&mut self, deadline: Instant) -> bool {
-        if self.account.wipe == EpochWipe::Failed {
+        if matches!(self.account.wipe, EpochWipe::Failed(_)) {
             self.account.wipe = EpochWipe::Due;
         }
         self.wipe_ended_epochs();
@@ -596,9 +668,9 @@ impl HostCore {
         self.account.wipe != EpochWipe::Settled
     }
 
-    /// Provider ids the BYOK key table holds a key for.
-    pub(super) fn keyed_providers(&self) -> Vec<codepuppy_contracts::models::ProviderId> {
-        self.account.host.as_ref().map(|account| account.service.snapshot().byok_providers).unwrap_or_default()
+    /// The services the user added that have a key, each at the address it is for.
+    pub(super) fn keyed_services(&self) -> BTreeSet<ServiceAt> {
+        self.account.service().map(|service| service.byok_status().services.into_keys().collect()).unwrap_or_default()
     }
 }
 
@@ -766,9 +838,12 @@ mod tests {
     use codepuppy_account::{
         AccessToken, AccountIdentity, IssuedCredentials, PkceExchange, PlatformPurposeScope, SignInGrant, WalletSession,
     };
-    use codepuppy_contracts::entities::{AccountId, WebSurfaceProfile};
+    use codepuppy_cloud::{
+        CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, ReconcileFinding,
+    };
+    use codepuppy_contracts::entities::{AccountId, RequestId, WebSurfaceProfile};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_contracts::primitives::UtcTimestamp;
+    use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
     use codepuppy_contracts::storage::Confidentiality;
     use codepuppy_platform::web_surface::NativeWebViewBackend;
     use codepuppy_platform::{
@@ -816,7 +891,7 @@ mod tests {
             let wallets = self.wallets();
             assert_eq!(wallets.len(), 1, "{wallets:?}");
             let partition = self.partitions().join(&wallets[0]);
-            codepuppy_platform::filesystem::read_folder(&partition, 16, 64 * 1024).unwrap()
+            codepuppy_platform::filesystem::read_folder(&partition, 16, 64 * 1024).unwrap().files
         }
     }
 
@@ -914,8 +989,60 @@ mod tests {
         carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
     }
 
+    /// The cloud: it keeps schedules, and hears whose credential each request came with.
+    #[derive(Default)]
+    struct Cloud(Mutex<Vec<(CloudRoute, String)>>);
+
+    impl Cloud {
+        fn answer(&self, route: CloudRoute, by: String) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.0.lock().unwrap().push((route, by));
+            let body = match route {
+                CloudRoute::ScheduleMake => serde_json::json!({
+                    "id": "sch_1", "enabled": true, "next_fire_at": null, "disabled_reason": null, "envelope": null,
+                }),
+                CloudRoute::Schedules => serde_json::json!({ "schedules": [] }),
+                CloudRoute::FiredJobs => serde_json::json!({ "jobs": [] }),
+                CloudRoute::ScheduleEnd => serde_json::json!({ "ok": true }),
+                _ => return Err(MutationFailure::definite(CloudFailure::NotFound)),
+            };
+            Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+        }
+
+        /// Who asked for `route`.
+        fn asked(&self, route: CloudRoute) -> Vec<String> {
+            let asked = self.0.lock().unwrap();
+            asked.iter().filter(|(known, _)| *known == route).map(|(_, by)| by.clone()).collect()
+        }
+    }
+
+    impl CloudTransportPort for Cloud {
+        fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.answer(request.route(), String::from("whoever is signed in"))
+        }
+
+        fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
+            Some(Redacted::new(format!("{route:?} of {}", epoch.get())))
+        }
+
+        fn send_with(
+            &self,
+            request: &DirectCloudHttpRequest,
+            bearer: Redacted<String>,
+        ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.answer(request.route(), bearer.expose_secret().clone())
+        }
+
+        fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> ReconcileFinding {
+            ReconcileFinding::NotReceived
+        }
+    }
+
     impl Desktop {
         fn on(root: &Root) -> Desktop {
+            Self::with(root, None)
+        }
+
+        fn with(root: &Root, cloud: Option<Arc<dyn CloudTransportPort>>) -> Desktop {
             let (browser, website) = (Arc::new(Browser::default()), Arc::new(Website::default()));
             let system = HostEnvironment::system(|_| None);
             let seams = HostSeams {
@@ -928,7 +1055,9 @@ mod tests {
                 engine: None,
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                environment_keys: Vec::new(),
                 user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
             };
             // Composed without the key store: nothing of a test reaches the keychain.
             let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -939,7 +1068,7 @@ mod tests {
             environment.gateway = website.clone();
             // The network of the catalog and of the account page is not this test's.
             environment.catalog_feed = None;
-            environment.cloud_transport = None;
+            environment.cloud_transport = cloud;
             let account =
                 AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
             let config =
@@ -1102,6 +1231,30 @@ mod tests {
         assert_eq!((root.wallets(), desktop.wallets()), (Vec::new(), Vec::new()));
     }
 
+    /// The dialog of the system asked about what was there. What another program puts there after that is not
+    /// what the user agreed to lose.
+    #[test]
+    fn the_bills_replace_what_the_user_agreed_to_and_nothing_that_came_there_since() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        let place = root.partitions().join("bills.csv");
+        let there = || codepuppy_platform::filesystem::read_folder(&root.partitions(), 4, 64).unwrap().files;
+        let only = |text: &str| BTreeMap::from([("bills.csv".to_owned(), text.as_bytes().to_vec())]);
+        let busy = desktop.host.core.borrow_mut().hold_lane(LaneName::Folder);
+        desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned());
+        write(&place);
+        drop(busy);
+        desktop.settle();
+        assert_eq!(there(), only("kept"), "and nothing it began is left");
+        let taken = HostError::OperationRefused(Message::WorkspaceFileCopyTaken);
+        assert_eq!(desktop.host.job_error(desktop.window), Some(taken));
+
+        // The same place once more: the dialog has asked about what is there now.
+        desktop.host.save_text(desktop.window, place, "ours".to_owned());
+        desktop.settle();
+        assert_eq!((there(), desktop.host.job_error(desktop.window)), (only("ours"), None));
+    }
+
     #[test]
     fn a_wallet_the_website_does_not_vouch_for_opens_nothing() {
         // A renewal does not work here either, so nothing says that the sign-in is over.
@@ -1129,5 +1282,55 @@ mod tests {
         assert_eq!(desktop.pages(), [] as [&str; 0], "the browser may be signed in as somebody else");
         assert!(desktop.wallet_says().is_some_and(|page| page.contains("account.wallet.unavailable")));
         assert_eq!(desktop.wallets(), []);
+    }
+
+    // ── what the cloud keeps for an account ─────────────────────────────────────────────────
+
+    /// The ledger is whoever's is signed in when it is written, and the schedule is whoever's asked for it.
+    #[test]
+    fn a_schedule_made_for_an_account_that_left_before_it_was_on_record_ends_with_its_own_credential() {
+        use feature_automation::{FeatureAction, Setting, TextInput};
+        for signs_out_first in [false, true] {
+            let root = Root::new();
+            let cloud = Arc::new(Cloud::default());
+            let desktop = Desktop::with(&root, Some(cloud.clone()));
+            desktop.sign_in("ada");
+            let asked = desktop.epoch();
+            let ends = |lane| {
+                let mut core = desktop.host.core.borrow_mut();
+                let ended = core.kernel.lane(lane).finish();
+                assert!(core.absorb_jobs(ended), "{lane:?}");
+            };
+            let press = |action| desktop.host.automation_action(desktop.window, action).unwrap();
+            desktop.host.core.borrow_mut().type_automation(
+                desktop.window,
+                TextInput::Sentence,
+                String::from("每天 9 点总结昨天的新闻"),
+            );
+            press(FeatureAction::Set { id: None, setting: Setting::InCloud(true) });
+            let release = desktop.host.core.borrow_mut().hold_lane(LaneName::Automation);
+            press(FeatureAction::Create);
+            {
+                let core = desktop.host.core.borrow();
+                let new = core.windows.get(&desktop.window).unwrap().parts.automation().new_automation().unwrap();
+                assert!(new.failure.is_none(), "{:?} {:?}", new.failure, desktop.host.job_error(desktop.window));
+            }
+            // The answer is there either way, and here it is known only once the lane is looked at.
+            while cloud.asked(CloudRoute::ScheduleMake).is_empty() {
+                std::thread::yield_now();
+            }
+            if !signs_out_first {
+                ends(LaneName::Cloud);
+            }
+            desktop.host.account_action(desktop.window, AccountAction::SignOut { epoch: asked }).unwrap();
+            ends(LaneName::Account);
+            assert_ne!(desktop.epoch(), asked);
+            release.send(()).unwrap();
+            desktop.settle();
+            assert_eq!(cloud.asked(CloudRoute::ScheduleMake).len(), 1);
+            let own = format!("ScheduleEnd of {}", asked.get());
+            assert_eq!(cloud.asked(CloudRoute::ScheduleEnd), [own], "signed out first: {signs_out_first}");
+            assert_eq!(desktop.host.automation_snapshot().unwrap().tasks, []);
+        }
     }
 }

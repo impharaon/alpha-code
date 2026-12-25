@@ -96,10 +96,12 @@ pub(super) fn blocks(text: &str) -> Vec<Block> {
     Reader::new(text).blocks()
 }
 
-/// [`blocks`] with the HTML as it is written, for the released client shows that of a file so. The links have
-/// the same numbers.
-pub(super) fn blocks_with_html(text: &str) -> Vec<Block> {
-    Reader { keeps_html: true, ..Reader::new(text) }.blocks()
+/// The first `most` [`blocks`] of `text`, and whether there are more. The HTML is as it is written, for the
+/// released client shows that of a file so. The links have the same numbers.
+pub(super) fn first_blocks(text: &str, most: usize) -> (Vec<Block>, bool) {
+    let mut reader = Reader { keeps_html: true, ..Reader::new(text) };
+    let blocks = reader.blocks_up_to(most);
+    (blocks, reader.events.next().is_some())
 }
 
 /// The words of `blocks` and of all blocks in them, in order.
@@ -113,6 +115,12 @@ pub(super) fn each_words(blocks: &[Block], tell: &mut dyn FnMut(&Words)) {
             Block::Code { .. } | Block::Rule => {}
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many blocks this thread made.
+    pub(super) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Reader<'a> {
@@ -142,9 +150,15 @@ impl<'a> Reader<'a> {
 
     /// The blocks up to the end of what holds them.
     fn blocks(&mut self) -> Vec<Block> {
+        self.blocks_up_to(usize::MAX)
+    }
+
+    fn blocks_up_to(&mut self, most: usize) -> Vec<Block> {
         let mut blocks = Vec::new();
         let mut line = Line::default();
-        while let Some((event, place)) = self.events.next() {
+        while blocks.len() < most
+            && let Some((event, place)) = self.events.next()
+        {
             let block = match event {
                 Event::Start(Tag::Paragraph) => Block::Paragraph(self.words()),
                 Event::Start(Tag::Heading { level, .. }) => Block::Heading(level as u8, self.words()),
@@ -168,6 +182,8 @@ impl<'a> Reader<'a> {
             };
             blocks.extend(self.take_line(&mut line));
             blocks.push(block);
+            #[cfg(test)]
+            MADE.set(MADE.get() + 1);
         }
         blocks.extend(self.take_line(&mut line));
         blocks.retain(|block| match block {

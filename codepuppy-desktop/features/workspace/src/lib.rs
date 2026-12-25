@@ -25,7 +25,7 @@ pub use turn::{
     TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
 };
 
-use codepuppy_ui::components::{Item, JsonRow, TabbedPage, Tabs, markdown_file_link};
+use codepuppy_ui::components::{Item, JsonRow, MarkdownFile, TabbedPage, Tabs, markdown_link};
 use codepuppy_ui::{Command, IconName, Message, Node, TerminalAct, UiIntent};
 
 /// Key of the tabs of the page.
@@ -450,9 +450,11 @@ pub enum PreviewBodyView {
 /// How the words of a text stand on the page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TextLaid {
-    /// As the lines of the file, or as it reads when it is one in Markdown.
+    /// As the lines of the file.
     #[default]
     Lines,
+    /// As a file in Markdown reads. Its source is there as lines.
+    Page(MarkdownFile),
     /// As the rows of a table, the first of them its head.
     Table {
         rows: Arc<[Vec<String>]>,
@@ -850,6 +852,14 @@ impl ViewProps {
         self.draft.is_none() && self.markdown().is_some()
     }
 
+    /// The address of the link with this number in a text in Markdown.
+    fn link_of_page(&self, number: usize) -> Option<String> {
+        let PreviewPaneState::Ready { body: PreviewBodyView::Text { text, laid, .. }, .. } = &self.preview.state else {
+            return None;
+        };
+        if let TextLaid::Page(file) = laid { file.link(number) } else { markdown_link(text, number) }
+    }
+
     fn markdown(&self) -> Option<&str> {
         match &self.preview.state {
             PreviewPaneState::Ready {
@@ -1128,7 +1138,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             (index < 2).then_some(FeatureAction::ShowSource(index == 1))
         }
         UiIntent::Choose { listbox: MARKDOWN_KEY, index } if props.reads_markdown() && !props.shows_source => {
-            props.markdown().and_then(|text| markdown_file_link(text, index)).map(FeatureAction::OpenLink)
+            props.link_of_page(index).map(FeatureAction::OpenLink)
         }
         UiIntent::Choose { listbox: WAY_KEY, index } if props.lists(FilesShown::All) => {
             let names: Vec<&str> = files::folder_names(&props.folder).collect();

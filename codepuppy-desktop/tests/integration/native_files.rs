@@ -465,6 +465,7 @@ fn a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_els
 
     press_link(&mut rt, 0);
     until(&mut rt, "the report", |rt| rail::reads(rt).as_deref() == Some("# 报告\n"));
+    assert!(node(&rt, feature_workspace::MARKDOWN_KEY).is_some(), "as it reads, and not as it is written");
     assert_eq!(error(&rt), None);
     go(&mut rt, Surface::Conversation);
     until(&mut rt, "the answer", |rt| shows(rt, shown));

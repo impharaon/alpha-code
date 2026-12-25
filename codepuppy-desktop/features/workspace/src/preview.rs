@@ -386,7 +386,7 @@ fn ready(props: &ViewProps, format: PreviewFormat, integrity: Option<IntegrityBa
                 TextLaid::Table { more: true, .. } => Some(Message::WorkspacePreviewRowsCut),
                 TextLaid::Tree { more: true, .. } => Some(Message::WorkspacePreviewPartShown),
                 TextLaid::NoJson => Some(Message::WorkspacePreviewNoJson),
-                TextLaid::Lines | TextLaid::Table { .. } | TextLaid::Tree { .. } => None,
+                TextLaid::Lines | TextLaid::Page(_) | TextLaid::Table { .. } | TextLaid::Tree { .. } => None,
             };
             frame = frame.note(note);
             let around = |space: [u16; 4], node: Node| {
@@ -397,8 +397,8 @@ fn ready(props: &ViewProps, format: PreviewFormat, integrity: Option<IntegrityBa
                 paper(TableView::new("workspace/preview-table", title(preview), Arc::clone(rows)).into())
             } else if let TextLaid::Tree { rows, .. } = laid {
                 paper(JsonView::new("workspace/preview-json", title(preview), rows.as_slice()).into())
-            } else if format == PreviewFormat::Markdown && !props.shows_source {
-                around(READ_PAGE, Markdown::new(MARKDOWN_KEY, &**text).file().into())
+            } else if let (TextLaid::Page(file), false) = (laid, props.shows_source) {
+                around(READ_PAGE, Markdown::of_file(MARKDOWN_KEY, file.clone()).into())
             } else {
                 let language = if format == PreviewFormat::Markdown { Some("md".to_owned()) } else { ending(preview) };
                 nodes![CodeView::new("workspace/preview-text", title(preview), Arc::clone(text)).language(language)]

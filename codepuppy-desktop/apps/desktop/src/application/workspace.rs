@@ -18,12 +18,16 @@ use codepuppy_platform::{
     NativeWebViewBackend, PreviewDocumentSource, PtyError, PtyOutputChunk, PtySessionHandle, PtySize, WebSurfaceError,
     directory_identity,
 };
+use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
     ChangesFound, CommandOutcome, DomainError, DraftKey, FOLDER_ENTRIES, FileDraft, FileError, FileSave, FolderChange,
     FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, SaveState, TREE_ROWS, TreeFound, TreeLimits,
     TypedLine, WindowWork,
 };
-use feature_workspace::{ChangeAction, FileEdit, FilesShown, FilesState, RailState, ReviewShown, WorkspaceTab};
+use feature_workspace::{
+    ChangeAction, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState, ReviewShown,
+    TextLaid, WorkspaceTab,
+};
 
 use super::receipts::Scope;
 use super::*;
@@ -146,6 +150,8 @@ pub(crate) struct WorkspacePart {
     typed: String,
     /// Where the layout last had the region of the native preview view.
     region: Option<codepuppy_preview::NativeBounds>,
+    /// The text in Markdown that was read last for its preview, and that as it is drawn.
+    page: Option<(Arc<str>, MarkdownFile)>,
     /// The cells the layout last had room for in a terminal.
     room: Option<PtySize>,
     /// Its terminal has the keyboard.
@@ -1045,9 +1051,16 @@ impl HostCore {
         check: codepuppy_preview::ReadCheck,
     ) -> Result<(), TaskSubmitError> {
         let read = move || -> Settle<WorkspaceScope> {
+            let is_markdown = check.is_markdown();
             let read = source().map_err(Into::into).and_then(|chunks| check.check(&chunks));
+            // Here as well, for a large text takes longer to read than a window may go undrawn.
+            let text = read.as_ref().ok().filter(|_| is_markdown).and_then(codepuppy_preview::CheckedRead::text);
+            let page = text.map(|text| (Arc::clone(text), MarkdownFile::read(text)));
             let ended = codepuppy_preview::Command::ReadEnded { window, request, read };
-            Box::new(move |_, _, effects| {
+            Box::new(move |own, _, effects| {
+                if let Some(part) = own.window(window) {
+                    part.page = page;
+                }
                 // The change of the account or the engine asked for its own read; this one is awaited by no
                 // pane then.
                 effects.raise(WorkspaceEffect::Preview(ended));
@@ -1137,6 +1150,11 @@ impl HostCore {
         let pane = self.workspace.previews.service.pane(window);
         let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals) };
         let mut props = workspace_binding::page_props(directory.as_ref(), &part.view, sources, pane.as_ref());
+        if let PreviewPaneState::Ready { body: PreviewBodyView::Text { text, laid, .. }, .. } = &mut props.preview.state
+            && let Some((_, page)) = part.page.as_ref().filter(|(read, _)| Arc::ptr_eq(read, text))
+        {
+            *laid = TextLaid::Page(page.clone());
+        }
         let shown = props.selected_terminal;
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
         props.typed.clone_from(&part.typed);

@@ -1318,7 +1318,14 @@ fn a_text_in_markdown_is_read_or_seen_as_it_is_written() {
             state: PreviewPaneState::Ready {
                 format,
                 integrity: None,
-                body: PreviewBodyView::Text { text: Arc::from(text), more: false, laid: TextLaid::Lines },
+                body: PreviewBodyView::Text {
+                    text: Arc::from(text),
+                    more: false,
+                    laid: match format {
+                        PreviewFormat::Markdown => TextLaid::Page(MarkdownFile::read(text)),
+                        _ => TextLaid::Lines,
+                    },
+                },
             },
             ..PreviewPaneView::default()
         },

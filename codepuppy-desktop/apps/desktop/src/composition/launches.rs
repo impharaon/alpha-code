@@ -343,4 +343,5 @@ fn brought_along(command: &[Option<String>]) -> &'static [&'static str] {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "../../../../tests/unit/connector_launches.rs"]
 mod tests;

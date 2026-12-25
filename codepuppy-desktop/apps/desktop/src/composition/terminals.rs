@@ -136,6 +136,7 @@ pub(super) mod tests {
             credential_stores: Vec::new(),
             loopback_egress_proxy_port: None,
             unix_sockets: Vec::new(),
+            office_sockets: None,
         };
         let given = terms(HostTarget::MacOs, None, Path::new("/project"), Some(&way_out), |_| Some(spec)).unwrap();
         assert!(given.fence.is_some());

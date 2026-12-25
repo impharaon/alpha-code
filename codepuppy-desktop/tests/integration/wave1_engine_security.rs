@@ -176,6 +176,7 @@ fn a_fenced_macos_engine_never_starts_without_a_compiled_seatbelt_profile() {
         ))],
         loopback_egress_proxy_port: Some(47011),
         unix_sockets: vec![],
+        office_sockets: None,
     };
     let profile = compile_seatbelt_profile(&spec).unwrap();
     let start = StartCommand::build(start_input(HostTarget::MacOs, Some(profile.text.clone()))).unwrap();

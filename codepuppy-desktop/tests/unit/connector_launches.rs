@@ -310,7 +310,7 @@ fn the_engine_hears_where_the_launchers_are_and_none_that_was_changed_runs() {
         "UV_PYTHON_BIN_DIR": format!("{runtime}/uv/python-bin"),
         "UV_PYTHON_INSTALL_MIRROR": format!("file://{runtime}/python-mirror"),
         "TMPDIR": format!("{runtime}/tmp"), "TMP": format!("{runtime}/tmp"), "TEMP": format!("{runtime}/tmp"),
-        "XDG_CACHE_HOME": format!("{runtime}/cache"), "XDG_DATA_HOME": format!("{runtime}/data"),
+        "XDG_CACHE_HOME": format!("{runtime}/caches"), "XDG_DATA_HOME": format!("{runtime}/data"),
         "XDG_STATE_HOME": told["environment"]["XDG_STATE_HOME"],
     });
     assert_eq!(told["environment"], environment);

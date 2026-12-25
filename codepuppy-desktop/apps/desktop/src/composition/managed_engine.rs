@@ -35,14 +35,15 @@ use codepuppy_engine::managed::{PushedRevision, RevisionDelivery};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, CredentialRefEntry, CredentialReload, CredentialUse,
-    CredentialsReply, CredentialsSnapshot, CredentialsTable, EgressProxyEnv, EngineSessionRef, ExtPluginPaths,
-    FenceRevision, FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal,
-    HubInstallReply, HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure, LaunchIdentity,
-    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen,
-    PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap,
-    ProjectConfigSections, ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply,
-    UnattendedSession, UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply, WriteProbeOutcome,
-    WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+    CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest, EgressProxyEnv,
+    EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply, HostCodeError,
+    HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply, HubStatusReply,
+    HubViewReply, InstallSubjectFailure, LaunchIdentity, NativeFileSyncFailure, NativeFileSyncReply,
+    NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerEnvironment, PackageManagerReply,
+    PermissionStep, PinnedFileDelivery, PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply,
+    SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion,
+    VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
+    WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
@@ -61,6 +62,7 @@ use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use codepuppy_platform::fence::OfficeSockets;
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::{
     CurlFileFetcher, FenceTarget, FileFetchPort, HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile,
@@ -76,6 +78,7 @@ use serde_json::{Map, Value, json};
 use super::account_link::AccountLink;
 use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
 use super::connectors::{PackagedCredentials, programs_of};
+use super::documents::{Asking, DocumentKit, Documents, InUse};
 use super::egress::EngineEgress;
 use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
@@ -375,6 +378,8 @@ struct KnownEngine {
     taken_back: u64,
     /// The starts of its connectors, and the files it asks for.
     launches: Launches,
+    /// `None` for an installation that makes no documents.
+    documents: Option<Arc<Documents>>,
     /// Where its extension reads the user's tool settings.
     tool_policy: PathBuf,
     /// What it writes under now; `None` where this system has no fence.
@@ -421,6 +426,18 @@ impl KnownEngine {
 
     fn is_gone(&self) -> bool {
         self.gone.load(Ordering::SeqCst)
+    }
+
+    /// Whether it may write at `path` itself, as it is told when it asks that.
+    fn may_write(&self, answers: &SidecarAnswers, admitted: &AdmittedAnswer, path: &Path) -> bool {
+        let (asking, target_path) = (self.asking(), path.to_string_lossy().into_owned());
+        let Ok(directory) = CanonicalDirectory::new(&*target_path) else { return false };
+        let asked = SidecarInbound::WriteProbe(WorkspaceWriteProbe { directory, target_path });
+        let told = asking.fence.is_some().then(|| answers.answer_admitted(admitted, &asking, &asked));
+        // Without a fence it writes where the user does.
+        told.is_none_or(
+            |told| matches!(told, Some(HostReply::WriteProbe(told)) if told.outcome == WriteProbeOutcome::Writable),
+        )
     }
 
     /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
@@ -616,6 +633,16 @@ impl Question {
             (SidecarInbound::ToolPolicyWrite(asked), Some((answers, admitted)), Some(engine)) => {
                 Some(HostReply::ToolPolicyWrite(answers.write_tool_policy(admitted, &engine.tool_policy, asked)))
             }
+            (SidecarInbound::Document(asked), Some((answers, admitted)), Some(engine)) => {
+                engine.documents.as_ref().map(|documents| {
+                    let writes = |path: &Path| engine.may_write(answers, admitted, path);
+                    let files = |asked: &UserFilesQuestion| {
+                        let (_, connection) = engine.running.get().ok_or(NOT_READY)?;
+                        connection.user_files(asked).map_err(|error| error.to_string())
+                    };
+                    HostReply::Document(documents.answer(asked, &Asking { may_write: &writes, user_files: &files }))
+                })
+            }
             (SidecarInbound::Unfence(asked), Some((answers, admitted)), Some(engine)) => {
                 let lineage = || engine.lineage(&asked.session);
                 let sessions = || lock(&engine.sessions).clone();
@@ -666,6 +693,7 @@ const COMPUTER_DRIVER: &str = "computer-use";
 const PREINSTALLED_PACKAGES: &str = "catalog-v2";
 
 const NOT_SERVED: &str = "this host does not serve the request";
+const NOT_READY: &str = "the engine is still starting";
 
 fn not_served(message: &SidecarInbound) -> Option<HostReply> {
     let error = || NOT_SERVED.to_owned();
@@ -709,6 +737,7 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
             HostReply::PinnedFile(PinnedFileDelivery::Failed { error, failure })
         }
         SidecarInbound::ConnectorLaunch(_) => HostReply::ConnectorLaunch(ConnectorLaunchReply::Failed(error())),
+        SidecarInbound::Document(_) => HostReply::Document(DocumentAnswer::Failed(error())),
         SidecarInbound::Credentials => HostReply::Credentials(CredentialsReply::Unavailable),
         // Whatever nobody knows stays in the fence.
         SidecarInbound::Unfence(_) => HostReply::Unfence(UnfenceReply(Err(UnfenceRefusal::UnknownSession))),
@@ -733,7 +762,10 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::FolderReady(_)
         | SidecarInbound::LaunchChanged(_)
         | SidecarInbound::LaunchEnded { .. }
-        | SidecarInbound::PinnedFileCancelled { .. } => return None,
+        | SidecarInbound::PinnedFileCancelled { .. }
+        | SidecarInbound::DocumentCancelled { .. }
+        | SidecarInbound::OfficeTried(_)
+        | SidecarInbound::CheckAdmitted { .. } => return None,
     })
 }
 
@@ -764,9 +796,13 @@ impl EngineDesk {
 
     /// Nothing asks for the engine of `generation` any more, and nothing is given to it.
     fn forget(&self, generation: EngineGeneration) {
-        if let Some(engine) = lock(&self.engines).remove(&generation) {
+        let engine = lock(&self.engines).remove(&generation);
+        if let Some(engine) = engine {
             engine.gone.store(true, Ordering::SeqCst);
             engine.launches.close();
+            if let Some(documents) = &engine.documents {
+                documents.close();
+            }
         }
     }
 
@@ -804,11 +840,37 @@ impl SidecarHost for EngineDesk {
                     engine.launches.ended(holding, &identity);
                 }
                 (SidecarInbound::PinnedFileCancelled { request }, Some(engine)) => engine.launches.cancelled(request),
+                (SidecarInbound::OfficeTried(receipt), Some(engine)) => {
+                    if let Some(documents) = &engine.documents {
+                        documents.tried(*receipt);
+                    }
+                }
+                (SidecarInbound::CheckAdmitted { location, admission }, Some(engine)) => {
+                    let write = move |(engine, _admitted): (Arc<KnownEngine>, _)| {
+                        if let Some(documents) = &engine.documents {
+                            documents.admitted(&location, &admission);
+                        }
+                    };
+                    if let Some(admitted) = self.admitted() {
+                        aside((engine, admitted), write).ok();
+                    }
+                }
                 _ => {}
             }
             return;
         };
         let (mut answers, asked_at) = (self.admitted(), Instant::now());
+        let documents = engine.as_ref().and_then(|engine| engine.documents.clone());
+        if let (SidecarInbound::Document(asked), Some(documents), Some(_)) = (&message, &documents, &answers) {
+            // Here, so that a folder that is closed and opened again is open in the end.
+            if let Some(answer) = documents.at_once(asked) {
+                reply.send(&HostReply::Document(answer)).ok();
+                if matches!(asked, DocumentRequest::ReadyRegister { .. }) {
+                    aside((Arc::clone(documents), answers), |(documents, _)| documents.go_on_with_checks()).ok();
+                }
+                return;
+            }
+        }
         if let (SidecarInbound::PinnedFile(_), Some(engine)) = (&message, &engine) {
             // Here, so that nothing that takes it back is read before it.
             engine.launches.awaits(reply.request());
@@ -858,6 +920,8 @@ pub struct ManagedEngineActivator {
     files: Arc<PinnedFiles>,
     /// The one computer driver of every engine.
     computer: Arc<ComputerDriver>,
+    /// The folders its engines make documents in now.
+    documents: Arc<InUse>,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The one its supervisor tells the time by.
@@ -913,6 +977,7 @@ impl FenceInputs {
             relative_path(LayoutKey::Libreoffice)
         )));
         spec.loopback_egress_proxy_port = *proxy_port;
+        spec.office_sockets = OfficeSockets::of(Path::new(prepared.data_root.as_str()), &prepared.home);
         let profile = compile_seatbelt_profile(&spec).ok()?;
         let own = spec.engine_storage.into_iter().chain([spec.scratch]);
         let writable = spec.writable_roots.into_iter().chain(own).collect();
@@ -1053,7 +1118,6 @@ impl LivePackages {
 /// `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-/// The text at `at`; nothing of a package that [`is_whole`] is read as empty when it is not.
 /// What the installed packages mean now. Without a readable snapshot there are none, as for the extension.
 fn live_packages(layout: &ResolvedDataLayout) -> LivePackages {
     let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(layout.path(LayoutKey::RuntimeSnapshot)) else {
@@ -1062,6 +1126,7 @@ fn live_packages(layout: &ResolvedDataLayout) -> LivePackages {
     serde_json::from_slice(&bytes).map_or_else(|_| LivePackages::default(), |snapshot| LivePackages::of(&snapshot))
 }
 
+/// The text at `at`; nothing of a package that [`is_whole`] is read as empty when it is not.
 fn string_at<'a>(of: &'a Value, at: &str) -> &'a str {
     of.pointer(at).and_then(Value::as_str).unwrap_or_default()
 }
@@ -1297,6 +1362,7 @@ impl ManagedEngineActivator {
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             files: Self::files(&config.install, &layout, None),
             computer: Self::computer(&config, &layout, None, None),
+            documents: Arc::default(),
             layout,
             config,
             egress: OnceLock::new(),
@@ -1496,6 +1562,11 @@ impl ManagedEngineActivator {
         let services = install.services();
         let services =
             services.and_then(|own| Services::of(own, &self.files, &prepared.data_root, &prepared.home, tools.clone()));
+        let documents = services.as_ref().and_then(|services| {
+            let kit = DocumentKit::of(services, &self.files, &prepared.data_root, &prepared.home)?;
+            Some(Arc::new(Documents::new(kit, start.generation, Arc::clone(&self.documents))))
+        });
+        bootstrap.documents = documents.as_ref().map(|documents| documents.bootstrap());
         let fence_of = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
         let proxied = self.egress.get().zip(proxy_port).map(|(egress, port)| Proxied {
             proxy: Arc::clone(egress.proxy()),
@@ -1523,6 +1594,7 @@ impl ManagedEngineActivator {
             policy_account: account,
             taken_back,
             launches,
+            documents,
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
             fence: Mutex::new(writes),
             sessions: Mutex::default(),
@@ -1733,6 +1805,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
             started.inspect_err(|_| self.desk.forget(start.generation))?;
         // From here on the host answers for its sessions, and its extension may ask about them.
         known.running.set((process.clone(), connection.clone())).ok();
+        if let Some(documents) = &known.documents {
+            let process = process.clone();
+            documents.speak_by(Box::new(move |notice| drop(process.notify(&HostNotice::Document(notice)))));
+        }
         process.notify(&HostNotice::NetworkAttached).ok();
         if lock(&known.handed).last.table.is_none() {
             known.recover(&self.desk.credentials);
@@ -2002,6 +2078,7 @@ mod tests {
             policy_account: AccountPartition::Anonymous,
             taken_back: 0,
             launches: Launches::new(files, None, PathBuf::new(), None, computer),
+            documents: None,
             tool_policy: PathBuf::new(),
             fence: Mutex::default(),
             sessions: Mutex::default(),

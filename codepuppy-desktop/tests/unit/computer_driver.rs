@@ -1,6 +1,7 @@
 //! With a driver of the test in place of the real one, which would act on the screen of whoever runs this. It answers
 //! in the shape of the real one: the results are those of `cua-driver-rs-v0.73.7` as
 //! `packages/ui-mac/src/main/fixtures/cua-mcp/wire-samples.json` has them, where their origin is noted.
+#![cfg(target_os = "macos")]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -48,7 +49,7 @@ while (my $line = <STDIN>) {
 }
 "#;
 
-const NOTES: &str = include_str!("../../../../../../packages/ext/host/shared/computer-use-service.ts");
+const NOTES: &str = include_str!("../../../packages/ext/host/shared/computer-use-service.ts");
 
 struct Bench {
     place: PathBuf,

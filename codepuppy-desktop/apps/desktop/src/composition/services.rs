@@ -156,6 +156,11 @@ impl Services {
         &self.launchers
     }
 
+    /// The folder everything the installation carries lies in.
+    pub fn resources(&self) -> &Path {
+        &self.resources
+    }
+
     /// The launchers, once every file of them was read and found to be what was packed.
     pub fn checked(&self) -> Option<&LauncherEnvironment> {
         let folder = self.resources.join(LAUNCHERS);
@@ -236,7 +241,7 @@ fn environment(runtime: &Path, python: &PinnedFile, home: &Path) -> Option<BTree
         ("TMPDIR", temporary.clone()),
         ("TMP", temporary.clone()),
         ("TEMP", temporary),
-        ("XDG_CACHE_HOME", at("cache")?),
+        ("XDG_CACHE_HOME", at("caches")?),
         ("XDG_DATA_HOME", at("data")?),
         ("XDG_STATE_HOME", state.into_os_string().into_string().ok()?),
     ];

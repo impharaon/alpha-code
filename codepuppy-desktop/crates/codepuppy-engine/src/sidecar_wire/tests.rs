@@ -7,6 +7,7 @@ use super::*;
 use crate::multiplexer::{MultiplexerLimits, MuxEvent};
 
 mod connectors;
+mod documents;
 mod execution;
 mod packages;
 

@@ -503,6 +503,10 @@ impl SidecarAnswers {
             }
             // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
+            | SidecarInbound::Document(_)
+            | SidecarInbound::DocumentCancelled { .. }
+            | SidecarInbound::OfficeTried(_)
+            | SidecarInbound::CheckAdmitted { .. }
             | SidecarInbound::Credentials
             | SidecarInbound::Unfence(_)
             | SidecarInbound::NetworkActivity(_)

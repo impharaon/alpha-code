@@ -1,4 +1,4 @@
-//! Typed codecs and correlation for the three sidecar message families (design §4.3, T11;
+//! Typed codecs and correlation for the sidecar message families (design §4.3, T11;
 //! contracts `SidecarControlMessage`, `CodePuppySidecarInbound`, `ConnectorLaunchSidecarMessage`).
 //!
 //! Every message travels in one control frame built by [`PipeMultiplexer`]; the envelope header
@@ -27,6 +27,7 @@
 //! - Family 3 (connector launch and pinned files) carries the TypeScript body too, which names its generation as a
 //!   string of its own (`sidecarGeneration`). What the host tells about a request before it answers it goes under
 //!   the id of that request.
+//! - Family 4 (the document tools) is like it, with a number for the generation.
 //!
 //! Requests the sidecar sends are admitted into an [`InboundRequestLedger`] and answered at most
 //! once, by the generation that received them. No public type exposes an untyped JSON value.
@@ -47,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagnostic_line};
 
 mod connectors;
+mod documents;
 mod execution;
 mod launch;
 mod packages;
@@ -57,6 +59,14 @@ pub use connectors::{
     EgressEvidence, FirstPartyBinding, LaunchHolding, LaunchIdentity, LaunchSnapshot, PinnedFileDelivery,
     PinnedFileError, PinnedFileFailure, PinnedFileKey, PinnedFileProgress, PinnedFileRequest, PinnedFileSource,
     PreparationPhase, PreparationProgress, PreparationStage, RuntimeDependencies, WorkspaceFault,
+};
+pub use documents::{
+    CheckAdmission, CheckRecord, DeferredCheckState, DeferredDocumentCheck, DocumentAnswer, DocumentArtifact,
+    DocumentCaller, DocumentCheckReport, DocumentEnvironment, DocumentIssue, DocumentKind, DocumentNotice,
+    DocumentPlace, DocumentPythonEnvironment, DocumentReader, DocumentRenderRequest, DocumentRequest,
+    DocumentRuntimeStage, DocumentRuntimeState, DocumentUserFile, DocumentViewport, FormulaCheck, FormulaError,
+    OfficeTrial, OfficeTrialFault, OfficeTrialOutcome, OfficeTrialReceipt, OfficeTrialRef, PageRender, RenderFault,
+    UninspectedPage, UserFilesQuestion,
 };
 pub use execution::{
     CredentialReload, CredentialsPublished, CredentialsReply, EngineSessionRef, FenceRevision, FenceRevisionAnswer,
@@ -81,13 +91,14 @@ pub use packages::{
 use connectors::{
     ConnectorLaunchBody, LaunchChangedBody, LaunchEndedBody, PinnedFileCancelBody, PinnedFileRequestBody,
 };
+use documents::{CheckAdmissionBody, DocumentCancelBody, DocumentRequestBody, TrialReceiptBody};
 use execution::{
     FenceRevisionAckBody, FenceRevisionFailedBody, NetworkActivityBody, NetworkAttachedMessage, NetworkSnapshotBody,
     ToolPolicyWriteBody,
 };
 use packages::{PackageManagerBody, SkillConsentBody};
 
-/// Envelope kinds of every message of the three families.
+/// Envelope kinds of every message of the families.
 pub mod kind {
     // Family 1, host → sidecar.
     pub const START: &str = "start";
@@ -165,6 +176,16 @@ pub mod kind {
     pub const PINNED_FILE_CANCEL: &str = "codepuppy.pinned-file.cancel";
     pub const PINNED_FILE_PROGRESS: &str = "codepuppy.pinned-file.progress";
     pub const PINNED_FILE_RESULT: &str = "codepuppy.pinned-file.result";
+    // Family 4.
+    pub const DOCUMENT_REQUEST: &str = "codepuppy.document.host.request";
+    pub const DOCUMENT_REPLY: &str = "codepuppy.document.host.reply";
+    pub const DOCUMENT_CANCEL: &str = "codepuppy.document.host.cancel";
+    pub const DOCUMENT_RUNTIME_CHANGED: &str = "codepuppy.document.runtime.changed";
+    pub const DOCUMENT_VERIFY: &str = "codepuppy.document.runtime.verify";
+    pub const DOCUMENT_VERIFY_CANCEL: &str = "codepuppy.document.runtime.verify.cancel";
+    pub const DOCUMENT_VERIFY_RECEIPT: &str = "codepuppy.document.runtime.verify.receipt";
+    pub const DOCUMENT_CHECK_READY: &str = "codepuppy.document.check-ready";
+    pub const DOCUMENT_CHECK_ADMISSION: &str = "codepuppy.document.check-admission";
 }
 
 /// Why a message could not be built, decoded or answered.
@@ -702,6 +723,7 @@ pub enum HostNotice {
     PackageLanguageOpen(PackageLanguageOpen),
     /// What became of a connection of a connector that starts.
     EgressEvidence(EgressEvidence),
+    Document(DocumentNotice),
     /// Close the engine and exit.
     Stop,
 }
@@ -732,6 +754,10 @@ impl HostNotice {
             Self::EgressEvidence(evidence) => {
                 let generation = mux.generation().ok_or(LedgerError::NoGeneration)?;
                 mux.notify(kind::EGRESS_EVIDENCE, &evidence.body(generation))?
+            }
+            Self::Document(notice) => {
+                let generation = mux.generation().ok_or(LedgerError::NoGeneration)?;
+                mux.notify(notice.kind(), &notice.body(generation))?
             }
             Self::Stop => mux.notify(kind::STOP, &StopBody { message_type: ControlType::Stop })?,
         })
@@ -1708,6 +1734,7 @@ pub enum RequestMethod {
     PackageSource,
     ConnectorLaunch,
     PinnedFile,
+    Document,
     Credentials,
     Unfence,
     NetworkActivity,
@@ -1749,6 +1776,18 @@ pub enum SidecarInbound {
     PinnedFileCancelled {
         request: u64,
     },
+    Document(DocumentRequest),
+    /// Nobody waits any more for the answer to the [`Self::Document`] of this id.
+    DocumentCancelled {
+        request: u64,
+    },
+    /// What became of the office program the engine tried out.
+    OfficeTried(Box<OfficeTrialReceipt>),
+    /// Whether a chat goes on with the check the engine was told of.
+    CheckAdmitted {
+        location: DocumentPlace,
+        admission: CheckAdmission,
+    },
     /// The engine loads its configuration and wants the credentials that count now.
     Credentials,
     /// It got none in time and loaded without.
@@ -1783,6 +1822,7 @@ impl SidecarInbound {
             Self::PackageSource(_) => RequestMethod::PackageSource,
             Self::ConnectorLaunch(_) => RequestMethod::ConnectorLaunch,
             Self::PinnedFile(_) => RequestMethod::PinnedFile,
+            Self::Document(_) => RequestMethod::Document,
             Self::Credentials => RequestMethod::Credentials,
             Self::Unfence(_) => RequestMethod::Unfence,
             Self::NetworkActivity(_) => RequestMethod::NetworkActivity,
@@ -1797,6 +1837,9 @@ impl SidecarInbound {
             | Self::LaunchChanged(_)
             | Self::LaunchEnded { .. }
             | Self::PinnedFileCancelled { .. }
+            | Self::DocumentCancelled { .. }
+            | Self::OfficeTried(_)
+            | Self::CheckAdmitted { .. }
             | Self::CredentialsUnavailable
             | Self::CredentialsPublished(_)
             | Self::FenceRevised(_)
@@ -1991,6 +2034,21 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             family2::<PinnedFileCancelBody>(control)?.check(control.generation)?;
             SidecarInbound::PinnedFileCancelled { request: control.request_id }
         }
+        kind::DOCUMENT_REQUEST => {
+            SidecarInbound::Document(family2::<DocumentRequestBody>(control)?.check(control.generation)?)
+        }
+        kind::DOCUMENT_CANCEL => {
+            family2::<DocumentCancelBody>(control)?.check(control.generation)?;
+            SidecarInbound::DocumentCancelled { request: control.request_id }
+        }
+        kind::DOCUMENT_VERIFY_RECEIPT => {
+            let receipt = uncorrelated::<TrialReceiptBody>(control)?.check(control.generation)?;
+            SidecarInbound::OfficeTried(Box::new(receipt))
+        }
+        kind::DOCUMENT_CHECK_ADMISSION => {
+            let (location, admission) = uncorrelated::<CheckAdmissionBody>(control)?.check(control.generation)?;
+            SidecarInbound::CheckAdmitted { location, admission }
+        }
         other => return Err(WireError::UnknownKind(other.to_owned())),
     };
     Ok(DecodedInbound { generation: control.generation, request_id: control.request_id, message })
@@ -2158,6 +2216,7 @@ pub enum HostReply {
     PackageSource(NativeFileSyncReply),
     ConnectorLaunch(ConnectorLaunchReply),
     PinnedFile(PinnedFileDelivery),
+    Document(DocumentAnswer),
     Credentials(CredentialsReply),
     Unfence(UnfenceReply),
     NetworkActivity(NetworkActivityReply),
@@ -2184,6 +2243,7 @@ impl HostReply {
             Self::PackageSource(_) => RequestMethod::PackageSource,
             Self::ConnectorLaunch(_) => RequestMethod::ConnectorLaunch,
             Self::PinnedFile(_) => RequestMethod::PinnedFile,
+            Self::Document(_) => RequestMethod::Document,
             Self::Credentials(_) => RequestMethod::Credentials,
             Self::Unfence(_) => RequestMethod::Unfence,
             Self::NetworkActivity(_) => RequestMethod::NetworkActivity,
@@ -2310,6 +2370,7 @@ pub fn send_reply(
         HostReply::PinnedFile(delivery) => {
             family2_reply(mux, &ticket, kind::PINNED_FILE_RESULT, &delivery.body(generation))
         }
+        HostReply::Document(answer) => family2_reply(mux, &ticket, kind::DOCUMENT_REPLY, &answer.body(generation)),
         HostReply::Credentials(reply) => {
             let message = reply.message(ticket.request_id);
             Ok(mux.reply(ticket.generation, ticket.request_id, kind::CREDENTIALS_REPLY, &message)?)

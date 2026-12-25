@@ -36,6 +36,7 @@ mod files;
 pub(crate) mod history;
 mod offers;
 mod records;
+mod user_files;
 
 pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInState,

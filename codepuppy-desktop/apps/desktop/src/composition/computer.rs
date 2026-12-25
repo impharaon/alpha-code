@@ -402,7 +402,7 @@ impl ComputerDriver {
             let socket = folder.join(format!("d-{}.sock", now.started));
             socket.into_os_string().into_string().map_err(|_| gone())?
         };
-        std::fs::create_dir_all(&self.plan.keeps).map_err(|error| error.to_string())?;
+        codepuppy_platform::own_files::make_folder(&self.plan.keeps).map_err(|error| error.to_string())?;
         // The browser of the user is worked as it is, and the driver asks nobody itself.
         let spec = self.plan.runs(&[
             "serve",
@@ -501,6 +501,7 @@ fn without_files(value: Value) -> Value {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "../../../../tests/unit/computer_driver.rs"]
 mod tests;

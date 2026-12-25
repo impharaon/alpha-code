@@ -282,6 +282,7 @@ pub(super) fn data_root_fence_of(
         credential_stores: listed.credentials().iter().map(FenceTarget::from).collect(),
         loopback_egress_proxy_port: None,
         unix_sockets: Vec::new(),
+        office_sockets: None,
     })
 }
 

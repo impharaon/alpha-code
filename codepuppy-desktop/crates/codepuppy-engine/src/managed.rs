@@ -43,7 +43,6 @@ use crate::sse::EngineEventStream;
 
 mod environment;
 mod link;
-mod restarts;
 mod tool_policy;
 
 pub use self::environment::{OutsideVariables, outside_variables};
@@ -52,7 +51,6 @@ pub use self::link::{
     SidecarReply, StreamEnded, UnattendedDelivery,
 };
 use self::link::{Link, Pipes, Startup};
-pub use self::restarts::Restarts;
 pub use self::tool_policy::write_tool_policy;
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on

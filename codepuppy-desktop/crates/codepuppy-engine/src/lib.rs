@@ -1,5 +1,6 @@
 //! Engine adapter (writers `engine-config-projection`, `engine-subscription`). It reads
-//! raw engine facts and derives per-purpose engine inputs; it decides no product rule.
+//! raw engine facts and derives per-purpose engine inputs. What follows when something is wrong with
+//! an engine is decided here too, in [`life`] alone; it decides no other product rule.
 #![forbid(unsafe_code)]
 
 mod attached;
@@ -9,6 +10,7 @@ pub mod configuration;
 pub mod connection;
 pub mod instructions;
 pub mod jsonc;
+pub mod life;
 pub mod managed;
 pub mod model_stream;
 pub mod multiplexer;
@@ -37,10 +39,11 @@ pub use connection::{
     OpenError, SignInRefusal, SignInState, StopAuthority,
 };
 pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
+pub use life::Restarts;
 pub use managed::{
     EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
-    ManagedNodeRuntime, PendingReply, PublishedUnattended, Restarts, SidecarCall, SidecarHost, SidecarReply,
-    StartError, StartFailure, StartedEngine, StopReport, StreamEnded, UnattendedDelivery,
+    ManagedNodeRuntime, PendingReply, PublishedUnattended, SidecarCall, SidecarHost, SidecarReply, StartError,
+    StartFailure, StartedEngine, StopReport, StreamEnded, UnattendedDelivery,
 };
 pub use model_stream::{
     LocalModelStream, ModelCallSpec, ModelRoute, ModelStreamError, PreparedCall, RouteCredential, RouteCredentials,

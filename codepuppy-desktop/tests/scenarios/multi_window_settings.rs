@@ -68,7 +68,6 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
     // The full page shows one section at a time: window 2 edits the font on its appearance tab.
-    press(&mut rt2, "settings/tab-appearance");
     let base = host.presented(id1).unwrap().settings.unwrap();
     assert_eq!(host.presented(id2).unwrap().settings.unwrap().revision, base.revision);
     assert_eq!((base.value.general.followup, base.value.appearance.font_size), (PromptDelivery::Queue, 14));
@@ -174,7 +173,7 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let mut rt = runtime(window, false);
     let page = host.presented(id).unwrap().places.remove(&Place::Page).unwrap();
     assert!(matches!(page.find("settings/health"), Some(Node::Component(Component::Banner(_)))));
-    assert!(page.find("settings/followup").is_none(), "no editable values without a valid ui");
+    assert_eq!(selected_choice(&page, "settings/followup"), Some(0), "the defaults stand in for what is not valid");
     assert!(!element(&rt, "settings/repair").unwrap().disabled);
 
     // A background requester keeps the invalid ui byte-exact.
@@ -263,7 +262,6 @@ fn a_stalled_settings_commit_never_blocks_a_frame() {
     let mut rt2 = runtime(typist, false);
     let before = host.settings_snapshot().ui.unwrap().value.appearance.font_size;
     assert_ne!(before, 16);
-    press(&mut rt1, "settings/tab-appearance");
 
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
     type_font_size(&mut rt1, 16);
@@ -305,12 +303,10 @@ fn edits_queued_before_the_first_lands_all_commit() {
     let editor = host.open_window(Surface::Settings);
     let id = editor.window();
     let mut rt = runtime(editor, false);
-    press(&mut rt, "settings/tab-appearance");
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
-    press_only(&mut rt, "settings/font-size-increase");
+    press_only(&mut rt, "settings/font-size:more");
     gate.wait_entered();
-    press_only(&mut rt, "settings/font-size-increase");
-    press_only(&mut rt, "settings/tab-general");
+    press_only(&mut rt, "settings/font-size:more");
     press_only(&mut rt, "settings/followup#1");
     assert!(!gate.rescued(), "a press waited for the commit");
     assert_eq!(host.pending_settings_writes(), 3);
@@ -320,11 +316,21 @@ fn edits_queued_before_the_first_lands_all_commit() {
     assert_eq!(ui.appearance.font_size, 16, "the second step went on from the first");
     assert_eq!(ui.general.followup, PromptDelivery::Steer);
     let page = host.page(id).unwrap();
-    assert!(page.find("settings/error").is_none(), "no queued edit was refused");
+    assert_eq!(refused_rows(&page), Vec::<&str>::new(), "no queued edit was refused");
+}
+
+/// The rows of the first page of the settings that say why their last change was not saved.
+fn refused_rows(page: &Node) -> Vec<&'static str> {
+    let rows = ["settings/followup:row", "settings/release-notes:row", "settings/font-size:row"];
+    let is_refused = |key: &&str| match page.find(key) {
+        Some(Node::Component(Component::SettingRow(row))) => row.error.is_some(),
+        other => panic!("{key}: {other:?}"),
+    };
+    rows.into_iter().filter(is_refused).collect()
 }
 
 /// A refusal belongs to the edit it refused: an older edit of the same window that commits after
-/// it does not take the refusal off the page.
+/// it does not take the refusal off its row.
 #[test]
 fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
     use feature_settings::FeatureAction as SettingsAction;
@@ -339,11 +345,12 @@ fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
         environment_with_settings(Box::new(settings), Box::new(registration), None),
     );
     let id = host.open_window(Surface::Settings).window();
-    let refusal = |host: &codepuppy_desktop::DesktopHost| host.page(id).unwrap().find("settings/error").is_some();
+    let refusal =
+        |host: &codepuppy_desktop::DesktopHost| refused_rows(&host.page(id).unwrap()) == ["settings/font-size:row"];
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(10));
 
     // One commit is stuck in storage and the writer's queue behind it is full: the next edit of the
-    // same window is refused at once and the page says so.
+    // same window is refused at once and its row says so.
     host.settings_action(id, SettingsAction::SetFontSize(17)).unwrap();
     gate.wait_entered();
     let mut queued = 0;
@@ -354,7 +361,7 @@ fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
     }
     assert!(!gate.rescued(), "a refused edit never waits");
 
-    // The older edits land. They are what the page shows now, and the refused one stays refused.
+    // The older edits land. The refused one stays refused.
     gate.open();
     host.flush_settings();
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 18, "the accepted edits committed");
@@ -366,12 +373,12 @@ fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
     assert!(!refusal(&host));
 }
 
-/// The window a user gets is no taller than its size. What the appearance page offers is inside it
+/// The window a user gets is no taller than its size. What the first page of the settings offers is inside it
 /// at the usual font sizes, and at the largest one, where the page is taller than the window, the
 /// page scrolls to it: nobody is left with a size they cannot change back.
 #[test]
-fn every_appearance_control_is_within_reach_in_the_window_a_user_gets() {
-    const LAST: &str = "settings/font-terminal";
+fn every_control_of_the_settings_is_within_reach_in_the_window_a_user_gets() {
+    const LAST: &str = "settings/open-files-with";
     const DARK: &str = "settings/theme#1";
     for size in [codepuppy_desktop::WINDOW_SIZE, (1280.0, 720.0)] {
         let root = TempRoot::new("reach", BuildChannel::Dev);
@@ -382,27 +389,29 @@ fn every_appearance_control_is_within_reach_in_the_window_a_user_gets() {
         let window = shell.window();
         let mut rt = shell.headless(size, Env::new(false, 2.0));
         rt.frame(0.0);
-        press(&mut rt, "settings/tab-appearance");
         for font_size in [8, 14, 17] {
             type_font_size(&mut rt, font_size);
             settle_writes(&mut rt);
             assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, font_size);
-            assert_eq!(out_of_view(&rt, &APPEARANCE_CONTROLS), Vec::<&str>::new(), "{font_size} in {size:?}");
+            assert_eq!(out_of_view(&rt, &GENERAL_CONTROLS), Vec::<&str>::new(), "{font_size} in {size:?}");
         }
 
         type_font_size(&mut rt, 72);
         settle_writes(&mut rt);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 72);
-        assert!(out_of_view(&rt, &APPEARANCE_CONTROLS).contains(&LAST));
-        for control in APPEARANCE_CONTROLS {
+        assert!(out_of_view(&rt, &GENERAL_CONTROLS).contains(&LAST));
+        for control in GENERAL_CONTROLS {
             scroll_to(&mut rt, control);
         }
+        scroll_to(&mut rt, "settings/tab-appearance");
+        press(&mut rt, "settings/tab-appearance");
         scroll_to(&mut rt, DARK);
         press(&mut rt, DARK);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.color_scheme, ThemeChoice::Dark);
         assert_eq!(host.presented(window).unwrap().theme.choice, ThemeChoice::Dark);
-        scroll_to(&mut rt, "settings/font-size-decrease");
-        press(&mut rt, "settings/font-size-decrease");
+        press(&mut rt, "settings/tab-general");
+        scroll_to(&mut rt, "settings/font-size:less");
+        press(&mut rt, "settings/font-size:less");
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 71);
     }
 }

@@ -13,6 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::SystemFailure;
+use super::editors::{InstalledEditor, installed};
 use super::new_file::{put_in_place, put_where_free};
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target};
@@ -60,6 +61,8 @@ pub trait SystemFilesPort: Send + Sync {
     /// Copies the file `from` to `to`, in the place of what was there. `Taken`: something came there since the
     /// user chose, and stays.
     fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure>;
+    /// The editors [`Self::open`] can name, in the order they are offered in.
+    fn editors(&self) -> Vec<InstalledEditor>;
 }
 
 impl Handed<'_> {
@@ -180,6 +183,10 @@ impl SystemFilesPort for SystemFiles {
 
     fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
         Ok(copy_to(&from.path()?, to)?)
+    }
+
+    fn editors(&self) -> Vec<InstalledEditor> {
+        installed()
     }
 }
 

@@ -45,6 +45,15 @@ impl From<AppStateVersion> for u8 {
     }
 }
 
+/// A language the interface is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InterfaceLanguage {
+    #[serde(rename = "zh-CN")]
+    Chinese,
+    #[serde(rename = "en-US")]
+    English,
+}
+
 /// App-shell state of one channel data root. Unknown members are refused, which keeps other
 /// domains' records (cloud pending runs among them) out of this document.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +74,9 @@ pub struct AppStateV1 {
     pub window: WindowRestoreV1,
     #[serde(default, skip_serializing_if = "SidebarLayoutV1::is_default")]
     pub sidebar: SidebarLayoutV1,
+    /// The one the user picked; without one it is that of the system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<InterfaceLanguage>,
 }
 
 fn left_nothing(window: &WindowRestoreV1) -> bool {
@@ -79,6 +91,7 @@ pub enum AppStateCommand {
     SetSurfaceDiagnostics(bool),
     SetSelectedModel(Option<ModelKey>),
     ChangeSidebar(LayoutChange),
+    SetLanguage(InterfaceLanguage),
 }
 
 impl AppStateV1 {
@@ -97,6 +110,7 @@ impl AppStateV1 {
             AppStateCommand::SetSurfaceDiagnostics(opt_in) => next.surface_diagnostics_opt_in = opt_in,
             AppStateCommand::SetSelectedModel(model) => next.window.selected_model = model,
             AppStateCommand::ChangeSidebar(change) => next.sidebar.change(change),
+            AppStateCommand::SetLanguage(language) => next.language = Some(language),
         }
         next
     }
@@ -423,12 +437,13 @@ mod tests {
         let state = AppStateV1::default()
             .apply(AppStateCommand::CompleteOnboarding)
             .apply(AppStateCommand::SetLastActiveWorkspace(Some(CanonicalDirectory::new("/Users/a/repo").unwrap())))
-            .apply(AppStateCommand::SetSurfaceDiagnostics(true));
+            .apply(AppStateCommand::SetSurfaceDiagnostics(true))
+            .apply(AppStateCommand::SetLanguage(InterfaceLanguage::English));
         let encoded = encode_app_state(&state).unwrap();
         let text = String::from_utf8(encoded.clone()).unwrap();
         assert_eq!(
             text,
-            "{\n  \"v\": 1,\n  \"onboardingCompleted\": true,\n  \"lastActiveWorkspace\": \"/Users/a/repo\",\n  \"recentWorkspaces\": [\n    \"/Users/a/repo\"\n  ],\n  \"surfaceDiagnosticsOptIn\": true\n}\n"
+            "{\n  \"v\": 1,\n  \"onboardingCompleted\": true,\n  \"lastActiveWorkspace\": \"/Users/a/repo\",\n  \"recentWorkspaces\": [\n    \"/Users/a/repo\"\n  ],\n  \"surfaceDiagnosticsOptIn\": true,\n  \"language\": \"en-US\"\n}\n"
         );
         assert_eq!(decode_app_state(&RawReadOutcome::Bytes(encoded)).state(), state);
         let cleared = state.apply(AppStateCommand::SetLastActiveWorkspace(None));
@@ -454,6 +469,7 @@ mod tests {
             r#"{"v":2}"#,
             r#"{"onboardingCompleted":true}"#,
             r#"{"v":1,"lastActiveWorkspace":"relative/dir"}"#,
+            r#"{"v":1,"language":"fr-FR"}"#,
             "{not json",
         ] {
             let document = decode_app_state(&bytes(text));

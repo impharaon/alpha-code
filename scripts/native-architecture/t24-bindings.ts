@@ -182,7 +182,7 @@ export const SURFACES: Record<string, Binding> = {
     proof: {
       in: "a_larger_font",
       says: [
-        'press(&mut run.rt, "settings/tab-appearance");',
+        'element(&run.rt, "settings/show-custom-agents:row")',
         "type_font_size(&mut run.rt, FONT_SIZE);",
         "assert!(height(run) > drawn,",
       ],
@@ -483,7 +483,8 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.files": {
     action: "PlatformPreviewReader",
-    unserved: 4,
+    unserved: 3,
+    absent: ["resolve_app_path"],
     proof: {
       says: [
         'rail::enter(&mut rt, "main.rs");',
@@ -492,7 +493,6 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["FILES_KEY", "PRODUCED_KEY", "SaveFile", "rail::enter", "workspace/preview-text"],
-    absent: ["installed_editors"],
     says: { gap: "编辑器" },
     published:
       /^(workspace-file-.+|save-file-picker|check-app-exists|resolve-app-path|installed-editors|open-(path|link))$/,

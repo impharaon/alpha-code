@@ -65,3 +65,8 @@ The parts are those of `codepuppy-ui` (`components/settings.rs` and `components/
 - `SettingRow::new(key, title)`: name and `.description(..)` at the left, `.control(nodes)` or `.value(words)` at the right;
   `.status(..)`, `.error(..)` and `.retry(..)` say how the last change went. `SettingRow::switch(key, title, is_on, press)` is
   the row of a switch.
+
+A row that says how its change went takes three lines. `FeatureAction::saving_row` gives the key of its control for the action,
+`saving_rows` of the section names the same key, and the row is drawn through `props.saving(key, row)`. The host does the
+rest (`src/application/settings/rows.rs`): the change shows at once, the row says 保存中 and 已保存, and one that was not
+saved stays there with the reason and 重试. An action without a row is answered at the top of the page.

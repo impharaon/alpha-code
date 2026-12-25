@@ -26,6 +26,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::UserProxyDialer;
 use codepuppy_platform::system::SystemFailure;
+use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
 use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, PageEvents, PreviewSurfaces, SurfaceBounds, ViewContainer, WebsiteSession,
@@ -185,6 +186,11 @@ impl SystemFilesPort for Watched<dyn SystemFilesPort> {
     fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
         self.diagnostics.frame().note_blocking();
         self.seam.save_copy(from, to)
+    }
+
+    fn editors(&self) -> Vec<InstalledEditor> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.editors()
     }
 }
 

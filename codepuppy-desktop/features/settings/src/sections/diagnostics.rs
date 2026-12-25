@@ -93,7 +93,7 @@ fn is_manual(overrides: &EndpointOverridesV1) -> bool {
     EndpointKind::ALL.into_iter().any(|kind| kind.get(overrides).is_some())
 }
 
-fn endpoints(props: &ViewProps, overrides: &EndpointOverridesV1) -> SettingGroup {
+fn addresses(props: &ViewProps, overrides: &EndpointOverridesV1) -> SettingGroup {
     let is_manual = is_manual(overrides);
     let mut parts =
         vec![Node::Notice { key: "settings/endpoints-intro", message: Message::SettingsEndpointsIntro.key() }];
@@ -120,7 +120,7 @@ fn endpoints(props: &ViewProps, overrides: &EndpointOverridesV1) -> SettingGroup
 }
 
 pub(super) fn cards(props: &ViewProps) -> Vec<Node> {
-    let endpoints = props.endpoints.as_ref().map(|overrides| endpoints(props, overrides));
+    let endpoints = props.endpoints.as_ref().map(|overrides| addresses(props, overrides));
     [clear_controls(props)].into_iter().chain(endpoints).map(Node::from).collect()
 }
 

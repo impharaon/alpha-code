@@ -57,13 +57,16 @@ use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 34] = [
+const PAGES: [&str; 37] = [
     "home",
     "chat",
     "composer",
     "model-picker",
     "approval",
     "settings",
+    "settings-appearance",
+    "settings-notifications",
+    "settings-keybinds",
     "account",
     "account-signed-out",
     "account-used-up",
@@ -356,6 +359,10 @@ impl App<'_> {
                 self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
+            "settings-appearance" | "settings-notifications" | "settings-keybinds" => {
+                go(&mut self.rt, Surface::Settings);
+                self.press(&page.replace("settings-", "settings/tab-"));
+            }
             "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
             "account-bills" => {
                 go(&mut self.rt, Surface::Account);

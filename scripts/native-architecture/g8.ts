@@ -60,8 +60,8 @@ const ACTION = "FeatureAction"
 const UNOFFERED: Partial<Record<Area, string[]>> = {
   // The composer edits the draft both pages share, through the actions of the models page.
   conversation: ["EditDraft"],
-  // The font and endpoint fields arrive together as `ApplyText`.
-  settings: ["SetFont", "SetEndpoint"],
+  // The endpoint fields arrive together as `ApplyText`.
+  settings: ["SetEndpoint"],
 }
 /** The parts of the application crate a press, a key or an input method event runs through on the UI thread. */
 const FRAME_PATH = /\/src\/(?:shell|windows|commands|navigation)\.rs$|\/src\/(?:application|bindings)(?:\/|\.rs$)/

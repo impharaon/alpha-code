@@ -26,8 +26,8 @@ pub use work::{DRAFT_ROWS, DraftKey, FileDraft, ParkedPage, SaveState, TypedLine
 
 pub use app_state::{
     AppStateCommand, AppStateDocument, AppStateV1, AppStateVersion, ClearAbortReason, ClearError, ClearGeneration,
-    ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, UnsupportedAppStateVersion, WipeAuthorization,
-    decode_app_state, encode_app_state,
+    ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, InterfaceLanguage, UnsupportedAppStateVersion,
+    WipeAuthorization, decode_app_state, encode_app_state,
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,

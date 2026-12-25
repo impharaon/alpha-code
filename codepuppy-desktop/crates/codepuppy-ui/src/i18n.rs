@@ -33,6 +33,14 @@ impl Locale {
         }
     }
 
+    /// What it is called in itself.
+    pub const fn own_name(self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::EnUs => "English",
+        }
+    }
+
     /// The locale for a BCP 47 tag (`zh`, `zh-CN`, `zh-Hans-CN`, `en`, `en-GB`, …), ignoring case
     /// and `_` separators. Traditional Chinese and other languages have no catalog yet.
     pub fn from_tag(tag: &str) -> Option<Locale> {
@@ -49,9 +57,9 @@ impl Locale {
         }
     }
 
-    /// The first supported locale among the system's preferred languages, else Simplified Chinese.
-    pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>) -> Locale {
-        preferred.into_iter().find_map(Locale::from_tag).unwrap_or_default()
+    /// The locale for the languages the system prefers: that of the first, and English for one without a catalog.
+    pub fn of_system<'a>(preferred: impl IntoIterator<Item = &'a str>) -> Locale {
+        preferred.into_iter().next().and_then(Locale::from_tag).unwrap_or(Locale::EnUs)
     }
 }
 
@@ -255,9 +263,6 @@ messages! {
     SettingsFollowupQueue = "settings.followup.queue" { zh: "排队", en: "Queue" }
     SettingsFollowupSteer = "settings.followup.steer" { zh: "插入", en: "Steer" }
     SettingsFontSizeLabel = "settings.font-size.label" { zh: "字号", en: "Font size" }
-    SettingsFontSizeRange = "settings.font-size.range" { zh: "8 到 72", en: "8 to 72" }
-    SettingsFontSizeDecrease = "settings.font-size.decrease" { zh: "减小字号", en: "Decrease font size" }
-    SettingsFontSizeIncrease = "settings.font-size.increase" { zh: "增大字号", en: "Increase font size" }
     SettingsThemeLabel = "settings.theme.label" { zh: "浅色与深色", en: "Light and dark" }
     SettingsThemeSystem = "settings.theme.system" { zh: "跟随系统", en: "Match system" }
     SettingsThemeLight = "settings.theme.light" { zh: "浅色", en: "Light" }
@@ -266,42 +271,26 @@ messages! {
         zh: "没有保存，只在这个窗口生效",
         en: "Not saved. Applies to this window only."
     }
-    SettingsAutoSaveLabel = "settings.auto-save.label" { zh: "自动保存", en: "Auto-save" }
     SettingsNewChatModelLabel = "settings.new-chat-model.label" { zh: "新对话默认模型", en: "Default model for new chats" }
     SettingsNewChatModelAutomatic = "settings.new-chat-model.automatic" { zh: "自动", en: "Automatic" }
-    SettingsRepair = "settings.repair" { zh: "修复设置文件", en: "Repair settings file" }
-    SettingsHealthUiInvalid = "settings.health.ui-invalid" {
-        zh: "设置文件里的界面偏好无效，其余设置照常可用。修复会先备份原文件，再恢复默认偏好",
-        en: "The interface preferences in the settings file are invalid; other settings still work. Repair backs up the file first, then restores the default preferences."
-    }
+    SettingsRepair = "settings.repair" { zh: "恢复默认设置", en: "Restore default settings" }
     SettingsHealthCorrupt = "settings.health.corrupt" {
-        zh: "设置文件已损坏，暂时使用默认值。修复会先备份原文件，再重建设置文件",
-        en: "The settings file is damaged and defaults are in use. Repair backs up the file first, then rebuilds it."
+        zh: "本地设置已损坏,下面显示的是默认值",
+        en: "Local settings are damaged; the defaults are shown below."
     }
-    SettingsErrorInvalidInput = "settings.error.invalid-input" {
-        zh: "这个值无效，没有保存",
-        en: "That value is invalid and wasn’t saved."
-    }
-    SettingsErrorReadFailed = "settings.error.read-failed" {
-        zh: "读不到当前设置，没有保存，请稍后重试",
-        en: "Couldn’t read the current settings, so nothing was saved. Try again."
-    }
-    SettingsErrorNeedsRepair = "settings.error.needs-repair" {
-        zh: "设置文件已损坏，没有保存，请先在设置里修复",
-        en: "The settings file is damaged, so nothing was saved. Repair it in Settings first."
-    }
+    SettingsHealthUnread = "settings.health.unread" { zh: "读不到本地设置", en: "Couldn’t read local settings" }
+    SettingsErrorInvalidInput = "settings.error.invalid-input" { zh: "这个值无法保存", en: "This value can’t be saved" }
+    SettingsErrorReadFailed = "settings.error.read-failed" { zh: "读不到当前设置", en: "Couldn’t read the current settings" }
+    SettingsErrorNeedsRepair = "settings.error.needs-repair" { zh: "本地设置已损坏", en: "Local settings are damaged" }
     SettingsErrorNoReadPermission = "settings.error.no-read-permission" {
         zh: "无法读取现有设置，请检查设置文件的读取权限后重试",
         en: "Existing settings could not be read. Check read permissions for the settings file and try again."
     }
     SettingsErrorRevisionConflict = "settings.error.revision-conflict" {
-        zh: "设置已在其他窗口修改，请确认后重新保存",
-        en: "Settings changed in another window. Review and save again."
+        zh: "设置刚被别处改过,请重试",
+        en: "Settings were just changed elsewhere. Try again."
     }
-    SettingsErrorWriteFailed = "settings.error.write-failed" {
-        zh: "没有保存下来，请重试",
-        en: "Couldn’t save. Try again."
-    }
+    SettingsErrorWriteFailed = "settings.error.write-failed" { zh: "写入失败", en: "Couldn’t write" }
     SettingsGroupGeneral = "settings.group.general" { zh: "通用", en: "General" }
     SettingsGroupAccount = "settings.group.account" { zh: "账户", en: "Account" }
     SettingsGroupSafety = "settings.group.safety" { zh: "安全", en: "Safety" }
@@ -317,57 +306,37 @@ messages! {
     SettingsSectionLoading = "settings.section.loading" { zh: "这一节的内容还在加载", en: "This section is still loading" }
     SettingsGroupBehaviour = "settings.group.behaviour" { zh: "行为", en: "Behavior" }
     SettingsGroupInterface = "settings.group.interface" { zh: "界面", en: "Interface" }
-    SettingsGroupFonts = "settings.group.fonts" { zh: "字体", en: "Fonts" }
     SettingsGroupNotifications = "settings.group.notifications" { zh: "系统通知", en: "System notifications" }
     SettingsGroupSounds = "settings.group.sounds" { zh: "提示音", en: "Sounds" }
     SettingsGroupLocalData = "settings.group.local-data" { zh: "本机数据", en: "Data on this computer" }
     SettingsGroupEndpoints = "settings.group.endpoints" { zh: "服务地址", en: "Service endpoints" }
-    SettingsReleaseNotes = "settings.release-notes" { zh: "更新后显示新版说明", en: "Show release notes after updates" }
-    SettingsShowFileTree = "settings.show-file-tree" { zh: "显示文件树", en: "Show file tree" }
-    SettingsShowNavigation = "settings.show-navigation" { zh: "显示导航栏", en: "Show navigation" }
-    SettingsShowSearch = "settings.show-search" { zh: "显示搜索", en: "Show search" }
-    SettingsShowStatus = "settings.show-status" { zh: "显示状态栏", en: "Show status bar" }
-    SettingsShowTerminal = "settings.show-terminal" { zh: "显示终端", en: "Show terminal" }
-    SettingsShowReasoningSummaries = "settings.show-reasoning-summaries" {
-        zh: "显示思考摘要",
-        en: "Show reasoning summaries"
-    }
-    SettingsShellToolExpanded = "settings.shell-tool-expanded" {
-        zh: "默认展开命令行步骤",
-        en: "Expand command steps by default"
-    }
-    SettingsEditToolExpanded = "settings.edit-tool-expanded" {
-        zh: "默认展开文件编辑步骤",
-        en: "Expand file edit steps by default"
-    }
-    SettingsShowSessionProgress = "settings.show-session-progress" { zh: "显示会话进度条", en: "Show session progress bar" }
+    SettingsReleaseNotes = "settings.release-notes" { zh: "更新后显示版本说明", en: "Show release notes after updates" }
     SettingsShowCustomAgents = "settings.show-custom-agents" { zh: "显示自定义助手", en: "Show custom agents" }
-    SettingsTabsToast = "settings.tabs-toast" { zh: "显示标签页使用提示", en: "Show the tabs tip" }
-    SettingsOpenFilesWith = "settings.open-files-with" { zh: "打开文件使用的编辑器", en: "Open files with" }
+    SettingsShowCustomAgentsHint = "settings.show-custom-agents.hint" {
+        zh: "在助手选择里列出你创建或导入的助手",
+        en: "List the agents you made or imported when you pick one"
+    }
+    SettingsLanguage = "settings.language" { zh: "语言", en: "Language" }
+    SettingsLanguageNotSaved = "settings.language.not-saved" {
+        zh: "没有记下来,下次打开会回到原来的语言",
+        en: "Not saved. The earlier language is back the next time you open the app."
+    }
+    SettingsOpenFilesWith = "settings.open-files-with" { zh: "打开文件用", en: "Open files with" }
     SettingsOpenFilesWithDefault = "settings.open-files-with.default" { zh: "系统默认", en: "System default" }
-    SettingsTitlebarLabel = "settings.titlebar.label" { zh: "移动端标题栏位置", en: "Mobile title bar position" }
-    SettingsTitlebarTop = "settings.titlebar.top" { zh: "顶部", en: "Top" }
-    SettingsTitlebarBottom = "settings.titlebar.bottom" { zh: "底部", en: "Bottom" }
-    SettingsFontSans = "settings.font.sans" { zh: "界面字体", en: "Interface font" }
-    SettingsFontMono = "settings.font.mono" { zh: "代码字体", en: "Code font" }
-    SettingsFontTerminal = "settings.font.terminal" { zh: "终端字体", en: "Terminal font" }
-    SettingsFontDefault = "settings.font.default" { zh: "默认字体", en: "Default font" }
-    SettingsKeybindsLabel = "settings.keybinds.label" { zh: "快捷键列表", en: "Shortcut list" }
-    SettingsKeybindUnbound = "settings.keybinds.unbound" { zh: "未绑定", en: "Not bound" }
-    SettingsKeybindsValid = "settings.keybinds.valid" { zh: "所有快捷键均有效", en: "All shortcuts are valid" }
-    SettingsKeybindsInvalid = "settings.keybinds.invalid" {
-        zh: "有快捷键写法无效，已沿用默认快捷键",
-        en: "Some shortcuts aren’t valid, so their defaults are in use."
-    }
-    SettingsKeybindsConflict = "settings.keybinds.conflict" {
-        zh: "有快捷键被两个命令同时使用，只有排在前面的命令会响应",
-        en: "Some shortcuts are shared by two commands; only the first one runs."
-    }
-    SettingsKeybindsReset = "settings.keybinds.reset" { zh: "恢复默认快捷键", en: "Restore default shortcuts" }
-    SettingsFontReset = "settings.font.reset" { zh: "恢复默认字体", en: "Restore default fonts" }
-    SettingsOpenFilesWithReset = "settings.open-files-with.reset" { zh: "改用系统默认", en: "Use the system default" }
-    SettingsOpenFilesWithApply = "settings.open-files-with.apply" { zh: "应用编辑器", en: "Apply editor" }
-    SettingsFontsApply = "settings.fonts.apply" { zh: "应用字体", en: "Apply fonts" }
+    SettingsKeybindsReset = "settings.keybinds.reset" { zh: "全部恢复默认", en: "Restore all defaults" }
+    SettingsKeybindReset = "settings.keybinds.reset-one" { zh: "恢复默认", en: "Restore default" }
+    SettingsKeybindsChats = "settings.keybinds.chats" { zh: "对话", en: "Chats" }
+    SettingsKeybindsWindow = "settings.keybinds.window" { zh: "窗口", en: "Window" }
+    SettingsKeybindsNavigation = "settings.keybinds.navigation" { zh: "导航", en: "Navigation" }
+    SettingsKeybindSessionNew = "settings.keybinds.session-new" { zh: "新建对话快捷键", en: "New chat shortcut" }
+    SettingsKeybindSearch = "settings.keybinds.search" { zh: "搜索与命令快捷键", en: "Search and commands shortcut" }
+    SettingsKeybindStop = "settings.keybinds.stop" { zh: "停止回答快捷键", en: "Stop shortcut" }
+    SettingsKeybindProject = "settings.keybinds.project" { zh: "打开项目快捷键", en: "Open project shortcut" }
+    SettingsKeybindSettings = "settings.keybinds.settings" { zh: "打开设置快捷键", en: "Open settings shortcut" }
+    SettingsKeybindRail = "settings.keybinds.rail" { zh: "显示或隐藏右栏快捷键", en: "Show or hide right sidebar shortcut" }
+    SettingsKeybindTaken = "settings.keybinds.taken" { zh: "已被「{}」使用", en: "Already used by “{}”" }
+    SettingsKeybindNotChanged = "settings.keybinds.not-changed" { zh: "没改:已被「{}」使用", en: "Not changed: already used by “{}”" }
+    SettingsKeybindUnusable = "settings.keybinds.unusable" { zh: "这个键不能用,换一个", en: "That key can’t be used. Try another." }
     SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
     SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
     SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }
@@ -388,16 +357,18 @@ messages! {
     SettingsMemoryCandidates = "settings.memory.candidates" { zh: "待确认的记忆", en: "Memory waiting for your confirmation" }
     SettingsMemoryCandidateConfirm = "settings.memory.candidate.confirm" { zh: "确认", en: "Confirm" }
     SettingsMemoryCandidateDismiss = "settings.memory.candidate.dismiss" { zh: "忽略并删除", en: "Dismiss and delete" }
-    SettingsNotifyAgent = "settings.notify.agent" { zh: "回答完成时通知", en: "Notify when an answer finishes" }
+    SettingsNotifyAgent = "settings.notify.agent" { zh: "助手完成时通知", en: "Notify when the assistant finishes" }
     SettingsNotifyPermissions = "settings.notify.permissions" { zh: "需要批准时通知", en: "Notify when approval is needed" }
     SettingsNotifyErrors = "settings.notify.errors" { zh: "出错时通知", en: "Notify on errors" }
-    SettingsSoundAgentEnabled = "settings.sound.agent-enabled" { zh: "回答完成时播放提示音", en: "Play a sound when an answer finishes" }
+    SettingsSoundAgentEnabled = "settings.sound.agent-enabled" { zh: "助手完成时播放提示音", en: "Play a sound when the assistant finishes" }
+    SettingsSoundTry = "settings.sound.try" { zh: "试听", en: "Try it" }
+    SettingsSoundNotPlayed = "settings.sound.not-played" { zh: "没有播放出来", en: "The sound didn’t play" }
     SettingsSoundPermissionsEnabled = "settings.sound.permissions-enabled" {
         zh: "需要批准时播放提示音",
         en: "Play a sound when approval is needed"
     }
     SettingsSoundErrorsEnabled = "settings.sound.errors-enabled" { zh: "出错时播放提示音", en: "Play a sound on errors" }
-    SettingsSoundAgent = "settings.sound.agent" { zh: "回答完成提示音", en: "Answer finished sound" }
+    SettingsSoundAgent = "settings.sound.agent" { zh: "助手完成提示音", en: "Assistant finished sound" }
     SettingsSoundPermissions = "settings.sound.permissions" { zh: "需要批准提示音", en: "Approval needed sound" }
     SettingsSoundErrors = "settings.sound.errors" { zh: "出错提示音", en: "Error sound" }
     SettingsFolderRuleHint = "settings.folder-rule.hint" {
@@ -2144,12 +2115,14 @@ mod tests {
     }
 
     #[test]
-    fn locale_negotiation_prefers_supported_tags() {
+    fn the_first_language_of_the_system_decides() {
         assert_eq!(Locale::from_tag("zh-Hans-CN"), Some(Locale::ZhCn));
         assert_eq!(Locale::from_tag("zh_TW"), None);
         assert_eq!(Locale::from_tag("EN-gb"), Some(Locale::EnUs));
-        assert_eq!(Locale::negotiate(["fr-FR", "en-US", "zh-CN"]), Locale::EnUs);
-        assert_eq!(Locale::negotiate(["ja"]), Locale::ZhCn);
+        assert_eq!(Locale::of_system(["zh-Hans-CN", "en-US"]), Locale::ZhCn);
+        for preferred in [&["en-US", "zh-Hans-CN"][..], &["ja-JP", "zh-Hans-CN"], &["zh-Hant-TW"], &[]] {
+            assert_eq!(Locale::of_system(preferred.iter().copied()), Locale::EnUs, "{preferred:?}");
+        }
     }
 
     #[test]

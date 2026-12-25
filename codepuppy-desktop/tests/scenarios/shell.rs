@@ -480,7 +480,15 @@ fn the_search_goes_anywhere_from_every_page() {
         press(&mut rt, &found_row(0));
         assert!(host.shows(id_of(&rt), page), "{words}");
     }
-    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Appearance));
+    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::General));
+    press(&mut rt, SEARCH_KEY);
+    type_text(&mut rt, "new chat");
+    let named = found(&rt);
+    // The name of an entry is followed by where it leads.
+    let at = |name: &str| named.iter().position(|row| row.split(", ").next() == Some(name)).expect(name);
+    assert_ne!(at("New chat"), at("New chat shortcut"), "a shortcut is no command: {named:?}");
+    press(&mut rt, &found_row(at("New chat shortcut")));
+    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Keybinds));
     world.nothing_left_this_computer();
 }
 

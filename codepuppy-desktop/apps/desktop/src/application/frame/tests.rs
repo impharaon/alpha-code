@@ -19,7 +19,7 @@ use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
 use codepuppy_session::{ChatListing, ListedChat};
 use codepuppy_ui::components::Markdown;
 use feature_conversation::{ATTACHMENT_INPUT, COMPOSER, VIEWPORT_ROWS};
-use feature_settings::{FontSlot, GeneralToggle};
+use feature_settings::GeneralToggle;
 
 use super::*;
 use crate::composition::HostEnvironment;
@@ -152,28 +152,6 @@ fn visits(host: &DesktopHost, id: &str) -> u64 {
 fn copied(host: &DesktopHost, window: WindowId) -> usize {
     let core = host.core.borrow();
     core.conversation_props(window, core.windows.get(&window).unwrap()).timeline.len()
-}
-
-#[test]
-fn a_window_is_drawn_in_the_fonts_of_the_settings_and_remembers_that_it_was() {
-    let host = host("fonts");
-    let window = host.open_window(Surface::Settings).window();
-    let env = Env::new(false, 1.0);
-    for (slot, family) in [(FontSlot::Sans, "Georgia"), (FontSlot::Mono, "Menlo"), (FontSlot::Terminal, "Monaco")] {
-        host.settings_action(window, SettingsAction::SetFont(slot, family.to_owned())).unwrap();
-        host.flush_background();
-    }
-    let chosen = host.settings_snapshot().ui.unwrap().value.appearance;
-    let plain = DesktopTheme::for_env(ThemeChoice::System, env, chosen.font_size);
-    assert_ne!(plain.with_fonts(&chosen), plain);
-
-    let Frame::Open(frame) = host.present(window, env, 1280.0) else { panic!("the window is open") };
-    assert_eq!(frame.theme, plain.with_fonts(&chosen));
-    let shown = host.core.borrow().windows.get(&window).unwrap().presented.as_ref().unwrap().theme;
-    assert_eq!(shown, frame.theme);
-    host.close_window(window);
-    let Frame::Closed { theme, .. } = host.present(window, env, 1280.0) else { panic!("the window was closed") };
-    assert_eq!(theme, plain.with_fonts(&chosen));
 }
 
 // ── which windows a change reaches ──────────────────────────────────────────────────────────────

@@ -304,6 +304,11 @@ pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateComma
 }
 
 impl WorkspaceScope {
+    /// What hands files to other applications, if anything here can.
+    pub(super) fn system_files(&self) -> Option<Arc<dyn codepuppy_platform::system::files::SystemFilesPort>> {
+        self.folders.system()
+    }
+
     /// The data root was emptied, and which folder the windows went to last goes with it.
     pub(super) fn forget_last_folder(&self) {
         self.service.take_unstored_folder();

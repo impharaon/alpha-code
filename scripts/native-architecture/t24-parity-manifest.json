@@ -283,7 +283,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "十个分区按发布版的四组排列，都能读写并保存；运行环境还没有内容。通知开关和「用什么打开文件」只保存，没有功能读取它们。没有版本号、存储占用和更新入口。候选包上只走过字号。"
+      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致，运行环境还没有内容。通知开关、「显示自定义助手」和「更新后显示版本说明」只保存，没有功能读取它们；提示音还不能试听。没有版本号、存储占用和更新入口。候选包上只走过字号。"
     },
     {
       "id": "overlay.session-search",
@@ -305,7 +305,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "搜得到所有项目的对话、设置、项目文件、已装扩展和操作。正式版还列出未恢复的问题，原生端没有这个来源。设置里原生端没有的项（语言、存储占用等）也搜不到。"
+      "gap": "搜得到所有项目的对话、设置、项目文件、已装扩展和操作。正式版还列出未恢复的问题，原生端没有这个来源。设置里原生端没有的项（存储占用等）也搜不到。"
     },
     {
       "id": "inline.permission",
@@ -358,7 +358,7 @@
       "requiredSymbols": ["repair", "quarantine_corrupt", "SettingsRepair", "LaunchError"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes",
-        "codepuppy-desktop/features/settings/src/full/tests.rs::an_unreadable_document_keeps_tabs_theme_memory_and_repair"
+        "codepuppy-desktop/features/settings/src/full/tests.rs::what_cannot_be_used_says_so_and_offers_the_way_out"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes",
       "evidenceLevel": "③",
@@ -1073,8 +1073,7 @@
       "unservedChannels": [
         "workspace-file-stat",
         "check-app-exists",
-        "resolve-app-path",
-        "installed-editors"
+        "resolve-app-path"
       ],
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
@@ -1114,8 +1113,8 @@
       "provenBy": "codepuppy-desktop/tests/integration/native_files.rs::the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "设置页没有已装编辑器的清单，`open_files_with` 要手填应用标识。对话里的文件不写大小。快速查看用系统自带的 `qlmanage`，没有在屏幕上看过。编辑和保存只在宿主替身上验过（③）。",
-      "absentInNative": ["installed_editors"]
+      "gap": "设置页列出已装的编辑器，用例里的清单来自宿主替身，本机查找只验过规则（③）。对话里的文件不写大小。快速查看用系统自带的 `qlmanage`，没有在屏幕上看过。编辑和保存只在宿主替身上验过（③）。",
+      "absentInNative": ["resolve_app_path"]
     },
     {
       "id": "ipc.diff",

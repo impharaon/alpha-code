@@ -29,6 +29,9 @@ impl HostCore {
         if surface == Surface::Account && before != surface {
             self.account_page_opened();
         }
+        if surface == Surface::Settings && before != surface {
+            self.settings_page_opened(window);
+        }
         self.windows.redraw(window);
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.

@@ -26,9 +26,9 @@ use codepuppy_ui::host::{
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
-    ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts,
-    dress_app, name_menus, press_scope, render_node, render_node_in, window_frame,
+    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Locale,
+    Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame,
+    WindowParts, dress_app, key_in_place, name_menus, press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
@@ -390,6 +390,8 @@ pub struct WindowShell {
     screen: Option<Screen>,
     /// The user's own shortcuts the menu shows.
     menu_keybinds: BTreeMap<String, String>,
+    /// The language of the menu.
+    menu_locale: Locale,
     /// Whether the window filled its display when it was last drawn.
     full_screen: Cell<bool>,
     /// Editing of the text field that has the focus.
@@ -413,6 +415,7 @@ impl WindowShell {
             window,
             screen: None,
             menu_keybinds: BTreeMap::new(),
+            menu_locale: Locale::default(),
             full_screen: Cell::new(false),
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
@@ -463,9 +466,7 @@ impl WindowShell {
     /// starts what keeps the host going while no window draws.
     pub fn app(self, title: &'static str) -> App<WindowShell> {
         let screen = Screen::new(title);
-        if let Some(summary) = self.host.window(self.window) {
-            name_menus(summary.locale);
-        }
+        name_menus(self.locale());
         let reached = screen.clone();
         self.host.wake_on_launch(move || reached.wake());
         let worked = screen.clone();
@@ -479,6 +480,7 @@ impl WindowShell {
     /// This window as one of the windows of `screen`.
     fn on_screen(mut self, screen: Screen) -> App<WindowShell> {
         self.menu_keybinds = self.host.keybinds();
+        self.menu_locale = self.locale();
         self.screen = Some(screen.clone());
         let (window, menu) = (self.window, self.menu());
         let app = self
@@ -503,6 +505,7 @@ impl WindowShell {
         dress_app(spec.with_state(self))
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
             .on_key_capture(typed_key)
+            .on_modifiers(|shell, mods, _| shell.host.hold_modifiers(shell.window, mods))
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
                 quits(&shell.host, shell.screen.as_ref(), || finished.finish());
@@ -519,9 +522,14 @@ impl WindowShell {
 
     /// The menu entries of this window, in its language and with the user's shortcuts.
     fn menu(&self) -> Vec<MenuItem<WindowShell>> {
-        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         let registry = CommandRegistry::from_overrides(&self.menu_keybinds);
-        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu, window_about)
+        let catalog = I18nCatalog::new(self.menu_locale);
+        DesktopMenu::items(&registry, KeyPlatform::current(), &catalog, window_menu, window_about)
+    }
+
+    /// The language of this window.
+    fn locale(&self) -> Locale {
+        self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default()
     }
 
     /// The buttons of the narrow bar while the window shows `surface`.
@@ -543,13 +551,17 @@ impl WindowShell {
         MODES.into_iter().map(button).collect()
     }
 
-    /// Shows a shortcut the user changed in the menu.
+    /// Shows a shortcut the user changed in the menu, and the language they picked.
     fn refresh_menu(&mut self) {
-        let keybinds = self.host.keybinds();
-        if self.screen.is_none() || keybinds == self.menu_keybinds {
+        let (keybinds, locale) = (self.host.keybinds(), self.locale());
+        if self.screen.is_none() || (&keybinds, locale) == (&self.menu_keybinds, self.menu_locale) {
             return;
         }
-        self.menu_keybinds = keybinds;
+        if locale != self.menu_locale {
+            // What the system calls the entries every application has.
+            name_menus(locale);
+        }
+        (self.menu_keybinds, self.menu_locale) = (keybinds, locale);
         let menu = self.menu();
         if let Some(handle) = self.screen.as_ref().and_then(|screen| screen.windows().get(&self.window).cloned()) {
             // A platform without menus says so here; the shortcuts work without one.
@@ -724,10 +736,6 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
         }
         Frame::Open(open) => {
             let OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch } = *open;
-            let theme = match shell.host.settings_snapshot().ui {
-                Some(ui) => theme.with_fonts(&ui.value.appearance),
-                None => theme,
-            };
             theme.dress(cx);
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
@@ -819,6 +827,8 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
                 if is_focused {
                     shell.host.window_focused();
+                } else {
+                    shell.host.follow_recording(shell.window, None);
                 }
             })
             // Runs before what the press does: a press puts the caret back, whatever it is on.
@@ -832,6 +842,10 @@ impl WindowShell {
     /// Rune makes a press of the space bar and Return on what has the focus.
     fn handle_key(&mut self, event: &KeyEvent, tx: &Tx) -> bool {
         let focused = tx.focused();
+        // The keys of a shortcut that is recorded are nothing else, whatever they do otherwise.
+        if self.host.record_key(self.window, event, focused, (tx.key_base(), key_in_place(tx))) {
+            return true;
+        }
         // A terminal hears every key that is not the window's own, Escape too.
         if self.host.key_in_terminal(self.window, event, focused) {
             return true;
@@ -853,7 +867,7 @@ impl WindowShell {
     /// Has the system do `ask` for the window. While a dialog is open another one is not asked for: the
     /// first press is what it answers.
     fn have_done(&mut self, ask: SystemAsk, tx: &mut Tx) {
-        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
+        let locale = self.locale();
         match ask {
             SystemAsk::Copy { text, is_chat: false } => tx.copy(text),
             SystemAsk::Copy { text, is_chat: true } => tx.copy_then(text, |shell: &mut Self, copied, _| {
@@ -963,6 +977,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
         tx.focus(at, tx.focus_visible());
     }
     shell.host.follow_terminal_focus(shell.window, tx.focused());
+    shell.host.follow_recording(shell.window, tx.focused());
     shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
     for ask in shell.host.take_asks(shell.window) {
@@ -1063,6 +1078,20 @@ mod tests {
         fn asked(&self) -> Option<String> {
             self.handle.shared.core.take_window().window.map(|asked| format!("{asked:?}"))
         }
+    }
+
+    /// The language is that of the menu as well, from the moment it is picked.
+    #[test]
+    fn the_menu_is_in_the_language_that_is_picked() {
+        let mut live = Live::start("language");
+        let (host, window) = (live.rt.state.host.clone(), live.rt.state.window);
+        for (locale, chat) in [(Locale::EnUs, "New chat"), (Locale::ZhCn, "新建对话")] {
+            host.settings_action(window, feature_settings::FeatureAction::SetLanguage(locale)).unwrap();
+            live.rt.update(|shell, _| shell.refresh_menu());
+            let menu = live.rt.state.menu();
+            assert!(menu.iter().any(|entry| entry.title() == chat), "{locale:?}");
+        }
+        host.flush_background();
     }
 
     /// A way a window is brought back, by its name.

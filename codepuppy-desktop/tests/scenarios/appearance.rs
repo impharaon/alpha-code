@@ -86,8 +86,10 @@ fn a_scheme_picked_in_the_settings_is_saved_and_the_shortcut_switches_one_window
 
     // Two windows save at once: the scheme of one and the font size of the other.
     press_only(&mut first, DARK);
-    press_only(&mut second, "settings/font-size-increase");
+    press_only(&mut second, "settings/tab-general");
+    press_only(&mut second, "settings/font-size:more");
     host.flush_background();
+    press_only(&mut second, "settings/tab-appearance");
     assert_eq!(looks(&mut first), ColorMode::Dark);
     let saved = stored(&world).unwrap();
     assert_eq!((&saved["colorScheme"], &saved["fontSize"]), (&json!("dark"), &json!(15)));
@@ -251,7 +253,9 @@ fn a_scheme_that_was_not_saved_does_not_come_back_after_one_that_was() {
     until(&mut rt, "the save", |_| stored(&world).is_some_and(|look| look["colorScheme"] == "light"));
 
     write(&path, foreign);
-    press(&mut rt, "settings/font-size-increase");
+    press(&mut rt, "settings/tab-general");
+    press(&mut rt, "settings/font-size:more");
     until(&mut rt, "the settings that cannot be read", |rt| host_of(rt).settings_snapshot().ui.is_none());
+    press(&mut rt, "settings/tab-appearance");
     assert_eq!((looks(&mut rt), is_unsaved(&rt)), (ColorMode::Light, false), "nobody picked anything since");
 }

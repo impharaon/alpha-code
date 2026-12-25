@@ -57,7 +57,6 @@ fn journey(
     let mut settings_rt = runtime(settings_window, true);
 
     press(&mut settings_rt, "settings/followup#1");
-    press(&mut settings_rt, "settings/tab-appearance");
     type_font_size(&mut settings_rt, 16);
     refresh(&mut models_rt);
     press(&mut models_rt, "settings/new-chat");

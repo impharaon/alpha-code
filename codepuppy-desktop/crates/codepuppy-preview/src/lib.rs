@@ -34,7 +34,7 @@ pub use content::{
     kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
-pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_picture};
+pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_icon, decode_picture};
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,
 };

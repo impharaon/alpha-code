@@ -706,6 +706,7 @@ pub struct HostConfig {
     /// Account facts of the current epoch, as the account domain will publish them.
     pub account: AccountFacts,
     pub catalog: CatalogFacts,
+    /// The language while the user picked none.
     pub locale: Locale,
 }
 

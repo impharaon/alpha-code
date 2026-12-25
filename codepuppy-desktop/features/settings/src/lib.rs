@@ -12,11 +12,13 @@ pub mod new_chat;
 mod sections;
 
 pub use full::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, FeatureAction, MemoryCandidateView,
-    MemoryProjectionStatus, MemoryProjectionView, SavedRuleView, SettingsTextField, ViewProps, intent_action, view,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, EditorChoice, FeatureAction,
+    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, RowSave, SavedRuleView, SettingsTextField,
+    ViewProps, intent_action, view,
 };
 pub use sections::{
-    AlertKind, EndpointKind, FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, SAVED_RULES, SettingsSectionTab,
+    AlertKind, EndpointKind, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, SAVED_RULES, SettingsSectionTab,
+    ShortcutProblem, ShortcutRecording, shortcut_field_key, shortcut_taken_by,
 };
 
 /// Font sizes offered by the page: every size the document accepts.
@@ -25,8 +27,8 @@ pub const FONT_SIZES: std::ops::RangeInclusive<u32> = 8..=72;
 /// The state of the preferences document as the settings domain classified it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentHealth {
-    /// Not read yet.
-    Loading,
+    /// It could not be read: nothing of it can be shown.
+    Unread,
     /// Valid, or absent (defaults in effect, nothing written yet).
     Healthy,
     /// The document parses but its `ui` section is invalid; other sections are kept.

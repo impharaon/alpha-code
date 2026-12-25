@@ -1052,15 +1052,12 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     let composition = composed.composition.clone();
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let (mut rt, mut other) = (window(&host, Surface::Settings), window(&host, Surface::Settings));
-    for rt in [&mut rt, &mut other] {
-        press(rt, "settings/tab-appearance");
-        assert_text_fields(rt, "settings/font-sans");
-    }
+    let size = a11y_node(&other, "settings/font-size").unwrap();
+    assert_eq!((size.role(), size.numeric_value()), (A11yRole::SpinButton, Some(14.0)));
+    press(&mut rt, "settings/tab-appearance");
 
     // Both edit the same group while neither has seen the other's change.
-    empty(&mut rt, "settings/font-sans");
-    compose(&mut rt, "settings/font-sans", "song ti", "宋体");
-    press_only(&mut rt, "settings/fonts-apply");
+    press_only(&mut rt, "settings/theme#1");
     type_font_size(&mut other, 17);
     press_only(&mut rt, "settings/tab-general");
     press_only(&mut rt, "settings/followup#1");
@@ -1070,9 +1067,9 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     }
     let saved = |host: &DesktopHost| {
         let ui = host.settings_snapshot().ui.unwrap().value;
-        (ui.appearance.sans, ui.appearance.font_size, ui.general.followup)
+        (ui.appearance.color_scheme, ui.appearance.font_size, ui.general.followup)
     };
-    let expected = (String::from("宋体"), 17, PromptDelivery::Steer);
+    let expected = (ThemeChoice::Dark, 17, PromptDelivery::Steer);
     assert_eq!(saved(&host), expected);
     host.shutdown(PATIENCE);
     drop((rt, other, host));
@@ -1084,8 +1081,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let (mut rt, mut other) = (window(&host, Surface::Settings), window(&host, Surface::Workspace));
     assert_eq!(saved(&host), expected);
-    press(&mut rt, "settings/tab-appearance");
-    assert_eq!(value(&rt, "settings/font-sans"), "宋体");
+    assert_eq!(value(&rt, "settings/font-size"), "17");
 
     // The capability document, typed on the page. The one engine takes a copy when it starts, for the
     // conversations and the automation runs alike.
@@ -1211,11 +1207,11 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         }
         // A switch and a field of a page, by the keyboard.
         go(&mut rt, Surface::Settings);
-        press(&mut rt, "settings/tab-appearance");
         tab_to(&mut rt, "settings/font-size");
         let field = a11y_node(&rt, "settings/font-size").unwrap();
-        assert_eq!((field.label(), field.value()), (Some("Font size"), Some("14")));
-        assert_eq!(element(&rt, "settings/font-size").unwrap().role, "textbox");
+        assert_eq!((field.label(), field.numeric_value()), (Some("Font size"), Some(14.0)));
+        assert_eq!(field.role(), A11yRole::SpinButton);
+        press(&mut rt, "settings/tab-appearance");
         tab_to(&mut rt, "settings/theme#2");
         // It is saved for every window, so the last pick gives the next one the system's look back.
         for (arrow, scheme) in [(Key::Down, ThemeChoice::Light), (Key::Up, ThemeChoice::System)] {

@@ -33,7 +33,7 @@ use codepuppy_contracts::entities::{InstallScope, SessionId};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{CloudCallReply, CloudCallTool};
-use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::host::{A11yRole, Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key, list_item_key};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
@@ -78,8 +78,8 @@ fn project(world: &World) {
 fn a_setting_outlives_the_first_start(world: &World) {
     let host = world.compose().desktop_host(world.config(None));
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-appearance");
-    assert_text_fields(&rt, "settings/font-size");
+    let size = a11y_node(&rt, "settings/font-size").unwrap();
+    assert_eq!((size.role(), size.numeric_value()), (A11yRole::SpinButton, Some(14.0)));
     type_font_size(&mut rt, 17);
     refresh(&mut rt);
     assert_eq!(host.presented(id_of(&rt)).unwrap().font_size, 17);

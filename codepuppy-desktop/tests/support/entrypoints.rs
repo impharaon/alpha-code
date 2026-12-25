@@ -1496,6 +1496,7 @@ pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
         other => panic!("{key}: {other:?}"),
     }
 }

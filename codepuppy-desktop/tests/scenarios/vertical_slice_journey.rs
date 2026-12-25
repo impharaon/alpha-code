@@ -126,6 +126,7 @@ fn journey(locale: Locale, system_dark: bool) {
     let saved = host.settings_snapshot().ui.unwrap().value.appearance.color_scheme;
     assert_ne!(saved, ThemeChoice::System);
     assert_eq!(host.presented(id1).unwrap().theme.choice, saved);
+    press(&mut rt1, "settings/tab-general");
     type_font_size(&mut rt1, 16);
     settle_writes(&mut rt1);
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);

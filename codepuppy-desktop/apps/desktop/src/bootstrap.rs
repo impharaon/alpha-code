@@ -355,7 +355,9 @@ pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> R
     let mut seams = HostSeams::system(&layout, engine, |_| None)?;
     seams.user_files.default_folder = user_folder(process_variable);
     let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance)?;
-    Ok(composed.desktop_host(launch_config(workspace)?))
+    let languages = codepuppy_ui::host::system_languages();
+    let locale = Locale::of_system(languages.iter().map(String::as_str));
+    Ok(composed.desktop_host(HostConfig { locale, ..launch_config(workspace)? }))
 }
 
 /// Where the user works while they have no project: `code-puppy` in their home folder, unless a variable
@@ -390,7 +392,8 @@ pub(crate) fn application(
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the
 /// data root is never used as a project) and the signed-out facts of the first epoch until the
-/// account domain restores or publishes real ones.
+/// account domain restores or publishes real ones. It speaks Chinese, on whichever computer; a real window has
+/// the language of the system.
 pub fn launch_config(workspace: Option<&Path>) -> Result<HostConfig, LaunchError> {
     let workspace = workspace.map(chosen_folder).transpose()?;
     let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };

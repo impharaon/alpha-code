@@ -376,7 +376,8 @@ impl DesktopHost {
         let settings = Arc::new(DesktopSettings::new(SettingsPortsBox::new(settings)));
         // A failed read leaves the document unread; the settings page says so.
         settings.reload().ok();
-        let HostConfig { workspace: default_directory, account: mut facts, catalog, locale } = config;
+        let HostConfig { workspace: default_directory, account: mut facts, catalog, locale: system_language } = config;
+        let locale = settings::picked_language(&app_state, system_language);
         let is_staged = order == StartOrder::AfterFirstFrame;
         if is_staged {
             // Whether someone is signed in is not known until the credential files are read.
@@ -405,7 +406,8 @@ impl DesktopHost {
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
-        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics, &writes);
+        let settings =
+            SettingsScope::start(settings, app_state.clone(), memory, system_language, &diagnostics, &writes);
         let models = ModelsScope::start(
             ModelsStart {
                 registration,

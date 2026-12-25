@@ -850,8 +850,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
     // largest one. A press waits for no file, and no size is one the window cannot leave again.
     desk.press(settings, "settings/followup#1");
-    desk.press(settings, "settings/tab-appearance");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
     for size in [8, 72, 17] {
         scroll_to(desk.rt(settings), "settings/font-size");
         type_font_size(desk.rt(settings), size);
@@ -860,8 +859,8 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         desk.turn();
         assert_eq!(shown_settings(&desk, settings).2, size);
     }
-    scroll_to(desk.rt(settings), "settings/font-size-decrease");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    scroll_to(desk.rt(settings), "settings/font-size:less");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
 
     let mut expected = CodePuppySettings::default();
     expected.general.followup = PromptDelivery::Steer;
@@ -884,6 +883,11 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         let presented = desk.host.presented(desk.id(window)).unwrap();
         assert_eq!(presented.theme.tokens.body_font_size, 17, "window {window}");
     }
+    let says_saved = |drawn: &Drawn| drawn.text.as_deref() == Some("Saved");
+    machine.outside.clock.advance_millis(2_000);
+    desk.until("the end of what the rows say about their change", |desk| {
+        !rendered(&desk.windows[settings].1).iter().any(says_saved)
+    });
     let pages = preference_pages(&mut desk, settings);
 
     // What was a window's own still is.

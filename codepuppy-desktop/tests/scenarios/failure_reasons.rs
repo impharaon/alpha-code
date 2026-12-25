@@ -199,22 +199,21 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 
 // ── the settings file ───────────────────────────────────────────────────────────────────────
 
-/// Trying again never helps a settings file that cannot be used. Every section says so, with the repair
-/// beside the reason. It keeps the old file, and what was typed can be applied after it.
+/// A settings file that cannot be used takes no change. Every section says so, with the repair beside the
+/// reason. It keeps the old file, and what was picked can be saved after it.
 #[test]
 fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
-    const EDITOR: &str = "dev.zed.Zed";
+    const ROW: &str = "settings/followup:row";
     let damaged: [&[u8]; 2] = [br#"{"v":1,"ui":{"appear"#, br#"{"v":1,"ui":{"general":{"followup":"later"}}}"#];
     for bytes in damaged {
         let world = World::new("reasons-settings");
         let path = stored(&world, LayoutKey::Settings);
         let host = world.start();
         let mut rt = window(&host, Surface::Settings);
-        fill(&mut rt, "settings/open-files-with", EDITOR);
         write(&path, bytes);
-        press(&mut rt, "settings/open-files-with-apply");
-        until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
-        assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorNeedsRepair.key()));
+        press(&mut rt, "settings/followup#1");
+        until(&mut rt, "the refusal", |rt| says(rt, ROW).is_some());
+        assert_eq!(says(&rt, ROW), Some(Message::SettingsErrorNeedsRepair.key()));
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "the refused save wrote nothing");
         for tab in ["appearance", "keybinds", "tools", "general"] {
             press(&mut rt, &format!("settings/tab-{tab}"));
@@ -226,9 +225,10 @@ fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
         press(&mut rt, "settings/repair");
         until(&mut rt, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
         assert_eq!((says(&rt, "settings/health"), says(&rt, "settings/error")), (None, None));
-        assert_eq!(value(&rt, "settings/open-files-with"), EDITOR, "what was typed is still there");
-        press(&mut rt, "settings/open-files-with-apply");
-        until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains(EDITOR)));
+        // What was picked is still there, and its row has it saved.
+        press(&mut rt, &format!("{ROW}:retry"));
+        until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains("\"steer\"")));
+        assert_eq!(says(&rt, ROW), None);
         let backups = std::fs::read_dir(stored(&world, LayoutKey::Backups)).unwrap();
         let kept: Vec<Vec<u8>> = backups.map(|entry| std::fs::read(entry.unwrap().path()).unwrap()).collect();
         assert_eq!(kept, [bytes], "the old file is kept as it was");
@@ -267,7 +267,7 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
     let away = path.with_extension("away");
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/auto-save");
+    press(&mut rt, "settings/release-notes");
     until(&mut rt, "a settings file", |_| path.exists());
 
     let unreadable = |is_so| allow(&path, if is_so { 0o000 } else { 0o600 });
@@ -287,27 +287,31 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
         (Message::AppDataNoPermission, &read_only),
         (Message::AppDataBlocked, &occupied),
     ];
-    let fields = [
-        ("settings/tab-general", "settings/open-files-with", "dev.zed.Zed", "settings/open-files-with-apply"),
-        ("settings/tab-diagnostics", "settings/endpoint-web", "https://a.test", "settings/endpoints-apply"),
+    const ROW: &str = "settings/followup:row";
+    // A row says it itself, the addresses do together. Each save has another value to write.
+    let pages = [
+        ("settings/tab-general", ROW, "settings/followup:row:retry"),
+        ("settings/tab-diagnostics", "settings/error", "settings/endpoints-apply"),
     ];
-    for (tab, field, typed, apply) in fields {
+    for (tab, place, again) in pages {
         press(&mut rt, tab);
         for (at, (reason, happens)) in ways.iter().enumerate() {
-            // Each save has another value to write.
-            fill(&mut rt, field, [typed, "b", "c"][at]);
+            let is_row = place == ROW;
+            if !is_row {
+                fill(&mut rt, "settings/endpoint-web", ["https://a.test", "b", "c"][at]);
+            }
             happens(true);
-            press(&mut rt, apply);
-            until(&mut rt, "a reason", |rt| says(rt, "settings/error").is_some());
-            let said = says(&rt, "settings/error");
+            press(&mut rt, if is_row { ["settings/followup#1", "settings/followup#0"][at % 2] } else { again });
+            until(&mut rt, "a reason", |rt| says(rt, place).is_some());
+            let said = says(&rt, place);
             happens(false);
-            assert_eq!(said, Some(reason.key()), "{field}");
-            press(&mut rt, apply);
-            until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
+            assert_eq!(said, Some(reason.key()), "{place}");
+            press(&mut rt, again);
+            until(&mut rt, "the save", |rt| says(rt, place).is_none());
         }
     }
     let kept = std::fs::read_to_string(&path).unwrap();
-    assert!(kept.contains("dev.zed.Zedbc") && kept.contains("https://a.testbc"), "{kept}");
+    assert!(kept.contains("\"steer\"") && kept.contains("https://a.testbc"), "{kept}");
 }
 
 // ── the capability configuration ────────────────────────────────────────────────────────────

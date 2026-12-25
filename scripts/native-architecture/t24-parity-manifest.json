@@ -2041,7 +2041,7 @@
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs",
-        "codepuppy-desktop/crates/codepuppy-platform/src/system/login_shell.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/login_shell.rs",
         "codepuppy-desktop/apps/desktop/src/application/system/command_line.rs"
       ],
       "requiredSymbols": ["CommandLineTool", "search_path", "install_command_line"],
@@ -2713,7 +2713,7 @@
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs",
-        "codepuppy-desktop/crates/codepuppy-platform/src/system/login_shell.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/login_shell.rs",
         "codepuppy-desktop/apps/desktop/src/application/system/command_line.rs"
       ],
       "requiredSymbols": ["CommandLineTool", "search_path", "install_command_line"],

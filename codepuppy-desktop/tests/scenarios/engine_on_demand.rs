@@ -279,9 +279,15 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
 #[test]
 fn credentials_are_renewed_before_they_end_and_at_once_after_a_sleep_past_their_end() {
     const MINUTE: u32 = 60_000;
+    const MODEL_CATALOG: &str = include_str!(
+        "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+    );
     let root = TempRoot::new("renewed-ahead", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, _window, _rt) = signed_in_host(&root, &outside);
+    // The list of the models is asked for meanwhile, too. What it is answered is not what the issuer says.
+    let models: serde_json::Value = serde_json::from_str(MODEL_CATALOG).unwrap();
+    outside.http.always("/v1/models", &models["value"]);
     let asked = || outside.http.sent().iter().filter(|sent| sent.url.ends_with("/auth/token")).count();
     let calls_models = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
     let are_good = || host.account_service().unwrap().credential_for(calls_models).is_ok();

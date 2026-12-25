@@ -72,7 +72,7 @@ last_reviewed: 2026-12-22
 | [ADR-048](ADR-048-upstream-updates-never-regress-codepuppy-authority.md) | partially_superseded | shared · `sovereignty` 上游更新不得交回已接管的能力，保留产品权威、回归防护和接管清点。 | frontend-pin → ADR-056 / frontend-patch → ADR-056 |
 | [ADR-049](ADR-049-project-opencode-config-behind-trust.md) | accepted | shared · `project-trust` 仅在信任边界内读取项目配置，按修订排除桌面退役的隐式发现。 | — |
 | [ADR-050](ADR-050-secrets-output-capture.md) | accepted | shared · `redact` 在引擎发布输出前遮盖敏感值，验证实际发布链。 | — |
-| [ADR-051](ADR-051-scheme-b-subprocess-sandbox.md) | accepted | shared · `sandbox` 按会话权限约束实际执行单元，核对各平台执行边界。 | — |
+| [ADR-051](ADR-051-scheme-b-subprocess-sandbox.md) | accepted | shared · `sandbox` 按会话步骤约束实际执行单元，解围限单次，使用时复核授权范围、有效性与实际目标，核对各平台边界。 | — |
 | [ADR-052](ADR-052-plugin-package-v2-and-config-4layer.md) | accepted | shared · `package` 统一插件包、安装账本和四层配置，各数据根独占写入。 | — |
 | [ADR-053](ADR-053-data-sovereignty-independent-roots.md) | accepted | shared · `roots` 桌面、会话与引擎数据按渠道隔离。原生新装采用干净根，旧版本迁移步骤不自动延伸。 | — |
 | [ADR-054](ADR-054-mcp-2026-skills-and-tasks-seams.md) | accepted | shared · `mcp` MCP 技能按需读取并核对摘要同意，任务事件及终态可对账。 | — |

@@ -30,12 +30,14 @@ pub mod bindings {
     pub mod account;
     pub mod automation;
     pub mod broken;
+    pub mod build_identity;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
     pub mod gone;
     pub mod models;
     pub mod palette;
+    pub mod problems;
     pub mod review;
     pub mod settings;
     pub mod sidebar;

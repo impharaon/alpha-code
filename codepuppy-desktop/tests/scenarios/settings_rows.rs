@@ -25,15 +25,17 @@ use std::sync::{Arc, Mutex};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_desktop::bindings::palette::PALETTE;
+use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, UserFiles, WindowShell};
 use codepuppy_platform::system::SystemFailure;
 use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_platform::system::sounds::SoundPort;
 use codepuppy_settings::DocumentState;
-use codepuppy_ui::components::{Component, SaveStatus, SettingRow};
+use codepuppy_ui::components::{Component, SaveStatus, SettingRow, palette_row_key};
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
-use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, ThemeChoice};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, ThemeChoice};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
@@ -492,4 +494,70 @@ fn a_sound_is_tried_before_it_is_kept() {
     press(&mut rt, "settings/sound-agent-try");
     assert_eq!(host.job_error(id_of(&rt)), Some(HostError::OperationRefused(Message::SettingsSoundNotPlayed)));
     host.settings_action(id_of(&rt), SettingsAction::Reload).unwrap();
+}
+
+// ── what does not work ──────────────────────────────────────────────────────────────────────
+
+/// Searches for `text` with the shortcut and returns the name of what fits best.
+fn search(rt: &mut Runtime<WindowShell>, text: &str) -> String {
+    key(rt, Key::Command('k'), Mods::CMD);
+    type_text(rt, text);
+    label_of(rt, &palette_row_key(PALETTE, 0)).unwrap()
+}
+
+/// The platform answers without its models and none are kept (`catalog-problem-watcher.tsx`). The page 诊断与恢复
+/// lists it, the sidebar counts it, the title bar has it on every page and the search finds it, each with the same
+/// button; as soon as the models came it is gone from all of them.
+#[test]
+fn a_problem_is_listed_wherever_the_user_looks_until_it_is_solved() {
+    const MODELS: &str = "GET /v1/models";
+    const LISTED: &str = "settings/problem/app/models-missing";
+    const DIAGNOSTICS: &str = "settings/tab-diagnostics";
+    let world = World::new("rows-problems");
+    let host = start(&world, &Editors::of(&[]));
+    let mut rt = window(&host);
+    press(&mut rt, DIAGNOSTICS);
+    let is_well =
+        |rt: &Runtime<WindowShell>| element(rt, "settings/all-well").is_some() && element(rt, PROBLEMS_KEY).is_none();
+    assert!(is_well(&rt));
+
+    world.platform.state().account_errors.insert(String::from(MODELS), 503);
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    until(&mut rt, "the answer", |rt| element(rt, PROBLEMS_KEY).is_some());
+    let mut there = window(&host);
+    press(&mut there, DIAGNOSTICS);
+    let words = I18nCatalog::new(host.window(id_of(&rt)).unwrap().locale);
+    let counted = |words_for| Some(words.filled(words_for, "1"));
+    assert_eq!(label_of(&rt, PROBLEMS_KEY), counted(Message::ProblemsUnsolved));
+    assert_eq!(label_of(&there, &format!("{DIAGNOSTICS}:count")), counted(Message::ProblemsCount));
+    let listed = row(&there, &format!("{LISTED}:row"));
+    assert_eq!(listed.title, ChoiceLabel::from(words.text(Message::ProblemModels).to_owned()));
+    assert_eq!(listed.description, Some(Message::ProblemServer.into()));
+    assert!(element(&there, "settings/all-well").is_none());
+
+    // Each of the three asks again, and one that does not help leaves it where it is.
+    let mut asked = world.platform.count(MODELS);
+    let mut asks_again = |rt: &mut Runtime<WindowShell>, press: &dyn Fn(&mut Runtime<WindowShell>)| {
+        press(rt);
+        asked += 1;
+        until(rt, "the answer", |_| host.pending_background_jobs() == 0 && world.platform.count(MODELS) == asked);
+    };
+    asks_again(&mut there, &|there| press_only(there, LISTED));
+    assert!(element(&there, LISTED).is_some());
+    asks_again(&mut there, &|there| {
+        let title = words.text(Message::ProblemModels);
+        assert!(search(there, title).starts_with(title));
+        key(there, Key::Enter, Mods::NONE);
+    });
+    assert!(element(&there, LISTED).is_some());
+    world.platform.state().account_errors.clear();
+    asks_again(&mut rt, &|rt| {
+        press_only(rt, PROBLEMS_KEY);
+        press_only(rt, "app/problems-list/app/models-missing-solve");
+    });
+    refresh(&mut there);
+    assert!(is_well(&there), "both windows know");
+    assert!(element(&rt, PROBLEMS_KEY).is_none());
+    assert!(element(&there, &format!("{DIAGNOSTICS}:count")).is_none());
 }

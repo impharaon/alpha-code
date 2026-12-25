@@ -86,6 +86,8 @@ pub(super) struct ModelsScope {
     catalog: CatalogFacts,
     /// Where the platform's own catalog is read from.
     catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
+    /// What became of the platform's own catalog.
+    platform_catalog: PlatformCatalog,
     start_account: AccountFacts,
     /// The catalog this build came with, which a start has until the platform's is known.
     start_catalog: CatalogFacts,
@@ -99,6 +101,25 @@ pub(super) struct ModelsScope {
     registration_of: Option<AccountEpoch>,
     /// Somebody asked which models there are before that is known.
     is_asked: bool,
+}
+
+/// Why the platform's catalog could not be fetched, as the user has to know it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogProblem {
+    Network,
+    Server,
+    /// This build cannot read what the platform has now.
+    Outdated,
+}
+
+/// Whether the platform's own catalog was ever taken into use on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformCatalog {
+    /// Nobody asked for it yet.
+    Unknown,
+    /// None is kept, and the last fetch brought none.
+    Missing(CatalogProblem),
+    Taken,
 }
 
 /// What the models domain starts from.
@@ -148,6 +169,8 @@ pub(super) enum ModelsEffect {
     FetchCatalog,
     /// The platform answered with this catalog.
     CatalogFetched(Vec<u8>),
+    /// It could not be asked, or answered without one.
+    CatalogNotFetched(CatalogProblem),
     /// The models on disk are others than those an engine that runs now has read.
     Outdated,
     /// Save `seq` of the endpoint document ended.
@@ -256,6 +279,7 @@ impl ModelsScope {
             service,
             registration,
             catalog_feed,
+            platform_catalog: PlatformCatalog::Unknown,
             start_account: account,
             start_catalog: catalog.clone(),
             catalog,
@@ -341,6 +365,7 @@ impl ModelsScope {
     /// Makes `platform` the platform catalog of the models domain, and of the one a data clear builds.
     fn take_platform_catalog(&mut self, platform: PlatformCatalogV4) {
         self.catalog = self.catalog.with_platform(&platform);
+        self.platform_catalog = PlatformCatalog::Taken;
         // A decoded catalog only replaces facts; the domain refuses none.
         self.service.apply(ModelsCommand::PlatformCatalogArrived(platform)).ok();
     }
@@ -405,8 +430,13 @@ impl HostCore {
     pub(super) fn models_effect(&mut self, effect: ModelsEffect) -> Result<(), HostError> {
         match effect {
             ModelsEffect::FetchCatalog => self.fetch_platform_catalog(),
-            // One this build does not read changes nothing.
-            ModelsEffect::CatalogFetched(bytes) => drop(self.platform_catalog_arrived(&bytes)),
+            // One this build does not read leaves the one that is kept.
+            ModelsEffect::CatalogFetched(bytes) => {
+                if let Err(HostError::Models(_)) = self.platform_catalog_arrived(&bytes) {
+                    self.catalog_not_fetched(CatalogProblem::Outdated);
+                }
+            }
+            ModelsEffect::CatalogNotFetched(why) => self.catalog_not_fetched(why),
             ModelsEffect::Outdated => self.outdate_engine(),
             ModelsEffect::ListSaved { seq, written } => return self.custom_saved(seq, written),
             ModelsEffect::FormWritten(done) => return self.custom_form_written(*done),
@@ -451,6 +481,7 @@ impl HostCore {
         let epoch = self.account.epoch();
         let models = &mut self.models;
         models.catalog.clone_from(&models.start_catalog);
+        models.platform_catalog = PlatformCatalog::Unknown;
         models.service = ModelsScope::domain(&models.registration, &models.start_account, &models.catalog, epoch);
         models.published_preference = None;
         models.custom.pending = None;
@@ -545,9 +576,25 @@ impl HostCore {
         }
     }
 
+    /// The catalog this build came with is all there is, unless one of the platform is kept.
+    fn catalog_not_fetched(&mut self, why: CatalogProblem) {
+        if self.models.platform_catalog != PlatformCatalog::Taken {
+            self.models.platform_catalog = PlatformCatalog::Missing(why);
+            self.kernel.redraw();
+        }
+    }
+
+    /// Why the platform's own catalog never came.
+    pub(super) const fn without_catalog(&self) -> Option<CatalogProblem> {
+        match self.models.platform_catalog {
+            PlatformCatalog::Missing(why) => Some(why),
+            PlatformCatalog::Unknown | PlatformCatalog::Taken => None,
+        }
+    }
+
     /// Asks the platform which models it offers this account and takes the answer into use, unless the
     /// account changed meanwhile. Without an answer the catalog that is in use stays.
-    fn fetch_platform_catalog(&mut self) {
+    pub(super) fn fetch_platform_catalog(&mut self) {
         let (Some(feed), Some((service, gateway))) = (self.models.catalog_feed.clone(), self.account.connection())
         else {
             return;
@@ -564,8 +611,16 @@ impl HostCore {
             };
             Box::new(move |_, _, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(Some(held)));
-                if let Ok(bytes) = found {
-                    effects.raise(ModelsEffect::CatalogFetched(bytes));
+                match found {
+                    Ok(bytes) => effects.raise(ModelsEffect::CatalogFetched(bytes)),
+                    Err(CatalogFetchError::Unreachable) => {
+                        effects.raise(ModelsEffect::CatalogNotFetched(CatalogProblem::Network));
+                    }
+                    Err(CatalogFetchError::Unavailable) => {
+                        effects.raise(ModelsEffect::CatalogNotFetched(CatalogProblem::Server));
+                    }
+                    // Nobody is signed in any more, which the account says itself.
+                    Err(CatalogFetchError::Unauthorized) => {}
                 }
                 None
             })
@@ -2756,6 +2811,25 @@ mod tests {
             assert!(page.shows("models/picker"));
         }
         assert_eq!(read(&root.catalog_path()).unwrap(), v3, "the file is left as it is");
+    }
+
+    /// `catalog-problem-watcher.tsx`: it is a problem only as long as there is none at all.
+    #[test]
+    fn only_a_platform_without_any_catalog_is_a_problem_and_the_first_that_comes_solves_it() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        let happens = |effect: ModelsEffect| {
+            let mut core = host.core.borrow_mut();
+            core.models_effect(effect).unwrap();
+            core.without_catalog()
+        };
+        let unread = || ModelsEffect::CatalogFetched(b"{}".to_vec());
+        assert_eq!(happens(ModelsEffect::CatalogNotFetched(CatalogProblem::Network)), Some(CatalogProblem::Network));
+        assert_eq!(happens(unread()), Some(CatalogProblem::Outdated));
+        assert_eq!(happens(ModelsEffect::CatalogFetched(catalog_bytes(&["glm-5.3"]))), None);
+        assert_eq!(happens(ModelsEffect::CatalogNotFetched(CatalogProblem::Server)), None, "the kept one is used");
+        assert_eq!(happens(unread()), None);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, TitlebarPosition};
 use codepuppy_ui::components::{
     Banner, Button, Component, IconButton, InlineNotice, Mark, NumberStepper, Segmented, Select, SettingRow,
-    ShortcutField, Switch,
+    ShortcutField, Status, StatusMark, Switch,
 };
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime};
 use codepuppy_ui::{
@@ -116,7 +116,12 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
         os_sandbox: false,
         keychain: false,
+        export: StartedView::default(),
+        restart: StartedView::default(),
+        problems: Vec::new(),
         clearing: false,
+        version: VersionView::default(),
+        has_wsl: false,
         last_error: None,
         unsaved_scheme: None,
         sound_options: vec![String::from("staplebops-01"), String::from("staplebops-02"), String::from("nope-03")],
@@ -217,6 +222,11 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         | A::ResetEndpoints
         | A::SaveCapability(_)
         | A::RevokeRule(_)
+        | A::ExportLogs
+        | A::RestartEngine
+        | A::SolveProblem(_)
+        | A::CheckForUpdates
+        | A::CopyVersion
         | A::ClearCredentials
         | A::ClearData
         | A::Repair
@@ -872,6 +882,105 @@ fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
     );
     assert_eq!(SettingsTextField::from_key("settings/font-size"), None, "a number field has its text itself");
     assert_eq!(SettingsTextField::Memory.apply(String::from("x")), None, "the memory text is saved, not applied");
+}
+
+/// 导出 and 重启, each with how it went in the words under its name (`sections-system.tsx`, `DiagnosticsSection`).
+#[test]
+fn the_logs_and_the_engine_have_a_button_each_that_waits_while_it_works_and_say_how_it_ended() {
+    let set = |props: &mut ViewProps, key: &str, started: StartedView| match key {
+        "settings/logs-export" => props.export = started,
+        _ => props.restart = started,
+    };
+    for (key, title, action) in [
+        ("settings/logs-export", Message::SettingsLogsExport, FeatureAction::ExportLogs),
+        ("settings/engine-restart", Message::SettingsEngineRestart, FeatureAction::RestartEngine),
+    ] {
+        let mut props = props(SettingsSectionTab::Diagnostics);
+        let shown = |props: &ViewProps| {
+            let page = view(props);
+            let row = page.component::<SettingRow>(&format!("{key}:row")).unwrap().clone();
+            let button = page.component::<Button>(key).unwrap();
+            (row.title, row.description, button.press.unwrap(), button.is_busy)
+        };
+        let (name, words, press, is_busy) = shown(&props);
+        assert_eq!((name, words, is_busy), (title.into(), None, false));
+        assert_eq!(intent_action(&props, press), Some(action.clone()));
+        set(&mut props, key, StartedView { is_running: true, outcome: None });
+        assert!(shown(&props).3);
+        assert_eq!(intent_action(&props, press), None, "it is on its way");
+        let done = StartedView { is_running: false, outcome: Some(Message::SettingsEngineRestarted.into()) };
+        set(&mut props, key, done);
+        assert_eq!(shown(&props).1, Some(Message::SettingsEngineRestarted.into()));
+        assert_eq!(intent_action(&props, press), Some(action), "and can be asked for again");
+    }
+}
+
+#[test]
+fn every_problem_has_a_row_with_what_can_be_done_and_without_one_all_is_well() {
+    let mut props = props(SettingsSectionTab::Diagnostics);
+    let page = view(&props);
+    let none = page.component::<SettingRow>("settings/no-problems").unwrap();
+    assert_eq!(none.title, Message::ProblemsNone.into());
+    let well = page.component::<StatusMark>("settings/all-well").unwrap();
+    assert_eq!((&well.status, &well.label), (&Status::Success, &Some(Message::ProblemsAllWell.into())));
+
+    let problem = |key: &str, title: &str, detail, action| ProblemView {
+        key: key.to_owned(),
+        title: title.to_owned(),
+        detail,
+        action,
+    };
+    props.problems = vec![
+        problem("models", "平台模型清单暂时取不到", Some(Message::ProblemServer), Message::CommonRetry),
+        problem("github", "GitHub 需要登录", None, Message::ProblemSignIn),
+    ];
+    let page = view(&props);
+    page.validate().unwrap();
+    assert!(page.find("settings/no-problems").is_none());
+    let row = |key: &str| page.component::<SettingRow>(&format!("settings/problem/{key}:row")).unwrap();
+    assert_eq!(row("models").description, Some(Message::ProblemServer.into()));
+    assert_eq!((&row("github").title, &row("github").description), (&String::from("GitHub 需要登录").into(), &None));
+    let button = page.component::<Button>("settings/problem/github").unwrap();
+    assert_eq!(button.label, Message::ProblemSignIn.into());
+    let press = button.press.unwrap();
+    assert_eq!(intent_action(&props, press), Some(FeatureAction::SolveProblem(String::from("github"))));
+    props.problems.pop();
+    assert_eq!(intent_action(&props, press), None, "it is gone");
+}
+
+/// The card 「版本」 (`RuntimesPage.tsx`, `VersionCard`), and the line about WSL on a system that has none.
+#[test]
+fn the_page_of_the_runtimes_says_which_build_this_is_and_looks_for_a_newer_one() {
+    let mut props = props(SettingsSectionTab::Runtimes);
+    props.version = VersionView {
+        application: String::from("0.4.0 · 正式版"),
+        build: String::from("2026-12-24 · macOS 26.3 arm64"),
+        engine: String::from("2.6.7"),
+        is_copied: false,
+    };
+    let page = view(&props);
+    page.validate().unwrap();
+    let wsl = page.component::<SettingRow>("settings/wsl").unwrap();
+    assert_eq!(
+        (&wsl.title, &wsl.description),
+        (&Message::SettingsWsl.into(), &Some(Message::SettingsWslOnlyThere.into()))
+    );
+    let rt = runtime(page, Locale::ZhCn);
+    let drawn: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+    for words in ["Code Puppy", "0.4.0 · 正式版", "构建", "2026-12-24 · macOS 26.3 arm64", "内核", "2.6.7", "不适用"]
+    {
+        assert!(drawn.iter().any(|text| text == words), "{words} in {drawn:?}");
+    }
+    let button = |props: &ViewProps, key: &str| view(props).component::<Button>(key).unwrap().clone();
+    let check = button(&props, "settings/updates-check").press.unwrap();
+    assert_eq!(intent_action(&props, check), Some(FeatureAction::CheckForUpdates));
+    let copy = button(&props, "settings/version-copy");
+    assert_eq!(copy.label, Message::CommonCopy.into());
+    assert_eq!(intent_action(&props, copy.press.unwrap()), Some(FeatureAction::CopyVersion));
+    props.version.is_copied = true;
+    assert_eq!(button(&props, "settings/version-copy").label, Message::AccountMenuCopied.into());
+    props.has_wsl = true;
+    assert!(view(&props).find("settings/wsl").is_none(), "nothing is known of one that is there");
 }
 
 #[test]

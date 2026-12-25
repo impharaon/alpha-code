@@ -30,9 +30,10 @@ use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_platform::system::log_files::LogFiles;
 use codepuppy_platform::system::logs::SystemLogArchive;
+use codepuppy_ui::components::{Button, SettingRow};
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{FileDialogKind, Runtime};
-use codepuppy_ui::{Command, Locale, Message};
+use codepuppy_ui::{ChoiceLabel, Command, Locale, Message};
 use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
 use production::{CountingEngine, Outside, after_the_warm_up, open_drawn, poll_until, press_send, sign_in};
 use support::{TempRoot, press_only};
@@ -250,6 +251,64 @@ fn the_engine_is_started_anew_when_the_user_says_so_also_while_it_works() {
     host.set_surface(window, Surface::Conversation);
     host.poll_background();
     assert_eq!(host.engine_restart(), EngineRestart::Idle, "it is said until the user leaves the page");
+}
+
+/// The page 诊断与恢复 (`sections-system.tsx`, `DiagnosticsSection`): a button each, which waits while it works,
+/// and under the name of the row how it ended, in every window that shows the page.
+#[test]
+fn both_are_a_button_of_the_page_which_says_how_it_went() {
+    const EXPORT: &str = "settings/logs-export";
+    const RESTART: &str = "settings/engine-restart";
+    let desktop = Desktop::new("diagnosis-page");
+    let (host, window, mut rt) = desktop.open(Surface::Settings);
+    let (other, mut there) = open_drawn(&host, Surface::Settings);
+    after_the_warm_up(&host, &desktop.outside);
+    press_only(&mut rt, "settings/tab-diagnostics");
+    press_only(&mut there, "settings/tab-diagnostics");
+    // What a row says under its name, and whether its button waits.
+    let row = |window: WindowId, key: &str| {
+        let page = host.page(window).unwrap();
+        let words = page.component::<SettingRow>(&format!("{key}:row")).unwrap().description.clone();
+        (words, page.component::<Button>(key).unwrap().is_busy)
+    };
+    let said = |words: String| (Some(ChoiceLabel::from(words)), false);
+    assert_eq!((row(window, EXPORT), row(window, RESTART)), ((None, false), (None, false)));
+
+    let mut export = |to: &Path| {
+        redraw(&mut rt);
+        press_only(&mut rt, EXPORT);
+        redraw(&mut rt);
+        assert!(rt.file_dialog().is_some(), "no window of the system for {}", to.display());
+        rt.resolve_file_dialog(Some(to.to_owned())).unwrap();
+        redraw(&mut rt);
+        assert!(row(window, EXPORT).1, "it waits");
+        poll_until(&host, "the export", |host| host.logs_export() != LogsExport::Exporting);
+    };
+    let downloads = &desktop.outside.folder.path;
+    export(&downloads.join("logs.zip"));
+    assert_eq!(row(window, EXPORT), said(String::from("已存到「下载」文件夹：logs.zip")));
+    assert_eq!(row(other, EXPORT), row(window, EXPORT));
+    fs::create_dir(downloads.join("给客服")).unwrap();
+    export(&downloads.join("给客服/logs.zip"));
+    assert_eq!(row(window, EXPORT), said(String::from("已存到「给客服」文件夹：logs.zip")));
+    export(&downloads.join("gone/logs.zip"));
+    assert_eq!(row(window, EXPORT), (Some(Message::LogsNotExported.into()), false));
+
+    let engine = &desktop.outside.engine;
+    let starts = engine.hold_starts();
+    redraw(&mut rt);
+    press_only(&mut rt, RESTART);
+    assert_eq!(row(window, RESTART), (None, true));
+    starts.open();
+    poll_until(&host, "the new engine", |host| host.engine_restart() == EngineRestart::Done);
+    assert_eq!(row(window, RESTART), (Some(Message::SettingsEngineRestarted.into()), false));
+    engine.fail_next_start("engine-exited");
+    redraw(&mut rt);
+    press_only(&mut rt, RESTART);
+    poll_until(&host, "the failure", |host| host.engine_restart() == EngineRestart::Failed);
+    assert_eq!(row(window, RESTART), (Some(Message::SettingsEngineNotRestarted.into()), false));
+    assert_eq!(row(other, RESTART), row(window, RESTART));
+    assert_eq!(host.job_error(window), None, "it is said once");
 }
 
 /// Clearing the data takes the logs along, and what happens from then on is written into a new one.

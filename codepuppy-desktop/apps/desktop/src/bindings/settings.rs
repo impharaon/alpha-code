@@ -14,15 +14,17 @@ use codepuppy_settings::{
     Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
-use codepuppy_ui::{Locale, Message, ShortcutReport, ThemeChoice};
+use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
 use feature_settings::new_chat::{ModelOption, NewChatModel};
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EditorChoice,
     EndpointKind, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
-    RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, ViewProps as SettingsProps,
+    ProblemView, RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView,
+    VersionView, ViewProps as SettingsProps,
 };
 
 use super::status;
+use crate::application::system::diagnosis::{EngineRestart, LogsExport};
 use crate::application::{HostError, WindowMemory};
 use crate::composition::SettingsPortsBox;
 
@@ -137,7 +139,11 @@ pub struct WindowSettings {
     pub os_sandbox: bool,
     /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
     pub keychain: bool,
+    pub export: StartedView,
+    pub restart: StartedView,
+    pub problems: Vec<ProblemView>,
     pub clearing: bool,
+    pub version: VersionView,
     /// What the window typed into text fields and has not applied.
     pub text_drafts: BTreeMap<SettingsTextField, String>,
     /// The input method's open composition and the field it is in.
@@ -171,6 +177,32 @@ pub fn capability_view(
     // It is the text of this page that mends it.
     let problem = if stored.is_usable { None } else { problem(Message::SettingsCapabilityBroken) };
     CapabilityDocumentView { status, text, problem }
+}
+
+/// What the page says of the export of the logs; `downloads` is the folder the words have a name for.
+pub fn export_view(export: &LogsExport, downloads: Option<&Path>, catalog: &I18nCatalog) -> StartedView {
+    let outcome = match export {
+        LogsExport::Idle | LogsExport::Exporting => None,
+        LogsExport::Failed => Some(Message::LogsNotExported.into()),
+        LogsExport::Done { place } => {
+            let folder = place.parent().filter(|folder| Some(*folder) != downloads).and_then(Path::file_name);
+            let folder = folder.map(|folder| folder.to_string_lossy().into_owned());
+            let folder = folder.unwrap_or_else(|| catalog.text(Message::SettingsDownloads).to_owned());
+            let name = place.file_name().unwrap_or_default().to_string_lossy();
+            Some(format!("{}{name}", catalog.filled(Message::SettingsLogsSavedIn, &folder)).into())
+        }
+    };
+    StartedView { is_running: *export == LogsExport::Exporting, outcome }
+}
+
+/// What the page says of the new start of the engine.
+pub fn restart_view(restart: EngineRestart) -> StartedView {
+    let outcome = match restart {
+        EngineRestart::Idle | EngineRestart::Running => None,
+        EngineRestart::Done => Some(Message::SettingsEngineRestarted.into()),
+        EngineRestart::Failed => Some(Message::SettingsEngineNotRestarted.into()),
+    };
+    StartedView { is_running: restart == EngineRestart::Running, outcome }
 }
 
 /// What the page says of the window's last edit, which `refused` kept from being made. The document it asks
@@ -234,7 +266,12 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         saved_rules: window.saved_rules,
         os_sandbox: window.os_sandbox,
         keychain: window.keychain,
+        export: window.export,
+        restart: window.restart,
+        problems: window.problems,
         clearing: window.clearing,
+        version: window.version,
+        has_wsl: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::Windows,
         last_error: window.refused.as_ref().map(|refused| last_error(refused, health)),
         unsaved_scheme: window.unsaved_scheme,
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),

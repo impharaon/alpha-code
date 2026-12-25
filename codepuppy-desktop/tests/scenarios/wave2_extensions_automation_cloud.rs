@@ -61,6 +61,7 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::extensions_host::{CustomizationError, InstallRefusal, LedgerRecovery};
+use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostError, PlatformWriteHardening, Surface};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::package_validator::{AdmissionDiagnosticCode, PathViolation};
@@ -490,6 +491,25 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     let host = start_host(&composition, config(), &world);
     assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::PendingReload));
     assert_eq!(live_entries(&published(&composition), "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
+
+    // It breaks again. The title bar of every page says so, and lets it back in where the user is.
+    let mut rt = runtime(host.open_window(Surface::Conversation), false);
+    assert!(element(&rt, PROBLEMS_KEY).is_none());
+    let attempt_id = HostCodeAttemptId::new("hca_3").unwrap();
+    let (generation, reason) = (GENERATION, TripReason::UncaughtException);
+    let begun = BeginAttempt {
+        attempt_id: attempt_id.clone(),
+        package_id: key.id.clone(),
+        generation,
+        started_at: world.clock.now_utc(),
+    };
+    host.begin_host_code(begun).unwrap();
+    host.report_host_code_crash(&CrashReport { generation, attempt: Some(attempt_id), reason });
+    refresh(&mut rt);
+    press(&mut rt, PROBLEMS_KEY);
+    press(&mut rt, "app/problems-list/app/package/all/acme:guard-solve");
+    assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::PendingReload));
+    assert!(host.shows(rt.state.window(), Surface::Conversation) && element(&rt, PROBLEMS_KEY).is_none());
 }
 
 #[test]

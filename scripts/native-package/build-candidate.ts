@@ -154,9 +154,20 @@ function cargoEnvironment(target: string) {
   }
 }
 
+/** Whether this is the run that signs a release, by the marks the released client goes by. Every other build says it is a local one. */
+const signsRelease = (channel: Channel) => channel !== "dev" && (process.env.GITHUB_ACTIONS === "true" || process.env.CODEPUPPY_SIGN === "1")
+
+/** What the desktop says of its own build (`bindings/build_identity.rs`): the facts the released client is stamped with. */
+const buildFacts = (channel: Channel) => ({
+  CODEPUPPY_NATIVE_CHANNEL: channel,
+  CODEPUPPY_NATIVE_COMMIT: git("rev-parse", "--short=7", "HEAD"),
+  CODEPUPPY_NATIVE_DATE: new Date().toISOString().slice(0, 10),
+  CODEPUPPY_NATIVE_ORIGIN: signsRelease(channel) ? "release" : "local",
+})
+
 /** Runs `cargo <command>` as the desktop of `channel` is released and returns what it printed. */
 async function cargoRelease(command: string[], channel: Channel, target: string) {
-  const env = { ...process.env, ...cargoEnvironment(target), CODEPUPPY_NATIVE_CHANNEL: channel }
+  const env = { ...process.env, ...cargoEnvironment(target), ...buildFacts(channel) }
   // One machine-wide build at a time, where the machine has a gate for that.
   const gate = Bun.which("gate") ? ["gate", "slot", "--"] : []
   const build = ["cargo", ...command, "--release", "--locked", "--manifest-path", join(workspace, "Cargo.toml"), "-p", DESKTOP_CRATE]

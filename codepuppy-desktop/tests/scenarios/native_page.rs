@@ -41,6 +41,7 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
+use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::{DesiredState, PackageKey};
 use codepuppy_ui::components::palette_row_key;
@@ -57,7 +58,7 @@ use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 37] = [
+const PAGES: [&str; 40] = [
     "home",
     "chat",
     "composer",
@@ -67,6 +68,9 @@ const PAGES: [&str; 37] = [
     "settings-appearance",
     "settings-notifications",
     "settings-keybinds",
+    "settings-runtimes",
+    "settings-diagnostics",
+    "settings-problems",
     "account",
     "account-signed-out",
     "account-used-up",
@@ -210,7 +214,7 @@ fn main() {
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
     let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine };
 
-    app.begins(look == "dark");
+    app.begins(page, look == "dark");
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
     if page != "tooltip" {
@@ -319,8 +323,9 @@ impl App<'_> {
         until_within(&mut self.rt, ENGINE_PATIENCE, what, done);
     }
 
-    /// The folder, the look, the account and the model of somebody who has used the application before.
-    fn begins(&mut self, dark: bool) {
+    /// The folder, the look, the account and the model of somebody who has used the application before. For the
+    /// page with a problem the platform never told its models.
+    fn begins(&mut self, page: &str, dark: bool) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         self.press("workspace/open-folder");
         self.until("the folder", |rt| rail::lists(rt, "notes.txt"));
@@ -329,7 +334,15 @@ impl App<'_> {
         self.press(if dark { "settings/theme#1" } else { "settings/theme#0" });
         self.press("settings/tab-general");
         go(&mut self.rt, Surface::Account);
+        let has_models = page != "settings-problems";
+        if !has_models {
+            let models = String::from("GET /v1/models");
+            self.machine.world.platform.state().account_errors.insert(models, 503);
+        }
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_screen");
+        if !has_models {
+            return;
+        }
         go(&mut self.rt, Surface::Models);
         self.press("models/picker");
         self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
@@ -359,9 +372,18 @@ impl App<'_> {
                 self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
-            "settings-appearance" | "settings-notifications" | "settings-keybinds" => {
+            "settings-appearance"
+            | "settings-notifications"
+            | "settings-keybinds"
+            | "settings-runtimes"
+            | "settings-diagnostics" => {
                 go(&mut self.rt, Surface::Settings);
                 self.press(&page.replace("settings-", "settings/tab-"));
+            }
+            "settings-problems" => {
+                go(&mut self.rt, Surface::Settings);
+                self.press("settings/tab-diagnostics");
+                press(&mut self.rt, PROBLEMS_KEY);
             }
             "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
             "account-bills" => {

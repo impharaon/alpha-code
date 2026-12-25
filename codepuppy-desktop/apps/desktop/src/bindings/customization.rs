@@ -28,6 +28,14 @@ pub fn name_of(package: &LedgerPackage, language: &str) -> String {
     named.filter(|name| !name.is_empty()).unwrap_or(bare).to_owned()
 }
 
+/// Whether `package` is there where the project `project` is open: for all projects, or for this one.
+pub(super) fn is_here(package: &LedgerPackage, project: Option<&ProjectId>) -> bool {
+    match &package.key.scope {
+        InstallScope::Global => true,
+        InstallScope::Project { project_id } => Some(project_id) == project,
+    }
+}
+
 pub(super) const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
     match state {
         PackageRuntimeState::Active => RuntimeStatus::Enabled,

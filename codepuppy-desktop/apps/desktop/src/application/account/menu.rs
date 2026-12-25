@@ -10,6 +10,7 @@ use feature_account::{AccountViewState, Loaded};
 use feature_settings::FeatureAction as SettingsAction;
 
 use super::*;
+use crate::bindings::build_identity::build_line;
 use crate::shell::SystemAsk;
 
 /// Where the user says what is wrong or missing.
@@ -23,6 +24,13 @@ pub(crate) struct AccountWindow {
     is_menu_open: bool,
     /// When the clipboard took the version.
     copied_at: Option<MonotonicInstant>,
+}
+
+impl AccountWindow {
+    /// The version was put on the clipboard a moment ago.
+    pub(crate) const fn has_copied(&self) -> bool {
+        self.copied_at.is_some()
+    }
 }
 
 impl WindowPart for AccountWindow {
@@ -53,7 +61,7 @@ impl HostCore {
             summary: said.map(|said| account_binding::menu_summary(said, locale)),
             scheme: state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme)),
             version: account_binding::version_label(locale),
-            is_copied: state.parts.account().copied_at.is_some(),
+            is_copied: state.parts.account().has_copied(),
         }
     }
 
@@ -136,11 +144,15 @@ impl DesktopHost {
             MenuAction::Scheme(scheme) => self.settings_action(window, SettingsAction::SetTheme(scheme)),
             MenuAction::CheckForUpdates => self.core.borrow_mut().ask_for_updates(window),
             MenuAction::Help => ask(SystemAsk::OpenLink(FEEDBACK_URL.to_owned())),
-            MenuAction::CopyVersion => {
-                let locale = self.window(window).map(|summary| summary.locale).unwrap_or_default();
-                ask(SystemAsk::CopyVersion(account_binding::build_line(locale)))
-            }
+            MenuAction::CopyVersion => self.copy_version(window),
         }
+    }
+
+    /// Has the system put what this build says of itself on the clipboard, for `window`.
+    pub(in crate::application) fn copy_version(&self, window: WindowId) -> Result<(), HostError> {
+        let locale = self.window(window).ok_or(HostError::UnknownWindow)?.locale;
+        self.core.borrow_mut().windows.ask_system(window, SystemAsk::CopyVersion(build_line(locale)));
+        Ok(())
     }
 
     /// The clipboard took the version `window` had copied, or not.

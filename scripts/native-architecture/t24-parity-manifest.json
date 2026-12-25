@@ -278,12 +278,15 @@
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
+        "codepuppy-desktop/tests/scenarios/settings_rows.rs::a_problem_is_listed_wherever_the_user_looks_until_it_is_solved",
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::both_are_a_button_of_the_page_which_says_how_it_went",
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::the_page_of_the_runtimes_has_the_version_and_the_same_check",
         "codepuppy-desktop/features/settings/src/full/tests.rs::every_section_validates_resolves_and_renders_accessibly"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致，运行环境还没有内容。通知开关、「显示自定义助手」和「更新后显示版本说明」只保存，没有功能读取它们；提示音还不能试听。没有版本号、存储占用和更新入口。候选包上只走过字号。"
+      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复有发布版的导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，还没有文档转换组件、本地语音识别模型和命令行工具三行。通知开关、「显示自定义助手」和「更新后显示版本说明」只保存，没有功能读取它们；提示音还不能试听。没有存储占用。候选包上只走过字号。"
     },
     {
       "id": "overlay.session-search",
@@ -299,13 +302,14 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
         "codepuppy-desktop/tests/scenarios/shell.rs::the_search_opens_a_file_beside_the_chat",
+        "codepuppy-desktop/tests/scenarios/settings_rows.rs::a_problem_is_listed_wherever_the_user_looks_until_it_is_solved",
         "codepuppy-desktop/crates/codepuppy-ui/src/components/palette/rank.rs::a_chat_called_what_was_typed_comes_first",
         "codepuppy-desktop/crates/codepuppy-engine/src/connection/tests.rs::files_are_searched_by_name_in_the_folder_of_the_window"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_search_goes_anywhere_from_every_page",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "搜得到所有项目的对话、设置、项目文件、已装扩展和操作。正式版还列出未恢复的问题，原生端没有这个来源。设置里原生端没有的项（存储占用等）也搜不到。"
+      "gap": "搜得到所有项目的对话、设置、项目文件、已装扩展、未恢复的问题和操作。设置里原生端没有的项（存储占用等）搜不到。"
     },
     {
       "id": "inline.permission",
@@ -466,7 +470,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "登录、续期、换账号、余额、套餐名、7 天额度、头像菜单和重新读取都可用。5 小时额度、续费日期和剩余天数没有显示，正式版的页面也没有。头像菜单里没有“检查更新”。账户服务在用例里由测试服务按正式版的样本应答，没有用真实账号验过。续期和换账号没有在候选包上走过。",
+      "gap": "登录、续期、换账号、余额、套餐名、7 天额度、头像菜单和重新读取都可用。5 小时额度、续费日期和剩余天数没有显示，正式版的页面也没有。账户服务在用例里由测试服务按正式版的样本应答，没有用真实账号验过。续期和换账号没有在候选包上走过。",
       "justification": "`auth-set-mode` 和 `auth-enable-proxy` 在旧端已没有页面调用。原生按所选模型决定路由，没有全局模式。"
     },
     {

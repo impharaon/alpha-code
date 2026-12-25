@@ -13,6 +13,7 @@ use feature_settings::new_chat::NewChatModel;
 use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use super::settings_writer::{DesktopCapabilities, SettingsWriter, WriteDone, WriteJob};
 use super::*;
+use crate::bindings::build_identity::version_view;
 use crate::bindings::settings::SettingsEffect as WriteEffect;
 use crate::composition::local::MemoryContext;
 use crate::runtime::LastRefusal;
@@ -308,6 +309,7 @@ impl HostCore {
         settings: &SettingsSnapshot,
     ) -> feature_settings::ViewProps {
         let part = state.parts.settings();
+        let (diagnosis, catalog) = (self.system.diagnosis(), codepuppy_ui::I18nCatalog::new(state.summary.locale));
         let window = WindowSettings {
             section: part.section,
             refused: part.refused.error().cloned(),
@@ -323,7 +325,11 @@ impl HostCore {
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             keychain: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
+            export: settings_binding::export_view(diagnosis.export(), diagnosis.downloads(), &catalog),
+            restart: settings_binding::restart_view(diagnosis.restart()),
+            problems: self.problem_views(state),
             clearing: self.data_clear.is_running(),
+            version: version_view(&catalog, state.parts.account().has_copied()),
             text_drafts: part.text_drafts.clone(),
             composing: part.composing.clone(),
         };
@@ -797,6 +803,7 @@ impl DesktopHost {
                 // The press was made on the lists as they were drawn.
                 props.saved_rules.clone_from(&drawn.props.saved_rules);
                 props.memory.candidates.clone_from(&drawn.props.memory.candidates);
+                props.problems.clone_from(&drawn.props.problems);
             }
             let action = feature_settings::intent_action(&props, intent);
             let action = action.filter(|action| match action {
@@ -848,6 +855,17 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().revoke_rule(window, rule, None);
             }
+            SettingsAction::ExportLogs => return self.core.borrow_mut().export_logs(window),
+            SettingsAction::RestartEngine => {
+                self.is_open(window)?;
+                return self.core.borrow_mut().restart_engine(window);
+            }
+            SettingsAction::SolveProblem(problem) => return self.solve_problem(window, &problem),
+            SettingsAction::CheckForUpdates => {
+                self.is_open(window)?;
+                return self.core.borrow_mut().ask_for_updates(window);
+            }
+            SettingsAction::CopyVersion => return self.copy_version(window),
             SettingsAction::ClearCredentials => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().press_clear(window, ClearLevel::Credentials);

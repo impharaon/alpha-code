@@ -233,7 +233,8 @@ pub struct PlatformState {
     pub summary: Value,
     /// The page of the ledger.
     pub ledger: Value,
-    /// The status the account service refuses a question with, by the line of it; 0 ends its connection.
+    /// The status the account service refuses a question with, or the platform that for its models, by the line of
+    /// it; 0 ends the connection of the account service.
     pub account_errors: BTreeMap<String, u16>,
     /// While set, a question about the account waits here before it is answered.
     pub account_reads: Option<Arc<StepGate>>,
@@ -423,6 +424,9 @@ impl Platform {
             "GET /wallet" if !state.wallet_page.is_empty() => {
                 let html = vec![("Content-Type", String::from("text/html"))];
                 Reply::Raw(200, html, state.wallet_page.clone().into_bytes())
+            }
+            line @ "GET /v1/models" if state.account_errors.contains_key(line) => {
+                Reply::Json(state.account_errors[line], json!({ "error": "refused" }))
             }
             "GET /v1/models" => Reply::Json(200, state.models()),
             "GET /api/chat-archive/keywords" => Reply::Json(200, sample(KEYWORDS)),

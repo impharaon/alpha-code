@@ -183,6 +183,41 @@ fn only_a_check_the_user_asked_for_says_what_it_came_to() {
     says_nothing(&mut rt);
 }
 
+/// The card 「版本」 of the settings (`RuntimesPage.tsx`): it says which build this is, looks for a newer one as
+/// the menu does, and gives the whole line to the clipboard.
+#[test]
+fn the_page_of_the_runtimes_has_the_version_and_the_same_check() {
+    const COPY: &str = "settings/version-copy";
+    let installed = Installed::new("update-page", Releases::none());
+    let checks = installed.releases.hold_checks();
+    let (host, _, mut rt) = installed.open();
+    checks.release(1);
+    until(&host, "the first check", |state| *state == UpdateState::UpToDate);
+    press_only(&mut rt, "settings/tab-runtimes");
+    press_only(&mut rt, "settings/updates-check");
+    says(&mut rt, "正在检查更新…", &[]);
+    checks.release(2);
+    until(&host, "its end", |state| *state == UpdateState::UpToDate);
+    says(&mut rt, "已是最新版本", &[DISMISS_KEY]);
+    assert_eq!(installed.releases.calls(), ["check", "check"]);
+
+    let word = |rt: &Runtime<WindowShell>| element(rt, COPY).unwrap().label;
+    assert_eq!(word(&rt).as_deref(), Some("复制"));
+    press_only(&mut rt, COPY);
+    redraw(&mut rt);
+    let copied = rt.take_copy_request().expect("the line about the build");
+    let line = copied.content().text().to_owned();
+    assert!(line.starts_with("Code Puppy ") && line.matches(" · ").count() == 5, "{line}");
+    assert_eq!(word(&rt).as_deref(), Some("复制"), "nobody knows yet");
+    rt.complete_copy(copied.id().unwrap(), Ok(()));
+    redraw(&mut rt);
+    assert_eq!(word(&rt).as_deref(), Some("已复制"));
+    installed.outside.clock.advance_millis(1_500);
+    host.poll_background();
+    redraw(&mut rt);
+    assert_eq!(word(&rt).as_deref(), Some("复制"));
+}
+
 /// The first check runs already when the user asks: it answers them, and no second one is made.
 #[test]
 fn a_check_on_its_way_answers_whoever_asks_meanwhile() {

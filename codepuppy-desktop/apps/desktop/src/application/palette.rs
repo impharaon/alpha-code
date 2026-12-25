@@ -154,6 +154,7 @@ impl HostCore {
         let mut all = palette_binding::settings(catalog);
         all.extend(palette_binding::chats(&projects, now, offset, catalog));
         all.extend(palette_binding::extensions(installed, customization::language(catalog.locale()), catalog));
+        all.extend(palette_binding::problems(self.problem_views(state), catalog));
         all.extend(palette_binding::commands(can_run, shortcut, catalog));
         all
     }
@@ -281,6 +282,7 @@ impl DesktopHost {
                 self.customization_action(window, CustomizationAction::SelectChannel(channel))?;
                 self.customization_action(window, CustomizationAction::Select(item))?;
             }
+            PaletteTarget::Problem(problem) => self.solve_problem(window, &problem)?,
             PaletteTarget::Command(command) => self.run_command(window, command)?,
         }
         Ok(())

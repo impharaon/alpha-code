@@ -17,8 +17,9 @@ pub use full::{
     ViewProps, intent_action, view,
 };
 pub use sections::{
-    AlertKind, EndpointKind, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, SAVED_RULES, SettingsSectionTab,
-    ShortcutProblem, ShortcutRecording, shortcut_field_key, shortcut_taken_by,
+    AlertKind, EndpointKind, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SAVED_RULES,
+    SettingsSectionTab, ShortcutProblem, ShortcutRecording, StartedView, VersionView, shortcut_field_key,
+    shortcut_taken_by,
 };
 
 /// Font sizes offered by the page: every size the document accepts.

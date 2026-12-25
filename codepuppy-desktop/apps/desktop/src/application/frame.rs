@@ -50,6 +50,7 @@ impl HostCore {
         }
         let page = page.flatten().flatten();
         let sidebar = self.sidebar(window, state, settings);
+        let problems = self.problem_views(state);
         let drawing = Drawing {
             window,
             state,
@@ -57,6 +58,7 @@ impl HostCore {
             workspace: workspace.as_ref(),
             page: page.as_ref(),
             sidebar: &sidebar,
+            problems: &problems,
         };
         let mut nodes = BTreeMap::new();
         for place in Place::ALL {
@@ -76,7 +78,7 @@ impl HostCore {
         if let Some(open) = &state.page_composing {
             nodes.values_mut().for_each(|node| node.show_composition(open.field, &open.shown));
         }
-        Some(Places { nodes, workspace, page, sidebar, broken })
+        Some(Places { nodes, workspace, page, sidebar, problems, broken })
     }
 
     /// The title of `state`, in its title bar.
@@ -107,6 +109,7 @@ struct Places {
     workspace: Option<PresentedWorkspace>,
     page: Option<PresentedPage>,
     sidebar: Sidebar,
+    problems: Vec<ProblemView>,
     /// The places whose page failed.
     broken: Vec<Place>,
 }
@@ -218,6 +221,7 @@ impl DesktopHost {
             chats,
             draft,
             sidebar: places.sidebar,
+            problems: places.problems,
             offers,
             workspace: places.workspace,
             page: places.page,

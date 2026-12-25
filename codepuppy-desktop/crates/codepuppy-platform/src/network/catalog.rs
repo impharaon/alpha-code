@@ -21,6 +21,8 @@ pub const DEFAULT_CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
 pub enum CatalogFetchError {
     #[error("the platform refused the credential")]
     Unauthorized,
+    #[error("the platform was not reached")]
+    Unreachable,
     #[error("the platform did not answer with a catalog")]
     Unavailable,
 }
@@ -62,7 +64,7 @@ impl PlatformModelCatalog {
             Err(TransportFailure::Timeout) => self.http.exchange(&request),
             answer => answer,
         };
-        let response = answer.map_err(|_| unavailable)?;
+        let response = answer.map_err(|_| CatalogFetchError::Unreachable)?;
         match response.status {
             200 => Ok(response.body),
             401 => Err(CatalogFetchError::Unauthorized),
@@ -118,6 +120,6 @@ mod tests {
         assert_eq!(fetch().unwrap(), b"{}", "the second try answered");
         assert_eq!(fetch(), Err(CatalogFetchError::Unauthorized));
         assert_eq!(fetch(), Err(CatalogFetchError::Unavailable));
-        assert_eq!(fetch(), Err(CatalogFetchError::Unavailable), "twice, not forever");
+        assert_eq!(fetch(), Err(CatalogFetchError::Unreachable), "twice, not forever");
     }
 }

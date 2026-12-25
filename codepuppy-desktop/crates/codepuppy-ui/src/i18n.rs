@@ -427,6 +427,54 @@ messages! {
         zh: "连接器的密钥或登录没有清完，还在这台电脑上，请再清一次",
         en: "Some keys or sign-ins of connectors are still on this computer. Clear again."
     }
+    SettingsGroupDiagnostics = "settings.group.diagnostics" { zh: "诊断", en: "Diagnostics" }
+    SettingsLogsExport = "settings.logs.export" { zh: "导出诊断日志", en: "Export diagnostic logs" }
+    SettingsLogsExportNow = "settings.logs.export-now" { zh: "导出", en: "Export" }
+    SettingsLogsSavedIn = "settings.logs.saved-in" { zh: "已存到「{}」文件夹：", en: "Saved in the {} folder: " }
+    SettingsDownloads = "settings.logs.downloads" { zh: "下载", en: "Downloads" }
+    SettingsEngineRestart = "settings.engine.restart" { zh: "重启本地引擎", en: "Restart the local engine" }
+    SettingsEngineRestartNow = "settings.engine.restart-now" { zh: "重启", en: "Restart" }
+    SettingsEngineRestarted = "settings.engine.restarted" { zh: "已重启", en: "Restarted" }
+    SettingsEngineNotRestarted = "settings.engine.not-restarted" {
+        zh: "重启没有成功，可以再试一次",
+        en: "It didn’t restart. You can try again"
+    }
+    SettingsGroupVersion = "settings.group.version" { zh: "版本", en: "Version" }
+    SettingsVersionBuild = "settings.version.build" { zh: "构建", en: "Build" }
+    SettingsVersionEngine = "settings.version.engine" { zh: "内核", en: "Engine" }
+    SettingsVersionRelease = "settings.version.release" { zh: "正式版", en: "Release" }
+    SettingsVersionDevelopment = "settings.version.development" { zh: "开发版", en: "Development" }
+    BuildProd = "build.channel.prod" { zh: "正式", en: "release" }
+    BuildDev = "build.channel.dev" { zh: "开发", en: "dev" }
+    BuildBeta = "build.channel.beta" { zh: "beta", en: "beta" }
+    BuildReleased = "build.origin.released" { zh: "正式发布", en: "released" }
+    BuildLocal = "build.origin.local" { zh: "本机构建", en: "local build" }
+    BuildUnknown = "build.unknown" { zh: "未知", en: "Unknown" }
+    SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
+    SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
+    SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
+    ProblemsTitle = "problems.title" { zh: "未恢复问题", en: "Unresolved problems" }
+    ProblemsNone = "problems.none" { zh: "当前没有未恢复的问题", en: "There are no unresolved problems" }
+    ProblemsAllWell = "problems.all-well" { zh: "正常", en: "All well" }
+    ProblemsCount = "problems.count" { zh: "{} 个问题未恢复", en: "{} unresolved problems" }
+    ProblemsUnsolved = "problems.unsolved" { zh: "{} 个未恢复问题", en: "{} unresolved problems" }
+    ProblemsOpen = "problems.open" { zh: "问题 {}", en: "Problems {}" }
+    ProblemNeedsKey = "problem.package.needs-key" { zh: "{} 缺少密钥", en: "{} needs a key" }
+    ProblemNeedsSignIn = "problem.package.needs-sign-in" { zh: "{} 需要登录", en: "{} needs you to sign in" }
+    ProblemPaused = "problem.package.paused" {
+        zh: "{} 启动异常，已暂停",
+        en: "{} didn’t start properly and is paused"
+    }
+    ProblemNotEnabled = "problem.package.not-enabled" { zh: "{} 未能启用", en: "{} couldn’t be enabled" }
+    ProblemDisconnected = "problem.package.disconnected" { zh: "{} 工具未连接", en: "{} isn’t connected" }
+    ProblemEnterKey = "problem.action.enter-key" { zh: "填写密钥", en: "Enter the key" }
+    ProblemSignIn = "problem.action.sign-in" { zh: "登录", en: "Sign in" }
+    ProblemReconnect = "problem.action.reconnect" { zh: "重连", en: "Reconnect" }
+    ProblemView = "problem.action.view" { zh: "查看", en: "View" }
+    ProblemModels = "problem.models" { zh: "平台模型清单暂时取不到", en: "The platform’s model list is out of reach" }
+    ProblemNetwork = "problem.reason.network" { zh: "网络连接失败", en: "Network error" }
+    ProblemServer = "problem.reason.server" { zh: "服务器出错", en: "Server error" }
+    ProblemOutdated = "problem.reason.outdated" { zh: "需要更新 Code Puppy", en: "Update Code Puppy" }
     SettingsCapabilityLabel = "settings.capability.label" {
         zh: "引擎与扩展能力配置",
         en: "Engine and capability configuration"

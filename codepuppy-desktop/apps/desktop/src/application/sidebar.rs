@@ -26,7 +26,11 @@ impl HostCore {
             SurfaceMode::Automations => {
                 sidebar_binding::automations(&self.automation_side(state), self.kernel.clock.now_utc())
             }
-            SurfaceMode::Settings => sidebar_binding::settings(surface, state.parts.settings().section()),
+            SurfaceMode::Settings => {
+                let (section, problems) = (state.parts.settings().section(), self.problems(state).len());
+                let catalog = I18nCatalog::new(state.summary.locale);
+                sidebar_binding::settings(surface, section, problems, &catalog)
+            }
         };
         sidebar.with_search(keys)
     }

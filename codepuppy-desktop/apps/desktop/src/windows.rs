@@ -17,6 +17,7 @@ use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
+use feature_settings::ProblemView;
 
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
@@ -120,6 +121,8 @@ pub struct Presented {
     pub draft: Option<DraftKey>,
     /// Where the entries of the sidebar led.
     pub sidebar: Sidebar,
+    /// What does not work, as the title bar listed it: a press finds its problem by position.
+    pub problems: Vec<ProblemView>,
     /// The lines of the list the composer had open: a press finds its line by position.
     pub offers: Option<Vec<Offer>>,
     /// What the rail beside the chat was drawn from while it was open.

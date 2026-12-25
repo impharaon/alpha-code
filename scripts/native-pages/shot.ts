@@ -24,7 +24,7 @@ const ACCOUNT = ["account", "account-signed-out", "account-used-up", "account-bi
 // The window of the website's pages about the account. `native_page` has `wallet-sign-in` as well: there the released client shows
 // the page of the website that signs in, which is none of ours.
 const WALLET = ["wallet-loading", "wallet-failed"]
-const SETTINGS = ["settings", "settings-appearance", "settings-notifications", "settings-keybinds"]
+const SETTINGS = ["settings", "settings-appearance", "settings-notifications", "settings-keybinds", "settings-runtimes", "settings-diagnostics", "settings-problems"]
 const OVER = ["chat-menu", "rename", "delete", "search", "search-found", "gone", "zoomed"]
 const BESIDE = ["files", "changes", "terminal", "preview", "code"]
 const PAGES = ["home", "chat", "composer", "model-picker", "approval", ...SETTINGS, ...ACCOUNT, ...WALLET, "extensions", "extensions-installed", "automations", ...OVER, ...BESIDE]

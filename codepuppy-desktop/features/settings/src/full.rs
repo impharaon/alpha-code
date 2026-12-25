@@ -15,7 +15,8 @@ use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, The
 
 use crate::sections::{
     AlertKind, EndpointKind, FOLDER_RULE, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
-    OPEN_FILES_WITH_KEY, ShortcutRecording, TABS_KEY, listed_commands, saving_rows, shortcut_field_key,
+    OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView, listed_commands,
+    saving_rows, shortcut_field_key,
 };
 use crate::{DocumentHealth, SettingsSectionTab};
 
@@ -239,8 +240,16 @@ pub struct ViewProps {
     pub os_sandbox: bool,
     /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
     pub keychain: bool,
+    /// The export of the logs, and the new start of the engine.
+    pub export: StartedView,
+    pub restart: StartedView,
+    /// What does not work where the window is.
+    pub problems: Vec<ProblemView>,
     /// A clear of stored data runs; no other can start.
     pub clearing: bool,
+    pub version: VersionView,
+    /// Whether this is Windows, whose Linux subsystem the page of the runtimes knows nothing of yet.
+    pub has_wsl: bool,
     pub last_error: Option<Message>,
     /// The scheme picked in this window while the document could not be read. It holds here only.
     pub unsaved_scheme: Option<ThemeChoice>,
@@ -353,6 +362,15 @@ pub enum FeatureAction {
     SaveCapability(String),
     /// Take back a call the user allowed for good: it is asked about again from now on.
     RevokeRule(SavedRuleView),
+    /// The logs of the application as one file.
+    ExportLogs,
+    /// Ends the engine and starts another.
+    RestartEngine,
+    /// Does what the button of the problem with this key says.
+    SolveProblem(String),
+    CheckForUpdates,
+    /// Puts what the build says of itself on the clipboard.
+    CopyVersion,
     /// Sign out and forget every stored credential.
     ClearCredentials,
     /// Remove everything the desktop stored on this computer.
@@ -438,6 +456,11 @@ impl FeatureAction {
             | Self::ResetEndpoints
             | Self::SaveCapability(_)
             | Self::RevokeRule(_)
+            | Self::ExportLogs
+            | Self::RestartEngine
+            | Self::SolveProblem(_)
+            | Self::CheckForUpdates
+            | Self::CopyVersion
             | Self::ClearCredentials
             | Self::ClearData
             | Self::Repair

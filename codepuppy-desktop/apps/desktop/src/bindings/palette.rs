@@ -8,6 +8,7 @@ use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::components::{CommandPalette, PaletteGroup, PaletteItem, PaletteSends, PaletteState, shortcut_word};
 use codepuppy_ui::{Command, I18nCatalog, IconName, Message, Node, UiIntent};
 use feature_customization::{CustomizationChannel, ItemRef};
+use feature_settings::ProblemView;
 
 use super::customization::{channel_of, name_of};
 use super::sidebar::{SidebarTarget, settings_pages};
@@ -30,6 +31,8 @@ pub enum PaletteTarget {
     /// A file of the folder the window is in, by its path there.
     File(String),
     Extension(CustomizationChannel, ItemRef),
+    /// What the button beside the problem with this key does.
+    Problem(String),
     Command(Command),
 }
 
@@ -158,6 +161,23 @@ pub fn extensions<'a>(
         (item, PaletteTarget::Extension(channel, target))
     };
     installed.map(entry).collect()
+}
+
+/// What does not work, each with what can be done about it.
+pub fn problems(problems: Vec<ProblemView>, catalog: &I18nCatalog) -> Vec<PaletteEntry> {
+    let words = |message: Message| catalog.text(message).to_owned();
+    let entry = |problem: ProblemView| {
+        let item = PaletteItem::new(PaletteGroup::Commands, IconName::CircleAlert, problem.title);
+        let place = Some(words(problem.detail.unwrap_or(Message::ProblemsTitle)));
+        let item = PaletteItem {
+            place,
+            end: Some(words(problem.action)),
+            keywords: vec![words(Message::ProblemsTitle)],
+            ..item
+        };
+        (item, PaletteTarget::Problem(problem.key))
+    };
+    problems.into_iter().map(entry).collect()
 }
 
 /// The commands the search offers, by the names it has for them.

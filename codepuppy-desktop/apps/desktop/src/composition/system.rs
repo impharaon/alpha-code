@@ -47,7 +47,8 @@ impl SystemPorts {
             diagnostics.write_to(Arc::clone(&logs.log));
             logs.folders.push(("server-1", engine_logs(storage)));
         }
-        diagnostics.note(|| format!("{} starts", crate::bindings::account::build_line(codepuppy_ui::Locale::EnUs)));
+        diagnostics
+            .note(|| format!("{} starts", crate::bindings::build_identity::build_line(codepuppy_ui::Locale::EnUs)));
         self
     }
 

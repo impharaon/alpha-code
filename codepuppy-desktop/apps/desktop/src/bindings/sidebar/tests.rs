@@ -187,7 +187,7 @@ fn every_state_of_the_list_can_be_drawn_and_leads_somewhere() {
         let again = node.component::<Button>(RETRY_KEY).and_then(|button| sidebar.target(button.press?));
         assert_eq!(again, is_failed.then_some(&SidebarTarget::Retry));
     }
-    let sidebar = settings(Surface::Settings, SettingsSectionTab::Memory);
+    let sidebar = settings(Surface::Settings, SettingsSectionTab::Memory, 0, &I18nCatalog::new(Locale::ZhCn));
     view(&sidebar).validate().unwrap();
     assert_eq!(sidebar.target(sidebar.drawn.back.as_ref().unwrap().press), Some(&SidebarTarget::Back));
 }
@@ -211,6 +211,7 @@ fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRunt
         components: Vec::new(),
     };
     PackageView {
+        trouble: None,
         package,
         state,
         connector: None,

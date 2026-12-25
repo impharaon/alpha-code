@@ -235,12 +235,27 @@ pub struct ConnectorFacts {
     pub health: ConnectorHealth,
 }
 
+/// What keeps an installed package that is on from working, as the released client tells them apart
+/// (`extension-status-projection.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageTrouble {
+    NeedsKey,
+    NeedsSignIn,
+    /// Its host code failed again and again and is not started any more.
+    Paused,
+    /// It is signed in, and its connector does not answer.
+    Disconnected,
+    Failed,
+}
+
 /// One installed package as pages and readers see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageView {
     pub package: LedgerPackage,
     /// The effective state every channel shows.
     pub state: PackageRuntimeState,
+    /// Why it does not work, when it is on and does not.
+    pub trouble: Option<PackageTrouble>,
     /// What the engine adapter last reported, or a test found, when the package is a connector.
     pub connector: Option<ConnectorFacts>,
     /// How the package's connector is reached, as its definition says.
@@ -1853,20 +1868,27 @@ impl ExtensionsHost {
     /// A copy of the committed packages and their states for reading.
     pub fn view(&self) -> ExtensionsView {
         let projection = self.projection();
-        let packages = self.committed.packages.iter().map(|package| PackageView {
-            state: projection
+        let packages = self.committed.packages.iter().map(|package| {
+            let state = projection
                 .packages
                 .iter()
                 .find(|row| row.package.id == package.key.id && row.package.scope == package.key.scope)
-                .map_or(PackageRuntimeState::Disabled, |row| row.state),
-            connector: self.connector_facts(&package.key.id),
-            transport: self
+                .map_or(PackageRuntimeState::Disabled, |row| row.state);
+            let connector = self.connector_facts(&package.key.id);
+            let transport = self
                 .runtime_package(&package.key)
-                .and_then(|package| connectors_of(package).first().map(|connector| transport_of(&connector.endpoint))),
-            quarantined: matches!(self.supervisor.quarantine_state(&package.key.id), QuarantineState::Tripped { .. }),
-            awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
-            options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),
-            package: package.clone(),
+                .and_then(|package| connectors_of(package).first().map(|connector| transport_of(&connector.endpoint)));
+            let quarantine = self.supervisor.quarantine_state(&package.key.id);
+            PackageView {
+                state,
+                trouble: self.trouble(&package.key, state, connector),
+                connector,
+                transport,
+                quarantined: matches!(quarantine, QuarantineState::Tripped { .. }),
+                awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
+                options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),
+                package: package.clone(),
+            }
         });
         let consents = self.consents.iter().map(|(window, waiting)| {
             let key = PackageKey { id: waiting.definition.id.clone(), scope: waiting.scope.install_scope() };
@@ -3117,14 +3139,35 @@ impl ExtensionsHost {
         HubStatusReply::Items { items: items.collect() }
     }
 
+    /// What keeps the package `key` in `state` from working, with a connector that is as `connector` says.
+    fn trouble(
+        &self,
+        key: &PackageKey,
+        state: PackageRuntimeState,
+        connector: Option<ConnectorFacts>,
+    ) -> Option<PackageTrouble> {
+        match state {
+            PackageRuntimeState::Quarantined(_) => Some(PackageTrouble::Paused),
+            PackageRuntimeState::NeedsConsent => Some(PackageTrouble::Failed),
+            PackageRuntimeState::NeedsAuth => {
+                let needs_key = self.unmet(key).iter().any(|(_, needs)| !needs.secrets.is_empty());
+                Some(if needs_key { PackageTrouble::NeedsKey } else { PackageTrouble::NeedsSignIn })
+            }
+            PackageRuntimeState::Active if connector?.health == ConnectorHealth::Failed => {
+                let is_authorized = !self.connections_of(key).is_empty();
+                Some(if is_authorized { PackageTrouble::Disconnected } else { PackageTrouble::Failed })
+            }
+            PackageRuntimeState::Active | PackageRuntimeState::Disabled | PackageRuntimeState::PendingReload => None,
+        }
+    }
+
     fn status_words(&self, row: &PackageView) -> (&'static str, &'static [&'static str]) {
-        let key = &row.package.key;
-        let authorized = !self.connections_of(key).is_empty();
+        let authorized = !self.connections_of(&row.package.key).is_empty();
         match row.state {
             PackageRuntimeState::Disabled => ("disabled", &["details"]),
             PackageRuntimeState::Quarantined(_) => ("startup_isolated", &["details", "retry"]),
             PackageRuntimeState::NeedsConsent => ("error", &["details", "retry"]),
-            PackageRuntimeState::NeedsAuth if self.unmet(key).iter().any(|(_, needs)| !needs.secrets.is_empty()) => {
+            PackageRuntimeState::NeedsAuth if row.trouble == Some(PackageTrouble::NeedsKey) => {
                 ("needs_config", &["configure", "get_api_key"])
             }
             PackageRuntimeState::NeedsAuth => ("needs_auth", &["authorize"]),

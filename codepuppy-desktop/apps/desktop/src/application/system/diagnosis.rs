@@ -2,7 +2,7 @@
 //! engine is started anew.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -56,7 +56,7 @@ pub enum EngineRestart {
 }
 
 /// What the host keeps of it.
-pub(super) struct Diagnosis {
+pub(in crate::application) struct Diagnosis {
     logs: Option<Logs>,
     /// Shows a file in its folder.
     files: Option<Arc<dyn SystemFilesPort>>,
@@ -69,6 +69,19 @@ const RESTART: &str = "engine.restart";
 impl Diagnosis {
     pub(super) fn new(logs: Option<Logs>, files: Option<Arc<dyn SystemFilesPort>>) -> Self {
         Self { logs, files, export: LogsExport::Idle, restart: EngineRestart::Idle }
+    }
+
+    pub(in crate::application) const fn export(&self) -> &LogsExport {
+        &self.export
+    }
+
+    pub(in crate::application) const fn restart(&self) -> EngineRestart {
+        self.restart
+    }
+
+    /// Where an archive goes unless the user says otherwise.
+    pub(in crate::application) fn downloads(&self) -> Option<&Path> {
+        self.logs.as_ref().map(|logs| logs.downloads.as_path())
     }
 }
 
@@ -140,7 +153,7 @@ impl HostCore {
     fn about_this_run(&self) -> BTreeMap<&'static str, String> {
         BTreeMap::from([
             ("generated", format_iso_utc(self.kernel.clock.now_utc())),
-            ("application", account_binding::build_line(Locale::EnUs)),
+            ("application", crate::bindings::build_identity::build_line(Locale::EnUs)),
             ("version", self.system.news.version().to_owned()),
         ])
     }

@@ -8,6 +8,7 @@ use feature_settings::new_chat::{self, NewChatModel};
 
 use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
+use crate::bindings::problems as problems_binding;
 use crate::bindings::updates::{self as updates_binding, UpdatePress};
 use crate::bindings::{broken, gone};
 use crate::windows::PresentedWorkspace;
@@ -61,6 +62,8 @@ pub(super) struct Drawing<'a> {
     pub(super) page: Option<&'a PresentedPage>,
     /// Where the sidebar leads.
     pub(super) sidebar: &'a Sidebar,
+    /// What does not work.
+    pub(super) problems: &'a [ProblemView],
 }
 
 /// The page of the models under the card with the model of new chats, which the settings keep.
@@ -101,7 +104,13 @@ impl HostCore {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
                 let (updates, listens) = (self.system.updates().state(), drawing.state.parts.system().listens());
                 let news = || Some(updates_binding::news(self.system.news().offered()?, &catalog));
-                updates_binding::update(updates, listens, &catalog).or_else(news)
+                let update = updates_binding::update(updates, listens, &catalog).or_else(news);
+                let problems = problems_binding::title_bar(drawing.problems, &catalog);
+                // The problems keep a little away from what comes after them, and so does the list that hangs there.
+                let end = if problems.is_some() { 4 } else { 0 };
+                let tools: Vec<Node> = update.into_iter().chain(problems).collect();
+                let row = Stack::row("app/tools").gap(8).one_line().padding([0, end, 0, 0]);
+                (!tools.is_empty()).then(|| row.children(tools).into())
             }
         }
     }
@@ -186,7 +195,10 @@ impl DesktopHost {
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
             Place::Account => self.account_menu_intent(window, intent),
-            Place::Tools => self.update_intent(window, intent),
+            Place::Tools => match problems_binding::press(intent) {
+                Some(index) => self.solve_listed(window, index),
+                None => self.update_intent(window, intent),
+            },
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),

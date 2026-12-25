@@ -6,23 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::{ToolAuthority, ToolOrigin};
 use codepuppy_engine::ToolRulesError;
 use codepuppy_permissions::tool_inventory::{
-    BoundLevel, InventoryService, InventoryTool, ManagedRules, ToolInventory, ToolRuleReason, ToolRulesFile,
+    BoundLevel, InventoryService, InventoryTool, ManagedRules, RuleOf, ToolInventory, ToolRuleReason, ToolRulesFile,
 };
-use codepuppy_permissions::tool_policy::{ToolClass, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
+use codepuppy_permissions::tool_policy::{ToolClass, ToolPolicyState};
 use codepuppy_ui::components::SaveStatus;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, IconName, Message, Tone};
 use feature_settings::tool_rules::{
     GroupRules, RuleGroup, RuleRow, RulesHeld, ServiceRules, ToolChoice, ToolRules, ToolState,
 };
-
-/// The kinds in the order of the page.
-const CLASSES: [ToolClass; 5] = [
-    ToolClass::Builtin,
-    ToolClass::CodepuppyBundled,
-    ToolClass::CodepuppyCloud,
-    ToolClass::ThirdPartyMcp,
-    ToolClass::Plugin,
-];
 
 /// What a window has made of the rules besides what the engine said.
 #[derive(Clone, Copy)]
@@ -40,55 +31,6 @@ pub(crate) struct Turned<'a> {
     pub(crate) is_not_reset: bool,
 }
 
-/// What the page calls the rule about `selector`.
-pub(crate) fn rule_id(selector: &ToolPolicySelector) -> String {
-    match selector {
-        ToolPolicySelector::Class { class } => format!("class:{}", class_id(*class)),
-        ToolPolicySelector::Service { source, origin } => format!("service:{}:{origin}", source_id(*source)),
-        ToolPolicySelector::Tool { canonical } => format!("tool:{canonical}"),
-    }
-}
-
-/// What the rule the page calls `id` is about.
-pub(crate) fn selector_of(id: &str) -> Option<ToolPolicySelector> {
-    let (level, of) = id.split_once(':')?;
-    match level {
-        "class" => {
-            CLASSES.into_iter().find(|class| class_id(*class) == of).map(|class| ToolPolicySelector::Class { class })
-        }
-        "service" => {
-            let (source, origin) = of.split_once(':')?;
-            let source = SOURCES.into_iter().find(|known| source_id(*known) == source)?;
-            Some(ToolPolicySelector::Service { source, origin: origin.to_owned() })
-        }
-        "tool" => Some(ToolPolicySelector::Tool { canonical: of.to_owned() }),
-        _ => None,
-    }
-}
-
-const SOURCES: [ToolOrigin; 5] =
-    [ToolOrigin::Builtin, ToolOrigin::BuiltinV2, ToolOrigin::Plugin, ToolOrigin::Mcp, ToolOrigin::Host];
-
-const fn source_id(source: ToolOrigin) -> &'static str {
-    match source {
-        ToolOrigin::Builtin => "builtin",
-        ToolOrigin::BuiltinV2 => "builtin-v2",
-        ToolOrigin::Plugin => "plugin",
-        ToolOrigin::Mcp => "mcp",
-        ToolOrigin::Host => "host",
-    }
-}
-
-const fn class_id(class: ToolClass) -> &'static str {
-    match class {
-        ToolClass::Builtin => "builtin",
-        ToolClass::CodepuppyBundled => "codepuppy-bundled",
-        ToolClass::CodepuppyCloud => "codepuppy-cloud",
-        ToolClass::ThirdPartyMcp => "third-party-mcp",
-        ToolClass::Plugin => "plugin",
-    }
-}
-
 const fn class_name(class: ToolClass) -> Message {
     match class {
         ToolClass::Builtin => Message::SettingsToolsClassBuiltin,
@@ -97,11 +39,6 @@ const fn class_name(class: ToolClass) -> Message {
         ToolClass::ThirdPartyMcp => Message::SettingsToolsClassMcp,
         ToolClass::Plugin => Message::SettingsToolsClassPlugin,
     }
-}
-
-/// What a kind goes by before the user chose anything (`default` of `packages/ext/src/policy/resolver.ts`).
-fn class_default(class: ToolClass) -> ToolPolicyState {
-    if class == ToolClass::Builtin { ToolPolicyState::Enabled } else { ToolPolicyState::Ask }
 }
 
 const fn shown(state: ToolPolicyState) -> ToolState {
@@ -271,14 +208,6 @@ struct Page<'a> {
     needle: String,
 }
 
-/// The rule a row is about, with what the row shows of it.
-struct Rule<'a> {
-    selector: ToolPolicySelector,
-    record: Option<&'a ToolPolicyRecord>,
-    counts: ToolPolicyState,
-    digest: Option<&'a String>,
-}
-
 impl<'a> Page<'a> {
     fn say(&self, label: &ChoiceLabel) -> String {
         match label {
@@ -287,17 +216,17 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// The row about `rule`. It would go by what `inherited` says without a choice of its own.
-    fn row(&self, rule: Rule<'_>, title: ChoiceLabel, label: ChoiceLabel, inherited: String) -> RuleRow {
-        let Rule { selector, record, counts, digest } = rule;
-        let id = rule_id(&selector);
+    /// The row of the rule about `of`. It would go by what `inherited` says without a choice of its own.
+    fn row(&self, of: RuleOf<'_>, title: ChoiceLabel, label: ChoiceLabel, inherited: String) -> RuleRow {
+        let (selector, digest) = (of.selector(), of.digest());
+        let (id, record) = (selector.rule_id(), self.inventory.record_of(&selector));
         let failed = self.turned.failed.get(&id).map(|error| not_saved(*error));
         let saving = match failed {
             _ if self.turned.saving.contains(&id) => SaveStatus::Saving,
             Some(_) => SaveStatus::Error,
             None => SaveStatus::Idle,
         };
-        let is_class = matches!(selector, ToolPolicySelector::Class { .. });
+        let is_class = matches!(of, RuleOf::Class(_));
         let asked = if is_class {
             [Message::SettingsToolsConfirmClass, Message::SettingsToolsConfirmClassDetail]
         } else {
@@ -306,7 +235,7 @@ impl<'a> Page<'a> {
         RuleRow {
             confirm: (self.turned.asked == Some(id.as_str())).then_some(asked),
             rule: id,
-            digest: digest.cloned(),
+            digest: digest.map(str::to_owned),
             title,
             label,
             icon: None,
@@ -316,7 +245,7 @@ impl<'a> Page<'a> {
             // A kind names nobody, so there is nothing to check.
             can_enable: is_class || digest.is_some(),
             is_changed: false,
-            shown: shown(counts),
+            shown: shown(self.inventory.state_of(of)),
             chosen: record.map_or(ToolChoice::Inherit, |record| ToolChoice::State(shown(record.state()))),
             inherited: inherited.into(),
             saving,
@@ -324,9 +253,9 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// `message` with what counts above filled in.
-    fn follows(&self, message: Message, state: ToolPolicyState) -> String {
-        self.words.filled(message, self.words.text(now(state)))
+    /// `message` with what would count for `of` without a choice of its own.
+    fn follows(&self, message: Message, of: RuleOf<'_>) -> String {
+        self.words.filled(message, self.words.text(now(self.inventory.state_without(of))))
     }
 
     fn matches(&self, tool: &InventoryTool) -> bool {
@@ -340,24 +269,20 @@ impl<'a> Page<'a> {
         service.tools.iter().filter(|tool| is_found || self.matches(tool)).collect()
     }
 
-    /// The row of `tool` of `service`, `above` being what counts for the service.
-    fn tool(&self, service: &InventoryService, tool: &InventoryTool, above: ToolPolicyState) -> RuleRow {
+    /// The row of `tool` of `service`.
+    fn tool(&self, service: &InventoryService, tool: &InventoryTool) -> RuleRow {
+        let of = RuleOf::Tool(service, tool);
         let is_nested = service.class != ToolClass::Builtin;
         let inherited = if is_nested {
             let text = self.words.text(Message::SettingsToolsFollowService);
             let (before, after) = text.split_once("{}").unwrap_or((text, ""));
-            format!("{before}{}{}", service.origin, after.replacen("{}", self.words.text(now(above)), 1))
+            let state = self.words.text(now(self.inventory.state_without(of)));
+            format!("{before}{}{}", service.origin, after.replacen("{}", state, 1))
         } else {
-            self.follows(Message::SettingsToolsFollowClass, above)
+            self.follows(Message::SettingsToolsFollowClass, of)
         };
         let (title, icon) = name_of(tool);
-        let rule = Rule {
-            selector: ToolPolicySelector::Tool { canonical: tool.canonical.clone() },
-            record: tool.record.as_ref(),
-            counts: tool.effective.state,
-            digest: tool.binding_digest.as_ref(),
-        };
-        let mut row = self.row(rule, title.clone(), title, inherited);
+        let mut row = self.row(of, title.clone(), title, inherited);
         let reason = &tool.effective.reason;
         row.icon = icon;
         row.why = why(reason).map(Into::into);
@@ -374,18 +299,12 @@ impl<'a> Page<'a> {
         row
     }
 
-    /// `service`, the `at`th of its kind, which goes by `above`.
-    fn service(&self, service: &'a InventoryService, at: usize, above: ToolPolicyState) -> ServiceRules {
-        let counts = service.record.as_ref().map_or(above, ToolPolicyRecord::state);
+    /// `service`, the `at`th of its kind.
+    fn service(&self, service: &'a InventoryService, at: usize) -> ServiceRules {
+        let of = RuleOf::Service(service);
         let label = self.words.filled(Message::SettingsToolsServiceLabel, &service.origin);
-        let rule = Rule {
-            selector: service.selector(),
-            record: service.record.as_ref(),
-            counts,
-            digest: service.binding_digest.as_ref(),
-        };
-        let inherited = self.follows(Message::SettingsToolsFollowClass, above);
-        let mut row = self.row(rule, service.origin.clone().into(), label.into(), inherited);
+        let inherited = self.follows(Message::SettingsToolsFollowClass, of);
+        let mut row = self.row(of, service.origin.clone().into(), label.into(), inherited);
         if matches!(service.authority, ToolAuthority::CodepuppyCloud { .. }) {
             row.badges.push((Message::SettingsToolsVerified.into(), Tone::Info));
         }
@@ -404,7 +323,7 @@ impl<'a> Page<'a> {
         ServiceRules {
             is_open,
             fold: self.words.filled(fold, &service.origin).into(),
-            tools: self.tools(service).into_iter().map(|tool| self.tool(service, tool, counts)).collect(),
+            tools: self.tools(service).into_iter().map(|tool| self.tool(service, tool)).collect(),
             details: service.tools.iter().map(|tool| detail(tool, self.words)).collect(),
             row,
         }
@@ -417,25 +336,22 @@ impl<'a> Page<'a> {
         if services.is_empty() || (shown.is_empty() && !self.needle.is_empty()) {
             return None;
         }
-        let (kind, record) = (class_name(class), self.inventory.class_record(class));
-        let counts = record.map_or(class_default(class), ToolPolicyRecord::state);
+        let (kind, of) = (class_name(class), RuleOf::Class(class));
         let name = self.words.text(kind);
         let title = self.words.filled(Message::SettingsToolsClassRow, name);
         let label = self.words.filled(Message::SettingsToolsGroupLabel, name);
-        let rule = Rule { selector: ToolPolicySelector::Class { class }, record, counts, digest: None };
-        let inherited = self.follows(Message::SettingsToolsClassDefault, class_default(class));
-        let row = self.row(rule, title.into(), label.into(), inherited);
-        let above = |service: &InventoryService| service.record.as_ref().map_or(counts, ToolPolicyRecord::state);
+        let inherited = self.follows(Message::SettingsToolsClassDefault, of);
+        let row = self.row(of, title.into(), label.into(), inherited);
         let rules = if class == ToolClass::Builtin {
             let of = |service: &&'a InventoryService| {
                 let service = *service;
-                self.tools(service).into_iter().map(move |tool| self.tool(service, tool, above(service)))
+                self.tools(service).into_iter().map(move |tool| self.tool(service, tool))
             };
             let details = services.iter().flat_map(|service| &service.tools).map(|tool| detail(tool, self.words));
             GroupRules::Tools { tools: shown.iter().flat_map(of).collect(), details: details.collect() }
         } else {
             let services = shown.into_iter().enumerate();
-            GroupRules::Services(services.map(|(at, service)| self.service(service, at, counts)).collect())
+            GroupRules::Services(services.map(|(at, service)| self.service(service, at)).collect())
         };
         let is_verified =
             |service: &&InventoryService| matches!(service.authority, ToolAuthority::CodepuppyCloud { .. });
@@ -453,7 +369,7 @@ impl<'a> Page<'a> {
 /// `inventory` as a window shows it that has `turned` this and that.
 pub(crate) fn rules(inventory: &ToolInventory, turned: Turned<'_>, words: I18nCatalog) -> ToolRules {
     let page = Page { inventory, turned, words, needle: turned.query.trim().to_lowercase() };
-    let groups: Vec<_> = CLASSES.into_iter().filter_map(|class| page.group(class)).collect();
+    let groups: Vec<_> = ToolClass::ALL.into_iter().filter_map(|class| page.group(class)).collect();
     let held = match (&inventory.user, &inventory.managed) {
         (ToolRulesFile::Quarantined { .. }, _) => {
             let failed = turned.is_not_reset.then_some(Message::SettingsToolsNotSaved);

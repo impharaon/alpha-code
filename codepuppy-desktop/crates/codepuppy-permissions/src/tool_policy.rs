@@ -10,7 +10,9 @@ use std::collections::HashSet;
 
 use codepuppy_contracts::entities::ToolOrigin;
 use codepuppy_contracts::primitives::Sha256Digest;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 const VERSION: u32 = 1;
 
@@ -83,6 +85,20 @@ pub enum ToolClass {
     Plugin,
 }
 
+impl ToolClass {
+    /// In the order the settings show them.
+    pub const ALL: [Self; 5] =
+        [Self::Builtin, Self::CodepuppyBundled, Self::CodepuppyCloud, Self::ThirdPartyMcp, Self::Plugin];
+
+    /// What the tools of it go by before the user chose anything (`classDefaultState`).
+    pub const fn default_state(self) -> ToolPolicyState {
+        match self {
+            Self::Builtin => ToolPolicyState::Enabled,
+            Self::CodepuppyCloud | Self::CodepuppyBundled | Self::ThirdPartyMcp | Self::Plugin => ToolPolicyState::Ask,
+        }
+    }
+}
+
 /// Which tools a record is about (`ToolPolicySelector`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "level", rename_all = "kebab-case")]
@@ -90,6 +106,43 @@ pub enum ToolPolicySelector {
     Class { class: ToolClass },
     Service { source: ToolOrigin, origin: String },
     Tool { canonical: String },
+}
+
+impl ToolPolicySelector {
+    /// What the rule about these tools is called wherever one is named. Two rules have two ids.
+    pub fn rule_id(&self) -> String {
+        match self {
+            Self::Class { class } => format!("class:{}", word(class)),
+            Self::Service { source, origin } => format!("service:{}:{origin}", word(source)),
+            Self::Tool { canonical } => format!("tool:{canonical}"),
+        }
+    }
+
+    /// What the rule called `id` is about.
+    pub fn of_rule(id: &str) -> Option<Self> {
+        let (level, of) = id.split_once(':')?;
+        Some(match level {
+            "class" => Self::Class { class: meant(of)? },
+            "service" => {
+                let (source, origin) = of.split_once(':')?;
+                Self::Service { source: meant(source)?, origin: origin.to_owned() }
+            }
+            "tool" => Self::Tool { canonical: of.to_owned() },
+            _ => return None,
+        })
+    }
+}
+
+/// The word a document has for `of`.
+fn word(of: &impl Serialize) -> String {
+    match serde_json::to_value(of) {
+        Ok(Value::String(word)) => word,
+        _ => String::new(),
+    }
+}
+
+fn meant<T: DeserializeOwned>(word: &str) -> Option<T> {
+    serde_json::from_value(Value::String(word.to_owned())).ok()
 }
 
 /// What the user chose for them (`ToolPolicyState`).
@@ -160,6 +213,17 @@ impl ToolPolicyRecord {
     pub const fn state(&self) -> ToolPolicyState {
         self.state
     }
+
+    /// Whether what it let through has changed since: `digest` is what that is now.
+    pub fn is_outdated(&self, digest: Option<&str>) -> bool {
+        let is_bound = self.state == ToolPolicyState::Enabled && self.binding_digest.is_some();
+        is_bound && self.binding_digest.as_deref() != digest
+    }
+
+    /// What the tools it is about go by that are `digest` now. What has changed is asked about.
+    pub fn state_for(&self, digest: Option<&str>) -> ToolPolicyState {
+        if self.is_outdated(digest) { ToolPolicyState::Ask } else { self.state }
+    }
 }
 
 fn is_digest(text: &str) -> bool {
@@ -209,7 +273,7 @@ pub fn tool_policy_document(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
 

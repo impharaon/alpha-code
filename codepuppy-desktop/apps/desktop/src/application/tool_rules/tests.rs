@@ -51,7 +51,7 @@ fn all_tools_of_a_service_or_a_kind_are_let_through_only_after_a_question() {
     for (rule, digest) in [(NOTES, digest()), ("class:third-party-mcp", None)] {
         let mut part = window(inventory(|_| {}));
         assert_eq!(sent(part.choose(rule, digest.clone(), state(Enabled))), None);
-        assert_eq!(part.asked.as_ref().map(|record| binding::rule_id(record.selector())).as_deref(), Some(rule));
+        assert_eq!(part.asked.as_ref().map(|record| record.selector().rule_id()).as_deref(), Some(rule));
         assert_eq!(sent(part.choose(rule, digest, state(Disabled))), Some(Some(ToolPolicyState::Disabled)));
     }
 }
@@ -64,7 +64,7 @@ fn a_window_takes_nothing_of_other_rules_for_its_own() {
     part.saving.insert(SHELL.to_owned());
     part.failed.insert(
         NOTES.to_owned(),
-        (RuleChange::TakeBack(binding::selector_of(NOTES).unwrap()), ToolRulesError::NoAnswer),
+        (RuleChange::TakeBack(ToolPolicySelector::of_rule(NOTES).unwrap()), ToolRulesError::NoAnswer),
     );
     part.turn_to(of("one", false));
     assert!(part.inventory().is_some() && !part.failed.is_empty(), "they are only read once more");

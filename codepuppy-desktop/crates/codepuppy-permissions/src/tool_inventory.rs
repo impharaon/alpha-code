@@ -1,8 +1,11 @@
 //! Every tool an engine has registered, with the rule it goes by now, as the engine's extension tells it
 //! (`packages/schema/src/codepuppy-tool-inventory.ts`, answered by `packages/ext/src/policy/rpc.ts`).
 //!
-//! The extension judges; this is only what it said. An answer with something in it that is not known here is
-//! no answer: a page that left out why a tool is off would show it as one that can be switched on.
+//! The extension judges each tool. What it does not say is what counts for a whole service or kind, and what a tool
+//! would go by without a choice of its own: [`ToolInventory::state_of`] and [`ToolInventory::state_without`] do, by the
+//! same order as `resolveToolPolicy`, and `testdata/tool-policy.json` holds both to it. An answer with something in it
+//! that is not known here is no answer: a page that left out why a tool is off would show it as one that can be
+//! switched on.
 
 use codepuppy_contracts::entities::{ToolAuthority, ToolOrigin};
 use serde::Deserialize;
@@ -149,10 +152,55 @@ impl InventoryService {
         ToolPolicySelector::Service { source: self.source, origin: self.origin.clone() }
     }
 
-    /// Whether the user let all of it through and it has changed since.
+    /// Whether the user let all of it through and it has changed since. Tools with a choice of their own do not say so.
     pub fn has_changed(&self) -> bool {
         let changed = ToolRuleReason::BindingChanged { level: BoundLevel::Service };
         self.tools.iter().any(|tool| tool.effective.reason == changed)
+            || self.record.as_ref().is_some_and(|record| record.is_outdated(self.binding_digest.as_deref()))
+    }
+}
+
+/// What a rule of the user is about, as an engine has it now.
+#[derive(Clone, Copy, Debug)]
+pub enum RuleOf<'a> {
+    Class(ToolClass),
+    Service(&'a InventoryService),
+    /// A tool and the service it belongs to.
+    Tool(&'a InventoryService, &'a InventoryTool),
+}
+
+impl<'a> RuleOf<'a> {
+    pub fn selector(self) -> ToolPolicySelector {
+        match self {
+            Self::Class(class) => ToolPolicySelector::Class { class },
+            Self::Service(service) => service.selector(),
+            Self::Tool(_, tool) => ToolPolicySelector::Tool { canonical: tool.canonical.clone() },
+        }
+    }
+
+    /// What it is now, which a rule that lets it through names. A kind is nobody's.
+    pub fn digest(self) -> Option<&'a str> {
+        match self {
+            Self::Class(_) => None,
+            Self::Service(service) => service.binding_digest.as_deref(),
+            Self::Tool(_, tool) => tool.binding_digest.as_deref(),
+        }
+    }
+
+    const fn class(self) -> ToolClass {
+        match self {
+            Self::Class(class) => class,
+            Self::Service(service) | Self::Tool(service, _) => service.class,
+        }
+    }
+
+    /// The rule that counts where there is none about it.
+    const fn above(self) -> Option<Self> {
+        match self {
+            Self::Class(_) => None,
+            Self::Service(service) => Some(Self::Class(service.class)),
+            Self::Tool(service, _) => Some(Self::Service(service)),
+        }
     }
 }
 
@@ -182,6 +230,9 @@ pub struct ToolInventory {
     pub services: Vec<InventoryService>,
     #[serde(rename = "invalid")]
     pub unknown: UnknownTools,
+    /// The rules that count where the project these are of has none.
+    #[serde(skip)]
+    everywhere: Option<Box<Self>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -197,6 +248,41 @@ impl TryFrom<u32> for InventoryVersion {
 }
 
 impl ToolInventory {
+    /// These rules of a project, and `everywhere` where it has none.
+    #[must_use]
+    pub fn before(self, everywhere: Self) -> Self {
+        Self { everywhere: Some(Box::new(everywhere)), ..self }
+    }
+
+    /// What counts for `of`: for a service or a kind, what its tools go by that have no choice of their own.
+    pub fn state_of(&self, of: RuleOf<'_>) -> ToolPolicyState {
+        match of {
+            RuleOf::Tool(_, tool) => tool.effective.state,
+            RuleOf::Class(_) | RuleOf::Service(_) => self.state_from(Some(of), of),
+        }
+    }
+
+    /// What would count for `of` without the choice these rules have for it.
+    pub fn state_without(&self, of: RuleOf<'_>) -> ToolPolicyState {
+        self.state_from(of.above(), of)
+    }
+
+    /// What `of` goes by, where these rules are asked from `first` on, and what counts in every place from `of` on.
+    fn state_from(&self, first: Option<RuleOf<'_>>, of: RuleOf<'_>) -> ToolPolicyState {
+        let own = self.decided(first);
+        let everywhere = || self.everywhere.as_deref().and_then(|everywhere| everywhere.decided(Some(of)));
+        own.or_else(everywhere).unwrap_or(of.class().default_state())
+    }
+
+    /// What these rules say from `first` on: the nearest one counts. None can be trusted in a damaged document.
+    fn decided(&self, first: Option<RuleOf<'_>>) -> Option<ToolPolicyState> {
+        if matches!(self.user, ToolRulesFile::Quarantined { .. }) {
+            return Some(ToolPolicyState::Disabled);
+        }
+        std::iter::successors(first, |of| of.above())
+            .find_map(|of| Some(self.record_of(&of.selector())?.state_for(of.digest())))
+    }
+
     /// The user's choice for all of `class`.
     pub fn class_record(&self, class: ToolClass) -> Option<&ToolPolicyRecord> {
         let of_it = |record: &&ToolPolicyRecord| *record.selector() == ToolPolicySelector::Class { class };
@@ -234,6 +320,85 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// The rules and the cases `packages/ext/src/policy/tool-policy-wire.test.ts` is held to as well.
+    fn sample() -> Value {
+        serde_json::from_str(include_str!("../testdata/tool-policy.json")).unwrap()
+    }
+
+    /// What the extension says of `tool` where `rules` are what the user chose.
+    fn with_rules(tool: &Value, rules: &Value) -> ToolInventory {
+        let at = |level: &str| {
+            let records = rules.as_array().into_iter().flatten();
+            records.filter(|record| record["selector"]["level"] == level).cloned().collect::<Vec<_>>()
+        };
+        let one = |level: &str, is_it: &dyn Fn(&Value) -> bool| {
+            at(level).into_iter().find(|record| is_it(&record["selector"]))
+        };
+        let mut of_it = json!({
+            "canonical": tool["canonical"], "identity": tool["identity"], "technicalId": "x", "newlyDiscovered": false,
+            "authority": tool["authority"], "bindingDigest": tool["bindingDigest"],
+            "effective": { "state": "ask", "reason": { "kind": "default", "class": tool["class"] } },
+        });
+        of_it["record"] = json!(one("tool", &|selector| selector["canonical"] == tool["canonical"]));
+        let identity = &tool["identity"];
+        let is_service =
+            |selector: &Value| selector["source"] == identity["source"] && selector["origin"] == identity["origin"];
+        let user = if rules == "damaged" {
+            json!({ "status": "quarantined", "reason": "r" })
+        } else {
+            json!({ "status": "ok" })
+        };
+        serde_json::from_value(json!({
+            "version": 1, "partition": { "account": "a", "workspace": "w" }, "user": user,
+            "managed": { "status": "ok" }, "classRecords": at("class"), "invalid": { "count": 0, "entries": [] },
+            "services": [{
+                "source": identity["source"], "origin": identity["origin"], "class": tool["class"],
+                "authority": tool["authority"], "bindingDigest": tool["bindingDigest"],
+                "record": one("service", &is_service), "tools": [of_it],
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// The page says what the engine goes by. Whatever is chosen above a tool shows on the rows above it.
+    #[test]
+    fn what_tools_go_by_is_what_the_extension_makes_of_the_same_rules() {
+        let sample = sample();
+        let mut classes = Vec::new();
+        for case in sample["cases"].as_array().unwrap() {
+            let (name, tool) = (&case["case"], &sample["tools"][case["tool"].as_str().unwrap()]);
+            let rules = with_rules(tool, &case["project"]).before(with_rules(tool, &case["everywhere"]));
+            let service = &rules.services[0];
+            let of = RuleOf::Tool(service, &service.tools[0]);
+            let state: ToolPolicyState = serde_json::from_value(case["state"].clone()).unwrap();
+            assert_eq!(rules.state_from(Some(of), of), state, "{name}");
+            let has_choice = |rules: &ToolInventory| rules.record_of(&of.selector()).is_some();
+            if !has_choice(&rules) {
+                assert_eq!(rules.state_without(of), state, "{name}, which has no choice of its own");
+            }
+            if !has_choice(&rules) && !rules.everywhere.as_deref().is_some_and(has_choice) {
+                assert_eq!(rules.state_of(RuleOf::Service(service)), state, "{name}, as its service says");
+            }
+            classes.push(service.class);
+        }
+        assert!(ToolClass::ALL.iter().all(|class| classes.contains(class)), "each kind has its default");
+    }
+
+    #[test]
+    fn a_rule_has_one_name_that_says_what_it_is_about() {
+        let sample = sample();
+        let mut ids = std::collections::BTreeSet::new();
+        for rule in sample["rules"].as_array().unwrap() {
+            let selector: ToolPolicySelector = serde_json::from_value(rule["selector"].clone()).unwrap();
+            assert_eq!(selector.rule_id(), rule["id"]);
+            assert_eq!(ToolPolicySelector::of_rule(&selector.rule_id()), Some(selector));
+            assert!(ids.insert(rule["id"].to_string()));
+        }
+        for unknown in ["", "class:", "class:later", "service:mcp", "service:later:notes", "other:notes"] {
+            assert_eq!(ToolPolicySelector::of_rule(unknown), None, "{unknown}");
+        }
+    }
 
     /// An answer as `buildInventory` of `packages/ext/src/policy/rpc.ts` puts it together.
     fn answer(change: impl FnOnce(&mut Value)) -> Result<ToolInventory, serde_json::Error> {

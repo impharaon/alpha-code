@@ -23,6 +23,7 @@ mod wave2;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use asking::*;
 use candidate::*;
@@ -164,6 +165,36 @@ fn the_engine_goes_by_the_rule_of_a_tool_at_once_and_after_a_restart() {
     });
     assert_eq!(chosen(&machine), []);
     assert!(!run.writes("five.txt").0 && run.is_there("five.txt"));
+    run.quits();
+}
+
+/// A project without a rule of its own goes by those of every place. Its page says what the engine does there, and
+/// not what holds where nobody has chosen anything.
+#[test]
+fn a_project_says_and_does_what_every_place_has_chosen_until_it_has_a_rule_of_its_own() {
+    const OWN: &str = "class:builtin";
+    let machine = machine("tool-rules-everywhere");
+    for step in [&["init", "--quiet"][..], &["commit", "--quiet", "--allow-empty", "-m", "first"]] {
+        let user = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+        let mut git = Command::new("git");
+        assert!(git.current_dir(machine.world.directory().as_str()).args(user).args(step).status().unwrap().success());
+    }
+    let mut run = Run::start(&machine);
+    let turns_to = |rt: &mut Runtime<WindowShell>, at: usize| press(rt, &list_item_key("settings/tool-scope", at));
+    assert_eq!(shown(&run.tools, OWN), is(Message::SettingsToolsStateEnabled));
+    turns_to(&mut run.tools, 0);
+    until_within(&mut run.tools, ENGINE_PATIENCE, "the rules of every place", |rt| row(rt, OWN).is_some());
+    run.chooses(OWN, "Disable", Message::SettingsToolsStateDisabled);
+
+    turns_to(&mut run.tools, 1);
+    until_within(&mut run.tools, ENGINE_PATIENCE, "the rules of the project", |rt| {
+        row(rt, SHELL).is_some() && shown(rt, SHELL) == is(Message::SettingsToolsStateDisabled)
+    });
+    assert_eq!(shown(&run.tools, OWN), is(Message::SettingsToolsStateDisabled), "the kind says what its tools go by");
+    assert!(!run.writes("one.txt").0 && !run.is_there("one.txt"), "nothing runs there");
+
+    run.chooses(OWN, "Ask", Message::SettingsToolsStateAsk);
+    assert!(run.writes("two.txt").0 && run.is_there("two.txt"), "the project has a rule of its own now");
     run.quits();
 }
 

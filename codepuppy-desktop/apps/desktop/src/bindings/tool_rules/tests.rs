@@ -101,19 +101,6 @@ fn row<'a>(page: &'a ToolRules, rule: &str) -> &'a RuleRow {
 }
 
 #[test]
-fn what_a_row_is_about_is_read_back_from_its_name() {
-    let service = |origin: &str| ToolPolicySelector::Service { source: ToolOrigin::Mcp, origin: origin.to_owned() };
-    let classes = CLASSES.map(|class| ToolPolicySelector::Class { class });
-    let tool = ToolPolicySelector::Tool { canonical: "mcp:a%3Ab:read:all".to_owned() };
-    for selector in classes.into_iter().chain([service("notes"), service("http://a.test:80"), tool]) {
-        assert_eq!(selector_of(&rule_id(&selector)), Some(selector));
-    }
-    for unknown in ["", "class:", "class:later", "service:mcp", "service:later:notes", "other:notes"] {
-        assert_eq!(selector_of(unknown), None, "{unknown}");
-    }
-}
-
-#[test]
 fn every_tool_stands_under_its_kind_with_what_counts_for_it() {
     let page = Made::default().page(&inventory(|_| {}));
     let names: Vec<_> = rows(&page).iter().map(|row| row.rule.as_str()).collect();
@@ -175,6 +162,34 @@ fn a_row_says_what_it_would_go_by_without_a_choice_of_its_own() {
     );
     assert_eq!(of("service:mcp:notes"), chosen(on, "跟随整类（当前：已停用）"));
     assert_eq!(of("tool:mcp:notes:write"), inherited(ask, "跟随 notes（当前：启用）"));
+}
+
+/// A project has rules of its own beside those of every place, and a service may have changed since it was let
+/// through: the page says what the engine goes by then.
+#[test]
+fn a_row_says_what_counts_where_every_place_decides_and_where_a_service_has_changed() {
+    let service = |of: &str| json!({ "selector": { "level": "service", "source": "mcp", "origin": "notes" }, "state": "enabled", "bindingDigest": digest(of) });
+    let everywhere = inventory(|answer| {
+        answer["partition"]["workspace"] = json!("user-global");
+        answer["classRecords"] = json!([{ "selector": { "level": "class", "class": "builtin" }, "state": "disabled" }]);
+        answer["services"][2]["record"] = service("cd");
+    });
+    let of = |inventory: &ToolInventory, rule: &str| {
+        let page = Made::default().page(inventory);
+        let row = row(&page, rule);
+        let ChoiceLabel::Text(inherited) = &row.inherited else { panic!("{row:?}") };
+        (row.shown, inherited.clone())
+    };
+    let project = inventory(|_| {}).before(everywhere);
+    let (on, ask, off) = (ToolState::Enabled, ToolState::Ask, ToolState::Disabled);
+    assert_eq!(of(&project, "class:builtin"), (off, "默认（当前：已停用）".to_owned()));
+    assert_eq!(of(&project, "service:mcp:notes"), (on, "跟随整类（当前：启用）".to_owned()));
+    assert_eq!(of(&project, "service:mcp:files"), (ask, "跟随整类（当前：询问）".to_owned()));
+
+    let changed = inventory(|answer| answer["services"][2]["record"] = service("ef"));
+    assert_eq!(of(&changed, "service:mcp:notes").0, ask, "it is asked about until it is let through again");
+    assert_eq!(of(&changed, "tool:mcp:notes:read").1, "跟随 notes（当前：询问）");
+    assert!(row(&Made::default().page(&changed), "service:mcp:notes").is_changed);
 }
 
 #[test]

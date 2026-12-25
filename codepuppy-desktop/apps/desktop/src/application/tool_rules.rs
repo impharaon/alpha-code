@@ -78,8 +78,8 @@ enum RuleChange {
 impl RuleChange {
     fn id(&self) -> String {
         match self {
-            Self::Set(record) => binding::rule_id(record.selector()),
-            Self::TakeBack(selector) => binding::rule_id(selector),
+            Self::Set(record) => record.selector().rule_id(),
+            Self::TakeBack(selector) => selector.rule_id(),
         }
     }
 }
@@ -176,7 +176,7 @@ impl HostCore {
             None => ToolList::Loading,
             Some(Err(why)) => ToolList::Unread(binding::unread(*why)),
             Some(Ok(inventory)) => {
-                let asked = part.asked.as_ref().map(|record| binding::rule_id(record.selector()));
+                let asked = part.asked.as_ref().map(|record| record.selector().rule_id());
                 let turned = Turned {
                     query: &part.query,
                     folds: &part.folds,
@@ -236,7 +236,14 @@ impl HostCore {
         let read_for = of.clone();
         let read = move || -> Settle<ToolRulesScope> {
             let whose = rules_of(read_for.is_everywhere);
-            let found = ask(engine.as_ref(), |engine| engine.tool_inventory(directory.as_ref(), whose));
+            let found = ask(engine.as_ref(), |engine| {
+                let found = engine.tool_inventory(directory.as_ref(), whose)?;
+                if read_for.is_everywhere || !found.is_of_a_project() {
+                    return Ok(found);
+                }
+                // What a project leaves open is decided by the rules of every place.
+                Ok(found.before(engine.tool_inventory(directory.as_ref(), rules_of(true))?))
+            });
             Box::new(move |own, standing, _| {
                 if standing.is_current()
                     && let Some(part) = own.window(window)
@@ -308,7 +315,7 @@ impl HostCore {
             ToolsAction::Confirm(is_agreed) => part.asked.take().filter(|_| is_agreed).map(RuleChange::Set),
             ToolsAction::LetThroughAgain { rule, digest } => {
                 part.asked = None;
-                let selector = binding::selector_of(&rule);
+                let selector = ToolPolicySelector::of_rule(&rule);
                 let again = |selector| ToolPolicyRecord::new(selector, ToolPolicyState::Enabled, digest).ok();
                 selector.and_then(again).map(RuleChange::Set)
             }
@@ -419,7 +426,7 @@ impl ToolRulesWindow {
     /// What the user chose in the row about `rule`, which showed the tools as `digest` says. All of a kind or of
     /// a service is let through only after the user was asked.
     fn choose(&mut self, rule: &str, digest: Option<String>, choice: ToolChoice) -> Option<RuleChange> {
-        let selector = binding::selector_of(rule)?;
+        let selector = ToolPolicySelector::of_rule(rule)?;
         let record = self.inventory()?.record_of(&selector);
         let ToolChoice::State(state) = choice else {
             return record.map(|_| RuleChange::TakeBack(selector));

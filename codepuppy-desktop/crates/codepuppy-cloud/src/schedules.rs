@@ -10,7 +10,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::DomainError;
-use crate::artifact::ArtifactRef;
 use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
 use crate::tools::{CloudRequestPlanner, CloudRoute, IdempotencyKey, RequestSpec};
 
@@ -54,14 +53,6 @@ pub struct FiredJob {
     pub schedule: CloudScheduleId,
     pub job: CloudJobId,
     pub at: UtcTimestamp,
-}
-
-/// A file a job made.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JobFile {
-    /// What the cloud calls it; nothing that may be used as a path.
-    pub name: String,
-    pub artifact: ArtifactRef,
 }
 
 /// `CloudScheduleView`, as far as this build uses it.
@@ -307,22 +298,5 @@ impl CloudJobService {
             })
         };
         read::<FiredWire>(&body)?.jobs.into_iter().map(fired).collect()
-    }
-
-    /// The files `job` made. One whose description says nothing its bytes could be checked by is left out.
-    pub fn job_files(
-        &self,
-        job: &CloudJobId,
-        planner: &CloudRequestPlanner<'_>,
-        ctx: &CloudContext<'_>,
-    ) -> Result<Vec<JobFile>, DomainError> {
-        let body = self.ask_free(CloudRoute::JobFiles, About { job: Some(job), ..About::default() }, planner, ctx)?;
-        let listed: Value = read(&body)?;
-        let files = listed.get("artifacts").and_then(Value::as_array).ok_or(DomainError::ContractIncompatible)?;
-        let file = |file: &Value| {
-            let name = file.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
-            Some(JobFile { name, artifact: ArtifactRef::decode(file)? })
-        };
-        Ok(files.iter().filter_map(file).collect())
     }
 }

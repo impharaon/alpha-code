@@ -580,7 +580,7 @@ fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
     jobs.turn_schedule(&id, false, &planner, &ctx).unwrap();
     assert_eq!(jobs.schedules(&planner, &ctx).unwrap().len(), 1);
     let fired = jobs.fired_jobs(UtcTimestamp::from_epoch_millis(5), &planner, &ctx).unwrap();
-    assert!(jobs.job_files(&fired[0].job, &planner, &ctx).unwrap().is_empty());
+    assert!(jobs.made(&fired[0].job, &planner, &ctx).unwrap().is_empty());
     jobs.end_schedule(&id, &planner, &ctx).unwrap();
 
     let received: Vec<_> = std::iter::repeat_with(|| server.next_request()).take(7).collect();

@@ -9,11 +9,14 @@ use std::time::Duration;
 use codepuppy_automation::{
     AutomationTask, CloudJobState, CloudPlace, CloudRun, GONE, ScheduleSpec, TaskEdit, TaskOptions, cloud_cron,
 };
-use codepuppy_cloud::schedules::{FiredJob, JobFile, KeptSchedule, ScheduleForm};
+use codepuppy_cloud::delivery::MadeFile;
+use codepuppy_cloud::schedules::{FiredJob, KeptSchedule, ScheduleForm};
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
+use codepuppy_platform::network::cloud::runs::{NewFile, RunFolder};
 
 use super::*;
 
@@ -151,38 +154,34 @@ fn look(
 /// Saves the files `run` made in its project. Without an answer the run has not ended for this computer, so it
 /// is asked about again.
 fn save_files(desk: &CloudDesk, run: CloudRun) -> CloudRun {
-    let listed = match desk.run(|jobs, plan, ctx| jobs.job_files(&run.job, plan, ctx)) {
+    let listed = match desk.run(|jobs, plan, ctx| jobs.made(&run.job, plan, ctx)) {
         Ok(listed) => listed,
         Err(CloudError::Refused(_)) => Vec::new(),
         Err(_) => return CloudRun { state: CloudJobState::Running, ..run },
     };
-    let folder = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
+    let project = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
+    let now = format_iso_utc(desk.clock.now_utc());
+    let mut folder = project.and_then(|project| RunFolder::open(project, run.job.as_str(), now).ok());
     let (mut files, mut missing) = (Vec::new(), 0);
-    for (index, JobFile { name, artifact }) in listed.iter().enumerate() {
-        let named = file_name(name).unwrap_or_else(|| artifact.id().to_owned());
-        let below = |name: &str| format!(".codepuppy/runs/{}/artifacts/{name}", run.job.as_str());
-        // Two files of one name are two files.
-        let path = Some(below(&named)).filter(|path| !files.contains(path));
-        let path = path.unwrap_or_else(|| below(&format!("{}-{named}", index + 1)));
-        let output = folder.as_ref().and_then(|folder| folder.output(&path).ok());
-        let Some(output) = output else {
+    for MadeFile { name, descriptor, artifact } in &listed {
+        let (Some(folder), Some(artifact)) = (&mut folder, artifact) else {
             missing += 1;
             continue;
         };
+        if let Some(path) = folder.saved(artifact.id()) {
+            files.push(path);
+            continue;
+        }
         match desk.file(artifact) {
-            Ok(bytes) if output.write(&bytes).is_ok() => files.push(path),
+            Ok(bytes) => match folder.save(NewFile { name, id: artifact.id(), descriptor, bytes: &bytes }) {
+                Ok(path) => files.push(path),
+                Err(_) => missing += 1,
+            },
             Err(CloudError::Unreachable) => return CloudRun { state: CloudJobState::Running, ..run },
-            _ => missing += 1,
+            Err(_) => missing += 1,
         }
     }
     CloudRun { state: CloudJobState::Completed, files, missing, ..run }
-}
-
-/// The last part of what the cloud calls a file; `None` when that is no name of a file here.
-fn file_name(name: &str) -> Option<String> {
-    let last = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
-    let is_name = !last.is_empty() && !last.starts_with('.') && last.len() <= 200;
-    (is_name && !last.chars().any(|character| character.is_control() || character == ':')).then(|| last.to_owned())
 }
 
 type AskCloud<T> = Box<dyn FnOnce(&CloudDesk) -> Said<T> + Send>;

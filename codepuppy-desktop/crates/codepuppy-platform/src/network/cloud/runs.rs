@@ -177,29 +177,37 @@ impl RunFolder {
         self.project.output(&format!("{}/{name}", self.below))?.write(&bytes)
     }
 
-    /// Whether the file `id` is saved and still is what was saved.
-    pub fn has(&self, id: &str) -> bool {
-        let Some(entry) = self.record.artifacts.iter().find(|entry| entry.id() == Some(id)) else { return false };
-        let output = self.project.output(&format!("{}/{}", self.below, entry.local.saved_path));
-        let bytes = output.ok().and_then(|output| fs::read(output.path()).ok());
-        let digest = entry.local.verified_sha256.as_deref();
-        bytes.is_some_and(|bytes| digest == Some(Sha256Digest::hash_bytes(&bytes).to_hex().as_str()))
+    /// Where in the project the file `id` is saved, as long as it still is what was saved.
+    pub fn saved(&self, id: &str) -> Option<String> {
+        let entry = self.record.artifacts.iter().find(|entry| entry.id() == Some(id))?;
+        let path = format!("{}/{}", self.below, entry.local.saved_path);
+        let bytes = fs::read(self.project.output(&path).ok()?.path()).ok()?;
+        let digest = Sha256Digest::hash_bytes(&bytes).to_hex();
+        (entry.local.verified_sha256.as_deref() == Some(digest.as_str())).then_some(path)
+    }
+
+    /// A path that nothing has yet: with the name of `file`, or its id before that, or a number besides.
+    fn free_path(&self, file: &NewFile<'_>) -> Result<String, OutputRefusal> {
+        let named = file_name(file.name).unwrap_or_else(|| format!("artifact-{}", file.id));
+        let taken: BTreeSet<String> = self.record.artifacts.iter().map(|own| folded(&own.local.saved_path)).collect();
+        let mut attempt = 1;
+        let mut path = format!("{FILES}/{named}");
+        while taken.contains(&folded(&path)) || self.project.output(&format!("{}/{path}", self.below))?.path().exists()
+        {
+            let number = if attempt == 1 { String::new() } else { format!("{attempt}-") };
+            path = format!("{FILES}/{}-{number}{named}", file.id);
+            attempt += 1;
+        }
+        Ok(path)
     }
 
     /// Saves `file`, whose bytes were checked before, and puts it on record. Returns its path in the project.
     /// Two files of one name are two files; the same one again takes its own place.
     pub fn save(&mut self, file: NewFile<'_>) -> Result<String, OutputRefusal> {
         let known = self.record.artifacts.iter().position(|entry| entry.id() == Some(file.id));
-        let taken: BTreeSet<String> = self.record.artifacts.iter().map(|own| folded(&own.local.saved_path)).collect();
         let saved_path = match known {
             Some(known) => self.record.artifacts[known].local.saved_path.clone(),
-            None => {
-                let named = file_name(file.name).unwrap_or_else(|| format!("artifact-{}", file.id));
-                let path = format!("{FILES}/{named}");
-                let is_free = !taken.contains(&folded(&path))
-                    && !self.project.output(&format!("{}/{path}", self.below))?.path().exists();
-                if is_free { path } else { format!("{FILES}/{}-{named}", file.id) }
-            }
+            None => self.free_path(&file)?,
         };
         let path = format!("{}/{saved_path}", self.below);
         self.project.output(&path)?.write(file.bytes)?;
@@ -425,7 +433,7 @@ mod tests {
             save(&mut folder, "art_a", "report.md", b"again", true),
             ".codepuppy/runs/job_1/artifacts/report.md"
         );
-        assert!(folder.has("art_a") && !folder.has("art_c"));
+        assert!(folder.saved("art_a").is_some() && folder.saved("art_c").is_none());
         assert_eq!(fs::read(place.path(".codepuppy/.gitignore")).unwrap(), b"*\n");
 
         let record: Value =
@@ -438,6 +446,31 @@ mod tests {
             (&json!("artifacts/report.md"), &json!(5), &json!("verified"), &json!([]))
         );
         assert_eq!(record["artifacts"][1]["local"]["state"], json!("unverified"));
+    }
+
+    /// The name that is made for a file can be taken as well, by a file of the run or by one of the user.
+    #[test]
+    fn a_name_that_is_taken_is_never_given_twice() {
+        let place = Place::new("names");
+        let mut folder = place.run("job_1", EARLY);
+        let mine = place.path(".codepuppy/runs/job_1/artifacts/notes.md");
+        fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        fs::write(&mine, b"mine").unwrap();
+        let files: [(&str, &str, &[u8]); 6] = [
+            ("art_1", "art_3-report.md", b"one"),
+            ("art_2", "report.md", b"two"),
+            ("art_3", "out/REPORT.md", b"three"),
+            ("art_4", "art_3-2-report.md", b"four"),
+            ("art_5", "Notes.md", b"five"),
+            ("art_6", "notes.md", b"six"),
+        ];
+        let paths = files.map(|(id, name, bytes)| save(&mut folder, id, name, bytes, true));
+        let read = paths.each_ref().map(|path| fs::read(place.path(path)).unwrap());
+        assert_eq!(read, files.map(|(.., bytes)| bytes.to_vec()), "{paths:?}");
+        assert_eq!(files.map(|(id, ..)| folder.saved(id).unwrap()), paths);
+        assert_eq!(fs::read(&mine).unwrap(), b"mine");
+        // Each keeps the name it has.
+        assert_eq!(save(&mut folder, "art_3", "out/REPORT.md", b"again", true), paths[2]);
     }
 
     #[test]

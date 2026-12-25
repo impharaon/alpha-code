@@ -338,7 +338,7 @@ fn what_the_cloud_ran_is_on_the_page_once_with_its_files_in_the_project() {
     let below = folder.join(".codepuppy/runs/job_1/artifacts");
     let read = |name: &str| std::fs::read(below.join(name)).unwrap_or_default();
     assert_eq!(read("report.md"), REPORT, "{:?} {:?}", ran(), page(&rt));
-    assert_eq!((read("2-report.md"), read("outside.md")), (ANOTHER.to_vec(), ESCAPED.to_vec()));
+    assert_eq!((read("art_report_2-report.md"), read("outside.md")), (ANOTHER.to_vec(), ESCAPED.to_vec()));
     assert_eq!(std::fs::read_dir(&below).unwrap().count(), 3);
     let known = ran();
     assert_eq!((known.len(), known[0]["files"].as_array().unwrap().len()), (1, 3), "{known:?}");
@@ -648,4 +648,33 @@ fn a_schedule_nobody_heard_of_and_nobody_wants_any_more_ends() {
     assert_eq!((tasks(&host).len(), place(&world)), (1, None));
     pass(&world, &mut rt, 120_000);
     assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 1), "{:?}", changes(&world));
+}
+
+/// Every file has a name of its own, whatever the ones before it are called and on a disk that does not tell
+/// upper from lower case.
+#[test]
+fn files_of_one_name_never_take_each_others_place() {
+    let world = World::new("cloud-names");
+    let (_host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    let files: Vec<MadeFile> = vec![
+        ("art_1", "3-report.md", b"one"),
+        ("art_2", "report.md", b"two"),
+        ("art_3", "out/report.md", b"three"),
+        ("art_4", "REPORT.md", b"four"),
+        ("art_6", "art_5-report.md", b"six"),
+        ("art_5", "report.md", b"five"),
+    ];
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), files.clone());
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+    }
+    pass(&world, &mut rt, 120_000);
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    let saved = written(&world)["cloudRuns"][0]["files"].as_array().cloned().unwrap_or_default();
+    let read = |path: &Value| std::fs::read(folder.join(path.as_str().unwrap())).unwrap_or_default();
+    let read: Vec<_> = saved.iter().map(read).collect();
+    assert_eq!(read, files.iter().map(|(.., bytes)| bytes.to_vec()).collect::<Vec<_>>(), "{saved:?}");
 }

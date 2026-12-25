@@ -203,8 +203,9 @@ fn what_ran_since_is_listed_with_the_files_it_made() {
     let unchecked = json!({ "id": "art_x", "name": "x" });
     let files = json!({ "job_id": "job_1", "artifacts": [file("art_1", "report.md"), unchecked] });
     harness.transport.answer(body(&files));
-    let files = ask(&harness, |jobs, planner, ctx| jobs.job_files(&job("job_1"), planner, ctx)).unwrap();
-    assert_eq!(files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["report.md"]);
+    let files = ask(&harness, |jobs, planner, ctx| jobs.made(&job("job_1"), planner, ctx)).unwrap();
+    let files: Vec<_> = files.iter().map(|file| (file.name.as_str(), file.artifact.is_some())).collect();
+    assert_eq!(files, [("report.md", true), ("x", false)]);
     assert_eq!(harness.transport.sent(1).job(), Some(&job("job_1")));
 }
 

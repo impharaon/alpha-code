@@ -79,6 +79,7 @@ impl Tries {
 /// A file a job made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MadeFile {
+    /// What the cloud calls it; nothing that may be used as a path.
     pub name: String,
     /// How the cloud describes it; the record of the run keeps this.
     pub descriptor: Value,

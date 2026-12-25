@@ -3269,9 +3269,7 @@ mod tests {
         let state_dir = data.0.join("root/state").to_string_lossy().into_owned();
         run_tool("/bin/sh", &["-c", "mkdir -p \"$1\" && chmod 500 \"$1\"", "sh", &state_dir], &data.0);
         let model = platform_model("fable");
-        let blocking_before = host.runtime_diagnostics().frame().blocking_io();
         host.models_action(window, feature_models::FeatureAction::Select(model)).unwrap();
-        assert_eq!(host.runtime_diagnostics().frame().blocking_io(), blocking_before, "no lock or I/O on frame");
         settle(&host);
         let error = host.job_error(window);
         run_tool("/bin/chmod", &["700", &state_dir], &data.0);
@@ -3416,6 +3414,58 @@ mod tests {
         assert_eq!(after_clear.language, Some(InterfaceLanguage::English));
         assert!(!after_clear.sidebar.is_closed, "pre-clear sidebar wish must be dropped");
         assert_eq!(after_clear.last_version, None, "pre-clear version wish must be dropped");
+    }
+
+    #[test]
+    fn app_state_writes_run_and_lock_off_the_frame_thread() {
+        use std::thread::ThreadId;
+
+        struct RecordingHardening {
+            threads: Arc<std::sync::Mutex<Vec<ThreadId>>>,
+        }
+
+        impl codepuppy_storage::WriteHardening for RecordingHardening {
+            fn restrict_to_owner(&self, path: &Path) -> std::io::Result<()> {
+                codepuppy_platform::restrict_file_to_owner(path)
+            }
+
+            fn sync_directory(&self, directory: &Path) -> std::io::Result<()> {
+                self.threads.lock().unwrap().push(std::thread::current().id());
+                codepuppy_platform::sync_directory(directory)
+            }
+
+            fn exchange(&self, one: &Path, other: &Path) -> std::io::Result<()> {
+                self.threads.lock().unwrap().push(std::thread::current().id());
+                codepuppy_platform::exchange(one, other)
+            }
+        }
+
+        let data = Arc::new(Folder::new("off-frame-write", &[]));
+        let root = DataRoot::new(data.0.join("root")).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+        let mut composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        composition.app_state =
+            AppStateFileStore::new(&composition.layout, Arc::new(RecordingHardening { threads: Arc::clone(&threads) }));
+        let mut environment = HostEnvironment::system(|_| None);
+        environment.workspace_fs = Some(Arc::new(RealFs { _data: Arc::clone(&data) }));
+        let config = crate::bootstrap::launch_config(None).unwrap();
+        let host = composition.desktop_host(config, environment);
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+
+        let frame = std::thread::current().id();
+        host.models_action(window, feature_models::FeatureAction::Select(platform_model("fable"))).unwrap();
+        settle(&host);
+        host.settings_action(window, SettingsAction::SetLanguage(Locale::ZhCn)).unwrap();
+        settle(&host);
+
+        let recorded = threads.lock().unwrap().clone();
+        assert!(!recorded.is_empty(), "real app-state writes must run through the store");
+        assert!(
+            recorded.iter().all(|thread| *thread != frame),
+            "app-state write ran on the frame thread: {recorded:?}"
+        );
     }
 
     #[test]

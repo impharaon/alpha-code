@@ -1216,6 +1216,10 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::FullScreen => "settings/keybind-full-screen",
         Command::CheckForUpdates => "settings/keybind-check-for-updates",
         Command::ExportLogs => "settings/keybind-logs-export",
+        Command::BackUpChats => "settings/keybind-chats-backup",
+        Command::ExportChats => "settings/keybind-chats-export",
+        Command::OpenBackups => "settings/keybind-chats-backups",
+        Command::ClearData => "settings/keybind-data-clear",
     }
 }
 

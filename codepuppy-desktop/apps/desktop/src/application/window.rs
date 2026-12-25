@@ -77,6 +77,9 @@ impl HostCore {
     }
 }
 
+/// The section of the settings where the user clears what this computer keeps.
+const CLEARS_DATA: SettingsSectionTab = SettingsSectionTab::General;
+
 impl DesktopHost {
     /// Opens a window on `surface` in the host's locale and the look of the settings.
     pub fn open_window(&self, surface: Surface) -> WindowShell {
@@ -300,6 +303,13 @@ impl DesktopHost {
             CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
             CommandRoute::CheckForUpdates => return self.core.borrow_mut().ask_for_updates(window),
             CommandRoute::ExportLogs => return self.core.borrow_mut().export_logs(window),
+            CommandRoute::BackUpChats => return self.core.borrow_mut().back_up_chats(window),
+            CommandRoute::ExportChats => return self.core.borrow_mut().export_chats(window),
+            CommandRoute::OpenBackups => return self.core.borrow_mut().open_backups(window),
+            CommandRoute::ClearData => {
+                self.set_surface(window, Surface::Settings);
+                self.settings_action(window, SettingsAction::SelectSection(CLEARS_DATA))?;
+            }
         }
         Ok(())
     }

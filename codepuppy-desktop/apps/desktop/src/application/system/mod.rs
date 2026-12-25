@@ -12,13 +12,15 @@ use codepuppy_platform::system::files::SystemFilesPort;
 use super::pages::Place;
 use super::use_cases::WindowPart;
 use super::*;
-use crate::shell::Placed;
+use crate::shell::{Placed, SystemAsk};
 
 pub(crate) mod broken;
+pub mod chats;
 pub mod diagnosis;
 mod news;
 pub mod updates;
 
+use self::chats::Chats;
 use self::diagnosis::{Diagnosis, Logs};
 use self::news::News;
 use self::updates::Updates;
@@ -34,11 +36,13 @@ pub struct SystemPorts {
     /// Replaces the application by a newer release; `None` in a development build, which is not replaced.
     pub updates: Option<Arc<dyn AppUpdatePort>>,
     pub logs: Option<Logs>,
+    pub chats: Option<Chats>,
 }
 
 impl Default for SystemPorts {
     fn default() -> Self {
-        Self { version: env!("CARGO_PKG_VERSION").to_owned(), changelog: "", updates: None, logs: None }
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        Self { version, changelog: "", updates: None, logs: None, chats: None }
     }
 }
 
@@ -47,6 +51,9 @@ pub(super) struct SystemScope {
     updates: Updates,
     news: News,
     diagnosis: Diagnosis,
+    chats: Option<Chats>,
+    /// Opens and shows files.
+    files: Option<Arc<dyn SystemFilesPort>>,
 }
 
 impl SystemScope {
@@ -93,6 +100,10 @@ impl WindowPart for SystemWindow {
 pub(super) enum SystemEffect {
     /// The release that is ready is put in place as soon as the application has quit.
     Quit,
+    /// The window asks the user something with a dialog of the system.
+    Ask(WindowId, SystemAsk),
+    /// The window says that this went well.
+    Done(WindowId, Message),
 }
 
 impl SystemScope {
@@ -102,11 +113,13 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs } = ports;
+        let SystemPorts { version, changelog, updates, logs, chats } = ports;
         Self {
             updates: Updates::new(updates),
             news: News::new(version, changelog, app_state),
-            diagnosis: Diagnosis::new(logs, files),
+            diagnosis: Diagnosis::new(logs),
+            chats,
+            files,
         }
     }
 }
@@ -115,6 +128,8 @@ impl HostCore {
     pub(super) fn system_effect(&mut self, effect: SystemEffect) -> Result<(), HostError> {
         match effect {
             SystemEffect::Quit => self.quit(),
+            SystemEffect::Ask(window, ask) => self.windows.ask_system(window, ask),
+            SystemEffect::Done(window, what) => self.say_done(window, what),
         }
         Ok(())
     }
@@ -128,15 +143,21 @@ impl HostCore {
     ) -> Result<(), HostError> {
         match wanted {
             Placed::Logs => self.logs_placed(window, place),
+            Placed::Chats => self.chats_placed(window, place),
         }
     }
 
     /// Has the application quit, as its menu does.
     fn quit(&mut self) {
         if let Some(window) = self.windows.ids().last() {
-            self.windows.ask_system(*window, crate::shell::SystemAsk::Quit);
+            self.windows.ask_system(*window, SystemAsk::Quit);
         }
     }
+}
+
+/// The time `iso` says in the name of a file.
+fn stamp(iso: &str) -> String {
+    iso.split('.').next().unwrap_or(iso).replace(['-', ':'], "")
 }
 
 impl DesktopHost {

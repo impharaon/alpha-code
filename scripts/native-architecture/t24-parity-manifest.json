@@ -2406,25 +2406,27 @@
     {
       "id": "data.backup",
       "legacyIds": ["label:立即备份会话数据库", "label:导出会话数据库…", "label:打开备份文件夹"],
-      "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-storage",
+      "nativeCommands": ["BackUpChats", "ExportChats", "OpenBackups"],
+      "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-storage/src/packages_db.rs",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/chats.rs",
+        "codepuppy-desktop/crates/codepuppy-storage/src/chats.rs"
       ],
-      "requiredSymbols": ["back_up_ledger", "restore_from_backup"],
+      "requiredSymbols": ["BackUpChats", "back_up_chats", "ChatsDatabase"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::a_ledger_in_use_is_backed_up_whole_and_a_damaged_one_is_refused"
+        "codepuppy-desktop/tests/scenarios/kept_chats.rs::the_menu_copies_the_chats_into_the_folder_of_the_backups_and_opens_that",
+        "codepuppy-desktop/tests/scenarios/kept_chats.rs::an_export_goes_where_the_user_says_and_is_shown_there",
+        "codepuppy-desktop/tests/scenarios/kept_chats.rs::a_copy_that_is_not_whole_is_not_kept_and_said"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::a_ledger_in_use_is_backed_up_whole_and_a_damaged_one_is_refused",
-      "evidenceLevel": "③",
-      "status": "partial-with-gap",
-      "gap": "没有备份、导出会话数据库的菜单，也打不开备份文件夹。只有扩展账本能备份，而且只有用例调用。"
+      "provenBy": "codepuppy-desktop/tests/scenarios/kept_chats.rs::the_menu_copies_the_chats_into_the_folder_of_the_backups_and_opens_that",
+      "evidenceLevel": "④",
+      "status": "verified"
     },
     {
       "id": "data.clear",
       "legacyIds": ["label:清除数据…"],
-      "nativeCommands": [],
+      "nativeCommands": ["ClearData"],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/settings/src/full.rs",
@@ -2435,12 +2437,13 @@
         "codepuppy-desktop/tests/scenarios/shell.rs::a_clear_is_asked_about_before_anything_goes",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller",
-        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_data_clear_empties_the_data_root_and_nothing_outside_it"
+        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_data_clear_empties_the_data_root_and_nothing_outside_it",
+        "codepuppy-desktop/tests/scenarios/kept_chats.rs::the_menu_leads_to_where_data_is_cleared"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "入口从菜单移到设置页，问过才清除，清完应用不退出。清除凭证时，连接器的密钥和登录还在，正式版会一并删除。"
+      "gap": "菜单打开设置页的清除按钮，问过才清除，清完应用不退出。清除凭证时，连接器的密钥和登录还在，正式版会一并删除。"
     },
     {
       "id": "help.static",

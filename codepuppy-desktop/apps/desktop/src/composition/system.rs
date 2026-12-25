@@ -17,10 +17,12 @@ use codepuppy_platform::system::app_update::{
 use codepuppy_platform::system::log_files::{LogFiles, LogPort};
 use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, SystemLogArchive};
 use codepuppy_platform::{Ed25519Verifier, HttpUrl, ReleaseTrustRootV1, SystemClock, updates_dir, user_home};
+use codepuppy_storage::chats::ChatsDatabase;
 use codepuppy_storage::resolve_data_layout;
 
 use super::production::Watched;
 use crate::application::system::SystemPorts;
+use crate::application::system::chats::Chats;
 use crate::application::system::diagnosis::Logs;
 use crate::runtime::diagnostics::{APPLICATION_LOG, RuntimeDiagnostics};
 
@@ -40,9 +42,16 @@ impl SystemPorts {
         Self { updates, changelog, logs, ..Self::default() }
     }
 
-    /// The same with the logs of the engines that work on `storage`, and with everything `diagnostics` hear of in
-    /// the log of this run.
-    pub(super) fn kept_by(mut self, diagnostics: &RuntimeDiagnostics, storage: &EngineStoragePaths) -> Self {
+    /// The same with the logs of the engines that work on `storage` and the chats they write to `chats`, and with
+    /// everything `diagnostics` hear of in the log of this run.
+    pub(super) fn kept_by(
+        mut self,
+        diagnostics: &RuntimeDiagnostics,
+        storage: &EngineStoragePaths,
+        chats: ChatsDatabase,
+    ) -> Self {
+        let downloads = downloads().unwrap_or_else(|| chats.backups().to_path_buf());
+        self.chats = Some(Chats { database: chats, downloads });
         if let Some(logs) = &mut self.logs {
             diagnostics.write_to(Arc::clone(&logs.log));
             logs.folders.push(("server-1", engine_logs(storage)));
@@ -70,9 +79,13 @@ fn logs(layout: &ResolvedDataLayout, clock: &Arc<dyn ClockPort>) -> Option<Logs>
     Some(Logs {
         log: Arc::new(log),
         archive: Arc::new(SystemLogArchive::new(scratch, Arc::clone(clock))),
-        downloads: user_home().map_or_else(|_| folder.clone(), |home| home.join("Downloads")),
+        downloads: downloads().unwrap_or_else(|| folder.clone()),
         folders: vec![("desktop", folder)],
     })
+}
+
+fn downloads() -> Option<PathBuf> {
+    Some(user_home().ok()?.join("Downloads"))
 }
 
 /// Where the engines that work on `storage` write their logs (`packages/util/src/global.ts`).

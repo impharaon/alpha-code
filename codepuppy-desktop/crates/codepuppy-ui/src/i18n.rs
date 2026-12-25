@@ -1449,6 +1449,10 @@ messages! {
     CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
     CommandCheckForUpdates = "command.updates.check" { zh: "检查更新…", en: "Check for Updates…" }
     CommandExportLogs = "command.logs.export" { zh: "导出日志...", en: "Export Logs..." }
+    CommandChatsBackUp = "command.chats.backup" { zh: "立即备份会话数据库", en: "Back Up Chats Now" }
+    CommandChatsExport = "command.chats.export" { zh: "导出会话数据库…", en: "Export Chats…" }
+    CommandBackupsOpen = "command.chats.backups" { zh: "打开备份文件夹", en: "Open Backups Folder" }
+    CommandDataClear = "command.data.clear" { zh: "清除数据…", en: "Clear Data…" }
     CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
     CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
     CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
@@ -1458,6 +1462,7 @@ messages! {
     MenuFile = "menu.file" { zh: "文件", en: "File" }
     MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
     MenuView = "menu.view" { zh: "视图", en: "View" }
+    MenuData = "menu.data" { zh: "数据", en: "Data" }
     MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
     MenuHelp = "menu.help" { zh: "帮助", en: "Help" }
     MenuAbout = "menu.app.about" { zh: "关于 Code Puppy", en: "About Code Puppy" }
@@ -1487,6 +1492,16 @@ messages! {
     UpdateReady = "update.ready" { zh: "更新 {} 已就绪", en: "Update {} is ready" }
     UpdateInstall = "update.install" { zh: "重启安装", en: "Restart to install" }
     UpdateLatest = "update.latest" { zh: "已是最新版本", en: "You're on the latest version" }
+    ChatsBackedUp = "chats.backed-up" { zh: "备份完成", en: "Backup finished" }
+    ChatsNothingToCopy = "chats.nothing-to-copy" { zh: "当前没有可操作的会话数据库", en: "There are no chats to copy yet" }
+    ChatsNotBackedUp = "chats.not-backed-up" {
+        zh: "备份没有完成：副本没有通过检查，没有保留",
+        en: "The backup didn't finish: the copy didn't pass its check and wasn't kept"
+    }
+    ChatsNotExported = "chats.not-exported" {
+        zh: "导出没有完成：副本没有通过检查，没有保留",
+        en: "The export didn't finish: the copy didn't pass its check and wasn't kept"
+    }
     LogsNotExported = "logs.not-exported" {
         zh: "导出没有完成，可以再试一次",
         en: "The export didn't finish. You can try again"

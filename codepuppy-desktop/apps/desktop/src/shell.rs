@@ -77,6 +77,8 @@ pub(crate) enum SystemAsk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placed {
     Logs,
+    /// A copy of the database of the chats.
+    Chats,
 }
 
 /// How long quitting waits for the host's background work and the engines it started.

@@ -954,15 +954,16 @@ export const COMMANDS: Record<string, Binding> = {
     published: /^https:/,
   },
   "data.backup": {
-    action: "restore_from_backup",
+    action: "BackUpChats",
     proof: {
       says: [
-        "ledger.backup(at).unwrap()",
-        "whole.integrity_check().unwrap();",
-        "assert_eq!(ledger.restore_from_backup(spoiled), Err(PackagesDbError::Integrity));",
+        "assert_eq!(*desktop.folders.opened.lock().unwrap(), std::slice::from_ref(&folder));",
+        "let [copy] = desktop.backups().try_into().unwrap();",
+        'assert_eq!(chats_in(&copy), "第一条对话\\n"',
       ],
     },
-    says: { gap: "导出会话数据库" },
+    seen: ["ExportChats", "ChatsNotBackedUp"],
+    native: /^chats\.(backup|export|backups\.open)$/,
     published: /^label:.*(会话数据库|备份文件夹)/,
   },
   "data.clear": {
@@ -976,6 +977,7 @@ export const COMMANDS: Record<string, Binding> = {
     },
     seen: ["ClearData", "begin_clear", "settings/clear-data"],
     says: { gap: "连接器的密钥和登录" },
+    native: /^data\.clear$/,
     published: /^label:清除数据/,
   },
   "help.static": {

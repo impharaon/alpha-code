@@ -135,6 +135,12 @@ impl ChatsDatabase {
         &self.backups
     }
 
+    /// [`Self::backups`], which is there afterwards also when nothing was ever copied.
+    pub fn backups_folder(&self) -> Result<&Path, ChatsError> {
+        fs::create_dir_all(&self.backups).map_err(|error| io_error(&error))?;
+        Ok(&self.backups)
+    }
+
     pub fn exists(&self) -> bool {
         self.database.is_file()
     }
@@ -162,8 +168,7 @@ impl ChatsDatabase {
 
     /// Copies it into the backups folder, under the time `at`, and returns the copy. Only the newest ones stay.
     pub fn back_up(&self, at: UtcTimestamp) -> Result<PathBuf, ChatsError> {
-        fs::create_dir_all(&self.backups).map_err(|error| io_error(&error))?;
-        let copy = self.backups.join(format!("{PREFIX}{}{SUFFIX}", stamp(at)?));
+        let copy = self.backups_folder()?.join(format!("{PREFIX}{}{SUFFIX}", stamp(at)?));
         self.copy_to(&copy, true)?;
         let copies = self.copies()?;
         for old in copies.iter().rev().skip(KEEP) {

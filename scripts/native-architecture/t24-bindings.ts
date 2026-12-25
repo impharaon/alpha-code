@@ -127,7 +127,7 @@ export const SURFACES: Record<string, Binding> = {
         'install_offered(&mut rt, "Audio and video", &video);',
       ],
     },
-    seen: ["customization/"],
+    seen: ["SidebarTarget::Channel(CustomizationChannel::"],
     says: { gap: "定制中心" },
   },
   "overlay.automations": {

@@ -3,6 +3,8 @@
 use codepuppy_ui::{Columns, I18nCatalog};
 
 use super::*;
+use crate::bindings::gone;
+use crate::shell::SystemAsk;
 use crate::windows::{PresentedModels, PresentedSettings, PresentedWorkspace};
 
 impl HostCore {
@@ -163,6 +165,9 @@ impl DesktopHost {
         let summary = state.summary;
         let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
         let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size);
+        let was_whole = state.presented.as_ref().is_some_and(|before| {
+            before.places.get(&Place::Page).is_some_and(|page| page.find(gone::GONE_KEY).is_some())
+        });
         let account_epoch = account_epoch.unwrap_or(published_epoch);
         state.presented = Some(Arc::new(Presented {
             surface: summary.surface,
@@ -185,6 +190,10 @@ impl DesktopHost {
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
+        if is_whole && !was_whole {
+            // What had the keyboard on the page before is gone with the chat.
+            core.windows.ask_system(window, SystemAsk::Focus(gone::NEW_KEY));
+        }
         Frame::Open(Box::new(OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch }))
     }
 }

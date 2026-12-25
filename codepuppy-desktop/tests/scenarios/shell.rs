@@ -572,6 +572,10 @@ fn back_and_forward_lead_through_the_chats_of_the_window() {
     press(&mut rt, CONFIRM_KEY);
     go(&mut rt, Command::GoForward);
     until(&mut rt, "the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
+    let has_keyboard = |rt: &Runtime<WindowShell>| focused(rt).as_deref() == Some(NEW_KEY);
+    until(&mut rt, "what it offers has the keyboard", has_keyboard);
+    let button = rt.elements().into_iter().find(|info| info.focused).unwrap();
+    assert!(!button.focus_visible, "a page that is only looked at has no ring on it");
     assert!(shows_words(&rt, "This chat no longer exists") && !shows(&rt, "About Shop 1"));
     assert!(element(&rt, COMPOSER).is_none() && element(&rt, WINDOW_ERROR_KEY).is_none());
     assert!(element(&rt, &chat("ses_shop1")).is_none(), "going back to it does not list it again");
@@ -580,6 +584,7 @@ fn back_and_forward_lead_through_the_chats_of_the_window() {
     assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, GONE_KEY).is_none());
     go(&mut rt, Command::GoBack);
     until(&mut rt, "it is still gone", |rt| element(rt, GONE_KEY).is_some());
+    until(&mut rt, "it has the keyboard again", has_keyboard);
     press(&mut rt, NEW_KEY);
     assert!(is_in(&rt, &shop, None) && element(&rt, GREETING_KEY).is_some());
     press(&mut rt, &chat("ses_shop0"));

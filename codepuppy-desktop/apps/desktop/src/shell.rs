@@ -35,6 +35,7 @@ use feature_settings::SettingsTextField;
 use crate::application::background::TICK_EVERY;
 use crate::application::pages::Place;
 use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
+use crate::bindings::gone;
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::{PageTextField, WINDOW_SIZE};
@@ -889,8 +890,12 @@ impl WindowShell {
             SystemAsk::OpenLink(link) => {
                 open_page(tx, &link);
             }
-            // A terminal says by its cursor that it has the keyboard.
-            SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
+            // A terminal says by its cursor that it has the keyboard, and the page of a chat that is gone is there
+            // to be read.
+            SystemAsk::Focus(key) => {
+                let has_ring = ![feature_workspace::TERMINAL_SCREEN_KEY, gone::NEW_KEY].contains(&key);
+                tx.focus_when_shown(key, has_ring);
+            }
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
             SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }

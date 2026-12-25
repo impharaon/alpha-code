@@ -25,9 +25,10 @@ const ACCOUNT = ["account", "account-signed-out", "account-used-up", "account-bi
 // the page of the website that signs in, which is none of ours.
 const WALLET = ["wallet-loading", "wallet-failed"]
 const AUTOMATIONS = ["automations", "automations-new", "automations-content", "automations-settings"]
+const MODELS = ["models", "models-keys", "models-refused", "models-more", "models-add", "models-service", "models-key", "models-failed"]
 const OVER = ["chat-menu", "rename", "delete", "search", "search-found", "gone", "zoomed"]
 const BESIDE = ["files", "changes", "terminal", "preview", "code"]
-const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", ...ACCOUNT, ...WALLET, "extensions", "extensions-installed", ...AUTOMATIONS, ...OVER, ...BESIDE]
+const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", ...ACCOUNT, ...WALLET, ...MODELS, "extensions", "extensions-installed", ...AUTOMATIONS, ...OVER, ...BESIDE]
 const LOOKS = ["light", "dark"]
 const root = resolve(import.meta.dir, "../..")
 const shots = resolve(process.env.CODEPUPPY_SHOTS ?? join(homedir(), ".cache/cp-native-u30/shots/pages"))

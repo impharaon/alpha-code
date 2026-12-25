@@ -197,7 +197,7 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 // ── the settings file ───────────────────────────────────────────────────────────────────────
 
 /// Trying again never helps a settings file that cannot be used. Every section says so, with the repair
-/// right below the reason. It keeps the old file, and what was typed can be applied after it.
+/// beside the reason. It keeps the old file, and what was typed can be applied after it.
 #[test]
 fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
     const EDITOR: &str = "dev.zed.Zed";
@@ -213,11 +213,11 @@ fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
         until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
         assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorNeedsRepair.key()));
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "the refused save wrote nothing");
-        for tab in ["appearance", "keybinds", "permissions", "general"] {
+        for tab in ["appearance", "keybinds", "tools", "general"] {
             press(&mut rt, &format!("settings/tab-{tab}"));
             let [reason, repair] = ["settings/health", "settings/repair"].map(|key| element(&rt, key).unwrap().rect);
-            let gap = repair[1] - (reason[1] + reason[3]);
-            assert!((0.0..40.0).contains(&gap), "{tab}: the repair is not beside the reason: {reason:?} {repair:?}");
+            let is_in_it = reason[1] <= repair[1] && repair[1] + repair[3] <= reason[1] + reason[3];
+            assert!(is_in_it, "{tab}: the repair is not beside the reason: {reason:?} {repair:?}");
             assert_eq!(out_of_view(&rt, &["settings/health", "settings/repair"]), [""; 0], "{tab}");
         }
         press(&mut rt, "settings/repair");
@@ -240,7 +240,7 @@ fn an_address_applied_over_a_damaged_settings_file_asks_for_its_repair() {
     let path = stored(&world, LayoutKey::Settings);
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-endpoints");
+    press(&mut rt, "settings/tab-diagnostics");
     fill(&mut rt, "settings/endpoint-web", "https://a.test");
     write(&path, br#"{"v":1,"ui":"#);
     press(&mut rt, "settings/endpoints-apply");
@@ -286,7 +286,7 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
     ];
     let fields = [
         ("settings/tab-general", "settings/open-files-with", "dev.zed.Zed", "settings/open-files-with-apply"),
-        ("settings/tab-endpoints", "settings/endpoint-web", "https://a.test", "settings/endpoints-apply"),
+        ("settings/tab-diagnostics", "settings/endpoint-web", "https://a.test", "settings/endpoints-apply"),
     ];
     for (tab, field, typed, apply) in fields {
         press(&mut rt, tab);
@@ -324,7 +324,7 @@ fn a_capability_configuration_with_a_mistake_in_it_is_called_that_and_mended_in_
         write(&path, broken.as_bytes());
         let host = world.start();
         let mut rt = window(&host, Surface::Settings);
-        press(&mut rt, "settings/tab-permissions");
+        press(&mut rt, "settings/tab-tools");
         until(&mut rt, "the configuration", shown);
         assert_eq!(says(&rt, CAPABILITY_PROBLEM), Some(Message::SettingsCapabilityBroken.key()), "{broken}");
         assert_eq!(value(&rt, CAPABILITY), broken);
@@ -367,7 +367,7 @@ fn a_capability_configuration_that_cannot_be_shown_names_its_file_and_the_reason
     for (reason, happens) in ways {
         happens();
         press(&mut rt, "settings/tab-general");
-        press(&mut rt, "settings/tab-permissions");
+        press(&mut rt, "settings/tab-tools");
         until(&mut rt, "a reason", |rt| says(rt, CAPABILITY_PROBLEM).is_some());
         assert_eq!(says(&rt, CAPABILITY_PROBLEM), Some(reason.key()));
         let file = text_of(&rt, CAPABILITY_FILE);
@@ -378,7 +378,7 @@ fn a_capability_configuration_that_cannot_be_shown_names_its_file_and_the_reason
     }
     std::fs::remove_dir(&path).unwrap();
     press(&mut rt, "settings/tab-general");
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the text", |rt| says(rt, CAPABILITY_PROBLEM).is_none());
     assert!(element(&rt, CAPABILITY_FILE).is_none());
 }
@@ -391,7 +391,7 @@ fn a_capability_configuration_broken_meanwhile_is_a_change_elsewhere_and_no_unre
     let path = stored(&world, LayoutKey::Config);
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the configuration", |rt| node(rt, CAPABILITY).is_some());
     empty(&mut rt, CAPABILITY);
     fill(&mut rt, CAPABILITY, r#"{"permission":"ask"}"#);
@@ -451,7 +451,7 @@ fn a_rule_that_could_not_be_taken_back_names_what_keeps_it() {
     let whole = std::fs::read(&path).unwrap();
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the rule", |rt| !entries(rt, feature_settings::SAVED_RULES).is_empty());
     let folder = path.parent().unwrap();
     let ways: [(Message, &dyn Fn(bool)); 2] = [
@@ -467,7 +467,7 @@ fn a_rule_that_could_not_be_taken_back_names_what_keeps_it() {
         happens(false);
         assert_eq!(said, Some(reason));
         press(&mut rt, "settings/tab-general");
-        press(&mut rt, "settings/tab-permissions");
+        press(&mut rt, "settings/tab-tools");
         until(&mut rt, "the rule again", |rt| !entries(rt, feature_settings::SAVED_RULES).is_empty());
     }
     press(&mut rt, &take_back);

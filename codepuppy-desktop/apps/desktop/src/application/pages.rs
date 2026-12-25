@@ -2,12 +2,12 @@
 //! what a place shows now and [`DesktopHost::take`] where a press on it goes; the window frame draws every
 //! place that has something and needs no change for it (`apps/desktop/README.md`).
 
-use super::*;
 use feature_conversation::SubmissionState;
 
+use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
 use crate::bindings::gone;
-use crate::windows::PresentedWorkspace;
+use crate::windows::{PresentedPage, PresentedWorkspace};
 
 /// A place of the window frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,7 +105,10 @@ impl HostCore {
                 let page = status_binding::greeted(page);
                 if self.is_configuration_broken() { status_binding::unconfigured(page) } else { page }
             }
-            Surface::Models => feature_models::view(page?.models()?),
+            Surface::Models => match page? {
+                PresentedPage::Providers(props) => feature_models::providers::view(props),
+                page => feature_models::view(page.models()?),
+            },
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(page?.customization()?),
             Surface::Automations => feature_automation::view(page?.automations()?),

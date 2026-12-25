@@ -192,7 +192,7 @@ mod tests {
         let catalog = I18nCatalog::new(Locale::ZhCn);
         let kept = catalog.text(Message::SettingsClearKeepsKey);
         for (level, bytes, keychain, says) in [
-            (ClearLevel::Credentials, None, true, "并退出登录。"),
+            (ClearLevel::Credentials, None, true, "连接器的登录也将清除,需重新授权。"),
             (ClearLevel::Data, None, false, "将删除全部数据。此操作不可撤销。"),
             (ClearLevel::Data, Some(13_002_342), true, "将删除约 12.4 MB 数据。此操作不可撤销。"),
         ] {

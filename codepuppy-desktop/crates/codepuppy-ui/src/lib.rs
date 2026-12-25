@@ -59,7 +59,7 @@ pub mod host {
     // The clipboard, dialogs, the share sheet and the events `system` puts into words.
     pub use rune::{
         AboutPanel, ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions,
-        PowerEvent, Share,
+        PasteContentHandler, PowerEvent, Share,
     };
     // What the frame of a window is put together from.
     pub use rune::{Chrome, Titlebar, col};

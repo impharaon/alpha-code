@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority};
-use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
+use codepuppy_models::preferred_model_ref;
 use codepuppy_settings::{
     CapabilityDocument, CapabilityEditError, DocumentState, DomainError as SettingsError, SettingsService,
     Snapshot as SettingsSnapshot,
@@ -16,13 +16,13 @@ use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{Message, ShortcutReport, ThemeChoice};
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EndpointKind,
-    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption,
-    SavedRuleView, SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
+    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SavedRuleView,
+    SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
 };
 
 use super::status;
 use crate::application::{HostError, WindowMemory};
-use crate::composition::{SettingsPortsBox, short_revision};
+use crate::composition::SettingsPortsBox;
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`
@@ -96,18 +96,6 @@ pub const fn health(state: DocumentState) -> DocumentHealth {
     }
 }
 
-fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
-    models
-        .choices
-        .iter()
-        .map(|choice| ModelOption {
-            reference: format!("{}/{}", choice.key.provider_id.as_str(), choice.key.model_id.as_str()),
-            name: choice.name.clone(),
-            unavailable: choice.unavailable,
-        })
-        .collect()
-}
-
 /// What one window shows of the settings page besides the published snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSettings {
@@ -162,7 +150,7 @@ pub fn capability_view(
 
 /// What the page says of the window's last edit, which `refused` kept from being made. The document it asks
 /// to repair may be whole again by now, repaired in another window: then it is one that changed.
-fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
+pub fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
     let needs_repair = matches!(refused, HostError::Settings(SettingsError::DocumentCorrupt));
     if needs_repair && health == DocumentHealth::Healthy {
         return Message::SettingsErrorRevisionConflict;
@@ -170,9 +158,8 @@ fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
     status::window_error(refused)
 }
 
-/// Full page props from the published snapshots and the window's own state. `models` is the
-/// resolution of the chat the window shows.
-pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> SettingsProps {
+/// Full page props from the published snapshot and the window's own state.
+pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsProps {
     let ui = settings.ui.as_ref().map(|authority| authority.value.clone());
     let shortcuts = ShortcutReport::new(
         ui.as_ref().map(|ui| &ui.keybinds).unwrap_or(&CodePuppySettings::default().keybinds),
@@ -189,11 +176,8 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         os_sandbox: window.os_sandbox,
         keychain: window.keychain,
         clearing: window.clearing,
-        needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
-        revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
         last_error: window.refused.as_ref().map(|refused| last_error(refused, health(settings.state))),
         unsaved_scheme: window.unsaved_scheme,
-        new_chat_options: new_chat_options(models),
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
         shortcuts,
         text_drafts: window.text_drafts,
@@ -238,7 +222,7 @@ pub fn apply(
         _ => {
             let published = service.shared_snapshot();
             let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) else {
-                return committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)));
+                return committed(service.edit_ui(base, |ui| action.edit_ui(ui)));
             };
             match service.patch_endpoints(&patch) {
                 Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
@@ -248,13 +232,20 @@ pub fn apply(
     }
 }
 
-/// Whether what `action` stores can be read back. The new-chat model is, with the models domain's
-/// parser: a reference it cannot read is no edit.
-fn reads_back(action: &SettingsAction) -> bool {
-    match action {
-        SettingsAction::SetNewChatModel(reference) => reference.is_empty() || preferred_model_ref(reference).is_some(),
-        _ => true,
-    }
+/// Like [`apply`] for the model new chats start on: `provider/model`, or empty for the recommendation of the
+/// platform. One the models domain cannot read back is no edit.
+pub fn set_new_chat_model(
+    service: &DesktopSettings,
+    base: Option<&SettingsAuthority>,
+    reference: &str,
+) -> (SettingsEffect, Option<SettingsAuthority>) {
+    committed(service.edit_ui(base, |ui| {
+        let is_read_back = reference.is_empty() || preferred_model_ref(reference).is_some();
+        if is_read_back {
+            reference.clone_into(&mut ui.models.new_chat);
+        }
+        is_read_back
+    }))
 }
 
 fn committed(
@@ -319,33 +310,5 @@ mod tests {
             assert_eq!(last_error(&damaged, health), Message::SettingsErrorNeedsRepair, "{health:?}");
         }
         assert_eq!(last_error(&damaged, DocumentHealth::Healthy), Message::SettingsErrorRevisionConflict);
-    }
-
-    #[test]
-    fn only_a_chosen_model_without_credit_is_answered_with_the_account_page() {
-        use codepuppy_contracts::entities::AccountEpoch;
-        use codepuppy_contracts::models::SelectedInvalidReason;
-
-        let needs_credit = |selected_invalid| {
-            let models = ModelsSnapshot { selected_invalid, ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
-            let window = WindowSettings {
-                section: SettingsSectionTab::Models,
-                refused: None,
-                unsaved_scheme: None,
-                memory: memory_view(&WindowMemory::default()),
-                capability: None,
-                saved_rules: Vec::new(),
-                os_sandbox: true,
-                keychain: true,
-                clearing: false,
-                text_drafts: BTreeMap::new(),
-                composing: None,
-            };
-            props(&SettingsSnapshot::unread(), &models, window).needs_credit
-        };
-        assert!(needs_credit(Some(SelectedInvalidReason::NeedsCredit)));
-        for other in [None, Some(SelectedInvalidReason::NeedsLogin), Some(SelectedInvalidReason::ProviderGone)] {
-            assert!(!needs_credit(other), "{other:?}");
-        }
     }
 }

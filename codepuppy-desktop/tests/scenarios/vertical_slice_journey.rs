@@ -120,7 +120,7 @@ fn journey(locale: Locale, system_dark: bool) {
     assert_eq!(host.window(id1).unwrap().surface, Surface::Settings);
     assert_accessible(&rt1);
     press(&mut rt1, "settings/tab-appearance");
-    let dark_choice = if system_dark { "settings/theme-option#1" } else { "settings/theme-option#2" };
+    let dark_choice = if system_dark { "settings/theme#0" } else { "settings/theme#1" };
     press(&mut rt1, dark_choice);
     settle_writes(&mut rt1);
     let saved = host.settings_snapshot().ui.unwrap().value.appearance.color_scheme;
@@ -129,7 +129,7 @@ fn journey(locale: Locale, system_dark: bool) {
     type_font_size(&mut rt1, 16);
     settle_writes(&mut rt1);
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
-    press(&mut rt1, Surface::Models.tab_key());
+    show_models(&mut rt1);
     assert_eq!(host.window(id1).unwrap().surface, Surface::Models);
     key(&mut rt1, Key::Command('L'), Mods::CMD | Mods::SHIFT);
     let toggled = host.window(id1).unwrap().theme;

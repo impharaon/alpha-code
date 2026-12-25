@@ -454,6 +454,28 @@ fn a_saved_configuration_replaces_what_it_names_and_leaves_no_old_credential_beh
     assert_eq!((credential_files(&layout), saved(&db)), (0, (Vec::new(), Vec::new())));
 }
 
+/// Every credential goes with the notes of the sign-ins, and nothing else that is set for a package.
+#[test]
+fn the_credentials_of_all_packages_go_together_and_their_options_stay() {
+    let (_root, layout, _, db) = open("db-forget");
+    for id in ["pkg.alpha", "pkg.beta"] {
+        installed(&db, id, &LedgerScope::Global);
+        let package = key(id, &LedgerScope::Global);
+        let entered = config(&[("limit", "3")], &[("need_a", "one")]);
+        db.finish(db.save_package_config(&package, &entered, AT).unwrap(), AT).unwrap();
+        let (connection_id, record_json) = (format!("sign-in:{id}"), String::from("{}"));
+        db.upsert_connection_tx(&ConnectionRecord { connection_id, package: Some(package), record_json }, AT).unwrap();
+    }
+    assert_eq!((credential_files(&layout), db.connections().unwrap().len()), (2, 2));
+    let committed = db.forget_credentials_tx(AT).unwrap();
+    assert!(committed.after_commit().runtime_snapshot, "the snapshot names the credentials");
+    db.finish(committed, AT).unwrap();
+    let limit = || (String::from("limit"), String::from("3"));
+    assert_eq!(saved(&db), (vec![limit(), limit()], Vec::new()));
+    assert_eq!((credential_files(&layout), db.connections().unwrap().len()), (0, 0));
+    assert_eq!(db.installed_packages().unwrap().len(), 2);
+}
+
 #[test]
 fn a_configuration_that_was_not_saved_changes_nothing_and_leaves_no_credential() {
     let (_root, layout, hardening, db) = open("db-config-refused");

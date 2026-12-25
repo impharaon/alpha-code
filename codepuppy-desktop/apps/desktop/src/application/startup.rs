@@ -188,7 +188,8 @@ impl HostCore {
             | LaneName::Terminal
             | LaneName::Engine
             | LaneName::ConnectorSignIn
-            | LaneName::ExtensionIo => Ok(()),
+            | LaneName::ExtensionIo
+            | LaneName::Models => Ok(()),
         }
     }
 

@@ -159,6 +159,7 @@ pub(crate) use account::wallet::WalletFrame;
 pub(crate) use customization::CustomizationWindow;
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
+pub(crate) use models::ServiceTest;
 pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume, Woken};
@@ -340,6 +341,7 @@ impl DesktopHost {
             memory,
             app_state,
             wiper,
+            engine_database,
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -478,7 +480,7 @@ impl DesktopHost {
             workspace: WorkspaceScope::start(workspace, &fence),
             shell,
             palette: PaletteScope::default(),
-            data_clear: ClearScope::start(wiper),
+            data_clear: ClearScope::start(wiper, engine_database),
         };
         if !is_staged {
             core.load_custom_providers();

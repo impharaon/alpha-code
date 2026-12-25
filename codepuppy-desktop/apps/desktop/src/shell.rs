@@ -22,7 +22,7 @@ use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
-    KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    KeyEvent, KeyPlatform, MenuItem, Mods, PasteContentHandler, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
@@ -408,6 +408,8 @@ pub struct WindowShell {
 
 impl WindowShell {
     pub(crate) fn new(host: DesktopHost, window: WindowId) -> WindowShell {
+        let slots = NativeSlots::default();
+        slots.hear_paste(PasteContentHandler::new(window_paste));
         WindowShell {
             host,
             window,
@@ -416,7 +418,7 @@ impl WindowShell {
             full_screen: Cell::new(false),
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
-            slots: NativeSlots::default(),
+            slots,
             has_dialog: false,
             drawn: Cell::new(false),
             once_drawn: None,
@@ -818,17 +820,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             // While an input method has something open, for whichever chat, Rune asks no window but only what has
             // the focus: what is typed is heard here. A key that was left has changed nothing, and is left again.
             .on_key_preview(typed_key)
-            .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
-                if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
-                    return;
-                }
-                // Everything else hears of text only.
-                let text = content.text();
-                if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
-                    return;
-                }
-                shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
-            })
+            .on_paste_content(window_paste)
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
             })
@@ -1010,6 +1002,19 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let taken = shell.host.handle_ime(shell.window, event, focused);
     shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);
     taken
+}
+
+/// What is pasted goes to what has the focus, on the page and in a dialog over it.
+fn window_paste(shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx) {
+    if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
+        return;
+    }
+    // Everything else hears of text only.
+    let text = content.text();
+    if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
+        return;
+    }
+    shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
 }
 
 /// The text that has the focus hears a key before anything else, on the page and in a dialog over it: Rune

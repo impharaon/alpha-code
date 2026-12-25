@@ -358,7 +358,7 @@ fn a_clear_waits_for_the_cloud_and_leaves_a_first_start(
         let late = scope.spawn(move || cloud_tool(&answers, epoch, session, CloudCallTool::CloudDispatch, review));
         held.wait_entered(1);
         go(rt, Surface::Settings);
-        press(rt, "settings/tab-general");
+        press(rt, "settings/tab-diagnostics");
         press_only(rt, "settings/clear-data");
         until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
         press_only(rt, "app/clear-dialog:confirm");

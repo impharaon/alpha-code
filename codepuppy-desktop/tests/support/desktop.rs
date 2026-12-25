@@ -285,6 +285,7 @@ pub fn catalog() -> CatalogFacts {
         }),
         configured_providers: Vec::new(),
         local_keyed_byok_providers: vec![ProviderId::new(BYOK).unwrap()],
+        ..CatalogFacts::default()
     }
 }
 
@@ -531,6 +532,25 @@ pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
     settle_writes(rt);
 }
 
+/// Shows the picker page of the models, which no entry leads to: its command does.
+pub fn show_models(rt: &mut Runtime<WindowShell>) {
+    host_of(rt).run_command(rt.state.window(), Command::SurfaceModels).unwrap();
+    refresh(rt);
+}
+
+/// Presses the option `text` of the drop-down `select`.
+pub fn pick_option(rt: &mut Runtime<WindowShell>, select: &str, text: &str) {
+    press_only(rt, select);
+    let option = rt.elements().into_iter().find(|info| {
+        let named = info.key.as_deref().is_some_and(|key| key.split('#').next() == Some(select) && key != select);
+        named && [&info.label, &info.accessible_name, &info.text].into_iter().flatten().any(|said| said == text)
+    });
+    press(rt, &option.and_then(|info| info.key).unwrap_or_else(|| panic!("{select} does not offer {text}")));
+}
+
+/// The choice of the model new chats start on.
+pub const NEW_CHAT_MODEL: &str = "models/new-chat";
+
 /// Not a button of the page: signing in as somebody else goes by its command while an account is signed in.
 pub const OTHER_ACCOUNT: &str = "command:account.sign-in";
 
@@ -648,9 +668,9 @@ pub const APPEARANCE_CONTROLS: [&str; 11] = [
     "settings/font-terminal",
     "settings/fonts-apply",
     "settings/fonts-reset",
-    "settings/theme-option#0",
-    "settings/theme-option#1",
-    "settings/theme-option#2",
+    "settings/theme#0",
+    "settings/theme#1",
+    "settings/theme#2",
 ];
 
 /// The `keys` that are not wholly inside the part of the window they are drawn in.

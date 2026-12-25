@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::EngineConnectionHandle;
-use super::history::{EngineReadError, at, find_in_folder, read};
+use super::history::{EngineReadError, at, find_in_folder, read, read_list};
 use crate::client::EngineRequest;
 use crate::session_shapes::text;
 
@@ -291,6 +291,22 @@ impl EngineConnectionHandle {
     /// stays.
     pub fn cancel_sign_in(&self, sign_in: &ConnectorSignIn) -> Result<(), EngineReadError> {
         self.done(&sign_in.request(EngineRequest::delete))
+    }
+
+    /// Has the engine remove every sign-in it keeps, whichever folder it was made in. Whether none is left, as
+    /// the engine says afterwards.
+    pub fn forget_sign_ins(&self) -> Result<bool, EngineReadError> {
+        for kept in self.sign_ins()? {
+            // One that stays is seen below, and the others go all the same.
+            self.done(&EngineRequest::delete(&["api", "credential", &kept])).ok();
+        }
+        Ok(self.sign_ins()?.is_empty())
+    }
+
+    /// The sign-ins the engine keeps, by their ids alone: what they hold comes with them and is dropped here.
+    fn sign_ins(&self) -> Result<Vec<String>, EngineReadError> {
+        let kept = read_list(self, &EngineRequest::get(&["api", "credential"]))?;
+        kept.iter().map(|kept| text(kept, "id").map(str::to_owned).ok_or(EngineReadError::Malformed)).collect()
     }
 
     /// Sends `request` once; its answer has nothing to say but that it was done.

@@ -1034,6 +1034,17 @@ impl PackagesDb {
         })
     }
 
+    /// Takes back every credential the packages were given and every authorization of their connectors. The
+    /// packages and what else is set for them stay. The files of the credentials go when it is
+    /// [finished](Self::finish).
+    pub fn forget_credentials_tx(&self, at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::SaveConfig, AfterCommit::PACKAGE_CHANGE, at, |transaction| {
+            transaction.execute("DELETE FROM package_secrets", [])?;
+            transaction.execute("DELETE FROM connections", [])?;
+            Ok(())
+        })
+    }
+
     /// Records one host-code attempt or its next phase.
     pub fn record_host_code_attempt_tx(&self, attempt: &HostCodeAttemptRecord) -> Result<(), PackagesDbError> {
         require_text(&attempt.entry_id)?;

@@ -8,7 +8,7 @@
 //! the data root.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
@@ -17,7 +17,7 @@ use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
-use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
     EngineConfigFiles, EngineConfigPathError, FileRegistrationSource, PerceptionFiles, ProjectionReport,
@@ -321,6 +321,7 @@ impl Composition {
             memory: Box::new(self.memory.clone()),
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
+            engine_database: self.engine_storage.database.clone(),
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -593,6 +594,8 @@ pub(crate) struct HostParts {
     pub memory: Box<dyn MemoryPorts>,
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
+    /// What engines keep, once one ran on the data root.
+    pub engine_database: PathBuf,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     pub wallet_page: Option<Arc<dyn WalletPagePort>>,
     pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
@@ -729,11 +732,4 @@ impl codepuppy_settings::Ports for SettingsPortsBox {
     fn quarantine_corrupt(&self, raw: &[u8]) -> Result<(), StorageFailure> {
         self.0.quarantine_corrupt(raw)
     }
-}
-
-/// Short, display-only form of a revision token.
-pub fn short_revision(revision: &RevisionToken) -> String {
-    let text = revision.encode();
-    let digest = text.rsplit(':').next().unwrap_or(&text);
-    digest.chars().take(12).collect()
 }

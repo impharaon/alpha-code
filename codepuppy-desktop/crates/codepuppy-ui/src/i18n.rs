@@ -92,7 +92,7 @@ macro_rules! messages {
 messages! {
     // ── navigation ──────────────────────────────────────────────────────────────────────
     NavConversation = "nav.conversation" { zh: "对话", en: "Chat" }
-    NavModels = "nav.models" { zh: "模型与服务商", en: "Models and providers" }
+    NavModels = "nav.models" { zh: "模型", en: "Models" }
     NavSettings = "nav.settings" { zh: "设置", en: "Settings" }
     NavCustomization = "nav.customization" { zh: "定制中心", en: "Customize" }
     NavAutomations = "nav.automations" { zh: "自动化", en: "Automations" }
@@ -249,6 +249,78 @@ messages! {
     ModelsByokSave = "models.byok.save" { zh: "保存密钥", en: "Save key" }
     ModelsByokRemove = "models.byok.remove" { zh: "删除密钥", en: "Remove key" }
 
+    // ── models and providers ────────────────────────────────────────────────────────────
+    ProvidersOwnKeys = "providers.own-keys" { zh: "自带密钥", en: "Your own keys" }
+    ProvidersAdd = "providers.add" { zh: "添加服务商", en: "Add provider" }
+    ProvidersEmpty = "providers.empty" { zh: "还没有接入自己的服务商", en: "No provider of your own yet" }
+    ProvidersEmptyHint = "providers.empty.hint" {
+        zh: "添加后，对话里就能选它的模型",
+        en: "Add one to choose its models in a chat"
+    }
+    ProvidersUsable = "providers.usable" { zh: "可用", en: "Works" }
+    ProvidersUsableIn = "providers.usable-in" { zh: "可用 · {} 毫秒", en: "Works · {} ms" }
+    ProvidersNoAnswer = "providers.no-answer" { zh: "连不上", en: "Can’t connect" }
+    ProvidersNeedsKey = "providers.needs-key" { zh: "密钥需要重新输入", en: "Enter the key again" }
+    ProvidersKeyFromEnvironment = "providers.key.environment" { zh: "来自环境变量", en: "From the environment" }
+    ProvidersKeyUnusable = "providers.key.unusable" { zh: "保存的密钥已不能使用", en: "The saved key can’t be used" }
+    ProvidersTest = "providers.test" { zh: "测试", en: "Test" }
+    ProvidersUpdateKey = "providers.update-key" { zh: "更新密钥", en: "Update key" }
+    ProvidersMore = "providers.more" { zh: "{} 更多操作", en: "More actions for {}" }
+    ProvidersRemoveKey = "providers.remove-key" { zh: "移除密钥", en: "Remove key" }
+    ProvidersRemove = "providers.remove" { zh: "移除", en: "Remove" }
+    ProvidersPlatform = "providers.platform" { zh: "平台模型", en: "Code Puppy models" }
+    ProvidersNoPrices = "providers.no-prices" {
+        zh: "暂时拿不到平台价格，价格列不显示",
+        en: "Prices aren’t available right now"
+    }
+    ProvidersPlatformFailed = "providers.platform.failed" {
+        zh: "平台模型清单暂时取不到",
+        en: "The Code Puppy model list isn’t available right now"
+    }
+    ProvidersPlatformKept = "providers.platform.kept" { zh: "当前使用 {} 同步的清单", en: "Using the list from {}" }
+    ProvidersReasonNetwork = "providers.reason.network" { zh: "网络连接失败", en: "No connection" }
+    ProvidersReasonServer = "providers.reason.server" { zh: "服务器出错", en: "The server had a problem" }
+    ProvidersReasonUpdate = "providers.reason.update" { zh: "需要更新 Code Puppy", en: "Code Puppy needs an update" }
+    ProvidersModel = "providers.model" { zh: "模型", en: "Model" }
+    ProvidersContext = "providers.context" { zh: "上下文", en: "Context" }
+    ProvidersOutput = "providers.output" { zh: "单次输出", en: "Output" }
+    ProvidersVision = "providers.vision" { zh: "识图", en: "Images" }
+    ProvidersSeesImages = "providers.sees-images" { zh: "支持识图", en: "Reads images" }
+    ProvidersPrice = "providers.price" { zh: "价格", en: "Price" }
+    ProvidersPrices = "providers.prices" { zh: "价格（输入 / 输出）", en: "Price (in / out)" }
+    ProvidersPriceBasis = "providers.price-basis" { zh: "基准", en: "Basis" }
+    ProvidersKeyOf = "providers.key-of" { zh: "{} 密钥", en: "{} key" }
+    ProvidersEditOf = "providers.edit-of" { zh: "编辑 {}", en: "Edit {}" }
+    ProvidersProvider = "providers.provider" { zh: "服务商", en: "Provider" }
+    ProvidersOther = "providers.other" {
+        zh: "其它服务（OpenAI / Anthropic 兼容）",
+        en: "Another service (OpenAI / Anthropic compatible)"
+    }
+    ProvidersName = "providers.name" { zh: "名称", en: "Name" }
+    ProvidersNameExample = "providers.name.example" { zh: "例如：公司内网网关", en: "For example: company gateway" }
+    ProvidersApi = "providers.api" { zh: "接口类型", en: "Interface" }
+    ProvidersAddress = "providers.address" { zh: "地址", en: "Address" }
+    ProvidersModels = "providers.models" { zh: "模型", en: "Models" }
+    ProvidersModelsExample = "providers.models.example" { zh: "多个用逗号隔开", en: "Separate several with commas" }
+    ProvidersKey = "providers.key" { zh: "密钥", en: "Key" }
+    ProvidersKeyExample = "providers.key.example" {
+        zh: "粘贴服务商给你的密钥",
+        en: "Paste the key your provider gave you"
+    }
+    ProvidersKeyKept = "providers.key.kept" { zh: "不填就用已保存的", en: "Leave empty to keep the saved one" }
+    ProvidersFillName = "providers.fill.name" { zh: "先填写名称", en: "Enter a name first" }
+    ProvidersFillAddress = "providers.fill.address" { zh: "先填写地址", en: "Enter an address first" }
+    ProvidersFillModels = "providers.fill.models" { zh: "先填写模型名", en: "Enter a model first" }
+    ProvidersFillKey = "providers.fill.key" { zh: "先填写密钥", en: "Enter a key first" }
+    ProvidersAnswered = "providers.answered" { zh: "连通，{} 毫秒", en: "Connected in {} ms" }
+    ProvidersNotAnswered = "providers.not-answered" { zh: "连不上：{}", en: "Can’t connect: {}" }
+    ProvidersTestTimeout = "providers.test.timeout" { zh: "连接超时", en: "It took too long" }
+    ProvidersTestUnreachable = "providers.test.unreachable" { zh: "连接失败", en: "The connection failed" }
+    ProvidersTestNoKey = "providers.test.no-key" { zh: "还没有保存密钥", en: "No key is saved yet" }
+    ProvidersTestAddress = "providers.test.address" { zh: "地址不能用", en: "The address can’t be used" }
+    ProvidersTestKey = "providers.test.key" { zh: "密钥里有不能用的字符", en: "The key has characters it can’t have" }
+    ProvidersTestUnfinished = "providers.test.unfinished" { zh: "测试没有完成", en: "The test didn’t finish" }
+
     // ── settings ────────────────────────────────────────────────────────────────────────
     SettingsTitle = "settings.title" { zh: "设置", en: "Settings" }
     SettingsFollowupLabel = "settings.followup.label" { zh: "回答进行中继续发送", en: "Send while answering" }
@@ -309,12 +381,20 @@ messages! {
     SettingsTabGeneral = "settings.tab.general" { zh: "常规", en: "General" }
     SettingsTabAppearance = "settings.tab.appearance" { zh: "外观", en: "Appearance" }
     SettingsTabKeybinds = "settings.tab.keybinds" { zh: "快捷键", en: "Shortcuts" }
-    SettingsTabPermissions = "settings.tab.permissions" { zh: "权限", en: "Permissions" }
-    SettingsTabMemory = "settings.tab.memory" { zh: "记忆", en: "Memory" }
-    SettingsTabModels = "settings.tab.models" { zh: "模型", en: "Models" }
+    SettingsTabModels = "settings.tab.models" { zh: "模型与服务商", en: "Models and providers" }
     SettingsTabNotifications = "settings.tab.notifications" { zh: "通知", en: "Notifications" }
-    SettingsTabSounds = "settings.tab.sounds" { zh: "声音", en: "Sounds" }
-    SettingsTabEndpoints = "settings.tab.endpoints" { zh: "服务地址", en: "Service endpoints" }
+    SettingsTabTools = "settings.tab.tools" { zh: "工具与网络", en: "Tools and network" }
+    SettingsTabMemory = "settings.tab.memory" { zh: "存储与记忆", en: "Storage and memory" }
+    SettingsTabRuntimes = "settings.tab.runtimes" { zh: "运行环境", en: "Runtimes" }
+    SettingsTabDiagnostics = "settings.tab.diagnostics" { zh: "诊断与恢复", en: "Diagnostics and recovery" }
+    SettingsSectionLoading = "settings.section.loading" { zh: "这一节的内容还在加载", en: "This section is still loading" }
+    SettingsGroupBehaviour = "settings.group.behaviour" { zh: "行为", en: "Behavior" }
+    SettingsGroupInterface = "settings.group.interface" { zh: "界面", en: "Interface" }
+    SettingsGroupFonts = "settings.group.fonts" { zh: "字体", en: "Fonts" }
+    SettingsGroupNotifications = "settings.group.notifications" { zh: "系统通知", en: "System notifications" }
+    SettingsGroupSounds = "settings.group.sounds" { zh: "提示音", en: "Sounds" }
+    SettingsGroupLocalData = "settings.group.local-data" { zh: "本机数据", en: "Data on this computer" }
+    SettingsGroupEndpoints = "settings.group.endpoints" { zh: "服务地址", en: "Service endpoints" }
     SettingsReleaseNotes = "settings.release-notes" { zh: "更新后显示新版说明", en: "Show release notes after updates" }
     SettingsShowFileTree = "settings.show-file-tree" { zh: "显示文件树", en: "Show file tree" }
     SettingsShowNavigation = "settings.show-navigation" { zh: "显示导航栏", en: "Show navigation" }
@@ -427,8 +507,8 @@ messages! {
     }
     SettingsClearCredentialsTitle = "settings.clear.credentials.title" { zh: "清除凭证", en: "Clear credentials" }
     SettingsClearCredentialsDetail = "settings.clear.credentials.detail" {
-        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥与登录仍会保留。",
-        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys and sign-ins of connectors (MCP) stay."
+        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥将一并删除,再次使用需在定制中心重新填写;连接器的登录也将清除,需重新授权。",
+        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys of connectors (MCP) go too, and you enter them again in Customize to use them. Their sign-ins are cleared as well, so sign in to them again."
     }
     SettingsClearCredentialsConfirm = "settings.clear.credentials.confirm" { zh: "清除并登出", en: "Clear and sign out" }
     SettingsClearDataTitle = "settings.clear.data.title" { zh: "永久删除全部数据?", en: "Permanently delete all data?" }
@@ -448,6 +528,10 @@ messages! {
     SettingsClearIncomplete = "settings.clear.incomplete" {
         zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
         en: "Not everything was cleared. The rest is still on this computer. Clear again."
+    }
+    SettingsClearConnectorsStay = "settings.clear.connectors-stay" {
+        zh: "连接器的密钥或登录没有清完，还在这台电脑上，请再清一次",
+        en: "Some keys or sign-ins of connectors are still on this computer. Clear again."
     }
     SettingsCapabilityLabel = "settings.capability.label" {
         zh: "引擎与扩展能力配置",
@@ -1954,6 +2038,30 @@ impl I18nCatalog {
             0..10_000 => grouped(),
             _ if amount >= 100 * unit => format!("{}{name}", (amount + unit / 2) / unit),
             _ => format!("{:.1}{name}", amount as f64 / unit as f64),
+        }
+    }
+
+    /// How many tokens fit into something, as a table compares them.
+    pub fn window_size(&self, tokens: u64) -> String {
+        let (unit, name) = match self.locale {
+            Locale::ZhCn => (10_000, " 万"),
+            Locale::EnUs => (1_000, "k"),
+        };
+        match tokens {
+            0..10_000 => self.amount(tokens),
+            _ if tokens.is_multiple_of(unit) => format!("{}{name}", tokens / unit),
+            _ => format!("{:.1}{name}", tokens as f64 / unit as f64),
+        }
+    }
+
+    /// When something was, on a clock on the wall that shows `month`, `day` and `time`; `None` for the day
+    /// means today.
+    pub fn moment(&self, day: Option<(i64, i64)>, time: &str) -> String {
+        match (self.locale, day) {
+            (Locale::ZhCn, None) => format!("今天 {time}"),
+            (Locale::EnUs, None) => format!("today at {time}"),
+            (Locale::ZhCn, Some((month, day))) => format!("{month}月{day}日 {time}"),
+            (Locale::EnUs, Some((month, day))) => format!("{month}/{day} at {time}"),
         }
     }
 

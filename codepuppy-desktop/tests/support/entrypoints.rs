@@ -48,7 +48,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::components::{Component, InlineNotice, PreviewCard, RailEmpty};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
@@ -93,6 +93,11 @@ pub const KEYWORDS: &str = include_str!(
 
 pub const MODEL_CATALOG: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+);
+
+/// The providers a user can bring a key of, as the platform's own serializer writes them.
+pub const PROVIDER_LIST: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
 );
 
 /// The value of a recorded contract sample.
@@ -240,6 +245,14 @@ pub struct PlatformState {
     pub without_credit: BTreeSet<String>,
     /// The models the platform offers now, by their ids in the recorded catalog.
     pub models: Vec<String>,
+    /// What the platform says of the providers a user can bring a key of. `Null`: it has no such route.
+    pub providers: Value,
+    /// The model services by their host, each with the keys it takes.
+    pub services: BTreeMap<String, Vec<String>>,
+    /// What the model services were asked, in order: the host and path, the key, and the question.
+    pub service_asked: Vec<(String, String, Value)>,
+    /// While set, a model service waits here before it answers.
+    pub service_answers: Option<Arc<StepGate>>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
     /// What the cloud does by itself, and what becomes of the next changes of that.
@@ -419,6 +432,7 @@ impl Platform {
             models: vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()],
             summary: sample(ACCOUNT_SUMMARY),
             ledger: sample(LEDGER_PAGE),
+            providers: sample(PROVIDER_LIST),
             ..PlatformState::default()
         };
         let state = Arc::new(Mutex::new(state));
@@ -426,7 +440,32 @@ impl Platform {
         Platform { url: serve(move |asked| Self::answer(&held, asked)), state }
     }
 
+    /// What the model service at `place` (its host, and the path there) answers.
+    fn answer_as_service(state: &Mutex<PlatformState>, place: &str, asked: &Asked) -> Reply {
+        let key = asked.bearer.clone().or_else(|| asked.headers.get("x-api-key").cloned()).unwrap_or_default();
+        let (known, held, is_offline) = {
+            let mut state = state.lock().unwrap();
+            state.service_asked.push((place.to_owned(), key.clone(), asked.body.clone()));
+            let host = place.split('/').next().unwrap();
+            (state.services.get(host).cloned(), state.service_answers.clone(), state.offline)
+        };
+        if let Some(gate) = held {
+            gate.pass();
+        }
+        match known {
+            _ if is_offline => Reply::Lost,
+            None => Reply::Lost,
+            Some(keys) if keys.contains(&key) => {
+                Reply::Json(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" } }] }))
+            }
+            Some(_) => Reply::Json(401, json!({ "error": { "message": "Incorrect API key provided" } })),
+        }
+    }
+
     pub fn answer(state: &Mutex<PlatformState>, asked: &Asked) -> Reply {
+        if let Some(place) = asked.line.split_once(' ').and_then(|(_, path)| path.strip_prefix("/service/")) {
+            return Self::answer_as_service(state, place, asked);
+        }
         let subject = asked.bearer.as_deref().map(subject_of);
         let (refused, dispatches) = {
             let mut state = state.lock().unwrap();
@@ -528,7 +567,12 @@ impl Platform {
                 let html = vec![("Content-Type", String::from("text/html"))];
                 Reply::Raw(200, html, state.wallet_page.clone().into_bytes())
             }
-            "GET /v1/models" => Reply::Json(200, state.models()),
+            "GET /v1/models" => match state.account_errors.get(&asked.line).copied() {
+                None => Reply::Json(200, state.models()),
+                Some(0) => Reply::Lost,
+                Some(status) => Reply::Json(status, json!({ "error": "refused" })),
+            },
+            "GET /v1/byok-catalog" if !state.providers.is_null() => Reply::Json(200, state.providers.clone()),
             "GET /api/chat-archive/keywords" => Reply::Json(200, sample(KEYWORDS)),
             "POST /api/chat-archive/turns" => {
                 let form = String::from_utf8_lossy(&asked.bytes);
@@ -578,6 +622,12 @@ impl Platform {
         self.state().asked.iter().filter(|(asked, _)| asked == line).count()
     }
 
+    /// Every request in order but those for the list of the providers: every start asks for it, whoever is
+    /// signed in.
+    pub fn asked_on_purpose(&self) -> Vec<(String, Option<String>)> {
+        self.state().asked.iter().filter(|(line, _)| line != PROVIDER_LIST_LINE).cloned().collect()
+    }
+
     /// Whose credentials the requests for `line` carried.
     pub fn askers(&self, line: &str) -> Vec<String> {
         let state = self.state();
@@ -585,10 +635,18 @@ impl Platform {
     }
 }
 
+/// How the list of the providers a user can bring a key of is asked for.
+pub const PROVIDER_LIST_LINE: &str = "GET /v1/byok-catalog";
+
 /// Fixed addresses elsewhere, and where the platform of the test answers for them: the published
-/// catalog, and the server of the published connector.
-pub const ELSEWHERE: [(&str, &str); 2] =
-    [("https://codepuppy.cn/catalog/", "/catalog/"), ("https://mcp.supabase.com/", "/connector/")];
+/// catalog, the server of the published connector, and the services of models.
+pub const ELSEWHERE: [(&str, &str); 5] = [
+    ("https://codepuppy.cn/catalog/", "/catalog/"),
+    ("https://mcp.supabase.com/", "/connector/"),
+    ("https://api.deepseek.com/", "/service/api.deepseek.com/"),
+    ("https://api.minimaxi.com/", "/service/api.minimaxi.com/"),
+    ("https://llm.example.com/", "/service/llm.example.com/"),
+];
 
 /// The network of Production: its own client, except that this computer is all there is.
 pub struct ThisComputer {
@@ -611,7 +669,7 @@ impl HttpExchangePort for ThisComputer {
             return Err(TransportFailure::Unreachable);
         };
         let local = HttpUrl::parse(&local).unwrap();
-        self.client.exchange(&HttpRequest::new(request.verb(), local, request.timeout()))
+        self.client.exchange(&request.answered_at(local))
     }
 }
 
@@ -743,6 +801,12 @@ pub struct EngineState {
     pub connectors: BTreeMap<String, &'static str>,
     /// Those of them that are a process on this computer: there is no service to sign in with.
     pub local: BTreeSet<String>,
+    /// Where an engine keeps its sign-ins. Those of this one are below, and the file only says that it has some.
+    pub database: PathBuf,
+    /// The sign-ins it keeps, each with the connector it is for.
+    pub sign_ins: BTreeMap<String, String>,
+    /// It does not let go of a sign-in.
+    pub clings: bool,
     /// The engine does not come up.
     pub broken: bool,
     /// The repositories it knows, as it lists them.
@@ -861,7 +925,9 @@ impl Engine {
         let document = |key| data_root.join(codepuppy_storage::relative_path(key));
         let platform = ["deepseek-v4-flash", "deepseek-v4-pro"].map(|model| (PLATFORM.to_owned(), model.to_owned()));
         let rules = document(LayoutKey::PolicyCapabilityRules);
-        let state = EngineState { platform: platform.to_vec(), rules, ..EngineState::default() };
+        let root = TempRoot::borrowed(data_root.to_path_buf(), BuildChannel::Dev);
+        let database = root.compose().engine_storage.database;
+        let state = EngineState { platform: platform.to_vec(), rules, database, ..EngineState::default() };
         let state = Arc::new(Mutex::new(state));
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
@@ -961,7 +1027,23 @@ impl Engine {
             ("GET", ["integration", id, "connect", "oauth", _]) => {
                 // The user agreed on the page: the engine holds the token from now on.
                 state.connectors.insert((*id).to_owned(), "disabled");
+                state.sign_ins.insert(format!("cred_{id}"), (*id).to_owned());
+                write(&state.database, b"");
                 data(json!({ "status": "complete" }))
+            }
+            ("GET", ["credential"]) => {
+                let row = |(id, of): (&String, &String)| {
+                    let value = json!({ "type": "oauth", "methodID": "oauth", "access": "FAKE-access" });
+                    json!({ "id": id, "integrationID": of, "label": "default", "value": value, "active": true })
+                };
+                data(state.sign_ins.iter().map(row).collect())
+            }
+            ("DELETE", ["credential", _]) if state.clings => refused(500, "UnknownError"),
+            ("DELETE", ["credential", id]) => {
+                if let Some(of) = state.sign_ins.remove(*id) {
+                    state.connectors.insert(of, "needs_auth");
+                }
+                Reply::Json(204, Value::Null)
             }
             (_, ["session", id, rest @ ..]) | (_, ["experimental", "session", id, rest @ ..]) => {
                 if !state.chats.contains_key(*id) {
@@ -1487,6 +1569,7 @@ impl World {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
@@ -1567,9 +1650,15 @@ pub fn node(rt: &Runtime<WindowShell>, key: &str) -> Option<Node> {
     host_of(rt).page(id_of(rt)).unwrap().find(key).cloned()
 }
 
+/// The word `label` names, unless it is a text.
+fn word(label: &ChoiceLabel) -> Option<&'static str> {
+    if let ChoiceLabel::Message(message) = label { Some(message) } else { None }
+}
+
 pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     match node(rt, key)? {
         Node::Badge { label: ChoiceLabel::Message(message), .. } => Some(message),
+        Node::Component(Component::Badge(badge)) => word(&badge.label),
         _ => None,
     }
 }
@@ -1593,8 +1682,10 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
 pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
     let shown = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), surface);
     match surface {
-        // Pages of the settings: their entries are in the sidebar there.
-        Surface::Models | Surface::Account if element(rt, surface.tab_key()).is_none() => {
+        // The page with the picker: its command leads there, and no entry.
+        Surface::Models => return show_models(rt),
+        // A page of the settings: its entry is in the sidebar there.
+        Surface::Account if element(rt, surface.tab_key()).is_none() => {
             press(rt, Surface::Settings.tab_key());
         }
         // The toggle of the rail is beside the chat, and closes it when it is open.
@@ -1605,6 +1696,15 @@ pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
         press(rt, surface.tab_key());
     }
     assert!(shown(rt), "{surface:?}");
+}
+
+/// Shows the page 「模型与服务商」, whose entry is in the sidebar of the settings.
+pub fn show_providers(rt: &mut Runtime<WindowShell>) {
+    let entry = Surface::Models.tab_key();
+    if element(rt, entry).is_none() {
+        press(rt, Surface::Settings.tab_key());
+    }
+    press(rt, entry);
 }
 
 /// Clicks into `field` and types `text` with the keyboard.
@@ -1643,18 +1743,14 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
 
 /// The message of a drawn notice, alert or card, or of a page that has nothing to show.
 pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
-    let node = node(rt, key)?;
-    let title = match &node {
-        Node::Alert { message, .. } | Node::Notice { message, .. } => return Some(message),
-        node => {
-            let card = <&PreviewCard>::try_from(node).ok().map(|card| &card.title);
-            let empty = || <&RailEmpty>::try_from(node).ok().map(|empty| &empty.title);
-            card.or_else(empty).or_else(|| <&InlineNotice>::try_from(node).ok().map(|notice| &notice.words))
-        }
-    };
-    match title? {
-        ChoiceLabel::Message(message) => Some(message),
-        ChoiceLabel::Text(_) => None,
+    match node(rt, key)? {
+        Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
+        Node::Component(Component::PreviewCard(card)) => word(&card.title),
+        Node::Component(Component::RailEmpty(empty)) => word(&empty.title),
+        Node::Component(Component::InlineNotice(notice)) => word(&notice.words),
+        Node::Component(Component::Banner(banner)) => word(&banner.words),
+        Node::Component(Component::SettingRow(row)) => word(&row.error?),
+        _ => None,
     }
 }
 
@@ -1691,6 +1787,16 @@ pub fn automation_row(rt: &Runtime<WindowShell>, name: &str) -> Option<String> {
 pub fn show_automation(rt: &mut Runtime<WindowShell>, name: &str) {
     let row = automation_row(rt, name).unwrap_or_else(|| panic!("{name} is not listed: {:?}", drawn(rt)));
     press(rt, &row);
+}
+
+/// Opens the select `key` and presses the option that shows `text`.
+pub fn choose_in(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
+    press(rt, key);
+    let of_it = |info: &ElementInfo| info.key.as_deref().is_some_and(|own| own.starts_with(&format!("{key}#")));
+    let option = rt.elements().into_iter().find(|info| of_it(info) && info.label.as_deref() == Some(text));
+    let option =
+        option.and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}: {:?}", drawn(rt)));
+    press(rt, &option);
 }
 
 /// Signs `subject` in through `button`: the press opens the browser, the operating system hands the

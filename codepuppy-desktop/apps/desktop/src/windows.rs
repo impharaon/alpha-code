@@ -17,6 +17,7 @@ use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
+use feature_models::providers::PLATFORM_SEARCH_KEY;
 
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
@@ -55,7 +56,10 @@ pub struct PresentedWorkspace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresentedPage {
     Settings(Box<PresentedSettings>),
+    /// The page of the models with the picker.
     Models(Box<feature_models::ViewProps>),
+    /// The page 「模型与服务商」, in the same place.
+    Providers(Box<feature_models::providers::ProvidersProps>),
     Customization(Box<feature_customization::ViewProps>),
     Automations(Box<feature_automation::ViewProps>),
 }
@@ -152,6 +156,8 @@ pub(crate) fn dots(typed: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
+    /// The search over the models of the platform.
+    PlatformSearch,
     WorkspaceFolder,
     Attachment,
     /// What a window writes for an automation.
@@ -180,6 +186,7 @@ impl PageTextField {
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::CustomProvider(field) => field.key(),
+            Self::PlatformSearch => PLATFORM_SEARCH_KEY,
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
             Self::Automation(input) => input.key(),
@@ -317,6 +324,9 @@ impl WindowState {
 
     fn text_on(&self, page: Surface, key: &str) -> Option<(PageTextField, &str)> {
         match page {
+            Surface::Models if key == PLATFORM_SEARCH_KEY => {
+                Some((PageTextField::PlatformSearch, self.parts.models().platform_query()))
+            }
             Surface::Models => {
                 let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;

@@ -731,14 +731,6 @@ impl Desk {
         assert!(!self.drawn(window, choice), "the selector closes with the choice");
     }
 
-    /// The key of the option of the list `key` that `window` shows as `text`.
-    fn option(&self, window: usize, key: &str, text: &str) -> String {
-        let options = self.windows[window].1.elements().into_iter();
-        let options = options.filter(|info| info.key.as_deref().is_some_and(|own| own.split('#').next() == Some(key)));
-        let mut said = options.filter(|info| [&info.text, &info.label].into_iter().flatten().any(|said| said == text));
-        said.next().and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"))
-    }
-
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
     /// conversation. Nothing of this needs an engine where it is known which models one has.
     fn begin_chat(&mut self, machine: &Machine, window: usize) {
@@ -857,7 +849,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
 
     // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
     // largest one. A press waits for no file, and no size is one the window cannot leave again.
-    desk.press(settings, "settings/followup-steer");
+    desk.press(settings, "settings/followup#1");
     desk.press(settings, "settings/tab-appearance");
     assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
     for size in [8, 72, 17] {
@@ -1294,8 +1286,13 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
     assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);
 
     // One item at most: the project's own comes first.
-    let one = desk.option(settings, "settings/memory-max-items-option", "1");
-    desk.set(settings, "settings/tab-memory", &one);
+    desk.press(settings, "settings/memory-max-items");
+    for key in [Key::Backspace, Key::Text("1".into()), Key::Enter] {
+        desk.rt(settings).key(KeyEvent { key, mods: Mods::NONE });
+        desk.turn();
+    }
+    desk.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
+    desk.turn();
     assert_eq!(desk.host.settings_snapshot().ui.unwrap().value.memory.max_items, 1);
     assert_eq!(told(&mut desk, "three", "reply-three"), [PROJECT_MEMORY]);
 
@@ -1421,7 +1418,7 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     let mut desk = Desk::new(host, &machine);
     let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
     desk.settle();
-    desk.press(settings, "settings/tab-permissions");
+    desk.press(settings, "settings/tab-tools");
     assert!(!desk.drawn(settings, "settings/auto-approve"), "the retired switch is on no page");
     desk.begin_chat(&machine, chat);
     let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
@@ -1781,7 +1778,7 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
 
     git(&["remote", "add", "origin", "git@github.com:owner/repo.git"]);
     let settings = desk.open(Surface::Settings);
-    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Permissions);
+    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Tools);
     desk.host.settings_action(desk.id(settings), page).unwrap();
     let listed = |desk: &Desk| match desk.host.page(desk.id(settings)).unwrap().find(feature_settings::SAVED_RULES) {
         Some(codepuppy_ui::Node::ActionList { entries, .. }) => entries.clone(),

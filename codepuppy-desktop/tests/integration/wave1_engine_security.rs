@@ -2928,7 +2928,7 @@ mod launch_inputs {
             /// The user takes the only folder that is open for good back on the page of the permissions.
             fn takes_back(&self, bench: &Bench, folder: &CanonicalDirectory) {
                 let page = self.host.open_window(Surface::Settings).window();
-                let permissions = SettingsAction::SelectSection(SettingsSectionTab::Permissions);
+                let permissions = SettingsAction::SelectSection(SettingsSectionTab::Tools);
                 self.host.settings_action(page, permissions).unwrap();
                 self.host.flush_background();
                 assert_eq!(self.listed(page), [folder.as_str()]);

@@ -1428,7 +1428,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     let (window, mut live) = Live::start(&host, &root, Surface::Models);
     let link = linked_beside(&root.path);
     let spellings = [
-        (format!("{plain}/"), "models", SettingsSectionTab::Models),
+        (format!("{plain}/"), "diagnostics", SettingsSectionTab::Diagnostics),
         (link.path.to_str().unwrap().to_owned(), "notifications", SettingsSectionTab::Notifications),
         (plain.clone(), "memory", SettingsSectionTab::Memory),
     ];

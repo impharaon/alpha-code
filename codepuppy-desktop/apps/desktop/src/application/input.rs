@@ -339,6 +339,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         match field {
             PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
+            PageTextField::PlatformSearch => core.search_platform(window, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
             PageTextField::Attachment => core.type_attachment(window, text),
             PageTextField::Automation(input) => core.type_automation(window, input, text),

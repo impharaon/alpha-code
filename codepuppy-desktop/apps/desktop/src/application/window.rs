@@ -22,6 +22,9 @@ impl HostCore {
             surface
         };
         state.summary.surface = surface;
+        if before == Surface::Models {
+            self.providers_left(window);
+        }
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
@@ -34,6 +37,15 @@ impl HostCore {
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
             self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        }
+    }
+
+    /// Switches `window` to the page that an entry of the sidebar or a link names `surface`. Of the models that is
+    /// the page of the settings; the one with the picker has a command of its own.
+    pub(super) fn enter_page(&mut self, window: WindowId, surface: Surface) {
+        match surface {
+            Surface::Models => self.show_providers(window),
+            surface => self.switch_surface(window, surface),
         }
     }
 }
@@ -255,6 +267,7 @@ impl DesktopHost {
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
+            CommandRoute::AddEndpoint => return self.add_endpoint(window),
             CommandRoute::Settings(action) => self.settings_action(window, action)?,
             CommandRoute::Workspace(action) => return self.workspace_action(window, action),
             CommandRoute::Customization(action) => return self.customization_action(window, action),

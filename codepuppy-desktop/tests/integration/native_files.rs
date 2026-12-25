@@ -189,7 +189,7 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
     opened(&mut rt, "home/configuration-open", &["the default one", "the file manager"]);
 
     go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the page", |rt| element(rt, "settings/capability-open").is_some());
     opened(&mut rt, "settings/capability-open", &["the default one"]);
 

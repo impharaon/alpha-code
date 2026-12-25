@@ -992,6 +992,7 @@ mod tests {
     use codepuppy_platform::system::scheduled_wake::{WakeTime, WakeTimes};
     use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+    use codepuppy_storage::FileMark;
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use codepuppy_ui::system::{LoginItemPort, LoginItemState, PowerChange};
 
@@ -1439,7 +1440,7 @@ mod tests {
         inbox: Arc<Inbox>,
         state: Mutex<EnginesState>,
         changed: Condvar,
-        /// The document of the user's services, which each of them reads as it starts.
+        /// The document of the user's services. Each of them marks as it starts what stands there, like the real one.
         services: OnceLock<PathBuf>,
     }
 
@@ -1455,16 +1456,16 @@ mod tests {
         taken_back_from: usize,
         /// How many had started when the user last replaced or removed a key.
         other_keys_from: usize,
-        /// What each read of the services of the user.
-        services: BTreeMap<EngineInstanceId, Option<Vec<u8>>>,
+        /// The mark of the user's services as each of them started.
+        services: BTreeMap<EngineInstanceId, Option<FileMark>>,
         /// The engine that started last.
         latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
     }
 
     impl Engines {
-        fn services(&self) -> Option<Vec<u8>> {
-            self.services.get().and_then(|document| std::fs::read(document).ok())
+        fn services(&self) -> Option<FileMark> {
+            self.services.get().map(|document| FileMark::of(document))
         }
 
         /// The engine that runs ends by itself.

@@ -1,7 +1,7 @@
 //! With the helper of the application, built here from its source, and a stand-in for brew in a folder of each test.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
@@ -461,7 +461,7 @@ fn an_engine_that_is_closed_ends_its_own_commands_and_no_others() {
     assert!(closed.has_ended(LONG));
     assert_eq!(pids.iter().filter(|pid| runs(pid)).count(), 0);
     assert!(others.iter().all(|pid| runs(pid)));
-    assert_eq!(ended(shell).2, Some(126));
+    assert_ne!(ended(shell).2, Some(0));
     assert!(!closed.bind(&lease.execution_id, 1));
     assert!(ask(&closed, bench.command("brew", &["list"])).is_err());
     drop(kept);
@@ -471,6 +471,41 @@ fn an_engine_that_is_closed_ends_its_own_commands_and_no_others() {
     }
     assert_eq!(others.iter().filter(|pid| runs(pid)).count(), 0);
     other_shell.wait().unwrap();
+}
+
+/// Scene `engineRestart`: an engine that broke down leaves the shells it started. One that installs has folders open
+/// nobody watches any more.
+#[test]
+fn an_installation_in_the_fence_ends_with_its_engine() {
+    let bench = Bench::new("left", STAYS);
+    program(&bench.folder.join("bin/cargo"), "#!/bin/sh");
+    let home = bench.folder.display().to_string();
+    let path = format!("{home}/bin:/usr/bin:/bin");
+    let left = |goes_on: bool| {
+        let engine = bench.engine_of(&[("PATH", &path), ("HOME", &home)]);
+        let words = "cargo install --root /opt/own x".to_owned();
+        let goes = engine.of_commands(&[words], &bench.folder, || None);
+        assert_eq!(goes.len(), 1);
+        let lease = engine.authorize(Vec::new(), goes).unwrap();
+        let mut shell = Command::new("/bin/sh");
+        let line = "trap '' TERM; sleep 60 & echo $!; wait";
+        let mut shell = shell.args(["-c", line]).process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = String::new();
+        BufReader::new(shell.stdout.take().unwrap()).read_line(&mut child).unwrap();
+        assert!(engine.bind(&lease.execution_id, shell.id()));
+        if goes_on {
+            // What a command leaves running once it has ended is the user's.
+            engine.finish(&lease.execution_id);
+        }
+        engine.close(PackageStop::EngineDisconnected);
+        assert!(engine.has_ended(LONG));
+        assert_eq!(runs(child.trim()), goes_on);
+        shell.kill().ok();
+        shell.wait().unwrap();
+        Command::new("/bin/kill").arg(child.trim()).stderr(Stdio::null()).status().unwrap();
+    };
+    left(false);
+    left(true);
 }
 
 /// Where the installation or change `command` goes for a user who tells their tools `told`, with stand-ins for the

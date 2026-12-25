@@ -33,6 +33,7 @@ use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
@@ -41,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::{OsSecretSource, constant_time_eq, mint_token, sha256};
 use crate::fs_identity::canonical_path;
 use crate::network::UserProxy;
+use crate::process::end_group;
 use crate::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES};
 pub use asked::ShellCommand;
 use claims::{ClaimService, Peer, ProcessIdentity};
@@ -49,7 +51,7 @@ pub use destinations::{Called, Destination, Landed, Work, may_write};
 pub use homebrew::HomebrewInstallation;
 use managers::Manager;
 pub use managers::{USUAL_DATA, cargo_caches, package_manager_variables, told_by_the_user, usual_places};
-use run::Run;
+use run::{Run, Running};
 
 /// How the helper begins the request for its command.
 pub(crate) const PROCESS_REQUEST: &[u8] = b"POST /codepuppy/package-manager/process HTTP/1.1\r\n";
@@ -307,17 +309,29 @@ impl EnginePackageManagers {
         landed
     }
 
-    /// Ends everything that runs for this engine. Nothing is started any more.
+    /// Ends everything that runs for this engine, the shells of its installations included: an engine that broke down
+    /// ends none of them, and they would go on with the folders open that were opened for them. Nothing is started any
+    /// more.
     pub fn close(&self, reason: PackageStop) {
-        let (ended, service) = {
+        let (ended, shells, service) = {
             let mut ledger = self.0.ledger();
             ledger.is_open = false;
             ledger.awaited.clear();
-            (std::mem::take(&mut ledger.executions), ledger.service.take())
+            let ended = std::mem::take(&mut ledger.executions);
+            let shells: Vec<_> = ended.values().filter_map(|execution| execution.shell?.running()).collect();
+            ledger.running += shells.len();
+            (ended, shells, ledger.service.take())
         };
         ended.into_values().for_each(|execution| execution.stop(reason));
         self.0.changed.notify_all();
         drop(service);
+        for shell in shells {
+            let engine = Arc::clone(&self.0);
+            thread::spawn(move || {
+                let _running = Running(&engine);
+                end_group(shell, run::GRACE);
+            });
+        }
     }
 
     /// Whether everything that was started has ended, which is waited for until `within` has passed.

@@ -368,6 +368,20 @@ fn signal_group(leader: u32, force: bool, timeout: Duration) -> TreeSignal {
     }
 }
 
+/// Asks the Unix process group `leader` leads to end, and kills what is left of it after `grace`. It may be of
+/// somebody else's making, so nobody here waits for its exit.
+pub(crate) fn end_group(leader: u32, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    signal_group(leader, false, SIGNAL_TIMEOUT);
+    while group_is_left(leader, SIGNAL_TIMEOUT) {
+        if Instant::now() >= deadline {
+            signal_group(leader, true, SIGNAL_TIMEOUT);
+            return;
+        }
+        thread::sleep(DRAIN_POLL);
+    }
+}
+
 /// Whether the Unix process group `leader` led still has a process.
 fn group_is_left(leader: u32, timeout: Duration) -> bool {
     let args = ["-0", "--", &format!("-{leader}")].map(OsString::from).to_vec();

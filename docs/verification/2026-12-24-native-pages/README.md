@@ -21,7 +21,7 @@ bun scripts/native-pages/shot.ts native   <页|all> <light|dark|both>
 bun scripts/native-pages/shot.ts sheet    <页|all>
 ```
 
-页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations` `automations-new` `automations-content` `automations-settings`，右栏的 `files` `changes` `comments` `terminal` `preview` `code` `block`。
+页名：`home` `chat` `composer` `model-picker` `approval` `settings` `settings-tools` `settings-sites` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations` `automations-new` `automations-content` `automations-settings`，右栏的 `files` `changes` `comments` `terminal` `preview` `code` `block`。
 
 - 图在仓外：`~/.cache/cp-native-u30/shots/pages/`，用 `CODEPUPPY_SHOTS` 可改。每页有 `<页>-<明暗>-<released|native>.png`，拼图是 `sheet-<页>.png`：左正式版、右原生端，上明下暗。
 - 每张图旁边有同名 `.txt`，写着画出的每个控件和文字的位置与大小；正式版一侧还有字号、字重、颜色、底色和圆角。照着它量，不用在图上数像素。
@@ -90,7 +90,16 @@ W-01 到 W-15 说的是换框架以前的样子：图标栏、标题栏、左栏
 | C-12 | 缺 | 点开的步骤带输出的末尾几行和「开发者详情」 | 只有命令 |
 | C-13 | 缺 | 失败的一轮写出错误的名字（`APIError`） | 只有原因 |
 | C-14 | 缺 | 子任务、待办列表、本轮改动、「正在重试」、「已停止」 | 没有：这些事实没有传到这一页 |
-| C-15 | 文 | 自己的工具写「Code Puppy 云」「Code Puppy 内置」，步骤和审批都是 | 正式装配没有登记哪些工具是自己的，云端工具和随包连接器都写成第三方 |
+| C-15 | 文 | 审批卡片写出自己的工具是「Code Puppy 云」还是「Code Puppy 内置」 | 步骤已经写对。卡片第一次问某个工具时还写「第三方」：引擎先问、后报这次调用，卡片只认之前报过的调用 |
+
+C-12 到 C-14 要的事实，正式版取自这里：
+
+- **点开的步骤（C-12）**：命令还在跑时的输出按 `metadata.shellID` 逐页读（[`engine-events.ts`](../../../packages/ui-mac/src/renderer/services/engine-events.ts) 的 `streamShell`）；每种工具画什么、各处最多多长在 [`tool-card-model.ts`](../../../packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/tool-card-model.ts)，「开发者详情」在同一目录的 `tool-cards.tsx`。
+- **失败的原因（C-13）**：出错文字开头的 `[codepuppy:<原因>|<主机>]`（主机可以没有）由 [`codepuppy-net-failure.ts`](../../../packages/schema/src/codepuppy-net-failure.ts) 写和读，九层各一句，在 [`net-failure-copy.ts`](../../../packages/ui-mac/src/renderer/codepuppy-ui/net-failure-copy.ts)。原生端还没有读它的地方。
+- **待办和子任务（C-14）**：待办取最后一次 `todowrite`，只在这一轮还在跑、又有没做完的一条时停在输入框上方（[`session-dock-core.ts`](../../../packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-dock-core.ts) 的 `todoDockVisible`）；子任务的进度在 [`session-dock.tsx`](../../../packages/ui-mac/src/renderer/features/session-dock/session-dock.tsx)。
+- **本轮改动（C-14）**：最多 24 个文件，写名字、大小或增减行数（`tool-cards.tsx`）。原生端右栏已经在读同一份事实：`EngineConnectionHandle::turn_changes`。
+- **「正在重试」（C-14）**：原生端已有 `TurnPhase::Retries { attempt, message }`，页面只写了「正在重试」，没写第几次、为什么。
+- **「已停止」（C-14）**：是不是用户停的，正式版记在 [`user-stopped-turns.ts`](../../../packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/user-stopped-turns.ts)；「继续生成」发的是一条带 `codepuppyContinue` 标记的「继续」。一个字都没回的一轮写「模型没有返回内容」，原生端的词 `ConversationTurnEmpty` 已有，没有人用。
 
 ### 输入框（I）
 
@@ -146,6 +155,18 @@ W-01 到 W-15 说的是换框架以前的样子：图标栏、标题栏、左栏
 | ~~S-19~~ | ~~缺~~ | ~~「诊断与恢复」的导出诊断日志、重启本地引擎、未恢复问题；有未恢复问题时顶栏也有「问题 N」~~ | ~~没有~~ |
 | ~~S-20~~ | ~~位~~ | ~~「清除数据」在系统菜单里，用系统的框选级别；服务地址没有页面~~ | ~~清除登录凭据、重置本地应用数据和服务地址在「诊断与恢复」最下面~~ |
 
+### 设置里的「工具与网络」（N）
+
+`settings-tools` 是这一页的开头，`settings-sites` 是滚到最下面。两侧都从开着的对话过去，用同一份工具清单：仓内引擎真实列出的 21 个本地工具和 20 个插件工具。没有划掉的是现在还不同的。
+
+| 号 | 类 | 正式版 | 原生端 |
+| --- | --- | --- | --- |
+| N-01 | 位 | 「开发者详情」11 号字、行高 29，没有箭头，上面是虚线 | 用折叠组件：13 号字、行高 32，左边有箭头，上面是实线 |
+| N-02 | 位 | 「已允许的文件夹与命令」「联网站点」「自动放行记录」三张表上下贴着，两条边线重在一起 | 表与表之间留 24 和 12 |
+| N-03 | 多 | 没有 | 第一张表下面一行：「收回的文件夹从下一轮对话、新开的终端起不能再写入；正在进行的不受影响」 |
+| N-04 | 多 | 没有 | 最后一张卡「引擎与扩展能力配置」：整份能力配置的文本框和保存键 |
+| N-05 | 位 | 选择框宽 65 | 宽 69，字和箭头之间多 4 |
+
 ### 账户（U）
 
 划掉的都已照正式版做好，配对图在 `~/.cache/cp-native-u30/shots/account/`，还多了六种样子：没登录、额度用完、往下滚到账单、读取中、读不到、头像菜单（页名都以 `account-` 开头）。
@@ -188,7 +209,7 @@ W-01 到 W-15 说的是换框架以前的样子：图标栏、标题栏、左栏
 | T-18 | 位 | 运行记录「操作」一列右边留 8 点，按钮之间隔 2 点 | 右边留 12，隔 6，与其余各列同一种边距 |
 | T-19 | 位 | 详情里三格数字和标签往下 | 高 2 到 4 点 |
 | T-20 | 位 | 「时间」「单次最长」的选择框宽 65 和 75 | 各宽 4 点 |
-| T-21 | 文 | 运行位置：「本机运行时需要 Code Puppy 保持打开，消耗平台额度」 | 「Code Puppy 退出后也会到点运行，电脑关机时不运行」。原生端退出后由系统叫醒，前半句不再成立；没有说额度 |
+| T-21 | 文 | 运行位置：「本机运行时需要 Code Puppy 保持打开，消耗平台额度」；选了云端以后不说额度 | 「Code Puppy 退出后也会到点运行，电脑关机时不运行；云端运行用平台模型，消耗平台额度」。原生端退出后由系统叫醒，前半句不再成立；换到云端以前就说明用谁的模型和额度，任务自己用平台模型时说两处都消耗平台额度 |
 
 ### 右栏（R）
 
@@ -201,7 +222,7 @@ W-01 到 W-15 说的是换框架以前的样子：图标栏、标题栏、左栏
 
 ## 没有比的
 
-- 设置的其余九节、模型选择往下滚的自带密钥表单。搜索浮层两侧都有，没有画成对的图。右栏里没有成对图的：文件夹的切换、全部改动、本次产出、表格、JSON、图片、录音和视频、Office 文件、预览失败。
+- 设置里常规、工具与网络之外的八节、模型选择往下滚的自带密钥表单。搜索浮层两侧都有，没有画成对的图。右栏里没有成对图的：文件夹的切换、全部改动、本次产出、表格、JSON、图片、录音和视频、Office 文件、预览失败。
 - 悬停、按下、拖动、动画、滚动条，以及 960 宽和更窄的窗口（对话按 760 宽比过）。
 - Windows。
 - 正式版的主进程和引擎。替身给不出的只有三处，画面上看不到：右栏预览的按键、扩展包已看过的标记、会话已看过的回执。

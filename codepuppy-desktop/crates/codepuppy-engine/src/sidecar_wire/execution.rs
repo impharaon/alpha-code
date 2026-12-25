@@ -4,7 +4,10 @@
 
 use std::fmt;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
+use codepuppy_permissions::egress_documents::EgressSessionRef;
+use codepuppy_permissions::egress_notice::{EgressNotice, EgressWord};
+use codepuppy_permissions::network_activity::{RunningWork, WorkKind, WorkReport};
 use codepuppy_permissions::tool_policy::{ToolPolicyPartition, ToolPolicyRecord};
 use codepuppy_permissions::unfence::UnfenceRefusal;
 use serde::{Deserialize, Serialize};
@@ -144,44 +147,79 @@ impl UnfenceReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkActivityReport {
     pub seq: u64,
-    /// The session each of them belongs to. What it is is not modelled here yet.
-    pub sessions: Vec<EngineSessionRef>,
+    pub work: WorkReport,
 }
 
-#[derive(Deserialize)]
+/// `NetworkActivity` of `network-egress-wire.ts`.
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum NetworkActivity {
     Tool {
+        #[serde(rename = "invocationID")]
+        invocation: String,
         #[serde(rename = "ref")]
         call: ToolRef,
+        tool: String,
     },
     Shell {
-        session: EngineSessionRef,
+        session: EgressSessionRef,
+        #[serde(rename = "shellID")]
+        shell: String,
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ToolRef {
     generation: u64,
     #[serde(rename = "sessionID")]
-    session_id: String,
-    directory: String,
+    session: SessionId,
+    directory: CanonicalDirectory,
+    #[serde(rename = "messageID")]
+    message: MessageId,
+    #[serde(rename = "callID")]
+    call: String,
 }
 
-impl NetworkActivity {
-    fn session(self) -> EngineSessionRef {
-        match self {
-            Self::Tool { call: ToolRef { generation, session_id, directory } } => {
-                EngineSessionRef { generation, session_id, directory }
+impl From<NetworkActivity> for RunningWork {
+    fn from(activity: NetworkActivity) -> Self {
+        match activity {
+            NetworkActivity::Tool {
+                invocation,
+                tool,
+                call: ToolRef { generation, session, directory, message, call },
+            } => {
+                let session = EgressSessionRef { generation, session, directory };
+                Self::new(WorkKind::Tool { invocation, message, call, tool }, session)
             }
-            Self::Shell { session } => session,
+            NetworkActivity::Shell { session, shell } => Self::new(WorkKind::Shell(shell), session),
+        }
+    }
+}
+
+impl From<&RunningWork> for NetworkActivity {
+    fn from(RunningWork { kind, session, .. }: &RunningWork) -> Self {
+        let session = session.clone();
+        match kind.clone() {
+            WorkKind::Tool { invocation, message, call, tool } => {
+                let EgressSessionRef { generation, session, directory } = session;
+                Self::Tool { invocation, tool, call: ToolRef { generation, session, directory, message, call } }
+            }
+            WorkKind::Shell(shell) => Self::Shell { session, shell },
         }
     }
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NetworkOp {
+    Enter,
+    Leave,
+}
+
+#[derive(Deserialize)]
 pub(super) struct NetworkActivityBody {
     seq: u64,
+    op: NetworkOp,
     activity: NetworkActivity,
 }
 
@@ -192,14 +230,18 @@ pub(super) struct NetworkSnapshotBody {
 }
 
 impl From<NetworkActivityBody> for NetworkActivityReport {
-    fn from(NetworkActivityBody { seq, activity }: NetworkActivityBody) -> Self {
-        Self { seq, sessions: vec![activity.session()] }
+    fn from(NetworkActivityBody { seq, op, activity }: NetworkActivityBody) -> Self {
+        let work = match op {
+            NetworkOp::Enter => WorkReport::Began(activity.into()),
+            NetworkOp::Leave => WorkReport::Ended(activity.into()),
+        };
+        Self { seq, work }
     }
 }
 
 impl From<NetworkSnapshotBody> for NetworkActivityReport {
     fn from(NetworkSnapshotBody { seq, activities }: NetworkSnapshotBody) -> Self {
-        Self { seq, sessions: activities.into_iter().map(NetworkActivity::session).collect() }
+        Self { seq, work: WorkReport::All(activities.into_iter().map(RunningWork::from).collect()) }
     }
 }
 
@@ -217,6 +259,58 @@ pub(super) struct NetworkAttachedMessage {
     #[serde(rename = "type")]
     pub message_type: &'static str,
     pub generation: u64,
+}
+
+/// `EgressNotice` of `network-egress-wire.ts`.
+#[derive(Serialize)]
+pub(super) struct EgressNoticeMessage<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    #[serde(rename = "requestID")]
+    request: &'a str,
+    destination: NoticeDestination<'a>,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'static str>,
+    sessions: Vec<&'a EgressSessionRef>,
+    activities: Vec<NetworkActivity>,
+    /// Never known, and never claimed.
+    attribution: &'static str,
+}
+
+#[derive(Serialize)]
+struct NoticeDestination<'a> {
+    host: &'a str,
+    port: u16,
+}
+
+impl<'a> From<&'a EgressNotice> for EgressNoticeMessage<'a> {
+    fn from(EgressNotice { request, destination, word, to }: &'a EgressNotice) -> Self {
+        let (state, detail) = match word {
+            EgressWord::Waiting => ("waiting", None),
+            EgressWord::UserDenied => ("denied", Some("user-denied")),
+            EgressWord::NonPublic => ("denied", Some("non-public")),
+            EgressWord::ThisComputer => ("denied", Some("this-computer")),
+            EgressWord::TimedOut => ("timed-out", None),
+            EgressWord::Allowed => ("allowed", None),
+        };
+        let mut sessions: Vec<&EgressSessionRef> = Vec::new();
+        for session in to.iter().map(RunningWork::session) {
+            if !sessions.contains(&session) {
+                sessions.push(session);
+            }
+        }
+        Self {
+            message_type: kind::NETWORK_NOTICE,
+            request: request.as_str(),
+            destination: NoticeDestination { host: destination.host(), port: destination.port() },
+            state,
+            detail,
+            sessions,
+            activities: to.iter().map(NetworkActivity::from).collect(),
+            attribution: "unknown",
+        }
+    }
 }
 
 // ── credentials ─────────────────────────────────────────────────────────────────────────────

@@ -8,8 +8,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { LoadAPIKeyError } from "@ai-sdk/provider"
-import { platformCredentialHeader, platformRequestCredentialHeader } from "./platform-credential-header"
-import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
+import { currentPlatformRequestCredentialHeader, platformCredentialHeader, platformRequestCredentialHeader } from "./platform-credential-header"
+import { __resetCodePuppyCredentialsForTests, installCodePuppyCredentialSource, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
 
 const GW = "https://gw.example/v1"
 const SENTINEL = "SENTINEL-PLATFORM-CREDENTIAL-41b7"
@@ -120,3 +120,50 @@ describe("platformRequestCredentialHeader —— http.request 上按请求地址
   })
 })
 
+describe("currentPlatformRequestCredentialHeader —— 每次请求向主进程要现在有效的那一枚", () => {
+  const requestURL = `${GW}/chat/completions`
+  const entry = (value: string) => ({ [keyFile]: { value, use: { kind: "inline" as const } } })
+  const ask = (more: { signal?: AbortSignal; patienceMs?: number } = {}) =>
+    currentPlatformRequestCredentialHeader({ requestURL, platform: platformWith(`{file:${keyFile}}`), ...more })
+
+  test("手上那枚已过期 ⇒ 带主进程现在给的;主进程那里也过期了 ⇒ 等到续期推来的那一枚,不带旧的", async () => {
+    let held = entry(`${SENTINEL}-NOW`)
+    installCodePuppyCredentialSource(async () => held)
+    handOver(`${SENTINEL}-ENDED`)
+    expect(await ask()).toBe(`Bearer ${SENTINEL}-NOW`)
+    held = entry("")
+    const waiting = ask()
+    expect(await Promise.race([waiting, new Promise((resolve) => setTimeout(() => resolve("waits"), 250))])).toBe("waits")
+    handOver(`${SENTINEL}-RENEWED`)
+    expect(await waiting).toBe(`Bearer ${SENTINEL}-RENEWED`)
+  })
+
+  test("没有这一项 ⇒ 立即以具名错误结束;一直没续上 / 这一轮被停止 ⇒ 也是;主进程答不出 ⇒ 用手上这张", async () => {
+    const refused = async (run: Promise<unknown>) => {
+      const thrown = await run.then(() => undefined, (error: unknown) => error)
+      expect(LoadAPIKeyError.isInstance(thrown)).toBe(true)
+    }
+    await refused(ask())
+    let held: Partial<ReturnType<typeof entry>> = {}
+    installCodePuppyCredentialSource(async () => held as ReturnType<typeof entry>)
+    handOver(SENTINEL)
+    await refused(ask())
+    held = entry("")
+    await refused(ask({ patienceMs: 200 }))
+    const stop = new AbortController()
+    const stopped = refused(ask({ signal: stop.signal }))
+    stop.abort()
+    await stopped
+    handOver(SENTINEL)
+    installCodePuppyCredentialSource(() => Promise.reject(new Error("no reply")))
+    expect(await ask()).toBe(`Bearer ${SENTINEL}`)
+  })
+
+  test("别的节点的请求不问主进程", async () => {
+    let asked = 0
+    installCodePuppyCredentialSource(async () => (asked++, {}))
+    const platform = platformWith(`{file:${keyFile}}`)
+    expect(await currentPlatformRequestCredentialHeader({ requestURL: "https://api.deepseek.com/v1/chat/completions", platform })).toBeUndefined()
+    expect(asked).toBe(0)
+  })
+})

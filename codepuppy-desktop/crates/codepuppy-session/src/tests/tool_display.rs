@@ -9,7 +9,7 @@ use crate::Command;
 use crate::service::SessionService;
 use crate::timeline::{PartContent, PartPayload, TimelineEvent};
 use crate::tool_display::{
-    CallFacts, MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, REDACTED, RedactionReason, ReportedToolCall,
+    CallFacts, MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, OwnTools, REDACTED, RedactionReason, ReportedToolCall,
     ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings,
     sanitize, scrub_secrets, verify_authority,
 };
@@ -225,6 +225,60 @@ fn verified_first_party_authorities_keep_their_badge_and_content() {
     assert_eq!((builtin.provenance(), builtin.redacted_reason), (ToolProvenance::Builtin, None));
 }
 
+/// What comes with the application is told by the lists it carries: whatever version of it ran the call, wherever
+/// the application lay, and whichever of its connectors it was. No list makes another tool one of them, not under
+/// the very binding of one, and none is one that does not claim to be.
+#[test]
+fn a_tool_that_comes_with_the_application_is_its_own_in_every_version_and_no_other_is() {
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    let own = TrustedToolBindings::of(OwnTools {
+        of_the_cloud: names(&["cloud_web_search"]),
+        of_the_extension: names(&["cloud_web_search", "codepuppy_document"]),
+        of_connectors: names(&["read_docx"]),
+    });
+    let shown = |id: &str, origin, claim: ToolAuthority| {
+        let card = ToolDisplaySnapshotV1::from_report(report_of(id, origin, claim), &own);
+        (card.provenance(), card.is_metadata_only())
+    };
+    let cloud =
+        |byte, id: &str| ToolAuthority::CodepuppyCloud { binding_id: id.to_owned(), evidence_digest: digest(byte) };
+    let bundled =
+        |byte, id: &str| ToolAuthority::CodepuppyBundled { binding_id: id.to_owned(), evidence_digest: digest(byte) };
+    let (plugin, mcp) = (ToolOrigin::Plugin, ToolOrigin::Mcp);
+    const EXTENSION: &str = "plugin:codepuppy-ext";
+    const DOCUMENT: &str = "plugin:%2FApplications%2FCode Puppy.app%2Fserver.js:codepuppy_document";
+    const WORD: &str = "mcp:codepuppy-word:read_docx";
+    // The digests of an earlier version and of this one.
+    for byte in [0x11, 0x22] {
+        assert_eq!(shown(CLOUD_SEARCH, plugin, cloud(byte, CLOUD_BINDING)), (ToolProvenance::CodepuppyCloud, false));
+        for id in [DOCUMENT, "plugin:%2FUsers%2Fann%2FCode Puppy.app%2Fserver.js:codepuppy_document"] {
+            assert_eq!(shown(id, plugin, bundled(byte, EXTENSION)), (ToolProvenance::Builtin, false), "{id}");
+        }
+        assert_eq!(shown(WORD, mcp, bundled(byte, "mcp:codepuppy-word")), (ToolProvenance::Connector, false));
+    }
+    for (id, origin, claim) in [
+        // One that is not listed, or not as what it says it is.
+        ("plugin:codepuppy-cloud:cloud_tidy", plugin, cloud(0x11, CLOUD_BINDING)),
+        ("plugin:%2Fserver.js:codepuppy_tidy", plugin, bundled(0x11, EXTENSION)),
+        ("mcp:codepuppy-word:write_anything", mcp, bundled(0x11, "mcp:codepuppy-word")),
+        (DOCUMENT, plugin, cloud(0x11, CLOUD_BINDING)),
+        (CLOUD_SEARCH, plugin, bundled(0x11, EXTENSION)),
+        // One of another owner that is called the same.
+        ("plugin:%2Fserver.js:cloud_web_search", plugin, cloud(0x11, CLOUD_BINDING)),
+        ("mcp:search:cloud_web_search", mcp, cloud(0x11, CLOUD_BINDING)),
+        ("mcp:docs:read_docx", mcp, bundled(0x11, "mcp:codepuppy-word")),
+        ("mcp:docs:codepuppy_document", mcp, bundled(0x11, EXTENSION)),
+        // The right one with what vouches for another, for nothing or without any evidence.
+        (DOCUMENT, plugin, bundled(0x11, "mcp:codepuppy-word")),
+        (WORD, mcp, bundled(0x11, "mcp:")),
+        (WORD, mcp, bundled(0, "mcp:codepuppy-word")),
+        (WORD, mcp, ToolAuthority::NotAsserted),
+        (DOCUMENT, plugin, ToolAuthority::NotAsserted),
+    ] {
+        assert_eq!(shown(id, origin, claim.clone()), (ToolProvenance::ThirdParty, true), "{id} by {claim:?}");
+    }
+}
+
 #[test]
 fn honest_third_party_cards_are_metadata_only() {
     let card = ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Mcp, ToolAuthority::NotAsserted), &trusted());
@@ -299,4 +353,20 @@ fn the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance() 
     let card = card_of(&sessions);
     assert_eq!((card.origin, card.authority.clone()), (ToolOrigin::Plugin, cloud(0xab)));
     assert_eq!(card.status, ToolCallStatus::Completed);
+}
+
+/// An engine that finds a call of the one before it knows no more of whose tool that was: the provenance is stored with
+/// the end of a call. What the card says of it stays, and nothing of such a report is shown.
+#[test]
+fn a_report_that_vouches_for_nothing_says_only_how_the_call_stands() {
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::SetTrustedToolBindings { bindings: trusted() }).unwrap();
+    let mut card_after = |seq, origin, claim, status| {
+        sessions.apply_live_event(session("ses_1"), live(1, seq, tool_event(origin, claim, status)));
+        card_of(&sessions)
+    };
+    let ours = card_after(1, ToolOrigin::Plugin, cloud(0xab), ToolCallStatus::Running);
+    assert!(!ours.summary.is_empty() && !ours.is_metadata_only());
+    let later = card_after(2, ToolOrigin::Plugin, ToolAuthority::NotAsserted, ToolCallStatus::Unknown);
+    assert_eq!(later, ToolDisplaySnapshotV1 { status: ToolCallStatus::Unknown, ..ours });
 }

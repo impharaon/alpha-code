@@ -98,7 +98,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   other.made?.(bundle)
   const sourceCommit = git("rev-parse", "HEAD").trim()
   const source = (path: string) => git("show", `${sourceCommit}:${path}`)
-  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: NODE_VERSION, engine: ENGINE_VERSION }, source)
+  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: NODE_VERSION, engine: ENGINE_VERSION, repaired: [] }, source)
   const runtime = (other.manifest?.(made) ?? made) as RuntimeManifest
   write(engine(RUNTIME_MANIFEST), JSON.stringify(runtime))
   const timestamp = new Date(git("show", "-s", "--format=%cI", sourceCommit).trim()).toISOString()
@@ -392,8 +392,8 @@ onMac("each script that runs a candidate ends before it unpacks or starts one th
   const temporary = join(folder, "temporary")
   mkdirSync(temporary)
   // The one that starts the candidate's own program goes last: what the others say is not hidden by it.
-  for (const script of ["verify-t22-t25.ts", "verify-services.ts", "run-benchmarks.ts", "verify-candidate.ts"]) {
-    const { status, stderr } = spawnSync(process.execPath, [join(import.meta.dir, script), "--bundle", bundle], { encoding: "utf8", env: { ...process.env, TMPDIR: temporary } })
+  for (const script of ["verify-t22-t25.ts", "verify-services.ts", "verify-permissions.ts", "verify-scenes.ts", "run-benchmarks.ts", "verify-candidate.ts"]) {
+    const { status, stderr } = spawnSync(process.execPath, [join(import.meta.dir, script), "--bundle", bundle, ...(script === "verify-scenes.ts" ? ["--evidence", temporary] : [])], { encoding: "utf8", env: { ...process.env, TMPDIR: temporary } })
     expect(status, `${script}: ${stderr}`).not.toBe(0)
     expect(stderr, script).toContain("mac-arm64.zip is not the file the manifest names")
     expect(readdirSync(temporary), script).toEqual([])

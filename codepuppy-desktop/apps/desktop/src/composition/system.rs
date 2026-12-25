@@ -28,6 +28,8 @@ use codepuppy_platform::{
 use codepuppy_storage::chats::ChatsDatabase;
 use codepuppy_storage::resolve_data_layout;
 
+use super::managed_engine::EngineInstall;
+use super::own_tools::own_tools;
 use super::production::Watched;
 use crate::application::system::SystemPorts;
 use crate::application::system::chats::Chats;
@@ -52,7 +54,8 @@ impl SystemPorts {
         let licences = program.as_deref().and_then(packaged_resources).map(|files| files.join(LICENCES));
         let command_line = program.as_deref().and_then(command_line);
         let relaunch = program.map(|program| Arc::new(SystemRelaunch::new(&program, started_with())) as Arc<_>);
-        Self { updates, changelog, logs, relaunch, licences, command_line, ..Self::default() }
+        let own_tools = own_tools(&EngineInstall::of_this_application(layout));
+        Self { updates, changelog, logs, relaunch, licences, command_line, own_tools, ..Self::default() }
     }
 
     /// The same with the logs of the engines that work on `storage` and the chats they write to `chats`, and with

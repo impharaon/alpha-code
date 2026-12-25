@@ -13,9 +13,10 @@
     reason = "SettingsWriteResult is the frozen submission contract; its rejection carries the authoritative value"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
     CodePuppySettings, SettingsAuthority, SettingsWriteError, SettingsWriteRejection, SettingsWriteResult,
@@ -47,6 +48,15 @@ pub enum SettingsReadError {
 /// The queue's own state; the published snapshot is not in it.
 struct Inner {
     seen: VecDeque<SettingsAuthority>,
+    /// What the last change of each window made, and which revision that window had been shown then.
+    made: BTreeMap<WindowId, (Option<RevisionToken>, SettingsAuthority)>,
+}
+
+/// The settings as `window` changes them, which was `shown` them ([`SettingsService::shown_to`]).
+pub struct ShownTo<'a, P> {
+    service: &'a SettingsService<P>,
+    window: WindowId,
+    shown: Option<SettingsAuthority>,
 }
 
 impl Inner {
@@ -171,7 +181,7 @@ impl<P: Ports> SettingsService<P> {
     pub fn new(ports: P) -> Self {
         Self {
             ports,
-            inner: Mutex::new(Inner { seen: VecDeque::new() }),
+            inner: Mutex::new(Inner { seen: VecDeque::new(), made: BTreeMap::new() }),
             published: Mutex::new(Arc::new(Snapshot::unread())),
         }
     }
@@ -325,6 +335,11 @@ impl<P: Ports> SettingsService<P> {
         self.submit_ui(Some(&base.value), &base.revision, candidate)
     }
 
+    /// The settings for a change of `window`, which was `shown` them.
+    pub const fn shown_to(&self, window: WindowId, shown: Option<SettingsAuthority>) -> ShownTo<'_, P> {
+        ShownTo { service: self, window, shown }
+    }
+
     /// Background requesters change only their own fields; `v`, `endpoints` and `ui` are
     /// carried over, an invalid `ui` byte-exact.
     fn patch_sections(&self, edit: impl FnOnce(&mut Sections)) -> Result<Snapshot, DomainError> {
@@ -444,6 +459,43 @@ impl<P: Ports> SettingsService<P> {
             Command::PatchDesktopField(patch) => self.patch_desktop_field(patch),
             Command::PatchUpdater(updater) => self.patch_updater(updater),
         }
+    }
+}
+
+impl<P: Ports> ShownTo<'_, P> {
+    fn named(&self) -> Option<RevisionToken> {
+        self.shown.as_ref().map(|shown| shown.revision.clone())
+    }
+
+    /// What the change is made to: what the window was shown. Until it is shown its own last change that is what this
+    /// made, so of two changes of the same setting the later one holds. What it was shown may be what is stored once
+    /// more, as after a clear: then that change is gone. A window that showed the defaults, of a document that is whole
+    /// by now, changes what is stored.
+    fn base(&self) -> Option<SettingsAuthority> {
+        let (named, stored) = (self.named(), self.service.shared_snapshot().ui.clone());
+        let is_stored = stored.as_ref().map(|stored| &stored.revision) == named.as_ref();
+        let inner = self.service.lock();
+        let made = inner.made.get(&self.window).filter(|(over, _)| !is_stored && *over == named);
+        made.map(|(_, made)| made.clone()).or_else(|| self.shown.clone()).or(stored)
+    }
+
+    fn made(self, result: SettingsWriteResult) -> SettingsWriteResult {
+        if let Ok(success) = &result {
+            self.service.lock().made.insert(self.window, (self.named(), success.authority.clone()));
+        }
+        result
+    }
+
+    /// [`SettingsService::edit_ui`] of what the window sees.
+    pub fn edit_ui(self, edit: impl FnOnce(&mut CodePuppySettings) -> bool) -> SettingsWriteResult {
+        let edited = self.service.edit_ui(self.base().as_ref(), edit);
+        self.made(edited)
+    }
+
+    /// [`SettingsService::repair`], pressed in the window.
+    pub fn repair(self, replacement_ui: Option<CodePuppySettings>) -> SettingsWriteResult {
+        let repaired = self.service.repair(replacement_ui);
+        self.made(repaired)
     }
 }
 

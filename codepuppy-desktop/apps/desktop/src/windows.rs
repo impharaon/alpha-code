@@ -14,6 +14,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
 use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
+use codepuppy_settings::DocumentState;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_customization::{PageDialog, Shown};
@@ -24,6 +25,7 @@ use feature_settings::ProblemView;
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
+use crate::application::tool_rules::RulesOf;
 use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
@@ -106,6 +108,8 @@ impl PresentedPage {
 pub struct PresentedSettings {
     /// The rules it listed, with where they are saved; `None` until they were read.
     pub(crate) rules: Option<SavedRules>,
+    /// Whose rules of the tools it showed.
+    pub(crate) tools: Option<RulesOf>,
     pub props: feature_settings::ViewProps,
 }
 
@@ -117,6 +121,8 @@ pub struct Presented {
     pub system_dark: bool,
     /// The settings authority the window showed: its edit base.
     pub settings: Option<SettingsAuthority>,
+    /// What the document of the settings was then.
+    pub document: DocumentState,
     /// The account epoch the window showed; its account presses carry it, so a press in a window
     /// still showing an earlier account is dropped.
     pub account_epoch: AccountEpoch,
@@ -212,6 +218,8 @@ pub(crate) enum PageTextField {
     ChatName,
     /// The search over everything.
     Palette,
+    /// The search of the tools in the settings.
+    ToolSearch,
 }
 
 impl PageTextField {
@@ -233,6 +241,7 @@ impl PageTextField {
             Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
+            Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
         }
     }
 
@@ -386,6 +395,8 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
+            Surface::Settings => (key == feature_settings::tool_rules::TOOL_SEARCH)
+                .then_some((PageTextField::ToolSearch, self.parts.tool_rules().query())),
             Surface::Customization => match key {
                 feature_customization::IMPORT_INPUT_KEY => {
                     Some((PageTextField::Import, self.parts.extensions().import_input()))
@@ -398,7 +409,7 @@ impl WindowState {
                 }
                 _ => None,
             },
-            Surface::Automations | Surface::Settings | Surface::Account => None,
+            Surface::Automations | Surface::Account => None,
         }
     }
 

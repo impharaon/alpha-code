@@ -12,10 +12,11 @@ use codepuppy_ui::components::{
 use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, nodes};
 
 use crate::{
-    ADD, ADD_ROWS, ATTACHED_FILES, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER,
-    ExecutionView, FOLDER, FOLDERS, HELD, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OffersView, PLAN,
-    PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, RECONCILING, REJECTED, SEND, STOP, SubmissionState, TIER_ASK,
-    TIER_BUTTON, TIER_COMMAND, TIERS, ViewProps, comments, models, record, turns,
+    ADD, ADD_ROWS, ATTACHED_FILES, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER, CUT_OFF,
+    ExecutionView, FOLDER, FOLDERS, HELD, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OUT_OF_REACH,
+    OffersView, PLAN, PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, READ_AGAIN, READ_AGAIN_COMMAND, RECONCILING,
+    REJECTED, SEND, STOP, SubmissionState, TIER_ASK, TIER_BUTTON, TIER_COMMAND, TIERS, ViewProps, comments, models,
+    record, turns,
 };
 
 /// The place of the tier that asks nothing any more in [`PermissionTier::ALL`].
@@ -200,17 +201,30 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
             ExecutionView::Disconnected { pending_reconcile: true } => {
                 waits("conversation/syncing", Message::CommonLoading)
             }
-            _ => return None,
+            ExecutionView::Disconnected { pending_reconcile: false } => {
+                let gone = ComposerNotice::new(OUT_OF_REACH, Message::ConversationOutOfReach).look(NoticeLook::Failed);
+                gone.action(READ_AGAIN, Message::ShellRetry, READ_AGAIN_COMMAND)
+            }
+            // The turn of the next message is another one.
+            ExecutionView::CutOff if props.sending.is_empty() => {
+                ComposerNotice::new(CUT_OFF, Message::ConversationCutOff)
+            }
+            ExecutionView::CutOff | ExecutionView::Idle | ExecutionView::Running | ExecutionView::Stopping => {
+                return None;
+            }
         },
     })
 }
 
-/// The round button: it sends, and while an answer is written it ends that.
+/// The round button: it sends, and while an answer is written it ends that. While only subagents work it ends them,
+/// unless there is something to send.
 fn send(props: &ViewProps) -> SendButton {
     let stops = |state, words| SendButton::new(STOP, words, state).press(Command::ConversationStop);
     match (props.execution, props.submission) {
         (ExecutionView::Stopping, _) => stops(SendState::Stopping, Message::ComposerStopping),
-        _ if props.can_stop() => stops(SendState::Running, Message::ComposerStop),
+        _ if props.can_stop() && (props.running() || props.waits() || !props.can_send()) => {
+            stops(SendState::Running, Message::ComposerStop)
+        }
         (_, SubmissionState::Reconciling) => SendButton::new(SEND, Message::ComposerVerifying, SendState::Checking),
         _ => {
             let state = if props.can_send() { SendState::Ready } else { SendState::Empty };

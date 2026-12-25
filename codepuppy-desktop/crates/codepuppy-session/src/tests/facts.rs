@@ -281,3 +281,22 @@ fn a_turn_says_what_it_is_at_until_it_is_over() {
     hear(&mut chat, 17, TimelineEvent::ExecutionStarted { turn_id: None });
     assert_eq!(now(&chat), None, "nothing of the turn before holds for this one");
 }
+
+/// Nothing runs in a chat whose turn was cut off, so what the user sends to it is about to run, as in one that rests.
+#[test]
+fn a_chat_that_was_cut_off_says_what_its_next_message_is_at() {
+    let phase = |phase, since| TimelineEvent::PhaseChanged { phase, since: at(since) };
+    let now = |chat: &SessionTimeline| chat.phase().map(|(phase, since)| (phase.clone(), since.epoch_millis()));
+    let id = || InboxItemId::new("in_1").unwrap();
+    let mut chat = timeline();
+    hear(&mut chat, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    hear(&mut chat, 2, phase(TurnPhase::Writes, 1));
+    hear(&mut chat, 3, TimelineEvent::ExecutionCutOff);
+    assert_eq!(now(&chat), None, "nobody writes any more");
+    let item = QueuedPrompt { id: id(), text: String::from("?"), delivery: PromptDelivery::Queue };
+    hear(&mut chat, 4, TimelineEvent::Inbox(InboxEvent::Enqueued { item }));
+    hear(&mut chat, 5, phase(TurnPhase::Admitted, 10));
+    assert_eq!(now(&chat), Some((TurnPhase::Admitted, 10)));
+    hear(&mut chat, 6, TimelineEvent::Inbox(InboxEvent::Cancelled { id: id() }));
+    assert_eq!(now(&chat), None, "it was taken back");
+}

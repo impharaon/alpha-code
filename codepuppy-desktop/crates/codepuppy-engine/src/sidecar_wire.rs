@@ -39,8 +39,11 @@ use std::path::PathBuf;
 use codepuppy_contracts::entities::{
     CanonicalDirectory, EngineGeneration, HostCodeAttemptId, IdError, PackageId, ServerEndpoint,
 };
+use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, PipeFrameError};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, sha256_prefixed};
+use codepuppy_models::suggestion_counts;
+use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_platform::HostTarget;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -80,11 +83,11 @@ pub use launch::{
 };
 pub use packages::{
     ConnectorDeclaration, DynamicResources, HubInstallRef, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-    PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason, PackageManagerControl,
-    PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand,
-    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, SkillConsentResult, SkillFile, SkillFrontmatter,
-    SkillMismatch, SkillObservation, SkillResources, VideoAction, VideoClip, VideoCloudRequest, VideoSensitivity,
-    VideoUnderstandReply, VideoUnderstandRequest, WireBytes,
+    PackageFoldersQuestion, PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason,
+    PackageManagerControl, PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction,
+    SkillConsentCommand, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, SkillConsentResult, SkillFile,
+    SkillFrontmatter, SkillMismatch, SkillObservation, SkillResources, VideoAction, VideoClip, VideoCloudRequest,
+    VideoSensitivity, VideoUnderstandReply, VideoUnderstandRequest, WireBytes,
 };
 
 use connectors::{
@@ -92,8 +95,8 @@ use connectors::{
 };
 use documents::{CheckAdmissionBody, DocumentCancelBody, DocumentRequestBody, TrialReceiptBody};
 use execution::{
-    FenceRevisionAckBody, FenceRevisionFailedBody, NetworkActivityBody, NetworkAttachedMessage, NetworkSnapshotBody,
-    ToolPolicyWriteBody,
+    EgressNoticeMessage, FenceRevisionAckBody, FenceRevisionFailedBody, NetworkActivityBody, NetworkAttachedMessage,
+    NetworkSnapshotBody, ToolPolicyWriteBody,
 };
 use packages::{PackageManagerBody, SkillConsentBody};
 
@@ -138,6 +141,9 @@ pub mod kind {
     pub const CLOUD_ACCESS: &str = "codepuppy.cloud.access";
     pub const CLOUD_CALL: &str = "codepuppy.cloud.call";
     pub const CLOUD_CALL_REPLY: &str = "codepuppy.cloud.call.reply";
+    /// Whether a model somebody else than the user names counts in a chat. Answered by the engine's own adapter.
+    pub const MODEL_SUGGESTION: &str = "codepuppy.model.suggestion.request";
+    pub const MODEL_SUGGESTION_REPLY: &str = "codepuppy.model.suggestion.reply";
     pub const PACKAGE_SOURCE: &str = "codepuppy.package.source";
     /// Envelope-only: the body of this reply has no `type` member.
     pub const PACKAGE_SOURCE_REPLY: &str = "codepuppy.package.source.reply";
@@ -147,6 +153,7 @@ pub mod kind {
     pub const UNFENCE_REPLY: &str = "codepuppy.execution.unfence.reply";
     pub const NETWORK_ATTACHED: &str = "codepuppy.network.attached";
     pub const NETWORK_ACTIVITY: &str = "codepuppy.network.activity";
+    pub const NETWORK_NOTICE: &str = "codepuppy.network.notice";
     pub const NETWORK_SNAPSHOT: &str = "codepuppy.network.snapshot";
     /// Answers a [`NETWORK_ACTIVITY`] and a [`NETWORK_SNAPSHOT`].
     pub const NETWORK_ACTIVITY_REPLY: &str = "codepuppy.network.activity.reply";
@@ -615,6 +622,8 @@ pub enum HostNotice {
     EgressProxy(EgressProxyEnv),
     /// The host knows this engine from here on, under the generation of the pipe.
     NetworkAttached,
+    /// What became of a connection nobody had allowed, for the assistant to read.
+    Egress(EgressNotice),
     /// See [`EngineReload`].
     Reload(EngineReload),
     PackageLanguageOpen(PackageLanguageOpen),
@@ -646,6 +655,7 @@ impl HostNotice {
                 let message = NetworkAttachedMessage { message_type: kind::NETWORK_ATTACHED, generation };
                 mux.notify(kind::NETWORK_ATTACHED, &Whole { message })?
             }
+            Self::Egress(notice) => mux.notify(kind::NETWORK_NOTICE, &EgressNoticeMessage::from(notice))?,
             Self::Reload(reload) => mux.notify(kind::RELOAD_REQUEST, &Whole { message: reload.message() })?,
             Self::PackageLanguageOpen(open) => mux.notify(kind::PACKAGE_LSP_OPEN, &open.body())?,
             Self::EgressEvidence(evidence) => {
@@ -1195,6 +1205,8 @@ pub enum WriteScopeOutcome {
     Writable,
     NeedsApproval,
     Ineligible,
+    /// The system does not let this user write there, so nothing they allow opens it.
+    NoRight,
     Protected,
     NoFence,
 }
@@ -1949,6 +1961,28 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
 /// families: nothing the engine does or asks for depends on it.
 pub fn decode_permission_step(control: &InboundControl) -> Result<PermissionStep, WireError> {
     family2::<PermissionStepBody>(control)?.check(control.request_id)
+}
+
+/// The providers of the model the chat runs on and of the one that was named for it.
+#[derive(Deserialize)]
+struct ModelSuggestionBody {
+    chat: ProviderId,
+    named: ProviderId,
+}
+
+#[derive(Serialize)]
+struct ModelSuggestionReply {
+    counts: bool,
+}
+
+/// Answers a [`kind::MODEL_SUGGESTION`] with the rule of the models domain. The rule knows nothing that changes, so
+/// no host is asked.
+pub fn answer_model_suggestion(mux: &mut PipeMultiplexer, control: &InboundControl) -> Result<PipeFrame, WireError> {
+    let ModelSuggestionBody { chat, named } = family2(control)?;
+    let body = &ModelSuggestionReply { counts: suggestion_counts(&chat, &named) };
+    let message_type = kind::MODEL_SUGGESTION_REPLY;
+    let out = Family2Out { message_type, id: control.request_id, body };
+    Ok(mux.reply(control.generation, control.request_id, message_type, &out)?)
 }
 
 #[derive(Deserialize)]

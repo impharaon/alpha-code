@@ -1451,7 +1451,9 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     let outside = Outside::new(CountingEngine::managed());
     let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
     let workspace = folder.join("home").join("code-puppy");
-    let (inside, elsewhere) = (workspace.join("out.txt"), Path::new("/usr/share/out.txt"));
+    let inside = workspace.join("out.txt");
+    // Outside the project and the temporary folders: one this user may write, and one the system keeps from them.
+    let [elsewhere, of_the_system] = ["/Users/Shared/out.txt", "/usr/share/out.txt"].map(Path::new);
     let (guard, runtime_digest) = (host_code("guard"), Sha256Digest::hash_bytes(b"guard runtime"));
     let of = |kind: &str, id: u32, mut body: Value| {
         body["type"] = json!(kind);
@@ -1475,6 +1477,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         of("codepuppy.write-scope.request", 3, json!({ "access": "write", "targets": [
             { "absolute": inside, "directory": workspace },
             { "absolute": elsewhere, "directory": elsewhere.parent() },
+            { "absolute": of_the_system, "directory": of_the_system.parent() },
         ] })),
         of("codepuppy.hub.view.request", 4, json!({ "directory": folder })),
         of("codepuppy.hub.status.request", 5, json!({ "directory": folder })),
@@ -1577,7 +1580,8 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(answer(2)["outcome"], if fenced { "writable" } else { "unknown" });
     let outcomes: Vec<&Value> =
         answer(3)["result"]["targets"].as_array().unwrap().iter().map(|to| &to["outcome"]).collect();
-    assert_eq!(outcomes, if fenced { ["writable", "needs-approval"] } else { ["no-fence", "no-fence"] });
+    // Nobody is asked for a folder their word cannot open, and the answer says that this is why.
+    assert_eq!(outcomes, if fenced { ["writable", "needs-approval", "no-right"] } else { ["no-fence"; 3] });
     assert_eq!(answer(4)["view"]["rows"][0]["id"], guard["id"], "{}", answer(4));
     assert_eq!(answer(5)["items"][0]["packageId"], guard["id"], "{}", answer(5));
     assert_eq!(answer(6)["code"], "unknown_entry", "{}", answer(6));
@@ -1651,7 +1655,9 @@ fn an_engine_process_that_hangs_in_the_code_of_a_plugin_is_ended_and_the_chat_go
           waiting.push({{ left: 1, received: [], answers: {{ resolve: ({{ received }}) => {{
             if (!received[0].result.ok) return
             writeFileSync({hangs:?}, "")
-            for (;;);
+            // It ends by itself when nobody is left to end it, as after a test run that was ended from outside.
+            for (const until = Date.now() + 120_000; Date.now() < until;);
+            process.exit(1)
           }} }} }})
           port.postMessage({begin})
         }}, 5)"#
@@ -1842,7 +1848,7 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!((running(&host).map(|(at, _)| at), process().pid()), (Some(earlier), pid), "the turn goes on");
-    assert_eq!(host.draft(second), "hello engine", "nothing of it was sent yet");
+    assert_eq!(on_its_way(&host, second), ["hello engine"], "nothing of it was sent yet");
     assert_eq!(processes_of(&entry), 1);
 
     std::fs::write(&go, "").unwrap();
@@ -2256,7 +2262,8 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
 #[test]
 fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     const ALWAYS: &str = "docs.example.test:443";
-    const ONCE: &str = "files.example.test:443";
+    // Allowed for good, a site is allowed with every name below it: this is another one.
+    const ONCE: &str = "files.elsewhere.test:443";
     let (root, outside) = (TempRoot::new("g6-sites", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
@@ -2656,7 +2663,7 @@ fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
             let Some(models) = link.model_access(epoch) else { continue };
             let platform = models.platform.expect("the account of this epoch is signed in");
             assert_eq!(platform.base_url.as_str(), format!("https://platform-{}.test/v1", epoch.get()));
-            assert_eq!(*platform.credential.expose_secret(), format!("{}-model.invoke", epoch.get()));
+            assert_eq!(*platform.credential.unwrap().expose_secret(), format!("{}-model.invoke", epoch.get()));
             let [(_, key)] = models.provider_keys.as_slice() else { panic!("one provider has a key") };
             // The key n is stored after the sign-in of account n and before the next one.
             let key: u64 = key.expose_secret().parse().unwrap();

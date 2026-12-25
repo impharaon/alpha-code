@@ -90,7 +90,7 @@ fn props() -> ProvidersProps {
 fn dialog(form: CustomProviderForm, test: Option<TestView>) -> ProviderDialog {
     let named = |(provider, name): (&str, &str)| ProviderName { id: id(provider), name: name.to_owned() };
     let providers = [("deepseek", "DeepSeek"), ("zhipuai", "智谱 GLM")].map(named).to_vec();
-    ProviderDialog { form, title: Message::ProvidersAdd.into(), providers, test }
+    ProviderDialog { form, title: Message::ProvidersAdd.into(), providers, test, elsewhere: Vec::new() }
 }
 
 fn with_dialog(form: CustomProviderForm, test: Option<TestView>) -> ProvidersProps {

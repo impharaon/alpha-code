@@ -69,6 +69,16 @@ struct DocumentRecord {
     reader: Reader,
 }
 
+impl DocumentRecord {
+    fn is_of_a_copy(&self) -> bool {
+        let Ok([own, id, file]) = <[&str; 3]>::try_from(self.path.split('/').collect::<Vec<_>>()) else { return false };
+        let is_id = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+            && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'));
+        let is_file = !matches!(file, "" | "." | "..") && !file.contains('\\');
+        self.v == 1 && own == "attachments" && is_id && is_file
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClipRecord {
@@ -152,13 +162,15 @@ fn copy_name(name: &str, reader: Reader) -> String {
 }
 
 /// The file a message says it carries, when what it carries is the record of one: `data` is what the engine keeps
-/// under `name`.
+/// under `name`. Its address is its path, that of a copy seen from the folder of the chat, or empty when the record
+/// names something that is no copy.
 pub(crate) fn recorded(name: &str, data: &str) -> Option<AttachmentPart> {
     let bytes = || attachment_bytes(&format!("data:;base64,{data}"), MAX_RECORD_BYTES);
     match name {
         DOCUMENT => {
-            let DocumentRecord { name, mime, path, .. } = serde_json::from_slice(&bytes()?).ok()?;
-            Some(AttachmentPart { mime, url: path, filename: Some(name) })
+            let record: DocumentRecord = serde_json::from_slice(&bytes()?).ok()?;
+            let url = if record.is_of_a_copy() { format!("{OWN_DIRECTORY}/{}", record.path) } else { String::new() };
+            Some(AttachmentPart { mime: record.mime, url, filename: Some(record.name) })
         }
         CLIP => {
             let ClipRecord { name, path, .. } = serde_json::from_slice(&bytes()?).ok()?;
@@ -174,13 +186,8 @@ pub(crate) fn attached_document(name: &str, data: &str, folder: &Path) -> Option
     let record: DocumentRecord = (name == DOCUMENT).then_some(data).and_then(|data| {
         serde_json::from_slice(&attachment_bytes(&format!("data:;base64,{data}"), MAX_RECORD_BYTES)?).ok()
     })?;
-    let [own, id, file] = record.path.split('/').collect::<Vec<_>>().try_into().ok()?;
-    let is_id = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
-        && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'));
-    let is_file = !matches!(file, "" | "." | "..") && !file.contains('\\');
-    let is_copy = record.v == 1 && own == "attachments" && is_id && is_file;
     let copy = folder.join(OWN_DIRECTORY).join(&record.path).into_os_string().into_string().ok()?;
-    is_copy.then_some((copy, record.size, record.reader))
+    record.is_of_a_copy().then_some((copy, record.size, record.reader))
 }
 
 #[cfg(test)]
@@ -299,6 +306,12 @@ mod tests {
             let data = record["uri"].as_str().unwrap().split_once(',').unwrap().1;
             let shown = recorded(record["name"].as_str().unwrap(), data).unwrap();
             assert_eq!(shown.filename.as_deref(), Some(name));
+            assert!(work.join(&shown.url).is_file(), "{} can be attached again", shown.url);
+        }
+        for path in ["../secret.docx", "attachments/../../secret.docx", "attachments/1/a.docx"] {
+            let record = json!({ "v": 1, "name": "a.docx", "mime": "", "size": 1, "path": path, "reader": "word" });
+            let shown = recorded(DOCUMENT, &encode_base64(record.to_string().as_bytes())).unwrap();
+            assert_eq!((shown.url.as_str(), shown.filename.as_deref()), ("", Some("a.docx")), "{path} is no copy");
         }
         assert_eq!(recorded("notes.txt", "aGk="), None, "any other file is what it is");
         assert_eq!(recorded(DOCUMENT, "aGk="), None);

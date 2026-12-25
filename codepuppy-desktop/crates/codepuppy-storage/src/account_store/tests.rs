@@ -75,7 +75,8 @@ fn table() -> CredentialTable {
         AccessToken::new(Redacted::new(String::from("archive-secret")), UtcTimestamp::from_epoch_millis(9_000))
             .unwrap(),
     );
-    CredentialTable::from_stored(tokens, Redacted::new(String::from(REFRESH))).unwrap()
+    let received_at = Some(UtcTimestamp::from_epoch_millis(5_000));
+    CredentialTable::from_stored(tokens, Redacted::new(String::from(REFRESH)), received_at).unwrap()
 }
 
 fn identity() -> AccountIdentity {

@@ -582,7 +582,7 @@ fn an_automation_keeps_the_model_that_was_the_default_as_it_was_made() {
     go(&mut rt, Surface::Automations);
     let runs_on = |rt: &mut Runtime<WindowShell>, id: &AutomationId| {
         host.automation_action(id_of(rt), AutomationAction::RunNow(id.clone())).unwrap();
-        let of = |host: &DesktopHost| runs_of(host).into_iter().find(|run| run.automation == *id && run.was_sent);
+        let of = |host: &DesktopHost| runs_of(host).into_iter().find(|run| run.automation == *id && run.was_accepted);
         until(rt, "the run", |_| of(&host).is_some_and(|run| run.phase.is_sent()));
         let run = of(&host).unwrap();
         // The next one begins once this one has ended.

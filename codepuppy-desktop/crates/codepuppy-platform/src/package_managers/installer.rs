@@ -143,7 +143,7 @@ fn protected_hop(path: &Path, is_protected: impl Fn(&Path) -> bool) -> Option<Pa
 }
 
 /// The words of the `#!` line of a script, `Some(None)` for a program that is none.
-fn interpreter_line(file: &Path) -> Option<Option<Vec<String>>> {
+pub(super) fn interpreter_line(file: &Path) -> Option<Option<Vec<String>>> {
     const LONGEST: u64 = 256;
     let mut head = Vec::new();
     File::open(file).ok()?.take(LONGEST).read_to_end(&mut head).ok()?;

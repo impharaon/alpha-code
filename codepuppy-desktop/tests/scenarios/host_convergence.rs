@@ -819,7 +819,7 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
     let admitted =
         |host: &DesktopHost| host.session_snapshot().admitted.values().flatten().cloned().collect::<Vec<_>>();
     assert!(admitted(&host).is_empty(), "the press did not wait for the engine");
-    assert_eq!(host.draft(w1), "take your time", "the draft stays until the engine admitted it");
+    assert_eq!((host.draft(w1).as_str(), on_its_way(&host, w1)), ("", vec![String::from("take your time")]));
     assert_eq!(host.job_error(w1), None);
 
     // Window two types and draws, and takes an approval request, while the prompt is on its way.
@@ -855,7 +855,8 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
 }
 
 /// A send the prompt queue cannot take leaves the draft where it was and says so; when the worker
-/// ends, every prompt it had accepted stays checkable and none is sent again.
+/// ends, every prompt it had accepted stays checkable and none is sent again on its own: what they said is in the
+/// composer again, in its order and before what was typed since.
 #[test]
 fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_sent_again() {
     let root = TempRoot::new("c1-prompts", BuildChannel::Dev);
@@ -899,7 +900,8 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
     assert!(session.admitted.is_empty());
     assert_eq!(transport.submitted().len(), 1, "nothing is sent again on its own");
     // What the user sends next goes out: another worker is there.
-    let next = format!("waiting {waiting}");
+    let said = std::iter::once(String::from("first")).chain((0..=waiting).map(|at| format!("waiting {at}")));
+    let next = said.collect::<Vec<_>>().join("\n\n");
     assert_eq!(host.draft(window), next);
     host.conversation_action(window, ConversationAction::Send).unwrap();
     host.flush_background();
@@ -997,7 +999,7 @@ fn a_prompt_is_admitted_by_its_id_whatever_became_of_its_engine_its_folder_and_i
 }
 
 /// Three prompts leave a new chat before any is answered. Each settles by its own id: the refusal of
-/// the first, whose draft is gone by then, is named in the window; the second starts the session the
+/// the first is named in the window, whose composer has its text again; the second starts the session the
 /// window shows; the third follows it there and is admitted once, whoever reports it first.
 #[test]
 fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() {
@@ -1024,7 +1026,7 @@ fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() 
     assert_eq!(sent.iter().map(|sent| sent.text.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
     assert_eq!(host.job_error(window), Some(HostError::PromptRefused(DefiniteSendError::InvalidRequest)));
     assert_eq!(host.chat(window).unwrap().session, sent[1].session_id);
-    assert_eq!(host.draft(window), "three", "the draft of the prompt still on its way moved along");
+    assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", vec![String::from("three")]));
 
     // The event stream reports the third before its own answer arrives.
     let session = sent[1].session_id.clone().unwrap();
@@ -1032,7 +1034,7 @@ fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() 
     let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
     let event = LiveEvent { generation: GENERATION, seq: EventSeq::new(1), event };
     assert_eq!(host.session_live_event(session.clone(), event), LiveOutcome::Applied);
-    assert_eq!(host.draft(window), "");
+    assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", Vec::new()));
     let settled = host.session_snapshot();
     assert_eq!(settled.admitted[&session], [sent[1].message_id.clone(), sent[2].message_id.clone()]);
     assert!(settled.submissions.is_empty() && settled.latest.is_empty());

@@ -152,8 +152,10 @@ impl HostCore {
 
     /// Has the engine sum up the chat of `window` to make room.
     pub(super) fn compact_chat(&mut self, window: WindowId) -> Result<(), HostError> {
-        let Some((session, _)) = self.chat_shown(window) else { return Ok(()) };
-        self.send_control(Some(window), EngineControl::Compact { session })?;
+        let Some(key) = self.draft_key(window) else { return Ok(()) };
+        let tier = self.conversation.snapshot().submitted_tier(&key);
+        let Some(session) = key.session else { return Ok(()) };
+        self.send_control(Some(window), EngineControl::Compact { session, tier })?;
         if let Some(part) = self.own::<ConversationScope>().window(window) {
             part.context_of = None;
         }
@@ -292,8 +294,8 @@ impl HostCore {
     /// What `window` shows of its chat as a whole.
     pub(super) fn show_record(&self, window: WindowId, props: &mut feature_conversation::ViewProps) {
         let Some((session, _)) = self.chat_shown(window) else { return };
-        let Some(part) = self.windows.get(&window).map(|state| state.parts.conversation()) else { return };
-        let catalog = I18nCatalog::new(self.kernel.locale);
+        let Some(state) = self.windows.get(&window) else { return };
+        let (part, catalog) = (state.parts.conversation(), I18nCatalog::new(state.summary.locale));
         let is_open = part.context_of.as_ref() == Some(&session);
         let usage = self.conversation.usages.known.get(&session);
         props.context = usage.map(|usage| conversation_binding::context_view(usage, is_open, own_rule, &catalog));

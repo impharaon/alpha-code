@@ -11,7 +11,9 @@ pub mod composer;
 pub mod dock;
 pub mod elicitation;
 pub mod engine_control;
+pub mod helpers;
 pub mod media_prefetch;
+pub mod on_its_way;
 pub mod projects;
 pub mod prompt;
 pub mod record;
@@ -37,15 +39,17 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
-pub use comments::ReviewComment;
+pub use comments::{ReviewComment, said};
 pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
+pub use helpers::Helper;
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
 };
+pub use on_its_way::{OnItsWay, send_what_did_not_arrive};
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -56,7 +60,7 @@ pub use service::{
 pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
-pub use tool_display::{ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
+pub use tool_display::{OwnTools, ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
 pub use unsent::UnsentTexts;
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
@@ -103,23 +107,17 @@ impl Draft {
         self.mentions.push(mention);
     }
 
-    /// What was written before goes before what is here, once.
+    /// What was written before goes before what is here.
     pub(crate) fn put_before(
         &mut self,
-        text: String,
-        attachments: Vec<AttachmentRef>,
+        text: &str,
+        mut attachments: Vec<AttachmentRef>,
         mentions: Vec<composer::Mention>,
     ) {
-        if self.text.trim().is_empty() {
-            self.text = text;
-        } else if !self.text.starts_with(&text) && !self.text.ends_with(&text) {
-            self.text = format!("{text}\n\n{}", self.text);
-        }
-        for file in attachments {
-            if !self.attachments.iter().any(|kept| kept.url == file.url) {
-                self.attachments.push(file);
-            }
-        }
+        self.text = on_its_way::joined(text, &self.text);
+        self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
+        attachments.append(&mut self.attachments);
+        self.attachments = attachments;
         mentions.into_iter().for_each(|mention| self.mention(mention));
     }
 
@@ -147,20 +145,25 @@ pub enum SubmissionState {
     Unconfirmed { cause: AmbiguousSendCause },
 }
 
-/// A submission not admitted (yet), with the draft content it was sent from.
+/// A submission not admitted (yet), with the draft content it was sent from. While it is on its way that is in no
+/// draft; when it did not arrive, as far as anybody knows, it is in the one of its chat again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmissionRecord {
     pub key: DraftKey,
     pub submission: PromptSubmissionSnapshot,
-    /// The draft at send time; only this exact draft is cleared once admitted.
+    /// The draft at send time.
     pub confirmed: Draft,
     pub state: SubmissionState,
     /// How sending this very message ended before, when nobody knows that yet.
     pub unconfirmed: Option<AmbiguousSendCause>,
     /// The command that may have run, to be looked for.
     pub command: Option<SentCommand>,
-    /// Which text of the chat it was sent from.
-    typed: Option<u64>,
+    /// The messages that came back whose words it repeats.
+    repeats: Vec<on_its_way::Repeated>,
+    /// Those of them nobody knew the outcome of as it was sent.
+    unclear: Vec<on_its_way::Unclear>,
+    /// It was made of an old message, whose edit is over once the engine has it.
+    ends_edit: bool,
     /// The user stopped it while it was on its way.
     pub is_stopped: bool,
     /// The comments on lines that went along.
@@ -214,9 +217,9 @@ pub struct StartedChat {
 pub struct MovingChat {
     /// The draft of the window that asked for it.
     pub key: DraftKey,
-    /// The text that takes the place of that draft once the engine did it, with the files it mentions, and the draft
-    /// it is meant to take the place of. `None` leaves the draft.
-    pub edited: Option<(String, Vec<composer::Mention>, Draft)>,
+    /// What takes the place of that draft once the engine did it, which is what the message said and took along, and
+    /// the draft it is meant to take the place of. `None` leaves the draft.
+    pub edited: Option<(Draft, Draft)>,
 }
 
 /// Immutable view published to windows.
@@ -227,6 +230,10 @@ pub struct Snapshot {
     comments: BTreeMap<DraftKey, Vec<ReviewComment>>,
     /// What was typed in each chat and is not sent, as it outlives the application.
     pub unsent: UnsentTexts,
+    /// The drafts whose place the text of an old message took.
+    aside: BTreeMap<DraftKey, unsent::Aside>,
+    /// The messages that were sent and are not handed to the engine yet.
+    waiting: BTreeMap<MessageId, on_its_way::WaitingMessage>,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
@@ -256,6 +263,8 @@ pub struct Snapshot {
     pub chats: BTreeMap<SessionId, KnownChat>,
     /// Chats that were here and are not any more. One that comes back is not among them.
     pub gone: BTreeSet<SessionId>,
+    /// The sessions that work for another one, by whom they are.
+    helpers: BTreeMap<SessionId, Helper>,
     /// The projects those chats stand in.
     pub projects: Projects,
     /// The questions that wait for the user, oldest first, and those that waited too long.
@@ -318,9 +327,11 @@ impl Snapshot {
     /// the chat's last user message. A new chat is [`PermissionTier::Auto`]. `None` for a session whose
     /// last message this host does not know: it goes on as the engine has it until a tier is chosen.
     pub fn tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        if let Some(chosen) = self.chosen_tiers.get(key) {
-            return Some(*chosen);
-        }
+        self.chosen_tiers.get(key).copied().or_else(|| self.submitted_tier(key))
+    }
+
+    /// The permission tier the last prompt of `key` went out in, whatever was chosen for the next one since.
+    pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
         if let Some(agent) = self.latest_submission(key).and_then(|record| record.submission.agent.as_deref()) {
             return Some(PermissionTier::from_agent_name(Some(agent)));
         }
@@ -358,9 +369,19 @@ impl Snapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// The text of the draft is this now.
     EditDraft {
         key: DraftKey,
         text: String,
+    },
+    /// The user typed this behind what the draft says.
+    AppendToDraft {
+        key: DraftKey,
+        typed: String,
+    },
+    /// The user took the last character away.
+    DeleteBackward {
+        key: DraftKey,
     },
     SetDraftAttachments {
         key: DraftKey,
@@ -385,9 +406,9 @@ pub enum Command {
         key: DraftKey,
         pick: ModelPick,
     },
-    /// The window of this draft closed. Its text is still the unsent one of its chat.
-    DiscardDraft {
-        key: DraftKey,
+    /// The drafts of this window go with it, but their texts are still the unsent ones of their chats.
+    WindowClosed {
+        window: WindowId,
     },
     /// The unsent texts earlier runs kept on this computer.
     UnsentRead {
@@ -474,7 +495,8 @@ pub enum Command {
         request: SendNow,
         result: Result<(), ControlFailure>,
     },
-    /// Stops the running turn; a second request while stopping sends nothing.
+    /// Stops the running turn and the subagents that work for this chat; a second request while stopping sends
+    /// nothing.
     RequestStop {
         session: SessionId,
     },
@@ -503,6 +525,8 @@ pub enum Command {
         session: SessionId,
         directory: CanonicalDirectory,
     },
+    /// The engine has a session that works for another one.
+    HelperFound(Helper),
     /// The engine of `generation` asks the user something.
     ElicitationAsked {
         generation: EngineGeneration,
@@ -540,8 +564,6 @@ pub enum DomainError {
     NoDraft,
     #[error("no submission has this message id")]
     UnknownSubmission,
-    #[error("this very submission is already on its way")]
-    SubmissionInFlight,
     #[error(transparent)]
     IdMint(#[from] IdError),
     #[error("the engine has reported nothing for this session")]

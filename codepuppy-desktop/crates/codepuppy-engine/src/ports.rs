@@ -34,7 +34,9 @@ use crate::catalog::{LiveModelsFileAdapter, RegistersFor};
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
 use crate::connection::directories::same_directory;
-use crate::connection::history::{EngineReadError, find_in_folder, read, read_helpers, read_inbox, read_since};
+use crate::connection::history::{
+    EngineReadError, find_in_folder, read, read_helpers, read_helpers_at_work, read_inbox, read_since,
+};
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
 
@@ -76,6 +78,16 @@ impl Effect {
     fn question_over(status: u16, tag: Option<&str>) -> bool {
         Self::session_missing(status, tag)
             || matches!((status, tag), (404, Some("FormNotFoundError")) | (409, Some("FormAlreadySettledError")))
+    }
+
+    /// The effect that was not tried because the engine did not say what there is to do.
+    const fn unread(error: EngineReadError) -> Self {
+        match error {
+            EngineReadError::Unavailable(ExchangeFailure::NotSent(reason)) => Self::NotSent(reason),
+            EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause)) => Self::Unconfirmed(cause),
+            EngineReadError::SessionNotFound => Self::Refused { status: 404, tag: None },
+            _ => Self::Refused { status: 0, tag: None },
+        }
     }
 
     /// What it means for a control, whose answer has nothing to say but that it was done.
@@ -174,23 +186,41 @@ impl EngineConnectionHandle {
     /// `session` and behind it the ones it works for, up to the one that works for none, as the engine has
     /// them now. `None` unless it names every one of them, each in `directory`. Waits for the engine.
     pub fn session_lineage(&self, session: &SessionId, directory: &str) -> Option<Vec<SessionId>> {
-        let mut lineage = vec![session.clone()];
-        loop {
-            let asked = lineage.last()?;
-            let answer = read(self, &EngineRequest::get(&["api", "session", asked.as_str()])).ok()?;
-            let info = answer.get("data").filter(|info| text(info, "id") == Some(asked.as_str()))?;
-            let works_in = text(info.get("location")?, "directory")?;
-            if !same_directory(works_in, directory) {
-                return None;
-            }
-            let Some(parent) = info.get("parentID").filter(|parent| !parent.is_null()) else { return Some(lineage) };
-            let parent = SessionId::new(parent.as_str()?).ok()?;
+        Some(self.sessions_up(session, directory)?.into_iter().map(|(session, _)| session).collect())
+    }
+
+    /// The same with what the engine keeps about each.
+    pub(crate) fn sessions_up(&self, session: &SessionId, directory: &str) -> Option<Vec<(SessionId, Value)>> {
+        let (mut sessions, mut next) = (Vec::new(), Some(session.clone()));
+        while let Some(asked) = next {
             // A circle has no end that anybody could have declared.
-            if lineage.contains(&parent) {
+            if sessions.iter().any(|(known, _)| *known == asked) {
                 return None;
             }
-            lineage.push(parent);
+            let mut answer = read(self, &EngineRequest::get(&["api", "session", asked.as_str()])).ok()?;
+            let info = answer.get_mut("data").map(Value::take)?;
+            let works_in = text(info.get("location")?, "directory")?;
+            if text(&info, "id") != Some(asked.as_str()) || !same_directory(works_in, directory) {
+                return None;
+            }
+            let parent = info.get("parentID").filter(|parent| !parent.is_null());
+            next = parent.map(|parent| SessionId::new(parent.as_str().unwrap_or_default())).transpose().ok()?;
+            sessions.push((asked, info));
         }
+        Some(sessions)
+    }
+
+    /// Whether `shell`, which `session` started in `directory`, still runs. `None` when the engine does not say.
+    pub fn shell_runs(&self, session: &SessionId, directory: &CanonicalDirectory, shell: &str) -> Option<bool> {
+        let request = EngineRequest::get(&["api", "shell", shell]).query("location[directory]", directory.as_str());
+        let answer = self.send(&request).ok()?;
+        if answer.status == 404 {
+            return Some(false);
+        }
+        let answer = answer.json::<Value>().filter(|_| answer.is_success())?;
+        let info = answer.get("data")?;
+        let of = info.get("metadata").and_then(|metadata| text(metadata, "sessionID"));
+        Some(text(info, "status") == Some("running") && of == Some(session.as_str()))
     }
 
     /// Creates a session under an id minted here, in a directory as the engine names it. The engine
@@ -476,7 +506,7 @@ impl EngineConnectionHandle {
             let session = submission.session_id.as_ref().ok_or(definite(DefiniteSendError::InvalidRequest))?;
             let directory = self.directories().to_engine(&submission.directory);
             let directory = directory.map_err(|_| definite(DefiniteSendError::InvalidRequest))?;
-            let body = self.prompt_body(submission, call).map_err(definite)?;
+            let mut body = self.prompt_body(submission, call).map_err(definite)?;
             let info = self.ensure_session(session, &directory).map_err(|refusal| match refusal {
                 SessionRefusal::Missing => definite(DefiniteSendError::SessionNotFound),
                 SessionRefusal::Invalid => definite(DefiniteSendError::InvalidRequest),
@@ -488,6 +518,10 @@ impl EngineConnectionHandle {
                 }
             })?;
             let is_switched = self.select(session, &info, submission).map_err(definite)?;
+            // What it does not hear of now keeps no message back.
+            if self.tell_of_left_work(session, &info).unwrap_or(false) {
+                body["delivery"] = json!(delivery_name(PromptDelivery::Steer));
+            }
             let sent = if is_command {
                 self.run_command(session, submission, &body)
             } else {
@@ -599,16 +633,64 @@ impl EngineConnectionHandle {
         self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "interrupt"], &json!({})))
     }
 
+    /// Ends the turn of `session` and the work of its subagents, which go on after the turn that sent them out.
+    fn stop_work(&self, session: &SessionId) -> Effect {
+        match self.interrupt(session) {
+            Effect::Done(done) => self.stop_helpers(session).err().unwrap_or(Effect::Done(done)),
+            failure => failure,
+        }
+    }
+
+    /// Ends the subagents that work for `session` and those that work for them. What else goes on in the
+    /// background stays: the user stops an answer, not a server it started.
+    ///
+    /// The engine tells whoever a subagent worked for that it was ended, also when it is asked not to, and wakes
+    /// them for that (`packages/core/src/session/execution/subagent-report.ts`). So the last ones end first, and
+    /// the session is stopped right after each of its own: a turn that begins with nothing but such a word waits
+    /// for that before it asks the model anything (`packages/ext/src/stopped-subagents.ts`).
+    fn stop_helpers(&self, session: &SessionId) -> Result<(), Effect> {
+        let done = |effect: Effect| if let Effect::Done(_) = effect { Ok(()) } else { Err(effect) };
+        let until = Instant::now() + ENDS_WITHIN;
+        let mut was_any = false;
+        loop {
+            let at_work = read_helpers_at_work(self, session).map_err(Effect::unread)?;
+            if at_work.is_empty() {
+                // One may have said its last word after the stop that followed its end.
+                return if was_any { done(self.interrupt(session)) } else { Ok(()) };
+            }
+            if Instant::now() >= until {
+                return Err(Effect::Unconfirmed(AmbiguousCause::Timeout));
+            }
+            was_any = true;
+            for helper in at_work {
+                let route = ["api", "experimental", "job", helper.session.as_str(), "cancel"];
+                done(if helper.has_job {
+                    self.effect(&EngineRequest::post(&route, &json!({})).query("quiet", "true"))
+                } else {
+                    self.interrupt(&helper.session)
+                })?;
+                if helper.is_direct {
+                    done(self.interrupt(session))?;
+                }
+            }
+            thread::sleep(ENDS_POLL);
+        }
+    }
+
     /// Ends the command that went out as `message`. The engine drops what one works on, or waits for, as its
     /// connection ends, and is told to stop the turn it may have begun by then.
     fn stop_command(&self, session: &SessionId, message: &MessageId) -> Effect {
         self.end(message.as_str());
-        gone_is_done(self.interrupt(session))
+        gone_is_done(self.stop_work(session))
     }
 
     /// Takes the session back to before `message`. One that works is stopped for it and asked again until its
-    /// turn is over: the engine's answer to a stop is that it heard of it.
+    /// turn is over: the engine's answer to a stop is that it heard of it. Its subagents are stopped before, or
+    /// they would go on with what was taken back.
     fn revert(&self, session: &SessionId, message: &MessageId) -> Effect {
+        if let Err(failure) = self.stop_helpers(session) {
+            return failure;
+        }
         let route = ["api", "session", session.as_str(), "revert", "stage"];
         let stage = EngineRequest::post(&route, &json!({ "messageID": message.as_str() }));
         let is_busy =
@@ -701,7 +783,7 @@ fn gone_is_done(effect: Effect) -> Effect {
 impl EngineControlPort for EngineConnectionHandle {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         let effect = match request {
-            EngineControl::Interrupt { session, .. } => self.interrupt(session),
+            EngineControl::Interrupt { session, .. } => self.stop_work(session),
             EngineControl::StopCommand { session, message } => self.stop_command(session, message),
             EngineControl::SendNow(request) => self.send_now(request),
             EngineControl::CancelQueued { session, item } => self.cancel_item(session, item.as_str()),
@@ -711,7 +793,7 @@ impl EngineControlPort for EngineConnectionHandle {
             EngineControl::Unrevert { session } => {
                 self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "revert"]))
             }
-            EngineControl::Compact { session } => {
+            EngineControl::Compact { session, .. } => {
                 self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "compact"], &json!({})))
             }
             // Neither the engine's routes nor the control pipe carries a transcript request: the

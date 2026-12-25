@@ -26,10 +26,10 @@ use codepuppy_desktop::application::system::alerts::Alert;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, NoticeClicks, Notices, Surface, WindowShell};
 use codepuppy_engine::{EngineApproval, EngineLiveNotification};
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
-use codepuppy_session::ListedChat;
 use codepuppy_session::timeline::{
     EventSeq, LiveEvent, LiveOutcome, PartPayload, TextPart, TimelineEvent, TurnErrorPart,
 };
+use codepuppy_session::{Helper, ListedChat};
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::Runtime;
 use codepuppy_workspace::{ClearLevel, ClearPhase};
@@ -117,9 +117,14 @@ impl Chat {
     }
 
     fn asks(&self, request: &str, action: &str, resource: &str) {
+        self.asks_from(&self.session, request, action, resource);
+    }
+
+    /// The same for what works in `session`.
+    fn asks_from(&self, session: &SessionId, request: &str, action: &str, resource: &str) {
         self.outside.engine.live.report(EngineLiveNotification::ApprovalAsked(EngineApproval {
             request: ApprovalRequestId::new(request).unwrap(),
-            session: self.session.clone(),
+            session: session.clone(),
             fence: self.fence.clone(),
             directory: Ok(self.outside.config().workspace.unwrap()),
             action: action.to_owned(),
@@ -234,6 +239,64 @@ fn what_the_user_sees_or_did_themselves_is_not_told() {
     chat.says(of_a_run.as_str(), TimelineEvent::ExecutionStarted { turn_id: None });
     chat.says(of_a_run.as_str(), TimelineEvent::ExecutionIdle);
     assert_eq!(chat.hears(), (vec![], vec![]));
+}
+
+/// A subagent goes on after the turn that sent it out. The chat has answered once it is there with what the subagent
+/// found, and not before. What a subagent waits for is the chat's, and the notice leads there.
+#[test]
+fn a_subagent_is_told_of_as_the_chat_it_works_for() {
+    let mut chat = Chat::begun("notices-subagent");
+    let helper = SessionId::new("ses_helper").unwrap();
+    let title = Some(String::from("Checks the figures"));
+    let sent_out = Helper { session: helper.clone(), works_for: chat.session.clone(), title };
+    chat.outside.engine.live.report(EngineLiveNotification::HelperStarted(sent_out));
+    chat.settles();
+    chat.says("ses_helper", TimelineEvent::ExecutionStarted { turn_id: None });
+    chat.answers(None);
+    assert_eq!(chat.hears(), (vec![], vec![]), "it goes on with what the subagent finds");
+    chat.sets(SettingsAction::SetNotification(AlertKind::Errors, true));
+    chat.answers(Some("模型服务没有回应"));
+    assert_eq!(chat.hears(), (notice("对话出错了", "模型服务没有回应"), sound("nope-03")), "that is over either way");
+
+    chat.asks_from(&helper, "per_1", "edit", "notes.md");
+    chat.settles();
+    let target = chat.told.notices.lock().unwrap()[0].target.clone();
+    let folder = chat.outside.config().workspace;
+    assert_eq!(target, NotificationTarget::Chat { session: chat.session.clone(), folder });
+    assert_eq!(chat.hears(), (notice("有操作等待你批准", "改文件"), sound("staplebops-02")));
+    chat.looks(true);
+    chat.asks_from(&helper, "per_2", "edit", "notes.md");
+    assert_eq!(chat.hears(), (vec![], sound("staplebops-02")), "the window in front has the card");
+    chat.looks(false);
+
+    chat.says("ses_helper", TimelineEvent::ExecutionIdle);
+    assert_eq!(chat.hears(), (vec![], vec![]), "whoever it works for tells how it ended");
+    chat.answers(None);
+    assert_eq!(chat.hears(), (notice("助手已完成回答", ""), sound("staplebops-01")));
+}
+
+/// The engine ended before the turn did. What works for another chat or for an automation is told by whom it works for.
+#[test]
+fn a_turn_that_is_cut_off_is_told_once_as_one_that_failed() {
+    let mut chat = Chat::begun("notices-cut-off");
+    chat.sets(SettingsAction::SetNotification(AlertKind::Errors, true));
+    let session = chat.session.as_str().to_owned();
+    let failed = || (notice("对话出错了", "这一轮已中断，发条消息就能接着做"), sound("nope-03"));
+    for (what, session, heard) in
+        [("of the user", session.as_str(), failed()), ("of a run", "ses_of_a_run", (vec![], vec![]))]
+    {
+        chat.says(session, TimelineEvent::ExecutionStarted { turn_id: None });
+        chat.says(session, TimelineEvent::ExecutionCutOff);
+        assert_eq!(chat.hears(), heard, "{what}");
+        for again in [TimelineEvent::ExecutionCutOff, TimelineEvent::ExecutionIdle] {
+            chat.says(session, again);
+        }
+        assert_eq!(chat.hears(), (vec![], vec![]), "{what}: it is no news any more");
+    }
+    chat.looks(true);
+    chat.says(&session, TimelineEvent::ExecutionStarted { turn_id: None });
+    chat.says(&session, TimelineEvent::ExecutionCutOff);
+    assert_eq!(chat.hears(), (vec![], sound("nope-03")), "whoever looks sees it");
 }
 
 /// Whose window the user looks at decides: the chat goes on in the one it was begun in, also after that went to

@@ -64,14 +64,14 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
-use codepuppy_ui::components::{ConsentDialog, Picture, PreviewPicture, open_key};
+use codepuppy_ui::components::{ConsentDialog, Picture, PreviewPicture, Text, open_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use codepuppy_ui::{Message, action_list_key};
+use codepuppy_ui::{ChoiceLabel, Message, list_item_key};
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, ELICITATION_SUBMIT, elicitation_input};
 use feature_customization::{ItemRef, REQUEST_KEY, installed_key};
-use feature_settings::SAVED_RULES;
+use feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT};
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use production::{CountingKeys, account_of, poll_until};
 use serde::{Deserialize, Serialize};
@@ -959,11 +959,18 @@ fn package_managers_of_two_projects(run: &mut Run, shared: &Shared) -> Option<u3
     go(&mut run.rt, Surface::Settings);
     press(&mut run.rt, "settings/tab-tools");
     let folder = shared.outside.join("opened");
-    let names_it = |entry: &String| entry.contains(folder.to_str().unwrap());
-    run.wait("the open folder", |rt| entries(rt, SAVED_RULES).iter().any(names_it));
-    let at = entries(&run.rt, SAVED_RULES).iter().position(names_it).unwrap();
-    press(&mut run.rt, &action_list_key(SAVED_RULES, at, "revoke"));
-    run.wait("the end of the open folder", |rt| !entries(rt, SAVED_RULES).iter().any(names_it));
+    // Which of the calls that are allowed for good opens it.
+    let of_it = |rt: &Runtime<WindowShell>| {
+        let page = host_of(rt).page(id_of(rt)).unwrap();
+        let folder = folder.to_str().unwrap();
+        (0..)
+            .map_while(|at| page.component::<Text>(&list_item_key(ALLOWED_CONTENT, at)))
+            .position(|content| matches!(&content.words, ChoiceLabel::Text(words) if words.contains(folder)))
+    };
+    run.wait("the open folder", |rt| of_it(rt).is_some());
+    let at = of_it(&run.rt).unwrap();
+    press(&mut run.rt, &list_item_key(ALLOWED, at));
+    run.wait("the end of the open folder", |rt| of_it(rt).is_none());
     go(&mut run.rt, Surface::Conversation);
     // The next turn is one of an engine that does not have the folder, so it waits for what the first one runs.
     run.machine.gateway.says_next("answer to the one that waited");

@@ -2,6 +2,8 @@
 //! shell: it tells the single commands of a text apart, and reads the words that mean what they say. What it does not
 //! follow stays in the fence.
 
+use std::str::Chars;
+
 /// A word as it is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Word<'a> {
@@ -28,6 +30,28 @@ pub(super) fn singles(text: &str) -> Option<Vec<Single<'_>>> {
 
 /// What `raw` means when the shell passes it on as it is, without an expansion (`staticWord`).
 pub(super) fn static_word(raw: &str) -> Option<String> {
+    word_of(raw, None)
+}
+
+/// The same where the shell puts `home`, the home of the user, for `~` and `$HOME`.
+pub(super) fn word_at_home(raw: &str, home: &str) -> Option<String> {
+    // It does for `~` at the beginning of a word, and of what a variable is given.
+    let given = super::installs::assigned_name(raw).map_or(0, |name| name.len() + 1);
+    let (name, value) = raw.split_at(given);
+    match value.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+        Some(rest) => Some(format!("{name}{home}{}", word_of(rest, Some(home))?)),
+        None => word_of(raw, Some(home)),
+    }
+}
+
+/// What follows a `$` and the name of the home of the user after it.
+fn after_home(rest: &str) -> Option<Chars<'_>> {
+    let is_part = |next: char| next.is_ascii_alphanumeric() || next == '_';
+    let plain = || rest.strip_prefix("HOME").filter(|after| !after.starts_with(is_part));
+    rest.strip_prefix("{HOME}").or_else(plain).map(str::chars)
+}
+
+fn word_of(raw: &str, home: Option<&str>) -> Option<String> {
     let mut value = String::with_capacity(raw.len());
     let mut rest = raw.chars();
     while let Some(next) = rest.next() {
@@ -40,7 +64,11 @@ pub(super) fn static_word(raw: &str) -> Option<String> {
             '"' => loop {
                 match rest.next()? {
                     '"' => break,
-                    '$' | '`' => return None,
+                    '$' => {
+                        value.push_str(home?);
+                        rest = after_home(rest.as_str())?;
+                    }
+                    '`' => return None,
                     '\\' => match rest.next()? {
                         '\n' => return None,
                         escaped @ ('$' | '`' | '"' | '\\') => value.push(escaped),
@@ -50,6 +78,10 @@ pub(super) fn static_word(raw: &str) -> Option<String> {
                 }
             },
             '\\' => value.push(rest.next().filter(|escaped| *escaped != '\n')?),
+            '$' => {
+                value.push_str(home?);
+                rest = after_home(rest.as_str())?;
+            }
             _ if next.is_ascii_alphanumeric() || "_@%+=:,./-".contains(next) => value.push(next),
             _ => return None,
         }

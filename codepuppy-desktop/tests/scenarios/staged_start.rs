@@ -350,7 +350,7 @@ fn a_send_pressed_before_the_stored_models_are_read_goes_out_once_they_are() {
     press_send(&host, window, "early");
     host.models_action(window, feature_models::FeatureAction::Send).unwrap();
     poll_until(&host, "the read of the models", |_| gate.entered() == 1);
-    assert_eq!(host.draft(window), "early", "nothing is lost meanwhile");
+    assert_eq!(on_its_way(&host, window), ["early"], "nothing is lost meanwhile");
     assert_eq!(outside.engine.start_count(), 0, "and no engine is asked for what is on disk");
 
     gate.open();
@@ -481,7 +481,7 @@ fn a_change_made_before_the_restore_never_replaces_what_was_not_read_yet() {
 }
 
 #[test]
-fn pending_cloud_runs_are_read_under_the_restored_account_and_frozen_when_it_changes() {
+fn pending_cloud_runs_are_of_the_account_that_was_restored_and_wait_once_it_leaves() {
     let root = TempRoot::new("c4-cloud", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let first = outside.start(&root);
@@ -500,12 +500,13 @@ fn pending_cloud_runs_are_read_under_the_restored_account_and_frozen_when_it_cha
     poll_until(&host, "the restore", settled);
     let pending = host.cloud_snapshot().unwrap().pending;
     assert_eq!(pending.len(), 1);
-    assert!(!pending[0].is_frozen(), "it belongs to the account that is signed in");
+    assert_eq!(Some(&pending[0].account), host.account_snapshot().unwrap().account.as_ref());
+    assert_eq!(host.epoch_log().last().unwrap().waiting_cloud_runs, 0);
     assert_eq!(sends(), before, "a restart never sends it again");
 
     sign_out(&host, window);
-    assert!(host.cloud_snapshot().unwrap().pending[0].is_frozen());
-    assert_eq!(host.epoch_log().last().unwrap().frozen_cloud_runs, 1);
+    assert_eq!(host.cloud_snapshot().unwrap().pending, pending, "nothing of it is gone");
+    assert_eq!(host.epoch_log().last().unwrap().waiting_cloud_runs, 1);
 }
 
 #[test]

@@ -29,7 +29,7 @@ pub use document::{
     RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
 };
 pub use merge::rebase;
-pub use service::{SettingsReadError, SettingsService};
+pub use service::{SettingsReadError, SettingsService, ShownTo};
 pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, validate_ui};
 
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
@@ -105,6 +105,18 @@ pub enum DomainError {
     Unread(StorageFailure),
     #[error("the settings document could not be written: {0:?}")]
     Unwritten(MutationFailure<StorageFailure>),
+}
+
+impl DomainError {
+    /// What the refusal comes to while the document is in the state `now`. One that was to be repaired may be whole
+    /// again, repaired in another window: then it is one that changed.
+    pub fn while_it_is(&self, now: DocumentState) -> Self {
+        let is_whole = matches!(now, DocumentState::Missing | DocumentState::Valid);
+        match self {
+            Self::DocumentCorrupt if is_whole => Self::Write(SettingsWriteError::RevisionConflict),
+            as_it_was => as_it_was.clone(),
+        }
+    }
 }
 
 impl From<SettingsWriteRejection> for DomainError {

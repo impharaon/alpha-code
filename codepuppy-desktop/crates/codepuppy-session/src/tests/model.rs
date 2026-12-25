@@ -158,7 +158,7 @@ fn a_chat_that_starts_takes_all_it_has_out_of_the_slot_in_one_step() {
     let bound = DraftKey { session: sent.session_id, ..slot.clone() };
     let snapshot = sessions.snapshot();
     let draft = &snapshot.drafts[&bound];
-    assert_eq!((draft.text.as_str(), draft.attachments.as_slice()), ("and then", &[file("a.mp4"), file("b.mp4")][..]));
+    assert_eq!((draft.text.as_str(), draft.attachments.as_slice()), ("and then", &[file("b.mp4")][..]));
     assert_eq!((snapshot.tier(&bound), model_of(&sessions, &bound).as_deref()), (Some(PermissionTier::Ask), Some(PRO)));
     assert!(snapshot.media.held_by(&bound, &file("b.mp4").url).is_some());
     let cancelled = |effect: &SessionEffect| matches!(effect, SessionEffect::Prefetch(PrefetchEffect::Cancel { .. }));
@@ -199,7 +199,9 @@ fn a_late_answer_settles_the_chat_it_is_for_and_not_the_next_new_chat() {
                 begin(&mut sessions, prepared)
             };
             assert_eq!(is_untouched(&sessions, &slot), Ok(()));
-            assert_eq!(sessions.snapshot().drafts[&bound].text, "one");
+            let on_its_way: Vec<_> =
+                sessions.snapshot().on_its_way(&bound).iter().map(|sent| &sent.said.text).collect();
+            assert_eq!(on_its_way, ["one"]);
             assert_eq!(sessions.snapshot().chats_in(&dir(), "one").len(), 1, "it can be gone back to");
 
             sessions.apply(Command::EditDraft { key: slot.clone(), text: String::from("another") }).unwrap();
@@ -238,10 +240,9 @@ fn an_unknown_outcome_binds_the_model_and_a_refusal_does_not() {
 }
 
 /// While it is not known which models there are, a message is prepared and waits. The model it goes out on is
-/// told to it then, and the draft it was written in is still the one its admission clears, unless something was
-/// typed since.
+/// told to it then. What is typed since is of the same chat, and stays.
 #[test]
-fn a_message_that_waits_is_given_its_model_and_leaves_the_draft_it_came_from() {
+fn a_message_that_waits_is_given_its_model_and_leaves_the_next_draft_alone() {
     for since in [None, Some("and later"), Some("early")] {
         let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
         let new = key(1, None);
@@ -250,18 +251,18 @@ fn a_message_that_waits_is_given_its_model_and_leaves_the_draft_it_came_from() {
         };
         type_text(&mut sessions, "early");
         let mut first = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
-        // Pressed again while it waits it is the same message, and with another text one more in the same chat.
-        let again = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids, &|_| false);
-        assert_eq!(again.err(), Some(DomainError::SubmissionInFlight));
+        // Pressed again while it waits there is nothing to send, and another text is one more message of the same chat.
+        let again = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids);
+        assert_eq!(again.err(), Some(DomainError::NoDraft));
         if let Some(text) = since {
-            type_text(&mut sessions, "and later");
-            let later = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids, &|_| false);
-            let later = later.unwrap();
-            assert_ne!(later.submission().message_id, first.submission().message_id);
             type_text(&mut sessions, text);
+            let later = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
+            assert_ne!(later.submission().message_id, first.submission().message_id);
+            assert_eq!(later.submission().session_id, first.submission().session_id);
+            sessions.give_back(later);
         }
 
-        sessions.decide_model(&mut first, Some(reference(PRO)), variant("high"));
+        first.decide_model(Some(reference(PRO)), variant("high"));
         let sent = begin(&mut sessions, first);
         assert_eq!((sent.model, sent.variant), (Some(reference(PRO)), variant("high")));
         sessions.settle_prompt_submission(&sent.message_id, admitted()).unwrap();
@@ -277,8 +278,7 @@ fn a_message_that_comes_back_is_in_the_draft_before_what_was_written_since() {
     let file = |name: &str| AttachmentRef { mime: String::new(), url: format!("file:///{name}"), filename: None };
     for (since, left) in [
         ("", "as pressed"),
-        ("as pressed", "as pressed"),
-        ("as pressed, and more", "as pressed, and more"),
+        ("as pressed", "as pressed\n\nas pressed"),
         ("something else", "as pressed\n\nsomething else"),
     ] {
         let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());

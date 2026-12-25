@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use codepuppy_contracts::entities::AccountEpoch;
+use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_models::classify_base_url;
 use codepuppy_permissions::egress_cua::EgressDestination;
@@ -24,7 +24,7 @@ use codepuppy_storage::CustomProvidersFileStore;
 use super::account_link::AccountLink;
 use super::connectors::EngineConnectors;
 use super::engine::EngineStart;
-use crate::application::approval_desk::EgressDesk;
+use crate::application::approval_desk::{EgressDesk, TellEngine};
 use crate::runtime::StartFailure;
 
 /// The loopback proxy could not be opened.
@@ -117,6 +117,13 @@ impl EngineEgress {
         self.listener.as_ref()?.desk()
     }
 
+    /// The engine of `generation` hears by `tell` what becomes of the connections nobody had allowed.
+    pub fn speak_to(&self, generation: EngineGeneration, tell: TellEngine) {
+        if let Some(desk) = self.desk() {
+            desk.speak_to(&self.engine, generation, tell);
+        }
+    }
+
     /// What the shells of the engines may have run outside their fence, reached over the proxy they leave through.
     pub fn package_managers(&self) -> &PackageManagers {
         self.engine.package_managers()
@@ -130,6 +137,10 @@ impl EngineEgress {
         let fence = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
         self.advance(fence).ok_or_else(superseded)?;
         let Some(listener) = self.listener() else { return Ok(None) };
+        if let Some(desk) = listener.desk() {
+            // Nothing runs in this one yet.
+            desk.set_pass_basis(start.generation, None);
+        }
         let unavailable = || StartFailure::clean("engine-egress-unavailable");
         let port = listener.listen(&self.engine, fence).map_err(|NotListening| unavailable())?;
         let minted = self.engine.mint_engine_lease(fence).map_err(|error| match error {
@@ -145,7 +156,7 @@ impl EngineEgress {
     /// before the data root is emptied. Not from a frame.
     pub fn reset(&self) {
         if let Some(desk) = self.desk() {
-            desk.set_pass_basis(None);
+            desk.set_pass_basis(self.engine.current_fence().engine_generation, None);
             // A document that cannot be read allowed nothing.
             for record in desk.sites().unwrap_or_default() {
                 desk.forget_site(&record.site).ok();

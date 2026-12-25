@@ -31,7 +31,9 @@ use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::egress::EngineEgress;
-use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineStart};
+use codepuppy_desktop::composition::engine::{
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineStart,
+};
 use codepuppy_desktop::runtime::{ResourceKind, StartFailure, StopReport};
 use codepuppy_desktop::{Composition, DesktopHost, Surface, WindowShell};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -40,11 +42,12 @@ use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRule, SavedAt};
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::components::close_key;
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key, list_item_key};
 use entrypoints::*;
 use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
 use feature_customization::{FeatureAction as CustomizationAction, ItemRef};
 use feature_settings::CAPABILITY_CLASHES;
+use feature_settings::allowed::ALLOWED;
 use feature_workspace::WorkspaceTab;
 use packages::pid;
 use production::account_of;
@@ -426,27 +429,29 @@ fn a_rule_that_could_not_be_taken_back_names_what_keeps_it() {
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
     press(&mut rt, "settings/tab-tools");
-    until(&mut rt, "the rule", |rt| !entries(rt, feature_settings::SAVED_RULES).is_empty());
+    let is_listed = |rt: &Runtime<WindowShell>| node(rt, &list_item_key(ALLOWED, 0)).is_some();
+    until(&mut rt, "the rule", |rt| is_listed(rt));
     let folder = path.parent().unwrap();
     let ways: [(Message, &dyn Fn(bool)); 2] = [
         (Message::AppDataNoPermission, &|is_so| allow(folder, if is_so { 0o500 } else { 0o700 })),
         (Message::AppRecordUnreadable, &|is_so| write(&path, if is_so { b"{ \"version\": 99 }" } else { &whole })),
     ];
-    let take_back = action_list_key(feature_settings::SAVED_RULES, 0, "revoke");
+    let take_back = list_item_key(ALLOWED, 0);
+    let why = |rt: &Runtime<WindowShell>| says(rt, "settings/allowed-failed");
     for (reason, happens) in ways {
         happens(true);
         press(&mut rt, &take_back);
-        until(&mut rt, "a reason", |rt| failure(rt).is_some());
-        let said = failure(&rt);
+        until(&mut rt, "a reason", |rt| why(rt).is_some());
+        let said = why(&rt);
         happens(false);
-        assert_eq!(said, Some(reason));
+        assert_eq!((said, failure(&rt)), (Some(reason.key()), None), "it is said where the rule is");
         press(&mut rt, "settings/tab-general");
         press(&mut rt, "settings/tab-tools");
-        until(&mut rt, "the rule again", |rt| !entries(rt, feature_settings::SAVED_RULES).is_empty());
+        until(&mut rt, "the rule again", |rt| is_listed(rt));
     }
     press(&mut rt, &take_back);
-    until(&mut rt, "the rule to go", |rt| entries(rt, feature_settings::SAVED_RULES).is_empty());
-    assert_eq!(failure(&rt), None);
+    until(&mut rt, "the rule to go", |rt| !is_listed(rt));
+    assert_eq!((why(&rt), failure(&rt)), (None, None));
 }
 
 // ── the sign-in and the keys of the user's own ──────────────────────────────────────────────
@@ -867,6 +872,10 @@ impl EngineActivatorPort for Lingering {
 
     fn leave_through(&self, egress: Arc<EngineEgress>) {
         self.engine.leave_through(egress);
+    }
+
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        self.engine.is_behind(instance, aspect)
     }
 }
 

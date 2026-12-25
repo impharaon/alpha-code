@@ -108,7 +108,7 @@ fn removing_the_last_holder_before_send_cancels_the_prefetch() {
     );
     sessions.apply(Command::RemoveDraftAttachment { key: a.clone(), url: video().url }).unwrap();
     assert!(sessions.take_effects().is_empty(), "window B still holds it");
-    sessions.apply(Command::DiscardDraft { key: b.clone() }).unwrap();
+    sessions.apply(Command::WindowClosed { window: b.window }).unwrap();
     assert_eq!(
         sessions.take_effects(),
         [SessionEffect::Prefetch(PrefetchEffect::Cancel { key: prefetch(0x01), job_id: Some(job()) })]
@@ -143,7 +143,7 @@ fn a_ready_transcript_is_bound_into_the_first_send_and_is_not_cancelled_after() 
     let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Absent);
     let outcome =
         sessions.submit_prompt(&a, dir(), PromptOrigin::Composer, &engine, &SequentialIdMint::default()).unwrap();
-    assert!(matches!(outcome, SubmitOutcome::Admitted { draft_cleared: true, .. }));
+    assert!(matches!(outcome, SubmitOutcome::Admitted { .. }));
     let sent = engine.sent.lock().unwrap()[0].parts.clone();
     assert_eq!(sent.len(), 2);
     assert_eq!(
@@ -241,7 +241,7 @@ fn a_transcript_under_way_follows_its_draft_into_the_session_a_new_chat_became()
     attach(&mut sessions, &slot, audio(), 0x08);
     sessions.take_effects();
     sessions.bind_chat(&slot, &codepuppy_contracts::entities::SessionId::new("ses_1").unwrap());
-    sessions.apply(Command::DiscardDraft { key: slot }).unwrap();
+    sessions.apply(Command::SetDraftAttachments { key: slot, attachments: Vec::new() }).unwrap();
     assert!(sessions.take_effects().is_empty(), "the transcript is not cancelled");
     assert!(sessions.snapshot().media.held_by(&key(1, Some("ses_1")), &audio().url).is_some());
 }

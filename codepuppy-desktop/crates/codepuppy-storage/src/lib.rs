@@ -24,6 +24,7 @@ pub mod settings_store;
 #[cfg(test)]
 mod test_support;
 pub mod workspace_files;
+pub mod write_locations_store;
 
 pub use account_store::{CredentialFileStore, CredentialReadReport};
 pub use app_store::{AppStateFileStore, AppStateWriteError, app_state_revision};
@@ -41,11 +42,12 @@ pub use custom_providers_document::{
 pub use data_wipe::{DataRootWiper, DataWipeError};
 pub use domain_stores::{
     AutomationRunFile, AutomationsFileStore, CloudStateFileStore, CustomProvidersDocumentError,
-    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores, UnsentTextsFileStore,
+    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores, UnsavedFilesStore,
+    UnsentTextsFileStore,
 };
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
 pub use engine_paths::{EngineStorageError, EngineStorageInput, resolve_engine_storage_paths};
-pub use io::{WriteHardening, classify, read_raw, write_durable, written_at};
+pub use io::{FileMark, WriteHardening, classify, read_raw, write_durable, written_at};
 pub use layout::{cloud_state_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path};
 pub use memory_store::{MemoryFileStore, data_root_memory_dir, user_memory_dir};
 pub use packages_db::{
@@ -59,3 +61,4 @@ pub use runtime_snapshot::{
 };
 pub use settings_store::SettingsFileStore;
 pub use workspace_files::{KeepPermissions, WorkspaceFileStore};
+pub use write_locations_store::WriteLocationsStore;

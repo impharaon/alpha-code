@@ -146,6 +146,8 @@ pub fn request_stop(session: &SessionId, status: &mut ExecutionStatus) -> Result
             Ok(Some(DockEffect::Interrupt { session: session.clone(), turn_id }))
         }
         ExecutionStatus::Stopping => Ok(None),
-        ExecutionStatus::Idle | ExecutionStatus::Disconnected { .. } => Err(DockRefusal::NotRunning),
+        ExecutionStatus::Idle | ExecutionStatus::CutOff | ExecutionStatus::Disconnected { .. } => {
+            Err(DockRefusal::NotRunning)
+        }
     }
 }

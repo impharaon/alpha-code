@@ -1,18 +1,20 @@
 {
   "source": "impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets",
-  "commit": "5b2d256acbd871acaab0599e3fb9766219b69ced",
+  "commit": "c4d0ee1cca955f999ddfa9ebaeaaf944687d4ede",
   "files": {
     "architecture.json": "a84751d28e20e17f864d5548d765f68b03309790f4b38f93af38854b8461b644",
-    "contracts.json": "cbee9d0bf17dd433aa739b15aacbfd6ac5f2c243cfa1698c93506395f0cdc6ca",
+    "contracts.json": "773d732c7e323e8caec7f95ff99b380f6ac84e41475a4415f6bf6f73d331b2a0",
     "recovery.json": "b12109f03206005ce008146181907ebef55eef89d29b1b68896d78f68e5abc7d",
     "settings.example.json": "87fb6a8d31bf9f3ef41ee7b24f0e0d405f6baf451d981ba90678ac8c0195b84a",
-    "verify_contracts.mjs": "268d267863041ac72a25f31c8a8aadd268476e2114cc3cd3939696fa874ed623",
+    "verify_contracts.mjs": "6cd0820f9f3f11ede8a9d7ad5e709938986510170b32dd39ee4dc65b02c773e7",
     "runtime-components.json": "b406189b8f9d272dcbd15a63f64c06705c8b73f3fe26c3ebfe1066fae17160fc",
     "runtime-resources.json": "13fe328d4a1ae5cf3d9870aef241a4f8b1b79ac77c4705648dd38d975185c905",
     "runtime-transitions.json": "31a76afe82f8658ccdd7e6b7f116cf82ac6d53ef432c45567baabbe7dc0038bf",
     "runtime-benchmarks.json": "8aa891edf2dbe2e3da7129ce445dd919237b39ef888c751018e13412837d1835",
     "module-standards.json": "48aad235ff40914505b4f2d5670be0868c3a0f67276584c23e4f426cb8fd1ec9",
     "capability-wiring.json": "0f7af79d054f66b589bb85a816a08597d4d796c5cd49c11b8fe9f7b4b1c2d00f",
-    "rust-workspaces.json": "51050a62781e51a8fa98df0e06eba83066ef37b942f057d5803130064c6d01cb"
+    "rust-workspaces.json": "51050a62781e51a8fa98df0e06eba83066ef37b942f057d5803130064c6d01cb",
+    "permission-acceptance.json": "4c9c3824b76dd808a4b4fb3d6bcb723b104defc6fbe6e30aa13b30765c3ebe64",
+    "permission-evidence.schema.json": "a1d089ecc56d3433cc3e3870d14084d14eaa0ff3227ddc3381912966981b6e1c"
   }
 }

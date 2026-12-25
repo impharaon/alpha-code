@@ -8,6 +8,7 @@ import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../src/shared/settings-adapters"
 import { chatOf } from "./chat"
 import { installedExtensions } from "./extensions"
 import * as rail from "./rail"
+import * as tools from "./tools"
 
 export type Released = { page: string; look: "light" | "dark"; font: number }
 declare const window: Window & { __released: Released; __missing: string[]; __unrouted: string[]; api: unknown }
@@ -227,7 +228,8 @@ const api = {
   runtimes: { status: async () => runtimes, onChange: listen },
   mcp: { consents: async () => [], onConsentsChanged: listen, tasks: async () => [], onTaskChanged: listen, toolView: async () => undefined, toolIcons: async () => ({}) },
   mcpView: { act: async () => ({ ok: false }), subscribe: listen },
-  networkEgress: { subscribe: listen, listApprovals: async () => ({ ok: true, value: [] }) },
+  networkEgress: { subscribe: listen, listApprovals: async () => ({ ok: true, value: [] }), settings: async () => ({ ok: true, value: tools.egressSettings }) },
+  toolPolicy: tools.toolPolicy,
   connectorLaunch: { subscribe: listen, list: async () => [] },
   cloud: { onRunSaved: listen, onRunState: listen, onEvent: listen, onArtifactProgress: listen, videoUploads: async () => [] },
   automations: {

@@ -23,11 +23,10 @@ pub use general::GeneralToggle;
 pub(crate) use general::{FOLLOWUP_KEY, FONT_SIZE_KEY, LANGUAGE_KEY, OPEN_FILES_WITH_KEY};
 pub use memory::MEMORY_MAX_ITEMS;
 pub use notifications::AlertKind;
-pub use runtimes::VersionView;
+pub use runtimes::{ComponentAction, ComponentId, ComponentState, ComponentView, VersionView};
 pub(crate) use shortcuts::listed_commands;
 pub use shortcuts::{ShortcutProblem, ShortcutRecording, shortcut_field_key, shortcut_taken_by};
-pub(crate) use tools::FOLDER_RULE;
-pub use tools::{CAPABILITY_CLASHES, NO_OS_SANDBOX, SAVED_RULES};
+pub use tools::{CAPABILITY_CLASHES, NO_OS_SANDBOX};
 
 use codepuppy_ui::{Message, Node, UiIntent};
 
@@ -134,6 +133,7 @@ impl SettingsSectionTab {
     pub(crate) fn head(self, props: &ViewProps) -> Vec<Node> {
         match self {
             Self::Keybinds => shortcuts::head(props),
+            Self::Tools => tools::head(props),
             _ => Vec::new(),
         }
     }
@@ -176,7 +176,7 @@ impl SettingsSectionTab {
             Self::Tools => tools::choose(props, list, index),
             Self::Memory => memory::choose(props, list, index),
             Self::Keybinds => shortcuts::choose(props, list, index),
-            Self::Runtimes => None,
+            Self::Runtimes => runtimes::choose(props, list, index),
             Self::Diagnostics => diagnostics::choose(props, list, index),
         }
     }

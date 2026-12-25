@@ -29,10 +29,12 @@ pub mod windows;
 pub mod bindings {
     pub mod about;
     pub mod account;
+    pub(crate) mod allowed;
     pub mod automation;
     pub mod broken;
     pub mod build_identity;
     pub(crate) mod cloud_task;
+    pub(crate) mod components;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
@@ -46,6 +48,7 @@ pub mod bindings {
     pub mod settings;
     pub mod sidebar;
     pub mod status;
+    pub(crate) mod tool_rules;
     pub mod updates;
     pub(crate) mod wall_time;
     pub mod workspace;

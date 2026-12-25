@@ -38,8 +38,8 @@ use codepuppy_desktop::application::extensions_host::{
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::egress::{EgressListener, KnownDestinations};
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
-    LazyEngine,
+    Aspect, EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
+    EngineStart, LazyEngine,
 };
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, ResourceKey, ScopeField};
 use codepuppy_desktop::runtime::{
@@ -368,9 +368,8 @@ impl EngineActivatorPort for Engine {
 
     fn disconnect_engine(&self, _: EngineInstanceId) {}
 
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+    fn refresh_models(&self, _: EngineInstanceId) {
         self.looks.fetch_add(1, Ordering::SeqCst);
-        !self.has_a_folder_taken_back(instance)
     }
 
     fn app_state(&self, _: EngineInstanceId, _: &NeededApp<'_>) -> Option<AppState> {
@@ -381,8 +380,8 @@ impl EngineActivatorPort for Engine {
         self.stale.store(self.starts.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
-    fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
-        instance.0 <= self.stale.load(Ordering::SeqCst)
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        aspect == Aspect::Folders && instance.0 <= self.stale.load(Ordering::SeqCst)
     }
 }
 
@@ -645,6 +644,9 @@ fn a_connector_works_only_when_the_application_it_works_in_can_be_reached() {
     is_now(AppState::Closed);
     engine.said.lock().unwrap().connects_to = "failed";
     assert_eq!(refused().as_deref(), Some("app_closed"));
+    // It did not come as far as the application: that is what has to be mended first.
+    engine.said.lock().unwrap().why = "[codepuppy:dependency_missing] ENOENT: no such file or directory";
+    assert_eq!(refused().as_deref(), Some("dependency_missing"));
     // The user opens it: nothing else has to be started anew.
     is_now(AppState::Listens(AppPlacesNow { ports: [9876].into(), ..AppPlacesNow::default() }));
     *engine.said.lock().unwrap() = Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() };
@@ -1059,6 +1061,32 @@ fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
     let other = Runs { opening: BTreeMap::from([("/other", usize::MAX)]), fails: true, ..Runs::default() };
     engine.said.lock().unwrap().runs = Some(Runs { folders: vec!["/work/site", "/other"], ..other });
     assert_eq!(prompt("/other"), ["prompt"]);
+}
+
+/// `engineRestart`: the engine that follows one that is gone knows of no connector, whatever this process told the
+/// earlier one. It is told of them once more, before the prompt that needs them, and that prompt goes out once.
+#[test]
+fn an_engine_that_follows_one_that_is_gone_is_told_of_the_connectors_before_the_next_prompt() {
+    let new_process = || Some(Runs { folders: vec!["/work/site"], ..Runs::default() });
+    let engine = Engine::start(Said { runs: new_process(), ..Said::default() });
+    let desk = desk("follows", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let on = [process("local:1", "notes", RuntimeScope::Global, Some("FAKE"))];
+    desk.engine.prepare_folders_with(move |folder| launcher.prepare(folder, &on));
+    let prompt = |id: &str| {
+        let submission = json!({ "messageId": id, "sessionId": "ses_1", "directory": "/work/site",
+            "delivery": "queue", "text": "ask it", "parts": [] });
+        desk.engine.submit(&serde_json::from_value(submission).unwrap());
+        engine.done()
+    };
+    assert_eq!(prompt("msg_1"), ["PUT notes in /work/site", "prompt"]);
+    assert_eq!(prompt("msg_2"), ["prompt"], "it has it");
+
+    let before = desk.engine.running_generation();
+    desk.engine.end_running(EngineDemand::user("test"));
+    engine.said.lock().unwrap().runs = new_process();
+    assert_eq!(prompt("msg_3"), ["PUT notes in /work/site", "prompt"]);
+    assert!(desk.engine.running_generation() > before, "it is another one");
 }
 
 /// Two projects may each have a connector of one name, and one of them may stand in for one of all projects.

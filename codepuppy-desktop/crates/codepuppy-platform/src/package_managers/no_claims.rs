@@ -14,6 +14,10 @@ impl ProcessIdentity {
         None
     }
 
+    pub fn running(&self) -> Option<u32> {
+        None
+    }
+
     pub fn is_above(&self, _peer: &Peer) -> bool {
         false
     }

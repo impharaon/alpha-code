@@ -1,8 +1,9 @@
 //! What the rows of the settings page say of the changes made in a window: a change shows at once, the row says
 //! whether it is on its way, stored, or not and why, and has it made again.
 
+use codepuppy_settings::DocumentState;
 use codepuppy_ui::components::SaveStatus;
-use feature_settings::{DocumentHealth, RowSave};
+use feature_settings::RowSave;
 
 use super::*;
 
@@ -69,13 +70,13 @@ impl RowEdits {
         edits.into_iter().map(|edit| edit.action.clone()).collect()
     }
 
-    /// What each row says while the settings are in the state `health`.
-    pub(super) fn saves(&self, health: DocumentHealth) -> BTreeMap<&'static str, RowSave> {
+    /// What each row says while the settings are in the state `now`.
+    pub(super) fn saves(&self, now: DocumentState) -> BTreeMap<&'static str, RowSave> {
         let said = |edit: &RowEdit| match &edit.state {
             RowState::Saving => RowSave { status: SaveStatus::Saving, error: None },
             RowState::Saved(_) => RowSave { status: SaveStatus::Saved, error: None },
             RowState::Refused(reason) => {
-                RowSave { status: SaveStatus::Error, error: Some(settings_binding::last_error(reason, health)) }
+                RowSave { status: SaveStatus::Error, error: Some(settings_binding::last_error(reason, now)) }
             }
         };
         self.0.iter().map(|(row, edit)| (*row, said(edit))).collect()

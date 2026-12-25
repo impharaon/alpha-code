@@ -36,8 +36,11 @@ pub(crate) mod connectors;
 pub(crate) mod directories;
 mod files;
 pub(crate) mod history;
+mod left_work;
 mod offers;
+mod origin;
 mod records;
+mod tool_rules;
 mod user_files;
 
 pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
@@ -46,7 +49,8 @@ pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInRefusal, SignInState,
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
-pub use self::history::EngineReadError;
+pub use self::history::{EngineReadError, SessionLine};
+pub use self::tool_rules::{ToolRulesError, ToolRulesOf};
 
 /// Everything that identifies one connection (RT-07).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -138,6 +142,7 @@ struct Connection {
     phase: Mutex<ConnectionPhase>,
     /// The prompts of automation runs the engine was told to stop.
     stopped: Mutex<BTreeSet<MessageId>>,
+    left: left_work::Left,
 }
 
 /// A shared handle of one connection; the ports are implemented on it.
@@ -176,6 +181,7 @@ impl EngineConnectionHandle {
                 projector,
                 phase: Mutex::new(ConnectionPhase::Open),
                 stopped: Mutex::default(),
+                left: left_work::Left::default(),
             }),
         })
     }
@@ -290,6 +296,11 @@ impl EngineConnectionHandle {
     /// The approvals a session waits for, as after events were missed.
     pub fn fetch_pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         history::fetch_approvals(self, session)
+    }
+
+    /// The sessions that run now and those of `asked`, each with whom it works for, as after events were missed.
+    pub fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
+        history::lines(self, asked)
     }
 
     /// The questions that wait for an answer in `directory`, as after events were missed.

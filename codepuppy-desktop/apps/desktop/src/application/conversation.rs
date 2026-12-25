@@ -8,6 +8,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationFieldKind, ElicitationPrompt, ElicitationResolution};
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
+use codepuppy_platform::package_managers::Work;
 use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
@@ -20,7 +21,7 @@ use codepuppy_ui::Message;
 use feature_account::AccountRead;
 
 use self::composer::ComposerList;
-use self::files::{FileCheck, is_clip, name_of};
+use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
 use self::sending::WaitingSend;
@@ -169,6 +170,8 @@ pub(super) enum ConversationEffect {
     UnsentRead(UnsentTexts),
     /// A search for files is over, and more may have been typed since.
     LookForFiles(WindowId),
+    /// A message of a chat is edited: the files that went along with it are attached again.
+    AttachedAgain(SessionId),
     /// More happened in a chat while the engine said how full it is.
     UsageDue(SessionId),
 }
@@ -230,6 +233,11 @@ impl ConversationScope {
         DraftKey { session: session.or_else(|| asked.session.clone()), ..asked.clone() }
     }
 
+    /// Whether an engine is taken to run a turn of any chat.
+    pub(super) fn runs_a_turn(&self) -> bool {
+        self.session.snapshot().timelines.values().any(SessionTimeline::is_at_work)
+    }
+
     /// Whether the chat `session` began here and the engine did not get it yet: it does with the first message it
     /// takes there.
     fn is_yet_to_begin(&self, session: &SessionId) -> bool {
@@ -251,11 +259,14 @@ impl ConversationScope {
     /// written for new chats stays when it was `written_since`: it is of no chat that goes. Returns all there
     /// was.
     pub(super) fn cleared(&mut self, written_since: bool) -> LeftChats {
-        self.waiting.retain(|send| written_since && send.key().session.is_none());
+        let waiting = std::mem::take(&mut self.waiting).into_iter();
+        let (stay, go): (Vec<_>, Vec<_>) = waiting.partition(|send| written_since && send.key().session.is_none());
+        self.waiting = stay;
+        go.into_iter().for_each(|send| self.session.give_back(send.prepared));
         let usages = self.usages.forget();
         let unsent = self.unsent.clone();
         self.unsent.retain(|key, _| written_since && key.session.is_none());
-        let before = std::mem::replace(&mut self.session, SessionService::new());
+        let mut before = std::mem::replace(&mut self.session, SessionService::new());
         // There are none left, which nobody has to be asked for.
         self.session.apply(codepuppy_session::Command::ChatsListed(codepuppy_session::ChatListing::default())).ok();
         if let Some(bindings) = self.trusted.clone() {
@@ -279,6 +290,9 @@ impl ConversationScope {
         }
         for (key, tier) in chosen_tiers {
             keep(&key, codepuppy_session::Command::SelectTier { key: key.clone(), tier });
+        }
+        for send in &self.waiting {
+            self.session.waits_here(&send.prepared, &mut before);
         }
         LeftChats { session: before, usages, unsent }
     }
@@ -333,7 +347,10 @@ impl ConversationScope {
             | EngineControl::Unrevert { session },
         ) = (result, &control)
         {
-            effects.raise(EngineEffect::ReadAgain(session.clone()));
+            let helpers = self.session.snapshot().helpers_at_work(session).map(|helper| &helper.session);
+            for session in helpers.chain([session]) {
+                effects.raise(EngineEffect::ReadAgain(session.clone()));
+            }
         }
         let told = match (&control, result) {
             // The attachment itself says that it has no transcript; it can be sent all the same.
@@ -344,6 +361,9 @@ impl ConversationScope {
             (EngineControl::Compact { .. }, Err(_)) => Some(HostError::OperationRefused(Message::ContextCompactFailed)),
             _ => result.err().map(HostError::from),
         };
+        if let (EngineControl::Revert { session, .. }, Ok(())) = (&control, result) {
+            effects.raise(ConversationEffect::AttachedAgain(session.clone()));
+        }
         self.keep_control(control, result);
         told
     }
@@ -452,6 +472,7 @@ impl HostCore {
                 self.windows.redraw(window);
                 self.look_for_files(window);
             }
+            ConversationEffect::AttachedAgain(session) => self.read_clips_again(&session),
             ConversationEffect::UsageDue(session) => self.usage_due(&session),
         }
         Ok(())
@@ -470,11 +491,14 @@ impl HostCore {
 
     /// Adds `typed` to the draft of `key`.
     pub(super) fn append_draft(&mut self, key: &DraftKey, typed: &str) -> Result<(), HostError> {
-        Ok(models_binding::append_draft(&mut self.conversation.session, key, typed)?)
+        let (key, typed) = (key.clone(), typed.to_owned());
+        self.conversation.session.apply(codepuppy_session::Command::AppendToDraft { key, typed })?;
+        Ok(())
     }
 
     pub(super) fn delete_backward(&mut self, key: &DraftKey) -> Result<(), HostError> {
-        Ok(models_binding::delete_backward(&mut self.conversation.session, key)?)
+        self.conversation.session.apply(codepuppy_session::Command::DeleteBackward { key: key.clone() })?;
+        Ok(())
     }
 
     /// The chat of `key` goes on with `pick`.
@@ -485,12 +509,8 @@ impl HostCore {
 
     /// Throws away every draft `window` composed.
     pub(super) fn discard_drafts(&mut self, window: WindowId) {
-        let drafts = self.conversation.snapshot().drafts.keys();
-        let keys: Vec<DraftKey> = drafts.filter(|key| key.window == window).cloned().collect();
-        for key in keys {
-            // Discarding a draft cannot fail.
-            self.conversation.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
-        }
+        // Discarding drafts cannot fail.
+        self.conversation.session.apply(codepuppy_session::Command::WindowClosed { window }).ok();
         self.conversation.unsent.retain(|key, _| key.window != window);
     }
 
@@ -590,6 +610,12 @@ impl HostCore {
         self.conversation.session.apply(codepuppy_session::Command::ChatRenamed { session, name }).ok();
     }
 
+    /// The engine has a session that works for another one: what it does and asks for is that one's.
+    pub(super) fn helper_found(&mut self, helper: codepuppy_session::Helper) {
+        self.kernel.redraw();
+        self.conversation.session.apply(codepuppy_session::Command::HelperFound(helper)).ok();
+    }
+
     /// The engine does not have the chat `session` any more, or the user put it away. A window that shows it
     /// begins a new one, and what was typed in it goes when it is deleted.
     pub(super) fn chat_gone(&mut self, session: SessionId, is_deleted: bool) {
@@ -659,7 +685,13 @@ impl HostCore {
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
-        let ended_by_itself = matches!(event.event, TimelineEvent::ExecutionIdle);
+        let timeline = self.conversation.snapshot().timeline(&session);
+        // A history that was read meanwhile may have told of the end before.
+        let is_news = match event.event {
+            TimelineEvent::ExecutionIdle => timeline.is_some_and(SessionTimeline::is_at_work),
+            TimelineEvent::ExecutionCutOff => timeline.is_some_and(SessionTimeline::is_running),
+            _ => false,
+        };
         let name = self.conversation.snapshot().chat_name(&session);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
         self.show_new_name(&session, name.as_deref());
@@ -667,6 +699,8 @@ impl HostCore {
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
             self.follow_turn(&session, turn);
+            // The chat a subagent works for shows that it is at work.
+            self.windows.redraw_chat(self.conversation.snapshot().chat_of(&session));
             // It went on just now, which decides where it stands among the others.
             self.server.chats_changed();
             if matches!(turn, TurnChange::Ended(_)) {
@@ -676,7 +710,7 @@ impl HostCore {
                 self.usage_due(&session);
                 self.server.requests_are_due(&session, self.approvals.view());
             }
-            if ended_by_itself {
+            if is_news {
                 self.turn_over(&session);
             }
         }
@@ -708,13 +742,19 @@ impl HostCore {
         let timeline = self.conversation.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
-            Some(ExecutionStatus::Idle) => {
+            Some(ExecutionStatus::Idle | ExecutionStatus::CutOff) => {
                 self.follow_turn(&session, TurnChange::Ended(generation));
                 self.archive_turns(&session);
             }
             _ => {}
         }
+        self.windows.redraw_chat(self.conversation.snapshot().chat_of(&session));
         self.usage_due(&session);
+        if report.has_ended {
+            // As much news as the event would have been that nobody heard.
+            self.read_account(AccountRead::Overview);
+            self.turn_over(&session);
+        }
         self.drain_session_effects(None).ok();
         Ok(report)
     }
@@ -842,7 +882,8 @@ impl HostCore {
     /// Attaches the picture `png` that was pasted into the composer of `window`.
     pub(super) fn attach_picture(&mut self, window: WindowId, png: &[u8]) -> Result<(), HostError> {
         let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
-        let name = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ComposerCopyImage);
+        let locale = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
+        let name = codepuppy_ui::I18nCatalog::new(locale).text(Message::ComposerCopyImage);
         let attachment = conversation_binding::pasted_picture(png, name);
         self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::AttachToDraft {
@@ -894,6 +935,25 @@ impl HostCore {
             self.with_own::<ConversationScope, _>(|own, effects| own.attachment_refused(&reading, effects)).1.ok();
             busy.into()
         })
+    }
+
+    /// Reads the clips an edited message of `session` brought along, as if they had just been attached: the message goes
+    /// out with what is said in them again.
+    fn read_clips_again(&mut self, session: &SessionId) {
+        let snapshot = self.conversation.snapshot();
+        let drafts = snapshot.drafts.iter().filter(|(key, _)| key.session.as_ref() == Some(session));
+        let files = drafts.flat_map(|(key, draft)| draft.attachments.iter().map(move |file| (key, file)));
+        let clips: Vec<(DraftKey, PathBuf)> = files
+            .filter(|(key, file)| {
+                let is_known = snapshot.media.held_by(key, &file.url).is_some();
+                !is_known && !snapshot.media.is_reading(key, &file.url)
+            })
+            .filter_map(|(key, file)| Some((key.clone(), clip_at(file)?)))
+            .collect();
+        for (key, path) in clips {
+            // One the lane has no room for goes along without it, as one nobody makes a transcript of.
+            self.attach_file(key.window, key, path, String::new()).ok();
+        }
     }
 
     /// Looks at the file at `path` that was just named in `window`. One that does not go along is told at once;
@@ -979,39 +1039,52 @@ impl HostCore {
 
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
+        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let approval = self.approvals.view().shown_in(state);
+        let approval = self.shown_approval(state);
         let snapshot = self.conversation.snapshot();
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit);
+        conversation_binding::show_helpers(&mut props, snapshot, approval, &catalog);
         match self.waiting_send(window) {
             Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
             None => {}
         }
+        let bound = key.as_ref().and_then(|key| snapshot.bound_model(key));
+        if bound.is_some_and(|(model, _)| self.models.is_of_the_platform(model)) && self.account.waits_for_credentials()
+        {
+            props.held_up_by = Some(Message::AccountUnreachable);
+        }
+        if let feature_conversation::ExecutionView::Disconnected { pending_reconcile } = &mut props.execution {
+            *pending_reconcile &= !session.is_some_and(|session| self.server.is_out_of_reach(session));
+        }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
-        if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval)
-            && !asked.installs.is_empty()
-        {
-            // What is allowed: which folder is written, and by whom.
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
-            let goes = asked.installs.iter().map(|to| {
-                let folder = to.folder.display().to_string();
-                catalog.install_goes_to(to.manager, &to.packages, &folder, to.is_theirs)
-            });
-            let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
-            card.scope_detail = lines.join("\n").trim().to_owned();
-        }
-        if let Some(card) = props.approval.as_mut()
-            && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
-        {
-            // It is allowed for the session at most, which the card says next to the button.
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
-            let [always, session] =
-                [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
-            card.allow_always = true;
-            card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+        if let Some((card, asked)) = props.approval.as_mut().zip(approval) {
+            if !asked.installs.is_empty() {
+                // What is allowed: which folder is written, and by whom.
+                let goes = asked.installs.iter().map(|to| {
+                    let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
+                    let is_new = to.work == Work::Installs;
+                    catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs)
+                });
+                let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
+                card.scope_detail = lines.join("\n").trim().to_owned();
+            }
+            match &asked.facts.action {
+                ApprovalAction::ComputerUse { .. } => {
+                    // It is allowed for the session at most, which the card says next to the button.
+                    let [always, session] = [Message::ApprovalAllowAlways, Message::ApprovalAllowSession]
+                        .map(|message| catalog.text(message));
+                    card.allow_always = true;
+                    card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+                }
+                ApprovalAction::NetworkTunnel { destination } => {
+                    card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
+                }
+                _ => {}
+            }
         }
         if props.approval.is_none() {
             // What the engine waits for comes first.
@@ -1019,7 +1092,6 @@ impl HostCore {
         }
         if let Some(checkpoint) = props.checkpoint.as_mut() {
             let discards = checkpoint.discards.filter(|discards| *discards > 0);
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
             checkpoint.detail = discards.map(|discards| catalog.discarded_messages(discards));
         }
         props.attachment_input.clone_from(&part.attachment_input);
@@ -1028,7 +1100,6 @@ impl HostCore {
         props.offers = self.open_offers(window).map(|open| {
             let tier = props.tier.unwrap_or_default();
             let query = Asked::of(&props.draft).map(|asked| asked.query()).unwrap_or_default();
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
             conversation_binding::offers_view(&open.groups, open.marked, query, tier, &catalog)
         });
         props.chats = self.past_chats(state);
@@ -1037,7 +1108,9 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            conversation_binding::show_rows(&mut props, snapshot, &viewport, &part.opened_cards);
+            let asked = &self.approvals.view().calls_in(session);
+            let calls = conversation_binding::Calls { opened: &part.opened_cards, asked };
+            conversation_binding::show_rows(&mut props, snapshot, &viewport, calls);
         }
         props
     }
@@ -1047,10 +1120,10 @@ impl HostCore {
     pub(super) fn has_to_stop(&self, window: WindowId) -> bool {
         let is_shown = |state: &WindowState| state.summary.surface == Surface::Conversation;
         let session = self.chat_session(window);
-        let timeline = session.and_then(|session| self.conversation.snapshot().timeline(&session));
+        let runs = session.is_some_and(|session| self.conversation.snapshot().can_be_stopped(&session));
         self.windows.get(&window).is_some_and(is_shown)
             && (self.waiting_send(window).is_some()
-                || timeline.is_some_and(SessionTimeline::is_running)
+                || runs
                 || self.call_of(window).is_some_and(|call| !call.is_stopped))
     }
 
@@ -1071,7 +1144,7 @@ impl HostCore {
     /// while it lists none.
     pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
         let query = state.parts.conversation().chat_search()?;
-        let untitled = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationUntitled);
+        let untitled = codepuppy_ui::I18nCatalog::new(state.summary.locale).text(Message::ConversationUntitled);
         let listed = |chat: &ChatSlot| {
             conversation_binding::past_chats(self.conversation.snapshot(), &chat.directory, query, untitled)
         };
@@ -1283,9 +1356,7 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window);
                 let is_taken_back = core.take_back_sends(|of| Some(of) == key.as_ref());
-                let running = |session: &SessionId| {
-                    core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running)
-                };
+                let running = |session: &SessionId| core.conversation.snapshot().can_be_stopped(session);
                 let session = core.chat_session(window);
                 let is_running = session.as_ref().is_some_and(running);
                 if core.call_of(window).is_some() {
@@ -1415,9 +1486,7 @@ impl DesktopHost {
     fn edit_message(&self, window: WindowId, message: &MessageId) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
-        let is_running =
-            |session| core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running);
-        let stops = key.session.as_ref().is_some_and(is_running);
+        let stops = key.session.as_ref().is_some_and(|chat| core.conversation.snapshot().can_be_stopped(chat));
         let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
         let address = |path: &str| conversation_binding::address_in(&folder, path);
         let Some(control) = core.conversation.session.edit_message(&key, message, address) else { return Ok(()) };

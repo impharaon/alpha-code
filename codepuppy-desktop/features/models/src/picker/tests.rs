@@ -675,7 +675,7 @@ fn the_key_form_takes_one_key_shows_it_as_dots_and_asks_for_its_own_save() {
     assert_eq!(picker_intent_action(&saving, save), None, "it is on its way");
     assert!(matches!(view_picker(&saving).find("models/byok-save"), Some(Node::Button { enabled: false, .. })));
     for problem in [FormProblem::Refused(CustomProviderField::ApiKey), NOT_SAVED, FormProblem::Unconfirmed] {
-        let mut refused = CustomProviderForm { problem: Some(problem), ..form.clone() };
+        let mut refused = CustomProviderForm { problem: Some(problem.clone()), ..form.clone() };
         assert!(view_form(&refused).find("models/custom-problem").is_some(), "{problem:?}");
         refused.set_text(CustomProviderField::ApiKey, String::from("sk-2"));
         assert!(view_form(&refused).find("models/custom-problem").is_none(), "{problem:?}");

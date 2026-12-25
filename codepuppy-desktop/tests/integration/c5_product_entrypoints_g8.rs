@@ -41,7 +41,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
-    PreviewResourceRef,
+    PreviewResourceRef, ProviderId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
@@ -76,6 +76,7 @@ use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use feature_customization::{OPTIONS_SAVE, option_input};
+use feature_models::PickerAction;
 use packages::{PLUGIN_ENTRY, host_code, install, pid};
 use production::account_of;
 use serde_json::{Value, json};
@@ -190,14 +191,14 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!((kept(), wallet()), (0, None), "account b has opened none");
     assert!(host.open_wallet().is_none(), "and the window of account a is gone with it");
     assert_eq!(change.revoked_tunnels, 1);
-    assert_eq!(change.frozen_cloud_runs, 2, "the task it had and the one it asked for");
+    assert_eq!(change.waiting_cloud_runs, 2, "the task it had and the one it asked for");
     assert!(!carries(&mut tunnel), "the tunnel of account a is closed");
     assert_eq!(proxy_status(&mut connect(&out, "registry.npmjs.org:443")), "HTTP/1.1 407");
     let late = late.recv().unwrap();
     assert!(matches!(late, Ok(DispatchOutcome::DiscardedStaleEpoch { .. })), "{late:?}");
     assert_eq!(balance(&rt), yuan(700), "account b sees its own balance");
-    let of_b = |run: &&codepuppy_cloud::PendingRun| run.epoch == change.epoch;
-    assert_eq!(host.cloud_snapshot().unwrap().pending.iter().filter(of_b).count(), 0, "and no task of account a");
+    let of_a = |run: &codepuppy_cloud::PendingRun| run.account.as_str() == "acct_a";
+    assert!(host.cloud_snapshot().unwrap().pending.iter().all(of_a), "and no task of account a");
     assert_eq!(host.job_error(id_of(&rt)), None);
     world.nothing_left_this_computer();
 }
@@ -924,6 +925,61 @@ fn clear_beside_a_sign_in(name: &str, agrees_late: bool) {
     world.nothing_left_this_computer();
 }
 
+/// The endpoint the user added stays when the credentials go, its key does not: not the one it had, and not a new
+/// one that is saved while they go. What was typed is still in the form and can be saved.
+#[test]
+fn a_new_key_of_an_endpoint_saved_while_the_credentials_go_does_not_come_back() {
+    let world = World::new("g8-clear-endpoint-key");
+    let pages = Arc::new(SlowPages::default());
+    let mut composed = world.compose();
+    composed.environment.web_surfaces = Some(pages.clone());
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, Surface::Settings);
+    let mut models = window(&host, Surface::Models);
+    press(&mut models, "models/picker");
+    press(&mut models, "models/custom-add");
+    for (field, text) in [
+        ("models/custom-id", "my-lab"),
+        ("models/custom-name", "my-lab"),
+        ("models/custom-url", "https://lab.example.test/v1"),
+        ("models/custom-model", "lab-large"),
+        ("models/custom-key", "FAKE-first-key"),
+    ] {
+        fill(&mut models, field, text);
+    }
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    settle_writes(&mut models);
+    let keyed = || {
+        let known = host.account_service().unwrap().snapshot().byok_providers;
+        known.iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(keyed(), ["my-lab"]);
+
+    let edit = PickerAction::EditCustomProvider(ProviderId::new("my-lab").unwrap());
+    host.picker_action(id_of(&models), edit).unwrap();
+    refresh(&mut models);
+    fill(&mut models, "models/custom-key", "FAKE-new-key");
+    pages.is_slow.store(true, SeqCst);
+    host.clear_as_asked(id_of(&rt), ClearLevel::Credentials).unwrap();
+    until(&mut rt, "the removal", |_| pages.removing.entered() == 1);
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    until(&mut rt, "the save waits", |rt| host_of(rt).runtime_diagnostics().lane_loads()["account"].is_held);
+    pages.removing.release(1);
+    until(&mut rt, "the end of the clear", |rt| {
+        !matches!(host_of(rt).clear_phase(), ClearPhase::Quiescing { .. } | ClearPhase::Wiping { .. })
+    });
+    settle_writes(&mut rt);
+    settle_writes(&mut models);
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+    assert_eq!(keyed(), [] as [String; 0], "stored again after they went");
+
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    settle_writes(&mut models);
+    assert_eq!(keyed(), ["my-lab"], "nothing has to be typed again");
+    assert_eq!(pages.removing.overstayed(), 0);
+    world.nothing_left_this_computer();
+}
+
 /// Every file below `folder` with what is in it.
 fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
@@ -1129,8 +1185,8 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);
     assert_eq!(world.platform.state().dispatched.len(), 1);
 
-    // The engine takes the next one, and its answer is lost before the application ends. The next
-    // start finds that very run by its own id and lets it go on; nothing is sent again.
+    // The engine takes the next one, its answer is lost, and the application ends, which ends the engine and the
+    // turn. The next start finds that very run by its own id and says that it was not done; nothing is sent again.
     world.engine.state().lose_next_answer = true;
     press(&mut rt, "automation/run-now");
     until(&mut rt, "the run", |rt| sent() == 3 && runs_of(host_of(rt)).len() == 3);
@@ -1139,15 +1195,14 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     drop((rt, host));
     let host = world.start();
     let mut rt = window(&host, Surface::Automations);
-    let session = lost.staged.session_id.as_str();
-    keep_going(&world, &host, "the run that was found", |_| world.engine.is_running(session));
-    world.engine.end_turn(session);
-    keep_going(&world, &host, "the end of the run", |host| has_ended(host, 2));
+    keep_going(&world, &host, "the end of the run", |host| runs_of(host)[2].phase.is_terminal());
     let runs = runs_of(&host);
     assert_eq!((runs.len(), sent()), (3, 3), "every run was sent once: {runs:?}");
     assert_eq!((&runs[2].run_id, &runs[2].staged), (&lost.run_id, &lost.staged));
     show_automation(&mut rt, "brief");
-    assert_eq!(last_run(&rt), succeeded);
+    assert_eq!(last_run(&rt), Some(said(&rt, Message::AutomationRunFailed)));
+    let result = text_of(&rt, "automation/run-0-result");
+    assert_eq!(result.as_deref(), Some("The engine ended halfway, so this run wasn’t finished"));
     world.nothing_left_this_computer();
 }
 

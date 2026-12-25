@@ -32,7 +32,8 @@ impl HostCore {
             unless_it_fails(Place::Page, Step::Facts, || match surface {
                 Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
                     rules: state.parts.approvals().saved_rules().cloned(),
-                    props: self.settings_props(state, settings),
+                    tools: state.parts.tool_rules().of().cloned(),
+                    props: self.settings_props(window, state, settings),
                 }))),
                 Surface::Models if state.parts.models().shows_providers() => {
                     Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))
@@ -43,7 +44,9 @@ impl HostCore {
                 Surface::Customization => {
                     Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
                 }
-                Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
+                Surface::Automations => {
+                    Some(PresentedPage::Automations(Box::new(self.automation_props(state, settings))))
+                }
                 Surface::Conversation if !state.misses_chat() => {
                     Some(PresentedPage::Conversation(Box::new(self.chat_page(window, state, &models))))
                 }
@@ -208,11 +211,8 @@ impl DesktopHost {
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
-        let approval = core
-            .windows
-            .get(&window)
-            .and_then(|state| core.approvals.view().shown_in(state))
-            .map(PendingApproval::presented);
+        let approval =
+            core.windows.get(&window).and_then(|state| core.shown_approval(state)).map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
         let offers = core.open_offers(window).map(|open| open.lines());
         let draft = core.draft_key(window);
@@ -239,6 +239,7 @@ impl DesktopHost {
             theme,
             system_dark: env.system_dark,
             settings: settings.ui.clone(),
+            document: settings.state,
             account_epoch,
             followup: ui.general.followup,
             font_size: ui.appearance.font_size,

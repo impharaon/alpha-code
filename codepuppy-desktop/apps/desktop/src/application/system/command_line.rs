@@ -30,9 +30,16 @@ impl CommandLine {
     }
 }
 
+impl SystemScope {
+    /// How the command in a terminal stands; `None` on a system that has none.
+    pub(in crate::application) fn command_line(&self) -> Option<&CommandLineEntry> {
+        self.command_line.port.is_some().then_some(&self.command_line.entry)
+    }
+}
+
 impl HostCore {
     /// Looks how it stands. What was known is shown until then.
-    fn look_at_command_line(&mut self) -> Result<(), HostError> {
+    pub(in crate::application) fn look_at_command_line(&mut self) -> Result<(), HostError> {
         let CommandLine { port: Some(port), entry } = &self.system.command_line else { return Ok(()) };
         if *entry == CommandLineEntry::Installing {
             return Ok(());
@@ -52,7 +59,7 @@ impl HostCore {
     }
 
     /// Puts it in its place. A file of somebody else stays, and is named then.
-    fn install_command_line(&mut self, window: WindowId) -> Result<(), HostError> {
+    pub(in crate::application) fn install_command_line(&mut self, window: WindowId) -> Result<(), HostError> {
         let CommandLine { port: Some(port), entry } = &self.system.command_line else { return Ok(()) };
         if *entry == CommandLineEntry::Installing {
             return Ok(());
@@ -66,8 +73,9 @@ impl HostCore {
                 }
                 (_, found) => CommandLineEntry::Found(found),
             };
-            Box::new(move |own, _, _| {
+            Box::new(move |own, _, effects| {
                 own.command_line.entry = entry;
+                effects.look_again(SystemEffect::CommandLineInstalled(window));
                 None
             })
         };
@@ -83,8 +91,7 @@ impl HostCore {
 impl DesktopHost {
     /// How the command in a terminal stands; `None` on a system that has none.
     pub fn command_line(&self) -> Option<CommandLineEntry> {
-        let core = self.core.borrow();
-        core.system.command_line.port.is_some().then(|| core.system.command_line.entry.clone())
+        self.core.borrow().system.command_line().cloned()
     }
 
     /// `window` begins to show it, so it is looked at.

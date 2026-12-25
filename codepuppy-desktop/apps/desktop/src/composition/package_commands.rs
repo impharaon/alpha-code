@@ -1,35 +1,42 @@
 //! The package managers of the shells of one engine: where an installation goes, which its card names; which command
-//! runs outside the fence, beside the word of the engine by what the installed extensions declare
-//! (`declaredAddonCommands`) and where the fence leaves programs open to change; and which one runs in the fence with
-//! the folder open that the card named.
+//! runs outside the fence; and which one runs in the fence with the folder open that the card named. What decides that is
+//! in `codepuppy_permissions::installs`.
 
-use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::EngineApproval;
-use codepuppy_engine::sidecar_wire::{PackageManagerAuthorization, PackageManagerControl, PackageManagerReply};
-use codepuppy_permissions::free_writes::OpenPlace;
-use codepuppy_platform::package_managers::{Destination, EnginePackageManagers, PackageStop, ShellCommand, words_of};
-use codepuppy_storage::ExtensionRuntimeSnapshotStore;
-use serde_json::Value;
+use codepuppy_engine::sidecar_wire::{
+    PackageFoldersQuestion, PackageManagerAuthorization, PackageManagerControl, PackageManagerReply,
+};
+use codepuppy_permissions::free_writes::{OpenPlace, OpenWrites};
+use codepuppy_permissions::installs::{
+    AllowedInstall, Changeable, ShownPlaces, ToolCall, declared_commands, folders_to_ask_about, is_one_closed,
+    opened_for_run,
+};
+use codepuppy_permissions::rules::AccountPartition;
+use codepuppy_platform::package_managers::{
+    Called, Destination, EnginePackageManagers, Landed, PackageStop, ShellCommand,
+};
+use codepuppy_storage::{ExtensionRuntimeSnapshotStore, WriteLocationsStore};
 
+use super::free_places::locations;
 use super::managed_engine::LiveFence;
 use crate::application::approval_desk::WriteFence;
-
-/// Which call of a tool a command is, by the words of the engine.
-type Call = [String; 3];
 
 /// What the shells of one engine install, and what that is judged by.
 pub(super) struct PackageCommands {
     managers: EnginePackageManagers,
     extensions: ExtensionRuntimeSnapshotStore,
     fence: Arc<LiveFence>,
-    /// The places the cards of the last calls named.
-    named: Mutex<VecDeque<(Call, Vec<OpenPlace>)>>,
+    locations: WriteLocationsStore,
+    /// Whose rules the engine goes by.
+    account: AccountPartition,
+    shown: Mutex<ShownPlaces>,
 }
 
 impl PackageCommands {
@@ -37,31 +44,50 @@ impl PackageCommands {
         managers: EnginePackageManagers,
         extensions: ExtensionRuntimeSnapshotStore,
         fence: Arc<LiveFence>,
+        (layout, account): (ResolvedDataLayout, AccountPartition),
     ) -> Self {
-        Self { managers, extensions, fence, named: Mutex::default() }
+        Self { managers, extensions, fence, locations: locations(&layout), account, shown: Mutex::default() }
     }
 
-    /// Where the installations `asked` is about go when a shell runs them in `cwd`, for its card. The manager is asked,
-    /// so it takes a while.
+    /// Where the installations and changes `asked` is about go when a shell runs them in `cwd`, for its card. The manager
+    /// is asked, so it takes a while.
     pub fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
-        /// Nobody waits for more answers than that.
-        const CALLS: usize = 64;
         let Some(source) = asked.source.as_ref().filter(|_| asked.is_of_a_shell()) else { return Vec::new() };
-        let commands: Vec<_> = asked.resources.iter().filter_map(|command| words_of(command)).collect();
-        let found = self.managers.destinations(&commands, Path::new(cwd.as_str()), || self.fence.profile());
-        let places = found.iter().filter_map(|to| self.fence.places_for(&to.writes)).flatten().collect();
-        let call = [asked.session.as_str(), source.message.as_str(), source.call.as_str()].map(str::to_owned);
-        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
-        named.push_back((call, places));
-        while named.len() > CALLS {
-            named.pop_front();
-        }
+        let found = self.managers.of_commands(&asked.resources, Path::new(cwd.as_str()), || self.fence.profile());
+        let places = found.iter().filter_map(|to| self.places_of(to)).flat_map(|(needs, also)| [needs, also].concat());
+        let (session, message) = (asked.session.as_str().to_owned(), source.message.as_str().to_owned());
+        self.shown().show(ToolCall { session, message, call: source.call.as_str().to_owned() }, places.collect());
         found
+    }
+
+    /// The user allowed `installs` for good, as their card showed them.
+    pub fn allowed_for_good(&self, installs: &[Destination]) {
+        for to in installs {
+            if let Some((needs, also)) = self.places_of(to) {
+                let install = self.install(to, [needs, also].concat());
+                // One that is not kept has its folders asked about again.
+                self.locations.change(|known| known.allow_for_good(install)).ok();
+            }
+        }
+    }
+
+    fn install(&self, to: &Destination, places: Vec<OpenPlace>) -> AllowedInstall {
+        AllowedInstall::new(&self.account, to.manager, &to.packages, places)
+    }
+
+    fn shown(&self) -> MutexGuard<'_, ShownPlaces> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The places `to` needs, and those only some packages do, `None` when one that is needed never opens.
+    fn places_of(&self, to: &Destination) -> Option<(Vec<OpenPlace>, Vec<OpenPlace>)> {
+        Some((self.fence.places_for(&to.writes)?, self.fence.places_for(&to.also).unwrap_or_default()))
     }
 
     /// Answers what the engine asks of a command of a shell, which has `writes` to write under.
     pub fn answer(&self, request: &PackageManagerControl, writes: Option<&WriteFence>) -> PackageManagerReply {
         match request {
+            PackageManagerControl::Folders { input } => PackageManagerReply::need(self.folders(input, writes)),
             PackageManagerControl::Authorize { input } => {
                 self.authorize(input, writes).unwrap_or(PackageManagerReply::UNAVAILABLE)
             }
@@ -70,7 +96,13 @@ impl PackageCommands {
             }
             PackageManagerControl::Bind { .. } => PackageManagerReply::UNAVAILABLE,
             PackageManagerControl::Finish { execution_id } => {
-                PackageManagerReply::finished(self.managers.finish(execution_id))
+                let landed = self.managers.finish(execution_id);
+                let by_path = |of: &&Landed| of.programs.iter().any(|(_, called)| *called == Called::ByItsPath);
+                for folder in landed.iter().filter(by_path).filter_map(|of| of.folder.to_str()) {
+                    // The shells of the engines find them there, also those of the engines to come.
+                    self.locations.change(|known| known.find_programs_in(folder.to_owned())).ok();
+                }
+                PackageManagerReply::finished(landed)
             }
             PackageManagerControl::Cancel { execution_id, reason } => {
                 self.managers.cancel(execution_id, *reason);
@@ -79,20 +111,62 @@ impl PackageCommands {
         }
     }
 
-    /// Takes on what of `asked` may run outside the fence, and opens for the rest the folders its card named. `None`
-    /// when nobody can.
+    /// The folders the commands of `asked`, which nobody sees a card for, write in and the user has not agreed to: they
+    /// were shown for an earlier try or when the user allowed it for good, or are what their own settings say and the
+    /// user switched the running of commands on.
+    fn folders(&self, asked: &PackageFoldersQuestion, writes: Option<&WriteFence>) -> Vec<String> {
+        let profile = || self.fence.profile();
+        let of_this_chat = |message: &String, call: &String| ToolCall {
+            session: asked.session_id.clone(),
+            message: message.clone(),
+            call: call.clone(),
+        };
+        let before: Vec<_> = asked.again.iter().map(|call| of_this_chat(&call.message_id, &call.call_id)).collect();
+        let tried = self.shown().of_the_tries(&before);
+        let for_good = asked.allowed_for_good.then(|| self.locations.read().ok()).flatten();
+        let writes = writes.map(WriteFence::open);
+        let (mut agreed, mut closed) = (Vec::new(), Vec::new());
+        for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
+            let Some((needs, also)) = self.places_of(&to) else { continue };
+            if !is_one_closed(&needs, writes) || self.leaves(&to, writes) {
+                continue;
+            }
+            let places = [needs, also].concat();
+            let is_their_own = || asked.switched_on && self.managers.is_their_own(&to, profile);
+            if self.install(&to, places.clone()).needs_no_question(&tried, for_good.as_ref(), is_their_own) {
+                agreed.extend(places);
+            } else {
+                // Where each really is, without what has to be made on the way there.
+                let all = to.writes.iter().chain(&to.also);
+                let real = all.filter_map(|place| self.fence.places_for(std::slice::from_ref(place))?.pop());
+                closed.extend(real.filter(|place| is_one_closed(std::slice::from_ref(place), writes)));
+            }
+        }
+        if !agreed.is_empty() {
+            self.shown().show(of_this_chat(&asked.message_id, &asked.call_id), agreed);
+        }
+        folders_to_ask_about(&closed)
+    }
+
+    /// Whether `to` runs outside of the fence, which leaves `writes` open.
+    fn leaves(&self, to: &Destination, writes: Option<OpenWrites<'_>>) -> bool {
+        let first = to.writes.get(..1).and_then(|first| self.fence.places_for(first)?.pop());
+        Changeable { writes, were_open: &self.fence.were_open() }.lets_out(to.leaves, first.as_ref())
+    }
+
+    /// Takes on what of `asked` may run outside the fence, and opens for the rest the folders the user agreed to for
+    /// this call. `None` when nobody can.
     fn authorize(
         &self,
         asked: &PackageManagerAuthorization,
         writes: Option<&WriteFence>,
     ) -> Option<PackageManagerReply> {
         // Nearly every command of a shell plans nothing.
-        let (declared, installed) = match asked.plan.is_empty() {
+        let (declared, were_open) = match asked.plan.is_empty() {
             true => Default::default(),
-            false => (declared_commands(&self.extensions), self.fence.agreed()),
+            false => (declared(&self.extensions), self.fence.were_open()),
         };
-        // What an installation brought may have put any program there.
-        let was_open = |real: &Path| installed.iter().any(|place| real.to_str().is_none_or(|real| place.holds(real)));
+        let writes = writes.map(WriteFence::open);
         let cwd = Path::new(&asked.cwd);
         let command = ShellCommand {
             text: &asked.command,
@@ -100,29 +174,19 @@ impl PackageCommands {
             cwd,
             approved: &asked.approved_commands,
             declared: &declared,
-            is_open: &|real| was_open(real) || writes.is_none_or(|fence| may_write(fence, real)),
+            is_open: &|real| Changeable { writes, were_open: &were_open }.is_program(real),
         };
+        let mut taken = self.managers.taken(&command, asked.plan.clone());
         // What the manager says now counts: it may have been told something else since the card was drawn.
-        let installs = self.managers.destinations(&asked.approved_commands, cwd, || self.fence.profile());
-        let named = self.named_for(asked);
-        let is_closed = |place: &OpenPlace| !writes.is_some_and(|fence| fence.opens(place));
-        let mut open = Vec::new();
-        for places in installs.iter().filter_map(|to| self.fence.places_for(&to.writes)) {
-            if places.iter().any(is_closed) && self.fence.is_agreed(&places, &named) {
-                open.extend(places);
-            }
-        }
-        let fence = (!open.is_empty()).then(|| self.fence.profile_with(&open)).flatten();
-        let lease = self.managers.authorize(&command, asked.plan.clone(), installs).ok()?;
-        PackageManagerReply::leased(lease, fence).ok()
-    }
-
-    /// The places the card of `asked` named.
-    fn named_for(&self, asked: &PackageManagerAuthorization) -> Vec<OpenPlace> {
-        let call = [&asked.session_id, &asked.message_id, &asked.call_id];
-        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = named.iter().position(|(known, _)| known.iter().eq(call));
-        at.and_then(|at| named.remove(at)).map(|(_, places)| places).unwrap_or_default()
+        let goes = self.managers.of_a_shell(&asked.command, &asked.approved_commands, cwd, || self.fence.profile());
+        taken.retain(|command| goes.iter().find(|to| to.is_of(command)).is_none_or(|to| self.leaves(to, writes)));
+        let (session, message) = (asked.session_id.clone(), asked.message_id.clone());
+        let agreed = self.shown().open_for(&ToolCall { session, message, call: asked.call_id.clone() });
+        let stays = goes.iter().filter(|to| !taken.iter().any(|command| to.is_of(command)));
+        let places = stays.filter_map(|to| self.places_of(to)).map(|(needs, also)| [needs, also].concat());
+        let open: Vec<_> = places.flat_map(|places| opened_for_run(places, &agreed, writes)).collect();
+        let fence = (!open.is_empty()).then(|| self.fence.opened_for(&open)).flatten();
+        PackageManagerReply::leased(self.managers.authorize(taken, goes).ok()?, fence).ok()
     }
 
     /// Ends what runs outside the fence. Nothing new is started for it.
@@ -135,61 +199,8 @@ impl PackageCommands {
     }
 }
 
-/// Whether a program in `fence` may write `real`.
-fn may_write(fence: &WriteFence, real: &Path) -> bool {
-    let is_free = |real: &str| fence.free.iter().any(|place| place.holds(real));
-    fence.writable.iter().any(|folder| real.starts_with(folder.as_str())) || real.to_str().is_none_or(is_free)
-}
-
-/// The commands the connectors that are on install an add-on with, word for word. None when it cannot be told: they
-/// stay in the fence.
-fn declared_commands(extensions: &ExtensionRuntimeSnapshotStore) -> Vec<Vec<String>> {
+/// The commands the installed extensions declare. None when it cannot be told: they stay in the fence.
+fn declared(extensions: &ExtensionRuntimeSnapshotStore) -> Vec<Vec<String>> {
     let Ok(RawReadOutcome::Bytes(bytes)) = extensions.read() else { return Vec::new() };
-    let Ok(snapshot) = serde_json::from_slice::<Value>(&bytes) else { return Vec::new() };
-    let packages = snapshot.get("packages").and_then(Value::as_array).into_iter().flatten();
-    let entries = packages.filter_map(|package| package.get("entries")?.as_array()).flatten();
-    entries.filter_map(declared_command).collect()
-}
-
-fn declared_command(of: &Value) -> Option<Vec<String>> {
-    let entry = of.get("entry")?;
-    let is_on = of.get("enabled")?.as_bool()? && !of.get("tripped")?.as_bool()?;
-    let is_local = entry.get("kind")? == "mcp" && entry.get("transport")? == "stdio";
-    let words = entry.pointer("/setup/addon/command")?.as_array().filter(|_| is_on && is_local)?;
-    let words: Option<Vec<_>> = words.iter().map(|word| word.as_str().map(str::to_owned)).collect();
-    words.filter(|words| !words.is_empty())
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn an_extension_declares_a_command_only_while_its_connector_is_on() {
-        let entry = |transport: &str, words: Value| json!({ "kind": "mcp", "transport": transport, "setup": { "addon": { "command": words } } });
-        let row = |entry: Value, enabled: bool, tripped: bool| {
-            declared_command(&json!({ "entry": entry, "enabled": enabled, "tripped": tripped }))
-        };
-        let words = vec![String::from("uvx"), String::from("a b")];
-        assert_eq!(row(entry("stdio", json!(["uvx", "a b"])), true, false), Some(words));
-        assert_eq!(row(entry("stdio", json!(["uvx"])), false, false), None);
-        assert_eq!(row(entry("stdio", json!(["uvx"])), true, true), None);
-        assert_eq!(row(entry("http", json!(["uvx"])), true, false), None);
-        assert_eq!(row(entry("stdio", json!([])), true, false), None);
-        assert_eq!(row(json!({ "kind": "mcp", "transport": "stdio" }), true, false), None);
-    }
-
-    #[test]
-    fn a_program_of_the_project_or_of_a_place_nobody_is_asked_about_is_open() {
-        let fence = WriteFence {
-            revision: 0,
-            writable: vec![CanonicalDirectory::new("/work").unwrap()],
-            free: vec![OpenPlace::Folder("/home/.local/bin".into())],
-        };
-        let open = ["/work/run", "/home/.local/bin/uvx", "/opt/homebrew/bin/uvx", "/workshop/run"];
-        assert_eq!(open.map(|path| may_write(&fence, Path::new(path))), [true, true, false, false]);
-    }
+    serde_json::from_slice(&bytes).map(|snapshot| declared_commands(&snapshot)).unwrap_or_default()
 }

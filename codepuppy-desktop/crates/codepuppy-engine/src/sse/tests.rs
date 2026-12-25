@@ -602,7 +602,9 @@ fn the_first_delivered_prompt_names_the_running_turn_and_a_steered_one_joins_it(
         timeline.status()
     );
     let interrupted = event("evt_i", "session.execution.interrupted", json!({ "reason": "shutdown" }));
-    projector.project(&interrupted);
+    let ended = projector.project(&interrupted);
+    let [EngineLiveNotification::SessionEvent { event: cut_off, .. }] = ended.as_slice() else { panic!("{ended:?}") };
+    assert_eq!(cut_off.event, TimelineEvent::ExecutionCutOff, "the engine ends before the turn does");
     let resumed = projector.project(&event("evt_r", "session.execution.started", json!({})));
     let [EngineLiveNotification::SessionEvent { event, .. }, phase] = resumed.as_slice() else { panic!("{resumed:?}") };
     let is_phase = |event: &TimelineEvent| matches!(event, TimelineEvent::PhaseChanged { .. });
@@ -805,7 +807,10 @@ fn what_changes_the_list_of_conversations_is_reported_and_the_work_of_others_is_
     };
     let changed = [EngineLiveNotification::ChatsChanged];
     assert_eq!(said("session.created", of(json!({}))), changed);
-    assert_eq!(said("session.created", of(json!({ "parentID": "ses_0" }))), [], "a subagent");
+    let works_for = SessionId::new("ses_0").unwrap();
+    let helper = Helper { session: session.clone(), works_for, title: Some(String::from("Checks the figures")) };
+    let started = [EngineLiveNotification::HelperStarted(helper)];
+    assert_eq!(said("session.created", of(json!({ "parentID": "ses_0", "title": "Checks the figures" }))), started);
     assert_eq!(said("session.created", of(json!({ "metadata": { "codepuppyAutomationRunId": "run_1" } }))), []);
     assert_eq!(said("session.unarchived", of(json!({}))), changed);
     assert_eq!(said("project.updated", json!({ "id": "prj_a" })), changed);

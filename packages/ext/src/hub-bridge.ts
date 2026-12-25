@@ -31,11 +31,13 @@ import { PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS } from "../host/shared/plugin-sou
 import { createUnattendedState } from "./policy/unattended"
 import { parseDocumentHostReply, isDeferredDocumentCheck, type DocumentHostRequest, type DocumentHostReplyMessage, type DeferredDocumentCheck, type DocumentCheckAdmission } from "../../util/src/codepuppy-document"
 import type { ToolPolicyWriter } from "./policy/resolver"
-import type { PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease, PackageInstallOutcome, PreparedShellExecution, PreparedShellDelegate } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageFoldersQuestion, PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease, PackageInstallOutcome, PreparedShellExecution, PreparedShellDelegate } from "@opencode/plugin/codepuppy-package-manager"
 import type { PackageManagerCommand, packageManagerExecutionSource } from "../engine/package-manager-plan"
 import { mayLeaveFence } from "../host/shared/software-install-command"
 import { recordInstallOutcome, takeInstallApproval } from "./policy/install-approval"
 import {
+  buildModelSuggestionRequest,
+  parseModelSuggestionReply,
   buildPackageManagerControlRequest,
   parsePackageManagerControlReply,
   type PackageManagerControl,
@@ -88,6 +90,8 @@ export type HubPort = {
   on(event: "message", listener: (event: { data: unknown }) => void): void
 }
 
+/** The engine's own adapter answers this at once; a call of a subagent does not wait longer for it. */
+const MODEL_SUGGESTION_MS = 5_000
 /** #1897:向 main 现取云能力就绪态的等待上限。 */
 const CLOUD_ACCESS_REFRESH_MS = 2_000
 export type BridgeFailure = { ok: false; reason: "unavailable" | "timeout" | "error"; detail: string }
@@ -103,6 +107,8 @@ export type HubInstallSubject = Readonly<InstallSubjectV1>
 type VideoAction = VideoBridgeRequest extends infer Request ? Request extends VideoBridgeRequest ? Omit<Request,"type"|"id"> : never : never
 
 export type HubBridge = {
+  /** The folders an allowed command installs into, updates or removes from, and that nobody has agreed to yet. */
+  packageFolders(input: PackageFoldersQuestion): Promise<readonly string[]>
   authorizePackageManagerExecution(input: PackageManagerAuthorization): Promise<PackageManagerExecutionLease | PackageManagerHelperLease>
   bindPackageManagerShell(input: { executionID: string; pid: number }): Promise<void>
   finishPackageManagerExecution(input: { executionID: string }): Promise<readonly PackageInstallOutcome[]>
@@ -119,6 +125,8 @@ export type HubBridge = {
   readonly network: ReturnType<typeof createNetworkEgress>
   readonly unattended: ReturnType<typeof createUnattendedState>
   onPackageSession(handler: (message: PackageSessionMessage) => Promise<boolean>): () => void
+  /** Whether a model of the provider `named`, which the user did not choose, counts in a chat on `chat`. Without an answer it does not. */
+  suggestionCounts(input: { chat: string; named: string }): Promise<boolean>
   readWriteScope(request: Pick<WriteScopeRequest, "access" | "targets">): Promise<WriteScopeReply["result"]>
   /** main's successful workspace preview opens; every Location decides whether the project root is its own. */
   onLanguageOpen(handler: (message: PackageLanguageOpenMessage) => void): () => void
@@ -383,6 +391,7 @@ export function createHubBridge(
   }
 
   return {
+    packageFolders: async (input) => (await packageManagerControl({ op: "folders", input })).folders ?? [],
     authorizePackageManagerExecution: async (input) => {
       const result = await packageManagerControl({ op: "authorize", input })
       if (!result.lease) throw new Error("the app did not return the package-manager execution plan")
@@ -432,6 +441,10 @@ export function createHubBridge(
     onPackageSession: handler => {
       packageSessions.add(handler)
       return () => { packageSessions.delete(handler) }
+    },
+    suggestionCounts: async (input) => {
+      const reply = await ask((id) => buildModelSuggestionRequest(id, input), parseModelSuggestionReply, MODEL_SUGGESTION_MS)
+      return "counts" in reply && reply.counts
     },
     readWriteScope: async (request) => {
       const result = await ask((id) => buildWriteScopeRequest(id, request), (message) => parseWriteScopeReply(message)?.result)

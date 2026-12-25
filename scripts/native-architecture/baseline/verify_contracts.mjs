@@ -224,7 +224,7 @@ assert.deepEqual(
 )
 const defaults = literal(initializer(contracts.SettingsWriteResult.source, "CODEPUPPY_SETTINGS_DEFAULTS"))
 const document = initializer(contracts[configuration.document].source, "defaults", "readUserSettingsFile")
-// 原生端的设置文档比旧端少这 16 个字段：正式版页面上没有对应的行，原生端也没有代码读取（autoApprove 按 U-27 移除）。
+// 原生端的设置文档比旧端少这 16 个字段：15 个在正式版只校验、不使用；autoApprove 在正式版有效，按 U-27 移除。
 // 旧端生产者不改，所以先从它的默认值里去掉这些字段，再逐项比较留下的字段；旧端多出别的字段仍会失败。
 const retired = {
   general: [

@@ -18,7 +18,6 @@ use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, PreflightBlockReason, ProviderId,
     SelectedInvalidReason, SendBlockReason,
 };
-use codepuppy_contracts::primitives::LeaseGeneration;
 
 use crate::catalog_wire::{
     ByokCatalogV2, ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, decode_byok_catalog_v2,
@@ -152,8 +151,6 @@ pub struct ModelsService {
     custom: Option<CustomProvidersV1>,
     /// The model an earlier run used last: history that orders the list and never decides.
     last_used: Option<ModelKey>,
-    /// The engine that had read the endpoint list before the user last changed what an endpoint is.
-    outdated_engine: Option<LeaseGeneration>,
     snapshot: Snapshot,
 }
 
@@ -168,7 +165,6 @@ impl ModelsService {
             traits: ModelTraitsIndex::default(),
             custom: None,
             last_used: None,
-            outdated_engine: None,
             snapshot: Snapshot::initial(account_epoch),
         }
     }
@@ -181,17 +177,6 @@ impl ModelsService {
     /// The lists of models as they are known now.
     pub const fn catalog_facts(&self) -> &CatalogFacts {
         &self.catalog
-    }
-
-    /// A changed endpoint list or platform catalog was saved while `engine`, if any, had started: an
-    /// engine reads them when it starts, so this one goes on with the models as they were.
-    pub const fn models_saved_after(&mut self, engine: Option<LeaseGeneration>) {
-        self.outdated_engine = engine;
-    }
-
-    /// The engine that does not know the models as they are now. A later one does.
-    pub const fn outdated_engine(&self) -> Option<LeaseGeneration> {
-        self.outdated_engine
     }
 
     /// The current facts resolved for the chat that `choice` describes, read-only. The page of a chat and
@@ -264,7 +249,7 @@ impl ModelsService {
     }
 
     /// The model of a session with the source it has for the user.
-    fn key_of(&self, model: &EngineModelRef) -> ModelKey {
+    pub fn key_of(&self, model: &EngineModelRef) -> ModelKey {
         ModelKey {
             source: model_source(&model.provider_id, self.catalog.platform_provider_id.as_ref(), self.custom.as_ref()),
             provider_id: model.provider_id.clone(),

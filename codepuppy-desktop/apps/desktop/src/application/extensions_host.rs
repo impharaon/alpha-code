@@ -2147,7 +2147,7 @@ impl ExtensionsHost {
 
     /// An engine that runs could not load the packages as they were with `change`. Returns whether that is news.
     pub fn engine_failed(&mut self, change: u64) -> bool {
-        self.loads.could_not(change)
+        self.configuration.not_loaded(change) | self.loads.could_not(change)
     }
 
     /// What the user changed about the abilities the engine brings itself.

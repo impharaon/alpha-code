@@ -17,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
@@ -25,7 +25,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, ReconcileFinding};
 use crate::tools::DirectCloudHttpRequest;
-use crate::{AccountEpochPort, CloudStoragePorts, CloudTransportPort};
+use crate::{AccountEpochPort, AccountNow, CloudStoragePorts, CloudTransportPort};
 
 /// Compile check: any type with all three cloud ports is a [`crate::Ports`], usable as `dyn Ports`.
 const _: () = {
@@ -75,24 +75,30 @@ impl CloudStoragePorts for MemoryStorage {
     }
 }
 
-/// The account domain's current epoch, settable by tests and by the transport mid-flight.
+/// Who is signed in, settable by tests and by the transport mid-flight.
 pub(crate) struct FakeAccount {
-    epoch: AtomicU64,
+    now: Mutex<AccountNow>,
 }
 
 impl FakeAccount {
-    pub fn at(epoch: u64) -> Arc<Self> {
-        Arc::new(Self { epoch: AtomicU64::new(epoch) })
+    /// The first sign-in of [`account`]`(number)`.
+    pub fn at(number: u64) -> Arc<Self> {
+        Arc::new(Self { now: Mutex::new(AccountNow { epoch: epoch(number), id: Some(account(number)) }) })
     }
 
-    pub fn switch_to(&self, epoch: u64) {
-        self.epoch.store(epoch, Ordering::SeqCst);
+    pub fn switch_to(&self, number: u64) {
+        self.becomes(number, Some(account(number)));
+    }
+
+    /// `id` is signed in, by the sign-in `number`; nobody without one.
+    pub fn becomes(&self, number: u64, id: Option<AccountId>) {
+        *self.now.lock().unwrap() = AccountNow { epoch: epoch(number), id };
     }
 }
 
 impl AccountEpochPort for FakeAccount {
-    fn current_epoch(&self) -> AccountEpoch {
-        AccountEpoch::new(self.epoch.load(Ordering::SeqCst))
+    fn current(&self) -> AccountNow {
+        self.now.lock().unwrap().clone()
     }
 }
 
@@ -207,6 +213,11 @@ impl Harness {
 
 pub(crate) fn job(id: &str) -> CloudJobId {
     CloudJobId::new(id).unwrap()
+}
+
+/// Whose sign-in has this number, unless a test says otherwise.
+pub(crate) fn account(number: u64) -> AccountId {
+    AccountId::new(format!("acct_{number}")).unwrap()
 }
 
 pub(crate) fn epoch(value: u64) -> AccountEpoch {

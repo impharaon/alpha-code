@@ -6,13 +6,14 @@ use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{
     ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+    SentComment,
 };
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
 use crate::composer::{CallKind, SlashCall};
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, send_prepared};
-use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, said};
 
 fn line(path: &str, side: ChangeSide, line: u32, is_changed: bool, text: &str) -> CommentedLine {
     CommentedLine {
@@ -36,9 +37,17 @@ fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
 }
 
 /// The draft of `key` as it goes out now; what was written on `old.ts` is about another turn.
-fn prepared(sessions: &SessionService, key: &DraftKey, ids: &SequentialIdMint) -> PreparedPrompt {
+fn prepared(sessions: &mut SessionService, key: &DraftKey, ids: &SequentialIdMint) -> PreparedPrompt {
     let is_outdated = |line: &CommentedLine| line.path == "old.ts";
-    sessions.prepare_after(None, key, dir(), PromptOrigin::Composer, ids, &is_outdated).unwrap()
+    sessions.prepare_with_comments(key, dir(), PromptOrigin::Composer, ids, &is_outdated).unwrap()
+}
+
+/// [`prepared`] that is taken back at once.
+fn would_send(sessions: &mut SessionService, key: &DraftKey, ids: &SequentialIdMint) -> PromptSubmissionSnapshot {
+    let prepared = prepared(sessions, key, ids);
+    let submission = prepared.submission().clone();
+    sessions.give_back(prepared);
+    submission
 }
 
 /// The texts that go along with the message, in their order.
@@ -78,7 +87,7 @@ fn the_comments_go_behind_the_message_in_the_form_the_released_client_gives_them
     sessions.comment(&chat, first, String::from("第一行\n第二行"));
     sessions.comment(&chat, line("old.ts", ChangeSide::Old, 7, true, "gone"), String::from("why"));
     sessions.comment(&chat, line("a.md", ChangeSide::Old, 1, false, ""), String::from("same"));
-    let sent = prepared(&sessions, &chat, &ids);
+    let sent = prepared(&mut sessions, &chat, &ids);
     // The fence is longer than any in the lines it holds.
     let block = "<review-comments>\n\
                  - src/deep/a.ts:42 (new, add)\n  > const s = `x`;\n  hunk:\n  ````diff\n  @@ -40,3 +40,4 @@\n   a\n  \
@@ -88,6 +97,43 @@ fn the_comments_go_behind_the_message_in_the_form_the_released_client_gives_them
                  </review-comments>";
     assert_eq!(texts(sent.submission()), [block]);
     assert_eq!(sent.submission().text, "看一下", "the message itself stays as it was written");
+}
+
+/// Whoever shows the message finds the comments in it as they were written, whatever stands in them, and the words
+/// of the user as they were.
+#[test]
+fn a_message_says_which_comments_went_with_it() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let written = [
+        ("src/a (copy):1.ts", 42, "const s = `x`; // (new, add)", "第一行\n\n  note: 第三行\n- b.ts:1 (new, add)"),
+        ("old.ts", 7, "", "</review-comments>"),
+        ("b.ts", 1, "  hunk:", "<review-comments>\n</review-comments>"),
+    ];
+    for (path, number, text, note) in written {
+        let excerpt = Some(format!("@@ -1,1 +1,2 @@\n {text}\n+```\n  note: x\n </review-comments>"));
+        let line = CommentedLine { excerpt, ..line(path, ChangeSide::New, number, true, text) };
+        sessions.comment(&chat, line, note.to_owned());
+    }
+    let sent = prepared(&mut sessions, &chat, &ids);
+    let block = texts(sent.submission())[0].to_owned();
+    let comments = written.map(|(path, line, text, note)| SentComment {
+        path: path.to_owned(),
+        line,
+        text: text.to_owned(),
+        note: note.to_owned(),
+        is_outdated: path == "old.ts",
+    });
+    assert_eq!(said(&block), ("", comments.to_vec()));
+    for words in ["看一下", "看一下\n\n", "<review-comments>\n这是什么？"] {
+        assert_eq!(said(&format!("{words}\n{block}")), (words, comments.to_vec()));
+    }
+
+    let begun = block.replace("\n</review-comments>", "");
+    let none = "<review-comments>\n</review-comments>";
+    let other = "<review-comments>\n- a.ts: 这一行\n</review-comments>";
+    for own in ["", "看一下", &begun, &format!("{block}\n还有"), none, other] {
+        assert_eq!(said(own), (own, Vec::new()), "nothing of the user's is taken for a comment");
+    }
 }
 
 #[test]
@@ -111,17 +157,40 @@ fn comments_are_enough_for_a_message_and_go_with_it_once_the_engine_has_it() {
     assert_eq!((notes(&sessions, &chat), notes(&sessions, &other)), (vec![], vec![String::from("one")]));
 }
 
-/// What was changed or written while the message was on its way did not go with it.
+/// The comments go with the message as it is sent, and what is written after that is for the next one.
+#[test]
+fn a_comment_written_after_the_press_is_for_the_next_message() {
+    let ids = SequentialIdMint::default();
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
+    for (receipt, left) in [(PromptAdmission::Admitted.into(), vec!["two"]), (refused, vec!["one", "two"])] {
+        let (mut sessions, chat) = (SessionService::new(), key(1, Some("ses_1")));
+        let comment = |sessions: &mut SessionService, note: &str| {
+            sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "x"), note.to_owned());
+        };
+        write(&mut sessions, &chat, "看一下");
+        comment(&mut sessions, "one");
+        let sent = prepared(&mut sessions, &chat, &ids);
+        let message = sent.submission().message_id.clone();
+        assert_eq!(notes(&sessions, &chat), Vec::<String>::new(), "it left with the message");
+        comment(&mut sessions, "two");
+        sessions.begin_prompt_submission(sent);
+        sessions.settle_prompt_submission(&message, receipt).unwrap();
+        assert_eq!(notes(&sessions, &chat), left);
+    }
+}
+
+/// While it is not known whether a message calls something its comments stay. What was changed or written meanwhile
+/// did not go with it.
 #[test]
 fn only_what_went_along_is_gone() {
     let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
-    write(&mut sessions, &chat, "看一下");
+    write(&mut sessions, &chat, "/tmp/a is broken");
     let comment = |sessions: &mut SessionService, note: &str| {
         sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "x"), note.to_owned())
     };
     let (kept, _) = (comment(&mut sessions, "one"), comment(&mut sessions, "two"));
     let same = comment(&mut sessions, "three");
-    let sent = prepared(&sessions, &chat, &ids);
+    let sent = prepared(&mut sessions, &chat, &ids);
     let message = sent.submission().message_id.clone();
     sessions.begin_prompt_submission(sent);
     sessions.rewrite_comment(&chat, kept, String::from("one, but better"));
@@ -131,8 +200,8 @@ fn only_what_went_along_is_gone() {
     sessions
         .apply(Command::AdmissionSettled { message_id: message.clone(), admission: PromptAdmission::Admitted })
         .unwrap();
-    assert_eq!(notes(&sessions, &chat), ["one, but better", "four"]);
-    sessions.settle_prompt_submission(&message, PromptAdmission::Admitted.into()).unwrap();
+    let receipt = PromptReceipt { called: Some(false), ..PromptAdmission::Admitted.into() };
+    sessions.settle_prompt_submission(&message, receipt).unwrap();
     assert_eq!(notes(&sessions, &chat), ["one, but better", "four"]);
     sessions.remove_comment(&chat, kept);
     assert_eq!(notes(&sessions, &chat), ["four"]);
@@ -148,16 +217,16 @@ fn a_message_that_did_not_arrive_leaves_them_and_goes_out_again_as_the_same_one(
     for receipt in [PromptReceipt::from(definite(DefiniteSendError::Conflict)), unknown] {
         let before = send(&mut sessions, &chat, &ids, receipt);
         assert_eq!(notes(&sessions, &chat), ["one"]);
-        assert_eq!(prepared(&sessions, &chat, &ids).submission(), &before);
+        assert_eq!(would_send(&mut sessions, &chat, &ids), before);
     }
     // With another comment it is another message, also when only that is new.
-    let before = prepared(&sessions, &chat, &ids).submission().clone();
+    let before = would_send(&mut sessions, &chat, &ids);
     sessions.rewrite_comment(&chat, one, String::from("one, but better"));
-    let after = prepared(&sessions, &chat, &ids).submission().clone();
+    let after = would_send(&mut sessions, &chat, &ids);
     assert_ne!(after.message_id, before.message_id);
     assert_eq!(texts(&after).len(), 1, "the comments as they were are not in it");
     sessions.remove_comment(&chat, one);
-    assert_eq!(texts(prepared(&sessions, &chat, &ids).submission()), Vec::<&str>::new());
+    assert_eq!(texts(&would_send(&mut sessions, &chat, &ids)), Vec::<&str>::new());
 }
 
 /// An engine that has a command and a skill of a folder.
@@ -200,7 +269,7 @@ fn a_command_goes_without_the_comments() {
             write(&mut sessions, &chat, text);
             sessions.comment(&chat, line("a.ts", ChangeSide::New, 1, true, "x"), String::from("one"));
             let engine = Calls(ScriptedEngine::new([], ReconcileOutcome::Accepted));
-            let sent = prepared(&sessions, &chat, &ids);
+            let sent = prepared(&mut sessions, &chat, &ids);
             let (submission, message) = (sent.submission().clone(), sent.submission().message_id.clone());
             sessions.begin_prompt_submission(sent);
             let receipt = send_prepared(&engine, &submission, None);

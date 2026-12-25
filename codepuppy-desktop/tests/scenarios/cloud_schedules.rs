@@ -313,6 +313,43 @@ const ANOTHER: &[u8] = b"another of that name";
 const ESCAPED: &[u8] = b"below the project all the same";
 
 /// What ran in the cloud while nobody looked, with its files, once and only once.
+/// Who pays never changes unsaid: the place says it where it is chosen, before anything moves.
+#[test]
+fn the_place_says_what_uses_the_quota_of_the_platform_before_a_task_moves() {
+    const BOTH: &str = "Runs here and in the cloud use your platform quota.";
+    const CLOUD: &str = "Cloud runs use a platform model and your platform quota.";
+    const HERE_NOW: &str = "Runs use a platform model and your platform quota.";
+    let says = |rt: &Runtime<WindowShell>| {
+        let said =
+            |words: &str| rt.elements().iter().any(|own| own.text.as_deref().is_some_and(|text| text.ends_with(words)));
+        [BOTH, CLOUD, HERE_NOW].map(said)
+    };
+    let world = World::new("cloud-quota");
+    let (host, mut rt) = opened_on(&world);
+    press(&mut rt, NEW_KEY);
+    assert_eq!(says(&rt), [true, false, false], "{:?}", page(&rt));
+    press(&mut rt, PLACE_CLOUD);
+    assert_eq!(says(&rt), [false, false, true], "{:?}", page(&rt));
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    assert_eq!(says(&rt), [true, false, false], "{:?}", page(&rt));
+
+    // A task that stays with a model the user has a key for costs nothing there, until it goes to the cloud.
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let mut kept_here = written(&world);
+    kept_here["tasks"][0]["options"]["model"] = json!({ "providerId": "deepseek-byok", "modelId": "deepseek-chat" });
+    std::fs::write(ledger(&world), kept_here.to_string()).unwrap();
+    let (host, mut rt) = opened_on(&world);
+    press(&mut rt, &task_key(&tasks(&host)[0].id));
+    press(&mut rt, "automation/tab#2");
+    assert_eq!(says(&rt), [false, true, false], "{:?}", page(&rt));
+    assert!(kept(&world).is_empty(), "nothing has moved");
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    assert_eq!((says(&rt), kept(&world).len()), ([false, false, true], 1), "{:?}", page(&rt));
+}
+
 #[test]
 fn what_the_cloud_ran_is_on_the_page_once_with_its_files_in_the_project() {
     let world = World::new("cloud-ran");
@@ -920,6 +957,59 @@ fn a_list_of_files_that_was_refused_is_asked_for_again() {
     pass(&world, &mut rt, 61_000);
     assert_eq!(says(&rt), "a.md, b.md", "{:?}", page(&rt));
     assert_eq!(world.platform.count("GET /v1/cloud/artifacts/art_a/content"), 1, "what is there is not fetched again");
+}
+
+/// What a run made is in the cloud of the account it ran for. Whoever else wants it is told which account has it, and
+/// that one gets it, also when its automation has left the cloud since.
+#[test]
+fn the_files_of_a_run_are_had_by_the_account_it_ran_for() {
+    const WHOSE: &str = "The files are in the cloud of acct_a@example.test. Sign in to that account to get them.";
+    const LOST: &str = "The files could not be fetched";
+    let world = World::new("cloud-files-of-another");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    let id = tasks(&host).remove(0).id;
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+        state.next.insert(JOB_FILES.to_owned(), [Fate::Refused(429, "rate_limited"); 9].into());
+    }
+    pass(&world, &mut rt, 120_000);
+    let says = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-0-result").unwrap_or_default();
+    assert_eq!(says(&rt), LOST, "{:?}", page(&rt));
+    for leaves in ["acct_b", ""] {
+        if leaves.is_empty() {
+            sign_out_by_menu(&mut rt);
+        } else {
+            account_becomes(&world, &mut rt, leaves);
+        }
+        settled(&mut rt);
+        go(&mut rt, Surface::Automations);
+        press(&mut rt, &task_key(&id));
+        assert!(!reads(&rt, WHOSE), "{:?}", page(&rt));
+        press(&mut rt, "automation/fetch#0");
+        settled(&mut rt);
+        assert!(reads(&rt, WHOSE) && says(&rt) == LOST, "{leaves}: {:?}", page(&rt));
+    }
+    assert!(!asked_by(&world, "GET /v1/cloud/jobs/job_1").contains(&String::from("acct_b")));
+
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    go(&mut rt, Surface::Automations);
+    press(&mut rt, &task_key(&id));
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_HERE);
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world)), (0, None), "{:?}", page(&rt));
+    press(&mut rt, "automation/tab#0");
+    world.platform.state().next.remove(JOB_FILES);
+    press(&mut rt, "automation/fetch#0");
+    settled(&mut rt);
+    assert_eq!(says(&rt), "report.md", "{:?}", page(&rt));
+    let saved = world.folder.path.join(".codepuppy/runs/job_1/artifacts/report.md");
+    assert_eq!(std::fs::read(saved).unwrap(), REPORT);
 }
 
 /// The page says when the cloud really comes: at the times of what it was sent, by the clock on the wall here.

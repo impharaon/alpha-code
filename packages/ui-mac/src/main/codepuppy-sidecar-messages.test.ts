@@ -33,6 +33,11 @@ test("prepared package-manager wire accepts only host identity and private binar
   expect(parseCodePuppySidecarInbound(request)).toEqual(request)
   const { approvedCommands: _, ...unapproved } = input
   for (const forged of [{ ...input, env: {} }, { ...input, approved: true }, { ...input, callID: undefined }, unapproved, { ...input, approvedCommands: [[]] }, { ...input, approvedCommands: ["pipx install cowsay"] }, { ...input, approvedCommands: [["pipx", 1]] }]) expect(parseCodePuppySidecarInbound({ ...request, request: { op: "authorize", input: forged } })).toBeUndefined()
+  const { sessionID, messageID, callID, cwd } = input
+  const folders = { sessionID, messageID, callID, commands: ["npm i -g x"], cwd, switchedOn: true as const, allowedForGood: true as const, again: [{ messageID: "msg_0", callID: "call_0" }] }
+  const asked = buildPackageManagerControlRequest(3, { op: "folders", input: folders })
+  expect(parseCodePuppySidecarInbound(asked)).toEqual(asked)
+  for (const forged of [{ ...folders, allowedForGood: false }, { ...folders, again: [{ callID: "call_0" }] }, { ...folders, again: "call_0" }]) expect(parseCodePuppySidecarInbound({ ...asked, request: { op: "folders", input: forged } })).toBeUndefined()
   const lease = { executionID: "execution", nodes: [{ nodeID: "node" }], helperService: "service", executionSource: "source", shellPrivateInput: { fd: 3, data: new Uint8Array([10]) } }
   const reply = buildPackageManagerControlReply(1, { ok: true, lease })
   expect(parsePackageManagerControlReply(reply)).toEqual(reply)

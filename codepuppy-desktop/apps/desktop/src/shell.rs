@@ -887,7 +887,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
                 shell.host.window_in_front(shell.window, is_focused);
                 if is_focused {
-                    shell.host.window_focused();
+                    shell.host.window_focused(shell.window);
                 } else {
                     shell.host.follow_recording(shell.window, None);
                 }
@@ -1031,7 +1031,7 @@ impl WindowShell {
     fn show_for_chat(&mut self, tx: &mut Tx) {
         if let Some(target) = self.host.take_choosing(self.window).filter(|_| !self.has_dialog) {
             self.has_dialog = true;
-            let title = self.host.choosing_title().to_owned();
+            let title = self.host.choosing_title(self.window).to_owned();
             choose_files(tx, title, move |shell: &mut Self, chosen, _| {
                 shell.has_dialog = false;
                 shell.host.files_chosen(shell.window, target, chosen, &shell.dropped);

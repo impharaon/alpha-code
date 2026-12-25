@@ -18,13 +18,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(test)]
+use codepuppy_account::UnavailableSealer;
 use codepuppy_account::{
     AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialSlot,
     CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, Persisted, PkceChallengeState,
-    PlatformPurposeScope, Ports, RestoredAccount, ServiceAt, StoredAuth, TokenPurpose,
+    PlatformPurposeScope, Ports, RestoredAccount, SealError, ServiceAt, StoredAuth, TokenPurpose,
 };
-#[cfg(test)]
-use codepuppy_account::{SealError, UnavailableSealer};
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
@@ -108,14 +108,22 @@ impl CredentialFileStore {
         serde_json::to_vec(&envelope).map_err(|_| MutationFailure::definite(StorageFailure::Other))
     }
 
-    fn opened(&self, bytes: &[u8]) -> Option<Value> {
-        let envelope: Value = serde_json::from_slice(bytes).ok()?;
-        if envelope.get("v")?.as_u64()? != ENVELOPE_VERSION {
-            return None;
+    fn opened(&self, bytes: &[u8]) -> Result<Value, SealError> {
+        let envelope: Value = serde_json::from_slice(bytes).map_err(|_| SealError::Unreadable)?;
+        let is_ours = envelope.get("v").and_then(Value::as_u64) == Some(ENVELOPE_VERSION);
+        let sealed = envelope.get("enc").filter(|_| is_ours).and_then(Value::as_str).and_then(decode_base64);
+        let plaintext = self.sealer.open(&sealed.ok_or(SealError::Unreadable)?)?;
+        serde_json::from_slice(&plaintext).map_err(|_| SealError::Unreadable)
+    }
+
+    /// The stored provider keys, for a change that writes all of them. A file nobody can open holds none, as when a start
+    /// restores them; one that cannot be read, or not without the key store, may hold some.
+    pub fn read_keys(&self) -> Result<ByokKeyTable, StorageFailure> {
+        let RawReadOutcome::Bytes(bytes) = read_raw(&self.byok)? else { return Ok(ByokKeyTable::default()) };
+        match self.opened(&bytes) {
+            Err(SealError::Unavailable) => Err(StorageFailure::KeyStoreUnavailable),
+            opened => Ok(opened.ok().as_ref().and_then(decode_byok).unwrap_or_default()),
         }
-        let sealed = decode_base64(envelope.get("enc")?.as_str()?)?;
-        let plaintext = self.sealer.open(&sealed).ok()?;
-        serde_json::from_slice(&plaintext).ok()
     }
 
     /// Reads every credential file once. Nothing is created, renamed, repaired or deleted.
@@ -137,7 +145,7 @@ impl CredentialFileStore {
         let mut unreadable = |key: LayoutKey| report.unreadable.push(key);
         let mut restored = RestoredAccount { over_before: self.over_before(), ..RestoredAccount::default() };
         if let Some(bytes) = auth {
-            match self.opened(&bytes).as_ref().and_then(decode_auth) {
+            match self.opened(&bytes).ok().as_ref().and_then(decode_auth) {
                 Some(stored) => restored.auth = Some(stored),
                 None => unreadable(LayoutKey::Auth),
             }
@@ -149,7 +157,7 @@ impl CredentialFileStore {
             }
         }
         if let Some(bytes) = byok {
-            match self.opened(&bytes).as_ref().and_then(decode_byok) {
+            match self.opened(&bytes).ok().as_ref().and_then(decode_byok) {
                 Some(keys) => restored.byok = keys,
                 None => unreadable(LayoutKey::ByokKeys),
             }
@@ -293,6 +301,7 @@ fn encode_auth(
         })),
         "edition": edition.map(edition_wire),
         "refresh_token": table.refresh_token().map(|token| token.expose_secret().clone()),
+        "received_at_ms": table.received_at().map(|at| at.epoch_millis()),
         "tokens": tokens,
     })
 }
@@ -316,7 +325,8 @@ fn decode_auth(value: &Value) -> Option<StoredAuth> {
         tokens.insert(purpose, AccessToken::new(access, expires_at).ok()?);
     }
     let refresh = Redacted::new(value.get("refresh_token")?.as_str()?.to_owned());
-    let table = CredentialTable::from_stored(tokens, refresh).ok()?;
+    let received_at = value.get("received_at_ms").and_then(Value::as_i64).map(UtcTimestamp::from_epoch_millis);
+    let table = CredentialTable::from_stored(tokens, refresh, received_at).ok()?;
     Some(StoredAuth { epoch: AccountEpoch::new(value.get("epoch")?.as_u64()?), identity, edition, table })
 }
 

@@ -4,9 +4,10 @@
 //! The submission rebases when every leaf it changed relative to its base was left alone by
 //! the concurrent commit, or was changed there to the same value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_contracts::storage::joined;
 use serde_json::{Map, Value};
 
 type Path = Vec<String>;
@@ -33,15 +34,6 @@ fn leaves(settings: &CodePuppySettings) -> Option<BTreeMap<Path, Value>> {
     Some(out)
 }
 
-/// Leaves that differ between `from` and `to`, with their value in `to` (`None` = removed).
-fn changes(from: &BTreeMap<Path, Value>, to: &BTreeMap<Path, Value>) -> BTreeMap<Path, Option<Value>> {
-    from.keys()
-        .chain(to.keys())
-        .filter(|path| from.get(*path) != to.get(*path))
-        .map(|path| (path.clone(), to.get(path).cloned()))
-        .collect()
-}
-
 fn apply(target: &mut Value, path: &[String], leaf: Option<Value>) -> Option<()> {
     let (last, parents) = path.split_last()?;
     let mut node: &mut Map<String, Value> = target.as_object_mut()?;
@@ -61,15 +53,14 @@ pub fn rebase(
     candidate: &CodePuppySettings,
     current: &CodePuppySettings,
 ) -> Option<CodePuppySettings> {
-    let base_leaves = leaves(base)?;
-    let ours = changes(&base_leaves, &leaves(candidate)?);
-    let theirs = changes(&base_leaves, &leaves(current)?);
-    if ours.iter().any(|(path, value)| theirs.get(path).is_some_and(|their| their != value)) {
-        return None;
-    }
+    let (base, candidate, stored) = (leaves(base)?, leaves(candidate)?, leaves(current)?);
     let mut merged = serde_json::to_value(current).ok()?;
-    for (path, value) in ours {
-        apply(&mut merged, &path, value)?;
+    let paths: BTreeSet<&Path> = base.keys().chain(candidate.keys()).chain(stored.keys()).collect();
+    for path in paths {
+        let next = joined(base.get(path), candidate.get(path), stored.get(path))?;
+        if next != stored.get(path) {
+            apply(&mut merged, path, next.cloned())?;
+        }
     }
     serde_json::from_value(merged).ok()
 }

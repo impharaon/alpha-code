@@ -139,12 +139,14 @@ impl NativeWebViewBackend for NullWebViews {
 }
 
 pub fn issued(tag: &str) -> IssuedCredentials {
-    let expires_at = UtcTimestamp::from_epoch_millis(NOW_MS + HOUR_MS);
+    let (issued_at, expires_at) =
+        (UtcTimestamp::from_epoch_millis(NOW_MS), UtcTimestamp::from_epoch_millis(NOW_MS + HOUR_MS));
     let platform: BTreeMap<_, _> = PlatformPurposeScope::ROUTE_BUNDLE
         .into_iter()
         .map(|scope| (scope, AccessToken::new(Redacted::new(format!("{tag}-{}", scope.wire())), expires_at).unwrap()))
         .collect();
-    IssuedCredentials { platform, archive: None, refresh_token: Redacted::new(format!("{tag}-refresh")) }
+    let refresh_token = Redacted::new(format!("{tag}-refresh"));
+    IssuedCredentials { issued_at, platform, archive: None, refresh_token }
 }
 
 pub fn grant(tag: &str, edition: Edition, discovery: Option<DiscoveredEndpoints>) -> SignInGrant {

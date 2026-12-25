@@ -253,6 +253,15 @@ messages! {
         zh: "自定义节点文件已损坏，没有改动。修复会先备份原文件，再重新开始",
         en: "The endpoint file is damaged and was left as it was. Repair backs up the file first, then starts a new one."
     }
+    ModelsCustomClash = "models.custom.clash" {
+        zh: "同一处已在别处改动，没有保存。再次保存会用你填的",
+        en: "The same part was changed elsewhere, so nothing was saved. Saving again stores yours."
+    }
+    ModelsCustomGone = "models.custom.gone" {
+        zh: "这个服务商已在别处移除，没有保存。再次保存会重新添加",
+        en: "This provider was removed elsewhere, so nothing was saved. Saving again adds it."
+    }
+    ModelsCustomElsewhere = "models.custom.elsewhere" { zh: "已在别处改为 {}", en: "Changed elsewhere to {}" }
     ModelsCustomRepair = "models.custom.repair" { zh: "修复节点文件", en: "Repair endpoint file" }
     ModelsByokLabel = "models.byok.label" { zh: "内置服务商密钥", en: "Built-in provider keys" }
     ModelsByokConfigured = "models.byok.configured" { zh: "已配置", en: "Configured" }
@@ -544,6 +553,90 @@ messages! {
     BuildReleased = "build.origin.released" { zh: "正式发布", en: "released" }
     BuildLocal = "build.origin.local" { zh: "本机构建", en: "local build" }
     BuildUnknown = "build.unknown" { zh: "未知", en: "Unknown" }
+    SettingsDocuments = "settings.runtimes.documents" { zh: "文档转换组件", en: "Document conversion" }
+    SettingsDocumentsPurpose = "settings.runtimes.documents.purpose" {
+        zh: "生成与转换 Word、Excel、PPT、PDF",
+        en: "Makes and converts Word, Excel, PowerPoint and PDF files"
+    }
+    SettingsDocumentsNotHere = "settings.runtimes.documents.not-here" {
+        zh: "这个平台没有发布文档转换组件",
+        en: "There is no document conversion for this system"
+    }
+    SettingsSpeech = "settings.runtimes.speech" { zh: "本地语音识别模型", en: "Speech recognition model" }
+    SettingsSpeechPurpose = "settings.runtimes.speech.purpose" {
+        zh: "在本机把音视频里的说话转成文字",
+        en: "Writes down the speech in audio and video, on this computer"
+    }
+    SettingsCommandLine = "settings.runtimes.command-line" { zh: "命令行工具", en: "Command line tool" }
+    SettingsCommandLinePurpose = "settings.runtimes.command-line.purpose" {
+        zh: "在终端里使用 Code Puppy",
+        en: "Use Code Puppy in a terminal"
+    }
+    SettingsCommandLineOpens = "settings.runtimes.command-line.opens" {
+        zh: "终端里输入 codepuppy 打开（{}）",
+        en: "Type codepuppy in a terminal to open it ({})"
+    }
+    SettingsCommandLineNotOnPath = "settings.runtimes.command-line.not-on-path" {
+        zh: "已装到 {}；把 ~/.local/bin 加进 PATH 后可在终端里输入 codepuppy",
+        en: "It is at {}. Add ~/.local/bin to PATH to type codepuppy in a terminal"
+    }
+    SettingsCommandLineBroken = "settings.runtimes.command-line.broken" {
+        zh: "命令行入口指向的不是当前安装的 Code Puppy",
+        en: "The command opens another copy of Code Puppy than this one"
+    }
+    SettingsCommandLineTaken = "settings.runtimes.command-line.taken" {
+        zh: "{} 已被别的程序占用，没有覆盖",
+        en: "{} belongs to another program and was left as it is"
+    }
+    SettingsCommandLineOnlyMac = "settings.runtimes.command-line.only-mac" {
+        zh: "命令行入口只在 macOS 上提供",
+        en: "The command is there on macOS only"
+    }
+    SettingsCommandLineNotHere = "settings.runtimes.command-line.not-here" {
+        zh: "开发版不安装命令行入口",
+        en: "A development build installs no command"
+    }
+    SettingsCommandLineNotPermitted = "settings.runtimes.command-line.not-permitted" {
+        zh: "没有写入 ~/.local/bin 的权限",
+        en: "You may not write to ~/.local/bin"
+    }
+    SettingsCommandLineNotWritten = "settings.runtimes.command-line.not-written" {
+        zh: "没能写入 ~/.local/bin/codepuppy",
+        en: "~/.local/bin/codepuppy could not be written"
+    }
+    SettingsRuntimeReady = "settings.runtimes.ready" { zh: "就绪", en: "Ready" }
+    SettingsRuntimeMissing = "settings.runtimes.missing" { zh: "未安装", en: "Not installed" }
+    SettingsRuntimeFetching = "settings.runtimes.fetching" { zh: "正在下载", en: "Downloading" }
+    SettingsRuntimeFailed = "settings.runtimes.failed" { zh: "安装失败", en: "Not installed: failed" }
+    SettingsRuntimeInstall = "settings.runtimes.install" { zh: "安装", en: "Install" }
+    SettingsRuntimeUpdate = "settings.runtimes.update" { zh: "更新", en: "Update" }
+    SettingsRuntimeNewer = "settings.runtimes.newer" { zh: "可更新到 {}", en: "{} is available" }
+    SettingsRuntimeVersion = "settings.runtimes.version" { zh: "版本 {}", en: "Version {}" }
+    SettingsRuntimeProgress = "settings.runtimes.progress" { zh: "{}下载进度", en: "{}: download progress" }
+    SettingsRuntimeStop = "settings.runtimes.stop" { zh: "取消下载{}", en: "Cancel the download: {}" }
+    SettingsRuntimeIsReady = "settings.runtimes.is-ready" { zh: "{}已就绪", en: "Ready: {}" }
+    SettingsRuntimeStopped = "settings.runtimes.stopped" { zh: "已取消下载{}", en: "Download cancelled: {}" }
+    SettingsRuntimeNotInstalled = "settings.runtimes.not-installed" { zh: "没能安装{}", en: "Couldn’t install: {}" }
+    SettingsRuntimeUnreachable = "settings.runtimes.unreachable" {
+        zh: "连不上下载服务，请检查网络后重试",
+        en: "The download service can’t be reached. Check your connection and try again"
+    }
+    SettingsRuntimeTimedOut = "settings.runtimes.timed-out" {
+        zh: "下载服务没有及时回应，请稍后重试",
+        en: "The download service didn’t answer in time. Try again later"
+    }
+    SettingsRuntimeRefused = "settings.runtimes.refused" {
+        zh: "下载服务返回 HTTP {}",
+        en: "The download service answered HTTP {}"
+    }
+    SettingsRuntimeOtherContent = "settings.runtimes.other-content" {
+        zh: "下载的内容不完整或不对，请重试",
+        en: "What was downloaded is incomplete or not right. Try again"
+    }
+    SettingsRuntimeNotDeclared = "settings.runtimes.not-declared" {
+        zh: "这次安装的 Code Puppy 没有带它的下载信息",
+        en: "This installation of Code Puppy doesn’t say where to get it"
+    }
     SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
     SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
     SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
@@ -582,6 +675,10 @@ messages! {
         zh: "已保存，重新打开应用后生效",
         en: "Saved. It takes effect the next time the app is opened."
     }
+    SettingsCapabilityCountsNextMessage = "settings.capability.counts.next-message" {
+        zh: "已保存，但没能载入，下次发送消息时再试",
+        en: "Saved, but it couldn’t be loaded. It is tried again with your next message."
+    }
     SettingsCapabilityBroken = "settings.capability.broken" {
         zh: "现有能力配置格式有误，没有生效，请在下面改好后保存",
         en: "The capability configuration has an invalid format and isn’t in effect. Correct it below and save it."
@@ -602,6 +699,243 @@ messages! {
         zh: "这里不能新增插件，没有保存，请去掉新增的插件后再保存",
         en: "Plugins can’t be added here, so nothing was saved. Take out the added plugin and save again."
     }
+
+    // ── tools and network ───────────────────────────────────────────────────────────────
+    SettingsFindTools = "settings.find.tools" { zh: "工具启用与询问", en: "Allow tools or have them ask" }
+    SettingsFindBilled = "settings.find.billed" { zh: "云端工具按次计费", en: "Cloud tools billed per call" }
+    SettingsFindSites = "settings.find.sites" { zh: "联网站点", en: "Network sites" }
+    SettingsFindPasses = "settings.find.passes" { zh: "联网记录", en: "Connection records" }
+    SettingsToolsUnread = "settings.tools.unread" { zh: "无法读取工具列表", en: "Could not read the tool list" }
+    SettingsToolsEngineNotReady = "settings.tools.engine-not-ready" {
+        zh: "引擎尚未就绪",
+        en: "The engine is not ready yet"
+    }
+    SettingsToolsNotWired = "settings.tools.not-wired" {
+        zh: "这台引擎没有提供工具设置",
+        en: "This engine does not expose tool settings"
+    }
+    SettingsToolsUnreadDetail = "settings.tools.unread.detail" {
+        zh: "暂时读不到可用工具。这不影响已生效的限制：读不到清单时，不会有任何工具被放宽。",
+        en: "The available tools could not be read right now. Existing limits still apply: nothing is relaxed while the list is unavailable."
+    }
+    SettingsToolsSearch = "settings.tools.search" { zh: "搜索工具", en: "Search tools" }
+    SettingsToolsSearchPlaceholder = "settings.tools.search.placeholder" { zh: "搜索", en: "Search" }
+    SettingsToolsNoMatch = "settings.tools.no-match" { zh: "没有找到「{}」相关的工具", en: "No tools match “{}”" }
+    SettingsToolsClassRow = "settings.tools.class.row" { zh: "全部{}", en: "All {}" }
+    SettingsToolsClassDefault = "settings.tools.class.default" { zh: "默认（当前：{}）", en: "Default (now: {})" }
+    SettingsToolsFollowClass = "settings.tools.follow.class" { zh: "跟随整类（当前：{}）", en: "Follow group (now: {})" }
+    /// Leaves two places open: what it goes by, and what that says now.
+    SettingsToolsFollowService = "settings.tools.follow.service" { zh: "跟随 {}（当前：{}）", en: "Follow {} (now: {})" }
+    SettingsToolsBilledPerCall = "settings.tools.billed-per-call" { zh: "按次计费", en: "Billed per call" }
+    SettingsToolsClassBuiltin = "settings.tools.class.builtin" { zh: "本地工具", en: "Local tools" }
+    SettingsToolsClassBundled = "settings.tools.class.bundled" {
+        zh: "Code Puppy 文档工具",
+        en: "Code Puppy document tools"
+    }
+    SettingsToolsClassCloud = "settings.tools.class.cloud" { zh: "云端工具", en: "Cloud tools" }
+    SettingsToolsClassMcp = "settings.tools.class.mcp" { zh: "第三方 MCP", en: "Third-party MCP" }
+    SettingsToolsClassPlugin = "settings.tools.class.plugin" { zh: "插件", en: "Plugins" }
+    SettingsToolsGroupLabel = "settings.tools.class.label" { zh: "{} · 整类", en: "{} · whole group" }
+    SettingsToolsServiceLabel = "settings.tools.service.label" { zh: "{} · 整个服务", en: "{} · whole service" }
+    SettingsToolsStateEnabled = "settings.tools.state.enabled" { zh: "启用", en: "Enable" }
+    SettingsToolsStateAsk = "settings.tools.state.ask" { zh: "询问", en: "Ask" }
+    SettingsToolsStateDisabled = "settings.tools.state.disabled" { zh: "停用", en: "Disable" }
+    SettingsToolsNowEnabled = "settings.tools.now.enabled" { zh: "启用", en: "Enabled" }
+    SettingsToolsNowAsk = "settings.tools.now.ask" { zh: "询问", en: "Ask" }
+    SettingsToolsNowDisabled = "settings.tools.now.disabled" { zh: "已停用", en: "Disabled" }
+    SettingsToolsReasonChanged = "settings.tools.reason.changed" {
+        zh: "服务配置已变更，你之前的「启用」不再沿用",
+        en: "the service configuration changed, your earlier Enable no longer carries over"
+    }
+    SettingsToolsReasonManaged = "settings.tools.reason.managed" {
+        zh: "由设备管理策略停用，本机不可更改",
+        en: "disabled by device management policy, cannot be changed on this machine"
+    }
+    SettingsToolsReasonManagedUnread = "settings.tools.reason.managed-unread" {
+        zh: "管理策略暂时读不到，已全部停用",
+        en: "the management policy cannot be read, everything is disabled"
+    }
+    SettingsToolsReasonPlan = "settings.tools.reason.plan" { zh: "当前套餐不含此服务", en: "not included in the current plan" }
+    SettingsToolsReasonSwitchedOff = "settings.tools.reason.switched-off" {
+        zh: "已被全局安全开关关闭",
+        en: "turned off by a global safety switch"
+    }
+    SettingsToolsReasonDamaged = "settings.tools.reason.damaged" {
+        zh: "设置文件待恢复",
+        en: "settings file awaiting recovery"
+    }
+    SettingsToolsReasonUnknown = "settings.tools.reason.unknown" {
+        zh: "来源无法确认，已停用",
+        en: "source can’t be confirmed, disabled"
+    }
+    SettingsToolsLocked = "settings.tools.locked" { zh: "不可更改", en: "Cannot be changed" }
+    SettingsToolsReenable = "settings.tools.reenable" { zh: "重新启用", en: "Enable again" }
+    SettingsToolsNew = "settings.tools.new" { zh: "新发现", en: "New" }
+    SettingsToolsNewCount = "settings.tools.new.count" { zh: "{} 项新发现", en: "{} new" }
+    SettingsToolsVerified = "settings.tools.verified" { zh: "已核验", en: "Verified" }
+    SettingsToolsChanged = "settings.tools.changed" { zh: "服务已变更", en: "Service changed" }
+    SettingsToolsChangedDetail = "settings.tools.changed.detail" {
+        zh: "服务的连接配置与你上次授权时不同；之前的「启用」已暂停，改回每次询问。",
+        en: "The service’s connection settings differ from when you last approved it; the earlier Enable is paused and it asks again."
+    }
+    SettingsToolsBilling = "settings.tools.billing" { zh: "计费：{}", en: "Billing: {}" }
+    SettingsToolsExpand = "settings.tools.expand" { zh: "展开 {}", en: "Expand {}" }
+    SettingsToolsCollapse = "settings.tools.collapse" { zh: "收起 {}", en: "Collapse {}" }
+    SettingsToolsConfirmClass = "settings.tools.confirm.class" { zh: "启用整类？", en: "Enable the whole group?" }
+    SettingsToolsConfirmClassDetail = "settings.tools.confirm.class.detail" {
+        zh: "本组现有与以后新增的全部工具都将不再询问。",
+        en: "Every tool in this group, now and later, will stop asking."
+    }
+    SettingsToolsConfirmService = "settings.tools.confirm.service" { zh: "启用整个服务？", en: "Enable the whole service?" }
+    SettingsToolsConfirmServiceDetail = "settings.tools.confirm.service.detail" {
+        zh: "该服务现有与以后新增的全部工具都将不再询问。",
+        en: "Every tool of this service, now and later, will stop asking."
+    }
+    SettingsToolsConfirm = "settings.tools.confirm" { zh: "确认启用", en: "Confirm enable" }
+    SettingsToolsNotSaved = "settings.tools.not-saved" { zh: "这项更改没有保存", en: "This change was not saved" }
+    SettingsToolsNotSavedDamaged = "settings.tools.not-saved.damaged" {
+        zh: "设置文件待恢复，先在上方重置为安全默认。",
+        en: "The settings file is awaiting recovery; reset to safe defaults above first."
+    }
+    SettingsToolsDamaged = "settings.tools.damaged" {
+        zh: "工具设置暂不可用，已全部改为停用",
+        en: "Tool settings are unavailable; everything is disabled"
+    }
+    SettingsToolsDamagedDetail = "settings.tools.damaged.detail" {
+        zh: "这份设置文件无法安全读取。为避免沿用其中可能被破坏的授权，所有可配置的工具已暂时停用；设备管理与套餐限制不受影响，仍然生效。",
+        en: "This settings file cannot be read safely. To avoid carrying over approvals that may be corrupted, every configurable tool is disabled for now; device management and plan limits are unaffected and still apply."
+    }
+    SettingsToolsReset = "settings.tools.reset" { zh: "重置为安全默认", en: "Reset to safe defaults" }
+    SettingsToolsResetNote = "settings.tools.reset.note" {
+        zh: "原文件会保留一份备份，不会被覆盖删除。",
+        en: "The original file is kept as a backup and is never overwritten."
+    }
+    SettingsToolsManagedUnread = "settings.tools.managed-unread" {
+        zh: "管理策略暂时读不到，已全部停用",
+        en: "The management policy cannot be read; everything is disabled"
+    }
+    SettingsToolsManagedUnreadDetail = "settings.tools.managed-unread.detail" {
+        zh: "本机的设备管理策略无法读取。在能读到之前，所有可配置的工具都停用，这里的设置暂时无法更改。",
+        en: "This machine’s device management policy cannot be read. Until it can, every configurable tool stays disabled and these settings cannot be changed."
+    }
+    SettingsToolsUnknown = "settings.tools.unknown" {
+        zh: "{} 项来源无法确认，已停用",
+        en: "{} items have a source that can’t be confirmed; disabled"
+    }
+    SettingsToolsDetails = "settings.tools.details" { zh: "开发者详情", en: "Developer details" }
+    SettingsToolsDigest = "settings.tools.details.digest" { zh: "绑定指纹 {}", en: "binding digest {}" }
+    SettingsToolsNoDigest = "settings.tools.details.no-digest" { zh: "无绑定指纹", en: "no binding digest" }
+    ToolTitleRead = "tool.title.read" { zh: "读取文件", en: "Read files" }
+    ToolTitleWrite = "tool.title.write" { zh: "写入文件", en: "Write files" }
+    ToolTitleEdit = "tool.title.edit" { zh: "编辑文件", en: "Edit files" }
+    ToolTitlePatch = "tool.title.patch" { zh: "应用补丁", en: "Apply patches" }
+    ToolTitleGlob = "tool.title.glob" { zh: "查找文件", en: "Find files" }
+    ToolTitleGrep = "tool.title.grep" { zh: "搜索文件内容", en: "Search file contents" }
+    ToolTitleList = "tool.title.list" { zh: "列出目录", en: "List folders" }
+    ToolTitleShell = "tool.title.shell" { zh: "运行命令", en: "Run commands" }
+    ToolTitleWebfetch = "tool.title.webfetch" { zh: "读取网页", en: "Read web pages" }
+    ToolTitleWebsearch = "tool.title.websearch" { zh: "联网搜索", en: "Web search" }
+    ToolTitleTodo = "tool.title.todo" { zh: "管理待办", en: "Manage to-dos" }
+    ToolTitleQuestion = "tool.title.question" { zh: "向你提问", en: "Ask you" }
+    ToolTitleSubagent = "tool.title.subagent" { zh: "调用子助手", en: "Call sub-assistants" }
+    ToolTitleSkill = "tool.title.skill" { zh: "使用技能", en: "Use skills" }
+    ToolTitleModels = "tool.title.models" { zh: "检索可用模型", en: "Look up models" }
+    ToolTitleMcpResources = "tool.title.mcp-resources" { zh: "列出连接器资源", en: "List connector resources" }
+    ToolTitleMcpResource = "tool.title.mcp-resource" { zh: "读取连接器资源", en: "Read connector resources" }
+    ToolTitleExecute = "tool.title.own.execute" { zh: "代码模式", en: "Code mode" }
+    ToolTitleSessionRename = "tool.title.own.session-rename" { zh: "重命名对话", en: "Rename chat" }
+    ToolTitleSessionMove = "tool.title.own.session-move" { zh: "移动对话", en: "Move chat" }
+    ToolTitleWorktreeCreate = "tool.title.own.worktree-create" { zh: "新建工作树", en: "Create worktree" }
+    ToolTitleWorktreeList = "tool.title.own.worktree-list" { zh: "列出工作树", en: "List worktrees" }
+    ToolTitleWorktreeRemove = "tool.title.own.worktree-remove" { zh: "删除工作树", en: "Remove worktree" }
+    ToolTitleArtifactCreate = "tool.title.own.artifact-create" { zh: "新建产物", en: "Create artifact" }
+    ToolTitleArtifactRead = "tool.title.own.artifact-read" { zh: "读取产物", en: "Read artifact" }
+    ToolTitleArtifactUpdate = "tool.title.own.artifact-update" { zh: "更新产物", en: "Update artifact" }
+    ToolTitleArtifactDelete = "tool.title.own.artifact-delete" { zh: "删除产物", en: "Delete artifact" }
+    ToolTitleSchedule = "tool.title.own.schedule" { zh: "定时任务", en: "Scheduled tasks" }
+    ToolTitleScheduleCreate = "tool.title.own.schedule-create" { zh: "新建定时任务", en: "Create scheduled task" }
+    ToolTitleScheduleList = "tool.title.own.schedule-list" { zh: "列出定时任务", en: "List scheduled tasks" }
+    ToolTitleSchedulePause = "tool.title.own.schedule-pause" { zh: "暂停定时任务", en: "Pause scheduled task" }
+    ToolTitleScheduleResume = "tool.title.own.schedule-resume" { zh: "恢复定时任务", en: "Resume scheduled task" }
+    ToolTitleScheduleDelete = "tool.title.own.schedule-delete" { zh: "删除定时任务", en: "Delete scheduled task" }
+    ToolTitleExperimentalImageGenerate = "tool.title.own.experimental-image-generate" {
+        zh: "生成图片",
+        en: "Generate image"
+    }
+    ToolTitleCodepuppyReload = "tool.title.own.codepuppy-reload" { zh: "重新载入扩展", en: "Reload extensions" }
+    ToolTitleCodepuppyDocument = "tool.title.own.codepuppy-document" { zh: "读写办公文档", en: "Read and write documents" }
+    ToolTitleCodepuppyAccess = "tool.title.own.codepuppy-access" { zh: "查看云端可用状态", en: "Check cloud availability" }
+    ToolTitleCodepuppyDiagnostics = "tool.title.own.codepuppy-diagnostics" { zh: "扩展诊断", en: "Extension diagnostics" }
+    ToolTitleCodepuppyHubSearch = "tool.title.own.codepuppy-hub-search" {
+        zh: "搜索定制中心",
+        en: "Search the Customization Center"
+    }
+    ToolTitleCodepuppyHubInstall = "tool.title.own.codepuppy-hub-install" {
+        zh: "从定制中心安装",
+        en: "Install from the Customization Center"
+    }
+    ToolTitleCodepuppyHubCreate = "tool.title.own.codepuppy-hub-create" { zh: "创建扩展", en: "Create extension" }
+    ToolTitleCodepuppyHubStatus = "tool.title.own.codepuppy-hub-status" { zh: "查看扩展状态", en: "Check extension status" }
+    ToolTitleCloudWebSearch = "tool.title.own.cloud-web-search" { zh: "云端搜索网页", en: "Cloud web search" }
+    ToolTitleCloudWebFetch = "tool.title.own.cloud-web-fetch" { zh: "云端读取网页", en: "Cloud web page reading" }
+    ToolTitleCloudVision = "tool.title.own.cloud-vision" { zh: "云端识图", en: "Cloud image recognition" }
+    ToolTitleCloudImageGenerate = "tool.title.own.cloud-image-generate" { zh: "云端生成图片", en: "Cloud image generation" }
+    ToolTitleCloudVideoUnderstand = "tool.title.own.cloud-video-understand" {
+        zh: "云端理解视频",
+        en: "Cloud video understanding"
+    }
+    ToolTitleCloudDecide = "tool.title.own.cloud-decide" { zh: "云端决策", en: "Cloud decision" }
+    ToolTitleCloudAccountStatus = "tool.title.own.cloud-account-status" { zh: "云端账户状态", en: "Cloud account status" }
+    ToolTitleCloudDispatch = "tool.title.own.cloud-dispatch" { zh: "派发云端任务", en: "Start cloud task" }
+    ToolTitleCloudStatus = "tool.title.own.cloud-status" { zh: "云端任务状态", en: "Cloud task status" }
+    ToolTitleCloudCancel = "tool.title.own.cloud-cancel" { zh: "取消云端任务", en: "Cancel cloud task" }
+    SettingsScopeLabel = "settings.scope.label" { zh: "范围", en: "Scope" }
+    SettingsScopeEverywhere = "settings.scope.everywhere" { zh: "全局", en: "Global" }
+    SettingsAllowedTitle = "settings.allowed.title" { zh: "已允许的文件夹与命令", en: "Allowed folders and commands" }
+    SettingsAllowedUnread = "settings.allowed.unread" {
+        zh: "已允许的文件夹与命令读取失败，修好前一条都不生效。",
+        en: "Allowed folders and commands couldn’t be read; none apply until this is fixed."
+    }
+    SettingsAllowedKind = "settings.allowed.kind" { zh: "类型", en: "Type" }
+    SettingsAllowedContent = "settings.allowed.content" { zh: "内容", en: "Item" }
+    SettingsAllowedScope = "settings.allowed.scope" { zh: "范围", en: "Scope" }
+    SettingsAllowedAdded = "settings.allowed.added" { zh: "加入", en: "Added" }
+    SettingsAllowedRemove = "settings.allowed.remove" { zh: "移除", en: "Remove" }
+    SettingsAllowedFolder = "settings.allowed.folder" { zh: "文件夹", en: "Folder" }
+    SettingsAllowedCommand = "settings.allowed.command" { zh: "命令", en: "Command" }
+    SettingsAllowedOther = "settings.allowed.other" { zh: "能力", en: "Capability" }
+    SettingsNetworkSites = "settings.network.sites" { zh: "联网站点 · 全局", en: "Network sites · All projects" }
+    SettingsNetworkSite = "settings.network.site" { zh: "站点 / 地址", en: "Site / address" }
+    SettingsNetworkSubdomains = "settings.network.subdomains" { zh: "含子域", en: "incl. subdomains" }
+    SettingsNetworkState = "settings.network.state" { zh: "状态", en: "Status" }
+    SettingsNetworkTime = "settings.network.time" { zh: "时间", en: "Time" }
+    SettingsNetworkPassCount = "settings.network.pass-count" { zh: "放行次数", en: "Times allowed" }
+    SettingsNetworkFirstPass = "settings.network.first-pass" { zh: "首次", en: "First" }
+    SettingsNetworkLastPass = "settings.network.last-pass" { zh: "最近", en: "Latest" }
+    SettingsNetworkAlways = "settings.network.always" { zh: "始终允许", en: "Always allowed" }
+    SettingsNetworkThisRun = "settings.network.this-run" { zh: "本次运行", en: "This run" }
+    SettingsNetworkPasses = "settings.network.passes" { zh: "自动放行记录", en: "Automatically allowed connections" }
+    SettingsNetworkNotRevoked = "settings.network.not-revoked" {
+        zh: "撤销未能完整保存，请重试。",
+        en: "Revocation could not be fully saved. Please retry."
+    }
+    SettingsNetworkNotStored = "settings.network.not-stored" {
+        zh: "联网记录未能读取或保存；若撤销写入失败，重启后可能恢复。",
+        en: "Connection records could not be read or saved. If revocation could not be saved, it may return after restart."
+    }
+    PermissionVerbTool = "permission.verb.tool" { zh: "使用工具", en: "Use a tool" }
+    PermissionVerbTask = "permission.verb.task" { zh: "派出子任务", en: "Start a subtask" }
+    PermissionVerbRead = "permission.verb.read" { zh: "读文件", en: "Read files" }
+    PermissionVerbEdit = "permission.verb.edit" { zh: "改文件", en: "Edit files" }
+    PermissionVerbGlob = "permission.verb.glob" { zh: "查找文件", en: "Find files" }
+    PermissionVerbGrep = "permission.verb.grep" { zh: "搜索文件内容", en: "Search file contents" }
+    PermissionVerbWebfetch = "permission.verb.webfetch" { zh: "打开网页", en: "Open a web page" }
+    PermissionVerbWebsearch = "permission.verb.websearch" { zh: "搜索网络", en: "Search the web" }
+    PermissionVerbTodowrite = "permission.verb.todowrite" { zh: "更新待办", en: "Update the to-do list" }
+    PermissionVerbLsp = "permission.verb.lsp" { zh: "查询代码信息", en: "Look up code information" }
+    PermissionVerbSkill = "permission.verb.skill" { zh: "使用技能", en: "Use a skill" }
+    PermissionVerbDoomLoop = "permission.verb.doom-loop" { zh: "继续重复同一步", en: "Keep repeating the same step" }
+    PermissionVerbWorkflowTools = "permission.verb.workflow-tools" { zh: "让工作流使用工具", en: "Let a workflow use tools" }
 
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }
@@ -1120,10 +1454,6 @@ messages! {
         zh: "未能确认云端是否接收了任务。请先查看任务状态，避免重复发送。",
         en: "It could not be confirmed whether the cloud received the task. Check the task status before sending again."
     }
-    CloudTaskUnknownCancel = "cloud.task.unknown-cancel" {
-        zh: "未能确认任务是否取消。它可能仍在运行，请先查看任务状态。",
-        en: "Task cancellation could not be confirmed. It may still be running; check its status."
-    }
     CloudTaskQueued = "cloud.task.queued" { zh: "任务正在排队…", en: "Task queued…" }
     CloudTaskProgress = "cloud.task.progress" {
         zh: "正在等待任务进度更新…",
@@ -1631,6 +1961,7 @@ messages! {
     AutomationCancelRun = "automation.cancel-run" { zh: "取消运行", en: "Cancel run" }
     AutomationHistoryLabel = "automation.history.label" { zh: "运行记录", en: "Run history" }
     AutomationRunPending = "automation.run.pending" { zh: "等待运行", en: "Pending" }
+    AutomationRunUnknown = "automation.run.unknown" { zh: "待确认", en: "Unconfirmed" }
     AutomationRunRunning = "automation.run.running" { zh: "运行中", en: "Running" }
     AutomationRunSucceeded = "automation.run.succeeded" { zh: "已完成", en: "Succeeded" }
     AutomationRunFailed = "automation.run.failed" { zh: "失败", en: "Failed" }
@@ -1736,12 +2067,16 @@ messages! {
     AutomationNotify = "automation.notify" { zh: "完成后通知我", en: "Tell me when it’s done" }
     AutomationLimit = "automation.limit" { zh: "单次最长", en: "Longest run" }
     AutomationLocalHint = "automation.local.hint" {
-        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行",
-        en: "Runs on time even when Code Puppy is closed, not while the Mac is off"
+        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行；云端运行用平台模型，消耗平台额度",
+        en: "Runs on time even when Code Puppy is closed, not while the Mac is off. Cloud runs use a platform model and your platform quota."
+    }
+    AutomationLocalHintQuota = "automation.local.hint-quota" {
+        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行；本机和云端运行都消耗平台额度",
+        en: "Runs on time even when Code Puppy is closed, not while the Mac is off. Runs here and in the cloud use your platform quota."
     }
     AutomationCloudHint = "automation.cloud.hint" {
-        zh: "应用关着也按时运行，只发送执行内容，不读项目文件，结果在下次打开应用时存入项目，单次运行有时长上限",
-        en: "Runs on time with the app closed. Only the instructions are sent, no project files. Results are saved to the project when the app opens next. One run has a time limit."
+        zh: "应用关着也按时运行，只发送执行内容，不读项目文件，结果在下次打开应用时存入项目，单次运行有时长上限；用平台模型，消耗平台额度",
+        en: "Runs on time with the app closed. Only the instructions are sent, no project files. Results are saved to the project when the app opens next. One run has a time limit. Runs use a platform model and your platform quota."
     }
     AutomationCloudSignIn = "automation.cloud.sign-in" {
         zh: "需登录 Code Puppy 账户",
@@ -1833,6 +2168,10 @@ messages! {
         zh: "账户 {} 的云端任务，登录那个账户后才能改动",
         en: "Cloud tasks of {} can only be changed while signed in to that account."
     }
+    AutomationCloudFilesElsewhere = "automation.cloud.files-elsewhere" {
+        zh: "文件在账户 {} 的云端，登录那个账户后才能取回",
+        en: "The files are in the cloud of {}. Sign in to that account to get them."
+    }
     AutomationCloudStopped = "automation.cloud.stopped" {
         zh: "云端已暂停这个任务，可关掉再打开开关",
         en: "Paused by the cloud. Switch it off and on."
@@ -1880,6 +2219,14 @@ messages! {
         zh: "这个会话已不存在，草稿已保留，可在新会话中发送",
         en: "This session no longer exists. Your draft is kept; send it in a new session."
     }
+    ConversationCutOff = "conversation.cut-off" {
+        zh: "这一轮已中断，发条消息就能接着做",
+        en: "This turn was cut off. Send a message to go on."
+    }
+    ConversationOutOfReach = "conversation.out-of-reach" {
+        zh: "本地引擎没能恢复，对话都还在，可以再试一次",
+        en: "The local engine didn’t come back. Your chats are still there; try again."
+    }
     ConversationSessionsUnread = "conversation.sessions.unread" {
         zh: "历史对话读取失败，重新打开列表会再读一次",
         en: "Couldn’t load your past chats. Open the list again to read them once more."
@@ -1920,11 +2267,15 @@ messages! {
         zh: "命令还在运行，结束后自动发送",
         en: "A command is still running. Your message goes out when it ends."
     }
+    ConversationWaitsToGo = "conversation.waits.send" { zh: "等待发送", en: "Waiting to be sent" }
     ConversationRejected = "conversation.rejected" {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."
     }
     ConversationTimelineLabel = "conversation.timeline.label" { zh: "对话记录", en: "Conversation" }
+    SubSession = "conversation.sub-session" { zh: "子会话", en: "Sub-session" }
+    SubSessionOpen = "conversation.sub-session.open" { zh: "打开子对话", en: "Open sub-session" }
+    SubSessionBack = "conversation.sub-session.back" { zh: "返回父会话", en: "Back to parent session" }
     ConversationEditResend = "conversation.edit" { zh: "编辑重发", en: "Edit and resend" }
     ConversationEditFailed = "conversation.edit.failed" {
         zh: "无法载入这条消息进行编辑",
@@ -2314,6 +2665,7 @@ messages! {
         zh: "文字稿没有生成，将直接发送原文件",
         en: "Couldn’t make a transcript. The file is sent as it is."
     }
+    ConversationToolUnknown = "conversation.tool.unknown" { zh: "结果未知", en: "Outcome unknown" }
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
     ConversationNoChat = "conversation.no-chat" { zh: "请先打开一个对话", en: "Open a chat first." }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
@@ -2432,6 +2784,8 @@ messages! {
     ApprovalAllowOnce = "approval.allow-once" { zh: "允许一次", en: "Allow once" }
     ApprovalAllowSession = "approval.allow-session" { zh: "本次会话内允许", en: "Allow for this session" }
     ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
+    ApprovalWholeSite = "approval.whole-site" { zh: "{} 含子域", en: "{} and subdomains" }
+    ApprovalOneHost = "approval.one-host" { zh: "仅 {}", en: "{} only" }
     ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
     ApprovalAsk = "approval.ask" { zh: "允许这次操作吗？", en: "Allow this action?" }
     ApprovalAskConnection = "approval.ask.connection" { zh: "批准联网", en: "Approve connection" }
@@ -2989,18 +3343,34 @@ impl I18nCatalog {
         }
     }
 
-    /// Where `manager` installs `packages` when the user allows it. `is_theirs` says whether they may write there.
-    pub fn install_goes_to(&self, manager: &str, packages: &[String], folder: &str, is_theirs: bool) -> String {
+    /// The `folders` where `manager` installs `packages` when the user allows it, or changes them where they are not
+    /// `is_new`. `is_theirs` says whether they may write there.
+    pub fn install_goes_to(
+        &self,
+        manager: &str,
+        is_new: bool,
+        packages: &[String],
+        folders: &[String],
+        is_theirs: bool,
+    ) -> String {
         match self.locale {
             Locale::ZhCn => {
+                let folder = folders.join(" 和 ");
                 let what = if packages.is_empty() { String::new() } else { format!("把 {} ", packages.join("、")) };
                 let refused = if is_theirs { "" } else { "，但你的账号不能写入那里" };
-                format!("{manager} 会{what}装到 {folder}{refused}")
+                match is_new {
+                    true => format!("{manager} 会{what}装到 {folder}{refused}"),
+                    false => format!("{manager} 会改动 {folder}{refused}"),
+                }
             }
             Locale::EnUs => {
+                let folder = folders.join(" and ");
                 let what = if packages.is_empty() { String::new() } else { format!(" {}", packages.join(", ")) };
                 let refused = if is_theirs { "" } else { ", where your account may not write" };
-                format!("{manager} will install{what} in {folder}{refused}")
+                match is_new {
+                    true => format!("{manager} will install{what} in {folder}{refused}"),
+                    false => format!("{manager} will change {folder}{refused}"),
+                }
             }
         }
     }

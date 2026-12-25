@@ -7,10 +7,14 @@
 //!
 //! Modules: [`fingerprint`] (canonical fingerprint and risk), [`rules`] (capability rules and the
 //! policy evaluator), [`partitions`] (for whom and where a saved rule counts), [`protected`] (the one
-//! list of protected locations), [`directory_fence`] (directory-write approval), [`egress_cua`] (egress
+//! list of protected locations), [`directory_fence`] (directory-write approval), [`free_writes`] and
+//! [`write_locations`] (what is written without a question), [`installs`] (what the word of the user for an
+//! installation opens, and which one runs outside of the fence), [`egress_cua`] (egress
 //! passes and computer-use grants),
-//! [`egress_documents`] (the remembered sites and the pass log), [`tool_policy`] (the document of
-//! the user's tool settings), [`unfence`] (when one tool call may leave the fence) and
+//! [`egress_documents`] (the remembered sites and the pass log), [`egress_notice`] (what the engine is told of a
+//! connection that waits or was refused), `public_suffix` (which hosts are one site), [`tool_policy`] (the document of
+//! the user's tool settings), [`tool_inventory`] (every tool with the rule it goes by), [`unfence`] (when
+//! one tool call may leave the fence), [`network_activity`] (when its connections need no question) and
 //! [`approval_reply`] (the engine reply port and which answers a card may offer).
 #![forbid(unsafe_code)]
 
@@ -18,15 +22,22 @@ pub mod approval_reply;
 pub mod directory_fence;
 pub mod egress_cua;
 pub mod egress_documents;
+pub mod egress_notice;
 pub mod fingerprint;
 pub mod free_writes;
+pub mod installs;
+pub mod network_activity;
 pub mod partitions;
 pub mod protected;
+mod public_suffix;
 pub mod rules;
+pub mod tool_inventory;
 pub mod tool_policy;
 pub mod unfence;
+pub mod write_locations;
 
 pub use approval_reply::{ApprovalReplyPort, can_remember};
+pub use public_suffix::is_public_name;
 
 use std::collections::{BTreeMap, BTreeSet};
 

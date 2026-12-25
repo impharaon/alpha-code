@@ -31,7 +31,7 @@ use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY, CLEAR_DATA_KEY};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
@@ -252,6 +252,8 @@ pub struct PlatformState {
     pub summary: Value,
     /// The page of the ledger.
     pub ledger: Value,
+    /// What the clock of the platform shows, unless it is [`NOW`].
+    pub clock: Option<i64>,
     /// The status the account service refuses a question with, or the platform that for its models, by the line of
     /// it; 0 ends the connection of the account service.
     pub account_errors: BTreeMap<String, u16>,
@@ -452,14 +454,18 @@ pub fn subject_of(token: &str) -> String {
     token.rsplit_once("sig:").map(|(_, named)| named.split(':').next().unwrap().to_owned()).unwrap_or_default()
 }
 
-/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
+/// How long an access token is good for, in milliseconds.
+pub const TOKEN_LIFE: i64 = 86_400_000;
+
+/// An access token as the platform issues it at [`NOW`], unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
-    access_token_until(subject, purpose, serial, NOW / 1000 + 86_400)
+    access_token_of(subject, purpose, serial, NOW, (NOW + TOKEN_LIFE) / 1000)
 }
 
-fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> String {
+/// The same issued at `at`, and good until the second `end`.
+fn access_token_of(subject: &str, purpose: &str, serial: usize, at: i64, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": end,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": at / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -470,10 +476,10 @@ fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> 
 impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
-        let serial = self.issued;
-        let end = self.tokens_end.unwrap_or(NOW / 1000 + 86_400);
+        let (serial, at) = (self.issued, self.clock.unwrap_or(NOW));
+        let end = self.tokens_end.unwrap_or((at + TOKEN_LIFE) / 1000);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token_until(subject, scope.wire(), serial, end)))
+            (scope.wire().to_owned(), Value::String(access_token_of(subject, scope.wire(), serial, at, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({
@@ -482,6 +488,16 @@ impl PlatformState {
             "refresh_token": format!("refresh.sig:{subject}:{serial}"),
             "email": format!("{subject}@example.test"),
         })
+    }
+
+    /// Whether the job a path begins with is of somebody else than `subject`, to whom the platform says that there
+    /// is none (`packages/gateway/src/bounded-agent.ts` of alpha-platform).
+    fn is_anothers(&self, path: &str, subject: &str) -> bool {
+        let job = path.split('/').next().unwrap();
+        let schedule = self.schedules.fired.iter().find(|(_, fired, _)| fired == job).map(|(of, ..)| json!(of));
+        let kept = self.schedules.kept.iter().find(|kept| schedule.as_ref() == Some(&kept["id"]));
+        kept.is_some_and(|kept| !Schedules::is_of(kept, subject))
+            || (job.starts_with("job_acct_") && !job.starts_with(&format!("job_{subject}_")))
     }
 
     pub fn models(&self) -> Value {
@@ -682,6 +698,9 @@ impl Platform {
             line if line.starts_with("GET /v1/cloud/schedules/") => state.schedules.runs(path, &subject),
             _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked, &subject),
             "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query, &subject)),
+            _ if path.strip_prefix("/v1/cloud/jobs/").is_some_and(|job| state.is_anothers(job, &subject)) => {
+                Reply::Json(404, json!({ "error": "job not found" }))
+            }
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
             }
@@ -823,6 +842,9 @@ pub struct Chat {
     pub inbox: Vec<Value>,
     pub messages: Vec<Value>,
     pub running: bool,
+    /// When its last turn began, and when the last one ended that came to an end.
+    pub busy: Option<u64>,
+    pub idle: Option<u64>,
     /// Its name, once somebody gave it one, its project and when something last happened there.
     pub title: Option<String>,
     pub project: Option<String>,
@@ -850,6 +872,8 @@ pub struct EngineState {
     pub starts: Vec<EngineStart>,
     /// The connections of the engines that run; dropping them closes them.
     pub open: BTreeMap<EngineInstanceId, EngineConnections>,
+    /// The document of the user's endpoints as each of them read it.
+    pub read: BTreeMap<EngineInstanceId, Option<Vec<u8>>>,
     /// Every request in order, without its query.
     pub served: Vec<String>,
     /// `(session, message, text)` of every prompt that was posted, repeats included.
@@ -926,6 +950,8 @@ pub struct EngineState {
     pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
+    /// How often it did not.
+    pub failed_starts: usize,
     /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
     pub hung: bool,
     /// How often it gave one.
@@ -993,7 +1019,7 @@ impl EngineState {
             "id": item["id"], "type": "user", "time": { "created": NOW }, "text": payload["text"],
             "metadata": payload["metadata"], "files": payload["files"],
         }));
-        chat.running = true;
+        (chat.running, chat.busy) = (true, Some(NOW as u64 + self.minted as u64));
         chat.changed.clear();
         self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
@@ -1044,7 +1070,7 @@ impl EngineState {
             json!({ "id": self.mint("msg_idle"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
         let chat = self.chats.get_mut(session).unwrap();
         chat.messages.push(idle);
-        chat.running = false;
+        (chat.running, chat.idle) = (false, Some(NOW as u64 + self.minted as u64));
         self.asking.retain(|asked| asked["sessionID"] != session);
         self.publish(&format!("session.execution.{outcome}"), &json!({ "sessionID": session }), session);
     }
@@ -1233,7 +1259,14 @@ impl Engine {
         let chat = state.chats.get_mut(id).unwrap();
         match (method, rest) {
             ("GET", []) => {
-                let mut info = json!({ "id": id, "location": chat.location });
+                // As `packages/schema/src/session.ts` has it: a turn an engine was gone before the end of has none.
+                let mut time = json!({ "created": NOW, "updated": NOW });
+                for (moment, at) in [("busy", chat.busy), ("idle", chat.idle)] {
+                    if let Some(at) = at {
+                        time[moment] = json!(at);
+                    }
+                }
+                let mut info = json!({ "id": id, "location": chat.location, "time": time });
                 for (name, value) in [("model", &chat.model), ("agent", &chat.agent)] {
                     if !value.is_null() {
                         info[name] = value.clone();
@@ -1447,11 +1480,20 @@ impl Engine {
 
     /// The assistant of `session` says `text`.
     pub fn say(&self, session: &str, text: &str) -> String {
+        self.write(session, text, true)
+    }
+
+    /// The assistant of `session` has said `text` so far. The engine stores a text as it is done with it.
+    pub fn begin_to_say(&self, session: &str, text: &str) -> String {
+        self.write(session, text, false)
+    }
+
+    fn write(&self, session: &str, text: &str, is_whole: bool) -> String {
         let mut state = self.state();
         let message = state.mint("msg_answer");
         let said = json!({
             "id": message, "type": "assistant", "time": { "created": NOW },
-            "content": [{ "type": "text", "text": text }],
+            "content": [{ "type": "text", "text": if is_whole { text } else { "" } }],
         });
         state.chats.get_mut(session).unwrap().messages.push(said);
         let of = |more: Value| {
@@ -1461,7 +1503,9 @@ impl Engine {
         };
         state.publish("session.step.started", &of(json!({})), session);
         state.publish("session.text.delta", &of(json!({ "delta": text })), session);
-        state.publish("session.text.ended", &of(json!({ "text": text })), session);
+        if is_whole {
+            state.publish("session.text.ended", &of(json!({ "text": text })), session);
+        }
         message
     }
 
@@ -1518,14 +1562,12 @@ impl Engine {
     pub fn crash(&self) {
         let (instance, generation) = {
             let mut state = self.state();
-            state.asking.clear();
-            state.chats.values_mut().for_each(|chat| chat.running = false);
             let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
             let ended = (EngineInstanceId(at as u64 + 1), start.generation);
             state.hung = false;
             ended
         };
-        self.disconnect_engine(instance);
+        self.deactivate_engine(instance, 0);
         let watcher = self.watcher.lock().unwrap().clone();
         watcher.unwrap().engine_lost(generation);
     }
@@ -1564,6 +1606,12 @@ impl EngineActivatorPort for Engine {
         ServerOwner::Managed
     }
 
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        let state = self.state();
+        let read = state.read.get(&instance).filter(|_| aspect == Aspect::Files);
+        read.is_some_and(|read| *read != std::fs::read(&self.endpoints).ok())
+    }
+
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
         let key = ServerConnectionKey {
             endpoint: ServerEndpoint::new(self.url.clone()).unwrap(),
@@ -1571,8 +1619,12 @@ impl EngineActivatorPort for Engine {
             generation: start.generation,
         };
         let identity = ConnectionIdentity { key, account_epoch: start.account_epoch, purpose: start.purpose };
-        if self.state().broken {
-            return Err(StartFailure::clean("engine-exited"));
+        {
+            let mut state = self.state();
+            if state.broken {
+                state.failed_starts += 1;
+                return Err(StartFailure::clean("engine-exited"));
+            }
         }
         let refused = |_| StartFailure::clean("engine-connection-refused");
         let egress = self.egress.lock().unwrap().clone();
@@ -1581,7 +1633,7 @@ impl EngineActivatorPort for Engine {
         let connections = EngineConnections::new();
         let handle = connections.open(ConnectionSpec::new(identity, None)).map_err(refused)?;
         handle.handshake().map_err(|_| StartFailure::clean("engine-not-answering"))?;
-        let own = self.own_models();
+        let (own, read) = (self.own_models(), std::fs::read(&self.endpoints).ok());
         {
             let mut state = self.state();
             state.models = state.platform.iter().cloned().chain(own).collect();
@@ -1596,6 +1648,7 @@ impl EngineActivatorPort for Engine {
         state.ways.extend(out);
         let instance = EngineInstanceId(state.starts.len() as u64);
         state.open.insert(instance, connections);
+        state.read.insert(instance, read);
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
@@ -1608,7 +1661,15 @@ impl EngineActivatorPort for Engine {
         })
     }
 
+    /// However it ends, what it ran and asked ends with it.
     fn deactivate_engine(&self, instance: EngineInstanceId, _: u32) -> StopReport {
+        {
+            let mut state = self.state();
+            if state.open.contains_key(&instance) {
+                state.asking.clear();
+                state.chats.values_mut().for_each(|chat| chat.running = false);
+            }
+        }
         self.disconnect_engine(instance);
         StopReport::Released
     }

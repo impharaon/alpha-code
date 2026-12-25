@@ -77,8 +77,8 @@ impl Part for PageScaffold {
         let head = wrapping_row().key(format!("{}:head", self.key)).role("none").gap(12.0).min_h(36.0);
         let head = head.child(title).children(actions);
         let head = if self.is_sticky {
-            // It reaches over the page's own room above it, so that it is as far from the edge when it stays.
-            let head = head.mt(-24.0).pt(24.0).pb(12.0).mb(8.0).fill(draw.palette().subtle_background.color());
+            // It reaches over the room the frame leaves above a page, so that it is as far from the edge when it stays.
+            let head = head.mt(-32.0).pt(24.0).pb(12.0).mb(8.0).fill(draw.palette().subtle_background.color());
             head.sticky_top(0.0)
         } else {
             head.mb(24.0)

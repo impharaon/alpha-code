@@ -14,7 +14,7 @@ use codepuppy_contracts::entities::CloudJobId;
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
 use codepuppy_platform::system::sounds::SoundPort;
-use codepuppy_session::timeline::PartContent;
+use codepuppy_session::timeline::{ExecutionStatus, PartContent};
 use feature_settings::AlertKind;
 
 use super::*;
@@ -110,8 +110,7 @@ impl HostCore {
         self.submit(Job::on(LaneName::Host, tell)).is_ok()
     }
 
-    /// Whether the user looks at a window that has what `target` is about. Of what no window had, as of a chat that
-    /// works for another one, any window may.
+    /// Whether the user looks at a window that has what `target` is about. Of what no window had any window may.
     fn is_seen(&self, target: &NotificationTarget) -> bool {
         let has_it = match target {
             NotificationTarget::Chat { session, .. } => self.windows_with(session),
@@ -140,20 +139,26 @@ impl HostCore {
         }
     }
 
-    /// The turn of the chat `session` ended by itself. A chat that works for another one, or for an automation,
-    /// is none of those the user knows: whoever it works for has something to tell.
+    /// The turn of the chat `session` ended by itself, or was cut off. A chat that works for another one, or for an
+    /// automation, is none of those the user knows: whoever it works for has something to tell.
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
         let chats = self.conversation.snapshot();
         let Some(folder) = chats.own_chat_folder(session).cloned() else { return };
-        let last = chats.timeline(session).and_then(|timeline| timeline.messages().last());
+        // Its subagents go on, and wake it with what they found: the answer is not there yet.
+        let goes_on = chats.helpers_at_work(session).next().is_some();
+        let timeline = chats.timeline(session);
+        let is_cut_off = timeline.is_some_and(|timeline| *timeline.status() == ExecutionStatus::CutOff);
+        let last = timeline.and_then(|timeline| timeline.messages().last()).filter(|_| !is_cut_off);
         let failure = last.and_then(|message| {
             message.parts.iter().find_map(|part| match &part.content {
                 PartContent::TurnError(error) => Some(error.message.clone()),
                 _ => None,
             })
         });
+        let failure = is_cut_off.then(|| self.said(Message::ConversationCutOff)).or(failure);
         let (kind, title) = match failure {
             Some(_) => (AlertKind::Errors, Message::AlertFailed),
+            None if goes_on => return,
             None => (AlertKind::Agent, Message::AlertAnswered),
         };
         let notice = Notice {
@@ -184,14 +189,17 @@ impl HostCore {
         self.system.alerts.approvals.retain(|request| !server.is_settled(request));
         for card in waiting.into_iter().filter(|card| !answered.contains(&card.request)) {
             self.system.alerts.approvals.insert(card.request.clone());
-            let folder = self.conversation.snapshot().chat_folder(&card.session).cloned();
+            // What a subagent waits for is answered in the chat it works for.
+            let chats = self.conversation.snapshot();
+            let chat = chats.chat_of(&card.session).clone();
+            let folder = chats.chat_folder(&chat).cloned();
             let notice = Notice {
                 id: card.request.as_str().to_owned(),
                 title: self.said(Message::AlertWaits),
                 body: self.said(asks_to(&card.facts.action)),
-                group: Some(card.session.as_str().to_owned()),
+                group: Some(chat.as_str().to_owned()),
                 sound: false,
-                target: NotificationTarget::Chat { session: card.session, folder },
+                target: NotificationTarget::Chat { session: chat, folder },
             };
             self.tell_user(Alert { kind: AlertKind::Permissions, notice, is_always_shown: false });
         }
@@ -200,8 +208,8 @@ impl HostCore {
     /// Tells of the jobs of the cloud that ended since the last look. One the user stopped is none of them, and
     /// neither is one that had ended when the application started and whose files are still to come.
     pub(in crate::application) fn tell_of_jobs(&mut self) {
-        let Some(jobs) = self.cloud.host().read() else { return };
-        let ended = jobs.activity(self.account.epoch()).into_iter().filter_map(|run| {
+        let (Some(jobs), Some(account)) = (self.cloud.host().read(), self.cloud_account()) else { return };
+        let ended = jobs.activity(&account).into_iter().filter_map(|run| {
             let succeeded = match run.phase {
                 RunPhase::Job(JobPhase::Completed) => true,
                 RunPhase::Job(JobPhase::Failed) => false,
@@ -210,11 +218,11 @@ impl HostCore {
             // What a tool waits for itself is told of with the answer it is for.
             (run.tool == FirstPartyCloudTool::Dispatch).then_some((run.job?, run.kind, succeeded))
         });
-        let ended: Vec<_> = ended.collect();
-        let named = ended.iter().map(|(job, ..)| job.clone()).collect();
-        let told = std::mem::replace(&mut self.system.alerts.jobs, named);
-        let is_news = |job: &CloudJobId| !told.contains(job) && !jobs.ended_earlier(job);
-        for (job, kind, succeeded) in ended.into_iter().filter(|(job, ..)| is_news(job)) {
+        // Once each, also when its account left and is back.
+        let told = &mut self.system.alerts.jobs;
+        let mut is_news = |job: &CloudJobId| !jobs.ended_earlier(job) && told.insert(job.clone());
+        let ended: Vec<_> = ended.filter(|(job, ..)| is_news(job)).collect();
+        for (job, kind, succeeded) in ended {
             let notice = Notice {
                 id: job.as_str().to_owned(),
                 title: self.said(if succeeded { Message::AlertJobDone } else { Message::AlertJobFailed }),

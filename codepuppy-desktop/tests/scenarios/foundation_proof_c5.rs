@@ -63,7 +63,7 @@ use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
@@ -405,8 +405,12 @@ impl EngineActivatorPort for Observed {
         self.activator.answer_with(answers);
     }
 
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        self.activator.refresh_models(instance)
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        self.activator.is_behind(instance, aspect)
+    }
+
+    fn refresh_models(&self, instance: EngineInstanceId) {
+        self.activator.refresh_models(instance);
     }
 }
 
@@ -966,7 +970,8 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     desk.turn();
     assert_eq!(text_of(&desk.windows[second].1, &format!("{COMPOSER}:text")).as_deref(), Some(UNTOUCHED));
     assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Starting], "nothing waited for it");
-    assert_eq!(desk.host.draft(one), TYPED, "a draft leaves its window when the engine has it");
+    assert_eq!(desk.host.draft(one), "", "a message leaves the composer at the press");
+    assert_eq!(on_its_way(&desk.host, one), [TYPED]);
     assert_eq!(desk.frame_waits(), (0, 0));
 
     let idle = |desk: &Desk| desk.idle(first);
@@ -1211,7 +1216,7 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
 
     // The credential is renewed: the engine that runs sends the new one.
     let generation = account.snapshot().credential_generation;
-    let renewal = account.begin_or_join_renewal(epoch, fixtures::MODEL_INVOKE, generation).unwrap();
+    let renewal = account.begin_or_join_renewal(epoch, generation).unwrap();
     let RenewalAction::Initiate { ticket_id, .. } = renewal else { panic!("{renewal:?}") };
     let renewed = RenewalOutcome::Renewed { credentials: fixtures::issued("renewed"), discovery: None };
     account.settle_renewal(ticket_id, epoch, renewed).unwrap();
@@ -1783,13 +1788,15 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
     let settings = desk.open(Surface::Settings);
     let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Tools);
     desk.host.settings_action(desk.id(settings), page).unwrap();
-    let listed = |desk: &Desk| match desk.host.page(desk.id(settings)).unwrap().find(feature_settings::SAVED_RULES) {
-        Some(codepuppy_ui::Node::ActionList { entries, .. }) => entries.clone(),
-        _ => Vec::new(),
+    let rule = codepuppy_ui::list_item_key(feature_settings::allowed::ALLOWED_CONTENT, 0);
+    let listed = |desk: &Desk| {
+        let page = desk.host.page(desk.id(settings)).unwrap();
+        page.component::<codepuppy_ui::components::Text>(&rule).map(|rule| rule.words.clone())
     };
-    desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
-    desk.press(settings, &codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, 0, "revoke"));
-    desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
+    let allowed = codepuppy_ui::ChoiceLabel::from("echo c5-renamed".to_owned());
+    desk.until("the rule", |desk| listed(desk).as_ref() == Some(&allowed));
+    desk.press(settings, &codepuppy_ui::list_item_key(feature_settings::allowed::ALLOWED, 0));
+    desk.until("the end of the rule", |desk| listed(desk).is_none() && desk.host.pending_background_jobs() == 0);
 
     calls(&mut desk, "third", "reply-third");
     desk.until("the card of the call that is not allowed any more", |desk| {

@@ -5,9 +5,9 @@ use std::time::Instant;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_permissions::tool_policy::ToolPolicyState;
-use codepuppy_session::timeline::{EventSeq, HistoryExecution, SessionTimeline};
-use codepuppy_session::tool_display::TrustedToolBindings;
-use codepuppy_session::{ExecutionStatus, ListedProject};
+use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistoryPart, PartPayload, SessionTimeline};
+use codepuppy_session::tool_display::{ToolCallStatus, TrustedToolBindings};
+use codepuppy_session::{ExecutionStatus, Helper, ListedProject};
 use codepuppy_workspace::{GitChangeKind, ToolWrite, WriteKind};
 use serde_json::{Value, json};
 
@@ -30,7 +30,7 @@ fn identity(url: &str, owner: ServerOwner, generation: u64) -> ConnectionIdentit
     }
 }
 
-fn external(server: &LoopbackServer, generation: u64) -> ConnectionSpec {
+pub(super) fn external(server: &LoopbackServer, generation: u64) -> ConnectionSpec {
     ConnectionSpec::new(identity(&server.url(), ServerOwner::External, generation), None)
 }
 
@@ -213,6 +213,39 @@ fn a_history_snapshot_holds_every_message_once_with_what_is_queued_and_running()
     assert_eq!(handle.fetch_history_snapshot(&session("ses_gone")), Err(EngineReadError::SessionNotFound));
 }
 
+/// What was sent out while the stream was broken is found by what runs, and what one asked by its own name.
+#[test]
+fn a_session_is_read_with_everybody_it_works_for() {
+    let server = LoopbackServer::start(|request| {
+        let info = |parent: Option<&str>| {
+            let id = request.target.rsplit('/').next().unwrap();
+            Reply::Json(200, json!({ "data": { "id": id, "parentID": parent, "title": format!("task of {id}") } }))
+        };
+        match request.target.as_str() {
+            "/api/session/active" => Reply::Json(200, json!({ "data": { "ses_1": {}, "ses_b": {}, "ses_ended": {} } })),
+            "/api/session/ses_1" => info(None),
+            "/api/session/ses_a" => info(Some("ses_1")),
+            "/api/session/ses_b" => info(Some("ses_a")),
+            _ => error(404, "SessionNotFoundError"),
+        }
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let helper = |of: &str, works_for: &str| Helper {
+        session: session(of),
+        works_for: session(works_for),
+        title: Some(format!("task of {of}")),
+    };
+    let line = |of: &str, line: Vec<Helper>, runs| SessionLine { session: session(of), line, runs };
+    let (a, b) = (helper("ses_a", "ses_1"), helper("ses_b", "ses_a"));
+    let asked = BTreeSet::from([session("ses_a"), session("ses_gone")]);
+    let lines = handle.session_lines(&asked).unwrap();
+    assert_eq!(
+        lines,
+        [line("ses_1", vec![], true), line("ses_a", vec![a.clone()], false), line("ses_b", vec![b, a], true),]
+    );
+}
+
 /// EP-08: the messages are those the engine writes (`packages/schema/src/session-message.ts`): a user
 /// message names no agent, a switch and an answer do.
 #[test]
@@ -295,6 +328,109 @@ fn a_history_says_which_agent_the_last_prompt_of_the_user_went_to() {
         });
         let on_pro = expected.map(|(id, _)| (id, String::from("pro"), Some(String::from("high"))));
         assert_eq!(model, on_pro, "{name}");
+    }
+}
+
+/// HC-05: an engine that was gone before a turn was done left no end of it. The next one tells that by when the last
+/// turn began and when the last one ended (`time` of `Session.Info`, `packages/schema/src/session.ts`), and knows of
+/// no turn that runs. Nobody works on the calls of that turn any more, and nobody knows what became of them.
+#[test]
+fn a_turn_without_an_end_that_nobody_runs_was_cut_off() {
+    type Moments = (Option<u64>, Option<u64>);
+    // What the first and the second look at the session say, and whether each finds it at work.
+    let cases: [(&str, [Moments; 2], [bool; 2], bool); 8] = [
+        ("cut off", [(Some(5), Some(3)); 2], [false; 2], true),
+        ("its first turn", [(Some(5), None); 2], [false; 2], true),
+        ("it came to its end", [(Some(5), Some(7)); 2], [false; 2], false),
+        ("it ended as it was read", [(Some(5), Some(3)), (Some(5), Some(7))], [false; 2], false),
+        ("the next one began meanwhile", [(Some(9), Some(7)); 2], [false, true], false),
+        ("the next one came and went", [(Some(5), Some(3)), (Some(9), Some(8))], [false; 2], false),
+        ("no turn was ever noted", [(None, None); 2], [false; 2], false),
+        ("it runs", [(Some(5), Some(3)); 2], [true; 2], false),
+    ];
+    for (name, moments, active, is_cut_off) in cases {
+        let looks = [const { AtomicUsize::new(0) }; 2];
+        let server = LoopbackServer::start(move |request| {
+            let look = |at: usize| looks[at].fetch_add(1, Ordering::SeqCst).min(1);
+            match request.target.split('?').next().unwrap_or_default() {
+                "/api/session/active" if active[look(0)] => Reply::Json(200, json!({ "data": { "ses_1": {} } })),
+                "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+                "/api/session/ses_1/inbox" => Reply::Json(200, json!({ "data": [] })),
+                "/api/session/ses_1/message" => {
+                    let state = json!({ "status": "running", "input": { "command": "sleep 45" } });
+                    let call = json!({ "type": "tool", "id": "call_1", "name": "shell", "state": state });
+                    let answer =
+                        json!({ "id": "msg_2", "type": "assistant", "time": { "created": 1 }, "content": [call] });
+                    let asked = json!({ "id": "msg_1", "type": "user", "text": "wait" });
+                    Reply::Json(200, json!({ "data": [answer, asked], "cursor": {} }))
+                }
+                "/api/session/ses_1" => {
+                    let mut time = json!({ "created": 1, "updated": 9 });
+                    let (busy, idle) = moments[look(1)];
+                    for (moment, at) in [("busy", busy), ("idle", idle)] {
+                        if let Some(at) = at {
+                            time[moment] = json!(at);
+                        }
+                    }
+                    Reply::Json(200, json!({ "data": { "id": "ses_1", "time": time } }))
+                }
+                _ => error(404, "SessionNotFoundError"),
+            }
+        });
+        let connections = EngineConnections::new();
+        let handle = connections.open(external(&server, 1)).unwrap();
+        let snapshot = handle.fetch_history_snapshot(&session("ses_1")).unwrap();
+        assert_eq!(snapshot.execution == HistoryExecution::CutOff, is_cut_off, "{name}: {:?}", snapshot.execution);
+        let calls =
+            snapshot.messages.iter().flat_map(|message| &message.parts).filter_map(|part| match &part.payload {
+                PartPayload::ToolCall(call) => Some(call.status),
+                _ => None,
+            });
+        // Of a call at work the live stream says whose tool it is.
+        let over = is_cut_off.then_some(ToolCallStatus::Unknown);
+        assert_eq!(calls.collect::<Vec<_>>(), Vec::from_iter(over), "{name}");
+    }
+}
+
+/// The next engine gives a call up that has no end, in words of its own (`settleStaleToolCalls`,
+/// `packages/core/src/session/runner/llm.ts`). That one had begun, so nobody knows what became of it. One that never
+/// began did nothing, and one the user stopped or that failed says so itself.
+#[test]
+fn a_call_that_was_given_up_is_unknown_once_it_had_begun() {
+    let (error, given_up) = (ToolCallStatus::Error, "Tool execution interrupted: shell");
+    for (name, kind, said, ran, status) in [
+        ("given up", "aborted", given_up, true, ToolCallStatus::Unknown),
+        ("never begun", "aborted", given_up, false, error),
+        ("stopped by the user", "aborted", "Tool execution interrupted", true, error),
+        ("failed with these words", "tool.execution", given_up, true, error),
+    ] {
+        let mut time = json!({ "created": 1, "completed": 9 });
+        if ran {
+            time["ran"] = json!(2);
+        }
+        let state = json!({ "status": "error", "input": { "command": "make deploy" },
+            "error": { "type": kind, "message": said } });
+        let call = json!({ "type": "tool", "id": "call_1", "name": "shell", "time": time, "state": state });
+        let answer =
+            json!({ "id": "msg_2", "type": "assistant", "time": { "created": 1, "completed": 9 }, "content": [call] });
+        let server = LoopbackServer::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or_default();
+            let data = match path {
+                "/api/session/ses_1/message" => json!([answer]),
+                "/api/session/ses_1/inbox" => json!([]),
+                _ => json!({}),
+            };
+            Reply::Json(200, json!({ "data": data, "cursor": {} }))
+        });
+        let connections = EngineConnections::new();
+        let handle = connections.open(external(&server, 1)).unwrap();
+        let snapshot = handle.fetch_history_snapshot(&session("ses_1")).unwrap();
+        let parts: Vec<_> = snapshot.messages.iter().flat_map(|message| &message.parts).collect();
+        let [HistoryPart { payload: PartPayload::ToolCall(call), .. }] = parts.as_slice() else { panic!("{parts:?}") };
+        // The words of the engine say that it was interrupted, which is not what is known.
+        let words = (status != ToolCallStatus::Unknown).then_some(said);
+        assert_eq!((call.status, call.facts.error.as_deref()), (status, words), "{name}");
+        assert_eq!(call.summary, "make deploy", "{name}: what it was about");
     }
 }
 

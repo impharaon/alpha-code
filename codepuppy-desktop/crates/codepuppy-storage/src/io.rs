@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
@@ -55,6 +55,18 @@ pub fn read_raw(path: &Path) -> Result<RawReadOutcome, StorageFailure> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|error| classify(&error))?;
     Ok(RawReadOutcome::Bytes(bytes))
+}
+
+/// What changes about a file whenever it is written: when that was and how long it is, or that it is not there. It is
+/// looked at without being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileMark(Option<(SystemTime, u64)>);
+
+impl FileMark {
+    pub fn of(path: &Path) -> Self {
+        let file = fs::metadata(path).ok();
+        Self(file.and_then(|file| Some((file.modified().ok()?, file.len()))))
+    }
 }
 
 /// When `path` was written last; `None` for one that is not there or does not say.

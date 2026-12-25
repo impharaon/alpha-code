@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
-use codepuppy_ui::components::{AnswerFoot, menu_item_key, overlay_layer, popup_key, queued_menu_key};
+use codepuppy_ui::components::{
+    AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
+};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
     DesktopTheme, NativeSlots, RenderContext, ThemeChoice, WindowParts, approval_part_key, render_node_in,
@@ -95,6 +97,11 @@ fn running(part: &str, name: &str, about: &str) -> TimelineRowView {
     row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Running)))
 }
 
+/// A call of a tool of ours the user is asked about.
+fn unallowed(part: &str, name: &str, about: &str) -> TimelineRowView {
+    row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Waiting)))
+}
+
 fn artifact() -> PreviewResourceRef {
     PreviewResourceRef::RunArtifact {
         job_id: CloudJobId::new("job_1").unwrap(),
@@ -149,15 +156,17 @@ fn waiting_for_approval() -> ViewProps {
         from: AskerView::Own(Message::StepRanHere),
     };
     let mut rows = answered();
-    rows.extend([asked("msg_2", "把旧的构建删掉"), running("call", "bash", "rm -rf build/")]);
+    rows.extend([asked("msg_2", "把旧的构建删掉"), unallowed("call", "bash", "rm -rf build/")]);
     ViewProps {
         execution: ExecutionView::Running,
+        waits_for: Some(WaitsFor::Decision),
         queued: vec![
             queued("in_1", "顺便列出待办", PromptDelivery::Queue),
             queued("in_2", "已插入的一条", PromptDelivery::Steer),
         ],
         approval: Some(InlineApprovalView {
             title: text("运行 rm -rf build/"),
+            source: None,
             scope_detail: String::new(),
             risk: RiskClassification::High,
             allow_always: true,
@@ -294,6 +303,8 @@ fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
         waiting_for_approval(),
         ViewProps { execution: ExecutionView::Stopping, ..waiting_for_approval() },
         ViewProps { execution: ExecutionView::Disconnected { pending_reconcile: true }, ..typed("hi") },
+        ViewProps { execution: ExecutionView::Disconnected { pending_reconcile: false }, ..typed("hi") },
+        ViewProps { execution: ExecutionView::CutOff, ..cut_off() },
         ViewProps { submission: SubmissionState::Reconciling, ..typed("hi") },
         ViewProps { submission: SubmissionState::Refused, ..typed("hi") },
         ViewProps { submission: SubmissionState::Held, ..typed("hi") },
@@ -374,19 +385,51 @@ fn a_chat_without_a_message_says_so_or_that_it_is_read_or_could_not_be() {
     assert!(find(&runtime(&known), READ_AGAIN).is_none());
 }
 
+/// A turn that was cut off, and an engine that does not come back, are said with what to do next.
+#[test]
+fn a_chat_without_its_engine_says_how_it_goes_on() {
+    let state = |execution| ViewProps { execution, ..typed("hi") };
+    let page = state(ExecutionView::CutOff);
+    let mut rt = runtime(&page);
+    assert!(element(&rt, CUT_OFF).role == "status" && shows(&rt, "这一轮已中断，发条消息就能接着做"));
+    assert_eq!(does(&mut rt, &page, SEND), Some(FeatureAction::Send));
+    assert!(find(&rt, STOP).is_none() && find(&rt, READ_AGAIN).is_none());
+    let next =
+        SendingView { message: message("msg_2"), text: text("接着做"), attachments: Vec::new(), waits: false };
+    let sent = ViewProps { sending: vec![next], submission: SubmissionState::Sending, ..page };
+    assert!(find(&runtime(&sent), CUT_OFF).is_none(), "the next one is not cut off");
+
+    // While another one is still tried there is nothing to press.
+    let rt = runtime(&state(ExecutionView::Disconnected { pending_reconcile: true }));
+    assert!(find(&rt, "conversation/syncing").is_some() && find(&rt, READ_AGAIN).is_none());
+    let given_up = state(ExecutionView::Disconnected { pending_reconcile: false });
+    let unread = ViewProps { history: HistoryView::Unread, ..chat(Vec::new()) };
+    for page in [&given_up, &ViewProps { execution: given_up.execution, ..unread }] {
+        let mut rt = runtime(page);
+        assert!(element(&rt, OUT_OF_REACH).role == "alert" && shows(&rt, "本地引擎没能恢复，对话都还在，可以再试一次"));
+        assert!(find(&rt, "conversation/syncing").is_none());
+        let is_button = |info: &ElementInfo| info.key.as_deref() == Some(READ_AGAIN);
+        assert_eq!(rt.elements().into_iter().filter(is_button).count(), 1, "the way back stands there once");
+        let again = press(&mut rt, READ_AGAIN).unwrap();
+        assert_eq!(page_action(page, again), Some(PageAction::ReadAgain));
+    }
+}
+
 #[test]
 fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
     let attachments = vec![AttachmentChipView { name: text("报价.csv"), status: ChipStatus::Plain }];
-    let sending =
-        SendingView {
-            message: message("msg_new"), text: text("改成从配置读取"), attachments: attachments.clone()
-        };
+    let sending = SendingView {
+        message: message("msg_new"),
+        text: text("改成从配置读取"),
+        attachments: attachments.clone(),
+        waits: false,
+    };
     let draft = ViewProps {
         draft: text("改成从配置读取"),
         attachments,
         submission: SubmissionState::Sending,
         newest: Some(text("msg_new")),
-        sending: Some(sending),
+        sending: vec![sending],
         ..ViewProps::new(None)
     };
     let rt = runtime(&draft);
@@ -402,13 +445,8 @@ fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
         |rt: &Runtime<Window>| rt.elements().iter().filter(|info| info.label.as_deref() == Some("报价.csv")).count();
     assert_eq!(files(&rt), 2, "in the chat and in the composer");
     // What it calls asks the user before the chat has anything of it.
-    let approval = InlineApprovalView {
-        title: text("运行 rm -rf build/"),
-        scope_detail: String::new(),
-        risk: RiskClassification::Mid,
-        allow_always: true,
-    };
-    let asks = ViewProps { approval: Some(approval), execution: ExecutionView::Running, ..draft.clone() };
+    let waits_for = Some(WaitsFor::Decision);
+    let asks = ViewProps { waits_for, execution: ExecutionView::Running, ..draft.clone() };
     let line = label(&runtime(&asks), "conversation/turn-msg_new:steps");
     assert!(line.starts_with("等待你的决定"), "{line}");
 
@@ -523,6 +561,36 @@ fn a_turn_says_how_long_it_and_its_steps_took() {
     assert!(behind.iter().all(|behind| words.iter().any(|words| words == behind)), "{words:?}");
 }
 
+/// A turn whose engine ended while three calls ran, after one that was done.
+fn cut_off() -> ViewProps {
+    let call = |part: &str, name: &str, about: &str| {
+        let gone = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Unknown);
+        row(part, TimelineItemView::ToolCard(gone))
+    };
+    let rows = vec![
+        asked("msg_1", "构建一下"),
+        used("read_1", "read", "/work/a.md"),
+        call("read_2", "read", "/work/b.md"),
+        call("read_3", "read", "/work/c.md"),
+        call("make", "bash", "make"),
+    ];
+    ViewProps { execution: ExecutionView::CutOff, ..chat(rows) }
+}
+
+/// Nobody says of a call that went with its engine that it failed, nor that it is done.
+#[test]
+fn a_call_nobody_knows_the_end_of_says_so() {
+    let mut rt = runtime(&cut_off());
+    let steps = "conversation/turn-msg_1:steps";
+    assert_eq!(label(&rt, steps), "已处理 4 步", "none of them failed for all that is known");
+    press(&mut rt, steps);
+    let line = |rt: &Runtime<Window>, line: &str| label(rt, &format!("conversation/item-{line}"));
+    let lines = ["read_1", "read_2:group", "make"].map(|part| line(&rt, part));
+    assert_eq!(lines, ["读取 a.md", "读取 2 个文件 结果未知", "运行 make 结果未知"].map(text));
+    press(&mut rt, "conversation/item-read_2:group");
+    assert_eq!(line(&rt, "read_3"), "读取 c.md 结果未知");
+}
+
 #[test]
 fn what_goes_on_says_since_when_and_only_while_its_turn_does() {
     let clock = |rt: &Runtime<Window>, key: &str| find(rt, &format!("{key}:clock")).and_then(|info| info.text);
@@ -531,24 +599,28 @@ fn what_goes_on_says_since_when_and_only_while_its_turn_does() {
     assert!(clock(&runtime(&props), steps).unwrap().starts_with("1:0"), "before the first step");
     let mut rows = props.timeline.clone();
     let runs = card("bash", ToolSourceView::Builtin, Some("bun test"), ToolStatusView::Running);
-    rows.push(row("call", TimelineItemView::ToolCard(ToolCardView { time: since(45_500), ..runs })));
+    rows.push(row("call", TimelineItemView::ToolCard(ToolCardView { time: since(45_500), ..runs.clone() })));
     let props = ViewProps { total_rows: rows.len(), timeline: rows, ..props };
     let rt = runtime(&props);
     assert!(clock(&rt, steps).unwrap().starts_with("第 1 步 · 1:0"), "{:?}", clock(&rt, steps));
     assert!(clock(&rt, call).unwrap().starts_with("已等 0:4"), "{:?}", clock(&rt, call));
-    // The user is waited for, not the call.
-    let asks = InlineApprovalView {
-        title: text("运行 bun test"),
-        scope_detail: String::new(),
-        risk: RiskClassification::Mid,
-        allow_always: true,
-    };
-    let rt = runtime(&ViewProps { approval: Some(asks), ..props.clone() });
+    // The user is waited for, not the call. One beside it goes on.
+    let mut rows = props.timeline.clone();
+    if let Some(TimelineItemView::ToolCard(call)) = rows.last_mut().map(|row| &mut row.item) {
+        call.status = ToolStatusView::Waiting;
+    }
+    rows.push(row("other", TimelineItemView::ToolCard(ToolCardView { time: since(45_500), ..runs })));
+    let (total_rows, waits_for) = (rows.len(), Some(WaitsFor::Decision));
+    let rt = runtime(&ViewProps { total_rows, timeline: rows, waits_for, ..props.clone() });
     assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
+    assert!(clock(&rt, "conversation/item-other").unwrap().starts_with("已等 0:4"));
     // A call that never said that it ended does not run for ever.
-    let mut rt = runtime(&ViewProps { execution: ExecutionView::Idle, ..props });
-    press(&mut rt, steps);
-    assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
+    let given_up = ExecutionView::Disconnected { pending_reconcile: false };
+    for execution in [ExecutionView::Idle, ExecutionView::CutOff, given_up] {
+        let mut rt = runtime(&ViewProps { execution, ..props.clone() });
+        press(&mut rt, steps);
+        assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None), "{execution:?}");
+    }
 }
 
 #[test]
@@ -592,6 +664,77 @@ fn the_whole_answer_of_a_turn_is_copied() {
     assert_eq!(copied(vec![asked("msg_1", "建个文件夹")]), None, "nothing was made");
 }
 
+/// What is sent while the engine starts or a turn runs stands in the chat with its text and says that it waits. The
+/// turn that runs goes on.
+#[test]
+fn a_message_that_waits_stands_in_the_chat_and_says_so() {
+    let waiting = |number: usize| SendingView {
+        message: message(&format!("msg_{number}")),
+        text: format!("第 {number} 条"),
+        attachments: Vec::new(),
+        waits: true,
+    };
+    let bubble = |page: &ViewProps, number: usize| {
+        let key = item_key(&PartId::new(format!("msg_{number}:text:0")).unwrap());
+        let bubble = view(page).component::<codepuppy_ui::components::QuestionBubble>(&key).unwrap().clone();
+        (bubble.text, bubble.meta)
+    };
+    let mark = || Some(Message::ConversationWaitsToGo.into());
+    let starts =
+        ViewProps { sending: vec![waiting(7), waiting(8)], submission: SubmissionState::Held, ..chat(Vec::new()) };
+    assert_eq!([7, 8].map(|number| bubble(&starts, number)), [(text("第 7 条"), mark()), (text("第 8 条"), mark())]);
+    let rt = runtime(&starts);
+    assert!(shows(&rt, "等待发送") && find(&rt, "conversation/turn-msg_7:steps").is_none());
+
+    let runs = ViewProps { execution: ExecutionView::Running, ..chat(vec![asked("msg_1", "看看")]) };
+    let both = ViewProps { sending: vec![waiting(7)], ..runs.clone() };
+    let steps = "conversation/turn-msg_1:steps";
+    assert_eq!(label(&runtime(&both), steps), label(&runtime(&runs), steps));
+    assert_eq!(bubble(&both, 7), (text("第 7 条"), mark()));
+}
+
+/// The comments that went with a message stand in it, each with its place, its line and all of what was written. A
+/// message that is nothing but comments is one like any other.
+#[test]
+fn the_comments_that_went_with_a_message_stand_in_it() {
+    let comment = |path: &str, line, note: &str| SentComment {
+        path: text(path),
+        line,
+        text: text("let timeout = 3;"),
+        note: text(note),
+        is_outdated: line == 9,
+    };
+    let commented = |id: &str, words: &str, comments: &[SentComment]| {
+        let item = TimelineItemView::Commented { text: text(words), comments: comments.to_vec() };
+        TimelineRowView { item, ..asked(id, "") }
+    };
+    let both = [comment("src/net/a.rs", 42, "太短了\n从配置里读"), comment("b.rs", 9, "为什么？")];
+    let alone = [comment("b.rs", 3, "改名")];
+    let props = chat(vec![
+        commented("msg_1", "看一下", &both),
+        with_file("msg_1", "日志.txt", ChipStatus::Plain),
+        said("answer", "好"),
+        commented("msg_2", "", &alone),
+    ]);
+    let page = view(&props);
+    page.validate().unwrap();
+    for (id, words, comments, label) in
+        [("msg_1", "看一下", &both[..], "2 条审查评论"), ("msg_2", "", &alone[..], "1 条审查评论")]
+    {
+        let key = item_key(&PartId::new(format!("{id}:text:0")).unwrap());
+        let question = page.component::<QuestionBubble>(&key).unwrap();
+        assert_eq!((&*question.text, question.comments.clone()), (words, Some(text(label).into())));
+        for (at, comment) in comments.iter().enumerate() {
+            let card = page.component::<CommentCard>(&format!("{key}:comment-{at}")).unwrap();
+            assert_eq!(&card.comment, comment);
+        }
+        let (_, _, edit) = question.edit.as_ref().unwrap();
+        assert_eq!(intent_action(&props, *edit), Some(FeatureAction::EditMessage(message(id))));
+    }
+    let rt = runtime(&props);
+    assert!(label(&rt, "conversation/item-msg_1:file-0").contains("日志.txt"), "the files are there as before");
+}
+
 #[test]
 fn every_question_but_the_first_of_a_chat_begins_under_a_line() {
     let begins = |number: usize| format!("conversation/turn-msg_{number}:begins");
@@ -602,10 +745,11 @@ fn every_question_but_the_first_of_a_chat_begins_under_a_line() {
     // What is before the turns on the page counts too.
     let part = ViewProps { first_row: 2, timeline: whole.timeline[2..].to_vec(), ..whole.clone() };
     assert!(find(&runtime(&part), &begins(1)).is_some());
-    let sending = SendingView { message: message("msg_3"), text: text("再来"), attachments: Vec::new() };
-    let next = ViewProps { sending: Some(sending.clone()), ..whole };
+    let sending =
+        SendingView { message: message("msg_3"), text: text("再来"), attachments: Vec::new(), waits: false };
+    let next = ViewProps { sending: vec![sending.clone()], ..whole };
     assert_eq!(label(&runtime(&next), &begins(3)), "新一轮");
-    let first = ViewProps { sending: Some(sending), ..chat(Vec::new()) };
+    let first = ViewProps { sending: vec![sending], ..chat(Vec::new()) };
     assert!(find(&runtime(&first), &begins(3)).is_none());
 }
 
@@ -677,6 +821,18 @@ fn a_running_turn_says_what_it_does_now() {
 }
 
 #[test]
+fn a_running_turn_that_is_held_up_says_why_until_it_is_stopped() {
+    let rows = vec![asked("msg_1", "查一查"), used("a", "read", "/a/b.md")];
+    let why = Some(Message::AccountUnreachable);
+    let held = ViewProps { execution: ExecutionView::Running, held_up_by: why, ..chat(rows) };
+    let says = |props: &ViewProps| label(&runtime(props), "conversation/turn-msg_1:steps");
+    assert_eq!(says(&held), "账户服务暂时连不上，请检查网络后重试");
+    assert_eq!(says(&ViewProps { held_up_by: None, ..held.clone() }), "正在思考 第 1 步");
+    assert_eq!(says(&ViewProps { execution: ExecutionView::Stopping, ..held.clone() }), "正在思考 第 1 步");
+    assert_eq!(says(&ViewProps { execution: ExecutionView::Idle, ..held }), "已处理 1 步");
+}
+
+#[test]
 fn a_turn_that_waits_for_the_user_says_for_what_and_only_the_last_one_does() {
     let props = waiting_for_approval();
     let rt = runtime(&props);
@@ -686,7 +842,17 @@ fn a_turn_that_waits_for_the_user_says_for_what_and_only_the_last_one_does() {
     assert_eq!(label(&rt, "conversation/item-call"), "运行 rm -rf build/ 等你批准", "the call it is about says so");
     assert_eq!(label(&rt, "conversation/turn-msg_1:steps"), "已处理 4 步 1 步没成功");
 
-    let asks = ViewProps { approval: None, approval_subject: None, elicitation: Some(question()), ..props };
+    // The card may be put aside, and one that is there may be about something else than the turn.
+    let aside = ViewProps { approval: None, approval_subject: None, ..props.clone() };
+    assert_eq!(label(&runtime(&aside), "conversation/turn-msg_2:steps"), format!("等待你的决定 {hint}"));
+    let mut rows = answered();
+    rows.extend([asked("msg_2", "把旧的构建删掉"), running("call", "bash", "rm -rf build/")]);
+    let other = ViewProps { waits_for: None, timeline: rows, ..props.clone() };
+    assert_eq!(label(&runtime(&other), "conversation/turn-msg_2:steps"), "正在运行命令 第 1 步");
+    assert_eq!(label(&runtime(&other), "conversation/item-call"), "运行 rm -rf build/ 运行中");
+
+    let waits_for = Some(WaitsFor::Answer);
+    let asks = ViewProps { waits_for, elicitation: Some(question()), ..aside };
     let hint = catalog.text(Message::ConversationWaitsAnswerHint);
     assert_eq!(label(&runtime(&asks), "conversation/turn-msg_2:steps"), format!("等你回答 {hint}"));
 }
@@ -899,6 +1065,7 @@ fn an_approval_says_what_is_to_be_done_and_who_asks() {
     let about = |subject: Option<ApprovalSubjectView>| {
         let approval = InlineApprovalView {
             title: text("安装 excel 1.2.0"),
+            source: None,
             scope_detail: text("会添加两个工具"),
             risk: RiskClassification::Mid,
             allow_always: false,
@@ -1452,6 +1619,7 @@ fn question() -> ElicitationView {
     fields[0].help = Some(text("周报给谁看？"));
     ElicitationView {
         title: text("Questions"),
+        source: None,
         is_question: true,
         fields,
         is_supported: true,
@@ -1607,4 +1775,62 @@ fn a_form_is_filled_in_and_says_what_it_lacks_once_it_is_sent() {
     let rt = runtime(&settling);
     assert!([elicitation_input(2), ELICITATION_CANCEL].iter().all(|key| element(&rt, key).disabled));
     assert!(shows(&runtime(&late), "提问已超时") && shows(&runtime(&late), "部署到哪里？"));
+}
+
+// ── subagents ───────────────────────────────────────────────────────────────────────────────
+
+/// The turn is over and two subagents go on. The page says so and a stop ends them, once; each can be opened, and
+/// what one of them asks says whose it is.
+#[test]
+fn subagents_at_work_are_named_opened_and_stopped() {
+    let session = |id: &str| SessionId::new(id).unwrap();
+    let helper =
+        |id: &str, title: &str, is_stopping| HelperView { session: session(id), title: text(title), is_stopping };
+    let mut asked = waiting_for_approval();
+    asked.approval.as_mut().unwrap().source = Some(text("子会话 · 核对数字"));
+    let props = ViewProps {
+        execution: ExecutionView::Idle,
+        queued: Vec::new(),
+        draft: String::new(),
+        elicitation: Some(ElicitationView { source: Some(text("子会话 · 排班")), ..question() }),
+        helpers: vec![helper("ses_a", "核对数字", false), helper("ses_b", "", true)],
+        ..asked
+    };
+    assert_eq!(view(&props).validate(), Ok(()));
+    let mut rt = runtime(&props);
+    let line = |rt: &Runtime<Window>, id| label(rt, &fold_key(&helper_key(&session(id))));
+    assert_eq!((line(&rt, "ses_a").as_str(), line(&rt, "ses_b").trim()), ("子会话 核对数字", "子会话"));
+    assert_eq!(label(&rt, &approval_part_key(APPROVAL, "source")), "子会话 · 核对数字");
+    assert_eq!(label(&rt, ELICITATION_SOURCE), "子会话 · 排班");
+    // Also a connector's form, and a question nobody answered in time.
+    let connector = runtime(&asked_with(form(), |asked| asked.source = Some(text("子会话 · 部署"))));
+    assert_eq!(label(&connector, ELICITATION_SOURCE), "子会话 · 部署");
+    let late = |asked: &mut ElicitationView| {
+        (asked.source, asked.status) = (Some(text("子会话 · 排班")), ElicitationStatus::TimedOut);
+    };
+    assert!(shows(&runtime(&asked_with(question(), late)), "子会话 · 排班"));
+
+    assert_eq!(press(&mut rt, &fold_key(&helper_key(&session("ses_b")))), None);
+    let opens = format!("{}:open", helper_key(&session("ses_b")));
+    assert_eq!(does(&mut rt, &props, &opens), Some(FeatureAction::OpenChat(session("ses_b"))));
+
+    assert_eq!((label(&rt, STOP).as_str(), does(&mut rt, &props, STOP)), ("停止生成", Some(FeatureAction::Stop)));
+    // What is written meanwhile can be sent as before: the turn is over.
+    let typed = ViewProps { draft: text("顺便看看库存"), ..props.clone() };
+    let mut sends = runtime(&typed);
+    assert!(find(&sends, STOP).is_none());
+    assert_eq!(does(&mut sends, &typed, SEND), Some(FeatureAction::Send));
+    assert_eq!(intent_action(&typed, HALT), Some(FeatureAction::Stop), "its shortcut still ends them");
+
+    let stopped = ViewProps { helpers: vec![helper("ses_b", "", true)], ..props };
+    assert_eq!((find(&runtime(&stopped), STOP).is_none(), intent_action(&stopped, HALT)), (true, None));
+    let alone = ViewProps { helpers: Vec::new(), ..stopped };
+    assert!(find(&runtime(&alone), TO_PARENT).is_none());
+
+    // In the chat of a subagent there is a way back.
+    let parent = Some(ParentView { session: session("ses_1"), title: text("月度核对") });
+    let of_a_helper = ViewProps { parent, ..alone };
+    let mut rt = runtime(&of_a_helper);
+    assert!(shows(&rt, "月度核对"));
+    assert_eq!(does(&mut rt, &of_a_helper, TO_PARENT), Some(FeatureAction::OpenChat(session("ses_1"))));
 }

@@ -68,13 +68,12 @@ pub fn search_path(home: &Path) -> Option<String> {
 /// Whether the files of a shell have no say about `name`: where this application and the engine keep what is
 /// theirs was settled before they were read, and so was what this application does.
 fn is_settled(name: &str) -> bool {
-    const SETTLED: [&str; 9] = [
+    const SETTLED: [&str; 8] = [
         "HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
         "XDG_STATE_HOME",
-        "BUN_INSTALL",
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_DIR",
         "OPENCODE_DB",
@@ -255,12 +254,14 @@ mod tests {
             LoginShell::at(program.into(), &self.0, given.collect()).unwrap()
         }
 
-        /// A shell that is the program `text` of `sh`. It is asked as `$1`.
+        /// A shell that is the program `text` of `sh`. It is asked as `$1`. The system looks at a program that was just
+        /// written before it runs for the first time, and beside a build that can take longer than a shell the user has
+        /// had all along may.
         fn made(&self, text: &str) -> LoginShell {
             let program = self.0.join("shell");
             write(&program, format!("#!/bin/sh\n{text}\n")).unwrap();
             set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
-            self.shell(program.to_str().unwrap(), &[])
+            LoginShell { limit: Duration::from_secs(60), ..self.shell(program.to_str().unwrap(), &[]) }
         }
     }
 
@@ -290,10 +291,12 @@ mod tests {
             let path = told(&exports, "PATH").unwrap();
             let first = format!("{}/brew/bin:", home.0.display());
             assert!(path.starts_with(&first) && path.contains("/usr/bin"), "{program}: {path}");
-            for (name, value) in [("GOPATH", "/go"), ("LANG", "de_DE.UTF-8"), ("LINES_OF", "one\ntwo=2")] {
+            for (name, value) in
+                [("GOPATH", "/go"), ("BUN_INSTALL", "/bun"), ("LANG", "de_DE.UTF-8"), ("LINES_OF", "one\ntwo=2")]
+            {
                 assert_eq!(told(&exports, name).as_deref(), Some(value), "{program}: {name}");
             }
-            for name in ["HOME", "BUN_INSTALL", "XDG_DATA_HOME", "CODEPUPPY_CDP", "TERM", "HTTPS_PROXY", "SHELL"] {
+            for name in ["HOME", "XDG_DATA_HOME", "CODEPUPPY_CDP", "TERM", "HTTPS_PROXY", "SHELL"] {
                 assert_eq!(told(&exports, name), None, "{program}: {name}");
             }
             assert!(!format!("{exports:?} {shell:?}").contains("de_DE"));
@@ -357,10 +360,10 @@ mod tests {
     #[test]
     fn what_a_shell_leaves_running_is_not_waited_for() {
         let home = Home::new();
-        let stays = "/usr/bin/perl -e 'use POSIX; exit if fork; setsid; sleep 8' &\nwait\nA=1 /usr/bin/env -0";
+        let stays = "/usr/bin/perl -e 'use POSIX; exit if fork; setsid; sleep 90' &\nwait\nA=1 /usr/bin/env -0";
         let since = Instant::now();
         assert_eq!(told(&home.made(stays).ask(|| true).unwrap(), "A").as_deref(), Some("1"));
-        assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
+        assert!(since.elapsed() < Duration::from_secs(60), "{:?}", since.elapsed());
     }
 
     #[test]

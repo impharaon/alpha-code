@@ -111,6 +111,10 @@ impl HttpUrl {
         self.https
     }
 
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     /// `localhost`, `127.0.0.1` or `[::1]`, the hosts the endpoint registry treats as loopback.
     pub fn is_loopback(&self) -> bool {
         matches!(self.host.as_str(), "localhost" | "127.0.0.1" | "[::1]")

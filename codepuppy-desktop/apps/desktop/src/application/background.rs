@@ -81,11 +81,11 @@ impl HostCore {
         // What an account change handed to the lanes above.
         self.finish_jobs();
         self.show_answered();
-        self.unsent_is_due();
+        self.kept_is_due();
         // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
         let awaited = || LaneName::ALL.into_iter().filter(awaited);
         while self.finish_waiting_sends()
-            || self.store_unsent()
+            || self.store_kept()
             || awaited().any(|lane| self.kernel.lane(lane).pending() > 0)
         {
             for lane in awaited() {
@@ -146,11 +146,14 @@ impl DesktopHost {
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
         core.windows.values_mut().for_each(WindowState::frame_begins);
-        // What nobody asks for just now waits while a clear removes what is stored: it may write there.
-        if !core.data_clear.is_running() {
+        // What nobody asks for just now waits while a clear removes what is stored: it may write there. At the end of
+        // the application none of it begins either.
+        if core.may_begin().is_ok() {
             core.restore_after_frame();
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
+            core.follow_tool_rules();
+            core.follow_sites();
             core.wipe_ended_epochs();
             core.follow_lists();
             core.follow_renewal();
@@ -166,9 +169,14 @@ impl DesktopHost {
             changed |= core.absorb_jobs(ended);
         }
         core.begin_look_ups();
+        let may_begin = core.may_begin().is_ok();
+        if may_begin {
+            core.read_recent_folders();
+            core.begin_in_a_folder();
+        }
         core.poll_workspaces();
-        changed |= !core.data_clear.is_running() && core.sweep_connectors();
-        if !core.data_clear.is_running() {
+        changed |= may_begin && core.sweep_connectors();
+        if may_begin {
             core.follow_plugin_code();
         }
         changed |= core.show_answered();
@@ -183,7 +191,7 @@ impl DesktopHost {
         changed |= core.follow_runtimes();
         core.follow_palette();
         core.follow_preview_views();
-        core.store_unsent();
+        core.store_kept();
         changed
     }
 
@@ -237,26 +245,8 @@ impl DesktopHost {
     /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
-        let core = self.core.borrow();
-        let kept = [
-            &core.kernel.lanes.host,
-            &core.kernel.lanes.decision,
-            &core.kernel.lanes.automation,
-            &core.kernel.lanes.account,
-        ];
-        let engine = [&core.kernel.lanes.prompt, &core.kernel.lanes.control, &core.kernel.lanes.engine];
-        let outside = [
-            &core.kernel.lanes.cloud,
-            &core.kernel.lanes.files,
-            &core.kernel.lanes.folder,
-            &core.kernel.lanes.terminal,
-            &core.kernel.lanes.connector_sign_in,
-            &core.kernel.lanes.extension_io,
-            &core.kernel.lanes.models,
-            &core.kernel.lanes.update,
-        ];
-        let several = core.kernel.lanes.command.iter().chain(&core.kernel.lanes.request);
-        let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(several).map(SerialLane::pending).sum();
+        let mut core = self.core.borrow_mut();
+        let queued: usize = LaneName::ALL.into_iter().map(|lane| core.kernel.lane(lane).pending()).sum();
         let starting = core.conversation.waiting() + usize::from(core.start.is_warming_up());
         queued + core.kernel.look_ups.waiting() + starting + core.server.waiting()
     }

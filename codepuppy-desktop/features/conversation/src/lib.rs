@@ -9,6 +9,7 @@
 mod comments;
 mod composer;
 mod elicitation;
+mod helpers;
 mod models;
 mod record;
 mod steps;
@@ -23,7 +24,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, PromptDelivery};
+use codepuppy_contracts::session::{CommentId, PromptDelivery, SentComment};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
     OfferLook, Text, markdown_block, markdown_link,
@@ -33,10 +34,11 @@ use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Locale, Message,
 
 pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
-    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
-    ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView, elicitation_field,
-    elicitation_input, elicitation_options, elicitation_page,
+    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SOURCE, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT,
+    ElicitationControl, ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView,
+    elicitation_field, elicitation_input, elicitation_options, elicitation_page,
 };
+pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
 pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
     ProviderView,
@@ -91,6 +93,10 @@ pub const RECONCILING: &str = "conversation/reconciling";
 pub const REJECTED: &str = "conversation/rejected";
 /// The button that ends the running answer, or takes a message back that still waits.
 pub const STOP: &str = "conversation/stop";
+/// Says that the last turn was cut off.
+pub const CUT_OFF: &str = "conversation/cut-off";
+/// Says that the engine did not come back, with [`READ_AGAIN`] beside it.
+pub const OUT_OF_REACH: &str = "conversation/out-of-reach";
 /// Says that the chat goes on from before one of its messages.
 pub const REVERTED: &str = "conversation/reverted";
 /// How much of the chat the next message discards.
@@ -174,10 +180,12 @@ pub enum SubmissionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionView {
     Idle,
+    /// The last turn was not done when its engine was gone. Nothing goes on with it by itself.
+    CutOff,
     Running,
     /// A stop was requested and the turn has not ended yet.
     Stopping,
-    /// The event stream is down; `pending_reconcile` while its history is being read again.
+    /// The event stream is down; `pending_reconcile` while its history is read again without a press.
     Disconnected {
         pending_reconcile: bool,
     },
@@ -197,13 +205,25 @@ pub enum ToolSourceView {
     Unknown,
 }
 
+/// What a chat waits for the user for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    /// Something is to be allowed or not.
+    Decision,
+    Answer,
+}
+
 /// Where a tool call stands, as the session projection reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatusView {
     /// Not finished yet (waiting to start or running).
     Running,
+    /// The user is asked whether it may run.
+    Waiting,
     Done,
     Error,
+    /// The engine ended while it ran, and it may have done its work all the same.
+    Unknown,
 }
 
 /// When something was.
@@ -279,6 +299,11 @@ pub struct TimelineRowView {
 pub enum TimelineItemView {
     UserText {
         text: String,
+    },
+    /// What the user wrote, which may be nothing, and the comments on lines of the changes that went along.
+    Commented {
+        text: String,
+        comments: Vec<SentComment>,
     },
     AssistantText {
         text: String,
@@ -364,13 +389,15 @@ pub struct QueuedPromptView {
     pub delivery: PromptDelivery,
 }
 
-/// The message that is on its way to the engine. The page shows it as the last question at once.
+/// A message that is on its way to the engine. The page shows it as a question of the chat at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendingView {
     /// The id it will have in the chat.
     pub message: MessageId,
     pub text: String,
     pub attachments: Vec<AttachmentChipView>,
+    /// Something comes before it.
+    pub waits: bool,
 }
 
 /// The chat was taken back to one of its messages.
@@ -386,6 +413,8 @@ pub struct CheckpointView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineApprovalView {
     pub title: String,
+    /// Which subagent asks; `None` for the chat itself.
+    pub source: Option<String>,
     pub scope_detail: String,
     pub risk: RiskClassification,
     pub allow_always: bool,
@@ -550,7 +579,12 @@ pub struct ViewProps {
     /// The last thing the user said. Another one takes the page to its end.
     pub newest: Option<String>,
     pub execution: ExecutionView,
-    pub sending: Option<SendingView>,
+    /// What the chat waits for the user for, whether or not the page shows the card of it.
+    pub waits_for: Option<WaitsFor>,
+    /// What keeps the answer that runs from going on.
+    pub held_up_by: Option<Message>,
+    /// In the order they were sent.
+    pub sending: Vec<SendingView>,
     pub queued: Vec<QueuedPromptView>,
     /// Where the chat goes on from when that is not its end.
     pub checkpoint: Option<CheckpointView>,
@@ -595,6 +629,10 @@ pub struct ViewProps {
     pub chat_query: String,
     /// The question that waits for the user, or waited too long.
     pub elicitation: Option<ElicitationView>,
+    /// The subagents at work for this chat, also after the turn that sent them out.
+    pub helpers: Vec<HelperView>,
+    /// Whom this chat works for, when it is a subagent's.
+    pub parent: Option<ParentView>,
     /// What the user configured has no effect.
     pub is_unconfigured: bool,
 }
@@ -614,7 +652,9 @@ impl ViewProps {
             turns: BTreeMap::new(),
             newest: None,
             execution: ExecutionView::Idle,
-            sending: None,
+            waits_for: None,
+            held_up_by: None,
+            sending: Vec::new(),
             queued: Vec::new(),
             checkpoint: None,
             moving: false,
@@ -641,6 +681,8 @@ impl ViewProps {
             chats_loading: false,
             chat_query: String::new(),
             elicitation: None,
+            helpers: Vec::new(),
+            parent: None,
             is_unconfigured: false,
         }
     }
@@ -651,9 +693,9 @@ impl ViewProps {
         (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
-    /// Whether there is a running answer to end, or a message that waits to take back.
+    /// Whether there is a running answer or a subagent to end, or a message that waits to take back.
     fn can_stop(&self) -> bool {
-        self.running() || self.waits()
+        self.running() || self.waits() || self.helpers.iter().any(|helper| !helper.is_stopping)
     }
 
     /// Whether a message waits to be sent.
@@ -667,7 +709,7 @@ impl ViewProps {
 
     /// Whether the page only greets: there is no chat yet.
     fn is_first(&self) -> bool {
-        self.session.is_none() && self.total_rows == 0 && self.sending.is_none()
+        self.session.is_none() && self.total_rows == 0 && self.sending.is_empty()
     }
 
     /// The rows of the chat the page has.
@@ -866,12 +908,12 @@ fn approval_card(
             AskerView::ThirdParty => (Message::StepFromThirdParty.into(), IconName::Plug),
             AskerView::Unknown => (Message::ApprovalAskerUnknown.into(), IconName::Info),
         };
-        ApprovalProvenance::new(part("from"), words).mark(mark)
+        ApprovalProvenance::new(part("from"), words).mark(mark).into()
     });
     let card = card
         .risk(approval.risk)
         .children(about)
-        .provenance(from.into_iter().map(Node::from).collect())
+        .provenance(helpers::source(part("source"), approval.source.as_ref()).into_iter().chain(from).collect())
         .deny(Command::ApprovalDeny)
         .allow_once(Command::ApprovalAllowOnce)
         .first();
@@ -892,16 +934,19 @@ fn checkpoint_line(checkpoint: &CheckpointView, is_moving: bool) -> DockLine {
 fn notice(props: &ViewProps) -> Option<ChatNotice> {
     let name = props.title.clone().map_or(ChoiceLabel::from(Message::ConversationUntitled), ChoiceLabel::from);
     Some(match props.history {
-        _ if !props.timeline.is_empty() || props.sending.is_some() => return None,
+        _ if !props.timeline.is_empty() || !props.sending.is_empty() => return None,
         // What was said is about to arrive.
         HistoryView::Known if props.newest.is_some() && props.checkpoint.is_none() => return None,
         HistoryView::Known => ChatNotice::new("conversation/begins", name).hint(Message::ConversationEmptyHint),
         HistoryView::Reading => ChatNotice::new("conversation/reading", Message::ConversationReading).busy(),
-        HistoryView::Unread => ChatNotice::new("conversation/unread", Message::ConversationUnread).retry(
-            READ_AGAIN,
-            Message::ShellRetry,
-            READ_AGAIN_COMMAND,
-        ),
+        HistoryView::Unread => {
+            let unread = ChatNotice::new("conversation/unread", Message::ConversationUnread);
+            match props.execution {
+                // The composer says why, and has the button.
+                ExecutionView::Disconnected { pending_reconcile: false } => unread,
+                _ => unread.retry(READ_AGAIN, Message::ShellRetry, READ_AGAIN_COMMAND),
+            }
+        }
     })
 }
 
@@ -917,7 +962,8 @@ pub fn view(props: &ViewProps) -> Node {
     let approval = props.approval.as_ref();
     let approval = approval.map(|asked| approval_card(asked, props.approval_subject.as_ref(), &catalog).into());
     let checkpoint = props.checkpoint.as_ref().map(|checkpoint| checkpoint_line(checkpoint, props.moving).into());
-    let cards: Vec<Node> = [approval, question, checkpoint].into_iter().flatten().collect();
+    let asked = [approval, question, checkpoint].into_iter().flatten();
+    let cards: Vec<Node> = helpers::nodes(&props.helpers, props.parent.as_ref()).into_iter().chain(asked).collect();
     if props.is_first() {
         let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);
         return if props.is_unconfigured { page.notice(nodes![unconfigured()]).into() } else { page.into() };
@@ -941,6 +987,9 @@ pub fn view(props: &ViewProps) -> Node {
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     if let Some(action) = props.elicitation.as_ref().and_then(|asked| elicitation::intent_action(asked, intent)) {
+        return Some(action);
+    }
+    if let Some(action) = helpers::intent_action(&props.helpers, props.parent.as_ref(), intent) {
         return Some(action);
     }
     if let Some(action) = page_action(props, intent) {
@@ -1007,9 +1056,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             PermissionTier::ALL.get(index).copied().map(FeatureAction::SelectTier)
         }
         UiIntent::Choose { listbox: EDIT, index } => match props.pressed(index)? {
-            (TimelineRowView { message, item: TimelineItemView::UserText { .. }, .. }, _) if !props.moving => {
-                Some(FeatureAction::EditMessage(message.clone()))
-            }
+            (
+                TimelineRowView {
+                    message,
+                    item: TimelineItemView::UserText { .. } | TimelineItemView::Commented { .. },
+                    ..
+                },
+                _,
+            ) if !props.moving => Some(FeatureAction::EditMessage(message.clone())),
             _ => None,
         },
         UiIntent::Choose { listbox: STEPS, index } => match props.pressed(index)? {

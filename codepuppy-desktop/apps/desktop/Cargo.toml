@@ -158,6 +158,10 @@ name = "engine_on_demand"
 path = "../../tests/scenarios/engine_on_demand.rs"
 
 [[test]]
+name = "engine_lost"
+path = "../../tests/scenarios/engine_lost.rs"
+
+[[test]]
 name = "conversation_page"
 path = "../../tests/scenarios/conversation_page.rs"
 
@@ -168,6 +172,14 @@ path = "../../tests/scenarios/project_trust.rs"
 [[test]]
 name = "conversation_engine"
 path = "../../tests/scenarios/conversation_engine.rs"
+
+[[test]]
+name = "conversation_subagents"
+path = "../../tests/scenarios/conversation_subagents.rs"
+
+[[test]]
+name = "conversation_steps"
+path = "../../tests/scenarios/conversation_steps.rs"
 
 [[test]]
 name = "sending"
@@ -259,6 +271,10 @@ name = "candidate_packaging_and_backup"
 path = "../../tests/integration/candidate_packaging_and_backup.rs"
 
 [[test]]
+name = "tool_rules"
+path = "../../tests/scenarios/tool_rules.rs"
+
+[[test]]
 name = "engine_connectors"
 path = "../../tests/integration/engine_connectors.rs"
 
@@ -282,12 +298,28 @@ name = "candidate_core_journey"
 path = "../../tests/scenarios/candidate_core_journey.rs"
 
 [[test]]
+name = "candidate_permissions"
+path = "../../tests/scenarios/candidate_permissions.rs"
+
+[[test]]
 name = "real_installs"
 path = "../../tests/scenarios/real_installs.rs"
 
 [[test]]
 name = "candidate_runtime_benchmarks"
 path = "../../tests/scenarios/candidate_runtime_benchmarks.rs"
+
+[[test]]
+name = "packaged_permissions"
+path = "../../tests/scenarios/packaged_permissions.rs"
+
+[[test]]
+name = "packaged_connections"
+path = "../../tests/scenarios/packaged_connections.rs"
+
+[[test]]
+name = "packaged_recovery"
+path = "../../tests/scenarios/packaged_recovery.rs"
 
 [[test]]
 name = "packaged_services"

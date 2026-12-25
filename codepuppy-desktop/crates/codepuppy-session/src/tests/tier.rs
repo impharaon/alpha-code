@@ -152,6 +152,25 @@ fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
     assert_eq!(send(&mut sessions, &own, "three", &engine, &ids), None);
 }
 
+/// `restore` (AC-12 of the four tiers): what waits in a chat goes on in the tier it was sent in, not in the one that
+/// was picked since and never sent.
+#[test]
+fn the_tier_a_chat_was_sent_in_is_not_the_one_picked_for_the_next_prompt() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let chat = key(1, Some("ses_1"));
+    assert_eq!(sessions.snapshot().submitted_tier(&chat), None);
+    for (sent, picked) in [
+        (PermissionTier::FullUnsandboxed, PermissionTier::ReadOnly),
+        (PermissionTier::Ask, PermissionTier::FullUnsandboxed),
+    ] {
+        choose(&mut sessions, &chat, sent);
+        send(&mut sessions, &chat, "one", &engine, &ids);
+        choose(&mut sessions, &chat, picked);
+        let tiers = (sessions.snapshot().tier(&chat), sessions.snapshot().submitted_tier(&chat));
+        assert_eq!(tiers, (Some(picked), Some(sent)));
+    }
+}
+
 /// The first prompt may be learned to be admitted only after the second one was.
 #[test]
 fn an_admission_learned_late_does_not_bring_an_earlier_tier_back() {
@@ -182,9 +201,7 @@ fn a_prompt_on_its_way_keeps_the_tier_it_was_sent_with_and_the_choice_made_since
     assert_eq!(record.submission.agent.as_deref(), Some(READONLY_AGENT));
     let sent =
         sessions.settle_prompt_submission(&submission.message_id, send_prepared(&engine, &submission, None)).unwrap();
-    let SubmitOutcome::Admitted { session_id: Some(started), draft_cleared: true, .. } = sent else {
-        panic!("the choice is no edit of the text that was sent: {sent:?}")
-    };
+    let SubmitOutcome::Admitted { session_id: Some(started), .. } = sent else { panic!("{sent:?}") };
 
     // The new chat became a session: the choice goes along, and the next new chat starts automatic.
     let bound = DraftKey { session: Some(started.clone()), ..chat.clone() };

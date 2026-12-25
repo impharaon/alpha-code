@@ -2,64 +2,29 @@
 //! data root: the files they are configured with and where the package managers install unless they are told
 //! otherwise, where each of them is, and the variables that keep the caches of the package managers in this data root
 //! (BR-07, BR-09 and BR-10). Beside them the folders a card named for an installation, each open for that alone.
-//!
-//! What runs in a fence may write a place, and so put a link in its stead. A place therefore stays bound to where
-//! it was when it was first seen: one that leads elsewhere by now is closed (`planWritableLocations`).
+//! Which of them are open is said by `codepuppy_permissions::write_locations`, and `codepuppy_storage` keeps it.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
-use codepuppy_permissions::free_writes::{FreeWrite, OpenPlace, ToolHomes, configuration_files};
-use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
+use codepuppy_permissions::free_writes::{OpenPlace, ToolHomes};
+use codepuppy_permissions::installs::opened_by_approval;
+use codepuppy_permissions::protected::ProtectedRoots;
+use codepuppy_permissions::write_locations::{FoundPlace, FreePlaces};
 use codepuppy_platform::fence::real_path;
-use codepuppy_platform::package_managers::{cargo_caches, package_manager_variables, usual_places};
-use codepuppy_platform::{FoundPlace, PlacesSought, find_place, user_folders, user_variable};
-use codepuppy_storage::{read_raw, relative_path, write_durable};
-use serde::{Deserialize, Serialize};
+use codepuppy_platform::package_managers::{self, cargo_home, seek_places};
+pub(super) use codepuppy_platform::package_managers::{HOMEBREW, tool_homes};
+use codepuppy_platform::{PlacesSought, find_place};
+use codepuppy_storage::{WriteLocationsStore, relative_path};
 
 use super::PlatformWriteHardening;
 
-/// The prefixes of Homebrew.
-pub(super) const HOMEBREW: [&str; 2] = ["/opt/homebrew", "/usr/local"];
-/// The places a fence opens beside the folders of the user, by their real paths.
-#[derive(Debug, Default)]
-pub(super) struct FreePlaces {
-    /// Those nobody is asked about, and what has to be made on the way to one.
-    pub places: Vec<OpenPlace>,
-    /// The caches a tool keeps where it always did.
-    pub caches: Vec<CanonicalDirectory>,
-}
-
-/// Where each place was when it was first seen, and what had to be made for it when it was last.
-#[derive(Default, Serialize, Deserialize)]
-struct Bindings {
-    places: Vec<Binding>,
-    /// Where an installation the user agreed to went, by the real places its card stood for.
-    #[serde(default)]
-    installs: Vec<OpenPlace>,
-}
-
-/// Two may change them at once, and each binds what it is the first to see.
-static BINDING: Mutex<()> = Mutex::new(());
-
-/// What is bound in the data root of `layout`; `None` when it cannot be read.
-fn bindings(layout: &ResolvedDataLayout) -> Option<Bindings> {
-    match read_raw(layout.path(LayoutKey::WriteLocations)) {
-        Ok(RawReadOutcome::Bytes(bytes)) => Some(serde_json::from_slice(&bytes).unwrap_or_default()),
-        Ok(_) => Some(Bindings::default()),
-        Err(_) => None,
-    }
-}
-
-/// Keeps `bound` for the fences to come. Returns whether it is kept.
-fn bind(layout: &ResolvedDataLayout, bound: &Bindings) -> bool {
-    let path = layout.path(LayoutKey::WriteLocations);
-    serde_json::to_vec(bound)
-        .is_ok_and(|bytes| write_durable(path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening).is_ok())
+/// Where all of it is on record.
+pub(super) fn locations(layout: &ResolvedDataLayout) -> WriteLocationsStore {
+    WriteLocationsStore::new(layout, Arc::new(PlatformWriteHardening))
 }
 
 /// The places `installs` stands for as they are now, when an approval may open each of them around what is `listed`
@@ -67,53 +32,17 @@ fn bind(layout: &ResolvedDataLayout, bound: &Bindings) -> bool {
 pub(super) fn places_for(installs: &[OpenPlace], listed: &ProtectedRoots, home: &Path) -> Option<Vec<OpenPlace>> {
     let home = home.to_str()?;
     let real_home = real_path(home).unwrap_or_else(|| home.to_owned());
-    let mut open = Vec::new();
-    for place in installs {
-        let FoundPlace { real, missing, .. } =
-            find_place(place).filter(|at| listed.may_be_free(&at.real, &real_home))?;
-        open.extend(missing.into_iter().map(OpenPlace::File));
-        open.push(real);
-    }
-    Some(open)
+    opened_by_approval(installs.iter().map(find_place), listed, &real_home)
 }
 
-/// The places a card named for an installation the user agreed to.
-pub(super) fn agreed(layout: &ResolvedDataLayout) -> Vec<OpenPlace> {
-    bindings(layout).map(|bound| bound.installs).unwrap_or_default()
+/// The places that were ever open to an installation.
+pub(super) fn were_open(layout: &ResolvedDataLayout) -> Vec<OpenPlace> {
+    locations(layout).read().map(|known| known.were_open().to_vec()).unwrap_or_default()
 }
 
-/// Remembers `places`, which a card named and the user agreed to: an installation they allowed for good goes there
-/// again.
-pub(super) fn agree(layout: &ResolvedDataLayout, places: &[OpenPlace]) {
-    let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(mut bound) = bindings(layout) else { return };
-    let new: Vec<_> = places.iter().filter(|place| !bound.installs.contains(place)).cloned().collect();
-    if !new.is_empty() {
-        bound.installs.extend(new);
-        // One that is not kept is named on the next card again.
-        bind(layout, &bound);
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Binding {
-    listed: OpenPlace,
-    real: OpenPlace,
-    missing: Vec<String>,
-}
-
-/// Where the tools of the user whose home is `home` keep what is theirs.
-pub(super) fn tool_homes(home: &Path) -> Option<ToolHomes> {
-    let told = user_folders();
-    let or = |told: Option<PathBuf>, usual: &str| {
-        told.unwrap_or_else(|| home.join(usual)).into_os_string().into_string().ok()
-    };
-    Some(ToolHomes {
-        home: home.to_str()?.to_owned(),
-        config: or(told.config, ".config")?,
-        bun: or(told.bun.or_else(|| Some(told.cache?.join(".bun"))), ".bun")?,
-        prefixes: HOMEBREW.map(str::to_owned).to_vec(),
-    })
+/// Puts on record that `places` open for an installation. They may not where that is not kept.
+pub(super) fn open(layout: &ResolvedDataLayout, places: &[OpenPlace]) -> bool {
+    locations(layout).change(|known| known.open_for_an_installation(places)).is_ok_and(|(_, is_kept)| is_kept)
 }
 
 /// The places of the tools of one user, which are being looked for.
@@ -125,11 +54,7 @@ pub(super) struct ToolPlaces {
 impl ToolPlaces {
     /// Begins to look for them beside the caller.
     pub fn seek(homes: ToolHomes) -> Self {
-        let looked_at = cargo_caches(&homes.home).into_iter().chain(kept_by_cargo(&homes.home));
-        let own = configuration_files(&homes).into_iter().chain(usual_places(&homes));
-        let list = own.chain(looked_at.map(FreeWrite::Place)).collect();
-        let above = [homes.config.clone(), format!("{}/{COMMAND_FOLDER_IN_HOME}", homes.home)];
-        Self { sought: PlacesSought::begin(&homes.home, above, list), homes }
+        Self { sought: seek_places(&homes), homes }
     }
 
     /// Those that are open around what is `listed` as protected. Where a drive has not answered `limit` after
@@ -139,105 +64,40 @@ impl ToolPlaces {
     }
 
     fn open(&self, found: Option<Vec<FoundPlace>>, layout: &ResolvedDataLayout, listed: &ProtectedRoots) -> FreePlaces {
-        let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
-        // Otherwise nobody knows now where they were.
-        let Some(mut bound) = bindings(layout) else { return FreePlaces::default() };
-        let found = found.unwrap_or_else(|| {
-            let known = bound.places.iter().cloned();
-            known.map(|Binding { listed, real, missing }| FoundPlace { listed, real, missing }).collect()
-        });
-        let (home, caches, kept) = (&self.homes.home, cargo_caches(&self.homes.home), kept_by_cargo(&self.homes.home));
+        let ToolHomes { home, cargo, .. } = &self.homes;
         let real_home = real_path(home).unwrap_or_else(|| home.clone());
-        let in_cargo = found.iter().filter(|place| place.listed.path().starts_with(&format!("{home}/.cargo/")));
-        let in_cargo = in_cargo.filter(|place| !caches.contains(&place.listed)).map(|place| &place.real);
-        let of_cargo: Vec<PathBuf> = in_cargo.map(|real| PathBuf::from(real.path())).collect();
-        // The caches lie beside what must not be reached through one of them.
-        let leads_astray = |cache: &Path| of_cargo.iter().any(|own| own.starts_with(cache) || cache.starts_with(own));
-
-        let (mut seen, mut was_made, mut open) = (Vec::new(), false, FreePlaces::default());
-        for FoundPlace { listed: place, real, missing } in found {
-            let is_cache = caches.contains(&place);
-            let is_closed = kept.contains(&place) || is_cache && leads_astray(Path::new(real.path()));
-            if is_closed || !listed.may_be_free(&real, &real_home) {
-                continue;
-            }
-            match bound.places.iter_mut().find(|binding| binding.listed == place) {
-                Some(binding) if binding.real != real => continue,
-                Some(binding) => {
-                    was_made |= binding.missing != missing;
-                    binding.missing.clone_from(&missing);
-                }
-                None => seen.push(Binding { listed: place, real: real.clone(), missing: missing.clone() }),
-            }
-            open.places.extend(missing.into_iter().map(OpenPlace::File));
-            if is_cache {
-                open.caches.extend(CanonicalDirectory::new(real.path().to_owned()));
-            } else {
-                open.places.push(real);
-            }
-        }
-        if seen.is_empty() && !was_made {
-            return open;
-        }
-        let new: Vec<_> = seen.iter().map(|binding| binding.real.clone()).collect();
-        bound.places.extend(seen);
-        if !bind(layout, &bound) {
-            // Nobody would know the next time where these were.
-            open.places.retain(|place| !new.contains(place));
-            open.caches.retain(|cache| !new.iter().any(|place| place.path() == cache.as_str()));
-        }
-        open
+        let cargo = cargo_home(cargo);
+        let seen = locations(layout).change(|known| known.look(found, &cargo, listed, &real_home));
+        // Otherwise nobody knows now where they were.
+        seen.map(|(seen, is_kept)| seen.open(is_kept)).unwrap_or_default()
     }
-}
-
-/// What Cargo signs in with, which had no ending once, and what a shell reads of it. A cache that leads there is
-/// none.
-fn kept_by_cargo(home: &str) -> [OpenPlace; 3] {
-    let signs_in = ".cargo/credentials.toml";
-    let kept = [signs_in.trim_end_matches(".toml"), signs_in, ".cargo/env"];
-    kept.map(|name| OpenPlace::File(format!("{home}/{name}")))
 }
 
 /// The variables that keep the caches of the package managers in the data root whose real folder is
 /// `data_root`, for the tools of the user whose home is `home`.
 pub(super) fn tool_variables(data_root: &CanonicalDirectory, home: &Path) -> Vec<(String, String)> {
-    let Some(homes) = tool_homes(home) else { return Vec::new() };
     let caches = format!("{}/{}", data_root.as_str(), relative_path(LayoutKey::PackageManagers));
-    package_manager_variables(&caches, &homes, go_programs(&homes).as_deref())
+    package_managers::tool_variables(&caches, home)
 }
 
-/// Where Go puts the programs it installs, as `go env` finds it: `None` when the user told it, which it goes by
-/// itself then. The variables of the user, which every tool gets, count before the file Go keeps its own in.
-fn go_programs(homes: &ToolHomes) -> Option<String> {
-    let set = |name: &str| user_variable(name)?.into_string().ok().filter(|value| !value.is_empty());
-    let file = set("GOENV").unwrap_or_else(|| format!("{}/Library/Application Support/go/env", homes.home));
-    let written = match read_raw(Path::new(&file)) {
-        Ok(RawReadOutcome::Bytes(bytes)) => String::from_utf8(bytes).unwrap_or_default(),
-        _ => String::new(),
-    };
-    go_programs_of(set, &written, &homes.home)
-}
+/// The variable that tells the shells of an engine in which folders more they find programs, and is none of theirs.
+const PROGRAM_FOLDERS: &str = "CODEPUPPY_PROGRAM_FOLDERS";
 
-fn go_programs_of(set: impl Fn(&str) -> Option<String>, written: &str, home: &str) -> Option<String> {
-    let in_file = |name: &str| {
-        let value = written.lines().find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('='))?;
-        Some(value.to_owned()).filter(|value| !value.is_empty())
-    };
-    let told = |name: &str| set(name).or_else(|| in_file(name));
-    if told("GOBIN").is_some() {
-        return None;
-    }
-    let first = told("GOPATH").and_then(|path| path.split(':').next().map(str::to_owned));
-    let path = first.filter(|path| Path::new(path).is_absolute()).unwrap_or_else(|| format!("{home}/go"));
-    Some(format!("{path}/bin"))
+/// [`PROGRAM_FOLDERS`] with those that installations left on no PATH of the user, when there are any.
+pub(super) fn program_folders(layout: &ResolvedDataLayout) -> Option<(String, String)> {
+    let known = locations(layout).read().ok()?;
+    let all = std::env::join_paths(known.programs()).ok()?.into_string().ok()?;
+    (!all.is_empty()).then(|| (PROGRAM_FOLDERS.to_owned(), all))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::io::Read;
+    use std::path::PathBuf;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
+    use codepuppy_platform::fence::led_through;
     use codepuppy_platform::{
         FenceTarget, HostTarget, ManagedChild, ProcessSpec, compile_seatbelt_profile, host_target,
     };
@@ -274,8 +134,15 @@ mod tests {
             let own = |name: &str| format!("{base}/{name}");
             let root = DataRoot::new(PathBuf::from(own("data"))).unwrap();
             let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
-            let (home, config, bun) = (own("home"), own("home/.config"), own("home/.bun"));
-            Self { homes: ToolHomes { home, config, bun, prefixes: vec![own("brew")] }, layout: layout.unwrap(), base }
+            let homes = ToolHomes {
+                home: own("home"),
+                config: own("home/.config"),
+                data: own("home/.local/share"),
+                bun: own("home/.bun"),
+                cargo: own("home/.cargo"),
+                prefixes: vec![own("brew")],
+            };
+            Self { homes, layout: layout.unwrap(), base }
         }
 
         /// The profile of a fence made now around the folders `granted`, with the Homebrew of this user as one of
@@ -290,9 +157,10 @@ mod tests {
             let there = codepuppy_platform::fence::is_there;
             let listed = ProtectedRoots::new(vec![dir("data")]);
             let listed = listed.with_homebrew(brew, &real_path(&format!("{brew}/bin/brew")).unwrap(), there);
-            let listed = listed.followed(real_path);
+            let listed = listed.followed(led_through);
             let open = ToolPlaces::seek(self.homes.clone()).open_in(&self.layout, &listed, FOLDERS_ANSWER);
             spec.free_places.extend(open.places);
+            spec.writable_roots.extend(open.caches);
             spec.protected.extend(listed.configuration().iter().map(FenceTarget::from));
             compile_seatbelt_profile(&spec).unwrap().text
         }
@@ -436,6 +304,26 @@ mod tests {
         assert_eq!(sh("tail -n 1 \"$1/home/dotfiles/zshrc\"", Path::new(&bench.base)).trim_end(), "keptx");
     }
 
+    /// Settings kept in a repository are often reached by a link that says which of them are in use (4-O5).
+    #[test]
+    fn no_link_on_the_way_to_protected_settings_gives_way_to_another() {
+        if !has_sandboxes() {
+            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+        }
+        let bench = Bench::new();
+        sh(
+            r#"cd "$1/home" && mkdir -p dotfiles/v1/opencode dotfiles/other/opencode && ln -s v1 dotfiles/active &&
+            ln -s dotfiles/active .config"#,
+            Path::new(&bench.base),
+        );
+        let profile = bench.fence(&["home/dotfiles"]);
+        let replace =
+            "cd home/dotfiles && { ln -sfn other active; mv active gone; rm active; } 2>/dev/null; readlink active";
+        assert_eq!(bench.run(&profile, replace, &[]), "v1\n");
+        let names = ["home/dotfiles/v1/opencode/x", "home/.config/opencode/x", "home/dotfiles/v1/x", "home/dotfiles/x"];
+        assert_eq!(bench.written(&profile, &names), names[2..]);
+    }
+
     /// Its command runs outside of every fence, and what it installed is run by everybody.
     #[test]
     fn homebrew_stays_as_it_is_also_in_a_prefix_the_user_opened() {
@@ -504,20 +392,5 @@ mod tests {
             assert!(silent.contains(&format!("{}/home/{name}", bench.base)), "{name}: {silent:?}");
         }
         assert_eq!(silent, seen);
-    }
-
-    #[test]
-    fn go_is_told_where_its_programs_go_only_where_the_user_has_not() {
-        let of = |set: &[(&str, &str)], written: &str| {
-            let set = |name: &str| set.iter().find(|(own, _)| *own == name).map(|(_, value)| (*value).to_owned());
-            go_programs_of(set, written, "/Users/a")
-        };
-        assert_eq!(of(&[], "").as_deref(), Some("/Users/a/go/bin"));
-        assert_eq!(of(&[("GOPATH", "/work/go:/other")], "GOPATH=/file").as_deref(), Some("/work/go/bin"));
-        assert_eq!(of(&[], "GOPROXY=direct\nGOPATH=/file\n").as_deref(), Some("/file/bin"));
-        assert_eq!(of(&[], "GOPATH=relative").as_deref(), Some("/Users/a/go/bin"));
-        assert_eq!(of(&[("GOBIN", "/own")], ""), None);
-        assert_eq!(of(&[], "GOBIN=/own"), None);
-        assert_eq!(of(&[], "GOBIN=").as_deref(), Some("/Users/a/go/bin"));
     }
 }

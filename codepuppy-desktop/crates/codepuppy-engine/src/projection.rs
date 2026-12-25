@@ -10,12 +10,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
-use std::time::SystemTime;
 
 use codepuppy_contracts::layout::{LayoutError, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_storage::{WriteHardening, read_raw, writable_path, write_durable};
+use codepuppy_storage::{FileMark, WriteHardening, read_raw, writable_path, write_durable};
 use serde_json::{Map, Value};
 
 use crate::jsonc::{JsoncError, KeyPath, key_lines, parse_jsonc, strip_jsonc};
@@ -383,9 +382,6 @@ pub struct EngineConfigFiles {
     projected: Arc<Mutex<Option<FileMark>>>,
 }
 
-/// What changes about a file whenever it is written: when that was and how long it is, or that it is not there.
-type FileMark = Option<(SystemTime, u64)>;
-
 /// Why the engine config files could not be located.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EngineConfigPathError {
@@ -415,15 +411,10 @@ impl EngineConfigFiles {
     /// waits for no projection: one that is being made has what is there now.
     pub fn is_written_since(&self) -> bool {
         match self.projected.try_lock() {
-            Ok(projected) => *projected != Some(self.mark()),
-            Err(TryLockError::Poisoned(projected)) => *projected.into_inner() != Some(self.mark()),
+            Ok(projected) => *projected != Some(FileMark::of(&self.user_config)),
+            Err(TryLockError::Poisoned(projected)) => *projected.into_inner() != Some(FileMark::of(&self.user_config)),
             Err(TryLockError::WouldBlock) => false,
         }
-    }
-
-    fn mark(&self) -> FileMark {
-        let file = self.user_config.metadata().ok()?;
-        Some((file.modified().ok()?, file.len()))
     }
 }
 
@@ -458,7 +449,7 @@ impl EngineConfigStore for EngineConfigFiles {
         // What it guards is written whole, so a poisoned one is taken over rather than refused.
         let mut projected = self.projected.lock().unwrap_or_else(PoisonError::into_inner);
         // Before it is read: what is written meanwhile is marked otherwise.
-        *projected = Some(self.mark());
+        *projected = Some(FileMark::of(&self.user_config));
         critical()
     }
 }

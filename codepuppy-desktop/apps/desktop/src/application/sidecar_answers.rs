@@ -30,7 +30,7 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
-use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
@@ -186,6 +186,14 @@ pub(super) struct AnswerNotes {
     extensions: AtomicBool,
     automations: AtomicBool,
     account: AtomicBool,
+    tool_rules: AtomicBool,
+}
+
+impl AnswerNotes {
+    /// Whether the rules of the tools were written since this was asked last.
+    pub(super) fn take_tool_rules(&self) -> bool {
+        self.tool_rules.swap(false, Ordering::SeqCst)
+    }
 }
 
 // ── questions other domains answer ───────────────────────────────────────────────────────────
@@ -549,6 +557,24 @@ impl SidecarAnswers {
         UnfenceReply(decided.and(if admitted.is_current() { Ok(()) } else { Err(UnfenceRefusal::UnknownSession) }))
     }
 
+    /// The same by the step the call goes back to: `origin` is that step as the engine itself names it, or `None`
+    /// when it does not.
+    pub fn unfence_step(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: &AskingEngine,
+        request: &UnfenceRequest,
+        origin: impl FnOnce() -> Option<WorkOrigin>,
+        sessions: impl FnOnce() -> EngineSessions,
+    ) -> UnfenceReply {
+        let is_its_own = request.session.generation == engine.generation.get();
+        let origin = is_its_own.then(origin).flatten().ok_or(UnfenceRefusal::UnknownSession);
+        // What the host knows of the chat is looked at last: the user may have taken it back meanwhile.
+        let decided = origin.and_then(|origin| sessions().may_step_leave_fence(&request.tool, &origin));
+        // The data root may have been emptied, and every choice with it.
+        UnfenceReply(decided.and(if admitted.is_current() { Ok(()) } else { Err(UnfenceRefusal::UnknownSession) }))
+    }
+
     /// Writes the user's tool settings into `folder` ([`write_tool_policy`]).
     pub fn write_tool_policy(
         &self,
@@ -559,7 +585,9 @@ impl SidecarAnswers {
         if !admitted.is_current() {
             return ToolPolicyWriteReply::failed("the data of this application was reset meanwhile");
         }
-        write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening)
+        let written = write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening);
+        self.notes.tool_rules.store(true, Ordering::SeqCst);
+        written
     }
 
     /// The engine of `generation` ended without being asked to. What it had loaded of the packages
@@ -966,13 +994,26 @@ mod tests {
         };
         let unfence = |admitted: &AdmittedAnswer, generation: u64| {
             let mut sessions = EngineSessions::default();
-            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT));
+            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT), None);
             let request: UnfenceRequest = serde_json::from_value(serde_json::json!({
                 "id": "u-1", "messageID": "msg_1", "callID": "call_1", "tool": "shell",
                 "session": { "generation": generation, "sessionID": "ses_1", "directory": "/work" },
             }))
             .unwrap();
-            answers.unfence(admitted, &engine(), &request, || Some(vec![chat.clone()]), || sessions).0
+            let origin = |agent: &str| {
+                Some(WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true })
+            };
+            let by_step = |origin: Option<WorkOrigin>| {
+                answers.unfence_step(admitted, &engine(), &request, || origin, || sessions.clone()).0
+            };
+            // `steps`: a step from before the user took the chat out, and one the engine does not name.
+            assert!(by_step(origin("codepuppy-ask")).is_err());
+            assert_eq!(by_step(None), Err(UnfenceRefusal::UnknownSession));
+            let decided = by_step(origin(codepuppy_permissions::unfence::UNSANDBOXED_AGENT));
+            let by_chat =
+                answers.unfence(admitted, &engine(), &request, || Some(vec![chat.clone()]), || sessions.clone());
+            assert_eq!(decided, by_chat.0);
+            decided
         };
         let before = answers.admit().unwrap();
         assert_eq!((unfence(&before, 3), unfence(&before, 2)), (Ok(()), Err(UnfenceRefusal::UnknownSession)));

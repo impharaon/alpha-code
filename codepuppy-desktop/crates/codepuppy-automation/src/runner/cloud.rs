@@ -47,6 +47,16 @@ pub struct CloudPass {
     pub reason: String,
 }
 
+/// What the cloud calls a time it wanted to start a run and could not.
+const FAILED_TO_BEGIN: [&str; 2] = ["error", "invalid_envelope"];
+
+impl CloudPass {
+    /// Whether the run was to start and could not. Otherwise the cloud passed over it on purpose.
+    pub fn has_failed(&self) -> bool {
+        FAILED_TO_BEGIN.contains(&self.reason.as_str())
+    }
+}
+
 impl CloudPlace {
     /// Whether the cloud came for it by `now`, as far as is known, and was not asked since what became of that.
     pub fn was_due_by(&self, now: UtcTimestamp) -> bool {
@@ -101,6 +111,8 @@ impl CloudAnswer {
 pub struct CloudRun {
     pub job: CloudJobId,
     pub automation: AutomationId,
+    /// In whose cloud it ran. Only for this account the cloud has it, wherever its task is by now.
+    pub owner: CloudOwner,
     pub at: UtcTimestamp,
     pub state: CloudJobState,
     /// The project it began in, where its files are saved. Its task may have left that since.
@@ -179,16 +191,6 @@ impl AutomationService {
         (turns, stays)
     }
 
-    /// Whether `id` does not start by itself because the user wants that. In the cloud it is what the cloud was
-    /// told: one that could not be told goes on.
-    pub fn is_paused(&self, id: &AutomationId) -> bool {
-        let Some(entry) = self.entry(id) else { return true };
-        match &entry.cloud {
-            Some(place) if place.stopped_by.is_none() => !place.enabled,
-            _ => self.document.paused || !entry.task.enabled,
-        }
-    }
-
     /// A new task the cloud starts at `place`. When that cannot be written there is none: this machine would
     /// start it by itself, which nobody asked for.
     pub fn add_in_cloud(
@@ -261,17 +263,35 @@ impl AutomationService {
     /// the last. It names only so many at a time, so one that never will be holds up the later ones for some days
     /// at most.
     pub fn cloud_runs_since(&self, account: &AccountId, now: UtcTimestamp) -> UtcTimestamp {
-        let is_theirs =
-            |run: &&CloudRun| self.cloud_place(&run.automation).is_some_and(|place| place.is_of(Some(account)));
-        let runs = || self.document.cloud_runs.iter().filter(is_theirs);
+        let runs = || self.cloud_runs_of(account);
         let back = UtcTimestamp::from_epoch_millis(now.epoch_millis().saturating_sub(LOOKS_BACK_MILLIS));
         let open = runs().filter(|run| !run.is_settled() && run.at >= back).map(|run| run.at).min();
         let last = runs().map(|run| run.at).max();
         open.or(last).unwrap_or(back)
     }
 
+    /// The runs the cloud made for `account`, oldest first, also of tasks that have left it since.
+    pub fn cloud_runs_of(&self, account: &AccountId) -> impl Iterator<Item = &CloudRun> {
+        self.document.cloud_runs.iter().filter(move |run| run.owner.account == *account)
+    }
+
+    /// The run `job`, whose files `asker` wants. Only the account it ran for has them.
+    pub fn cloud_run_for(&self, job: &CloudJobId, asker: Option<&AccountId>) -> Result<&CloudRun, DomainError> {
+        let run = self.cloud_run(job).ok_or(DomainError::UnknownRun)?;
+        if asker == Some(&run.owner.account) {
+            Ok(run)
+        } else {
+            Err(DomainError::FilesOfAnotherAccount(run.owner.name.clone()))
+        }
+    }
+
+    /// The runs the cloud made, oldest first.
+    pub(crate) fn cloud_runs(&self) -> &[CloudRun] {
+        &self.document.cloud_runs
+    }
+
     /// The runs the cloud made of a task, oldest first.
-    pub fn cloud_history(&self, id: &AutomationId) -> impl Iterator<Item = &CloudRun> {
+    pub(crate) fn cloud_history(&self, id: &AutomationId) -> impl Iterator<Item = &CloudRun> {
         self.document.cloud_runs.iter().filter(move |run| &run.automation == id)
     }
 
@@ -305,7 +325,7 @@ impl AutomationService {
     }
 
     /// The times the cloud came for a task and started nothing, oldest first.
-    pub fn cloud_passes(&self, id: &AutomationId) -> &[CloudPass] {
+    pub(crate) fn cloud_passes(&self, id: &AutomationId) -> &[CloudPass] {
         self.entry(id).map_or(&[], |entry| &entry.cloud_passes)
     }
 
@@ -349,6 +369,15 @@ impl AutomationService {
 pub const GONE: &str = "gone";
 
 impl TaskEntry {
+    /// Whether it does not start by itself because the user wants that, who may have paused all. In the cloud it is
+    /// what the cloud was told: one that could not be told goes on.
+    pub(crate) fn is_paused(&self, all_paused: bool) -> bool {
+        match &self.cloud {
+            Some(place) if place.stopped_by.is_none() => !place.enabled,
+            _ => all_paused || !self.task.enabled,
+        }
+    }
+
     /// When it is due here next. What the cloud starts never is.
     pub(super) fn next_from(&self, now: UtcTimestamp, zone: &crate::LocalZone, paused: bool) -> Option<UtcTimestamp> {
         if self.cloud.is_some() { None } else { self.task.next_from(now, zone, paused) }

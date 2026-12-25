@@ -21,12 +21,12 @@ use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
-use codepuppy_desktop::{Place, Surface};
+use codepuppy_desktop::{Place, Surface, WindowShell};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
-use codepuppy_settings::runtimes::{RuntimeId, RuntimeState};
+use codepuppy_settings::runtimes::{FetchEnd, OnDisk, RuntimeFailure, RuntimeId, RuntimeState};
 use codepuppy_settings::{Command as SettingsCommand, DocumentState};
 use codepuppy_ui::components::Component;
-use codepuppy_ui::host::Env;
+use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{Locale, Node, ThemeChoice};
 use feature_models::DRAFT_KEY;
 use runtimes::{DOCUMENTS_BYTES, PlayedRuntimes};
@@ -95,7 +95,6 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     type_font_size(&mut rt2, 16);
     settle_writes(&mut rt2);
     background.join().unwrap();
-    host.reload_settings().unwrap();
     press_only(&mut rt2, "settings/tab-general");
 
     for (rt, id) in [(&mut rt1, id1), (&mut rt2, id2)] {
@@ -188,8 +187,8 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let patched_text = String::from_utf8(patched.clone()).unwrap();
     assert!(patched_text.contains(invalid_ui), "the invalid ui is kept verbatim: {patched_text}");
     assert_eq!(read_json(&settings_path)["updater"]["ready"]["version"], "0.3.3");
-    assert_eq!(host.reload_settings().unwrap().state, DocumentState::UiInvalid);
     refresh(&mut rt);
+    assert_eq!(host.settings_snapshot().state, DocumentState::UiInvalid);
 
     // The explicit repair backs the exact bytes up, then rebuilds a valid document.
     press(&mut rt, "settings/repair");
@@ -292,8 +291,55 @@ fn a_stalled_settings_commit_never_blocks_a_frame() {
     assert_eq!(host.presented(typist_id).unwrap().font_size, 16, "the other window shows the commit");
 }
 
+/// What another program wrote is shown as soon as anybody reads the settings, also when the application only does so
+/// to keep something of its own in them.
+#[test]
+fn every_window_says_what_the_settings_are_after_one_of_them_read_them_again() {
+    let root = TempRoot::new("read-again", BuildChannel::Prod);
+    let composition = root.compose();
+    let path = composition.layout.path(LayoutKey::Settings).to_path_buf();
+    // Nobody can read it.
+    fs::create_dir_all(&path).unwrap();
+    let host = file_host(&composition, None, config(Locale::ZhCn));
+    let mut drawn: Vec<_> = (0..2).map(|_| runtime(host.open_window(Surface::Settings), false)).collect();
+    drawn.iter_mut().for_each(refresh);
+    let says =
+        |rt: &Runtime<WindowShell>| ["settings/reload", "settings/repair"].map(|key| a11y_node(rt, key).is_some());
+    assert_eq!([says(&drawn[0]), says(&drawn[1])], [[true, false]; 2]);
+
+    fs::remove_dir(&path).unwrap();
+    write(&path, b"{");
+    press_only(&mut drawn[0], "settings/reload");
+    host.flush_background();
+    for rt in &mut drawn {
+        rt.frame(1.0 / 60.0);
+        assert_eq!(says(rt), [false, true]);
+    }
+}
+
+#[test]
+fn what_is_found_in_the_settings_is_shown_in_every_window() {
+    let root = TempRoot::new("found", BuildChannel::Prod);
+    let composition = root.compose();
+    let path = composition.layout.path(LayoutKey::Settings).to_path_buf();
+    write(&path, &seeded_document());
+    let host = file_host(&composition, None, config(Locale::ZhCn));
+    let mut drawn: Vec<_> = (0..2).map(|_| runtime(host.open_window(Surface::Settings), false)).collect();
+    drawn.iter_mut().for_each(refresh);
+    let mut document = read_json(&path);
+    document["ui"] = serde_json::json!({ "appearance": { "fontSize": 17 } });
+    write(&path, &serde_json::to_vec(&document).unwrap());
+    let ready = UpdaterReadyRecord { version: String::from("0.3.3") };
+    host.settings_service().patch_updater(UpdaterPersistentStateV1 { ready: Some(ready) }).unwrap();
+    for rt in &mut drawn {
+        rt.frame(1.0 / 60.0);
+        assert_eq!(a11y_node(rt, "settings/font-size").and_then(|node| node.numeric_value()), Some(17.0));
+    }
+}
+
 /// Several edits queued from one window before it saw the first land each build on the one
-/// before, instead of colliding with the window's own earlier commit.
+/// before, instead of colliding with the window's own earlier commit. A setting that is changed again while
+/// its change still waits is written once, as it was left.
 #[test]
 fn edits_queued_before_the_first_lands_all_commit() {
     let gate = Arc::new(CommitGate::default());
@@ -313,12 +359,14 @@ fn edits_queued_before_the_first_lands_all_commit() {
     gate.wait_entered();
     press_only(&mut rt, "settings/font-size:more");
     press_only(&mut rt, "settings/followup#1");
+    press_only(&mut rt, "settings/font-size:more");
     assert!(!gate.rescued(), "a press waited for the commit");
-    assert_eq!(host.pending_settings_writes(), 3);
+    assert_eq!(host.pending_settings_writes(), 4);
     gate.open();
     settle_writes(&mut rt);
+    assert_eq!(gate.entered(), 3, "what waited for the size is written at once");
     let ui = host.settings_snapshot().ui.unwrap().value;
-    assert_eq!(ui.appearance.font_size, 16, "the second step went on from the first");
+    assert_eq!(ui.appearance.font_size, 17, "each step went on from the one before");
     assert_eq!(ui.general.followup, PromptDelivery::Steer);
     let page = host.page(id).unwrap();
     assert_eq!(refused_rows(&page), Vec::<&str>::new(), "no queued edit was refused");
@@ -430,7 +478,8 @@ fn the_large_parts_are_looked_at_and_fetched_while_the_windows_go_on() {
     let mut outside = environment(None);
     outside.runtimes = Some(Arc::new(played.clone()));
     let host = host_in(&root, config(Locale::ZhCn), outside);
-    let _window = host.open_window(Surface::Settings);
+    let shell = host.open_window(Surface::Settings);
+    let window = shell.window();
     let states = || host.runtimes().into_iter().map(|status| status.state).collect::<Vec<_>>();
     // A frame hears of what changed since the last one, and of nothing else.
     let waits_for = |wanted: [RuntimeState; 2]| {
@@ -444,23 +493,86 @@ fn the_large_parts_are_looked_at_and_fetched_while_the_windows_go_on() {
         }
     };
     assert_eq!(states(), [], "nobody looked");
-    assert!(!host.fetch_runtime(RuntimeId::Documents));
+    assert!(!host.fetch_runtime(window, RuntimeId::Documents));
     host.look_at_runtimes().unwrap();
     waits_for([RuntimeState::Missing, RuntimeState::Missing]);
 
     played.hold();
-    assert!(host.fetch_runtime(RuntimeId::Documents));
+    assert!(host.fetch_runtime(window, RuntimeId::Documents));
     waits_for([RuntimeState::Fetching(DOCUMENTS_BYTES / 2), RuntimeState::Missing]);
     assert!(host.stop_runtime(RuntimeId::Documents));
     waits_for([RuntimeState::Missing, RuntimeState::Missing]);
     played.go_on();
-    assert!(host.fetch_runtime(RuntimeId::Speech));
+    assert!(host.fetch_runtime(window, RuntimeId::Speech));
     waits_for([RuntimeState::Missing, RuntimeState::Ready]);
 
     played.hold();
-    assert!(host.fetch_runtime(RuntimeId::Documents));
+    assert!(host.fetch_runtime(window, RuntimeId::Documents));
     waits_for([RuntimeState::Fetching(DOCUMENTS_BYTES / 2), RuntimeState::Ready]);
     let report = host.shutdown(Duration::from_secs(5));
     assert_eq!((report.unconfirmed_work, report.work_not_begun), (0, 0));
     waits_for([RuntimeState::Missing, RuntimeState::Ready]);
+}
+
+/// The page 运行环境 as a user has it: what can be installed is, from the row. Every window shows how far it got and can
+/// give it up, and the one it was asked for in says how it ended.
+#[test]
+fn a_part_of_this_computer_is_installed_from_its_row() {
+    const INSTALL: &str = "settings/documents-install";
+    const STOP: &str = "settings/documents-stop";
+    let root = TempRoot::new("parts-page", BuildChannel::Dev);
+    let played = PlayedRuntimes::new();
+    let mut outside = environment(None);
+    outside.runtimes = Some(Arc::new(played.clone()));
+    let host = host_in(&root, config(Locale::ZhCn), outside);
+    let mut windows = [(); 2].map(|()| {
+        let mut rt = runtime(host.open_window(Surface::Settings), false);
+        press(&mut rt, "settings/tab-runtimes");
+        rt
+    });
+    let shows = |rt: &Runtime<WindowShell>, words: &str| {
+        rt.elements().iter().any(|part| part.text.as_deref() == Some(words) || part.label.as_deref() == Some(words))
+    };
+    let until =
+        |windows: &mut [Runtime<WindowShell>; 2], what: &str, done: &dyn Fn([&Runtime<WindowShell>; 2]) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                windows.iter_mut().for_each(refresh);
+                if done([&windows[0], &windows[1]]) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{what} did not happen");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+    until(&mut windows, "the look", &|both| both.iter().all(|rt| element(rt, INSTALL).is_some()));
+    assert!(windows.iter().all(|rt| shows(rt, "命令行入口只在 macOS 上提供")));
+
+    played.hold();
+    press_only(&mut windows[0], INSTALL);
+    until(&mut windows, "half of it", &|both| both.iter().all(|rt| shows(rt, "143 MB / 286 MB")));
+    assert!(windows.iter().all(|rt| element(rt, STOP).is_some()));
+    assert!(element(&windows[1], INSTALL).is_none(), "nobody pressed it there");
+    press_only(&mut windows[1], STOP);
+    until(&mut windows, "its end", &|both| both.iter().all(|rt| shows(rt, "未安装") && element(rt, STOP).is_none()));
+    assert_eq!([0, 1].map(|at| shows(&windows[at], "已取消下载文档转换组件")), [true, false]);
+
+    played.go_on();
+    played.ends(FetchEnd::Failed(RuntimeFailure::Refused(503)));
+    press_only(&mut windows[1], INSTALL);
+    until(&mut windows, "the failure", &|both| both.iter().all(|rt| shows(rt, "下载服务返回 HTTP 503")));
+    assert_eq!([0, 1].map(|at| shows(&windows[at], "没能安装文档转换组件")), [false, true]);
+    assert_eq!(label_of(&windows[1], INSTALL).as_deref(), Some("重试"));
+    played.ends(FetchEnd::There);
+    press_only(&mut windows[1], INSTALL);
+    until(&mut windows, "it is there", &|both| both.iter().all(|rt| shows(rt, "就绪")));
+    assert_eq!([0, 1].map(|at| shows(&windows[at], "文档转换组件已就绪")), [false, true]);
+    assert!(windows.iter().all(|rt| element(rt, INSTALL).is_none() && shows(rt, "版本 26.8.3 · 286 MB")));
+    assert_eq!(played.fetched(), [RuntimeId::Documents; 3]);
+
+    // What came or went since is seen by whoever comes back to the page.
+    played.finds(RuntimeId::Documents, OnDisk::Nothing);
+    press(&mut windows[0], "settings/tab-general");
+    press(&mut windows[0], "settings/tab-runtimes");
+    until(&mut windows, "the next look", &|both| both.iter().all(|rt| element(rt, INSTALL).is_some()));
 }

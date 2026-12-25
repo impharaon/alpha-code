@@ -1,7 +1,7 @@
 //! What the desktop asks of the operating system beside windows, files and processes, one narrow port for
 //! each: `scheduled_wake` starts it when it is due, `app_update` puts a newer release in its place,
-//! `notifications` tells the user something, `logs` packs the logs, `files` hands files to other applications
-//! and `command_line` is the command in a terminal.
+//! `notifications` tells the user something, `logs` packs the logs, `files` hands files to other applications,
+//! `sounds` plays the sounds of the application and `command_line` is the command in a terminal.
 //!
 //! None of them decides anything. What the system refuses keeps its kind, so that a domain can offer the
 //! way out that fits it. Every call may take as long as the system likes: it is made on a lane, never by a
@@ -17,5 +17,7 @@ mod new_file;
 pub mod notifications;
 pub mod relaunch;
 pub mod scheduled_wake;
+pub mod sound_player;
+pub mod sounds;
 
 pub use codepuppy_contracts::system::SystemFailure;

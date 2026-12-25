@@ -17,7 +17,9 @@
 
 use std::collections::VecDeque;
 
-use codepuppy_contracts::entities::{AutomationId, IdError, PackageId, SessionId, WindowId};
+use codepuppy_contracts::entities::{
+    AutomationId, AutomationRunId, CanonicalDirectory, IdError, PackageId, SessionId, WindowId,
+};
 use codepuppy_contracts::primitives::Redacted;
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
@@ -113,6 +115,21 @@ fn hex(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// The link to `run` of `automation`.
+pub fn link_to_run(automation: &AutomationId, run: &AutomationRunId) -> String {
+    let [id, run] = [automation.as_str(), run.as_str()].map(percent_encode);
+    format!("{SCHEME}://automations?id={id}&run={run}")
+}
+
+/// What [`percent_decode`] makes `text` of.
+fn percent_encode(text: &str) -> String {
+    let encoded = |byte: u8| match byte {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(byte).to_string(),
+        _ => format!("%{byte:02X}"),
+    };
+    text.bytes().map(encoded).collect()
 }
 
 /// Strict percent-decoding into UTF-8; `+` stays a plus sign.
@@ -250,6 +267,12 @@ impl<'a, P: Copy + PartialEq + Deserialize<'a>> Query<'a, P> {
     fn id<T>(&self, name: P, make: impl FnOnce(String) -> Result<T, IdError>) -> Result<Option<T>, DeepLinkError> {
         self.text(name, false)?.map(|value| make(value).map_err(|_| DeepLinkError::InvalidParameter)).transpose()
     }
+}
+
+/// The link to the chat `session` in `folder`, or in the folder of the window it lands in.
+pub fn link_to_chat(session: &SessionId, folder: Option<&CanonicalDirectory>) -> String {
+    let folder = folder.map(|folder| format!("directory={}&", percent_encode(folder.as_str()))).unwrap_or_default();
+    format!("{SCHEME}://chat?{folder}session={}", percent_encode(session.as_str()))
 }
 
 /// Parses one link into its route.
@@ -392,6 +415,18 @@ impl DeepLinkQueue {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_link_to_a_chat_leads_to_it_in_its_folder() {
+        let session = SessionId::new("ses_1").unwrap();
+        let folder = CanonicalDirectory::new("/Users/me/日报 & 100%").unwrap();
+        for folder in [Some(folder), None] {
+            let link = link_to_chat(&session, folder.as_ref());
+            let directory = folder.map(|folder| folder.as_str().to_owned());
+            let route = DeepLinkRoute::OpenChat { directory, session_id: Some(session.clone()), prompt: None };
+            assert_eq!(parse_deep_link(&link).unwrap(), route, "{link}");
+        }
+    }
 
     #[test]
     fn every_route_parses_into_its_typed_form() {

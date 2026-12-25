@@ -55,8 +55,9 @@ impl HostCore {
         self.with_chats(window, move |database| {
             let copied = database.back_up(now);
             Box::new(move |_, _, effects| match copied {
-                Ok(_) => {
+                Ok(copy) => {
                     effects.settle(SystemEffect::Done(window, Message::ChatsBackedUp));
+                    effects.settle(SystemEffect::BackedUp(copy));
                     None
                 }
                 Err(why) => Some(no_copy(why, Message::ChatsNotBackedUp)),

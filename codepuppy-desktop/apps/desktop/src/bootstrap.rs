@@ -11,19 +11,23 @@ use std::time::Duration;
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, IdError, WindowId,
 };
-use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_engine::sidecar_wire::EngineRuntime;
 use codepuppy_models::{AccountFacts, CatalogFacts};
+use codepuppy_platform::packaging::installed_program;
+use codepuppy_platform::system::sound_player::SoundPlayer;
 use codepuppy_platform::{
     ArrivedLaunch, DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, LaunchReceipt, RootOwnership,
     RootPreparationError, RunningInstance, claim_instance, claim_root, directory_identity, host_target,
-    native_data_dir, prepare_channel_root,
+    native_data_dir, own_executable, prepare_channel_root,
 };
+use codepuppy_storage::resolve_data_layout;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
+use crate::application::notices::Notices;
 use crate::composition::chats::ChatsOfThisStart;
 use crate::composition::engine::{EngineActivatorPort, EngineStart};
 use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_left_behind};
@@ -361,7 +365,17 @@ pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> R
     let mut seams = HostSeams::system(&layout, engine, |_| None)?;
     seams.user_files.default_folder = user_folder(process_variable);
     let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance)?;
-    Ok(composed.desktop_host(launch_config(workspace)?))
+    let host = composed.desktop_host(launch_config(workspace)?);
+    if own_executable().and_then(|program| installed_program(program, &layout)).is_some() {
+        if let Some(notices) = Notices::installed(&layout) {
+            host.notify_by(notices);
+        }
+        let folder = resolve_data_layout(&layout).ok().map(|files| files.path(LayoutKey::Cache).join("sounds"));
+        if let Some(player) = folder.and_then(SoundPlayer::of_this_system) {
+            host.connect_sounds(Arc::new(player));
+        }
+    }
+    Ok(host)
 }
 
 /// Where the user works while they have no project: `code-puppy` in their home folder, unless a variable

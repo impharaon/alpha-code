@@ -1155,10 +1155,17 @@ export const CALLBACKS: Record<string, Binding> = {
     published: /^app:render-process-gone$/,
   },
   notifications: {
-    action: "SetSound",
-    proof: { says: ['press(&mut rt, &format!("settings/sound-agent-option#{index}"));', '.sounds.agent, "yup-02");'] },
-    absent: ["UNUserNotificationCenter", "NSUserNotification", "show_notification"],
-    says: { gap: "系统通知" },
+    action: "tell_user",
+    proof: {
+      says: [
+        "chat.answers(None);",
+        '(notice("助手已完成回答", ""), sound("staplebops-01"))',
+        "chat.sets(SettingsAction::SetNotification(AlertKind::Agent, false));",
+        'assert_eq!(chat.hears(), (vec![], sound("yup-02")));',
+      ],
+    },
+    seen: ["NotificationTarget", "ExecutionInterrupted", "NotificationPermission", ".sounds.agent"],
+    says: { gap: "弹过通知" },
     published: /^notification$/,
   },
   "login-item": {

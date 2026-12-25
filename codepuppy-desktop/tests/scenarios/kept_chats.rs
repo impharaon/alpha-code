@@ -11,6 +11,8 @@ mod packages;
 mod production;
 #[path = "../support/desktop.rs"]
 mod support;
+#[path = "../support/told.rs"]
+mod told;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
@@ -23,12 +25,15 @@ use std::sync::{Arc, Mutex};
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostError, Surface, UserFiles, WindowShell};
+use codepuppy_desktop::{
+    CompositionProfile, DesktopHost, HostConfig, HostError, Notices, Surface, UserFiles, WindowShell,
+};
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_ui::host::{FileDialogKind, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
 use production::{CountingEngine, Outside, open_drawn, poll_until};
 use support::TempRoot;
+use told::Told;
 
 /// Opens and shows nothing, and notes what it was to.
 #[derive(Default)]
@@ -165,6 +170,8 @@ const fn refused(why: Message) -> Option<HostError> {
 #[test]
 fn the_menu_copies_the_chats_into_the_folder_of_the_backups_and_opens_that() {
     let mut desktop = Desktop::new("chats-backup");
+    let told = Arc::<Told>::default();
+    desktop.host.notify_by(Notices { port: told.clone(), clicks: Arc::default() });
     desktop.runs(Command::BackUpChats);
     assert_eq!(desktop.says(), refused(Message::ChatsNothingToCopy));
     // The folder can be opened before there is a copy.
@@ -177,6 +184,14 @@ fn the_menu_copies_the_chats_into_the_folder_of_the_backups_and_opens_that() {
     assert!(desktop.shows("备份完成"), "it is said in the window");
     let [copy] = desktop.backups().try_into().unwrap();
     assert_eq!(chats_in(&copy), "第一条对话\n", "also what the engine has not written into the file yet");
+    desktop.settles();
+    let [notice] = std::mem::take(&mut *told.notices.lock().unwrap()).try_into().unwrap();
+    let place = copy.display().to_string();
+    assert_eq!(
+        (notice.title, notice.body, notice.sound),
+        (String::from("备份完成"), place, true),
+        "nothing else sounds"
+    );
 }
 
 #[test]

@@ -1507,6 +1507,18 @@ messages! {
         zh: "没有重启成功，请退出后再打开",
         en: "Couldn't restart. Quit the app and open it again"
     }
+    AlertAnswered = "alert.answered" { zh: "助手已完成回答", en: "The assistant finished answering" }
+    AlertFailed = "alert.failed" { zh: "对话出错了", en: "A chat ran into an error" }
+    AlertWaits = "alert.waits" { zh: "有操作等待你批准", en: "Something waits for your approval" }
+    AlertToUseTool = "alert.to-use-tool" { zh: "使用工具", en: "Use a tool" }
+    AlertToInstall = "alert.to-install" { zh: "安装", en: "Install" }
+    AlertToRun = "alert.to-run" { zh: "运行命令", en: "Run a command" }
+    AlertToWrite = "alert.to-write" { zh: "改文件", en: "Edit files" }
+    AlertToRead = "alert.to-read" { zh: "读文件", en: "Read files" }
+    AlertToConnect = "alert.to-connect" { zh: "打开网页", en: "Open a web page" }
+    AlertToControl = "alert.to-control" { zh: "操作电脑", en: "Use the computer" }
+    AlertJobDone = "alert.job-done" { zh: "云任务已完成", en: "A cloud job is done" }
+    AlertJobFailed = "alert.job-failed" { zh: "云任务失败", en: "A cloud job failed" }
     ChatsBackedUp = "chats.backed-up" { zh: "备份完成", en: "Backup finished" }
     ChatsNothingToCopy = "chats.nothing-to-copy" { zh: "当前没有可操作的会话数据库", en: "There are no chats to copy yet" }
     ChatsNotBackedUp = "chats.not-backed-up" {

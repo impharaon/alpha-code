@@ -10,7 +10,7 @@ use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, reso
 use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
-use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
     Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, StartedChat,
     SubmissionRecord, UnsentTexts, classify_attachment,
@@ -656,6 +656,7 @@ impl HostCore {
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
+        let ended_by_itself = matches!(event.event, TimelineEvent::ExecutionIdle);
         let name = self.conversation.snapshot().chat_name(&session);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
         self.show_new_name(&session, name.as_deref());
@@ -671,6 +672,9 @@ impl HostCore {
                 self.read_account(AccountRead::Overview);
                 self.usage_due(&session);
                 self.server.requests_are_due(&session, self.approvals.view());
+            }
+            if ended_by_itself {
+                self.turn_over(&session);
             }
         }
         // No press waits for these; the control log says what became of them.

@@ -848,6 +848,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
             })
             .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
+                shell.host.window_in_front(shell.window, is_focused);
                 if is_focused {
                     shell.host.window_focused();
                 }

@@ -118,6 +118,10 @@ name = "kept_chats"
 path = "../../tests/scenarios/kept_chats.rs"
 
 [[test]]
+name = "own_notices"
+path = "../../tests/scenarios/own_notices.rs"
+
+[[test]]
 name = "own_program"
 path = "../../tests/scenarios/own_program.rs"
 

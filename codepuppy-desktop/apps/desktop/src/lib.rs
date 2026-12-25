@@ -46,6 +46,7 @@ pub mod bindings {
     pub mod workspace;
 }
 
+pub use application::notices::{NoticeClicks, Notices};
 pub use application::pages::Place;
 pub use application::{
     BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,

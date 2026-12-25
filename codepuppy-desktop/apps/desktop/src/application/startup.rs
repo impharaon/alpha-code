@@ -498,8 +498,14 @@ impl DesktopHost {
 
     /// Has `wake` called, on any thread, when a later launch has arrived.
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
-        if let Some(instance) = &self.core.borrow().kernel.instance {
-            instance.on_launch(wake);
+        let core = self.core.borrow();
+        let wake = Arc::new(wake);
+        if let Some(notices) = core.system.notices() {
+            let wake = Arc::clone(&wake);
+            notices.clicks.on_click(move || wake());
+        }
+        if let Some(instance) = &core.kernel.instance {
+            instance.on_launch(move || wake());
         }
     }
 
@@ -514,10 +520,13 @@ impl DesktopHost {
         }
     }
 
-    /// The later launches that arrived since the last look, in order.
+    /// The later launches that arrived since the last look, in order, and the clicks on notices, each of
+    /// which asks for what its link says.
     pub(crate) fn later_launches(&self) -> Vec<LaterLaunch> {
-        let launches = self.core.borrow().kernel.instance.as_ref().map(RunningInstance::take_launches);
-        launches.unwrap_or_default().into_iter().map(LaterLaunch::from).collect()
+        let core = self.core.borrow();
+        let arrived = core.kernel.instance.as_ref().map(RunningInstance::take_launches).unwrap_or_default();
+        let clicks = core.system.notices().map(|notices| notices.clicks.take()).unwrap_or_default();
+        clicks.into_iter().chain(arrived.into_iter().map(LaterLaunch::from)).collect()
     }
 
     /// Ends the host's background work: later launches are not taken any more, waiting requests are told,

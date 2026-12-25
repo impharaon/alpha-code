@@ -19,6 +19,7 @@ use super::use_cases::WindowPart;
 use super::*;
 use crate::shell::{Placed, SystemAsk};
 
+pub mod alerts;
 pub mod awake;
 pub(crate) mod broken;
 pub mod chats;
@@ -28,6 +29,7 @@ mod news;
 mod papers;
 pub mod updates;
 
+use self::alerts::Alerts;
 use self::chats::Chats;
 use self::diagnosis::{Diagnosis, Logs};
 use self::news::News;
@@ -73,6 +75,7 @@ impl Default for SystemPorts {
 /// What the host keeps of it.
 pub(super) struct SystemScope {
     updates: Updates,
+    alerts: Alerts,
     news: News,
     diagnosis: Diagnosis,
     chats: Option<Chats>,
@@ -107,6 +110,8 @@ pub(crate) struct SystemWindow {
     reads_about: bool,
     /// The pages that failed, by their place and the page the window showed.
     broken: Vec<(Place, Surface)>,
+    /// Nothing else on the screen is in front of it.
+    is_in_front: bool,
 }
 
 impl SystemWindow {
@@ -126,7 +131,7 @@ impl SystemWindow {
 
 impl WindowPart for SystemWindow {
     fn take_back(&mut self, left: Self, _: bool) {
-        *self = left;
+        *self = Self { is_in_front: self.is_in_front, ..left };
     }
 }
 
@@ -138,6 +143,8 @@ pub(super) enum SystemEffect {
     Ask(WindowId, SystemAsk),
     /// The window says that this went well.
     Done(WindowId, Message),
+    /// The chats were copied to this file.
+    BackedUp(PathBuf),
 }
 
 impl SystemScope {
@@ -150,6 +157,7 @@ impl SystemScope {
         let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line, awake } = ports;
         Self {
             updates: Updates::new(updates),
+            alerts: Alerts::default(),
             news: News::new(version, changelog, app_state),
             diagnosis: Diagnosis::new(logs),
             chats,
@@ -168,6 +176,7 @@ impl HostCore {
             SystemEffect::Quit => self.quit(),
             SystemEffect::Ask(window, ask) => self.windows.ask_system(window, ask),
             SystemEffect::Done(window, what) => self.say_done(window, what),
+            SystemEffect::BackedUp(copy) => self.chats_backed_up(&copy),
         }
         Ok(())
     }

@@ -8,6 +8,7 @@ use std::path::Path;
 
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority};
 use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
+use codepuppy_platform::system::sound_player::SOUNDS;
 use codepuppy_settings::{
     CapabilityDocument, CapabilityEditError, DocumentState, DomainError as SettingsError, SettingsService,
     Snapshot as SettingsSnapshot,
@@ -27,53 +28,15 @@ use crate::composition::{SettingsPortsBox, short_revision};
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`
 /// (`packages/app/src/shell/notifications/sound.ts`), so a stored choice keeps its meaning.
-pub const BUILT_IN_SOUNDS: [&str; 45] = [
-    "alert-01",
-    "alert-02",
-    "alert-03",
-    "alert-04",
-    "alert-05",
-    "alert-06",
-    "alert-07",
-    "alert-08",
-    "alert-09",
-    "alert-10",
-    "bip-bop-01",
-    "bip-bop-02",
-    "bip-bop-03",
-    "bip-bop-04",
-    "bip-bop-05",
-    "bip-bop-06",
-    "bip-bop-07",
-    "bip-bop-08",
-    "bip-bop-09",
-    "bip-bop-10",
-    "staplebops-01",
-    "staplebops-02",
-    "staplebops-03",
-    "staplebops-04",
-    "staplebops-05",
-    "staplebops-06",
-    "staplebops-07",
-    "nope-01",
-    "nope-02",
-    "nope-03",
-    "nope-04",
-    "nope-05",
-    "nope-06",
-    "nope-07",
-    "nope-08",
-    "nope-09",
-    "nope-10",
-    "nope-11",
-    "nope-12",
-    "yup-01",
-    "yup-02",
-    "yup-03",
-    "yup-04",
-    "yup-05",
-    "yup-06",
-];
+pub const BUILT_IN_SOUNDS: [&str; SOUNDS.len()] = {
+    let mut ids = [""; SOUNDS.len()];
+    let mut at = 0;
+    while at < ids.len() {
+        ids[at] = SOUNDS[at].0;
+        at += 1;
+    }
+    ids
+};
 
 /// The settings serial queue of one channel data root.
 pub type DesktopSettings = SettingsService<SettingsPortsBox>;

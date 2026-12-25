@@ -9,6 +9,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, PartId, SessionId, ToolO
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind};
 use codepuppy_permissions::can_remember;
+use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::classify_risk;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{AGENTS_COMMAND, Offer, OfferGroup, OfferSection};
@@ -427,6 +428,16 @@ pub fn props(
         allow_always: can_remember(&pending.facts),
     });
     props
+}
+
+/// What allowing a connection to `host` for good covers. Empty where it cannot be remembered.
+pub fn site_words(host: &str, catalog: &I18nCatalog) -> String {
+    let Ok(site) = EgressSite::of(host) else { return String::new() };
+    let words = match site.kind() {
+        EgressSiteKind::Domain => Message::ApprovalWholeSite,
+        EgressSiteKind::Host => Message::ApprovalOneHost,
+    };
+    catalog.filled(words, site.value())
 }
 
 /// How full the context is, and with what while that `is_open`. `own_rule` names the rules that are this

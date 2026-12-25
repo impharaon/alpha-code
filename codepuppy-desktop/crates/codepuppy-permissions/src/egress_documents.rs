@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 
 use crate::egress_cua::{EgressDestination, EgressSiteRule, normalize_egress_host};
+use crate::public_suffix::registered_domain;
 use crate::rules::{RuleEffect, SavedAt};
 
 /// The only supported version of the sites document.
@@ -61,6 +62,15 @@ impl TryFrom<SiteWire> for EgressSite {
 }
 
 impl EgressSite {
+    /// The site that allowing `host` for good covers: the domain its owner registered with every name below it,
+    /// or `host` alone where there is none.
+    pub fn of(host: &str) -> Result<Self, EgressDocumentError> {
+        match registered_domain(host) {
+            Some(domain) => Self::new(EgressSiteKind::Domain, domain),
+            None => Self::new(EgressSiteKind::Host, host),
+        }
+    }
+
     /// A site of a host as it is compared: lower case, no port. An IPv6 address has no spelling the
     /// document accepts.
     pub fn new(kind: EgressSiteKind, host: &str) -> Result<Self, EgressDocumentError> {
@@ -79,11 +89,13 @@ impl EgressSite {
         &self.value
     }
 
-    /// The rule this site admits connections by, on every port. A domain admits its own name only:
-    /// which subdomains belong to the same owner takes the public suffix list, and without it a
-    /// remembered `amazonaws.com` would admit everybody's bucket. Its subdomains are asked about.
+    /// The rule this site admits connections by, on every port.
     pub fn rule(&self) -> Result<EgressSiteRule, EgressDocumentError> {
-        EgressSiteRule::new(&self.value, None, RuleEffect::Allow).map_err(|_| EgressDocumentError::InvalidSite)
+        let rule = match self.kind {
+            EgressSiteKind::Domain => EgressSiteRule::whole_site(&self.value),
+            EgressSiteKind::Host => EgressSiteRule::new(&self.value, None, RuleEffect::Allow),
+        };
+        rule.map_err(|_| EgressDocumentError::InvalidSite)
     }
 }
 
@@ -340,7 +352,11 @@ pub fn pass_lines(log: &[u8], records: &[EgressPassRecord]) -> Result<PassLines,
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+    use codepuppy_contracts::primitives::EpochFence;
+
     use super::*;
+    use crate::egress_cua::EgressPolicy;
 
     const AT: &str = "2026-12-22T09:11:45.120Z";
 
@@ -388,10 +404,43 @@ mod tests {
         }
     }
 
+    /// The samples of `network-egress-sites.test.ts`.
     #[test]
-    fn a_remembered_site_admits_its_own_name_on_every_port_and_no_other() {
-        let rule = EgressSite::new(EgressSiteKind::Domain, "amazonaws.com").unwrap().rule().unwrap();
-        assert_eq!((rule.host(), rule.port(), rule.effect), ("amazonaws.com", None, RuleEffect::Allow));
+    fn a_remembered_site_admits_every_name_of_its_owner_and_no_other() {
+        let (account_epoch, engine_generation) = (AccountEpoch::new(1), EngineGeneration::new(1));
+        let fence = EpochFence { account_epoch, engine_generation, workspace_id: None };
+        let admits = |allowed: &str, host: &str| {
+            let rule = EgressSite::of(allowed).unwrap().rule().unwrap();
+            let policy = EgressPolicy::new(fence.clone(), [rule], 1).unwrap();
+            [443, 8443].map(|port| {
+                let effect = policy.effective_effect(&EgressDestination::new(host, port).unwrap());
+                effect == Some(RuleEffect::Allow)
+            }) == [true; 2]
+        };
+        for (allowed, host) in [
+            ("a.example.com", "b.example.com"),
+            ("a.example.com", "example.com"),
+            ("a.example.com", "A.EXAMPLE.COM"),
+            ("sts.amazonaws.com", "amazonaws.com"),
+            ("www.alice.github.io", "alice.github.io"),
+            ("8.8.8.8", "8.8.8.8"),
+            ("localhost", "localhost"),
+        ] {
+            assert!(admits(allowed, host), "{allowed} covers {host}");
+        }
+        for (allowed, host) in [
+            ("a.example.com", "otherexample.com"),
+            ("alice.github.io", "bob.github.io"),
+            ("alice.github.io", "github.io"),
+            ("github.io", "alice.github.io"),
+            ("com.cn", "example.com.cn"),
+            ("sts.amazonaws.com", "victim.s3.amazonaws.com"),
+            ("8.8.8.8", "a.8.8.8.8"),
+        ] {
+            assert!(!admits(allowed, host), "{allowed} does not cover {host}");
+        }
+        let kinds = ["a.example.com", "github.io"].map(|host| EgressSite::of(host).unwrap().kind());
+        assert_eq!(kinds, [EgressSiteKind::Domain, EgressSiteKind::Host]);
     }
 
     fn basis() -> EgressPassBasis {

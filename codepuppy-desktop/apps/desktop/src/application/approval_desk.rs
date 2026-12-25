@@ -39,8 +39,7 @@ use codepuppy_permissions::egress_cua::{
     InteractiveConfirmation, MAX_COMPUTER_USE_SESSION_MILLIS, ScreenSignal,
 };
 use codepuppy_permissions::egress_documents::{
-    EgressGrantRecord, EgressPassBasis, EgressPassRecord, EgressSite, EgressSiteKind, EgressSitesDocument, PassLines,
-    pass_lines,
+    EgressGrantRecord, EgressPassBasis, EgressPassRecord, EgressSite, EgressSitesDocument, PassLines, pass_lines,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
 use codepuppy_permissions::free_writes::OpenPlace;
@@ -1129,13 +1128,12 @@ impl EgressState {
 
     /// `sites` are the ones that hold now. What a site that went had allowed ends with it.
     fn adopt(&mut self, sites: EgressSitesDocument) {
-        let hosts = |document: &EgressSitesDocument| -> BTreeSet<String> {
-            document.sites().iter().map(|record| record.site.value().to_owned()).collect()
-        };
-        let (kept, known) = (hosts(&sites), self.sites.as_ref().map(hosts).unwrap_or_default());
+        let known = self.sites.iter().flat_map(|known| known.sites());
+        let gone = known.filter(|known| !sites.sites().iter().any(|kept| kept.site == known.site));
+        let gone: Vec<_> = gone.filter_map(|record| record.site.rule().ok()).collect();
         for served in &mut self.served {
-            for gone in known.difference(&kept) {
-                served.policy.withdraw_host(gone).ok();
+            for site in &gone {
+                served.policy.withdraw_site(site);
             }
             for rule in sites.sites().iter().filter_map(|record| record.site.rule().ok()) {
                 served.policy.set_rule(rule);
@@ -1229,10 +1227,9 @@ impl EgressDesk {
         self.save_sites(&sites)
     }
 
-    /// Remembers the host of `destination` on every port: on disk first, then in force.
+    /// Remembers the site of `destination` on every port: on disk first, then in force.
     fn remember(&self, destination: &EgressDestination, at: SavedAt) -> Result<(), MutationFailure<StorageFailure>> {
-        let site = EgressSite::new(EgressSiteKind::Host, destination.host())
-            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        let site = EgressSite::of(destination.host()).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         let _writing = lock(&self.writing);
         let mut sites = self.read_sites().map_err(MutationFailure::definite)?;
         sites.remember(site, at);
@@ -1246,14 +1243,16 @@ impl EgressDesk {
     /// passed, or whose engine or account is gone, is not, unless its site was remembered in time.
     fn allow(&self, request: &ApprovalRequestId, destination: &EgressDestination, decision: DecisionId) -> bool {
         let (mut state, now) = (lock(&self.state), self.clock.monotonic());
+        // Its site lets it through already, so nothing is allowed for this run.
+        if state.served.iter().any(|served| served.policy.effective_effect(destination) == Some(RuleEffect::Allow)) {
+            return true;
+        }
         let held = state.questions.iter().position(|question| &question.held.request == request);
         let open = held.filter(|index| state.questions.get(*index).is_some_and(|held| state.is_open(held, now)));
         let Some((index, proxy, fence)) =
             open.and_then(|index| state.questions.get(index).map(|held| (index, held.proxy, held.fence)))
         else {
-            let remembered =
-                |served: &ServedProxy| served.policy.effective_effect(destination) == Some(RuleEffect::Allow);
-            return state.served.iter().any(remembered);
+            return false;
         };
         state.approvals += 1;
         let lease = LeaseId::new(state.approvals);

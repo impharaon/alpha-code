@@ -684,6 +684,7 @@ messages! {
     SettingsAllowedOther = "settings.allowed.other" { zh: "能力", en: "Capability" }
     SettingsNetworkSites = "settings.network.sites" { zh: "联网站点 · 全局", en: "Network sites · All projects" }
     SettingsNetworkSite = "settings.network.site" { zh: "站点 / 地址", en: "Site / address" }
+    SettingsNetworkSubdomains = "settings.network.subdomains" { zh: "含子域", en: "incl. subdomains" }
     SettingsNetworkState = "settings.network.state" { zh: "状态", en: "Status" }
     SettingsNetworkTime = "settings.network.time" { zh: "时间", en: "Time" }
     SettingsNetworkPassCount = "settings.network.pass-count" { zh: "放行次数", en: "Times allowed" }
@@ -1626,6 +1627,8 @@ messages! {
     ApprovalAllowOnce = "approval.allow-once" { zh: "允许一次", en: "Allow once" }
     ApprovalAllowSession = "approval.allow-session" { zh: "本次会话内允许", en: "Allow for this session" }
     ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
+    ApprovalWholeSite = "approval.whole-site" { zh: "{} 含子域", en: "{} and subdomains" }
+    ApprovalOneHost = "approval.one-host" { zh: "仅 {}", en: "{} only" }
     ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
     ApprovalDismiss = "approval.dismiss" { zh: "收起", en: "Collapse" }
     ApprovalGone = "approval.gone" { zh: "这个请求已经处理过或撤回，不用再批准", en: "This request was already answered or withdrawn." }

@@ -18,6 +18,7 @@ use codepuppy_contracts::entities::{ApprovalRequestId, DecisionId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, UtcTimestamp};
 
+use crate::public_suffix::registered_domain;
 use crate::rules::{CapabilityRule, ExecutionContext, PolicySelector, RuleEffect};
 
 // ── egress ─────────────────────────────────────────────────────────────────────────────────
@@ -84,6 +85,8 @@ impl EgressDestination {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EgressSiteRule {
     host: String,
+    /// `host` is a registered domain, and the rule covers every name of its owner.
+    is_domain: bool,
     port: Option<u16>,
     pub effect: RuleEffect,
 }
@@ -93,7 +96,13 @@ impl EgressSiteRule {
         if port == Some(0) {
             return Err(EgressError::InvalidPort);
         }
-        Ok(Self { host: normalize_egress_host(host)?, port, effect })
+        Ok(Self { host: normalize_egress_host(host)?, is_domain: false, port, effect })
+    }
+
+    /// Lets a whole site through, on every port: `domain`, which its owner registered, and every name below it.
+    /// Names that others hold below it (`bucket.s3.amazonaws.com` below `amazonaws.com`) are sites of their own.
+    pub fn whole_site(domain: &str) -> Result<Self, EgressError> {
+        Ok(Self { is_domain: true, ..Self::new(domain, None, RuleEffect::Allow)? })
     }
 
     pub fn host(&self) -> &str {
@@ -113,7 +122,7 @@ impl EgressSiteRule {
         }
     }
 
-    /// The capability rule that persists this site rule.
+    /// The capability rule that persists this site rule. It names one host, so of a whole site the domain alone.
     pub fn to_capability_rule(&self) -> CapabilityRule {
         CapabilityRule {
             selector: PolicySelector::EgressHost { host: self.host.clone(), port: self.port },
@@ -123,11 +132,12 @@ impl EgressSiteRule {
     }
 
     fn covers(&self, destination: &EgressDestination) -> bool {
-        self.host == destination.host && self.port.is_none_or(|port| port == destination.port)
+        let site = if self.is_domain { registered_domain(&destination.host) } else { Some(destination.host()) };
+        site == Some(self.host.as_str()) && self.port.is_none_or(|port| port == destination.port)
     }
 
-    fn same_key(&self, host: &str, port: Option<u16>) -> bool {
-        self.host == host && self.port == port
+    fn same_key(&self, other: &Self) -> bool {
+        (&self.host, self.is_domain, self.port) == (&other.host, other.is_domain, other.port)
     }
 }
 
@@ -299,7 +309,7 @@ impl EgressPolicy {
     }
 
     fn upsert(&mut self, rule: EgressSiteRule) {
-        match self.rules.iter_mut().find(|existing| existing.same_key(&rule.host, rule.port)) {
+        match self.rules.iter_mut().find(|existing| existing.same_key(&rule)) {
             Some(existing) => existing.effect = rule.effect,
             None => self.rules.push(rule),
         }
@@ -330,11 +340,10 @@ impl EgressPolicy {
         self.revalidate()
     }
 
-    /// Removes a site rule; returns the leases whose tunnels must close.
-    pub fn revoke_rule(&mut self, host: &str, port: Option<u16>) -> Result<Vec<LeaseId>, EgressError> {
-        let host = normalize_egress_host(host)?;
-        self.rules.retain(|rule| !rule.same_key(&host, port));
-        Ok(self.revalidate())
+    /// Removes the rule for what `site` names; returns the leases whose tunnels must close.
+    pub fn revoke_rule(&mut self, site: &EgressSiteRule) -> Vec<LeaseId> {
+        self.rules.retain(|rule| !rule.same_key(site));
+        self.revalidate()
     }
 
     /// Whether the user approved this destination under the current identity and nothing ended that.
@@ -348,18 +357,17 @@ impl EgressPolicy {
                 .any(|pass| pass.destination == *destination && matches!(pass.basis, PassBasis::Approval { .. }))
     }
 
-    /// Takes back everything the user allowed for `host`, on every port: its host-wide rule and the
-    /// approvals of its destinations. Returns the leases whose tunnels must close.
-    pub fn withdraw_host(&mut self, host: &str) -> Result<Vec<LeaseId>, EgressError> {
-        let normal = normalize_egress_host(host)?;
-        let mut ended = self.revoke_rule(&normal, None)?;
-        let approved = self.passes.values().filter(|pass| pass.destination.host == normal);
+    /// Takes back everything the user allowed for `site`: its rule and the approvals of the destinations
+    /// it covers. Returns the leases whose tunnels must close.
+    pub fn withdraw_site(&mut self, site: &EgressSiteRule) -> Vec<LeaseId> {
+        let mut ended = self.revoke_rule(site);
+        let approved = self.passes.values().filter(|pass| site.covers(&pass.destination));
         let approved: Vec<LeaseId> = approved.map(|pass| pass.lease).collect();
         for lease in approved {
             self.passes.remove(&lease);
             ended.push(lease);
         }
-        Ok(ended)
+        ended
     }
 
     /// A new identity: every pass of the old one ends; returns their leases.

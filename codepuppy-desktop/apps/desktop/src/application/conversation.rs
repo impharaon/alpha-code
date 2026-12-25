@@ -988,15 +988,21 @@ impl HostCore {
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
-        if let Some(card) = props.approval.as_mut()
-            && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
-        {
-            // It is allowed for the session at most, which the card says next to the button.
+        if let Some((card, asked)) = props.approval.as_mut().zip(approval) {
             let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
-            let [always, session] =
-                [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
-            card.allow_always = true;
-            card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+            match &asked.facts.action {
+                ApprovalAction::ComputerUse { .. } => {
+                    // It is allowed for the session at most, which the card says next to the button.
+                    let [always, session] = [Message::ApprovalAllowAlways, Message::ApprovalAllowSession]
+                        .map(|message| catalog.text(message));
+                    card.allow_always = true;
+                    card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+                }
+                ApprovalAction::NetworkTunnel { destination } => {
+                    card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
+                }
+                _ => {}
+            }
         }
         if props.approval.is_none() {
             // What the engine waits for comes first.

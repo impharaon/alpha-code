@@ -301,9 +301,11 @@ fn allows_what_the_released_side_does(world: &World) {
         rule("shell", "git status *", "2026-12-16T02:05:00.000Z"),
         rule("websearch", "*", "2026-12-15T09:40:00.000Z"),
     ];
-    let site = |host: &str, at: &str| json!({ "site": { "kind": "host", "value": host }, "at": at });
-    let sites =
-        [site("github.com", "2026-12-17T01:12:30.000Z"), site("registry.npmjs.org", "2026-12-19T08:03:10.000Z")];
+    let site = |kind: &str, value: &str, at: &str| json!({ "site": { "kind": kind, "value": value }, "at": at });
+    let sites = [
+        site("domain", "github.com", "2026-12-17T01:12:30.000Z"),
+        site("host", "203.0.113.9", "2026-12-19T08:03:10.000Z"),
+    ];
     let session = SessionId::new("ses_before").unwrap();
     let session = EgressSessionRef { generation: 1, session, directory: world.directory() };
     let basis = EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Allow }], 1).unwrap();

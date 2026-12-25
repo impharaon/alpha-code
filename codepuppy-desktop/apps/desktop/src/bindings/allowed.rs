@@ -70,7 +70,8 @@ impl SiteId {
 pub(crate) fn sites(listing: &EgressListing, going: &BTreeSet<String>, offset: i16) -> SitesView {
     let row = |what: SiteId, site: String, term, allowed| {
         let id = what.id();
-        SiteRow { is_going: going.contains(&id), id, site, term, allowed }
+        let is_domain = matches!(&what, SiteId::Site(site) if site.kind() == EgressSiteKind::Domain);
+        SiteRow { is_going: going.contains(&id), id, site, is_domain, term, allowed }
     };
     let always = listing.sites.iter().map(|record| {
         let allowed = saved(&record.at, |at| moment(at, offset));

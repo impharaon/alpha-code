@@ -1047,6 +1047,8 @@ mod approvals {
         refresh(&mut rt1);
         refresh(&mut rt2);
         assert_eq!((drawn(&rt1).as_deref(), drawn(&rt2).as_deref()), (Some(SITE), Some(SITE)));
+        let covered = text_of(&rt1, &card("detail"));
+        assert_eq!(covered.as_deref(), Some("example.com 含子域"), "the card says what always covers");
         assert!(engine.dialled().is_empty(), "nothing is dialled before the user answered");
         press_only(&mut rt1, &card("allow-always"));
         answer_drawn(&rt2, ApprovalAnswer::Deny).unwrap();
@@ -1056,7 +1058,7 @@ mod approvals {
         assert_eq!((host.job_error(rt1.state.window()), host.job_error(rt2.state.window())), (None, GONE));
         assert_eq!((drawn(&rt1), drawn(&rt2)), (None, None));
         let sites = engine.desk.sites().unwrap();
-        assert_eq!(sites.iter().map(|record| record.site.value()).collect::<Vec<_>>(), ["docs.example.com"]);
+        assert_eq!(sites.iter().map(|record| record.site.value()).collect::<Vec<_>>(), ["example.com"]);
         assert!(!composition.policy.path(PolicyDocument::CapabilityRules).exists(), "it is no tool's rule");
 
         // Taking the site back closes what is open under it and asks again.
@@ -1140,28 +1142,28 @@ mod approvals {
         press(&mut rt, &card("allow-always"));
         engine.tunnelled(&mut client);
         let saved = concat!(
-            r#"{"v":1,"sites":[{"site":{"kind":"host","value":"docs.example.com"},"at":"2025-12-06T05:46:40.000Z"}]}"#,
+            r#"{"v":1,"sites":[{"site":{"kind":"domain","value":"example.com"},"at":"2025-12-06T05:46:40.000Z"}]}"#,
             "\n"
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
 
-        // Another start of the application asks about nothing it was allowed, and about anything else.
+        // Another start of the application asks about no name of the site, and about any other.
         let restarted = Engine::new(&composition, world.clock.clone());
         host.serve_egress(Arc::clone(&restarted.desk));
-        let mut again = restarted.connect("docs.example.com:8443");
+        let mut again = restarted.connect("www.docs.example.com:8443");
         let mut far = restarted.tunnelled(&mut again);
-        let mut below = restarted.connect("www.docs.example.com:443");
-        poll_until(&host, "the card of the name below", |host| !pending(host).is_empty());
+        let mut once = restarted.connect("docs.example.org:443");
+        poll_until(&host, "the card of the other site", |host| !pending(host).is_empty());
         refresh(&mut rt);
         press(&mut rt, &card("allow-once"));
-        let mut other = restarted.tunnelled(&mut below);
-        assert_eq!(names(&restarted), ["docs.example.com"], "allowed once is not remembered");
+        let mut other = restarted.tunnelled(&mut once);
+        assert_eq!(names(&restarted), ["example.com"], "allowed once is not remembered");
 
         // Taken back, the site loses its connection and the others keep theirs.
         let site = restarted.desk.sites().unwrap()[0].site.clone();
         restarted.desk.forget_site(&site).unwrap();
         assert!(closed(&mut again) && closed(&mut far));
-        below.write_all(b"more").unwrap();
+        once.write_all(b"more").unwrap();
         other.read_exact(&mut [0; 4]).unwrap();
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"v\":1,\"sites\":[]}\n");
     }
@@ -1193,7 +1195,7 @@ mod approvals {
     /// ends the connections of that site alone, and the next one is asked about.
     #[test]
     fn a_site_is_taken_back_on_the_page_and_its_connection_ends_at_once() {
-        const ONCE: &str = "once.example.com:443";
+        const ONCE: &str = "once.example.org:443";
         let root = TempRoot::new("c5-site-page", BuildChannel::Dev);
         let composition = sealed_composition(&root);
         let world = World::new(clock());
@@ -1217,7 +1219,7 @@ mod approvals {
         let (mut always, mut far_always) = open(SITE, "allow-always");
         let (mut once, mut far_once) = open(ONCE, "allow-once");
         let shows = |sites: &'static [&'static str]| move |rt: &Runtime<WindowShell>| listed_sites(rt) == sites;
-        until(&mut settings, "both sites, the newest first", shows(&[ONCE, "docs.example.com"]));
+        until(&mut settings, "both sites, the newest first", shows(&[ONCE, "example.com"]));
 
         press(&mut settings, &list_item_key(SITES, 1));
         assert!(closed(&mut always) && closed(&mut far_always));
@@ -1231,7 +1233,7 @@ mod approvals {
 
         // What cannot be written down counts no more all the same, and the page says that it would again.
         let (mut always, _far) = open(SITE, "allow-always");
-        until(&mut settings, "the site", shows(&["docs.example.com"]));
+        until(&mut settings, "the site", shows(&["example.com"]));
         let path = composition.policy.path(PolicyDocument::EgressSites);
         let may = |mode| {
             use std::os::unix::fs::PermissionsExt;
@@ -1243,10 +1245,10 @@ mod approvals {
         until(&mut settings, "what became of it", |rt| element(rt, "settings/sites-failed").is_some());
         may(0o700);
         let kept = || std::fs::read_to_string(path).unwrap();
-        assert!(names(&engine).is_empty() && kept().contains("docs.example.com"), "{}", kept());
+        assert!(names(&engine).is_empty() && kept().contains("example.com"), "{}", kept());
         press(&mut settings, "settings/sites-failed:retry");
         until(&mut settings, "the end of it", |rt| element(rt, "settings/sites-failed").is_none());
-        assert!(!kept().contains("docs.example.com") && listed_sites(&settings).is_empty(), "{}", kept());
+        assert!(!kept().contains("example.com") && listed_sites(&settings).is_empty(), "{}", kept());
     }
 
     #[test]

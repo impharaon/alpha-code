@@ -2,7 +2,7 @@
 //! row that takes it back (`settings-tools.tsx` and `settings-network-egress.tsx` of the released client).
 
 use codepuppy_ui::components::{
-    Badge, BadgeLook, Button, DataCell, DataColumn, DataTable, InlineNotice, SettingGroup, Text, TextSize,
+    Badge, BadgeLook, Button, DataCell, DataColumn, DataTable, Ink, InlineNotice, SettingGroup, Text, TextSize,
 };
 use codepuppy_ui::{ChoiceLabel, Message, Node, Tone, UiIntent, nodes};
 
@@ -70,6 +70,8 @@ pub struct SiteRow {
     /// Names what is taken back, in the words of whoever keeps the sites.
     pub id: String,
     pub site: String,
+    /// It is allowed with every name below it.
+    pub is_domain: bool,
     pub term: SiteTerm,
     pub allowed: Moment,
     pub is_going: bool,
@@ -177,8 +179,15 @@ pub(crate) fn sites(view: &SitesView) -> Node {
             SiteTerm::Always => (Message::SettingsNetworkAlways, BadgeLook::Tone(Tone::Success)),
             SiteTerm::ThisRun => (Message::SettingsNetworkThisRun, BadgeLook::Outline),
         };
+        let key = format!("settings/site#{at}");
+        let site = if row.is_domain {
+            let below = Text::new(format!("settings/site-below#{at}"), Message::SettingsNetworkSubdomains);
+            DataCell::nodes(nodes![Text::new(key, row.site.clone()).one_line(), below.ink(Ink::Muted).one_line()])
+        } else {
+            place(key, &row.site)
+        };
         shown.row([
-            place(format!("settings/site#{at}"), &row.site),
+            site,
             DataCell::nodes(nodes![Badge::new(format!("settings/site-term#{at}"), words).look(look)]),
             row.allowed.cell(),
             remove(SITES, at, row.is_going),

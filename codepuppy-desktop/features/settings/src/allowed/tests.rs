@@ -54,6 +54,7 @@ fn a_site_says_how_long_it_is_allowed_and_is_taken_back() {
     let site = |id: &str, term| SiteRow {
         id: id.to_owned(),
         site: format!("{id}.test"),
+        is_domain: term == SiteTerm::Always,
         term,
         allowed: Moment::default(),
         is_going: false,
@@ -67,6 +68,9 @@ fn a_site_says_how_long_it_is_allowed_and_is_taken_back() {
     let page = is_whole(sites(&view));
     let term = |at| page.component::<Badge>(&format!("settings/site-term#{at}")).unwrap().label.clone();
     assert_eq!([term(0), term(1)], [Message::SettingsNetworkAlways, Message::SettingsNetworkThisRun].map(Into::into));
+    let below = page.component::<Text>("settings/site-below#0").unwrap();
+    assert_eq!(below.words, Message::SettingsNetworkSubdomains.into(), "with the names below it");
+    assert!(page.find("settings/site-below#1").is_none(), "one place, and no more");
     let retry = page.component::<Button>("settings/sites-failed:retry").unwrap();
     assert_eq!(retry.press, Some(UiIntent::Command(RETRY_SITE)), "it may have gone from the list");
     assert!(page.find("settings/sites-unsaved").is_some() && page.find("settings/passes").is_none());

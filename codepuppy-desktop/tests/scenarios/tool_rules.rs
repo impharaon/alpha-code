@@ -302,7 +302,7 @@ fn no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so() {
 fn a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_back() {
     let machine = machine("tool-rules-sites");
     let mut run = Run::start(&machine);
-    let (free, asked_about) = ("free.example.test", "asked.example.test");
+    let (free, asked_about) = ("www.free.test", "www.asked.test");
     assert_eq!(run.connects("free", free, &[]), (Vec::new(), true), "nobody is asked in the automatic tier");
     let place = |site: &str| format!("{site}:443");
     let lists = |rt: &Runtime<WindowShell>, key: &str| {
@@ -315,9 +315,9 @@ fn a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_bac
     press(&mut run.chat, "conversation/tier-ask");
     let (asked, is_through) = run.connects("asked", asked_about, &["allow-once", "allow-always"]);
     assert_eq!((asked.last(), is_through), (Some(&place(asked_about)), true));
-    until(&mut run.tools, "the site", |rt| lists(rt, "settings/site") == Some(asked_about.to_owned().into()));
-    let (asked, is_through) = run.connects("again", asked_about, &["allow-once"]);
-    assert_eq!((asked.len(), is_through), (1, true), "only the command is asked about: {asked:?}");
+    until(&mut run.tools, "the site", |rt| lists(rt, "settings/site") == Some("asked.test".to_owned().into()));
+    let (asked, is_through) = run.connects("again", "docs.asked.test", &["allow-once"]);
+    assert_eq!((asked.len(), is_through), (1, true), "a name of the site is not asked about: {asked:?}");
 
     press(&mut run.tools, &list_item_key(SITES, 0));
     until(&mut run.tools, "no site", |rt| lists(rt, "settings/site").is_none());

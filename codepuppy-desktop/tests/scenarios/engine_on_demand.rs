@@ -194,6 +194,7 @@ fn a_part_of_the_application_that_is_gone_is_named_in_the_window() {
         ("engine-node-missing", Message::ConversationNodeMissing),
         ("engine-files-missing", Message::ConversationEngineIncomplete),
         ("engine-not-installed", Message::ConversationEngineIncomplete),
+        ("engine-chats-not-copied", Message::ConversationChatsNotCopied),
     ];
     // The engine was whole before, so it is known which models it has.
     host.models_action(window, ModelsAction::TogglePicker).unwrap();

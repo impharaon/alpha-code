@@ -6,8 +6,8 @@ use super::*;
 use feature_conversation::SubmissionState;
 
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
-use crate::bindings::gone;
 use crate::bindings::updates::{self as updates_binding, UpdatePress};
+use crate::bindings::{broken, gone};
 use crate::windows::PresentedWorkspace;
 
 /// A place of the window frame.
@@ -145,6 +145,7 @@ impl Unsent {
             SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),
             SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
             SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
+            SendNotice::ChatsNotCopied => Some(HostError::OperationRefused(Message::ConversationChatsNotCopied)),
             SendNotice::CommandUnread => Some(HostError::OperationRefused(Message::ConversationCommandUnread)),
             SendNotice::Held | SendNotice::Follows | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
         }
@@ -170,6 +171,7 @@ impl DesktopHost {
             _ => {}
         }
         let taken = match place {
+            Place::Page | Place::Rail if broken::is_of(&intent) => self.broken_intent(window, place, intent),
             Place::Page => self.take_on_page(window, surface, intent),
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),

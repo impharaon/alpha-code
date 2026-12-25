@@ -1019,6 +1019,10 @@ messages! {
         zh: "应用缺少引擎文件，没有发送，草稿已保留，请重新安装",
         en: "The app is missing engine files, so nothing was sent. Your draft is kept. Install the app again."
     }
+    ConversationChatsNotCopied = "conversation.chats-not-copied" {
+        zh: "引擎更新前没能备份对话，没有发送，草稿已保留，请确认磁盘还有空间后再发一次",
+        en: "Your chats couldn’t be backed up before the engine update, so nothing was sent. Your draft is kept. Check that there is free disk space and send again."
+    }
     ConversationCommandUnread = "conversation.command-unread" {
         zh: "没有读到命令列表，这条消息没有发送，草稿已保留，请再发一次",
         en: "The command list couldn’t be read, so this message wasn’t sent. Your draft is kept; send it again."
@@ -1324,6 +1328,9 @@ messages! {
         en: "It may have been deleted, or it is on another engine."
     }
     ShellGoneHome = "shell.gone.home" { zh: "回到首页", en: "Go to home" }
+    ShellBrokenTitle = "shell.broken.title" { zh: "这一块界面出错了", en: "This part of the app ran into a problem" }
+    ShellBrokenDetail = "shell.broken.detail" { zh: "其他部分不受影响。", en: "Everything else is unaffected." }
+    ShellBrokenReload = "shell.broken.reload" { zh: "重新加载此区域", en: "Reload this area" }
     PaletteTitle = "palette.title" { zh: "搜索与命令", en: "Search and commands" }
     PaletteHint = "palette.hint" {
         zh: "搜索对话、文件、扩展、设置与操作",
@@ -1487,6 +1494,57 @@ messages! {
     }
     UpdateNews = "update.news" { zh: "已更新到 {}", en: "Updated to {}" }
     UpdateNewsShow = "update.news.show" { zh: "更新内容", en: "What's new" }
+    RecoveryKicker = "recovery.kicker" { zh: "恢复", en: "RECOVERY" }
+    RecoveryRunning = "recovery.running" { zh: "正在执行恢复操作…", en: "Running recovery action…" }
+    RecoveryNotDone = "recovery.not-done" {
+        zh: "操作未完成，请选择其他安全选项。",
+        en: "The action did not finish. Choose another safe option."
+    }
+    RecoveryPrivacy = "recovery.privacy" {
+        zh: "出错记录里没有文件路径和密钥。",
+        en: "The error record contains no file paths or keys."
+    }
+    RecoveryDamagedTitle = "recovery.damaged.title" { zh: "会话数据需要恢复", en: "Session data needs recovery" }
+    RecoveryDamagedSummary = "recovery.damaged.summary" {
+        zh: "启动时发现本机的对话记录读不出来。为了不弄坏数据，已先暂停启动。",
+        en: "Your local conversation history could not be read at startup. Startup is paused so nothing gets damaged."
+    }
+    RecoveryDamagedCard = "recovery.damaged.card" { zh: "对话记录损坏", en: "Conversation history damaged" }
+    RecoveryDamagedBackup = "recovery.damaged.backup" {
+        zh: "可以从最近一次可用备份恢复；损坏的数据会保留，不会被静默删除。",
+        en: "Restore the latest available backup. Corrupt data is preserved and never silently deleted."
+    }
+    RecoveryDamagedNoBackup = "recovery.damaged.no-backup" {
+        zh: "没有可确认的备份。建议退出应用并处理数据；仍可明确选择继续启动。",
+        en: "No verified backup is available. Exit and repair the data, or explicitly continue startup."
+    }
+    RecoveryNewerTitle = "recovery.newer.title" { zh: "数据版本高于当前应用", en: "Data is newer than this app" }
+    RecoveryNewerSummary = "recovery.newer.summary" {
+        zh: "此数据由更新版本的 Code Puppy 创建。继续运行可能造成不兼容写入。",
+        en: "This data was created by a newer Code Puppy version. Continuing may write incompatible data."
+    }
+    RecoveryNewerCard = "recovery.newer.card" { zh: "版本不兼容", en: "Incompatible version" }
+    RecoveryNewerDetail = "recovery.newer.detail" {
+        zh: "建议退出并升级应用。若必须继续，可以先创建已验证备份。",
+        en: "Exit and upgrade the app. If you must continue, create a verified backup first."
+    }
+    RecoveryFailedTitle = "recovery.failed.title" {
+        zh: "Code Puppy 启动准备没有完成",
+        en: "Code Puppy could not get ready to start"
+    }
+    RecoveryFailedSummary = "recovery.failed.summary" {
+        zh: "应用没有打开，你的数据都还在。",
+        en: "The app was not opened. Your data is safe."
+    }
+    RecoveryFailedCard = "recovery.failed.card" { zh: "没能启动", en: "Not started" }
+    RecoveryFailedDetail = "recovery.failed.detail" {
+        zh: "退出后再打开一次。还是不行时，把下面这句话发给我们。",
+        en: "Exit and open the app again. If that doesn’t help, send us the line below."
+    }
+    RecoveryRestore = "recovery.restore" { zh: "从最近备份恢复", en: "Restore latest backup" }
+    RecoveryBackUp = "recovery.back-up" { zh: "备份后继续", en: "Back up and continue" }
+    RecoveryContinue = "recovery.continue" { zh: "仍要继续启动", en: "Continue startup anyway" }
+    RecoveryQuit = "recovery.quit" { zh: "退出应用（推荐）", en: "Exit app (recommended)" }
     CommonClose = "common.close" { zh: "关闭", en: "Close" }
     CommonClear = "common.clear" { zh: "清除", en: "Clear" }
     CommonExpand = "common.expand" { zh: "展开", en: "Expand" }

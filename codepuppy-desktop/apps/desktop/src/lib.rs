@@ -19,6 +19,7 @@ pub mod bootstrap;
 pub mod commands;
 pub mod composition;
 pub mod navigation;
+pub mod recovery;
 pub mod runtime;
 pub mod shell;
 pub mod waiting;
@@ -28,6 +29,7 @@ pub mod windows;
 pub mod bindings {
     pub mod account;
     pub mod automation;
+    pub mod broken;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
@@ -65,6 +67,7 @@ pub use composition::{
     SettingsPortsBox, StartOrder, WalletPagePort, compose, compose_with_sealer,
 };
 pub use navigation::Surface;
+pub use recovery::{RecoveryAction, RecoveryWindow, Trouble};
 pub use runtime::TaskSubmitError;
 pub use shell::{WALLET_SIZE, WalletShell, WindowShell};
 pub use waiting::WaitingWindow;

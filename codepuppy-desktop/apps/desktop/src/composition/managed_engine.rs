@@ -68,11 +68,13 @@ use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
 };
+use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::account_link::AccountLink;
+use super::chats::{copy_before_change, database_of};
 use super::connectors::PackagedCredentials;
 use super::egress::EngineEgress;
 use super::engine::{
@@ -151,6 +153,13 @@ impl EngineInstall {
         packaged_resources(executable).map(|own| Self::in_runtimes(&own.join(relative_path(LayoutKey::Runtimes))))
     }
 
+    /// The one a start of this application uses: its own, or that of the data root for a program that is part
+    /// of no application.
+    pub fn of_this_application(layout: &ResolvedDataLayout) -> Self {
+        let own = own_executable().and_then(|program| Self::packaged(&program));
+        own.unwrap_or_else(|| Self::bundled(layout))
+    }
+
     fn in_runtimes(runtimes: &Path) -> Self {
         let engine = runtimes.join("engine");
         let node = match host_target() {
@@ -183,6 +192,12 @@ impl EngineInstall {
     /// Whether everything a start needs is there now.
     pub fn is_materialized(&self) -> bool {
         self.missing().is_none()
+    }
+
+    /// The migrations its engine runs on the database of the chats, from the list beside its entry; `None` for
+    /// one without a list, and then nothing is concluded from them.
+    pub fn migrations(&self) -> Option<EngineMigrations> {
+        EngineMigrations::read(&self.entry.with_file_name(MIGRATIONS))
     }
 
     /// The skills that come with this installation, beside its entry; `None` for one without any.
@@ -225,6 +240,18 @@ impl MissingEngine {
         let AcquireError::StartFailed(failure) = error else { return None };
         Self::ALL.into_iter().find(|missing| missing.code() == failure.code.as_str())
     }
+}
+
+/// The list of the migrations an engine runs, beside its entry (`scripts/native-package/engine-runtime.ts`).
+const MIGRATIONS: &str = "migrations.json";
+
+/// What a start says that was not begun because the chats could not be copied before an engine changes them.
+const CHATS_NOT_COPIED: &str = "engine-chats-not-copied";
+
+/// Whether the start that ended with `error` was not begun for want of a copy of the chats. The next one tries
+/// again.
+pub fn chats_were_not_copied(error: &AcquireError) -> bool {
+    matches!(error, AcquireError::StartFailed(failure) if failure.code.as_str() == CHATS_NOT_COPIED)
 }
 
 /// What a start says that was not begun because an engine that ran before may still run.
@@ -810,6 +837,8 @@ pub struct ManagedEngineActivator {
     desk: Arc<EngineDesk>,
     layout: ResolvedDataLayout,
     storage: EngineStoragePaths,
+    /// What its engines write the chats into.
+    chats: ChatsDatabase,
     policy: PolicyJsonStores,
     user_config: EngineConfigFiles,
     /// What the engines read first of all.
@@ -1155,10 +1184,9 @@ impl ManagedEngineActivator {
         read_variable: impl Fn(&str) -> Option<String>,
         ownership: &RootOwnership,
     ) -> Result<Self, CompositionError> {
-        let mut config = ManagedEngineConfig::bundled(&resolve_data_layout(layout)?).switched_by(read_variable);
-        if let Some(own) = own_executable().and_then(|program| EngineInstall::packaged(&program)) {
-            config.install = own;
-        }
+        let data = resolve_data_layout(layout)?;
+        let mut config = ManagedEngineConfig::bundled(&data).switched_by(read_variable);
+        config.install = EngineInstall::of_this_application(&data);
         Self::new(layout, roots, config, ownership)
     }
 
@@ -1195,6 +1223,7 @@ impl ManagedEngineActivator {
             supervisor,
             desk,
             storage: resolve_engine_storage(&layout, roots, None)?,
+            chats: database_of(&layout, roots)?,
             policy: PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening)),
             user_config: EngineConfigFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
@@ -1617,6 +1646,8 @@ impl EngineActivatorPort for ManagedEngineActivator {
             computer_use,
         })?;
         self.pin_catalog(start.generation)?;
+        let copied = copy_before_change(&self.chats, &self.config.install, self.clock.as_ref());
+        copied.map_err(|_| StartFailure::clean(CHATS_NOT_COPIED))?;
         // Preparing it took a while.
         self.models_of(start.account_epoch)?;
         // It asks its host while it starts already.

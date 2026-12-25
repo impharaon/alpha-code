@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use codepuppy_platform::system::app_update::AppUpdatePort;
 
+use super::pages::Place;
 use super::use_cases::WindowPart;
 use super::*;
 
+pub(crate) mod broken;
 mod news;
 pub mod updates;
 
@@ -58,6 +60,8 @@ pub(crate) struct SystemWindow {
     listens: bool,
     /// What is new in this release is open to read.
     reads_news: bool,
+    /// The pages that failed, by their place and the page the window showed.
+    broken: Vec<(Place, Surface)>,
 }
 
 impl SystemWindow {

@@ -1280,6 +1280,75 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
     assert!(!left.status.success(), "a process of the engine's group is left");
 }
 
+/// An engine changes the database of the chats as it starts on that of an older one. The chats are copied
+/// before, and without a copy it does not start and nothing is lost of what the user wrote.
+#[test]
+fn the_chats_are_copied_before_an_engine_changes_them() {
+    let root = TempRoot::new("g6-chats", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let entry = folder.join("engine.mjs");
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &entry).unwrap();
+    let known = r#"{"ids":["20260101_first","20261224_second"]}"#;
+    std::fs::write(folder.join("migrations.json"), known).unwrap();
+    let install = EngineInstall {
+        runtime: node(),
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let instance = root.claim();
+    let chats = root.path.join("opencode/data/opencode");
+    std::fs::create_dir_all(&chats).unwrap();
+    let sql = |database: &Path, sql: &str| {
+        let run = Command::new("/usr/bin/sqlite3").arg(database).arg(sql).output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        String::from_utf8(run.stdout).unwrap().trim().to_owned()
+    };
+    let older = "CREATE TABLE migration (id TEXT PRIMARY KEY); INSERT INTO migration VALUES ('20260101_first');
+        CREATE TABLE session (id TEXT); INSERT INTO session VALUES ('ses_kept');";
+    sql(&chats.join("opencode.db"), older);
+    // Nothing can be put where the copies go.
+    let backups = root.path.join("state/backups");
+    std::fs::remove_dir_all(&backups).ok();
+    std::fs::create_dir_all(backups.parent().unwrap()).unwrap();
+    std::fs::write(&backups, "in the way").unwrap();
+
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    save_own_key(&host, "sk-own");
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("hello engine", 0));
+    let says = codepuppy_ui::Message::ConversationChatsNotCopied.key();
+    let page = format!("{:?}", host.page(window));
+    assert!(page.contains(&format!("{says:?}")), "the window does not say why: {page}");
+
+    std::fs::remove_file(&backups).unwrap();
+    host.models_action(window, ModelsAction::Send).unwrap();
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("", 1), "{:?}", host.job_error(window));
+    let copies = std::fs::read_dir(&backups).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(sql(&copies[0], "SELECT id FROM session"), "ses_kept");
+    host.shutdown(Duration::from_secs(20));
+}
+
 /// The server that speaks the engine's protocol, where it asks its host `questions` before it says
 /// that it is ready, and prints every answer.
 fn asking_engine(questions: &Value) -> String {

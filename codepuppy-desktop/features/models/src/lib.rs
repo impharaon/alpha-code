@@ -65,6 +65,8 @@ pub enum SendNotice {
     NodeMissing,
     /// The application lacks its engine or a part of it, which only another installation brings back.
     EngineIncomplete,
+    /// The engine would change the chats of an older one, and they could not be copied before; nothing was sent.
+    ChatsNotCopied,
     /// The engine did not say whether the message calls a command; nothing was sent.
     CommandUnread,
     /// The engine definitely refused it; the draft is kept.
@@ -143,6 +145,9 @@ fn notice_node(notice: SendNotice) -> Node {
         }
         SendNotice::EngineIncomplete => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineIncomplete.key() }
+        }
+        SendNotice::ChatsNotCopied => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationChatsNotCopied.key() }
         }
         SendNotice::CommandUnread => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationCommandUnread.key() }

@@ -1865,7 +1865,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     ["another window beside it", edit(BOOTSTRAP, shown, `${other}.open_window(Surface::Models);\n    ${shown}`)],
     ["another host beside it", edit(BOOTSTRAP, shown, `let _second = ${other};\n    ${shown}`)],
     ["a host of the composition beside it", edit(BOOTSTRAP, shown, `let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());\n    ${shown}`)],
-    ["opened and never run", edit(BOOTSTRAP, "application(options, &[], instance)?.run(),", "drop(application(options, &[], instance)?),")],
+    ["opened and never run", edit(BOOTSTRAP, "Ok(app) => app.run(),", "Ok(app) => drop(app),")],
     ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    let mut window = ${other}.open_window(Surface::Models);`)],
     ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
     ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `choose_host!(options).open_window(Surface::Models);\n    ${shown}`)],

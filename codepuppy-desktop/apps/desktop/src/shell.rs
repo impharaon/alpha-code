@@ -34,6 +34,7 @@ use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
 use crate::application::pages::Place;
+use crate::application::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
 use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
@@ -743,7 +744,17 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     let take = move |shell: &mut WindowShell, intent| {
                         shell.host.take(shell.window, place, surface, intent);
                     };
-                    (place, render_node_in(node, context, parts, take))
+                    if !holds_a_page(place) {
+                        return (place, render_node_in(node, context, parts, take));
+                    }
+                    let drawn = unless_it_fails(place, Step::Screen, || render_node_in(node, context, parts, take));
+                    (
+                        place,
+                        drawn.unwrap_or_else(|| {
+                            shell.host.page_failed(shell.window, place, surface);
+                            render_node_in(&instead_of(place), context, parts, take)
+                        }),
+                    )
                 })
                 .collect();
             // What is about the account is drawn under its account epoch: a press on a frame of an earlier

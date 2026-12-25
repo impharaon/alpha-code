@@ -348,40 +348,55 @@
     },
     {
       "id": "boot.recovery",
-      "nativeOwnerCrate": "codepuppy-settings",
+      "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-settings/src/service.rs",
-        "codepuppy-desktop/apps/desktop/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/recovery.rs",
         "codepuppy-desktop/apps/desktop/src/bootstrap.rs",
-        "codepuppy-desktop/crates/codepuppy-settings/src/lib.rs"
+        "codepuppy-desktop/apps/desktop/src/composition/chats.rs",
+        "codepuppy-desktop/crates/codepuppy-storage/src/chats.rs",
+        "codepuppy-desktop/crates/codepuppy-settings/src/service.rs"
       ],
-      "requiredSymbols": ["repair", "quarantine_corrupt", "SettingsRepair", "LaunchError"],
+      "requiredSymbols": [
+        "RecoveryWindow",
+        "first_window",
+        "ChatsOfThisStart",
+        "ChatsDatabase",
+        "repair",
+        "LaunchError"
+      ],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes",
-        "codepuppy-desktop/features/settings/src/full/tests.rs::an_unreadable_document_keeps_tabs_theme_memory_and_repair"
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::damaged_chats_come_back_from_the_newest_copy_and_the_application_opens",
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::a_start_on_chats_it_cannot_use_opens_this_window_and_nothing_else",
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::a_start_that_fails_says_why_and_can_be_left",
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::a_copy_that_cannot_be_made_leaves_the_other_ways_open",
+        "codepuppy-desktop/tests/integration/production_composition_g6.rs::the_chats_are_copied_before_an_engine_changes_them",
+        "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes"
       ],
-      "provenBy": "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes",
+      "provenBy": "codepuppy-desktop/tests/scenarios/recovery_window.rs::damaged_chats_come_back_from_the_newest_copy_and_the_application_opens",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "只有设置文件能在页面上修复。启动失败时没有恢复窗口，错误只写到控制台。扩展账本的备份与恢复没有页面入口。"
+      "gap": "恢复窗口和设置修复可用；扩展账本的备份与恢复没有页面入口。候选包上没有打开过恢复窗口。"
     },
     {
       "id": "inline.surface-recovery",
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/bindings/status.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
         "codepuppy-desktop/apps/desktop/src/application/background.rs",
         "codepuppy-desktop/apps/desktop/src/composition/engine.rs"
       ],
-      "requiredSymbols": ["window_error", "record_intent_result", "LazyEngine"],
+      "requiredSymbols": ["unless_it_fails", "broken_intent", "record_intent_result", "LazyEngine", "RELOAD_KEY"],
       "verificationTests": [
+        "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
+        "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_goes_on_failing_leaves_a_way_out",
+        "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_rail_that_fails_leaves_the_page_beside_it_alone",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
-      "evidenceLevel": "④",
-      "status": "partial-with-gap",
-      "gap": "失败会写在出错的窗口里，引擎在下次需要时重启。没有单独的页面恢复界面和重试按钮。"
+      "provenBy": "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
+      "evidenceLevel": "③",
+      "status": "verified"
     },
     {
       "id": "dev.surface-map",
@@ -1832,9 +1847,6 @@
         "pinch-zoom-enabled-changed"
       ],
       "unservedChannels": [
-        "codepuppy-recovery-incident",
-        "recovery-boot-current",
-        "recovery-submit",
         "build-identity",
         "codepuppy-contract-health",
         "codepuppy-contract-failure",
@@ -1869,7 +1881,8 @@
         "relaunch",
         "codepuppy-environment",
         "codepuppy-surface-failure",
-        "record-fatal-renderer-error"
+        "record-fatal-renderer-error",
+        "codepuppy-recovery-incident"
       ],
       "nativeOwnerCrate": "codepuppy-settings",
       "nativeSourceFiles": [
@@ -1878,7 +1891,8 @@
         "codepuppy-desktop/apps/desktop/src/application/settings.rs",
         "codepuppy-desktop/apps/desktop/src/application/settings_writer.rs",
         "codepuppy-desktop/crates/codepuppy-ui/src/timeline.rs",
-        "codepuppy-desktop/apps/desktop/src/application/system/updates.rs"
+        "codepuppy-desktop/apps/desktop/src/application/system/updates.rs",
+        "codepuppy-desktop/apps/desktop/src/recovery.rs"
       ],
       "requiredSymbols": [
         "SettingsService",
@@ -1886,7 +1900,8 @@
         "SettingsWriter",
         "StartupTimeline",
         "settings_action",
-        "install_update"
+        "install_update",
+        "RecoveryWindow"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
@@ -1894,12 +1909,13 @@
         "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next_start",
         "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::links_that_arrive_before_any_window_is_ready_wait_and_land_in_order_on_the_first_frame",
-        "codepuppy-desktop/tests/scenarios/own_updates.rs::a_newer_release_is_fetched_by_itself_and_the_press_hands_it_over_and_quits"
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::a_newer_release_is_fetched_by_itself_and_the_press_hands_it_over_and_quits",
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::damaged_chats_come_back_from_the_newest_copy_and_the_application_opens"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "设置读写、修复、深链和菜单可用，检查和安装更新、更新说明也可用，版本号在「关于」里。没有契约不兼容提示和启动恢复窗口，触控板双指缩放也没有。候选包上只走过字号。",
+      "gap": "设置读写、修复、深链和菜单可用，检查和安装更新、更新说明、启动恢复窗口也可用，版本号在「关于」里。没有契约不兼容提示，触控板双指缩放也没有。候选包上只走过字号。",
       "justification": "原生只有一个进程：引擎由宿主按需启停，窗口由宿主直接管理，没有渲染进程和键值桥。渠道在编译时固定。",
       "absentInNative": ["pinch_zoom"]
     },

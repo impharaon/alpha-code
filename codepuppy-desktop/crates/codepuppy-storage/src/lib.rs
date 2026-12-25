@@ -6,6 +6,7 @@ pub mod account_store;
 pub mod app_store;
 pub mod approval_journal;
 pub mod capability_store;
+pub mod chats;
 pub mod custom_providers_document;
 pub mod data_wipe;
 pub mod domain_stores;

@@ -259,6 +259,8 @@ impl Turns {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::slice::from_ref;
+
     use codepuppy_contracts::entities::{InstallScope, PackageId};
 
     use super::*;
@@ -299,12 +301,12 @@ mod tests {
             (Mcp, None, None),
         ] {
             let (one, two) = (row("kit", "1", kind), row("kit", "2", kind));
-            assert_eq!(asks(&[], &[one.clone()], false), new, "a new one: {kind:?}");
-            assert_eq!(asks(&[one.clone()], &[two], false), new, "another version: {kind:?}");
-            assert_eq!(asks(&[one.clone()], &[off(one.clone())], false), new, "switched off: {kind:?}");
-            assert_eq!(asks(&[off(one.clone())], &[one.clone()], false), new, "and on: {kind:?}");
-            assert_eq!(asks(&[one.clone()], &[], false), removed, "removed: {kind:?}");
-            assert_eq!(asks(&[one.clone()], &[one.clone()], false), None, "as it was: {kind:?}");
+            assert_eq!(asks(&[], from_ref(&one), false), new, "a new one: {kind:?}");
+            assert_eq!(asks(from_ref(&one), &[two], false), new, "another version: {kind:?}");
+            assert_eq!(asks(from_ref(&one), &[off(one.clone())], false), new, "switched off: {kind:?}");
+            assert_eq!(asks(&[off(one.clone())], from_ref(&one), false), new, "and on: {kind:?}");
+            assert_eq!(asks(from_ref(&one), &[], false), removed, "removed: {kind:?}");
+            assert_eq!(asks(from_ref(&one), from_ref(&one), false), None, "as it was: {kind:?}");
             let held = Row { is_allowed: false, code: BTreeMap::new(), ..one.clone() };
             let let_in = asks(&[held], &[one], true).unwrap();
             assert_eq!(let_in.packages, HashSet::from([key("kit")]), "its project is trusted: {kind:?}");
@@ -340,7 +342,7 @@ mod tests {
         assert!(loads.loaded(8));
         assert_eq!(loads.read(&skill.key, engine(2)), Works::Unseen, "what it loaded is not what is there now");
 
-        loads.changed(&[set.clone(), agent.clone()], &[agent.clone()], false, engine(2));
+        loads.changed(&[set.clone(), agent.clone()], from_ref(&agent), false, engine(2));
         assert!(loads.to_ask().is_some(), "a skill went");
         loads.asked(HashSet::new(), None);
         assert_eq!(loads.read(&skill.key, None), Works::Unseen);

@@ -16,7 +16,7 @@ use feature_customization::cloud_task::{
     CloudTaskAction, CloudTaskFailure, CloudTaskGate, CloudTaskView, CloudTaskWay, cloud_task_field,
 };
 
-use super::runs::{Made, Stop};
+use super::runs::Made;
 use super::*;
 use crate::application::extensions_host::PackageView;
 use crate::bindings::cloud_task as binding;
@@ -193,6 +193,26 @@ impl CloudScope {
     }
 }
 
+impl Own<'_, CloudScope> {
+    /// What the cloud said as it was told to stop the tasks of these requests: the forms that sent them say why one
+    /// goes on.
+    pub(super) fn heard_of_stops(&mut self, stops: &[(RequestId, Stopping)]) {
+        for window in self.windows() {
+            let pages = self.window(window).into_iter().flat_map(|part| part.tasks.values_mut());
+            for page in pages {
+                let TaskStep::Sent { request, .. } = &page.step else { continue };
+                let Some((_, came)) = stops.iter().find(|(stopped, _)| stopped == request) else { continue };
+                page.failure = match came {
+                    // It is told again, and nobody has to do anything for that.
+                    Stopping::Accepted | Stopping::Unknown | Stopping::Refused(CloudFailure::RateLimited) => None,
+                    Stopping::Ended => Some(trouble(Message::CloudTaskCancelRejected, None)),
+                    Stopping::Refused(failure) => Some(refused(failure)),
+                };
+            }
+        }
+    }
+}
+
 impl TaskPage {
     /// The task it sent, when that is one of `runs`.
     fn run_among<'a>(&self, runs: &'a [RunActivity]) -> Option<&'a RunActivity> {
@@ -270,7 +290,7 @@ impl HostCore {
                     admission: self.cloud.admission(&form.kind, epoch),
                     run,
                     made: job.and_then(|job| self.cloud.made(job)),
-                    stop: job.map_or(Stop::No, |job| self.cloud.stop_of(job)),
+                    is_stop_asked: job.is_some_and(|job| self.cloud.is_stop_asked(job)),
                     is_named: !is_one,
                     is_told,
                 },
@@ -477,17 +497,7 @@ impl HostCore {
         let Some((key, run)) = self.task_run(window, index) else { return Ok(()) };
         let Some(job) = run.job else { return Ok(()) };
         self.on_task(window, &key, |page| page.failure = None);
-        self.stop_job(Some(window), job, move |own, _, came| {
-            let failure = match came {
-                Stopping::Accepted => return,
-                Stopping::Ended => trouble(Message::CloudTaskCancelRejected, None),
-                Stopping::Unknown => trouble(Message::CloudTaskUnknownCancel, None),
-                Stopping::Refused(failure) => refused(&failure),
-            };
-            if let Some(page) = own.window(window).and_then(|part| part.tasks.get_mut(&key)) {
-                page.failure = Some(failure);
-            }
-        })
+        self.stop_job(Some(window), job)
     }
 
     /// What the task of the form at `index` made, as long as it is there.

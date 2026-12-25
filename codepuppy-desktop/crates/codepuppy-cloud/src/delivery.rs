@@ -129,6 +129,7 @@ impl DueRun {
             failure: self.failure.clone(),
             ended_at: Some(self.ended_at),
             delivery: Some(delivery),
+            is_stopping: false,
         }
     }
 

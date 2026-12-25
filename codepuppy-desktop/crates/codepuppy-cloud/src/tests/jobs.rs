@@ -474,6 +474,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         video: None,
         asked_by: Vec::new(),
         order: None,
+        stop_wanted: false,
     };
     let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
     let document = PendingRunsDocument {
@@ -498,4 +499,73 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
     assert_eq!(service.runs()[0].state, accepted, "the bound job is kept");
     assert_eq!(service.runs()[1].state, PendingState::PreCommitted);
     assert_eq!(h.transport.send_count(), 0);
+}
+
+/// What the cloud answers about `job` that is `status`.
+fn said(name: &str, status: &str) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+    let body = format!(r#"{{"schema_version":1,"job_id":"{name}","status":"{status}","accepted":true}}"#);
+    Ok(CloudAnswer::Body(body.into_bytes()))
+}
+
+#[test]
+fn a_stop_is_on_record_before_it_leaves_and_counts_until_the_cloud_heard_it() {
+    let (h, fixture, first) = (Harness::new(1), Fixture::new(), job("job_1"));
+    let lost = || ambiguous(AmbiguousCause::Transport);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: first.clone() }));
+    service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
+    let is_stopping = |service: &CloudJobService| service.activity(&account(1))[0].is_stopping;
+    assert!(!is_stopping(&service) && service.unwanted(&account(1)).is_empty());
+
+    h.transport.answer(lost());
+    h.transport.answer(lost());
+    service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+    let at_send = h.transport.ledger_at_send.lock().unwrap()[1].clone().unwrap();
+    assert!(String::from_utf8(at_send).unwrap().contains("\"stopWanted\": true"));
+
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    assert!(is_stopping(&service) && service.unwanted(&account(2)).is_empty());
+    assert_eq!(service.unwanted(&account(1)), [first.clone()], "also after a restart");
+    // It was not heard: the job runs.
+    h.transport.answer(lost());
+    h.transport.answer(said("job_1", "running"));
+    service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+    assert_eq!((service.unwanted(&account(1)), is_stopping(&service)), (vec![first.clone()], true));
+
+    h.transport.answer(said("job_1", "cancelling"));
+    service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+    assert_eq!((service.unwanted(&account(1)), is_stopping(&service)), (Vec::new(), true), "it has not ended yet");
+    h.transport.answer(said("job_1", "cancelled"));
+    service.query(&first, &fixture.planner(), &h.ctx()).unwrap();
+    assert!(service.runs().is_empty() && !is_stopping(&service));
+}
+
+#[test]
+fn a_refused_stop_waits_for_the_user_and_one_nobody_looked_at_is_told_again() {
+    for (failure, is_told_again) in [
+        (CloudFailure::Forbidden, false),
+        (CloudFailure::InvalidRequest { code: None }, false),
+        (CloudFailure::Unauthorized, true),
+        (CloudFailure::RateLimited, true),
+    ] {
+        let (h, fixture, first) = (Harness::new(1), Fixture::new(), job("job_1"));
+        let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+        h.transport.answer(Ok(CloudAnswer::Accepted { job: first.clone() }));
+        service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
+        h.transport.answer(Err(MutationFailure::Definite { error: failure.clone() }));
+        service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+        let unwanted = service.unwanted(&account(1));
+        assert_eq!(unwanted.is_empty(), !is_told_again, "{failure:?}");
+        assert_eq!(service.activity(&account(1))[0].is_stopping, is_told_again, "{failure:?}");
+        // Pressed again it counts again, also when it cannot be written.
+        h.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+        service.want_stop(&first, &account(1), h.storage.as_ref()).unwrap();
+        assert_eq!(service.unwanted(&account(1)), [first.clone()]);
+        assert_eq!(service.want_stop(&first, &account(2), h.storage.as_ref()), Err(DomainError::StaleEpoch));
+
+        // The cloud does not know it any more: there is nothing to stop.
+        h.transport.answer(Err(MutationFailure::Definite { error: CloudFailure::NotFound }));
+        service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+        assert!(service.runs().is_empty() && service.unwanted(&account(1)).is_empty());
+    }
 }

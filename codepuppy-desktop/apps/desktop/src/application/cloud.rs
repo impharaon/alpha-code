@@ -485,11 +485,6 @@ impl CloudDesk {
         }
     }
 
-    /// Stops `job`. One that has not ended yet stays among the runs, which are followed on their own.
-    fn cancel(&self, job: &CloudJobId) {
-        self.run(|jobs, planner, ctx| jobs.stop(job, planner, ctx)).ok();
-    }
-
     /// Uploads the turns that wait in `cloud` for the archive, oldest first, until one is not taken:
     /// that one and those after it wait for the next turn that ends.
     fn archive_due(&self, cloud: &CloudHost) {
@@ -571,7 +566,7 @@ impl CloudDesk {
     }
 
     /// Looks up every run whose outcome is unknown, as far as the cloud answers that, and asks about
-    /// every job that may still run. No request is sent again; a job nobody waits for is stopped.
+    /// every job that may still run. No request is sent again.
     fn follow_runs(&self) -> (Result<(), CloudError>, Vec<JobStatus>) {
         let Some(account) = &self.account else { return (Ok(()), Vec::new()) };
         let looked_up = self.run(|jobs, _, ctx| {
@@ -584,10 +579,6 @@ impl CloudDesk {
         let running = self.jobs.pollable(account);
         let running: Vec<CloudJobId> = running.iter().filter_map(codepuppy_cloud::PendingRun::job).cloned().collect();
         let (followed, heard) = self.follow_jobs(&running);
-        for job in self.jobs.unwanted(account) {
-            // The cloud did not hear that nobody waits for it any more.
-            self.cancel(&job);
-        }
         (looked_up.and(followed), heard)
     }
 }
@@ -1030,6 +1021,8 @@ pub(super) enum CloudEffect {
     Restored(Box<RestoredCloud>),
     /// Something moved in the tasks: what is due for them now is done.
     FollowTasks,
+    /// Something moved in the automations: a job of a run that nobody wants any more ends with it.
+    EndWithRuns,
 }
 
 impl CloudScope {
@@ -1110,13 +1103,18 @@ impl HostCore {
                 self.follow_account_cloud().ok();
                 // The account was looked at because something about it may have changed.
                 self.cloud.admissions_are_old();
+                self.end_jobs_of_runs();
             }
             CloudEffect::FollowTasks => {
                 self.follow_cloud_tasks();
             }
             CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call.map(|call| *call)),
             CloudEffect::TranscriptHeard { key, news } => self.transcript_heard(&key, news),
-            CloudEffect::Restored(runs) => self.cloud.host.restored(*runs),
+            CloudEffect::Restored(runs) => {
+                self.cloud.host.restored(*runs);
+                self.end_jobs_of_runs();
+            }
+            CloudEffect::EndWithRuns => self.end_jobs_of_runs(),
         }
         Ok(())
     }
@@ -1303,7 +1301,7 @@ impl HostCore {
             drop(held);
             if let TranscriptNews::Started(job) = news {
                 // The file was taken off its draft while it was on its way.
-                self.cancel_transcript_job(job);
+                self.stop_job(None, job).ok();
             }
             return;
         };
@@ -1394,14 +1392,8 @@ impl HostCore {
     pub(super) fn cancel_transcript(&mut self, key: &PrefetchKey, job: Option<CloudJobId>) {
         let known = self.cloud.host.held().transcripts.remove(key).is_some();
         if let Some(job) = job.filter(|_| known) {
-            self.cancel_transcript_job(job);
+            self.stop_job(None, job).ok();
         }
-    }
-
-    fn cancel_transcript_job(&mut self, job: CloudJobId) {
-        // Without a connection the job ends on its own, and its run is followed until then.
-        let Ok(desk) = self.cloud_desk() else { return };
-        self.submit_cloud::<CloudScope, _>(None, desk, move |desk| desk.cancel(&job), |_, _, ()| None).ok();
     }
 
     /// The question whether a video in the draft of `window` may be uploaded for its transcript, and
@@ -2795,7 +2787,8 @@ pub(super) mod tests {
 
         reached.store(true, Ordering::SeqCst);
         let host = connected_with(&cloud, files, clock());
-        host.0.desk(host.1).unwrap().follow_runs().0.unwrap();
+        let runs = host.0.read().unwrap().runs();
+        runs::look(&host.0.desk(host.1).unwrap(), &runs);
         assert_eq!(host.0.read().unwrap().runs(), Vec::new());
         assert_eq!((cloud.bodies(CANCEL_CLIP).len(), cloud.bodies(DISPATCH).len()), (2, 1));
     }

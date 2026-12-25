@@ -1099,10 +1099,6 @@ messages! {
         zh: "未能确认云端是否接收了任务。请先查看任务状态，避免重复发送。",
         en: "It could not be confirmed whether the cloud received the task. Check the task status before sending again."
     }
-    CloudTaskUnknownCancel = "cloud.task.unknown-cancel" {
-        zh: "未能确认任务是否取消。它可能仍在运行，请先查看任务状态。",
-        en: "Task cancellation could not be confirmed. It may still be running; check its status."
-    }
     CloudTaskQueued = "cloud.task.queued" { zh: "任务正在排队…", en: "Task queued…" }
     CloudTaskProgress = "cloud.task.progress" {
         zh: "正在等待任务进度更新…",

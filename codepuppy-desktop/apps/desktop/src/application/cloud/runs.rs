@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use codepuppy_cloud::{Attempt, DueRun, JobPhase, MadeFile, Stopping};
+use codepuppy_cloud::{Attempt, DueRun, JobPhase, MadeFile, PendingRun, Stopping};
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::runs::{NewFile, RunFolder};
 
@@ -26,25 +26,26 @@ pub(crate) struct Made {
     pub(crate) answer: Option<String>,
 }
 
-/// How far a request to stop a task is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Stop {
-    #[default]
-    No,
-    Asked,
-    /// The cloud stops it.
-    Accepted,
-}
-
 /// What this process knows of the tasks beyond the ledger.
 #[derive(Default)]
 pub(super) struct Followed {
     /// When the cloud was last asked how far they are.
     looked: Option<MonotonicInstant>,
+    /// Something is to be told that does not wait for the next look.
+    is_due: bool,
     is_looking: bool,
     is_fetching: bool,
     made: BTreeMap<CloudJobId, Made>,
-    stops: BTreeMap<CloudJobId, Stop>,
+    /// The jobs whose wish to end is on its way to the record.
+    stops: BTreeSet<CloudJobId>,
+}
+
+/// What the cloud said of the jobs it was asked about.
+#[derive(Default)]
+pub(super) struct Heard {
+    ended: Vec<JobStatus>,
+    /// What became of telling it to stop one, by the request that started it.
+    stops: Vec<(RequestId, Stopping)>,
 }
 
 /// The files of a run that were saved, and what became of the others.
@@ -161,17 +162,29 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
     }
 }
 
-/// Asks how far `jobs` are. What the cloud does not know any more has ended.
-fn look(desk: &CloudDesk, jobs: &[CloudJobId]) -> Vec<JobStatus> {
-    let ask = |job: &CloudJobId| match desk.run(|runs, planner, ctx| runs.query(job, planner, ctx)) {
-        Ok(status) => Some(status),
-        Err(CloudError::Refused(CloudFailure::NotFound)) => {
-            desk.run(|runs, _, ctx| runs.lost(job, ctx)).ok();
-            None
+/// Asks how far `runs` are, and has those stopped that are to end. What the cloud does not know any more has ended.
+pub(super) fn look(desk: &CloudDesk, runs: &[PendingRun]) -> Heard {
+    let (mut heard, mut said) = (Heard::default(), Vec::new());
+    let unwanted = desk.account.as_ref().map(|account| desk.jobs.unwanted(account)).unwrap_or_default();
+    for (run, job) in runs.iter().filter_map(|run| Some((run, run.job()?))) {
+        if unwanted.contains(job) {
+            let told = desk.run(|runs, planner, ctx| runs.stop(job, planner, ctx));
+            heard.stops.push((run.request_id.clone(), told.as_ref().map_or(Stopping::Unknown, Stopping::of)));
+            if let Ok(DispatchOutcome::Answered { body, .. }) = told {
+                said.extend(JobStatus::decode(&body));
+            }
+            continue;
         }
-        Err(_) => None,
-    };
-    jobs.iter().filter_map(ask).collect()
+        match desk.run(|runs, planner, ctx| runs.query(job, planner, ctx)) {
+            Ok(status) => said.push(status),
+            Err(CloudError::Refused(CloudFailure::NotFound)) => {
+                desk.run(|runs, _, ctx| runs.lost(job, ctx)).ok();
+            }
+            Err(_) => {}
+        }
+    }
+    heard.ended = said.into_iter().filter(|status| status.phase.is_terminal()).collect();
+    heard
 }
 
 impl CloudScope {
@@ -179,8 +192,9 @@ impl CloudScope {
         self.followed.made.get(job)
     }
 
-    pub(super) fn stop_of(&self, job: &CloudJobId) -> Stop {
-        self.followed.stops.get(job).copied().unwrap_or_default()
+    /// Whether the user just wanted `job` to end, and that is not on record yet.
+    pub(super) fn is_stop_asked(&self, job: &CloudJobId) -> bool {
+        self.followed.stops.contains(job)
     }
 }
 
@@ -201,37 +215,39 @@ impl HostCore {
     fn look_at_tasks(&mut self, jobs: &CloudJobService) -> bool {
         let Some(account) = self.cloud_account() else { return false };
         let clock = Arc::clone(&self.cloud.host.clock);
-        let running: Vec<_> = jobs.pollable(&account).into_iter().filter(|run| run.order.is_some()).collect();
+        let (mut running, unwanted) = (jobs.pollable(&account), jobs.unwanted(&account));
+        running.retain(|run| run.order.is_some() || run.job().is_some_and(|job| unwanted.contains(job)));
         let known: BTreeSet<_> = jobs.activity(&account).into_iter().filter_map(|run| run.job).collect();
         let followed = &mut self.cloud.followed;
-        followed.stops.retain(|job, _| known.contains(job));
         followed.made.retain(|job, _| known.contains(job));
         let Some(youngest) = running.iter().map(|run| run.created_at.epoch_millis()).max() else { return false };
         let is_young = clock.now_utc().epoch_millis().saturating_sub(youngest) < YOUNG_MILLIS;
         // All of them together ask as often as one alone.
         let pause = if is_young { LOOK_SOON } else { LOOK_LATER } * running.len() as u64;
         let is_early = |at: MonotonicInstant| clock.monotonic().saturating_elapsed_since(at) < pause;
-        if followed.is_looking || followed.looked.is_some_and(is_early) {
+        if followed.is_looking || (!followed.is_due && followed.looked.is_some_and(is_early)) {
             return false;
         }
         let Ok(desk) = self.cloud_desk() else { return false };
-        let running: Vec<CloudJobId> = running.iter().filter_map(codepuppy_cloud::PendingRun::job).cloned().collect();
         let job = cloud_job(
             None,
             desk,
             move |desk| (look(desk, &running), desk.clock.monotonic()),
-            |own: &mut Own<'_, CloudScope>, effects, (heard, at): (Vec<JobStatus>, _)| {
+            |own: &mut Own<'_, CloudScope>, effects, (heard, at): (Heard, _)| {
                 (own.followed.looked, own.followed.is_looking) = (Some(at), false);
-                let ended: Vec<_> = heard.into_iter().filter(|status| status.phase.is_terminal()).collect();
-                if !ended.is_empty() {
-                    effects.look_again(AutomationEffect::JobsHeard(ended));
+                own.heard_of_stops(&heard.stops);
+                if !heard.ended.is_empty() || own.followed.is_due {
                     effects.look_again(CloudEffect::FollowTasks);
+                }
+                if !heard.ended.is_empty() {
+                    effects.look_again(AutomationEffect::JobsHeard(heard.ended));
                 }
                 None
             },
         );
         let is_asked = self.submit(job.lost_untold().if_lost(|own, _, _| own.followed.is_looking = false)).is_ok();
-        self.cloud.followed.is_looking |= is_asked;
+        let followed = &mut self.cloud.followed;
+        (followed.is_looking, followed.is_due) = (is_asked, followed.is_due && !is_asked);
         is_asked
     }
 
@@ -262,34 +278,41 @@ impl HostCore {
         is_begun
     }
 
-    /// Asks the cloud to stop `job`. `heard` learns what became of that, where the account is still there.
-    pub(super) fn stop_job(
-        &mut self,
-        window: Option<WindowId>,
-        job: CloudJobId,
-        heard: impl FnOnce(&mut Own<'_, CloudScope>, &mut Effects, Stopping) + Send + 'static,
-    ) -> Result<(), HostError> {
-        if self.cloud.stop_of(&job) != Stop::No {
+    /// `job` is to end. That is on record before the cloud is told, and it is told until it has answered.
+    pub(super) fn stop_job(&mut self, window: Option<WindowId>, job: CloudJobId) -> Result<(), HostError> {
+        let jobs = self.cloud.host.readable()?;
+        let Some(account) = self.cloud_account() else { return Ok(()) };
+        if self.cloud.is_stop_asked(&job) {
             return Ok(());
         }
-        let desk = self.cloud_desk()?;
-        let (asked, told, lost) = (job.clone(), job.clone(), job.clone());
-        let work = move |desk: &CloudDesk| {
-            let outcome = desk.run(|jobs, planner, ctx| jobs.stop(&asked, planner, ctx));
-            outcome.as_ref().map_or(Stopping::Unknown, Stopping::of)
+        let storage = Arc::clone(&self.cloud.host.storage);
+        let (asked, lost) = (job.clone(), job.clone());
+        let store = move || -> Settle<CloudScope> {
+            let stored = jobs.want_stop(&asked, &account, storage.as_ref());
+            Box::new(move |own, _, effects| {
+                own.followed.stops.remove(&asked);
+                own.followed.is_due = true;
+                effects.look_again(CloudEffect::FollowTasks);
+                // One that is not on record any more has ended meanwhile.
+                stored.err().filter(|error| *error != CloudError::UnknownJob).map(HostError::Cloud)
+            })
         };
-        let work = cloud_job(window, desk, work, move |own: &mut Own<'_, CloudScope>, effects, came| {
-            let stop = if came == Stopping::Accepted { Stop::Accepted } else { Stop::No };
-            own.followed.stops.insert(told, stop);
-            effects.look_again(CloudEffect::FollowTasks);
-            heard(own, effects, came);
-            None
-        });
-        let work = work.if_lost(move |own, _, _| {
+        let store = Job::on(LaneName::Host, store).asked_in(window);
+        self.submit(store.if_lost(move |own, _, _| {
             own.followed.stops.remove(&lost);
-        });
-        self.submit(work)?;
-        self.cloud.followed.stops.insert(job, Stop::Asked);
+        }))?;
+        self.cloud.followed.stops.insert(job);
         Ok(())
+    }
+
+    /// Has the jobs end whose automation runs nobody wants any more. One that has heard that already is left alone.
+    pub(super) fn end_jobs_of_runs(&mut self) {
+        let unwanted = self.automations().unwanted_cloud_jobs();
+        let runs = self.cloud.host.read().zip(self.cloud_account()).filter(|_| !unwanted.is_empty());
+        let runs = runs.map(|(jobs, account)| jobs.pollable(&account)).unwrap_or_default();
+        let wanted = runs.iter().filter(|run| !run.is_unwanted()).filter_map(PendingRun::job);
+        for job in wanted.filter(|job| unwanted.contains(job)) {
+            self.stop_job(None, job.clone()).ok();
+        }
     }
 }

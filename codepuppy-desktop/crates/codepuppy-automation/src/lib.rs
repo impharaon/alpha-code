@@ -214,6 +214,21 @@ pub enum StagedProbe {
     Unreachable { cause: AmbiguousCause },
 }
 
+impl StagedProbe {
+    /// Whether nothing of the item is at work or to come.
+    pub(crate) const fn is_over(&self) -> bool {
+        matches!(self, Self::Absent | Self::Finished { .. })
+    }
+
+    /// The turn it got.
+    pub(crate) const fn turn(&self) -> Option<&TurnId> {
+        match self {
+            Self::Running { turn } | Self::Finished { turn, .. } => Some(turn),
+            _ => None,
+        }
+    }
+}
+
 /// The engine's session inbox as automation uses it.
 pub trait AutomationEnginePort: Send + Sync {
     /// Phase 1: stage the item. Sent once per run; never repeated automatically.

@@ -326,21 +326,6 @@ impl CloudJobService {
         self.video_standing(caller, request_id, ctx)
     }
 
-    /// Jobs of `account` nobody waits for any more that the cloud is not stopping yet.
-    pub fn unwanted(&self, account: &AccountId) -> Vec<CloudJobId> {
-        let ledger = self.ledger();
-        let given_up = |run: &&PendingRun| {
-            run.account == *account && !run.asked_by.is_empty() && run.asked_by.iter().all(|ask| ask.gave_up)
-        };
-        let accepted = |run: &PendingRun| match &run.state {
-            PendingState::Accepted { job, .. } if ledger.phases.get(job) != Some(&JobPhase::Cancelling) => {
-                Some(job.clone())
-            }
-            _ => None,
-        };
-        ledger.document.runs.iter().filter(given_up).filter_map(accepted).collect()
-    }
-
     /// Adds `caller` to those who wait for the answer to `question`, if it was asked before. Returns
     /// the request that asks it. A call that cannot be put on record does not wait for it, and the
     /// others go on as before. The application itself needs no id to find a question again, so it

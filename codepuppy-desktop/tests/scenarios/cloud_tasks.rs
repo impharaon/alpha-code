@@ -133,6 +133,7 @@ fn dispatched(world: &World) -> Vec<Value> {
     world.platform.state().dispatched.clone()
 }
 
+/// Whether the page offers to stop the task.
 fn is_running(rt: &Runtime<WindowShell>) -> bool {
     element(rt, CANCEL).is_some()
 }
@@ -256,6 +257,67 @@ fn a_task_is_stopped_when_the_cloud_says_so() {
     pass(&world, &mut rt, 3_100);
     assert!(!tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", drawn(&rt));
     assert!(tells(&rt, Message::CloudTaskRunFailed), "{:?}", drawn(&rt));
+}
+
+/// The wish to stop is kept, and told until the cloud has heard it. The page does not say before that the task is
+/// over, nor does it take the wish back.
+#[test]
+fn a_stop_the_cloud_did_not_hear_is_told_again_until_it_did() {
+    let (stop, about) = ("POST /v1/cloud/jobs/job_acct_a_1/cancel", "GET /v1/cloud/jobs/job_acct_a_1");
+    for is_restarted in [false, true] {
+        let world = World::new("cloud-task-stop-lost");
+        let (host, mut rt) = opened_on(&world);
+        fill(&mut rt, QUESTION, "What is new?");
+        start(&mut rt, START, Some(&world.folder.path));
+        for line in [stop, about] {
+            world.platform.state().next.insert(line.into(), vec![Fate::Lost].into());
+        }
+        press(&mut rt, CANCEL);
+        settled(&mut rt);
+        assert_eq!(world.platform.count(stop), 1);
+        assert!(tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", page(&rt));
+        assert!(!tells(&rt, Message::CloudTaskRunFailed), "{:?}", page(&rt));
+
+        if is_restarted {
+            host.shutdown(PATIENCE);
+            drop((rt, host));
+            let host = world.start();
+            let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+            settled(&mut rt);
+            pass(&world, &mut rt, 1_100);
+            assert_eq!(world.platform.count(stop), 2, "{:?}", world.platform.state().asked);
+            continue;
+        }
+        pass(&world, &mut rt, 3_100);
+        assert_eq!(world.platform.count(stop), 2, "{:?}", world.platform.state().asked);
+        // It heard it now, and takes its time.
+        pass(&world, &mut rt, 3_100);
+        assert_eq!(world.platform.count(stop), 2, "{:?}", world.platform.state().asked);
+        assert!(tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", page(&rt));
+        world.platform.state().jobs.insert(String::from("job_acct_a_1"), json!("cancelled"));
+        pass(&world, &mut rt, 3_100);
+        assert!(!tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", page(&rt));
+    }
+}
+
+/// What the cloud refuses is no unknown: the page says so, and nobody asks again on their own.
+#[test]
+fn a_stop_the_cloud_refuses_is_said_and_can_be_pressed_again() {
+    let stop = "POST /v1/cloud/jobs/job_acct_a_1/cancel";
+    let world = World::new("cloud-task-stop-refused");
+    let (_host, mut rt) = opened_on(&world);
+    fill(&mut rt, QUESTION, "What is new?");
+    start(&mut rt, START, Some(&world.folder.path));
+    world.platform.state().next.insert(stop.into(), vec![Fate::Refused(402, "account_suspended")].into());
+    press(&mut rt, CANCEL);
+    settled(&mut rt);
+    assert!(tells(&rt, Message::CloudTaskSuspended) && is_running(&rt), "{:?}", page(&rt));
+    pass(&world, &mut rt, 11_000);
+    assert_eq!(world.platform.count(stop), 1, "{:?}", world.platform.state().asked);
+    press(&mut rt, CANCEL);
+    settled(&mut rt);
+    assert!(tells(&rt, Message::CloudTaskCancelling) && !tells(&rt, Message::CloudTaskSuspended), "{:?}", page(&rt));
+    assert_eq!(world.platform.count(stop), 2);
 }
 
 /// The task goes on without the application, and what it made is fetched when it runs again.

@@ -160,7 +160,7 @@ fn a_task_that_runs_can_be_stopped_once_and_one_that_is_done_shows_what_it_made(
     assert_eq!(press(&mut rt, "cloud-task/start#0"), None);
     assert_eq!(press(&mut rt, "cloud-task/cancel#0"), Some(CloudTaskAction::Cancel(0)));
     assert_eq!(press(&mut drawn(vec![running(CloudTaskCancel::Asked)]), "cloud-task/cancel#0"), None);
-    let rt = drawn(vec![running(CloudTaskCancel::Accepted)]);
+    let rt = drawn(vec![running(CloudTaskCancel::Stopping)]);
     assert!(find(&rt, "cloud-task/cancel#0").is_none() && words(&rt).contains("等待云端确认"));
 
     let done = CloudTaskStep::Done {

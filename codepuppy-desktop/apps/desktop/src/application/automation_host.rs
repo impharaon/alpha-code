@@ -1064,6 +1064,11 @@ impl AutomationView {
         self.service.as_ref().map_or_else(|_| Vec::new(), |service| service.awaited_cloud_jobs().cloned().collect())
     }
 
+    /// The cloud jobs that are to end with the runs that started them.
+    pub(crate) fn unwanted_cloud_jobs(&self) -> Vec<CloudJobId> {
+        self.service.as_ref().map_or_else(|_| Vec::new(), |service| service.unwanted_cloud_jobs().cloned().collect())
+    }
+
     /// The next look at how the cloud keeps the automations of the account of `epoch`, unless one is on its way
     /// or was taken less than `pause` ago.
     pub(crate) fn take_schedule_look(

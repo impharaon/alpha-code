@@ -522,12 +522,14 @@ impl AutomationService {
     }
 
     /// Whether a run is at work, so the next one has to wait: it is to find what that one leaves. One whose turn
-    /// is over and that only waits for the cloud is waited for as long as its task lets a run work.
+    /// is over and that only waits for the cloud is waited for as long as its task lets a run work, and not at all
+    /// once nobody wants it any more.
     fn is_taken(&self, now: UtcTimestamp) -> bool {
         self.document.runs.iter().filter(|run| run.phase.is_sent()).any(|run| {
             let is_at_work = !run.waits_for_cloud(&BTreeSet::new()) || self.at_work.contains_key(&run.run_id);
             let since = now.epoch_millis().saturating_sub(run.started_at.epoch_millis());
-            is_at_work || u128::try_from(since).unwrap_or(0) < self.options(&run.automation).limit().as_millis()
+            let may_work = u128::try_from(since).unwrap_or(0) < self.options(&run.automation).limit().as_millis();
+            is_at_work || (may_work && !self.is_unwanted(run))
         })
     }
 
@@ -543,6 +545,12 @@ impl AutomationService {
             .flat_map(|run| &run.cloud_jobs)
             .filter(|linked| !linked.state.is_terminal())
             .map(|linked| &linked.job)
+    }
+
+    /// The cloud jobs of runs nobody wants any more, as far as they are not known to have ended.
+    pub fn unwanted_cloud_jobs(&self) -> impl Iterator<Item = &CloudJobId> {
+        let unwanted = self.document.runs.iter().filter(|run| !run.cloud_jobs.is_empty() && self.is_unwanted(run));
+        unwanted.flat_map(|run| &run.cloud_jobs).filter(|linked| !linked.state.is_terminal()).map(|linked| &linked.job)
     }
 
     /// What a tick at `now` has to do. Changes nothing.
@@ -984,7 +992,8 @@ impl AutomationService {
         if run.phase.is_terminal() {
             return Err(DomainError::InvalidState);
         }
-        let waits = matches!(outcome, TurnOutcome::Completed { .. }) && run.waits_for_cloud(&BTreeSet::new());
+        let waits = matches!(outcome, TurnOutcome::Completed { .. }) || self.is_unwanted(run);
+        let waits = waits && run.waits_for_cloud(&BTreeSet::new());
         let phase = if waits { run.waiting_for_cloud(None) } else { RunPhase::settled(outcome) };
         self.set_phase(run_id, phase, ctx);
         Ok(self.phase_of(run_id))
@@ -1007,13 +1016,18 @@ impl AutomationService {
         Ok(self.phase_of(run_id))
     }
 
-    /// Withdraws the staged item of a run or stops its turn, then reads where it stands; it ended `as_what`. A
-    /// run that only waits for its cloud jobs stops waiting; the jobs keep their own state.
+    /// Withdraws the staged item of a run or stops its turn, then reads where it stands; it ended `as_what`. The
+    /// turn of one that only waits for its cloud jobs is over, and whatever its chat does now is not the run's.
     fn withdraw(&mut self, run_id: &AutomationRunId, as_what: RunPhase, ctx: &AutomationContext<'_>) {
-        let Some(staged) = self.run(run_id).map(|run| run.staged.clone()) else { return };
-        // The receipt does not decide; the probe does.
-        let _ = ctx.engine.cancel(&staged);
-        self.take_in(run_id, ctx.engine.probe(&staged), Some(as_what), &BTreeSet::new(), ctx);
+        let Some(run) = self.run(run_id) else { return };
+        let (staged, waits) = (run.staged.clone(), run.waits_for_cloud(&BTreeSet::new()));
+        let over = waits.then(|| ctx.engine.probe(&staged)).filter(StagedProbe::is_over);
+        let probe = over.unwrap_or_else(|| {
+            // The receipt does not decide; the probe does.
+            let _ = ctx.engine.cancel(&staged);
+            ctx.engine.probe(&staged)
+        });
+        self.take_in(run_id, probe, Some(as_what), &BTreeSet::new(), ctx);
     }
 
     /// Startup pass: probes every unfinished run read-only and records what the engine holds.
@@ -1257,7 +1271,7 @@ impl AutomationService {
     }
 
     /// Records what `probe` says of a run. One that is over without an end of its own ended as `stopped`, when it
-    /// was to be stopped.
+    /// was to be stopped. One nobody wants any more has not ended before its cloud jobs, which end with it.
     fn take_in(
         &mut self,
         run_id: &AutomationRunId,
@@ -1268,9 +1282,22 @@ impl AutomationService {
     ) {
         let Some(run) = self.run(run_id) else { return };
         let session_id = run.staged.session_id.clone();
+        let is_unwanted = stopped == Some(RunPhase::Cancelled);
+        if is_unwanted && probe.is_over() && run.waits_for_cloud(abandoned) {
+            let next = run.waiting_for_cloud(probe.turn().cloned());
+            if run.phase != next {
+                self.set_phase(run_id, next, ctx);
+            }
+            return;
+        }
+        let was_cut_off = |linked: &LinkedCloudJob| {
+            !linked.state.is_terminal() || (is_unwanted && linked.state == CloudJobState::Cancelled)
+        };
         let is_stopped = match &probe {
             StagedProbe::Absent | StagedProbe::Finished { outcome: TurnOutcome::Cancelled, .. } => true,
-            StagedProbe::Finished { outcome: TurnOutcome::Completed { .. }, .. } => run.waits_for_cloud(abandoned),
+            StagedProbe::Finished { outcome: TurnOutcome::Completed { .. }, .. } => {
+                run.cloud_jobs.iter().any(was_cut_off)
+            }
             _ => false,
         };
         if let Some(stopped) = stopped.filter(|_| is_stopped) {

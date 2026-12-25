@@ -165,6 +165,8 @@ pub struct RunActivity {
     pub ended_at: Option<UtcTimestamp>,
     /// How far its files are, once it ended.
     pub delivery: Option<Delivery>,
+    /// It is to end, and the cloud has not said yet that it did.
+    pub is_stopping: bool,
 }
 
 impl RunActivity {
@@ -180,6 +182,7 @@ impl RunActivity {
             failure: None,
             ended_at: None,
             delivery: None,
+            is_stopping: false,
         }
     }
 }

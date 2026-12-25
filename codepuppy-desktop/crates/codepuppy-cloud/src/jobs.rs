@@ -160,12 +160,21 @@ pub struct PendingRun {
     /// Where what it makes belongs; none for a call whose answer is all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<TaskOrder>,
+    /// The user wants its job to end. Of a video question those who wait for its answer say so
+    /// ([`Self::asked_by`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_wanted: bool,
 }
 
 impl PendingRun {
     /// The accepted job, if any.
     pub const fn job(&self) -> Option<&CloudJobId> {
         self.state.job()
+    }
+
+    /// Whether nobody wants its job any more. It runs, and costs, until the cloud says that it ended.
+    pub fn is_unwanted(&self) -> bool {
+        self.stop_wanted || (!self.asked_by.is_empty() && self.asked_by.iter().all(|ask| ask.gave_up))
     }
 }
 
@@ -258,6 +267,8 @@ pub(crate) struct Ledger {
     pub(crate) asked: BTreeMap<CloudJobId, MonotonicInstant>,
     /// The attempts at the files of jobs that ended.
     pub(crate) tries: BTreeMap<CloudJobId, Tries>,
+    /// Jobs the cloud said it does not stop. Nobody tells it again but the user, or the next start.
+    kept_on: BTreeSet<CloudJobId>,
     /// Runs that left the ledger in this process.
     recent: VecDeque<RunActivity>,
 }
@@ -274,6 +285,15 @@ impl Ledger {
     pub(crate) fn take_undelivered(&mut self, job: &CloudJobId) -> Option<RunActivity> {
         let is_it = |run: &RunActivity| run.job.as_ref() == Some(job) && run.delivery == Some(Delivery::Failed);
         self.recent.iter().position(is_it).and_then(|at| self.recent.remove(at))
+    }
+
+    /// Whether `run` is to end, and the cloud has said neither that it did nor that it does not stop it.
+    fn is_stopping(&self, run: &PendingRun) -> bool {
+        run.job().is_some_and(|job| match self.phases.get(job) {
+            Some(JobPhase::Cancelling) => true,
+            Some(phase) if phase.is_terminal() => false,
+            _ => run.is_unwanted() && !self.kept_on.contains(job),
+        })
     }
 
     fn position(&self, request_id: &RequestId) -> Option<usize> {
@@ -476,7 +496,7 @@ impl CloudJobService {
                 PendingState::NotReceived => RunPhase::NotReceived,
                 _ => RunPhase::Unconfirmed,
             };
-            RunActivity::of(run, phase)
+            RunActivity { is_stopping: ledger.is_stopping(run), ..RunActivity::of(run, phase) }
         });
         let due = ledger.document.due.iter().filter(|due| due.account == *account);
         let due = due.map(|due| due.activity(due.delivery(&ledger.tries)));
@@ -558,6 +578,7 @@ impl CloudJobService {
                     video: call.video,
                     asked_by: call.video.iter().map(|_| VideoAsk::of(caller)).collect(),
                     order: call.order.clone(),
+                    stop_wanted: false,
                 });
             }
             (request, claim)
@@ -674,6 +695,47 @@ impl CloudJobService {
             .collect()
     }
 
+    /// Jobs of `account` that are to end, where the cloud has not said yet that it stops them.
+    pub fn unwanted(&self, account: &AccountId) -> Vec<CloudJobId> {
+        let ledger = self.ledger();
+        let is_untold = |job: &&CloudJobId| ledger.phases.get(*job) != Some(&JobPhase::Cancelling);
+        let of_account = ledger.document.runs.iter().filter(|run| run.account == *account);
+        of_account
+            .filter(|run| ledger.is_stopping(run))
+            .filter_map(PendingRun::job)
+            .filter(is_untold)
+            .cloned()
+            .collect()
+    }
+
+    /// `account` wants `job` to end, which is on record before the cloud is told: until that has said what
+    /// became of it, [`Self::unwanted`] has it, also after a restart.
+    pub fn want_stop(
+        &self,
+        job: &CloudJobId,
+        account: &AccountId,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<(), DomainError> {
+        {
+            let mut ledger = self.ledger();
+            let runs = &mut ledger.document.runs;
+            let run = runs.iter_mut().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
+            if run.account != *account {
+                return Err(DomainError::StaleEpoch);
+            }
+            let was_unwanted = run.is_unwanted();
+            run.stop_wanted = run.asked_by.is_empty();
+            run.asked_by.iter_mut().for_each(|ask| ask.gave_up = true);
+            ledger.kept_on.remove(job);
+            if was_unwanted && !ledger.unsaved {
+                return Ok(());
+            }
+        }
+        // What cannot be written now counts all the same, and is written with the next change.
+        self.persist_best_effort(storage);
+        Ok(())
+    }
+
     /// Takes in what the cloud answered about a job (`CloudJobStatusV1`). A job that still runs
     /// shows its new phase. One that ended leaves the ledger; a finished video job's transcript is
     /// kept first, and an answer that does not decode leaves the run as it was. A job the ledger
@@ -786,21 +848,33 @@ impl CloudJobService {
         Ok(())
     }
 
-    /// Stops `job` and takes in what the cloud says about it. Where that does not say how the job
-    /// stands, because the answer was lost or the job had ended before, its status is read instead:
-    /// the outcome is then the status, and the cancel is not sent again.
+    /// Stops `job`, which is on record first ([`Self::want_stop`]), and takes in what the cloud says about it.
+    /// Where that does not say how the job stands, because the answer was lost or the job had ended before, its
+    /// status is read instead: the outcome is then the status. One the cloud may not have heard of stays among
+    /// [`Self::unwanted`]; it stops a job once, however often it is told.
     pub fn stop(
         &self,
         job: &CloudJobId,
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
+        if let Some(account) = ctx.account.current().id {
+            match self.want_stop(job, &account, ctx.storage) {
+                // None of the runs here: only the cloud knows it.
+                Ok(()) | Err(DomainError::UnknownJob) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let about = |tool| CloudToolCall { job: Some(job.clone()), ..CloudToolCall::new(tool, Vec::new()) };
         let stopped = self.dispatch(&about(FirstPartyCloudTool::Cancel), planner, ctx)?;
         let settled = match &stopped {
             DispatchOutcome::Answered { body, .. } => self.record_status(body, ctx).is_ok(),
             DispatchOutcome::Unconfirmed { .. } | DispatchOutcome::Refused { failure: CloudFailure::Conflict, .. } => {
                 false
+            }
+            DispatchOutcome::Refused { failure, .. } => {
+                self.stop_refused(job, failure, ctx);
+                true
             }
             _ => true,
         };
@@ -813,6 +887,20 @@ impl CloudJobService {
                 Ok(DispatchOutcome::Answered { request_id, body })
             }
             _ => Ok(stopped),
+        }
+    }
+
+    /// The cloud refused to stop `job`: one it does not know is over. Where it did not look at the job at all it is
+    /// told again.
+    fn stop_refused(&self, job: &CloudJobId, failure: &CloudFailure, ctx: &CloudContext<'_>) {
+        match failure {
+            CloudFailure::NotFound => {
+                self.lost(job, ctx).ok();
+            }
+            CloudFailure::Unauthorized | CloudFailure::RateLimited => {}
+            _ => {
+                self.ledger().kept_on.insert(job.clone());
+            }
         }
     }
 
@@ -851,6 +939,7 @@ impl CloudJobService {
             }
             ledger.phases.remove(job);
             ledger.asked.remove(job);
+            ledger.kept_on.remove(job);
             let run = ledger.document.runs.remove(index);
             ledger.remember(&run, job, failure);
             let due = |status: &JobStatus| DueRun::of(&run, status.phase, status.failure.clone(), ctx.clock.now_utc());

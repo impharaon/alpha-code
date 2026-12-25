@@ -311,6 +311,7 @@ impl AutomationScope {
                 // Under a later fence the state is published by the look at the ledger queued behind this.
                 if standing.is_current() {
                     own.view = view;
+                    effects.look_again(CloudEffect::EndWithRuns);
                 }
                 let failure = settled(own, effects, result);
                 own.end_press(window, press.as_ref());
@@ -1530,6 +1531,8 @@ mod tests {
         phases: Mutex<BTreeMap<CloudJobId, &'static str>>,
         /// How often it was asked how far a job is.
         asked: AtomicUsize,
+        /// The jobs it was told to stop, each time.
+        stopped: Mutex<Vec<CloudJobId>>,
     }
 
     impl Cloud {
@@ -1560,6 +1563,15 @@ mod tests {
                         "schema_version": 1, "job_id": job.as_str(), "status": status, "autonomy": "pipeline",
                         "kind": "code-review", "progress": { "phase": status }, "artifact_ids": [], "result": null,
                         "error": null,
+                    });
+                    Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+                }
+                CloudRoute::JobCancel => {
+                    let job = request.job().unwrap();
+                    self.stopped.lock().unwrap().push(job.clone());
+                    self.moves(job.clone(), "cancelling");
+                    let body = serde_json::json!({
+                        "schema_version": 1, "job_id": job.as_str(), "status": "cancelling", "accepted": true,
                     });
                     Ok(CloudAnswer::Body(body.to_string().into_bytes()))
                 }
@@ -4265,6 +4277,43 @@ mod tests {
         world.pass(CLOUD_EVERY);
         rest(&host);
         assert_eq!(world.cloud.asked(), asked, "nobody waits for a job any more");
+    }
+
+    /// All that still runs of it is in the cloud, and costs the user. What a chat has there goes on.
+    #[test]
+    fn a_run_that_is_stopped_takes_its_cloud_jobs_along() {
+        let world = World::new("cloud-stopped").with_hourly();
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        somebody_is_in(&host);
+        press(&mut rt, "automation/run-now");
+        drive(&host, "the run", runs_now);
+        let run = only_run(&host);
+        for name in ["job_9", "job_chat"] {
+            world.cloud.accepts(job(name));
+            let body = format!(r#"{{"kind":"code-review","of":"{name}"}}"#);
+            host.cloud_dispatch(&CloudToolCall::new(FirstPartyCloudTool::Dispatch, body.into_bytes())).unwrap();
+        }
+        let queued = LinkedCloudJob { job: job("job_9"), state: CloudJobState::Queued, steps: None };
+        host.automation_cloud_job(&run.staged.session_id, queued).unwrap();
+        world.inbox().finish(&run, completed());
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert!(runs_now(&host), "the turn is over, the job is not");
+
+        press(&mut rt, "automation/stop-run");
+        rest(&host);
+        assert_eq!(*world.cloud.stopped.lock().unwrap(), [job("job_9")]);
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert!(reads(&mut rt, "正在停止，等待原运行确认结束"), "the cloud has not stopped its job yet");
+        world.cloud.moves(job("job_9"), "cancelled");
+        world.pass(CLOUD_EVERY);
+        drive(&host, "the end of the job", |host| only_run(host).cloud_jobs[0].state == CloudJobState::Cancelled);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        assert_eq!(only_run(&host).phase, RunPhase::Cancelled);
+        assert_eq!(world.cloud.stopped.lock().unwrap().len(), 1);
     }
 
     #[test]

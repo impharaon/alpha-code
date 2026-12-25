@@ -10,7 +10,7 @@ use feature_customization::cloud_task::{
     CloudTaskVerdict, CloudTaskView,
 };
 
-use crate::application::cloud::runs::{Made, Stop};
+use crate::application::cloud::runs::Made;
 use crate::application::cloud::tasks::{Admission, Said, TaskPage, TaskStep, trouble_of};
 
 /// Lines of a text that takes several.
@@ -25,7 +25,8 @@ pub(crate) struct Shown<'a> {
     /// The task it sent, as long as the ledger has it.
     pub(crate) run: Option<&'a RunActivity>,
     pub(crate) made: Option<&'a Made>,
-    pub(crate) stop: Stop,
+    /// The user just wanted it to end.
+    pub(crate) is_stop_asked: bool,
     /// The page has more than one form.
     pub(crate) is_named: bool,
     /// The page says itself what goes to the cloud.
@@ -146,10 +147,10 @@ fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
             None => return (CloudTaskStep::Open, None),
         },
     };
-    let cancel = match (shown.stop, run.phase) {
-        (Stop::Accepted, _) | (_, RunPhase::Job(JobPhase::Cancelling)) => CloudTaskCancel::Accepted,
-        (Stop::Asked, _) => CloudTaskCancel::Asked,
-        (Stop::No, _) => CloudTaskCancel::No,
+    let cancel = match (run.is_stopping, shown.is_stop_asked) {
+        (true, _) => CloudTaskCancel::Stopping,
+        (_, true) => CloudTaskCancel::Asked,
+        _ => CloudTaskCancel::No,
     };
     let running = |said: Message, cancel| (CloudTaskStep::Running { said, cancel }, None);
     match (run.phase, run.delivery) {

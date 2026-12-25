@@ -61,6 +61,41 @@ pub(super) fn written_out(command: &[&str]) -> Vec<Vec<Written>> {
     parts.collect()
 }
 
+/// Credentials written inside a single non-credential-named value (such as `DATABASE_URL`, a remote
+/// `url`, or a custom header holding `Bearer ...` or an issued service key).
+pub(super) fn written_in_value(value: &str, place: &str) -> Vec<Written> {
+    let whole = 0..value.len();
+    if has_scheme(value) {
+        return credential(value, whole, place).into_iter().collect();
+    }
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(sign) = value.get(from..).and_then(|rest| rest.find('=')).map(|at| from + at) {
+        from = sign + 1;
+        let Some(named) = Named::before(value, sign, None).filter(|named| named.in_query) else { continue };
+        let span = named.value(value, sign);
+        if let Some(written) = credential(value, span, named.name).filter(|_| named.is_credential()) {
+            from = written.at.end;
+            found.push(written);
+        }
+    }
+    found.extend(in_address(value));
+    found.extend(by_look(value, None, place));
+    found.sort_by_key(|written| written.at.start);
+    let mut end = 0;
+    found.retain(|written| {
+        let is_new = written.at.start >= end;
+        end = end.max(written.at.end);
+        is_new
+    });
+    found
+}
+
+/// How long the auth scheme prefix is that `value` begins with (with its trailing space), or `0`.
+pub(super) fn auth_scheme_len(value: &str) -> usize {
+    scheme(value)
+}
+
 /// The name of the flag `argument` is, whose value is the argument after it.
 fn flag(argument: &str) -> Option<&str> {
     let name = argument.trim_start_matches('-');

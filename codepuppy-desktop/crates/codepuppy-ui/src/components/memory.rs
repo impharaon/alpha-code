@@ -7,10 +7,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use rune::StateAccess;
+use rune::{LiveText, StateAccess, Tx};
 
 use super::ChatScroll;
 use super::changes::Changes;
+use super::clock::{Clock, Says};
 use super::code::Document;
 use crate::DiffRow;
 use crate::render::UiIntent;
@@ -45,6 +46,7 @@ struct Held {
     changes: BTreeMap<String, Rc<Changes>>,
     /// How the chats are scrolled, by the page they stand on.
     chats: BTreeMap<String, Rc<RefCell<ChatScroll>>>,
+    clock: Clock,
     /// The way a press leaves the page, for what stays while the page is made again. What stays holds it: the
     /// way out of a popup holds this memory.
     senders: BTreeMap<String, Weak<RefCell<Send>>>,
@@ -171,6 +173,21 @@ impl Memory {
 
     pub fn forget_changes(&self, key: &str) {
         self.0.borrow_mut().changes.remove(key);
+    }
+
+    /// The window is drawn again, at `now`.
+    pub fn redrawn(&self, now: i64) {
+        self.0.borrow_mut().clock.redrawn(now);
+    }
+
+    /// The words `key`, which say how long something goes on since `since`.
+    pub fn clock(&self, key: &str, since: i64, says: Says) -> LiveText {
+        self.0.borrow_mut().clock.words(key, since, says)
+    }
+
+    /// Lets the words that say how long something goes on go on.
+    pub fn go_on(&self, tx: &mut Tx) {
+        self.0.borrow_mut().clock.go_on(tx);
     }
 
     /// How the chat on the page `key` is scrolled.

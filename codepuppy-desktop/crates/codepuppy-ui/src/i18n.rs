@@ -1100,6 +1100,18 @@ messages! {
     ConversationStepsAt = "conversation.steps.at" { zh: "第 {} 步", en: "Step {}" }
     ConversationTurnNew = "conversation.turn.new" { zh: "新一轮", en: "New turn" }
     ConversationTurnRunning = "conversation.turn.running" { zh: "正在生成", en: "Generating" }
+    ConversationPrepares = "conversation.phase.prepares" { zh: "正在准备", en: "Starting" }
+    ConversationAwaitsReply = "conversation.phase.awaits" { zh: "等待回复", en: "Waiting for a reply" }
+    ConversationReplies = "conversation.phase.replies" { zh: "正在回复", en: "Replying" }
+    ConversationUsesTool = "conversation.phase.uses-tool" { zh: "正在使用工具", en: "Using a tool" }
+    ConversationRetries = "conversation.phase.retries" { zh: "正在重试", en: "Retrying" }
+    ConversationWaitsApproval = "conversation.phase.approval" { zh: "等你批准", en: "Waiting for your approval" }
+    ConversationSentTo = "conversation.sent-to" { zh: "发往 {}", en: "To {}" }
+    ConversationUsed = "conversation.used" { zh: "用量 {}", en: "{} tokens" }
+    ConversationKept = "conversation.kept" { zh: "缓存命中 {}%", en: "Cache hit {}%" }
+    ConversationKeptMuch = "conversation.kept.much" { zh: "高", en: "High" }
+    ConversationKeptSome = "conversation.kept.some" { zh: "中", en: "Medium" }
+    ConversationKeptLittle = "conversation.kept.little" { zh: "低", en: "Low" }
     ConversationWaitsDecision = "conversation.waits.decision" { zh: "等待你的决定", en: "Waiting for your decision" }
     ConversationWaitsDecisionHint = "conversation.waits.decision.hint" {
         zh: "生成已暂停，到审批窗口里选择",
@@ -1122,8 +1134,10 @@ messages! {
     StepNowItems = "step.now.items" { zh: "{} 项", en: "· {}" }
     StepNowCalls = "step.now.calls" { zh: "{} 次", en: "· {}" }
     StepThought = "step.thought" { zh: "思考", en: "Reasoning" }
+    StepThoughtFor = "step.thought.for" { zh: "思考 {} 秒", en: "Thought for {}s" }
     StepThinking = "step.thinking" { zh: "正在思考…", en: "Thinking…" }
     StepRunning = "step.running" { zh: "运行中", en: "Running" }
+    StepWaited = "step.waited" { zh: "已等 {}", en: "Waiting {}" }
     StepWaits = "step.waits" { zh: "等你批准", en: "Awaiting your approval" }
     StepFailed = "step.failed" { zh: "没成功", en: "Didn't succeed" }
     StepNotOpened = "step.not-opened" { zh: "没打开", en: "Couldn't open" }
@@ -1718,6 +1732,48 @@ impl I18nCatalog {
         }
     }
 
+    /// An amount of tokens in a line of small print: `2.4万`, `24K`.
+    pub fn compact(&self, amount: u64) -> String {
+        const UNITS: [[(u64, &str); 3]; 2] =
+            [[(1, ""), (10_000, "万"), (100_000_000, "亿")], [(1, ""), (1_000, "K"), (1_000_000, "M")]];
+        let units = match self.locale {
+            Locale::ZhCn => UNITS[0],
+            Locale::EnUs => UNITS[1],
+        };
+        // In tenths of a unit, and never as many as the next one has.
+        let tenths = |unit: u64| amount.saturating_mul(10).saturating_add(unit / 2) / unit;
+        let fits = |(index, (unit, _)): &(usize, (u64, &str))| {
+            units.get(index + 1).is_none_or(|(next, _)| tenths(*unit) < next / unit * 10)
+        };
+        let (unit, name) = units.into_iter().enumerate().find(fits).map_or((1, ""), |(_, unit)| unit);
+        match (tenths(unit) / 10, tenths(unit) % 10) {
+            (whole, 0) => format!("{whole}{name}"),
+            (whole, tenth) => format!("{whole}.{tenth}{name}"),
+        }
+    }
+
+    /// How long something took, in whole seconds.
+    pub fn duration(&self, millis: i64) -> String {
+        let seconds = millis.max(0) / 1000;
+        match (self.locale, seconds / 60, seconds % 60) {
+            (Locale::ZhCn, 0, seconds) => format!("{seconds} 秒"),
+            (Locale::ZhCn, minutes, seconds) => format!("{minutes} 分 {seconds} 秒"),
+            (Locale::EnUs, 0, seconds) => format!("{seconds}s"),
+            (Locale::EnUs, minutes, seconds) => format!("{minutes}m {seconds}s"),
+        }
+    }
+
+    /// A time of day.
+    pub fn time_of_day(&self, hour: i64, minute: i64) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("{hour:02}:{minute:02}"),
+            Locale::EnUs => {
+                let half = if hour < 12 { "AM" } else { "PM" };
+                format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1)
+            }
+        }
+    }
+
     /// How much of `window` is `used`; `None` when it is not known how much there is.
     pub fn used_of(&self, used: u64, window: Option<u64>) -> String {
         let (used, window) = (self.amount(used), window.map(|window| self.amount(window)));
@@ -1965,6 +2021,41 @@ mod tests {
         );
         for said in ["no operating system file or network sandbox", "permission level", "proxy settings are kept"] {
             assert!(en.1.contains(said), "{said}");
+        }
+    }
+
+    /// What `Intl.NumberFormat(tag, { notation: "compact", maximumFractionDigits: 1 })` and
+    /// `Intl.DateTimeFormat(tag, { timeStyle: "short" })` make of them, which the released client writes them with.
+    #[test]
+    fn amounts_and_times_are_written_as_the_language_has_them() {
+        let [zh, en] = [Locale::ZhCn, Locale::EnUs].map(I18nCatalog::new);
+        for (amount, chinese, english) in [
+            (0, "0", "0"),
+            (999, "999", "999"),
+            (2400, "2400", "2.4K"),
+            (9994, "9994", "10K"),
+            (24_000, "2.4万", "24K"),
+            (24_449, "2.4万", "24.4K"),
+            (24_500, "2.5万", "24.5K"),
+            (999_949, "100万", "999.9K"),
+            (999_950, "100万", "1M"),
+            (99_999_999, "1亿", "100M"),
+            (123_456_789, "1.2亿", "123.5M"),
+        ] {
+            assert_eq!([zh.compact(amount), en.compact(amount)], [chinese, english], "{amount}");
+        }
+        for (hour, minute, chinese, english) in [
+            (0, 0, "00:00", "12:00 AM"),
+            (9, 5, "09:05", "9:05 AM"),
+            (12, 0, "12:00", "12:00 PM"),
+            (23, 5, "23:05", "11:05 PM"),
+        ] {
+            assert_eq!([zh.time_of_day(hour, minute), en.time_of_day(hour, minute)], [chinese, english]);
+        }
+        for (millis, chinese, english) in
+            [(-1, "0 秒", "0s"), (59_999, "59 秒", "59s"), (125_400, "2 分 5 秒", "2m 5s")]
+        {
+            assert_eq!([zh.duration(millis), en.duration(millis)], [chinese, english]);
         }
     }
 

@@ -4,7 +4,7 @@
 use rune::{El, Icon, col, el, row};
 
 use super::super::code::copy_button;
-use super::super::draw::{Draw, around, dot, outlined};
+use super::super::draw::{Draw, around, dot, outlined, ringed};
 use super::super::layout::{TextSize, Weight};
 use super::super::markdown::Markdown;
 use super::super::{
@@ -22,6 +22,15 @@ const WIDEST: f32 = 0.82;
 /// The widest line under an answer, and the widest card in its place.
 const ANSWER: f32 = 760.0;
 
+/// The dot before the name of a mode of the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModeDot {
+    /// In the colour of a permission level.
+    Tier(TierLook),
+    /// Of a mode that has no colour of its own.
+    Grey,
+}
+
 /// What the user said, at the right, with the files that went with it. Under the pointer or the keyboard the
 /// line under it shows: how it was sent, a button that copies it and one that edits it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +39,7 @@ pub struct QuestionBubble {
     pub key: NodeKey,
     pub text: String,
     pub meta: Option<ChoiceLabel>,
-    pub tier: Option<TierLook>,
+    pub dot: Option<ModeDot>,
     /// The key of the button that edits it, its name and what it sends.
     pub edit: Option<(NodeKey, ChoiceLabel, UiIntent)>,
     pub places: Places<1>,
@@ -40,14 +49,14 @@ impl QuestionBubble {
     pub fn new(key: impl Into<NodeKey>, text: impl Into<String>) -> QuestionBubble {
         let key = key.into();
         let places = Places::new(&key);
-        QuestionBubble { key, text: text.into(), meta: None, tier: None, edit: None, places }
+        QuestionBubble { key, text: text.into(), meta: None, dot: None, edit: None, places }
     }
 
     with! {
         /// How it was sent: the mode, the model, when.
         fn meta(words: impl Into<OptionalLabel>) => meta = words.into().0;
-        /// The permission level it was sent with, as a dot in its colour.
-        fn tier(tier: Option<TierLook>) => tier = tier;
+        /// The dot of the mode it was sent in.
+        fn dot(dot: Option<ModeDot>) => dot = dot;
     }
 
     /// The button that changes it and sends it again.
@@ -108,8 +117,12 @@ impl Part for QuestionBubble {
             let bubble = col().max_w_frac(WIDEST).px(15.0).py(10.0).radius(radius::XL);
             bubble.fill(palette.user_bubble.color()).child(words)
         });
-        let dot = self.tier.map(|tier| {
-            el().size(6.0, 6.0).shrink_by(0.0).radius(radius::FULL).fill(tier.ink(palette).color()).a11y_hidden()
+        let dot = self.dot.map(|dot| {
+            let ink = match dot {
+                ModeDot::Tier(tier) => tier.ink(palette),
+                ModeDot::Grey => palette.text_muted,
+            };
+            el().size(6.0, 6.0).shrink_by(0.0).radius(radius::FULL).fill(ink.color()).a11y_hidden()
         });
         let meta = self.meta.as_ref().map(|words| {
             let line = draw.line(draw.say(words), TextSize::Micro, Weight::Regular, palette.text_disabled);
@@ -147,22 +160,29 @@ pub struct AnswerFoot {
     pub text: String,
     pub provider: Option<String>,
     pub agent: Option<ChoiceLabel>,
-    pub facts: Vec<ChoiceLabel>,
+    pub model: Option<ChoiceLabel>,
+    pub kept: Option<(ChoiceLabel, ChoiceLabel)>,
+    pub used: Option<ChoiceLabel>,
 }
 
 impl AnswerFoot {
     /// `text` is all of the answer, for the button that copies it.
     pub fn new(key: impl Into<NodeKey>, text: impl Into<String>) -> AnswerFoot {
-        AnswerFoot { key: key.into(), text: text.into(), provider: None, agent: None, facts: Vec::new() }
+        let (key, text) = (key.into(), text.into());
+        AnswerFoot { key, text, provider: None, agent: None, model: None, kept: None, used: None }
     }
 
     with! {
         /// The provider, shown by its first letter.
-        fn provider(name: impl Into<String>) => provider = Some(name.into()).filter(|name| !name.is_empty());
+        fn provider(name: Option<String>) => provider = name;
         /// The mode or the agent it was written in.
         fn agent(words: impl Into<OptionalLabel>) => agent = words.into().0;
-        /// What else there is to say, each with a dot before it: the model, how much it was.
-        fn facts(facts: Vec<ChoiceLabel>) => facts = facts;
+        /// The model it was written with.
+        fn model(words: impl Into<OptionalLabel>) => model = words.into().0;
+        /// How much of what was sent for it the provider had kept: a word, and the number as its tooltip.
+        fn kept(much: Option<(ChoiceLabel, ChoiceLabel)>) => kept = much;
+        /// How much it was.
+        fn used(words: impl Into<OptionalLabel>) => used = words.into().0;
     }
 }
 
@@ -176,8 +196,12 @@ impl Part for AnswerFoot {
     }
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
-        tell(Fact::Words(self.agent.as_ref()));
-        self.facts.iter().for_each(|words| tell(Fact::Words(Some(words))));
+        let kept = self.kept.as_ref();
+        let kept = [kept.map(|(much, _)| much), kept.map(|(_, percent)| percent)];
+        [self.agent.as_ref(), self.model.as_ref(), self.used.as_ref()]
+            .into_iter()
+            .chain(kept)
+            .for_each(|words| tell(Fact::Words(words)));
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
@@ -187,7 +211,7 @@ impl Part for AnswerFoot {
             let letter =
                 rune::text(first).font(draw.theme.typography.strong(8.0)).color(palette.text_on_accent.color());
             let ground = row().size(14.0, 14.0).shrink_by(0.0).center().radius(radius::XS);
-            ground.fill(palette.accent.color()).a11y_hidden().child(letter)
+            ground.fill(palette.accent_solid.color()).a11y_hidden().child(letter)
         });
         let agent = self
             .agent
@@ -195,12 +219,19 @@ impl Part for AnswerFoot {
             .map(|words| draw.words(draw.say(words), TextSize::Caption, Weight::Medium, palette.text_secondary));
         let who =
             (badge.is_some() || agent.is_some()).then(|| row().items_center().gap(5.0).children(badge).children(agent));
-        let facts = self
-            .facts
-            .iter()
-            .map(|words| draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted));
+        let quiet = |words: &ChoiceLabel| {
+            let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted);
+            words.font_features([(*b"tnum", 1)])
+        };
+        let kept = self.kept.as_ref().map(|(much, percent)| {
+            let (key, said) = (format!("{}:kept", self.key), draw.say(percent));
+            let much = row().key(key).role("note").label(said.clone()).help(said).child(quiet(much).a11y_hidden());
+            ringed(much.radius(radius::XS).focusable(true), palette)
+        });
         let mut items = Vec::new();
-        for item in who.into_iter().chain(facts) {
+        for item in
+            who.into_iter().chain(self.model.as_ref().map(quiet)).chain(kept).chain(self.used.as_ref().map(quiet))
+        {
             if !items.is_empty() {
                 items.push(dot(palette));
             }

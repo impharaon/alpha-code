@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{AccountEpoch, SessionId, SurfaceMode, Window
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{NARROW_WINDOW, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent,
     KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
@@ -631,7 +631,9 @@ const MODES: [(SurfaceMode, Surface, Command, IconName, Message); 4] = [
 pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
-    match shell.host.present(shell.window, cx.env(), cx.window_size().0) {
+    shell.slots.redrawn(cx.unix_ms());
+    let width = cx.window_size().0;
+    match shell.host.present(shell.window, cx.env(), width) {
         Frame::Closed { locale, theme } => {
             let catalog = I18nCatalog::new(locale);
             let closed = Node::Column { key: "app/closed", children: Vec::new() };
@@ -673,12 +675,18 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 is_open: rail_open,
             };
             let sidebar = drawn.remove(&Place::Sidebar).filter(|_| columns.shows(Column::Sidebar, in_chat));
+            let is_narrow = width <= NARROW_WINDOW;
+            // A narrow window has no room for it, and keeps no clock for it either.
+            let status = title.status.as_ref().filter(|_| !is_narrow);
             let frame = WindowFrame {
                 modes_label: catalog.text(Message::NavLabel),
                 modes: &shell.modes(surface, &catalog),
                 account: (&account.0, &account.1),
                 controls_end: cx.chrome_insets().leading,
-                title: &title,
+                title_within: title.within.as_deref(),
+                title: &title.name,
+                title_status: status.map(|status| render_node_in(status, context, parts, ignore)),
+                is_narrow,
                 tools: drawn.remove(&Place::Tools),
                 rail_toggle: in_chat.then_some(toggle),
                 sidebar: sidebar.map(|sidebar| (sidebar, columns.width(Column::Sidebar, in_chat))),
@@ -814,6 +822,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     if let Some(screen) = &shell.screen {
         screen.hide_when_due(shell.window);
     }
+    shell.slots.go_on(tx);
     shell.host.is_stale(shell.window)
 }
 

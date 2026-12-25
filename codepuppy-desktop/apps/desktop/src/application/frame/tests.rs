@@ -2,17 +2,22 @@
 //! frame reads.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::time::{Duration, UNIX_EPOCH};
+
 use codepuppy_contracts::entities::{
     CanonicalToolId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_contracts::ports::ManualClock;
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_session::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, ReasoningPart,
-    TextPart, TimelineEvent,
+    Span, TextPart, TimelineEvent, TurnPhase,
 };
 use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
 use codepuppy_ui::components::{ComposerSurface, Markdown, QuestionBubble, StepDetail, TurnStep};
+use codepuppy_ui::frame::{NARROW_WINDOW, TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
+use codepuppy_ui::host::Runtime;
 use feature_conversation::{ATTACHMENT_INPUT, COMPOSER, VIEWPORT_ROWS};
 use feature_settings::{FontSlot, GeneralToggle};
 
@@ -279,6 +284,156 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
     }
 }
 
+// ── what goes on by the second ──────────────────────────────────────────────────────────────────
+
+/// A real window on the chat `id`, `width` points wide, at `now`.
+fn seen(host: &DesktopHost, id: &str, width: f32, now: UtcTimestamp) -> Runtime<WindowShell> {
+    let folder = CanonicalDirectory::new(std::env::temp_dir().to_string_lossy().trim_end_matches('/')).unwrap();
+    let shell = host.open_window_in(folder);
+    let window = shell.window();
+    host.set_surface(window, Surface::Conversation);
+    host.open_chat_session(window, Some(session(id))).unwrap();
+    let mut rt = shell.headless((width, 800.0), Env::new(false, 1.0));
+    // Its check of what only paints draws a window once more.
+    rt.check_live_only(false);
+    rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(now.epoch_millis().unsigned_abs()));
+    rt.frame(0.0);
+    rt
+}
+
+/// What is written under `key`.
+fn words(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key) && !info.exiting).and_then(|info| info.text)
+}
+
+/// Seconds until `rt` is woken for its clock.
+fn wakes(rt: &Runtime<WindowShell>) -> Option<f64> {
+    rt.wake_deadline().map(|at| ((at - rt.clock) * 1000.0).round() / 1000.0)
+}
+
+const STATUS_CLOCK: &str = "app/title-status:clock";
+/// A moment that is not the beginning of a second.
+const NOW: i64 = 1_768_435_200_400;
+
+/// Finding ⑦ of 2026-12-24: every window was drawn again when a thing changed in one. The seconds of a turn that
+/// runs pass in the two windows that show it: neither is drawn for them, nothing of the chat is read, and a window
+/// on another chat is not even woken.
+#[test]
+fn the_seconds_of_a_turn_pass_without_a_window_being_drawn_for_them() {
+    let host = host("seconds");
+    let now = UtcTimestamp::from_epoch_millis(NOW);
+    host.session_history(session("ses_1"), history(1, vec![message(0)])).unwrap();
+    host.session_history(session("ses_2"), history(1, vec![message(0), message(1)])).unwrap();
+    live(&host, "ses_1", 2, TimelineEvent::ExecutionStarted { turn_id: None });
+    let since = now.checked_add_millis(-44_400).unwrap();
+    live(&host, "ses_1", 3, TimelineEvent::PhaseChanged { phase: TurnPhase::UsesTool, since });
+    let mut call = shell_call(1, "call_1");
+    if let TimelineEvent::PartUpserted { part: PartPayload::ToolCall(call), .. } = &mut call {
+        call.status = ToolCallStatus::Running;
+        call.facts.time = Span::begun(since);
+    }
+    live(&host, "ses_1", 4, call);
+
+    let mut windows = ["ses_1", "ses_1", "ses_2"].map(|id| seen(&host, id, 1280.0, now));
+    let ids = windows.each_ref().map(|rt| rt.state.window());
+    let turn_all = |windows: &mut [Runtime<WindowShell>], seconds| {
+        for rt in windows {
+            rt.frame(seconds);
+        }
+    };
+    for _ in 0..3 {
+        host.run_due_work();
+        host.flush_background();
+        turn_all(&mut windows, 0.0);
+    }
+    assert_eq!(stale(&host, &ids), [false; 3], "nothing is left to draw");
+    let call_clock = "conversation/item-call_1:clock";
+    let clocks = |windows: &[Runtime<WindowShell>; 3]| {
+        windows.each_ref().map(|rt| [STATUS_CLOCK, call_clock].map(|key| words(rt, key)))
+    };
+    let both = |seconds: i64| {
+        let call = format!("已等 {}:{:02}", seconds / 60, seconds % 60);
+        [I18nCatalog::new(Locale::ZhCn).duration(seconds * 1000), call].map(Some)
+    };
+    let none = || [None, None];
+    assert_eq!(both(44), ["44 秒", "已等 0:44"].map(|words| Some(words.to_owned())));
+    assert_eq!(clocks(&windows), [both(44), both(44), none()]);
+    let next = Some(0.6);
+    assert_eq!(windows.each_ref().map(wakes), [next, next, None], "nothing goes on in the third");
+
+    let spent = |windows: &[Runtime<WindowShell>; 3]| {
+        (windows.each_ref().map(|rt| rt.stats.commits), visits(&host, "ses_1"), visits(&host, "ses_2"))
+    };
+    let before = spent(&windows);
+    for second in 45..62 {
+        turn_all(&mut windows, 1.0);
+        assert_eq!(clocks(&windows), [both(second), both(second), none()]);
+    }
+    assert_eq!(spent(&windows), before, "no window was drawn and no message read");
+    assert_eq!(stale(&host, &ids), [false; 3]);
+
+    // One of them is hidden: it is not woken, and right when it is seen again.
+    windows[1].set_live_visible(false);
+    turn_all(&mut windows, 1.0);
+    assert_eq!(windows.each_ref().map(wakes), [next, None, None]);
+    turn_all(&mut windows, 8.0);
+    windows[1].set_live_visible(true);
+    turn_all(&mut windows, 0.0);
+    assert_eq!(clocks(&windows), [both(70), both(70), none()]);
+
+    // The turn is over: there is nothing to say in the title, and nobody is woken.
+    live(&host, "ses_1", 5, TimelineEvent::ExecutionIdle);
+    for _ in 0..2 {
+        turn_all(&mut windows, 0.0);
+    }
+    assert_eq!(windows.each_ref().map(|rt| words(rt, STATUS_CLOCK)), [None, None, None]);
+    assert_eq!(windows.each_ref().map(wakes), [None; 3]);
+}
+
+/// What stands in the title bar of `rt`: what the chat is in, its name, and what it is at.
+fn title(rt: &Runtime<WindowShell>) -> [Option<String>; 3] {
+    let heard = rt.elements().into_iter().find(|info| info.key.as_deref() == Some(TITLE_STATUS_KEY) && !info.exiting);
+    let status = heard.and_then(|info| info.label.or(info.accessible_name));
+    [words(rt, TITLE_WITHIN_KEY), words(rt, TITLE_KEY), status]
+}
+
+/// The title of a chat says the folder it is in, its name, and while it runs what it is at; that it waits for the
+/// user goes before everything else. A window that is too narrow for it keeps the names.
+#[test]
+fn the_title_bar_says_where_a_chat_is_and_what_it_is_at() {
+    let host = host("title");
+    let now = UtcTimestamp::from_epoch_millis(NOW);
+    let mut asked = message(0);
+    asked.parts = vec![text("prt_000000", "看看周报文件夹")];
+    host.session_history(session("ses_1"), history(1, vec![asked])).unwrap();
+    let mut windows = [NARROW_WINDOW, NARROW_WINDOW + 1.0].map(|width| seen(&host, "ses_1", width, now));
+    let folder = std::env::temp_dir().file_name().unwrap().to_string_lossy().into_owned();
+    let mut says = |status: Option<&str>| {
+        host.flush_background();
+        for (rt, status) in windows.iter_mut().zip([None, status]) {
+            rt.frame(0.0);
+            rt.frame(0.0);
+            let name = String::from("看看周报文件夹");
+            assert_eq!(title(rt), [Some(folder.clone()), Some(name), status.map(String::from)]);
+        }
+        windows.each_ref().map(|rt| wakes(rt).is_some())
+    };
+    says(None);
+    live(&host, "ses_1", 2, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(says(Some("正在生成")), [false, false], "nobody said since when");
+    live(&host, "ses_1", 3, TimelineEvent::PhaseChanged { phase: TurnPhase::AwaitsReply, since: now });
+    assert_eq!(says(Some("等待回复")), [false, true], "what is not shown has no clock");
+    live(&host, "ses_1", 4, TimelineEvent::ExecutionIdle);
+    assert_eq!(says(None), [false, false]);
+
+    // A new chat is in no folder yet, and not at anything.
+    let [mut rt, _] = windows;
+    host.open_chat_session(rt.state.window(), None).unwrap();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(title(&rt), [None, Some(String::from("对话")), None]);
+}
+
 // ── the rows in view ────────────────────────────────────────────────────────────────────────────
 
 /// The rows the page of `window` has: the place of the first among how many.
@@ -490,8 +645,9 @@ fn a_frame_reads_the_rows_in_view_however_long_the_history_is() {
         // Every message is put in its place once, not looked for among all the others.
         assert!(first_index <= 32 * messages as u64, "{messages}: {first_index}");
         for (what, spent) in [("first", first_frame), ("refresh", refresh), ("elsewhere", elsewhere), ("jump", jump)] {
-            // A row in view is a message and a part. Its place is found in as many steps as a tree is deep.
-            assert!(spent <= 2 * view + 6 * 16, "{messages} messages, {what}: {spent}");
+            // A row in view is a message and a part. Each turn on the page is found and its messages are looked at
+            // once more, with the one after them. Its place is found in as many steps as a tree is deep.
+            assert!(spent <= 4 * view + 6 * 16, "{messages} messages, {what}: {spent}");
         }
         assert_eq!((search, copied), (0, VIEWPORT_ROWS), "{messages}");
     }

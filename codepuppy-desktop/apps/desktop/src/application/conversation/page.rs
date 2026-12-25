@@ -6,6 +6,8 @@ use codepuppy_ui::I18nCatalog;
 use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, ViewProps};
 
 use super::*;
+use crate::application::frame::WindowTitle;
+use crate::bindings::conversation::WaitsFor;
 use crate::shell::SystemAsk;
 
 impl HostCore {
@@ -17,11 +19,35 @@ impl HostCore {
         models: &ModelsSnapshot,
     ) -> ViewProps {
         let mut props = self.conversation_props(window, state);
+        let session = props.session.as_ref();
+        if let Some(timeline) = session.and_then(|session| self.conversation.snapshot().timeline(session)) {
+            let (catalog, ahead) = (I18nCatalog::new(state.summary.locale), self.shell.offset_minutes());
+            let hour = |at| conversation_binding::hour(at, ahead, &catalog);
+            props.turns = conversation_binding::turns(&props, timeline, models, hour);
+        }
         self.show_surroundings(&mut props, window, state, models);
         if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), self.elicitation_in(window)) {
             shown.is_unfilled = state.parts.conversation().unfilled.as_ref() == Some(&asked.prompt.id);
         }
         props
+    }
+
+    /// What the title bar says of the chat `state` is in: the folder it is in, its name and what it is at. `None`
+    /// for a new one.
+    pub(in crate::application) fn chat_title(&self, state: &WindowState) -> Option<WindowTitle> {
+        let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
+        let chat = state.chat.as_ref()?;
+        let session = chat.session.as_ref()?;
+        let asks = self.approvals.view().pending.iter().any(|pending| pending.session == *session);
+        let is_asked = || snapshot.elicitation_in(Some(session)).is_some_and(|asked| asked.is_open());
+        let waits = if asks { Some(WaitsFor::Approval) } else { is_asked().then_some(WaitsFor::Answer) };
+        let timeline = snapshot.timeline(session);
+        let status = timeline.and_then(|timeline| conversation_binding::chat_status(timeline, waits));
+        Some(WindowTitle {
+            within: snapshot.folder_names(std::slice::from_ref(&chat.directory)).pop(),
+            name: snapshot.chat_name(session).unwrap_or_else(|| catalog.text(Message::NavConversation).to_owned()),
+            status: status.map(Node::from),
+        })
     }
 
     /// The form `window` shows says from now on what it lacks.

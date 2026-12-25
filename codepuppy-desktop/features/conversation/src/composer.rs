@@ -21,7 +21,7 @@ use crate::{
 /// The place of the tier that asks nothing any more in [`PermissionTier::ALL`].
 const ALL_ALLOWED: usize = PermissionTier::ALL.len() - 1;
 
-const fn look(tier: PermissionTier) -> TierLook {
+pub(crate) const fn look(tier: PermissionTier) -> TierLook {
     match tier {
         PermissionTier::ReadOnly => TierLook::ReadOnly,
         PermissionTier::Ask => TierLook::Ask,
@@ -31,7 +31,7 @@ const fn look(tier: PermissionTier) -> TierLook {
 }
 
 /// What a tier is called on its control.
-const fn name(tier: PermissionTier) -> Message {
+pub(crate) const fn name(tier: PermissionTier) -> Message {
     match tier {
         PermissionTier::FullUnsandboxed => Message::ComposerTierUnsandboxed,
         tier => Message::permission_tier(tier),

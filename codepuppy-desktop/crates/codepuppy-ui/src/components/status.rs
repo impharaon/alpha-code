@@ -4,7 +4,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
 use rune::{Beat, El, LoopSpec, Sequence, col, el, row};
 
-use super::draw::Draw;
+use super::draw::{Draw, pulse};
 use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, NodeKey, OptionalLabel, Part, Role, Width};
 use crate::i18n::Message;
@@ -142,6 +142,71 @@ impl Part for StatusMark {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let words = self.label.as_ref().map_or_else(|| self.status.word(draw), |label| draw.say(label));
         drawn_status(draw, &self.status, words, self.look).key(&*self.key)
+    }
+}
+
+/// What a chat is at, behind its name in the title bar: that an answer is made, or that the user is waited for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChatStatus {
+    pub key: NodeKey,
+    pub words: ChoiceLabel,
+    pub is_waiting: bool,
+    pub since: Option<i64>,
+}
+
+impl ChatStatus {
+    pub fn new(key: impl Into<NodeKey>, words: impl Into<ChoiceLabel>) -> ChatStatus {
+        ChatStatus { key: key.into(), words: words.into(), is_waiting: false, since: None }
+    }
+
+    with! {
+        /// It goes on when the user has done something: in the colour of a warning, and it does not move.
+        fn waiting() => is_waiting = true;
+        /// Since when it is at that, in milliseconds since the epoch: it says how long.
+        fn since(began: Option<i64>) => since = began;
+    }
+}
+
+impl Part for ChatStatus {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn role(&self) -> Role {
+        Role::Status
+    }
+
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(Some(&self.words)));
+    }
+
+    fn width(&self) -> Width {
+        Width::Own
+    }
+
+    fn draw(&self, draw: &Draw<'_>) -> El {
+        let palette = draw.palette();
+        let (ink, ground) = if self.is_waiting {
+            (palette.warning.foreground, palette.warning.surface)
+        } else {
+            (palette.accent, palette.accent_subtle)
+        };
+        let dot = if self.is_waiting {
+            el().size(6.0, 6.0).shrink_by(0.0).radius(radius::FULL).fill(ink.color()).a11y_hidden()
+        } else {
+            pulse(palette, 6.0)
+        };
+        let words = draw.say(&self.words);
+        let clock = self.since.map(|since| {
+            let (key, catalog) = (format!("{}:clock", self.key), *draw.catalog);
+            let says = move |millis| catalog.duration(millis);
+            draw.clock(key, since, says, TextSize::Caption, Weight::Medium, palette.text_muted)
+        });
+        let status = row().key(&*self.key).role(Role::Status.aria()).label(words.clone()).items_center().gap(6.0);
+        let status = status.shrink_by(0.0).px(9.0).py(draw.inset(24.0, TextSize::Caption)).radius(radius::FULL);
+        let words = draw.line(words, TextSize::Caption, Weight::Medium, ink).shrink_by(0.0);
+        status.fill(ground.color()).child(dot).child(words).children(clock)
     }
 }
 

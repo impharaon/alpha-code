@@ -118,6 +118,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Badge::new(key, words)`, `Badge::count(key, 3)` | A word or a number beside a name: `.tone(Tone::Success) .look(BadgeLook::Outline) .square()`. |
 | `RiskTag::new(key, Risk::High)` | How much an action could harm; also from a `RiskClassification`. |
 | `StatusMark::new(key, Status::Running)` (`StatusIndicator`) | A dot and a word: `.label(..) .pill() .only()`. |
+| `ChatStatus::new(key, words)` | What a chat is at, for the title of its window: `.since(began)` with its time, `.waiting()` for the user. |
 | `Loader::new(key, words)` (`Spinner`) | Something is going on. |
 | `Skeleton::new(key)` | The outline of what is being loaded: `.lines(3)`. |
 | `async_boundary(key, phase, ready)` (`AsyncBoundary`) | `Phase::Loading`, `Failed(why, again)`, `Empty(EmptyState)` or `Ready`, in one place of a page. |
@@ -217,10 +218,10 @@ It is given the turns around those in sight, not a whole long chat: `.more(befor
 
 | Component | Use |
 | --- | --- |
-| `QuestionBubble::new(key, text)` | What the user wrote: `.files(..) .meta(..) .tier(..) .edit(key, label, press)`. |
-| `TurnSteps::new(key, words)` | What was done for an answer, folded behind one line: `.failed(..)`, and while it goes on `.running(StepsNow::Doing { .. }, status)` and `.answering(is_answering)`. |
-| `TurnStep::new(key)` | One of them: `.icon(StepIcon::Read) .verb(..) .object(..) .code(..) .state(..) .end(..) .detail(vec![StepDetail::Command { line, wrote }]) .steps(..)`. |
-| `AnswerFoot::new(key, answer)` | The line under a finished answer, with the button that copies it: `.provider(..) .agent(..) .facts(..)`. |
+| `QuestionBubble::new(key, text)` | What the user wrote: `.files(..) .edit(key, label, press)`, and under it as what, with which model and when: `.meta(..) .dot(ModeDot::Tier(look))`. |
+| `TurnSteps::new(key, words)` | What was done for an answer, folded behind one line: `.failed(..) .took(..)`, and while it goes on `.running(StepsNow::Doing { .. }, status) .answering(is_answering) .since(began)`. |
+| `TurnStep::new(key)` | One of them: `.icon(StepIcon::Read) .verb(..) .object(..) .code(..) .state(..) .since(began) .end(..) .detail(vec![StepDetail::Command { line, wrote }]) .steps(..)`. |
+| `AnswerFoot::new(key, answer)` | The line under a finished answer, with the button that copies it: `.provider(..) .agent(..) .model(..) .kept((level, words)) .used(..)`. |
 | `TurnNotice::new(key, TurnEnd::Failed, words)` | How a turn ended without an answer: `.detail(..) .code(..) .way(key, label, press)`. |
 | `CompactionNote::new(key, label, more, summary)` | Where a chat was summed up. |
 | `ProducedFile::new(key, name).press(..)` | A document the answer made. |
@@ -283,6 +284,9 @@ What the application does once for each window:
 3. The page is drawn with `render_node_in(&page, context, WindowParts { selected, slots: Some(&slots) }, dispatch)`. The `NativeSlots` of the window remember what is open, folded and sorted.
 4. `components::overlay_layer()` is the last child of the root. Without it no menu, dialog or toast is seen.
 5. `page.show_composition(field, text)` shows what the input method composes.
+6. What says how long something goes on (`.since(began)`) goes on by itself, whole seconds at a time: `slots.redrawn(cx.unix_ms())` before the page is drawn, `slots.go_on(tx)` in the poll of the window. A window has one clock for all of them. It runs only while something goes on in a window that is seen, and nothing is drawn or laid out for it but the words themselves.
+
+The title says the folder of a chat, its name and its `ChatStatus` under `TITLE_WITHIN_KEY`, `TITLE_KEY` and `TITLE_STATUS_KEY`. A window of `NARROW_WINDOW` points or less has no room for the last one.
 
 The frame gives a page its width (at most 1040 points), its room at the sides and its scrolling.
 

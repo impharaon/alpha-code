@@ -11,6 +11,7 @@ use crate::{IconName, NativeSlots, RenderContext, WindowParts, render_node_in};
 
 mod changes;
 mod chat;
+mod clock;
 mod code;
 mod composer;
 mod controls;

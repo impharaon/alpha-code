@@ -39,19 +39,33 @@ impl HostCore {
     }
 
     /// The title of `state`, in its title bar.
-    fn title(&self, state: &WindowState) -> String {
+    fn title(&self, state: &WindowState) -> WindowTitle {
         let catalog = I18nCatalog::new(state.summary.locale);
         let surface = state.summary.surface;
         let page = catalog.text(match surface {
             Surface::Settings => state.parts.settings().section().message(),
             surface => surface.label(),
         });
-        match surface.mode() {
+        let name = match surface.mode() {
             SurfaceMode::Settings => format!("{} › {page}", catalog.text(Message::SettingsTitle)),
-            SurfaceMode::Chat => self.chat_title(state).unwrap_or_else(|| page.to_owned()),
+            SurfaceMode::Chat => match self.chat_title(state) {
+                Some(title) => return title,
+                None => page.to_owned(),
+            },
             SurfaceMode::Extensions | SurfaceMode::Automations => page.to_owned(),
-        }
+        };
+        WindowTitle { name, ..WindowTitle::default() }
     }
+}
+
+/// What the title bar of a window says.
+#[derive(Default)]
+pub(crate) struct WindowTitle {
+    /// What the page is in: the folder of a chat.
+    pub(crate) within: Option<String>,
+    pub(crate) name: String,
+    /// What a chat is at.
+    pub(crate) status: Option<Node>,
 }
 
 /// The trees of one window by the place each stands in.
@@ -93,7 +107,7 @@ pub(crate) enum Frame {
 pub(crate) struct OpenFrame {
     pub(crate) summary: WindowSummary,
     pub(crate) theme: DesktopTheme,
-    pub(crate) title: String,
+    pub(crate) title: WindowTitle,
     /// What the avatar shows and is read as.
     pub(crate) account: (String, String),
     pub(crate) columns: Columns,

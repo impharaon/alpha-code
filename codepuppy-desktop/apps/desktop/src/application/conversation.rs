@@ -840,12 +840,6 @@ impl HostCore {
         state.chat.as_ref().map(listed).unwrap_or_default()
     }
 
-    /// The name of the chat `state` is in; `None` for a new one.
-    pub(super) fn chat_title(&self, state: &WindowState) -> Option<String> {
-        let session = state.chat.as_ref()?.session.as_ref()?;
-        self.conversation.snapshot().chat_name(session)
-    }
-
     /// The question `window` shows on its conversation page.
     pub(super) fn elicitation_in(&self, window: WindowId) -> Option<&Elicitation> {
         self.conversation.snapshot().elicitation_in(self.chat_session(window).as_ref())

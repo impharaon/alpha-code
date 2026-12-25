@@ -1,19 +1,28 @@
 //! The pages of the gallery that show a chat: its messages, the composer and what that opens.
 
+use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use codepuppy_ui::components::{
     AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, ChatNotice,
     ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon,
-    ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown, MenuItem, NoticeLook,
-    OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide, ProducedFile, QuestionBubble,
-    QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState, Stack,
-    StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState, TurnSteps,
-    offer_row_key,
+    ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown, MenuItem, ModeDot,
+    NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide, ProducedFile,
+    QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState,
+    Stack, StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState,
+    TurnSteps, offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, nodes};
 
 const TEXT: &str = "gallery/composer";
 const OFFERS: &str = "gallery/offers";
 const GO: &str = "gallery.press";
+
+/// When what goes on in the gallery began: a minute before it was opened, in milliseconds since the epoch.
+static BEGAN: LazyLock<Option<i64>> = LazyLock::new(|| {
+    let opened = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(opened.as_millis()).ok().map(|opened| opened - 60_000)
+});
 
 fn say(words: &str) -> String {
     words.to_owned()
@@ -232,11 +241,8 @@ fn steps(is_open: bool) -> Vec<Node> {
 }
 
 fn question(key: &'static str, text: &str) -> QuestionBubble {
-    QuestionBubble::new(key, text).meta(say("自动 · DeepSeek V4 Flash · 14:32")).tier(Some(TierLook::Auto)).edit(
-        "gallery/edit",
-        say("编辑重发"),
-        GO,
-    )
+    let question = QuestionBubble::new(key, text).meta(say("自动 · DeepSeek V4 Flash · 14:32"));
+    question.dot(Some(ModeDot::Tier(TierLook::Auto))).edit("gallery/edit", say("编辑重发"), GO)
 }
 
 fn turn(key: &'static str, nodes: Vec<Node>) -> Node {
@@ -261,13 +267,18 @@ pub fn over(chosen: usize) -> Node {
     let answer = "计划表现在有**状态胶囊**了：\n\n- `PlanTable.tsx` 新增一列\n- 进行中的计划标成绿色";
     let whole = nodes![
         question("gallery/question", "把计划表加上状态胶囊，进行中的标绿").files(files),
-        TurnSteps::new("gallery/steps", say("已处理 6 步")).failed(say("1 步没成功")).steps(steps(false)),
+        TurnSteps::new("gallery/steps", say("已处理 6 步"))
+            .failed(say("1 步没成功"))
+            .took(say("1 分 12 秒"))
+            .steps(steps(false)),
         Markdown::new("gallery/answered", answer),
         ProducedFile::new("gallery/produced", "计划表对比.pdf").press(GO),
         AnswerFoot::new("gallery/foot", answer)
-            .provider("deepseek")
+            .provider(Some(say("deepseek")))
             .agent(say("自动"))
-            .facts(vec![say("DeepSeek V4 Flash").into(), say("2.4 万词元").into()]),
+            .model(say("DeepSeek V4 Flash"))
+            .kept(Some((say("高").into(), say("缓存命中 72%").into())))
+            .used(say("用量 2.4万")),
     ];
     let kept = Markdown::new("gallery/kept", "- 计划表在 `src/billing`\n- 用户要状态胶囊");
     let turns = nodes![
@@ -306,7 +317,7 @@ pub fn goes_on(waits: bool, chosen: usize) -> Node {
     let last = step("gallery/step-5", StepIcon::Terminal, "运行", "bun run build").code(true);
     let state = if waits { TurnStepState::Waiting } else { TurnStepState::Running };
     let end = if waits { "等你批准" } else { "运行中" };
-    steps.push(last.state(state).end(vec![say(end).into()]).into());
+    steps.push(last.state(state).since(*BEGAN).end(vec![say(end).into()]).into());
     let now = if waits {
         StepsNow::Waiting {
             words: say("等待你的决定").into(), hint: say("生成已暂停，到审批窗口里选择").into()
@@ -314,7 +325,8 @@ pub fn goes_on(waits: bool, chosen: usize) -> Node {
     } else {
         StepsNow::Doing { words: say("正在运行命令").into(), object: None, step: Some(say("第 7 步").into()) }
     };
-    let steps = TurnSteps::new("gallery/steps", say("已处理 6 步")).running(now, say("正在生成")).steps(steps);
+    let steps =
+        TurnSteps::new("gallery/steps", say("已处理 6 步")).running(now, say("正在生成")).since(*BEGAN).steps(steps);
     let turns = nodes![turn("gallery/turn-0", nodes![question("gallery/question", "跑一遍构建"), steps])];
     let page = page(turns, composer("", chosen, false, ""));
     if !waits {

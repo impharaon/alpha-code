@@ -2,24 +2,29 @@
 //! takes the turns around the place the page names, which the row index of the session finds. It decides
 //! nothing; the approval card it shows is the approval desk's.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::Path;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, CanonicalToolId, MessageId, PartId, SessionId, ToolLocation, ToolOrigin,
 };
-use codepuppy_contracts::models::SelectedInvalidReason;
+use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind, ElicitationPrompt, ElicitationTextFormat};
 use codepuppy_models::{ModelChoice, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
 use codepuppy_platform::ContainmentError;
 use codepuppy_session::SubmissionState as SessionSubmission;
-use codepuppy_session::composer::{AGENTS_COMMAND, CommandOrigin, Offer, OfferGroup, OfferSection};
+use codepuppy_session::composer::{
+    AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
+};
 use codepuppy_session::record::{ChatFigures, ContextGroups, ContextSource, ContextUsage, SourceKind};
-use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent, SessionTimeline, TimelineRow};
+use codepuppy_session::timeline::{
+    ExecutionStatus, MessageRole, PartContent, SessionTimeline, Span, TimelineRow, TurnFacts, TurnPhase,
+};
 use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
@@ -27,15 +32,16 @@ use codepuppy_session::{
     AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, ScrollAnchor, Snapshot as SessionSnapshot,
     TranscriptPrefetchState, ViewportKey,
 };
-use codepuppy_ui::components::{OfferIcon, OfferLook};
+use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
+use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::{I18nCatalog, IconName, Message};
 use feature_conversation::{
-    ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus, ContextDetailView,
-    ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView, ElicitationOptionView,
-    ElicitationStatus, ElicitationView, ExecutionView, InlineApprovalView, ModelListView, ModelRowView, ModelView,
-    ModelsView, OfferGroupView, OfferLineView, OffersView, ProviderView, QueuedPromptView, SendingView,
-    SubmissionState, TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView,
-    ToolStatusView, ViewProps,
+    AgentView, ApprovalSubjectView, AskerView, AttachmentChipView, ChatView, CheckpointView, ChipStatus,
+    ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
+    ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, InlineApprovalView, ModelListView,
+    ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ProviderView, QueuedPromptView,
+    SendingView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView, TimelineRowView, TimelineScroll,
+    ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps,
 };
 use feature_models::ByokProviderRow;
 
@@ -298,23 +304,19 @@ impl ToolCardFolds<'_> {
     }
 }
 
-/// Whether a turn begins with `row`: with what the user said, or with what a shortened chat goes on from.
-fn begins_turn(row: &TimelineRow<'_>) -> bool {
-    match row.message.role {
-        MessageRole::User => row.message.parts.first().is_some_and(|first| first.id == row.part.id),
-        MessageRole::Assistant => matches!(row.part.content, PartContent::CompactionSummary(_)),
-    }
-}
-
 /// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
 fn timeline_row(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: bool) -> TimelineRowView {
     TimelineRowView {
         part: row.part.id.clone(),
         message: row.message.id.clone(),
         is_users: row.message.role == MessageRole::User,
-        begins_turn: begins_turn(&row),
+        begins_turn: row.begins_turn(),
         item: timeline_item(row, folds, is_writing),
     }
+}
+
+const fn time(span: Span) -> TimeView {
+    TimeView { began: span.began, took: span.millis() }
 }
 
 fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, folds: ToolCardFolds<'_>) -> ToolCardView {
@@ -324,8 +326,11 @@ fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, folds: ToolCardFolds<'_>
         name: if name.is_empty() { String::from("?") } else { name },
         source: tool_source(tool, owner),
         summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
+        purpose: tool.facts.purpose.clone(),
+        error: tool.facts.error.clone(),
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: tool_status(tool.status),
+        time: time(tool.facts.time),
         expanded: folds.expanded(id, tool),
     }
 }
@@ -338,9 +343,11 @@ fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: boo
                 TimelineItemView::AssistantText { text: text.text.clone(), is_streaming: is_writing }
             }
         },
-        PartContent::Reasoning(reasoning) => {
-            TimelineItemView::Reasoning { summary: reasoning.summary.clone(), is_streaming: is_writing }
-        }
+        PartContent::Reasoning(reasoning) => TimelineItemView::Reasoning {
+            summary: reasoning.summary.clone(),
+            time: time(reasoning.time),
+            is_streaming: is_writing,
+        },
         PartContent::ToolCall(call) => TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, folds)),
         PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
             name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
@@ -380,7 +387,7 @@ fn rows_around(
     let (mut start, mut end) = (least.start, least.end);
     // Where the turns begin that the page has, first those over the place, then those from there on.
     let begins = |rows: &VecDeque<TimelineRow<'_>>, start: usize| -> Vec<usize> {
-        rows.iter().enumerate().filter(|(_, row)| begins_turn(row)).map(|(index, _)| start + index).collect()
+        rows.iter().enumerate().filter(|(_, row)| row.begins_turn()).map(|(index, _)| start + index).collect()
     };
     // The last turn that begins at or before the first row there has to be, with enough turns between.
     let first = |begun: &[usize]| {
@@ -431,6 +438,86 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
         timeline_row(row, folds, is_writing)
     });
     (page.first_row, page.timeline) = (first_row, shown.collect());
+}
+
+/// The mode or the agent the engine calls `id`. The first builds of this application had another name.
+fn agent_view(id: &str) -> AgentView {
+    let name = id.strip_prefix("alpha-").map_or_else(|| id.to_owned(), |mode| format!("codepuppy-{mode}"));
+    let tier = PermissionTier::ALL.into_iter().find(|tier| tier.agent_name() == Some(&*name));
+    match tier {
+        Some(tier) => AgentView::Tier(tier),
+        None if id == ENGINE_AGENT => AgentView::Tier(PermissionTier::Auto),
+        None if id == PLAN_AGENT => AgentView::Plan,
+        None => AgentView::Named(id.to_owned()),
+    }
+}
+
+/// The time of day `at` where the user is, `ahead` minutes east of Greenwich.
+pub fn hour(at: UtcTimestamp, ahead: i16, catalog: &I18nCatalog) -> String {
+    let minutes = at.epoch_millis().div_euclid(60_000).saturating_add(i64::from(ahead)).rem_euclid(24 * 60);
+    catalog.time_of_day(minutes / 60, minutes % 60)
+}
+
+/// What there is to say of the turns `page` has, but for their rows. `hour` is the time of day where the user is.
+pub fn turns(
+    page: &ViewProps,
+    timeline: &SessionTimeline,
+    models: &ModelsSnapshot,
+    hour: impl Fn(UtcTimestamp) -> String,
+) -> BTreeMap<MessageId, TurnView> {
+    let name = |model: &EngineModelRef| {
+        let is_it = |choice: &&ModelChoice| {
+            (&choice.key.provider_id, &choice.key.model_id) == (&model.provider_id, &model.model_id)
+        };
+        let known = models.choices.iter().find(is_it).map(|choice| choice.name.clone());
+        known.unwrap_or_else(|| model.model_id.as_str().to_owned())
+    };
+    let turn = |row: &TimelineRowView| {
+        let TurnFacts { time: span, agent, model, tokens } = timeline.turn_facts(&row.message);
+        let view = TurnView {
+            time: time(span),
+            hour: span.began.map(&hour),
+            agent: agent.as_deref().map(agent_view),
+            provider: model.as_ref().map(|model| model.provider_id.as_str().to_owned()),
+            model: model.as_ref().map(name),
+            tokens: tokens.map(|tokens| tokens.total()).filter(|total| *total > 0),
+            kept: tokens.and_then(|tokens| tokens.kept()),
+            is_whole: span.ended.is_some(),
+        };
+        (row.message.clone(), view)
+    };
+    page.begin_turns().map(turn).collect()
+}
+
+/// What a chat that waits for the user waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    Approval,
+    Answer,
+}
+
+/// What the chat of `timeline` is at, for the title bar; `None` while it rests.
+pub fn chat_status(timeline: &SessionTimeline, waits: Option<WaitsFor>) -> Option<ChatStatus> {
+    let phase = timeline.phase();
+    if phase.is_none() && !matches!(timeline.status(), ExecutionStatus::Running { .. } | ExecutionStatus::Stopping) {
+        return None;
+    }
+    let waiting = waits.map(|waits| match waits {
+        WaitsFor::Approval => Message::ConversationWaitsApproval,
+        WaitsFor::Answer => Message::ConversationWaitsAnswer,
+    });
+    if let Some(words) = waiting {
+        return Some(ChatStatus::new(TITLE_STATUS_KEY, words).waiting());
+    }
+    let (words, since) = match phase {
+        None => (Message::ConversationTurnRunning, None),
+        Some((TurnPhase::Retries { .. }, _)) => (Message::ConversationRetries, None),
+        Some((TurnPhase::Admitted, since)) => (Message::ConversationPrepares, Some(since)),
+        Some((TurnPhase::AwaitsReply, since)) => (Message::ConversationAwaitsReply, Some(since)),
+        Some((TurnPhase::Writes, since)) => (Message::ConversationReplies, Some(since)),
+        Some((TurnPhase::UsesTool, since)) => (Message::ConversationUsesTool, Some(since)),
+    };
+    Some(ChatStatus::new(TITLE_STATUS_KEY, words).since(since.map(|since| since.epoch_millis())))
 }
 
 /// The anchor the session domain keeps for the chat `id` once `page` was moved by `scroll`.
@@ -877,11 +964,202 @@ pub fn figures_view(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, InboxItemId};
+    use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
+    use codepuppy_contracts::session::PromptDelivery;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
     use codepuppy_permissions::fingerprint::OutboundTransport;
+    use codepuppy_session::timeline::{
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveEvent, LiveOutcome, MessageFacts,
+        PartPayload, TextPart, TimelineEvent, TokenCount,
+    };
+    use codepuppy_session::tool_display::TrustedBindingSet;
+    use codepuppy_session::{InboxEvent, QueuedPrompt};
+    use codepuppy_ui::{ChoiceLabel, Locale};
     use serde_json::{Value, json};
 
     use super::*;
+
+    const fn at(millis: i64) -> UtcTimestamp {
+        UtcTimestamp::from_epoch_millis(millis)
+    }
+
+    const fn from(began: i64) -> Span {
+        Span { began: Some(at(began)), ended: None }
+    }
+
+    /// The chat `ses_1` with a message for each of `facts`, asked where nobody is said to have written it.
+    fn chat(facts: impl IntoIterator<Item = MessageFacts>, execution: HistoryExecution) -> SessionTimeline {
+        let messages = (1..).zip(facts).map(|(number, facts)| {
+            let said = PartPayload::Text(TextPart { text: String::from("……") });
+            HistoryMessage {
+                id: message(number),
+                role: if facts.agent.is_some() { MessageRole::Assistant } else { MessageRole::User },
+                turn_id: None,
+                facts,
+                parts: vec![HistoryPart { id: PartId::new(format!("prt_{number}")).unwrap(), payload: said }],
+            }
+        });
+        let history = HistorySnapshot {
+            generation: EngineGeneration::new(1),
+            seq: EventSeq::new(1),
+            messages: messages.collect(),
+            execution,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: None,
+            last_model: None,
+        };
+        let mut chat = SessionTimeline::new(SessionId::new("ses_1").unwrap());
+        chat.apply_history(history, &TrustedBindingSet::default()).unwrap();
+        chat
+    }
+
+    fn message(number: u32) -> MessageId {
+        MessageId::new(format!("msg_{number}")).unwrap()
+    }
+
+    fn deepseek(model: &str) -> EngineModelRef {
+        EngineModelRef { provider_id: ProviderId::new("deepseek").unwrap(), model_id: ModelId::new(model).unwrap() }
+    }
+
+    #[test]
+    fn the_time_of_day_is_that_of_where_the_user_is() {
+        let shown = |millis, ahead, locale| hour(at(millis), ahead, &I18nCatalog::new(locale));
+        // 2026-01-15T00:00:00.400Z
+        let midnight = 1_768_435_200_400;
+        assert_eq!(shown(midnight, 480, Locale::ZhCn), "08:00");
+        assert_eq!(shown(midnight, -210, Locale::ZhCn), "20:30", "the evening before");
+        assert_eq!(shown(midnight - 60_000, 0, Locale::EnUs), "11:59 PM");
+        assert_eq!(shown(-1, 0, Locale::ZhCn), "23:59", "before 1970");
+    }
+
+    #[test]
+    fn a_turn_is_told_by_its_question_and_by_all_that_answered_it() {
+        let asked = |time| MessageFacts { time, ..MessageFacts::default() };
+        let wrote = |time, agent: &str, model: &str, tokens| {
+            let (agent, model) = (Some(agent.to_owned()), Some(deepseek(model)));
+            MessageFacts { time, agent, model, tokens }
+        };
+        let tokens = TokenCount { input: 500, output: 100, reasoning: 17, cache_read: 1_500, cache_write: 0 };
+        let chat = chat(
+            [
+                asked(from(60_000)),
+                wrote(Span { ended: Some(at(64_000)), ..from(61_000) }, "plan", "other", Some(tokens)),
+                wrote(Span { ended: Some(at(72_900)), ..from(65_000) }, "codepuppy-ask", "flash", Some(tokens)),
+                asked(from(120_000)),
+                wrote(from(121_000), "reviewer", "unlisted", Some(TokenCount::default())),
+                asked(Span::default()),
+            ],
+            HistoryExecution::Idle,
+        );
+        let EngineModelRef { provider_id, model_id } = deepseek("flash");
+        let listed = ModelChoice {
+            key: ModelKey { source: ModelSource::Platform, provider_id, model_id },
+            name: String::from("DeepSeek V4 Flash"),
+            selectable: true,
+            unavailable: None,
+            traits: None,
+        };
+        let models = ModelsSnapshot { choices: vec![listed], ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
+        let folds = ToolCardFolds { shell_expanded: false, edit_expanded: false, turned: &BTreeSet::new() };
+        let told = |rows: std::ops::Range<usize>| {
+            let rows = chat.rows(rows, false).into_iter().map(|row| timeline_row(row, folds, false));
+            let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
+            turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))
+        };
+        let first = TurnView {
+            time: TimeView { began: Some(at(60_000)), took: Some(12_900) },
+            hour: Some(String::from("hour of 60000")),
+            agent: Some(AgentView::Tier(PermissionTier::Ask)),
+            provider: Some(String::from("deepseek")),
+            model: Some(String::from("DeepSeek V4 Flash")),
+            tokens: Some(1_234),
+            kept: Some(75),
+            is_whole: true,
+        };
+        let second = TurnView {
+            time: TimeView { began: Some(at(120_000)), took: None },
+            hour: Some(String::from("hour of 120000")),
+            agent: Some(AgentView::Named(String::from("reviewer"))),
+            provider: Some(String::from("deepseek")),
+            // The one a model is not listed with any more is told by what it is called there.
+            model: Some(String::from("unlisted")),
+            tokens: None,
+            kept: None,
+            is_whole: false,
+        };
+        let all = [(message(1), first.clone()), (message(4), second), (message(6), TurnView::default())];
+        assert_eq!(told(0..6), BTreeMap::from(all));
+        // A page that begins within a turn says who wrote it, and not when it was asked.
+        let cut = TurnView { time: TimeView::default(), hour: None, tokens: Some(617), ..first };
+        assert_eq!(told(2..3), BTreeMap::from([(message(3), cut)]));
+    }
+
+    #[test]
+    fn a_mode_is_told_by_what_the_user_chose_and_another_agent_by_its_name() {
+        for tier in PermissionTier::ALL {
+            let Some(name) = tier.agent_name() else { continue };
+            assert_eq!(agent_view(name), AgentView::Tier(tier));
+            let first = name.replacen("codepuppy-", "alpha-", 1);
+            assert_eq!(agent_view(&first), AgentView::Tier(tier), "{first}, as the first builds called it");
+        }
+        assert_eq!(agent_view(ENGINE_AGENT), AgentView::Tier(PermissionTier::Auto));
+        assert_eq!(agent_view(PLAN_AGENT), AgentView::Plan);
+        for name in ["reviewer", "alpha-reviewer"] {
+            assert_eq!(agent_view(name), AgentView::Named(name.to_owned()));
+        }
+    }
+
+    /// What the title bar says of `chat`: the words, whether they wait for the user, and since when they hold.
+    fn says(chat: &SessionTimeline, waits: Option<WaitsFor>) -> Option<(Message, bool, Option<i64>)> {
+        let ChatStatus { words, is_waiting, since, .. } = chat_status(chat, waits)?;
+        let ChoiceLabel::Message(key) = words else { panic!("{words:?}") };
+        Some((Message::from_key(key).unwrap(), is_waiting, since))
+    }
+
+    #[test]
+    fn the_title_says_what_a_turn_is_at_and_first_of_all_that_it_waits_for_the_user() {
+        let quiet = || chat([], HistoryExecution::Idle);
+        let runs = || chat([], HistoryExecution::Running { turn_id: None });
+        for waits in [None, Some(WaitsFor::Approval), Some(WaitsFor::Answer)] {
+            assert_eq!(says(&quiet(), waits), None, "nothing goes on");
+        }
+        assert_eq!(says(&runs(), None), Some((Message::ConversationTurnRunning, false, None)), "nobody said at what");
+        let now = |phase, waits| {
+            let mut chat = runs();
+            let event = TimelineEvent::PhaseChanged { phase, since: at(5_000) };
+            let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(2), event };
+            assert_eq!(chat.apply_live(event, &TrustedBindingSet::default()), LiveOutcome::Applied);
+            says(&chat, waits)
+        };
+        let phases = [
+            (TurnPhase::AwaitsReply, Message::ConversationAwaitsReply, Some(5_000)),
+            (TurnPhase::Writes, Message::ConversationReplies, Some(5_000)),
+            (TurnPhase::UsesTool, Message::ConversationUsesTool, Some(5_000)),
+            (TurnPhase::Retries { attempt: 2, message: None }, Message::ConversationRetries, None),
+        ];
+        for (phase, words, since) in phases {
+            assert_eq!(now(phase.clone(), None), Some((words, false, since)));
+            let asks = Some((Message::ConversationWaitsApproval, true, None));
+            assert_eq!(now(phase.clone(), Some(WaitsFor::Approval)), asks, "{phase:?}");
+            assert_eq!(now(phase, Some(WaitsFor::Answer)), Some((Message::ConversationWaitsAnswer, true, None)));
+        }
+
+        // A message that was just taken in: the engine did not begin with it.
+        let mut chat = quiet();
+        let id = InboxItemId::new("in_1").unwrap();
+        let item = QueuedPrompt { id, text: String::from("……"), delivery: PromptDelivery::Queue };
+        let events = [
+            TimelineEvent::Inbox(InboxEvent::Enqueued { item }),
+            TimelineEvent::PhaseChanged { phase: TurnPhase::Admitted, since: at(5_000) },
+        ];
+        for (seq, event) in (2..).zip(events) {
+            let event = LiveEvent { generation: EngineGeneration::new(1), seq: EventSeq::new(seq), event };
+            chat.apply_live(event, &TrustedBindingSet::default());
+        }
+        assert_eq!(says(&chat, None), Some((Message::ConversationPrepares, false, Some(5_000))));
+    }
 
     /// The form the engine makes of two questions of the assistant (`toField` of
     /// `packages/core/src/tool/plugin/question.ts`), after `change`.

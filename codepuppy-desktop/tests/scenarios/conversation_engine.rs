@@ -27,6 +27,7 @@ use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::{menu_item_key, queued_menu_key};
+use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
@@ -35,6 +36,7 @@ use feature_conversation::{
     INFO_FIGURES, QUEUE, REVERTED, SEND, STOP, UNDO_EDIT,
 };
 use production::poll_until;
+use serde_json::json;
 use support::*;
 
 /// Where the menu of a message that waits has it go out at once, and where it is taken back.
@@ -207,6 +209,59 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     let turns = told(&machine);
     assert_eq!((turns.len(), turns[5].last().map(String::as_str)), (6, Some("once more")), "{turns:?}");
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// The title says what a turn is at while it runs. Once it is over, the chat says when it was asked, how long a
+/// command took and what for, who answered with what model and how much that was. All of it is what the engine says.
+#[test]
+fn a_turn_says_what_it_is_at_and_then_who_answered_it() {
+    let machine = machine("chat-facts");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let catalog = I18nCatalog::new(Locale::EnUs);
+    let status = |rt: &Runtime<WindowShell>| label_of(rt, TITLE_STATUS_KEY);
+    let folder = std::path::Path::new(machine.world.directory().as_str()).file_name().unwrap().to_owned();
+    assert_eq!(status(&run.rt), None);
+
+    let held = run.is_answered("friday", "the report");
+    let writes = catalog.text(Message::ConversationReplies);
+    run.wait("what it is at", |rt| status(rt).as_deref() == Some(writes));
+    assert_eq!(text_of(&run.rt, TITLE_WITHIN_KEY).as_deref(), folder.to_str());
+    run.wait("the name it is given", |rt| text_of(rt, TITLE_KEY).as_deref() == Some(TITLE));
+    let clock = text_of(&run.rt, &format!("{TITLE_STATUS_KEY}:clock")).unwrap();
+    assert!(clock.strip_suffix('s').is_some_and(|seconds| seconds.parse::<u64>().is_ok()), "{clock}");
+    held.end();
+    run.ends_with("the report");
+    run.wait("the end", |rt| status(rt).is_none());
+
+    // A command that runs for a second, said to be for something, and what is said of it.
+    let command = json!({ "command": "sleep 1", "description": "Wait a moment" });
+    machine.gateway.calls_next("call_1", "shell", &command);
+    machine.gateway.says_next_of("monday then", 40_000);
+    run.send("is it done", SEND);
+    run.ends_with("monday then");
+    let words = |rt: &Runtime<WindowShell>| -> Vec<String> {
+        rt.elements().into_iter().filter(|info| !info.exiting).filter_map(|info| info.text).collect()
+    };
+    let shown = words(&run.rt);
+    let is_hour = |text: &str| text.ends_with(" AM") || text.ends_with(" PM");
+    let sent = shown.iter().filter(|text| text.contains(" · DeepSeek V4 Flash · ") && is_hour(text)).count();
+    assert_eq!(sent, 2, "under each question: {shown:?}");
+    let of_model = shown.iter().filter(|text| *text == "DeepSeek V4 Flash").count();
+    assert!(of_model >= 2, "under each answer: {shown:?}");
+    let used = catalog.filled(Message::ConversationUsed, &catalog.compact(40_001));
+    assert!(shown.contains(&used), "{used}: {shown:?}");
+    let begins = catalog.text(Message::ConversationTurnNew);
+    assert!(shown.iter().any(|text| text.ends_with(&format!(" · {begins}"))), "when it was asked: {shown:?}");
+    let steps = run.rt.elements().into_iter().filter_map(|info| info.key);
+    let steps: Vec<String> =
+        steps.filter(|key| key.starts_with("conversation/turn-") && key.ends_with(":steps")).collect();
+    let [steps] = &steps[..] else { panic!("one turn did something: {steps:?}") };
+    let took = label_of(&run.rt, steps).unwrap();
+    assert!(took.ends_with('s') && took.contains("1 step"), "{took}");
+    press(&mut run.rt, steps);
+    assert!(words(&run.rt).iter().any(|text| text == "Wait a moment"), "{:?}", words(&run.rt));
     run.quits();
 }
 

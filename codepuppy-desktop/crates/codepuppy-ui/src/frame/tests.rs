@@ -19,6 +19,9 @@ const ROWS: usize = 60;
 
 struct Window {
     mode: &'static str,
+    title: (Option<&'static str>, &'static str),
+    has_status: bool,
+    is_narrow: bool,
     font_size: u32,
     sidebar: Option<f32>,
     rail: Option<f32>,
@@ -33,6 +36,9 @@ impl Window {
     fn new() -> Window {
         Window {
             mode: "nav/conversation",
+            title: (None, "A chat"),
+            has_status: false,
+            is_narrow: false,
             font_size: 14,
             sidebar: Some(248.0),
             rail: None,
@@ -66,7 +72,10 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         modes: &modes,
         account: ("U", "user"),
         controls_end: 72.0,
-        title: "A chat",
+        title_within: window.title.0,
+        title: window.title.1,
+        title_status: window.has_status.then(|| el().key(TITLE_STATUS_KEY).size(78.0, 24.0)),
+        is_narrow: window.is_narrow,
         tools: None,
         rail_toggle: Some(RailToggle { key: "nav/workspace", label: "Rail", is_open: window.rail.is_some() }),
         // A sidebar scrolls by itself, between its head and its foot.
@@ -159,6 +168,28 @@ fn the_places_are_where_the_released_client_has_them() {
     let rt = runtime(folded);
     assert!(shown(&rt, SIDEBAR_KEY).is_none() && shown(&rt, RAIL_KEY).is_none());
     assert_eq!(rect(&rt, TITLE_KEY)[0], 80.0);
+}
+
+/// As measured in the released client: the folder of the chat, a line, its name and what it is at. What is too
+/// long is cut off, and the status stays whole.
+#[test]
+fn the_title_says_what_a_chat_is_in_and_what_it_is_at() {
+    let titled = |within, name, is_narrow| {
+        let rt = runtime(Window { title: (Some(within), name), has_status: true, is_narrow, ..Window::new() });
+        [TITLE_WITHIN_KEY, TITLE_KEY, TITLE_STATUS_KEY].map(|key| rect(&rt, key))
+    };
+    let [within, name, status] = titled("weekly-report", "看看周报文件夹", false);
+    assert!((within[0] - 312.0).abs() <= 1.0 && (within[2] - 84.7).abs() <= 1.5, "{within:?}");
+    assert!((name[0] - 412.7).abs() <= 1.5 && (name[2] - 91.0).abs() <= 1.5, "{name:?}");
+    assert!((status[0] - 507.7).abs() <= 2.0 && (status[1] - 10.0).abs() <= 1.0, "{status:?}");
+    let long = "一个名字特别长的文件夹里的一个名字特别长的对话".repeat(6);
+    let long: &'static str = Box::leak(long.into_boxed_str());
+    for (is_narrow, most) in [(false, 180.0), (true, 110.0)] {
+        let [within, name, status] = titled(long, long, is_narrow);
+        assert!((within[2] - most).abs() <= 1.0, "{within:?}");
+        assert!(status[0] >= name[0] + name[2] && status[0] + status[2] <= WINDOW.0, "{name:?} {status:?}");
+        assert_eq!(status[2], 78.0);
+    }
 }
 
 #[test]

@@ -6,10 +6,12 @@ use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnSte
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::turns::{item_key, mark};
-use crate::{LINKS, STEPS, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView};
+use crate::{LINKS, STEPS, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView};
 
 /// How many calls stand behind one line at most.
 const MOST_TOGETHER: usize = 24;
+/// A call that took more milliseconds says how long it took.
+const LONG: i64 = 10_000;
 
 /// What a turn that runs is at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,13 +31,14 @@ pub(crate) struct Course {
     pub(crate) is_answering: bool,
     /// Whether it broke off, which its notice says.
     pub(crate) has_failed: bool,
+    pub(crate) time: TimeView,
 }
 
 type Call<'a> = (&'a TimelineRowView, &'a ToolCardView);
 
 enum Step<'a> {
-    /// Thoughts one after another.
-    Thought { first: &'a TimelineRowView, texts: Vec<&'a str>, is_over: bool },
+    /// Thoughts one after another, with how long all of them took.
+    Thought { first: &'a TimelineRowView, texts: Vec<&'a str>, time: TimeView, is_over: bool },
     /// Calls of one kind, one after another.
     Calls(Vec<Call<'a>>),
     /// What was said between two others.
@@ -128,12 +131,15 @@ fn lead(card: &ToolCardView) -> (StepIcon, Option<ChoiceLabel>) {
     }
 }
 
-/// What the call is about, short enough for its line, and whether that is code. A call that failed says why
-/// instead, behind its line.
+/// What the call is about, short enough for its line, and whether that is code. A command is told by what the
+/// model says of it: the command itself stands behind the line.
 fn object(card: &ToolCardView) -> (&str, bool) {
     let Some((_, does)) = known(card) else { return (&card.name, false) };
+    if let (Message::StepCommand, Some(purpose)) = (does, &card.purpose) {
+        return (purpose, false);
+    }
     let is_code = !matches!(does, Message::StepTask | Message::StepQuestion | Message::StepSkill);
-    let about = card.summary.as_deref().filter(|_| card.status != ToolStatusView::Error).unwrap_or_default();
+    let about = card.summary.as_deref().unwrap_or_default();
     let about = match does {
         Message::StepRead => about.rsplit(['/', '\\']).next().unwrap_or(about),
         Message::StepPage | Message::StepCloudPage => {
@@ -160,11 +166,17 @@ fn together<'a>(rows: &[&'a TimelineRowView]) -> Vec<Step<'a>> {
     for row in rows {
         match (&row.item, steps.last_mut()) {
             (
-                TimelineItemView::Reasoning { summary, is_streaming: false },
-                Some(Step::Thought { texts, is_over: true, .. }),
-            ) => texts.push(summary),
-            (TimelineItemView::Reasoning { summary, is_streaming }, _) => {
-                steps.push(Step::Thought { first: row, texts: vec![summary], is_over: !is_streaming });
+                TimelineItemView::Reasoning { summary, time: more, is_streaming: false },
+                Some(Step::Thought { texts, time, is_over: true, .. }),
+            ) => {
+                texts.push(summary);
+                time.took = match (time.took, more.took) {
+                    (Some(before), Some(more)) => Some(before.saturating_add(more)),
+                    (before, more) => before.or(more),
+                };
+            }
+            (TimelineItemView::Reasoning { summary, time, is_streaming }, _) => {
+                steps.push(Step::Thought { first: row, texts: vec![summary], time: *time, is_over: !is_streaming });
             }
             (TimelineItemView::ToolCard(card), Some(Step::Calls(calls)))
                 if calls.len() < MOST_TOGETHER
@@ -215,24 +227,31 @@ fn origin(card: &ToolCardView, catalog: &I18nCatalog) -> String {
 
 /// What the line of `card` opens to.
 fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
-    let said = card.summary.as_deref().filter(|said| !said.is_empty());
-    let about = match (said, known(card)) {
-        (Some(why), _) if card.status == ToolStatusView::Error => StepDetail::Error(why.to_owned()),
+    let about = card.summary.as_ref().filter(|about| !about.is_empty()).zip(known(card));
+    let about = about.map(|(about, (_, does))| match does {
         // What it wrote does not arrive here.
-        (Some(command), Some((_, Message::StepCommand))) => {
-            StepDetail::Command { line: command.to_owned(), wrote: String::new() }
-        }
-        (Some(about), Some(_)) => StepDetail::Output(about.to_owned()),
-        _ => StepDetail::Note(
+        Message::StepCommand => StepDetail::Command { line: about.clone(), wrote: String::new() },
+        _ => StepDetail::Output(about.clone()),
+    });
+    let why = card.error.clone().filter(|why| !why.is_empty()).map(StepDetail::Error);
+    let hidden = (about.is_none() && why.is_none()).then(|| {
+        StepDetail::Note(
             match card.source {
                 ToolSourceView::Builtin | ToolSourceView::Bundled | ToolSourceView::Cloud => Message::StepHiddenOwn,
                 ToolSourceView::Plugin => Message::StepHiddenPlugin,
                 ToolSourceView::Connector(_) | ToolSourceView::Unknown => Message::StepHiddenConnector,
             }
             .into(),
-        ),
-    };
-    vec![about, StepDetail::Origin(origin(card, catalog).into())]
+        )
+    });
+    let origin = StepDetail::Origin(origin(card, catalog).into());
+    about.into_iter().chain(why).chain(hidden).chain([origin]).collect()
+}
+
+/// How long the longest of `calls` took, if that is worth a word.
+fn length(calls: &[Call<'_>], catalog: &I18nCatalog) -> Option<ChoiceLabel> {
+    let longest = calls.iter().filter_map(|(_, card)| card.time.took).max();
+    longest.filter(|took| *took > LONG).map(|took| catalog.duration(took).into())
 }
 
 /// The line of one call. `waits` for one the user is asked about.
@@ -250,7 +269,8 @@ fn call((row, card): Call<'_>, waits: bool, catalog: &I18nCatalog) -> TurnStep {
     };
     let place = card.is_remote.then_some(Message::StepRanInCloud);
     let step = TurnStep::new(item_key(&row.part)).icon(icon).verb(words).object(about).code(is_code).state(state);
-    let step = step.end(place.into_iter().chain(end).map(ChoiceLabel::from).collect()).detail(behind(card, catalog));
+    let end = place.into_iter().chain(end).map(ChoiceLabel::from).chain(length(&[(row, card)], catalog));
+    let step = step.end(end.collect()).detail(behind(card, catalog));
     match card.expanded {
         Some(is_open) => step.open(is_open, (STEPS, mark(&row.part))),
         None => step,
@@ -284,7 +304,7 @@ fn calls(calls: &[Call<'_>], first: Call<'_>, catalog: &I18nCatalog) -> TurnStep
         .verb(words)
         .object(about.unwrap_or_default())
         .state(state)
-        .end(place.into_iter().chain(end).collect())
+        .end(place.into_iter().chain(end).chain(length(calls, catalog)).collect())
         .steps(calls.iter().map(|one| call(*one, false, catalog).into()).collect())
 }
 
@@ -347,7 +367,7 @@ fn uses(card: &ToolCardView, count: usize, catalog: &I18nCatalog) -> ChoiceLabel
 /// The line over the steps `rows` with the steps behind it, keyed `key`; `None` when a turn that is over took
 /// none.
 pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Option<Node> {
-    let Course { going, is_answering, has_failed } = course;
+    let Course { going, is_answering, has_failed, time } = course;
     let steps = together(rows);
     if steps.is_empty() && going.is_none() {
         return None;
@@ -368,29 +388,35 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
     };
     let missed =
         (failed > 0 && !has_failed).then(|| catalog.filled(Message::ConversationStepsFailed, &failed.to_string()));
+    // Nothing of a turn that is over still runs, though its call may never have said so.
+    let since = |time: &TimeView| going.and_then(|_| time.since());
     let lines = steps.iter().map(|step| -> Node {
         match step {
-            Step::Thought { first, texts, is_over } => {
+            Step::Thought { first, texts, time, is_over } => {
                 let line = TurnStep::new(item_key(&first.part)).icon(StepIcon::Thought);
-                let line = if *is_over {
-                    line.verb(Message::StepThought)
-                } else {
-                    line.verb(Message::StepThinking).state(TurnStepState::Running)
+                let line = match time.took {
+                    _ if !is_over => line.verb(Message::StepThinking).state(TurnStepState::Running).since(since(time)),
+                    Some(took) => {
+                        let seconds = (took + 500) / 1000;
+                        line.verb(catalog.filled(Message::StepThoughtFor, &seconds.to_string()))
+                    }
+                    None => line.verb(Message::StepThought),
                 };
                 let about = if *is_over { heading(texts[0], true) } else { None };
                 let detail = vec![StepDetail::Thought(texts.join("\n\n"))];
                 line.object(about.unwrap_or_default()).detail(detail).into()
             }
             Step::Calls(all) => match all.as_slice() {
-                [one] => call(*one, asks && !is_over(one.1), catalog).into(),
+                [one] => call(*one, asks && !is_over(one.1), catalog).since(since(&one.1.time)).into(),
                 several => calls(several, several[0], catalog).into(),
             },
             Step::Said(row, text) => aside(row, text).into(),
         }
     });
     let line = TurnSteps::new(key, words).failed(missed).answering(is_answering).steps(lines.collect());
+    let line = line.since(since(&time));
     let line = match going {
-        None => line,
+        None => line.took(time.took.map(|took| catalog.duration(took))),
         Some(Going::On) => line.running(doing(&steps, catalog), Message::ConversationTurnRunning),
         Some(Going::WaitsForDecision) => {
             waiting(line, Message::ConversationWaitsDecision, Message::ConversationWaitsDecisionHint, catalog)

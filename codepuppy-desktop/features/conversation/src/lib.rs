@@ -13,6 +13,7 @@ mod record;
 mod steps;
 mod turns;
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use codepuppy_contracts::entities::{
@@ -20,6 +21,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatNotice, ChatPage, DockLine, OfferIcon, OfferLook,
@@ -193,17 +195,37 @@ pub enum ToolStatusView {
     Error,
 }
 
+/// When something was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimeView {
+    pub began: Option<UtcTimestamp>,
+    /// How many milliseconds it took; `None` while it goes on, and when that is not known.
+    pub took: Option<i64>,
+}
+
+impl TimeView {
+    /// When it began, for a clock.
+    fn since(self) -> Option<i64> {
+        self.began.map(|began| began.epoch_millis())
+    }
+}
+
 /// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
     /// The tool by its own name.
     pub name: String,
     pub source: ToolSourceView,
-    /// What the call is about, or why it failed; `None` for a tool only its name is shown of.
+    /// What the call is about; `None` for a tool only its name is shown of.
     pub summary: Option<String>,
+    /// What the model says a command is for.
+    pub purpose: Option<String>,
+    /// Why it failed.
+    pub error: Option<String>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
+    pub time: TimeView,
     /// Whether what belongs to it shows, for a tool the settings decide that of; any other folds by itself.
     pub expanded: Option<bool>,
 }
@@ -255,6 +277,7 @@ pub enum TimelineItemView {
     /// Among the rows only while reasoning summaries are shown.
     Reasoning {
         summary: String,
+        time: TimeView,
         /// Whether the turn that runs still writes it.
         is_streaming: bool,
     },
@@ -271,6 +294,35 @@ pub enum TimelineItemView {
     TurnError {
         message: String,
     },
+}
+
+/// What the engine works as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentView {
+    /// The agent of a permission tier.
+    Tier(PermissionTier),
+    /// The one that plans.
+    Plan,
+    /// Any other, by its name.
+    Named(String),
+}
+
+/// What there is to say of a turn besides its rows. What is not known is not said.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnView {
+    /// From the question until its last answer was whole.
+    pub time: TimeView,
+    /// The time of day it was asked at, where the user is.
+    pub hour: Option<String>,
+    /// Who wrote the last answer: as what, of which provider by its id, with which model by its name.
+    pub agent: Option<AgentView>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// How many tokens its answers took, and how much of a hundred of what was sent for them was kept from before.
+    pub tokens: Option<u64>,
+    pub kept: Option<u64>,
+    /// Whether the last answer is whole.
+    pub is_whole: bool,
 }
 
 /// Where the timeline is scrolled.
@@ -484,6 +536,8 @@ pub struct ViewProps {
     /// The rows of whole turns around that place, beginning with the row at `first_row` of the chat.
     pub timeline: Vec<TimelineRowView>,
     pub first_row: usize,
+    /// What there is to say of their turns, by the message each begins with.
+    pub turns: BTreeMap<MessageId, TurnView>,
     /// The last thing the user said. Another one takes the page to its end.
     pub newest: Option<String>,
     /// Whether reasoning is among the rows.
@@ -546,6 +600,7 @@ impl ViewProps {
             anchor: TimelineAnchor::FollowTail,
             timeline: Vec::new(),
             first_row: 0,
+            turns: BTreeMap::new(),
             newest: None,
             show_reasoning_summaries: false,
             execution: ExecutionView::Idle,
@@ -601,6 +656,11 @@ impl ViewProps {
     /// The rows of the chat the page has.
     pub fn rows(&self) -> Range<usize> {
         self.first_row..self.first_row.saturating_add(self.timeline.len())
+    }
+
+    /// The rows the turns of the page begin with.
+    pub fn begin_turns(&self) -> impl Iterator<Item = &TimelineRowView> {
+        turns::starts(&self.timeline).map(|start| &self.timeline[start])
     }
 
     /// The row the part marked with the upper half of `index` stands in, and the number behind that.

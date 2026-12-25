@@ -295,6 +295,29 @@ impl Draw<'_> {
         text(words.into()).font(style).color(ink.color()).shrink().truncate().a11y_hidden()
     }
 
+    /// How long something goes on since `since`, on one line, as `says` puts the milliseconds. The words go on by
+    /// themselves while the window is seen, without the page being made again. A reader does not hear them.
+    pub fn clock(
+        &self,
+        key: String,
+        since: i64,
+        says: impl Fn(i64) -> String + 'static,
+        size: TextSize,
+        weight: Weight,
+        ink: Swatch,
+    ) -> El {
+        let shown = self.memory.clock(&key, since, Rc::new(says));
+        let memory = self.memory.clone();
+        let style = self.style(size, weight);
+        let words = text(shown.get().to_string()).key(key).font(style.lh(style.size * leading::SNUG));
+        let words = words.font_features([(*b"tnum", 1)]).color(ink.color()).shrink_by(0.0).a11y_hidden();
+        // The first words of a window set its clock.
+        words.live_text_reflow(&shown).on_mount_any(move |tx| {
+            memory.go_on(tx);
+            tx.live_only();
+        })
+    }
+
     /// Room above and under one line of `size` in a control `height` points high. The control is that high
     /// at the usual size of text and grows with it.
     pub fn inset(&self, height: f32, size: TextSize) -> f32 {
@@ -435,6 +458,13 @@ pub(crate) fn popup_surface(surface: El, theme: &DesktopTheme) -> El {
 pub(crate) fn popup_ground(surface: El, theme: &DesktopTheme, layers: &[ShadowLayer], line: Swatch) -> El {
     let surface = surface.radius(radius::LG).fill(theme.palette.raised_background.color());
     outlined(raised(surface, layers), line).transition(Transition::none()).instant_changes()
+}
+
+/// The dot that says something goes on, `size` points wide.
+pub(crate) fn pulse(palette: &Palette, size: f32) -> El {
+    let beat = LoopSpec::opacity(1.4, 0.0, 0.35, 1.0);
+    let dot = el().size(size, size).shrink_by(0.0).radius(radius::FULL).a11y_hidden();
+    dot.fill(palette.accent.color()).looping(beat)
 }
 
 /// The small dot between two things that are said on one line.

@@ -31,7 +31,7 @@ use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY, TITLE_BAR_KEY,
-    TITLE_KEY,
+    TITLE_KEY, TITLE_WITHIN_KEY,
 };
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use entrypoints::*;
@@ -194,8 +194,10 @@ fn the_sidebar_lists_the_chats_and_goes_back_to_one() {
     send(&world, &mut rt, "The first plan");
     let first = host.chat(id_of(&rt)).unwrap().session.unwrap();
     assert_eq!(title(&rt), "The first plan");
+    assert!(element(&rt, TITLE_WITHIN_KEY).is_some(), "with the folder it is in");
     press(&mut rt, NEW_CHAT_KEY);
     assert_eq!(title(&rt), "Chat");
+    assert!(element(&rt, TITLE_WITHIN_KEY).is_none());
     send(&world, &mut rt, "The second plan");
 
     let second = host.chat(id_of(&rt)).unwrap().session.unwrap();
@@ -262,6 +264,8 @@ fn the_sidebar_lists_the_chats_of_every_project() {
     until(&mut rt, "the chat of the other project", |rt| shows(rt, "About Minutes of Monday"));
     let shown = host.chat(id_of(&rt)).unwrap();
     assert_eq!((shown.directory, title(&rt).as_str()), (notes.clone(), "Minutes of Monday"));
+    let within = text_of(&rt, TITLE_WITHIN_KEY).unwrap();
+    assert!(notes.as_str().ends_with(&format!("/{within}")), "{within}");
     assert_eq!(a11y_node(&rt, &chat("ses_notes")).unwrap().is_selected(), Some(true));
 
     // A new chat of a project is in its folder.

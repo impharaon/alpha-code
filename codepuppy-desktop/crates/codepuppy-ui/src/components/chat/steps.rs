@@ -3,9 +3,10 @@
 
 use std::rc::Rc;
 
-use rune::{ColorSpan, El, Icon, LoopSpec, TxHandler, col, el, row};
+use rune::{ColorSpan, El, Icon, TxHandler, col, el, row};
 
-use super::super::draw::{Draw, around, dot, rest};
+use super::super::clock::running_time;
+use super::super::draw::{Draw, around, dot, pulse, rest};
 use super::super::layout::{TextSize, Weight};
 use super::super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent};
 use crate::i18n::Message;
@@ -64,6 +65,9 @@ drawings! {
     UNKNOWN "step-unknown" r#"<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 4.8 1c0 1.7-2.3 2.2-2.3 3.6M12 17h.01"/>"#
     THOUGHT "step-thought" r#"<path d="M9.5 2a4.5 4.5 0 0 0-4.3 5.8A4 4 0 0 0 6 15.5a4 4 0 0 0 7 1 4 4 0 0 0 7-1 4 4 0 0 0 .8-7.7A4.5 4.5 0 0 0 14.5 2 4.5 4.5 0 0 0 12 3.3 4.5 4.5 0 0 0 9.5 2z"/>"#
 }
+/// After how many milliseconds a step that goes on says how long it does.
+const LONG: i64 = 10_000;
+
 static CLOSED: Icon = stroked!("step-closed", "2.4", r#"<path d="M9 6l6 6-6 6"/>"#);
 static OPEN: Icon = stroked!("step-open", "2.4", r#"<path d="M6 9l6 6 6-6"/>"#);
 static PAUSE: Icon = stroked!("step-pause", "2.2", r#"<path d="M9 5v14M15 5v14"/>"#);
@@ -102,12 +106,6 @@ pub(super) fn arrow(is_open: bool, size: f32, ink: Swatch) -> El {
 /// The ring around a line that folds while the keyboard is on it.
 pub(super) fn step_ring(line: El, palette: &Palette) -> El {
     line.focus_ring(focus::WIDTH, 0.0, palette.focus_ring.color())
-}
-
-/// The dot that says something goes on.
-fn pulse(palette: &Palette) -> El {
-    let beat = LoopSpec::opacity(1.4, 0.0, 0.35, 1.0);
-    el().size(7.0, 7.0).shrink_by(0.0).radius(radius::FULL).fill(palette.accent.color()).looping(beat).a11y_hidden()
 }
 
 /// How a step stands.
@@ -151,6 +149,7 @@ pub struct TurnStep {
     pub object: Option<String>,
     pub is_code: bool,
     pub state: TurnStepState,
+    pub since: Option<i64>,
     pub end: Vec<ChoiceLabel>,
     pub detail: Vec<StepDetail>,
     pub is_open: Option<bool>,
@@ -169,6 +168,7 @@ impl TurnStep {
             object: None,
             is_code: false,
             state: TurnStepState::default(),
+            since: None,
             end: Vec::new(),
             detail: Vec::new(),
             is_open: None,
@@ -186,6 +186,9 @@ impl TurnStep {
         /// The object is written letter by letter: a path, a command.
         fn code(is_code: bool) => is_code = is_code;
         fn state(state: TurnStepState) => state = state;
+        /// When it began, in milliseconds since the epoch. One that runs says after a while how long it does, in
+        /// the place of the last words at its end.
+        fn since(began: Option<i64>) => since = began;
         /// A few words each at its end: where it ran, how it ended.
         fn end(words: Vec<ChoiceLabel>) => end = words;
         /// What it shows when it is open.
@@ -243,10 +246,20 @@ impl TurnStep {
             let object = rune::text(object).font(style.lh(style.size * leading::SNUG)).color(ink.color());
             object.shrink().truncate()
         });
-        let end = self.end.iter().map(|words| {
+        let clock = self.since.filter(|_| self.state == TurnStepState::Running).map(|since| {
+            let (catalog, goes_on) = (*draw.catalog, self.end.last().map(|words| draw.say(words)).unwrap_or_default());
+            let says = move |millis| {
+                let waited = || catalog.filled(Message::StepWaited, &running_time(millis));
+                if millis > LONG { waited() } else { goes_on.clone() }
+            };
+            draw.clock(format!("{key}:clock"), since, says, TextSize::Caption, Weight::Regular, ink)
+        });
+        let stays = self.end.len().saturating_sub(usize::from(clock.is_some()));
+        let end = self.end[..stays].iter().map(|words| {
             let line = draw.line(draw.say(words), TextSize::Caption, Weight::Regular, ink);
             line.font_features([(*b"tnum", 1)]).shrink_by(0.0).a11y_hidden()
         });
+        let end = end.chain(clock);
         let ring = (self.state == TurnStepState::Running && !is_thought).then(|| draw.ring(true));
         let has_arrow = self.opens().then(|| {
             let arrow = arrow(is_open, 11.0, palette.text_muted);
@@ -401,6 +414,8 @@ pub struct TurnSteps {
     pub now: Option<StepsNow>,
     pub status: Option<ChoiceLabel>,
     pub is_answering: bool,
+    pub took: Option<ChoiceLabel>,
+    pub since: Option<i64>,
     pub places: Places<1>,
 }
 
@@ -409,7 +424,17 @@ impl TurnSteps {
     pub fn new(key: impl Into<NodeKey>, words: impl Into<ChoiceLabel>) -> TurnSteps {
         let key = key.into();
         let places = Places::new(&key);
-        TurnSteps { key, words: words.into(), failed: None, now: None, status: None, is_answering: false, places }
+        TurnSteps {
+            key,
+            words: words.into(),
+            failed: None,
+            now: None,
+            status: None,
+            is_answering: false,
+            took: None,
+            since: None,
+            places,
+        }
     }
 
     with! {
@@ -417,6 +442,10 @@ impl TurnSteps {
         fn failed(words: impl Into<OptionalLabel>) => failed = words.into().0;
         /// The answer has begun: they fold.
         fn answering(is_answering: bool) => is_answering = is_answering;
+        /// How long the turn took, once it is over.
+        fn took(words: impl Into<OptionalLabel>) => took = words.into().0;
+        /// When the turn began, in milliseconds since the epoch. While it goes on the line says how long it does.
+        fn since(began: Option<i64>) => since = began;
     }
 
     /// The turn goes on. `status` is what a reader is told when it changes: that it does, or what it waits for.
@@ -458,6 +487,13 @@ impl TurnSteps {
         let say =
             |words: &ChoiceLabel, weight, ink| draw.line(draw.say(words), TextSize::Small, weight, ink).shrink_by(0.0);
         let turns = |line: El| line.group_color(palette.text_primary.color());
+        // How long the turn goes on, behind the words `before`. A time is the first to give way in a window that is
+        // too narrow for the line, after what is worked on.
+        let clock = |before: String, ink| {
+            let says = move |millis| format!("{before}{}", running_time(millis));
+            let clock = |since| draw.clock(format!("{key}:clock"), since, says, TextSize::Small, Weight::Regular, ink);
+            self.since.map(clock).map(|clock| clock.shrink().truncate())
+        };
         let mut said = Vec::new();
         let mut hear = |words: &ChoiceLabel| said.push(draw.say(words));
         let tall = draw.style(TextSize::Small, Weight::Regular).size * leading::NORMAL;
@@ -472,22 +508,37 @@ impl TurnSteps {
                     hear(failed);
                     line = line.child(dot(palette)).child(say(failed, Weight::Regular, palette.warning.foreground));
                 }
+                if let Some(took) = self.took.as_ref().filter(|_| self.now.is_none()) {
+                    hear(took);
+                    let took = say(took, Weight::Regular, quiet).font_features([(*b"tnum", 1)]).shrink();
+                    line = line.child(dot(palette)).child(turns(took));
+                }
                 if self.now.is_some() {
-                    line = line.child(pulse(palette));
+                    if let Some(clock) = clock(String::new(), quiet) {
+                        line = line.child(dot(palette)).child(turns(clock));
+                    }
+                    line = line.child(pulse(palette, 7.0));
                 }
             }
             Some(StepsNow::Doing { words, object, step }) => {
                 hear(words);
-                line = line.child(pulse(palette)).child(say(words, Weight::Medium, palette.text_primary));
+                line = line.child(pulse(palette, 7.0)).child(say(words, Weight::Medium, palette.text_primary));
                 if let Some(object) = object {
                     hear(&object.clone().into());
                     let object = draw.line(object.clone(), TextSize::Small, Weight::Regular, palette.text_muted);
-                    line = line.child(object.max_w(350.0));
+                    line = line.child(object.max_w(350.0).shrink_by(1000.0));
                 }
-                if let Some(step) = step {
-                    hear(step);
-                    let step = say(step, Weight::Regular, quiet).font_features([(*b"tnum", 1)]);
-                    line = line.child(dot(palette)).child(step);
+                step.iter().for_each(&mut hear);
+                let at = match (step, self.since) {
+                    (None, None) => None,
+                    (Some(step), None) => Some(say(step, Weight::Regular, quiet).font_features([(*b"tnum", 1)])),
+                    (step, Some(_)) => {
+                        let before = step.as_ref().map(|step| format!("{} · ", draw.say(step)));
+                        clock(before.unwrap_or_default(), quiet)
+                    }
+                };
+                if let Some(at) = at {
+                    line = line.child(dot(palette)).child(at);
                 }
             }
             Some(StepsNow::Waiting { words, hint }) => {
@@ -531,7 +582,7 @@ impl Part for TurnSteps {
             Some(StepsNow::Waiting { words, hint }) => [Some(words), Some(hint)],
             None => [None, None],
         };
-        let words = [Some(&self.words), self.failed.as_ref(), self.status.as_ref()];
+        let words = [Some(&self.words), self.failed.as_ref(), self.took.as_ref(), self.status.as_ref()];
         words.into_iter().chain(now).for_each(|words| tell(Fact::Words(words)));
     }
 

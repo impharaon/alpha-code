@@ -1,9 +1,11 @@
 //! The page of a chat as it is drawn and used: what a reader finds, what a press asks for.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
-use codepuppy_ui::components::{menu_item_key, overlay_layer, popup_key, queued_menu_key};
+use codepuppy_ui::components::{AnswerFoot, menu_item_key, overlay_layer, popup_key, queued_menu_key};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
     DesktopTheme, NativeSlots, RenderContext, ThemeChoice, WindowParts, approval_part_key, render_node_in,
@@ -50,12 +52,38 @@ fn said(part: &str, words: &str) -> TimelineRowView {
 }
 
 fn thought(part: &str, words: &str, is_streaming: bool) -> TimelineRowView {
-    row(part, TimelineItemView::Reasoning { summary: text(words), is_streaming })
+    row(part, TimelineItemView::Reasoning { summary: text(words), time: TimeView::default(), is_streaming })
 }
 
 fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolStatusView) -> ToolCardView {
-    let is_remote = source == ToolSourceView::Cloud;
-    ToolCardView { name: text(name), source, summary: about.map(text), is_remote, status, expanded: None }
+    ToolCardView {
+        name: text(name),
+        summary: about.map(text),
+        purpose: None,
+        error: None,
+        is_remote: source == ToolSourceView::Cloud,
+        source,
+        status,
+        time: TimeView::default(),
+        expanded: None,
+    }
+}
+
+/// `card` once it failed because of `why`.
+fn failed(why: &str, card: ToolCardView) -> ToolCardView {
+    ToolCardView { status: ToolStatusView::Error, error: Some(text(why)), ..card }
+}
+
+/// So many milliseconds that are over.
+fn took(millis: i64) -> TimeView {
+    TimeView { began: Some(UtcTimestamp::from_epoch_millis(0)), took: Some(millis) }
+}
+
+/// Began so many milliseconds ago and goes on.
+fn since(millis: u128) -> TimeView {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let began = UtcTimestamp::from_epoch_millis(i64::try_from(now - millis).unwrap());
+    TimeView { began: Some(began), took: None }
 }
 
 /// A finished call of a tool of ours.
@@ -77,18 +105,22 @@ fn artifact() -> PreviewResourceRef {
 /// All of the chat `ses_1` that has `rows`.
 fn chat(rows: Vec<TimelineRowView>) -> ViewProps {
     let newest = rows.iter().rev().find(|row| row.is_users).map(|row| row.message.to_string());
-    ViewProps {
+    let mut props = ViewProps {
         title: Some(text("周报")),
         total_rows: rows.len(),
         timeline: rows,
         newest,
         ..ViewProps::new(Some(SessionId::new("ses_1").unwrap()))
-    }
+    };
+    let whole = TurnView { is_whole: true, ..TurnView::default() };
+    props.turns = props.begin_turns().map(|row| (row.message.clone(), whole.clone())).collect();
+    props
 }
 
 /// A turn that thought, read, asked others and failed at one of them, and what it came to.
 fn answered() -> Vec<TimelineRowView> {
-    let lookup = card("lookup", ToolSourceView::Connector(text("飞书")), Some("没有权限"), ToolStatusView::Error);
+    let lookup = card("lookup", ToolSourceView::Connector(text("飞书")), None, ToolStatusView::Done);
+    let lookup = failed("没有权限", lookup);
     let search = card("web_search", ToolSourceView::Cloud, Some("会议纪要 模板"), ToolStatusView::Done);
     vec![
         asked("msg_1", "帮我总结这段会议录像"),
@@ -165,6 +197,7 @@ struct Window {
 }
 
 fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
+    window.slots.redrawn(cx.unix_ms());
     let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
     let catalog = I18nCatalog::new(window.locale);
     let context = RenderContext { catalog: &catalog, theme: &theme };
@@ -407,6 +440,149 @@ fn what_a_turn_did_stands_behind_one_line_over_its_answer() {
     assert!(shows(&rt, "没有权限") && shows(&rt, "第三方 · 本机"), "why it failed, and whose it is");
     press(&mut rt, "conversation/item-search");
     assert!(shows(&rt, "Code Puppy 云 · 云端"));
+}
+
+/// Two turns: one that lists a folder, reads what is not there and another file for a while, and one that goes on.
+fn timed() -> ViewProps {
+    let step = |part: &str, name: &str, about: &str, time| {
+        let step = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Done);
+        (row(part, TimelineItemView::Attachment(AttachmentChipView { name: text(""), status: ChipStatus::Plain })), {
+            ToolCardView { time, ..step }
+        })
+    };
+    let put = |(row, card)| TimelineRowView { item: TimelineItemView::ToolCard(card), ..row };
+    let thought = |part: &str, words: &str, millis| {
+        let item = TimelineItemView::Reasoning { summary: text(words), time: took(millis), is_streaming: false };
+        row(part, item)
+    };
+    let (listed, list) = step("list", "shell", "ls", took(900));
+    let (missed, miss) = step("miss", "read", "/work/weekly/todo.txt", took(40));
+    let props = chat(vec![
+        asked("msg_1", "看看周报文件夹"),
+        thought("think_1", "**先看有什么**", 1400),
+        thought("think_2", "再读一份", 1200),
+        put((listed, ToolCardView { purpose: Some(text("列出文件夹里的文件")), ..list })),
+        put((missed, failed("File not found: /work/weekly/todo.txt", miss))),
+        put(step("page_1", "webfetch", "https://example.com/a", took(3000))),
+        put(step("page_2", "webfetch", "https://example.com/b", took(12_300))),
+        said("aside", "有两份。"),
+        put(step("slow", "grep", "周报", took(65_000))),
+        said("answer", "一共两份。"),
+        asked("msg_2", "再看一遍"),
+    ]);
+    let first = TurnView {
+        time: took(72_900),
+        hour: Some(text("11:59")),
+        agent: Some(AgentView::Tier(PermissionTier::Auto)),
+        provider: Some(text("deepseek")),
+        model: Some(text("DeepSeek V4 Flash")),
+        tokens: Some(24_000),
+        kept: Some(72),
+        is_whole: true,
+    };
+    let second = TurnView { hour: Some(text("12:03")), time: since(61_500), ..TurnView::default() };
+    let turns = BTreeMap::from([(message("msg_1"), first), (message("msg_2"), second)]);
+    ViewProps { execution: ExecutionView::Running, turns, ..props }
+}
+
+#[test]
+fn a_turn_says_how_long_it_and_its_steps_took() {
+    let mut rt = runtime(&timed());
+    let steps = "conversation/turn-msg_1:steps";
+    assert_eq!(label(&rt, steps), "已处理 5 步 1 步没成功 1 分 12 秒");
+    press(&mut rt, steps);
+    let line = |rt: &Runtime<Window>, line: &str| label(rt, &format!("conversation/item-{line}"));
+    let lines = ["think_1", "list", "miss", "page_1:group", "slow"].map(|part| line(&rt, part));
+    // Thoughts say it always and to the nearest second, the others only when it was long.
+    let expected = [
+        "思考 3 秒 先看有什么",
+        "运行 列出文件夹里的文件",
+        "读取 todo.txt 没成功",
+        "打开网页 2 次 12 秒",
+        "查找内容 周报 1 分 5 秒",
+    ];
+    assert_eq!(lines, expected.map(text));
+    press(&mut rt, "conversation/item-page_1:group");
+    assert_eq!(
+        ["page_1", "page_2"].map(|part| line(&rt, part)),
+        ["打开网页 example.com/a", "打开网页 example.com/b 12 秒"]
+    );
+    // What the model says a command is for stands in for the command, which is behind it.
+    press(&mut rt, "conversation/item-list");
+    assert!(shows(&rt, "$ ls"));
+    press(&mut rt, "conversation/item-miss");
+    let words: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+    let behind = ["/work/weekly/todo.txt", "File not found: /work/weekly/todo.txt"];
+    assert!(behind.iter().all(|behind| words.iter().any(|words| words == behind)), "{words:?}");
+}
+
+#[test]
+fn what_goes_on_says_since_when_and_only_while_its_turn_does() {
+    let clock = |rt: &Runtime<Window>, key: &str| find(rt, &format!("{key}:clock")).and_then(|info| info.text);
+    let (steps, call) = ("conversation/turn-msg_2:steps", "conversation/item-call");
+    let props = timed();
+    assert!(clock(&runtime(&props), steps).unwrap().starts_with("1:0"), "before the first step");
+    let mut rows = props.timeline.clone();
+    let runs = card("bash", ToolSourceView::Builtin, Some("bun test"), ToolStatusView::Running);
+    rows.push(row("call", TimelineItemView::ToolCard(ToolCardView { time: since(45_500), ..runs })));
+    let props = ViewProps { total_rows: rows.len(), timeline: rows, ..props };
+    let rt = runtime(&props);
+    assert!(clock(&rt, steps).unwrap().starts_with("第 1 步 · 1:0"), "{:?}", clock(&rt, steps));
+    assert!(clock(&rt, call).unwrap().starts_with("已等 0:4"), "{:?}", clock(&rt, call));
+    // The user is waited for, not the call.
+    let asks = InlineApprovalView {
+        title: text("运行 bun test"),
+        scope_detail: String::new(),
+        risk: RiskClassification::Mid,
+        allow_always: true,
+    };
+    let rt = runtime(&ViewProps { approval: Some(asks), ..props.clone() });
+    assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
+    // A call that never said that it ended does not run for ever.
+    let mut rt = runtime(&ViewProps { execution: ExecutionView::Idle, ..props });
+    press(&mut rt, steps);
+    assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
+}
+
+#[test]
+fn a_turn_says_when_it_was_asked_and_who_answered() {
+    let rt = runtime(&timed());
+    assert_eq!(label(&rt, "conversation/turn-msg_2:begins"), "12:03 · 新一轮");
+    assert!(shows(&rt, "自动 · DeepSeek V4 Flash · 11:59"), "under the question");
+    for words in ["D", "自动", "DeepSeek V4 Flash", "高", "用量 2.4万"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words} under the answer");
+    }
+    assert_eq!(label(&rt, "conversation/turn-msg_1:foot:kept"), "缓存命中 72%");
+    assert!(find(&rt, "conversation/turn-msg_2:foot").is_none(), "nobody answered yet");
+    let answered_by = |agent, locale| {
+        let turn = TurnView { agent: Some(agent), ..timed().turns[&message("msg_1")].clone() };
+        let turns = BTreeMap::from([(message("msg_1"), turn)]);
+        let words = runtime(&ViewProps { turns, locale, ..timed() }).elements();
+        move |under: &str, foot: &str| {
+            [under, foot].iter().all(|said| words.iter().any(|info| info.text.as_deref() == Some(said)))
+        }
+    };
+    let reviewer = || AgentView::Named(text("reviewer"));
+    assert!(answered_by(reviewer(), Locale::ZhCn)("发往 reviewer · DeepSeek V4 Flash · 11:59", "reviewer"));
+    assert!(answered_by(reviewer(), Locale::EnUs)("To reviewer · DeepSeek V4 Flash · 11:59", "reviewer"));
+    assert!(answered_by(AgentView::Plan, Locale::ZhCn)("计划 · DeepSeek V4 Flash · 11:59", "计划"));
+    let free = AgentView::Tier(PermissionTier::FullUnsandboxed);
+    assert!(answered_by(free, Locale::ZhCn)("全部批准 · DeepSeek V4 Flash · 11:59", "全部批准"));
+}
+
+/// All that was said in a turn is copied from the line under it, also what was said between two steps.
+#[test]
+fn the_whole_answer_of_a_turn_is_copied() {
+    let copied = |rows: Vec<TimelineRowView>| {
+        let page = view(&chat(rows));
+        page.component::<AnswerFoot>("conversation/turn-msg_1:foot").map(|foot| foot.text.clone())
+    };
+    let whole = "两份都读完了。\n\n会议有三个结论，见[纪要](https://example.com/notes)。";
+    assert_eq!(copied(answered()).as_deref(), Some(whole));
+    // A turn that only did something has the line, without anything to copy.
+    let done = vec![asked("msg_1", "建个文件夹"), used("made", "bash", "mkdir a")];
+    assert_eq!(copied(done).as_deref(), Some(""));
+    assert_eq!(copied(vec![asked("msg_1", "建个文件夹")]), None, "nothing was made");
 }
 
 #[test]

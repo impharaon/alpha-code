@@ -36,7 +36,7 @@ pub(crate) mod connectors;
 pub(crate) mod directories;
 mod files;
 pub(crate) mod history;
-mod left_work;
+pub(crate) mod left_work;
 mod offers;
 mod origin;
 mod records;

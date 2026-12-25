@@ -2754,7 +2754,8 @@ mod launch_inputs {
                 let body = (!body.is_null()).then(|| body.to_string());
                 self.say(&json!({ "method": method, "path": path, "body": body }));
                 self.hears("answered", |answer| {
-                    self.heard("answered").len() > before && answer["path"] == path && answer["status"] == 200
+                    let is_done = matches!(answer["status"].as_u64(), Some(200 | 204));
+                    self.heard("answered").len() > before && answer["path"] == path && is_done
                 });
             }
 
@@ -2919,16 +2920,31 @@ mod launch_inputs {
             assert_eq!(extension.unfence(now, "ses_open", "/work/other", "shell"), no("unknown-session"));
 
             // `restore` (AC-12): this engine took the place of another one, and what waits in a chat goes out without
-            // a prompt of the user once it is summed up. The tier it was sent in is told before that.
+            // a prompt of the user once it is sent at once, or once the chat is summed up. The tier it was sent in is
+            // told before that.
             for (session, tier, answer) in [
                 ("ses_waiting", PermissionTier::FullUnsandboxed, YES),
                 ("ses_asking", PermissionTier::Ask, no("undeclared")),
             ] {
-                extension.request("POST", "/api/session", json!({ "id": session, "location": at_work }));
-                assert_eq!(asks(session, "shell"), no("undeclared"), "{session}: nobody said anything of it");
-                let compact = EngineControl::Compact { session: SessionId::new(session).unwrap(), tier: Some(tier) };
-                assert_eq!(engine.control.control(&compact), Ok(()));
-                assert_eq!(asks(session, "shell"), answer, "{session}");
+                for (is_summed_up, session) in [(false, format!("{session}_now")), (true, session.to_owned())] {
+                    extension.request("POST", "/api/session", json!({ "id": session, "location": at_work }));
+                    assert_eq!(asks(&session, "shell"), no("undeclared"), "{session}: nobody said anything of it");
+                    let control = if is_summed_up {
+                        let directory = CanonicalDirectory::new("/work/repo").unwrap();
+                        EngineControl::Compact {
+                            session: SessionId::new(&*session).unwrap(),
+                            directory,
+                            tier: Some(tier),
+                        }
+                    } else {
+                        let item = format!("msg_{session}");
+                        let waits = json!({ "id": item, "text": "next", "delivery": "queue", "resume": false });
+                        extension.request("POST", &format!("/api/session/{session}/prompt"), waits);
+                        sent_at_once(&session, &item, tier, false)
+                    };
+                    assert_eq!(engine.control.control(&control), Ok(()));
+                    assert_eq!(asks(&session, "shell"), answer, "{session}");
+                }
             }
 
             // The same chat once nobody watches it, and once somebody does again.
@@ -2980,6 +2996,16 @@ mod launch_inputs {
             bench.stop(&engine);
         }
 
+        /// `item`, which waits in `session`, is sent at once in `tier`, which the user chose since the message before
+        /// if it `is_chosen`.
+        fn sent_at_once(session: &str, item: &str, tier: PermissionTier, is_chosen: bool) -> EngineControl {
+            let session = SessionId::new(session).unwrap();
+            let workspace = WorkspaceId::new("ws_1").unwrap();
+            let key = DraftKey { window: WindowId::new(1), workspace, session: Some(session.clone()) };
+            let (directory, item) = (CanonicalDirectory::new("/work/repo").unwrap(), InboxItemId::new(item).unwrap());
+            EngineControl::SendNow(SendNow { key, session, directory, item, tier: Some(tier), is_chosen })
+        }
+
         /// The same for a message that waited and is sent at once, in the tier the chat shows by then.
         #[test]
         fn a_message_that_is_sent_at_once_takes_its_chat_along() {
@@ -3000,12 +3026,7 @@ mod launch_inputs {
             ] {
                 let waits = json!({ "id": item, "text": "next", "delivery": "queue", "resume": false });
                 extension.request("POST", "/api/session/ses_chat/prompt", waits);
-                let session = SessionId::new("ses_chat").unwrap();
-                let workspace = WorkspaceId::new("ws_1").unwrap();
-                let key = DraftKey { window: WindowId::new(1), workspace, session: Some(session.clone()) };
-                let item = InboxItemId::new(item).unwrap();
-                let now = EngineControl::SendNow(SendNow { key, session, item, tier: Some(tier) });
-                assert_eq!(engine.control.control(&now), Ok(()));
+                assert_eq!(engine.control.control(&sent_at_once("ses_chat", item, tier, true)), Ok(()));
                 turn_ends(&engine);
                 assert_eq!(asks(), answer, "{tier:?}");
             }

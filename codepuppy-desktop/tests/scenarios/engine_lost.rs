@@ -23,16 +23,19 @@ mod wave2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::runtime::ActivationReason;
+use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
+use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{DesktopHost, NoticeClicks, Notices, Surface, WindowShell};
 use codepuppy_ui::Message;
-use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::components::{menu_item_key, queued_menu_key};
+use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, CUT_OFF, OUT_OF_REACH, READ_AGAIN, STOP, elicitation_page};
+use feature_conversation::{COMPOSER, CUT_OFF, OUT_OF_REACH, QUEUE, READ_AGAIN, STOP, elicitation_page};
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
+use production::poll_until;
 use serde_json::{Value, json};
 use support::*;
 use told::Told;
@@ -287,6 +290,33 @@ fn an_engine_that_is_lost_while_nothing_runs_is_there_for_the_next_use() {
         assert_eq!((talk.world.engine.prompts_of("another matter"), brought_back(&talk.host)), (1, tries));
         talk.quits();
     }
+}
+
+/// The turn was stopped, and nothing was wanted of the engine for so long that it was ended. The message that waited is
+/// still there, and a press on it brings the next one as a new message does.
+#[test]
+fn a_message_that_waits_is_sent_at_once_also_when_its_engine_was_ended_for_want_of_use() {
+    let mut talk = Talk::begun("rested-waiting");
+    fill(&mut talk.rt, COMPOSER, "and the plan?");
+    key(&mut talk.rt, Key::Enter, Mods::NONE);
+    until(&mut talk.rt, "the queue", |rt| waiting(rt) == ["and the plan?"]);
+    press(&mut talk.rt, STOP);
+    until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    talk.passes(11 * 60_000);
+    poll_until(&talk.host, "the end of the engine", |host| {
+        host.resource_states(ResourceKind::Engine).iter().all(|state| *state == RuntimeState::Dormant)
+    });
+    refresh(&mut talk.rt);
+    assert_eq!(waiting(&talk.rt), ["and the plan?"]);
+    let starts = talk.world.engine.start_count();
+    let menu = queued_menu_key(QUEUE, 0);
+    press(&mut talk.rt, &menu);
+    press(&mut talk.rt, &menu_item_key(&menu, 0));
+    until(&mut talk.rt, "the turn", |rt| waiting(rt).is_empty() && node(rt, STOP).is_some());
+    assert!(element(&talk.rt, WINDOW_ERROR_KEY).is_none() && shows(&talk.rt, "and the plan?"));
+    assert_eq!((talk.world.engine.start_count(), brought_back(&talk.host)), (starts + 1, 0));
+    assert_eq!(talk.world.engine.prompts_of("and the plan?"), 1, "it is not sent a second time");
+    talk.quits();
 }
 
 /// What the engine asked goes with it at once: an answer would reach nobody.

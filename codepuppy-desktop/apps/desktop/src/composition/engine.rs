@@ -2228,10 +2228,15 @@ impl PromptReconcilePort for LazyEngine {
 
 impl EngineControlPort for LazyEngine {
     /// A transcript of an attached file starts the engine, and so does a change of a chat it keeps: of its name, of
-    /// what was said in it, or its end. Everything else addresses work of an engine that already runs: with none
-    /// running there is nothing to stop or steer, and none is started for it.
+    /// what was said in it, or its end, and a message that waits there. Everything else addresses work of an engine
+    /// that already runs: with none running there is nothing to stop, and none is started for it.
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
-        let ask = |engine: &EngineRuntimePorts| engine.control.control(request);
+        let ask = |engine: &EngineRuntimePorts| {
+            if let Some(folder) = request.goes_on_in() {
+                self.prepare(engine, Some(folder));
+            }
+            engine.control.control(request)
+        };
         let answer = match request {
             EngineControl::StartTranscript { .. } => {
                 let demand = EngineDemand {
@@ -2249,9 +2254,10 @@ impl EngineControlPort for LazyEngine {
                 self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
             }
             EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
+            // What the engine does now is ended for it, so it goes to the one that does it.
+            EngineControl::SendNow(_) => self.with_engine_at_work(EngineDemand::user("conversation.send"), ask).ok(),
             EngineControl::Interrupt { .. }
             | EngineControl::StopCommand { .. }
-            | EngineControl::SendNow(_)
             | EngineControl::CancelQueued { .. }
             | EngineControl::CancelTranscript { .. } => {
                 let demand = EngineDemand::user("conversation.control");

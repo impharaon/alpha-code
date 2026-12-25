@@ -2266,7 +2266,7 @@ impl EngineControlPort for WatchedPrompts {
                 (session, tier, MessageId::new(item.as_str()).ok())
             }
             // The engine names what it sums up.
-            EngineControl::Compact { session, tier: Some(tier) } => (session, tier, None),
+            EngineControl::Compact { session, tier: Some(tier), .. } => (session, tier, None),
             _ => return control(),
         };
         self.watch(session, tier.agent_name(), message.as_ref(), control, |sent| {

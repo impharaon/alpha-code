@@ -110,7 +110,7 @@ fn a_schedule_is_made_changed_switched_and_ended() {
 fn a_time_is_told_to_the_cloud_with_the_zone_of_the_wall_it_was_chosen_at() {
     let harness = Harness::new(1);
     let id = schedule("sch_1");
-    let mut told = || {
+    let told = || {
         harness.transport.answer(body(&view("sch_1", "key")));
         ask(&harness, |jobs, planner, ctx| jobs.change_schedule(&id, &form(), true, planner, ctx)).unwrap();
         let sent: Value =

@@ -44,7 +44,7 @@ fn settings() -> SettingsView {
 fn run(value: &str, status: Status, word: Message) -> RunView {
     let is_running = status == Status::Running;
     RunView {
-        run: RunRef::Here(run_id(value)),
+        run: Some(RunRef::Here(run_id(value))),
         started: String::from("今天 09:00"),
         time: String::from("02:14"),
         result: String::from("合并了三个请求"),
@@ -272,7 +272,7 @@ fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     shown.runs.rows.insert(0, run("run_3", Status::Running, Message::AutomationRunRunning));
     shown.state = goes_on("run_3", "运行中 00:04");
     let cloud = RunView {
-        run: RunRef::InCloud(CloudJobId::new("job_1").unwrap()),
+        run: Some(RunRef::InCloud(CloudJobId::new("job_1").unwrap())),
         has_chat: false,
         fetches: Some(false),
         ..run("run_0", Status::Success, Message::AutomationRunSucceeded)

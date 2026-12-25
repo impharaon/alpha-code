@@ -33,9 +33,32 @@ pub struct CloudPlace {
     /// Why the cloud switched it off by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<String>,
+    /// It was due, and nobody asked the cloud since what became of that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_due: bool,
+}
+
+/// A time the cloud came for a task and started nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudPass {
+    pub at: UtcTimestamp,
+    /// Why, in the word of the cloud.
+    pub reason: String,
 }
 
 impl CloudPlace {
+    /// Whether the cloud came for it by `now`, as far as is known, and was not asked since what became of that.
+    pub fn was_due_by(&self, now: UtcTimestamp) -> bool {
+        self.was_due || (self.enabled && self.next_due.is_some_and(|due| due <= now))
+    }
+
+    /// The same schedule as it is known now, after it was known as `before`.
+    fn after(self, before: Option<&Self>, now: UtcTimestamp) -> Self {
+        let before = before.filter(|before| before.schedule == self.schedule);
+        Self { was_due: self.was_due || before.is_some_and(|before| before.was_due_by(now)), ..self }
+    }
+
     /// Whether the cloud does not have it any more, as its own account heard.
     pub fn is_gone(&self) -> bool {
         self.stopped_by.as_deref() == Some(GONE)
@@ -185,6 +208,7 @@ impl AutomationService {
             workspace_directory: project,
             options,
             cloud: Some(place),
+            cloud_passes: Vec::new(),
         });
         let written = self.persist(ctx);
         if written.is_err() {
@@ -204,7 +228,7 @@ impl AutomationService {
         let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
         let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
         let before = entry.clone();
-        entry.cloud = place;
+        entry.cloud = place.map(|place| place.after(before.cloud.as_ref(), now));
         (entry.task.next_due, entry.task.queued) = (entry.next_from(now, ctx.zone, paused), None);
         let written = self.persist(ctx);
         if let (Err(_), Some(entry)) = (&written, self.entry_mut(id)) {
@@ -216,13 +240,13 @@ impl AutomationService {
     /// Takes in how the cloud has the schedules of `account`. One it does not have any more will never start again,
     /// which the task then says. Of those of other accounts this says nothing. Returns whether anything changed.
     pub fn cloud_has(&mut self, account: &AccountId, kept: &[CloudPlace], ctx: &AutomationContext<'_>) -> bool {
-        let mut changed = false;
+        let (mut changed, time) = (false, ctx.clock.now_utc());
         let places = self.document.tasks.iter_mut().filter_map(|entry| entry.cloud.as_mut());
         for place in places.filter(|place| place.is_of(Some(account))) {
             let now = kept.iter().find(|kept| kept.schedule == place.schedule).cloned();
             let gone =
                 || CloudPlace { enabled: false, next_due: None, stopped_by: Some(GONE.to_owned()), ..place.clone() };
-            let now = now.unwrap_or_else(gone);
+            let now = now.unwrap_or_else(gone).after(Some(&*place), time);
             changed |= now != *place;
             *place = now;
         }
@@ -277,6 +301,34 @@ impl AutomationService {
         }
         self.document.cloud_runs.sort_by_key(|run| run.at);
         self.prune_cloud_runs();
+        self.persist(ctx)
+    }
+
+    /// The times the cloud came for a task and started nothing, oldest first.
+    pub fn cloud_passes(&self, id: &AutomationId) -> &[CloudPass] {
+        self.entry(id).map_or(&[], |entry| &entry.cloud_passes)
+    }
+
+    /// Records what the cloud said of the times each of these tasks was due. It names one again and again.
+    pub fn record_cloud_passes(
+        &mut self,
+        heard: Vec<(AutomationId, Vec<CloudPass>)>,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        if heard.is_empty() {
+            return Ok(());
+        }
+        for (id, passes) in heard {
+            let Some(entry) = self.entry_mut(&id) else { continue };
+            if let Some(place) = &mut entry.cloud {
+                place.was_due = false;
+            }
+            let known = &mut entry.cloud_passes;
+            known.extend(passes);
+            known.sort_by_key(|pass| pass.at);
+            known.dedup_by_key(|pass| pass.at);
+            known.drain(..known.len().saturating_sub(MAX_HISTORY_PER_AUTOMATION));
+        }
         self.persist(ctx)
     }
 

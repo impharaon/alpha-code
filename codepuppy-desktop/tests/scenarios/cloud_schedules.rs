@@ -754,6 +754,43 @@ fn the_answer_is_opened(has_folder: bool) {
     assert_eq!(read.matches("https://example.com/news").count(), 1, "{read}");
 }
 
+/// A time the cloud came and started nothing is in the history with the reason it gives, once.
+#[test]
+fn what_the_cloud_did_not_run_is_in_the_history_with_its_reason() {
+    const REASONS: [(&str, &str); 4] = [
+        ("skipped_quota", "Today’s cloud runs are used up, so this one was skipped"),
+        ("skipped_overlap", "The run before it hadn’t ended, so this one was skipped"),
+        ("skipped_suspended", "The account is suspended, so this one was skipped"),
+        ("something_new", "The cloud skipped this run"),
+    ];
+    let world = World::new("cloud-passed-over");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+        let hours = REASONS.iter().zip(1i64..);
+        let passed = hours.map(|((outcome, _), hour)| (String::from("sch_1"), NOW + hour * 3_600_000, *outcome));
+        state.schedules.passed_over = passed.collect();
+    }
+    let read = |rt: &Runtime<WindowShell>| -> Vec<String> {
+        let rows = (0..).map_while(|row| text_of(rt, &format!("automation/run-{row}-result")));
+        rows.collect()
+    };
+    let mut wanted: Vec<_> = REASONS.iter().rev().map(|(_, words)| (*words).to_owned()).collect();
+    wanted.push(String::from("This run made no files"));
+    pass(&world, &mut rt, DAY / 4);
+    assert_eq!(read(&rt), wanted, "{:?}", page(&rt));
+    assert!(reads(&rt, "1 ended, 4 skipped"), "{:?}", drawn(&rt));
+    assert_eq!(text_of(&rt, "automation/ended").as_deref(), Some("1 / 1"), "they are neither done nor failed");
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (_host, mut rt) = opened_on(&world);
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(read(&rt), wanted, "{:?}", page(&rt));
+}
+
 /// Nine is nine on the wall of whoever made the task, wherever it is started from, and stays that as long as
 /// nobody chooses another time.
 #[test]

@@ -81,7 +81,8 @@ pub struct CloudJobView {
 /// One run of the table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunView {
-    pub run: RunRef,
+    /// `None` for a time that started none.
+    pub run: Option<RunRef>,
     pub started: String,
     pub standing: Standing,
     pub time: String,
@@ -321,7 +322,7 @@ pub(crate) fn view(task: &TaskView) -> Node {
 
 pub(crate) fn action(task: &TaskView, intent: UiIntent) -> Option<FeatureAction> {
     let id = || task.id.clone();
-    let run = |index: usize| task.runs.rows.get(index).map(|run| run.run.clone());
+    let run = |index: usize| task.runs.rows.get(index).and_then(|run| run.run.clone());
     let here = |index: usize| match run(index) {
         Some(RunRef::Here(run)) => Some(run),
         _ => None,

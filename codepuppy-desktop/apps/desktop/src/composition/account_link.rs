@@ -231,7 +231,9 @@ const fn platform_purpose(route: CloudRoute) -> Option<PlatformPurposeScope> {
         | CloudRoute::ScheduleMake
         | CloudRoute::ScheduleChange
         | CloudRoute::ScheduleEnd => Some(PlatformPurposeScope::CloudDispatch),
-        CloudRoute::JobStatus | CloudRoute::Schedules | CloudRoute::FiredJobs => Some(PlatformPurposeScope::CloudRead),
+        CloudRoute::JobStatus | CloudRoute::Schedules | CloudRoute::FiredJobs | CloudRoute::ScheduleRuns => {
+            Some(PlatformPurposeScope::CloudRead)
+        }
         CloudRoute::JobFiles => Some(PlatformPurposeScope::ArtifactRead),
         CloudRoute::AccountStatus | CloudRoute::AccountOverview | CloudRoute::LedgerPage => {
             Some(PlatformPurposeScope::AccountRead)

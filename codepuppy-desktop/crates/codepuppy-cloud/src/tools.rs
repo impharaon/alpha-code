@@ -165,6 +165,8 @@ pub enum CloudRoute {
     ScheduleEnd,
     /// The jobs those schedules started.
     FiredJobs,
+    /// What became of every time one of them was due.
+    ScheduleRuns,
     /// What a job made.
     JobFiles,
 }
@@ -179,6 +181,7 @@ impl CloudRoute {
             | Self::AccountOverview
             | Self::Schedules
             | Self::FiredJobs
+            | Self::ScheduleRuns
             | Self::JobFiles => HttpMethod::Get,
             Self::ScheduleChange => HttpMethod::Patch,
             Self::ScheduleEnd => HttpMethod::Delete,
@@ -213,6 +216,7 @@ impl CloudRoute {
             | Self::Schedules
             | Self::ScheduleEnd
             | Self::FiredJobs
+            | Self::ScheduleRuns
             | Self::JobFiles => PayloadClass::Control,
         }
     }

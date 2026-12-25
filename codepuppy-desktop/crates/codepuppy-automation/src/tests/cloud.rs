@@ -7,7 +7,7 @@ use codepuppy_contracts::storage::StorageFailure;
 
 use super::{Harness, at, automation};
 use crate::runner::{
-    AutomationTask, CloudJobState, CloudOwner, CloudPlace, CloudRun, CloudTurn, DueWork, GONE, TaskEdit,
+    AutomationTask, CloudJobState, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, DueWork, GONE, TaskEdit,
 };
 use crate::schedule::{CatchUpPolicy, OverlapPolicy, ScheduleSpec};
 use crate::{AutomationService, DomainError};
@@ -26,6 +26,7 @@ fn place(id: &str) -> CloudPlace {
         enabled: true,
         next_due: Some(at(START + 60_000)),
         stopped_by: None,
+        was_due: false,
     }
 }
 
@@ -159,6 +160,36 @@ fn only_the_account_of_a_schedule_changes_it_or_says_what_became_of_it() {
     // Once its account heard that it is gone there is nothing left to protect.
     assert!(service.cloud_has(&account("acct_a"), &[], &harness.ctx()));
     assert!(service.cloud_place_for(&id, Some(&other)).unwrap().is_some_and(CloudPlace::is_gone));
+}
+
+/// A time that was due is asked about until the cloud answers, whatever else is heard of the schedule meanwhile.
+#[test]
+fn what_the_cloud_passed_over_is_asked_for_once_it_was_due_and_kept_once() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    let (id, account) = (automation("auto_1"), account("acct_a"));
+    let is_asked_about =
+        |service: &AutomationService| service.cloud_place(&id).unwrap().was_due_by(harness.clock.now_utc());
+    assert!(!is_asked_about(&service), "it was never due");
+    harness.clock.advance_millis(60_000);
+    assert!(is_asked_about(&service));
+    // It was switched off since, and the cloud names no next time.
+    let off = CloudPlace { enabled: false, next_due: None, ..place("sch_1") };
+    service.move_task(&id, Some(off.clone()), &harness.ctx()).unwrap();
+    service.cloud_has(&account, std::slice::from_ref(&off), &harness.ctx());
+    assert!(is_asked_about(&service));
+
+    let pass = |millis: i64, reason: &str| CloudPass { at: at(millis), reason: reason.to_owned() };
+    let (first, second) = (pass(START + 60_000, "skipped_quota"), pass(START + 70_000, "skipped_overlap"));
+    for heard in [vec![first.clone()], vec![second.clone(), first.clone()]] {
+        service.record_cloud_passes(vec![(id.clone(), heard)], &harness.ctx()).unwrap();
+        assert!(!is_asked_about(&service));
+    }
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!(service.cloud_passes(&id), [first, second]);
+    let many = (0..150).map(|minute| pass(START + 100_000 + minute, "skipped_quota")).collect();
+    service.record_cloud_passes(vec![(id.clone(), many)], &harness.ctx()).unwrap();
+    assert_eq!((service.cloud_passes(&id).len(), service.cloud_passes(&id)[99].at), (100, at(START + 100_149)));
 }
 
 #[test]

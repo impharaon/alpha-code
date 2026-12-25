@@ -155,7 +155,7 @@ impl CloudRouteTable {
     /// an address it does not know would pass for one that says nothing was received.
     pub fn desktop_baseline() -> Self {
         let mut table = Self::new();
-        let entries: [(CloudRoute, EndpointKey, &str); 20] = [
+        let entries: [(CloudRoute, EndpointKey, &str); 21] = [
             (CloudRoute::WebSearch, EndpointKey::Platform, "/v1/tools/web_search"),
             (CloudRoute::WebFetch, EndpointKey::Platform, "/v1/tools/web_fetch"),
             (CloudRoute::Vision, EndpointKey::Platform, "/v1/tools/vision"),
@@ -172,6 +172,7 @@ impl CloudRouteTable {
             (CloudRoute::ScheduleMake, EndpointKey::Cloud, "/v1/cloud/schedules"),
             (CloudRoute::ScheduleChange, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}"),
             (CloudRoute::ScheduleEnd, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}"),
+            (CloudRoute::ScheduleRuns, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}/runs"),
             (CloudRoute::AccountOverview, EndpointKey::Account, "/v1/account/summary"),
             (CloudRoute::LedgerPage, EndpointKey::Account, "/v1/billing/transactions"),
             (CloudRoute::ArchiveTurn, EndpointKey::Web, "/api/chat-archive/turns"),

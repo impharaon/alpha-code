@@ -1183,6 +1183,7 @@ messages! {
     AutomationColumnResult = "automation.column.result" { zh: "结果", en: "Result" }
     AutomationColumnActions = "automation.column.actions" { zh: "操作", en: "Actions" }
     AutomationRunStopped = "automation.run.stopped" { zh: "已停止", en: "Stopped" }
+    AutomationRunSkipped = "automation.run.skipped" { zh: "已跳过", en: "Skipped" }
     AutomationRunWaits = "automation.run.waits" {
         zh: "你收回了一个文件夹权限，正在进行的任务结束后，这次运行会按新的权限开始",
         en: "You took back access to a folder. This run starts with the new permissions once the work in progress has ended."

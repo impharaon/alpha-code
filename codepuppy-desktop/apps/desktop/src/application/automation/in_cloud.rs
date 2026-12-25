@@ -7,10 +7,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CloudAnswer, CloudJobState, CloudOwner, CloudPlace, CloudRun, CloudTurn,
+    AutomationTask, CloudAnswer, CloudJobState, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn,
     DomainError as LedgerError, ScheduleSpec, TaskEdit, TaskOptions, cloud_cron,
 };
-use codepuppy_cloud::schedules::{FiredJob, KeptSchedule, ScheduleForm};
+use codepuppy_cloud::schedules::{FiredJob, KeptSchedule, PassedOver, ScheduleForm};
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 use codepuppy_contracts::entities::{ArtifactId, AutomationId, CloudJobId, CloudScheduleId, PreviewResourceRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -62,6 +62,7 @@ fn place_of(kept: &KeptSchedule, owner: &CloudOwner) -> CloudPlace {
         enabled: kept.enabled,
         next_due: kept.next_fire_at,
         stopped_by: kept.stopped_by.clone(),
+        was_due: false,
     }
 }
 
@@ -99,6 +100,8 @@ fn turn_all(desk: &CloudDesk, turns: Vec<CloudTurn>) -> (Vec<(AutomationId, Kept
 struct News {
     kept: Vec<KeptSchedule>,
     runs: Vec<CloudRun>,
+    /// What it did not start of the tasks that were due.
+    passes: Vec<(AutomationId, Vec<CloudPass>)>,
     /// None is left that nobody here knows of.
     is_tidy: bool,
 }
@@ -107,6 +110,7 @@ struct News {
 struct Kept {
     automation: AutomationId,
     project: Option<CanonicalDirectory>,
+    was_due: bool,
 }
 
 /// Reads the schedules and what ran since `since`, and saves the files of the runs that ended. One of `known`
@@ -155,7 +159,14 @@ fn look(
             CloudRun { state, ..run }
         });
     }
-    Ok(News { kept, runs, is_tidy })
+    // One that does not answer now is asked again.
+    let passed = |id: &CloudScheduleId| desk.run(|jobs, plan, ctx| jobs.passed_over(id, plan, ctx)).ok();
+    let pass = |PassedOver { at, outcome: reason }| CloudPass { at, reason };
+    let due = tasks.iter().filter(|(id, task)| task.was_due && kept.iter().any(|kept| kept.id == **id));
+    let passes = due
+        .filter_map(|(id, task)| Some((task.automation.clone(), passed(id)?.into_iter().map(pass).collect())))
+        .collect();
+    Ok(News { kept, runs, passes, is_tidy })
 }
 
 /// Saves what `run` `says` and the files it made in its project. What the cloud does not hand over now it is asked
@@ -545,13 +556,13 @@ impl HostCore {
 
     /// Reads now and then how the cloud keeps the automations and what it ran. Returns whether it asked.
     pub(super) fn follow_cloud_schedules(&mut self) -> bool {
-        let view = self.automations();
+        let (view, now) = (self.automations(), self.kernel.clock.now_utc());
         let (Some(service), Some(owner)) = (view.service(), self.cloud_owner()) else { return false };
         let tasks: BTreeMap<_, _> = service
             .in_cloud_of(&owner.account)
             .map(|(id, place)| {
                 let project = service.workspace_directory(id).cloned();
-                (place.schedule.clone(), Kept { automation: id.clone(), project })
+                (place.schedule.clone(), Kept { automation: id.clone(), project, was_due: place.was_due_by(now) })
             })
             .collect();
         let unheard = self.automation.unheard.iter().filter(|(asker, _)| *asker == owner.account);
@@ -560,7 +571,7 @@ impl HostCore {
         if !is_any || self.windows.ids().is_empty() || !self.start.account_known() {
             return false;
         }
-        let since = service.cloud_runs_since(&owner.account, self.kernel.clock.now_utc());
+        let since = service.cloud_runs_since(&owner.account, now);
         let known = tasks.values().flat_map(|task| service.cloud_history(&task.automation));
         let known: BTreeMap<_, _> = known.map(|run| (run.job.clone(), run.clone())).collect();
         let is_shown = !self.windows.on_page(Surface::Automations).is_empty();
@@ -573,12 +584,13 @@ impl HostCore {
             let news = look(&desk, since, &tasks, &known, &unheard);
             Box::new(move |own, standing, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
-                let News { kept, runs, is_tidy } = news.ok().filter(|_| standing.is_current())?;
+                let News { kept, runs, passes, is_tidy } = news.ok().filter(|_| standing.is_current())?;
                 own.unheard.retain(|(asker, id)| !is_tidy || *asker != owner.account || !unheard.contains(id));
                 let places: Vec<_> = kept.iter().map(|kept| place_of(kept, &owner)).collect();
                 let mut job = AutomationJob::unasked(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| {
                         service.cloud_has(&owner.account, &places, ctx);
+                        service.record_cloud_passes(passes, ctx)?;
                         service.record_cloud_runs(runs, ctx)
                     })
                 });

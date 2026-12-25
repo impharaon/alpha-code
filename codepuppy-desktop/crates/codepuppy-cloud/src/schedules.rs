@@ -72,6 +72,17 @@ pub struct FiredJob {
     pub at: UtcTimestamp,
 }
 
+/// A time a schedule was due and started no job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassedOver {
+    pub at: UtcTimestamp,
+    /// Why, in the word of the cloud (`skipped_quota`).
+    pub outcome: String,
+}
+
+/// What a time says that started a job, and one the cloud is still at.
+const NOT_PASSED_OVER: [&str; 2] = ["dispatched", "reserved"];
+
 /// `CloudScheduleView`, as far as this build uses it.
 #[derive(Deserialize)]
 struct ScheduleWire {
@@ -116,6 +127,17 @@ struct FiredJobWire {
     schedule_id: String,
     job_id: String,
     fired_at: i64,
+}
+
+#[derive(Deserialize)]
+struct RunsWire {
+    runs: Vec<RunWire>,
+}
+
+#[derive(Deserialize)]
+struct RunWire {
+    fired_at: i64,
+    outcome: String,
 }
 
 pub(crate) fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, DomainError> {
@@ -306,6 +328,21 @@ impl CloudJobService {
     ) -> Result<Vec<KeptSchedule>, DomainError> {
         let body = self.ask_free(CloudRoute::Schedules, About::default(), planner, ctx)?;
         read::<ListWire>(&body)?.schedules.into_iter().map(ScheduleWire::kept).collect()
+    }
+
+    /// The last times the schedule `id` was due and started nothing, the newest first.
+    pub fn passed_over(
+        &self,
+        id: &CloudScheduleId,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<Vec<PassedOver>, DomainError> {
+        let about = About { schedule: Some(id), ..About::default() };
+        let runs = read::<RunsWire>(&self.ask_free(CloudRoute::ScheduleRuns, about, planner, ctx)?)?.runs;
+        let passed = runs.into_iter().filter(|run| !NOT_PASSED_OVER.contains(&run.outcome.as_str()));
+        let passed =
+            passed.map(|run| PassedOver { at: UtcTimestamp::from_epoch_millis(run.fired_at), outcome: run.outcome });
+        Ok(passed.collect())
     }
 
     /// The jobs schedules started from `since` on, oldest first.

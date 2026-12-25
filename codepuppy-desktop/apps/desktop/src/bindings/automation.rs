@@ -3,9 +3,9 @@
 //! automation host; this binding only words what it reads.
 
 use codepuppy_automation::{
-    AutomationService, AutomationTask, CloudJobState, CloudPlace, CloudRun, CronDays, EndedRun, GONE, LinkedCloudJob,
-    LocalTime, LocalZone, Plan, Repeat, RunFailureReason, RunPhase, RunRecord, SaidTime, ScheduleSpec, TaskOptions,
-    limits, read_schedule, upcoming, upcoming_in_cloud,
+    AutomationService, AutomationTask, CloudJobState, CloudPass, CloudPlace, CloudRun, CronDays, EndedRun, GONE,
+    LinkedCloudJob, LocalTime, LocalZone, Plan, Repeat, RunFailureReason, RunPhase, RunRecord, SaidTime, ScheduleSpec,
+    TaskOptions, limits, read_schedule, upcoming, upcoming_in_cloud,
 };
 use codepuppy_contracts::entities::{AccountId, AutomationId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::ports::MonotonicInstant;
@@ -302,7 +302,8 @@ fn running<'a>(service: &'a AutomationService, id: &AutomationId) -> Option<&'a 
 /// The runs of an automation, the newest first.
 fn runs<'a>(service: &'a AutomationService, id: &AutomationId) -> Vec<LastRun<'a>> {
     let here = service.history(id).into_iter().map(LastRun::Here);
-    let mut runs: Vec<_> = here.chain(service.cloud_history(id).map(LastRun::InCloud)).collect();
+    let in_cloud = service.cloud_history(id).map(LastRun::InCloud);
+    let mut runs: Vec<_> = here.chain(in_cloud).chain(service.cloud_passes(id).iter().map(LastRun::Passed)).collect();
     runs.reverse();
     runs.sort_by_key(|run| std::cmp::Reverse(run.at()));
     runs
@@ -312,11 +313,16 @@ fn has_failed(service: &AutomationService, id: &AutomationId) -> bool {
     runs(service, id).first().is_some_and(|run| run.standing().status == Status::Error)
 }
 
+/// What the cloud calls a time it wanted to start a run and could not.
+const FAILED_TO_BEGIN: [&str; 2] = ["error", "invalid_envelope"];
+
 /// How the last run of an automation went, wherever it was made.
 #[derive(Clone, Copy)]
 enum LastRun<'a> {
     Here(&'a RunRecord),
     InCloud(&'a CloudRun),
+    /// The cloud came and started none.
+    Passed(&'a CloudPass),
 }
 
 impl LastRun<'_> {
@@ -324,14 +330,23 @@ impl LastRun<'_> {
         match self {
             Self::Here(run) => run.started_at,
             Self::InCloud(run) => run.at,
+            Self::Passed(pass) => pass.at,
         }
     }
 
-    const fn standing(self) -> Standing {
+    fn standing(self) -> Standing {
         match self {
             Self::Here(run) => standing(&run.phase),
             Self::InCloud(run) => job_standing(run.state),
+            Self::Passed(pass) if FAILED_TO_BEGIN.contains(&pass.reason.as_str()) => {
+                job_standing(CloudJobState::Failed)
+            }
+            Self::Passed(_) => Standing { status: Status::Warning, word: Message::AutomationRunSkipped },
         }
+    }
+
+    fn is_skipped(self) -> bool {
+        self.standing().status == Status::Warning
     }
 }
 
@@ -556,7 +571,8 @@ impl Shown<'_> {
     fn runs_view(&self, runs: &[LastRun<'_>], shows_all: bool) -> RunsView {
         let ended = runs.iter().filter(|run| is_over(**run)).count();
         let waiting = runs.iter().filter(|run| is_waiting(**run)).count();
-        let open = runs.len() - ended - waiting;
+        let skipped = runs.iter().filter(|run| run.is_skipped()).count();
+        let open = runs.len() - ended - waiting - skipped;
         let is_cut = !shows_all && runs.len() > RECENT;
         let mut counts = match self.locale {
             Locale::ZhCn => format!("已结束 {ended} 次"),
@@ -572,6 +588,12 @@ impl Shown<'_> {
             counts.push_str(&match self.locale {
                 Locale::ZhCn => format!("，等待运行 {waiting} 次"),
                 Locale::EnUs => format!(", {waiting} pending"),
+            });
+        }
+        if skipped > 0 {
+            counts.push_str(&match self.locale {
+                Locale::ZhCn => format!("，已跳过 {skipped} 次"),
+                Locale::EnUs => format!(", {skipped} skipped"),
             });
         }
         if is_cut {
@@ -603,7 +625,7 @@ impl Shown<'_> {
                 let service = self.view.service();
                 let has_project = service.is_some_and(|service| service.workspace_directory(&run.automation).is_some());
                 RunView {
-                    run: RunRef::Here(run.run_id.clone()),
+                    run: Some(RunRef::Here(run.run_id.clone())),
                     started,
                     standing: if is_stopping {
                         Standing { word: Message::AutomationStopping, ..standing }
@@ -630,7 +652,7 @@ impl Shown<'_> {
                 }
             }
             LastRun::InCloud(run) => RunView {
-                run: RunRef::InCloud(run.job.clone()),
+                run: Some(RunRef::InCloud(run.job.clone())),
                 started,
                 standing,
                 time: String::new(),
@@ -641,7 +663,40 @@ impl Shown<'_> {
                 has_chat: false,
                 fetches: run.awaits_files.then(|| self.view.is_looking_at_schedules()),
             },
+            LastRun::Passed(pass) => RunView {
+                run: None,
+                started,
+                standing,
+                time: String::new(),
+                result: self.passed_over(pass),
+                cloud_jobs: Vec::new(),
+                is_running: false,
+                has_result: false,
+                has_chat: false,
+                fetches: None,
+            },
         }
+    }
+
+    /// Why the cloud came and started nothing.
+    fn passed_over(&self, pass: &CloudPass) -> String {
+        let (zh, en) = match pass.reason.as_str() {
+            "skipped_quota" => {
+                ("今天的运行次数到上限了，这次跳过了", "Today’s cloud runs are used up, so this one was skipped")
+            }
+            "skipped_overlap" => {
+                ("上一次还没跑完，这次跳过了", "The run before it hadn’t ended, so this one was skipped")
+            }
+            "skipped_suspended" => ("账户已被停用，这次跳过了", "The account is suspended, so this one was skipped"),
+            "breaker_tripped" => {
+                ("前几次接连失败，云端停用了这项计划", "The runs before it kept failing, so the cloud switched it off")
+            }
+            reason if FAILED_TO_BEGIN.contains(&reason) => {
+                ("云端没能开始这次运行", "The cloud could not start this run")
+            }
+            _ => ("云端跳过了这次运行", "The cloud skipped this run"),
+        };
+        self.said(zh, en)
     }
 
     /// What became of a run the cloud made by itself: what it says, and the names of its files.
@@ -686,10 +741,11 @@ fn is_waiting(run: LastRun<'_>) -> bool {
     matches!(run, LastRun::Here(run) if run.phase == RunPhase::WaitsForEngine)
 }
 
-const fn is_over(run: LastRun<'_>) -> bool {
+fn is_over(run: LastRun<'_>) -> bool {
     match run {
         LastRun::Here(run) => run.phase.is_terminal(),
         LastRun::InCloud(run) => run.state.is_terminal(),
+        LastRun::Passed(_) => !run.is_skipped(),
     }
 }
 

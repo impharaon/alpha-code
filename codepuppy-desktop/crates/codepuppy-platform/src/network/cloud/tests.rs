@@ -561,6 +561,12 @@ fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
         Reply::json(201, view),
         Reply::json(200, view),
         Reply::json(200, r#"{"schedules":[{"id":"sch_1","enabled":false}]}"#),
+        Reply::json(
+            200,
+            r#"{"runs":[{"schedule_id":"sch_1","job_id":null,"fired_at":8,"outcome":"skipped_quota"},
+                {"schedule_id":"sch_1","job_id":"job_1","fired_at":7,"outcome":"dispatched"},
+                {"schedule_id":"sch_1","job_id":null,"fired_at":6,"outcome":"reserved"}]}"#,
+        ),
         Reply::json(200, r#"{"jobs":[{"schedule_id":"sch_1","job_id":"job_1","fired_at":7}]}"#),
         Reply::json(200, r#"{"artifacts":[]}"#),
         Reply::json(200, r#"{"deleted":"sch_1"}"#),
@@ -579,11 +585,13 @@ fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
     let id = jobs.make_schedule(&automation, &form, true, &planner, &ctx).unwrap().id;
     jobs.turn_schedule(&id, false, &planner, &ctx).unwrap();
     assert_eq!(jobs.schedules(&planner, &ctx).unwrap().len(), 1);
+    let passed = jobs.passed_over(&id, &planner, &ctx).unwrap();
+    assert_eq!(passed.iter().map(|run| run.outcome.as_str()).collect::<Vec<_>>(), ["skipped_quota"]);
     let fired = jobs.fired_jobs(UtcTimestamp::from_epoch_millis(5), &planner, &ctx).unwrap();
     assert!(jobs.made(&fired[0].job, &planner, &ctx).unwrap().is_empty());
     jobs.end_schedule(&id, &planner, &ctx).unwrap();
 
-    let received: Vec<_> = std::iter::repeat_with(|| server.next_request()).take(7).collect();
+    let received: Vec<_> = std::iter::repeat_with(|| server.next_request()).take(8).collect();
     let lines: Vec<_> = received.iter().map(|request| request.request_line().to_owned()).collect();
     assert_eq!(
         lines,
@@ -592,6 +600,7 @@ fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
             "POST /v1/cloud/schedules HTTP/1.1",
             "PATCH /v1/cloud/schedules/sch_1 HTTP/1.1",
             "GET /v1/cloud/schedules HTTP/1.1",
+            "GET /v1/cloud/schedules/sch_1/runs HTTP/1.1",
             "GET /v1/cloud/jobs?since=5&origin=schedule HTTP/1.1",
             "GET /v1/cloud/jobs/job_1/artifacts HTTP/1.1",
             "DELETE /v1/cloud/schedules/sch_1 HTTP/1.1",
@@ -600,5 +609,5 @@ fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
     assert_eq!(received[2].body, br#"{"enabled":false}"#);
     assert_eq!(received[2].header("content-type").unwrap(), "application/json");
     assert!(received.iter().all(|request| request.header("authorization").is_some()));
-    assert_eq!(credentials.asked.lock().unwrap().len(), 7);
+    assert_eq!(credentials.asked.lock().unwrap().len(), 8);
 }

@@ -37,7 +37,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
-pub use self::cloud::{CloudAnswer, CloudOwner, CloudPlace, CloudRun, CloudTurn, GONE};
+pub use self::cloud::{CloudAnswer, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, GONE};
 use crate::local_time::LocalZone;
 use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
 use crate::{
@@ -175,6 +175,9 @@ pub struct TaskEntry {
     /// Where the cloud starts it; `None` for one this machine starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudPlace>,
+    /// The times the cloud came and started nothing, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_passes: Vec<CloudPass>,
 }
 
 impl TaskEntry {
@@ -601,8 +604,8 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         task.schedule.validate()?;
-        let cloud = self.cloud_place(&task.id).cloned();
-        let mut entry = TaskEntry { task, agent: None, workspace_directory: project, options, cloud };
+        let (cloud, cloud_passes) = (self.cloud_place(&task.id).cloned(), self.cloud_passes(&task.id).to_vec());
+        let mut entry = TaskEntry { task, agent: None, workspace_directory: project, options, cloud, cloud_passes };
         entry.task.next_due = entry.next_from(ctx.clock.now_utc(), ctx.zone, self.document.paused);
         entry.task.queued = None;
         let before = self.document.clone();

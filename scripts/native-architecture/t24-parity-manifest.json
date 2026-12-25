@@ -19,7 +19,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。不用先选文件夹就能发消息，对话开在默认文件夹里。首页没有工作区标签和配置损坏提示。"
+      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。不用先选文件夹就能发消息，对话开在默认文件夹里。首页没有工作区标签。"
     },
     {
       "id": "route.directory",
@@ -90,7 +90,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "文件、改动、终端和预览在单独的工作区页，不能和对话并排显示。没有产物面板和会话标题栏。"
+      "gap": "文件、改动、终端和预览在对话右边的一栏里，和对话并排；这一栏没有在候选包上走过。没有产物面板和会话标题栏。"
     },
     {
       "id": "shell.sidebar",
@@ -1252,7 +1252,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "工作区文件、运行报告和一次对话写成的文档能预览，文档和网页能缩放。云端运行产物要先存到本机才能打开。预览视图拿着键盘时，没有菜单项的快捷键不起作用。缩放没有在候选包上走过。",
+      "gap": "工作区文件、运行报告和一次对话写成的文档能预览，文档和网页能缩放。录音、视频、动图和 SVG 由系统网页视图播放，系统不认的格式改为交给别的应用打开。云端运行产物要先存到本机才能打开。预览视图拿着键盘时，没有菜单项的快捷键不起作用。缩放没有在候选包上走过。",
       "justification": "系统网页视图就在同一个窗口里：焦点由系统直接交给它，菜单里的快捷键由系统菜单接住，不需要另外转发。"
     },
     {
@@ -1281,7 +1281,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "macOS 上 Word、Excel、PowerPoint 和 PDF 按原来的版式画出，画不出时改为提取出来的文字。没有用 LibreOffice 的高保真预览。候选包没有随带还原版式的页面、Office 连接器和文档运行时，所以前三种在候选包上看到的仍是提取出来的文字，也只走过 Word 文档。"
+      "gap": "macOS 上 Word、Excel、PowerPoint 和 PDF 按原来的版式画出，画不出时改为提取出来的文字。没有用 LibreOffice 的高保真预览。还原版式的页面已列入候选包的文件，还没有用带着它的候选包走过。候选包没有随带 Office 连接器和文档运行时。"
     },
     {
       "id": "ipc.raster",

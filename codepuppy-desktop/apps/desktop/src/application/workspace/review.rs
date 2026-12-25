@@ -37,7 +37,6 @@ struct Composed {
     files: Arc<[ReviewFile]>,
     view: ReviewView,
     has_room: bool,
-    locale: Locale,
     shown: TurnChangesView,
 }
 
@@ -64,20 +63,17 @@ impl ReviewPart {
     }
 
     /// The rows of `files`. They are made once for as long as nothing about them changes.
-    fn compose(&self, session: &SessionId, files: &Arc<[ReviewFile]>, locale: Locale) -> TurnChangesView {
+    fn compose(&self, session: &SessionId, files: &Arc<[ReviewFile]>) -> TurnChangesView {
         let (view, has_room) = (self.view_of(session), self.has_room());
         let mut composed = self.composed.borrow_mut();
-        let known = composed.as_ref().filter(|known| {
-            Arc::ptr_eq(&known.files, files)
-                && known.view == view
-                && known.has_room == has_room
-                && known.locale == locale
-        });
+        let known = composed
+            .as_ref()
+            .filter(|known| Arc::ptr_eq(&known.files, files) && known.view == view && known.has_room == has_room);
         if let Some(known) = known {
             return known.shown.clone();
         }
-        let shown = review_binding::changes(files, &view, has_room, &codepuppy_ui::I18nCatalog::new(locale));
-        *composed = Some(Composed { files: Arc::clone(files), view, has_room, locale, shown: shown.clone() });
+        let shown = review_binding::changes(files, &view, has_room);
+        *composed = Some(Composed { files: Arc::clone(files), view, has_room, shown: shown.clone() });
         shown
     }
 }
@@ -94,7 +90,7 @@ impl HostCore {
             Some(ChatFound::Is(None)) => TurnState::NoRepository,
             Some(ChatFound::Is(Some(files))) if files.is_empty() => TurnState::Clean,
             Some(ChatFound::Is(Some(files))) => {
-                TurnState::Changed(state.parts.workspace().review.compose(session, files, state.summary.locale))
+                TurnState::Changed(state.parts.workspace().review.compose(session, files))
             }
         }
     }

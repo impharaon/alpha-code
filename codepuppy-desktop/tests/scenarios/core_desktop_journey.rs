@@ -618,8 +618,8 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     refresh(&mut rt);
     press(&mut rt, &codepuppy_ui::action_list_key("workspace/changes", 0, "open"));
     assert!(element(&rt, "workspace/hunks").is_some(), "the selected change's hunks are drawn");
-    let hunks = text_of(&rt, &codepuppy_ui::action_list_key("workspace/hunks", 2, "text"));
-    assert_eq!(hunks.as_deref(), Some("+fn report() -> Csv {}"));
+    let is_drawn = |line| rt.elements().iter().any(|info| info.text.as_deref() == Some(line));
+    assert!(is_drawn("fn report() {}") && is_drawn("fn report() -> Csv {}"), "what went and what came");
     deliver(host_of(&rt), &file_chunks);
     let pane = host_of(&rt).preview_pane(window).unwrap();
     assert!(
@@ -862,7 +862,7 @@ fn a_workspace_file_is_read_from_the_workspace_itself_off_the_frame_and_never_on
     host.flush_background();
     let pane = host.preview_pane(window).unwrap();
     assert!(
-        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if shown == &text)),
+        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if **shown == *text)),
         "{:?}",
         pane.status
     );

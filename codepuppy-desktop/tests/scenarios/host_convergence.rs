@@ -220,7 +220,7 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     host.flush_background();
     let shown = |status: &PreviewStatus| match status {
         PreviewStatus::Ready(ready) => match &ready.body {
-            PreviewBody::Text { text, .. } => Some(text.clone()),
+            PreviewBody::Text { text, .. } => Some(text.to_string()),
             _ => None,
         },
         _ => None,
@@ -645,6 +645,7 @@ fn a_worker_that_dies_inside_a_decision_is_named_and_the_card_comes_back() {
     let directory = host.chat(window).unwrap().directory;
     ask(&host, "apr_died", &session, &directory);
     ask(&host, "apr_next", &session, &directory);
+    host.flush_background();
 
     let gate = replies.hold();
     replies.die.store(true, std::sync::atomic::Ordering::SeqCst);

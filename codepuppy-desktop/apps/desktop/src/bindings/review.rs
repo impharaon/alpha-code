@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
-use codepuppy_ui::{DiffFile, DiffLine, DiffLineTint, DiffRow, I18nCatalog, Message, diff_count};
+use codepuppy_ui::{DiffFile, DiffLine, DiffLineTint, DiffRow, Message};
 use codepuppy_workspace::{GitChangeKind, GitLineKind, ReviewFile, ReviewLine, ReviewShown, ReviewView};
 use feature_workspace::{TurnChangesView, TurnPlace};
 
-/// `files` as `view` has them, in `catalog`'s words. `has_room` says whether two sides fit.
-pub fn changes(files: &[ReviewFile], view: &ReviewView, has_room: bool, catalog: &I18nCatalog) -> TurnChangesView {
+/// `files` as `view` has them. `has_room` says whether two sides fit.
+pub fn changes(files: &[ReviewFile], view: &ReviewView, has_room: bool) -> TurnChangesView {
     let count = |of: fn(&ReviewFile) -> u32| files.iter().map(of).fold(0, u32::saturating_add);
     let paths: Vec<Arc<str>> = files.iter().map(|file| Arc::from(file.path.as_str())).collect();
     let (rows, places): (Vec<DiffRow>, Vec<TurnPlace>) = view
@@ -21,11 +21,8 @@ pub fn changes(files: &[ReviewFile], view: &ReviewView, has_room: bool, catalog:
         .unzip();
     TurnChangesView {
         files: files.len(),
-        summary: format!(
-            "{} · {}",
-            catalog.text(Message::WorkspaceTurnFiles).replace("{count}", &files.len().to_string()),
-            diff_count(count(|file| file.additions), count(|file| file.deletions)),
-        ),
+        additions: count(|file| file.additions),
+        deletions: count(|file| file.deletions),
         split: view.split && has_room,
         can_split: has_room,
         all_open: view.is_all_open(files),

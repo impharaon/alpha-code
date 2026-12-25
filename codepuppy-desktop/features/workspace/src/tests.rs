@@ -6,11 +6,14 @@ use std::collections::BTreeSet;
 use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
 use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
-use codepuppy_ui::components::{close_key, overlay_layer, popup_key};
+use codepuppy_ui::components::{
+    CodeView, JsonRow, JsonWords, PreviewCard, PreviewFrame, PreviewPicture, RailEmpty, Status, all_files_key,
+    close_key, json_row_key, overlay_layer, popup_key, tree_row_key,
+};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use codepuppy_ui::{
-    Choice, DesktopTheme, DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, I18nCatalog, Locale, RenderContext,
-    ThemeChoice, UiIntent, action_list_key, diff_part_key, list_item_key, option_key, render_node,
+    Choice, ChoiceLabel, DesktopTheme, DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, I18nCatalog, Locale,
+    RenderContext, ThemeChoice, UiIntent, action_list_key, diff_part_key, list_item_key, option_key, render_node,
 };
 
 use super::*;
@@ -35,8 +38,12 @@ fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
 }
 
 fn runtime(node: Node, locale: Locale) -> Runtime<Window> {
+    runtime_at(node, locale, 1280.0)
+}
+
+fn runtime_at(node: Node, locale: Locale, width: f32) -> Runtime<Window> {
     let window = Window { node, locale, intents: Vec::new() };
-    let mut rt = Runtime::new(window, window_view, (1280.0, 1800.0), Env::new(false, 2.0));
+    let mut rt = Runtime::new(window, window_view, (width, 1800.0), Env::new(false, 2.0));
     rt.frame(0.0);
     rt
 }
@@ -172,7 +179,7 @@ fn page() -> ViewProps {
             state: PreviewPaneState::Ready {
                 format: PreviewFormat::Code,
                 integrity: Some(IntegrityBadge::Verified),
-                body: PreviewBodyView::Text { text: String::from("fn main() {}") },
+                body: PreviewBodyView::Text { text: Arc::from("fn main() {}"), more: false, laid: TextLaid::Lines },
             },
             ..PreviewPaneView::default()
         },
@@ -183,12 +190,15 @@ fn page() -> ViewProps {
 fn preview_states() -> Vec<PreviewPaneState> {
     vec![
         PreviewPaneState::Empty,
-        PreviewPaneState::Loading { format: Some(PreviewFormat::Office(OfficeKindView::Pptx)), percent: Some(45) },
-        PreviewPaneState::Loading { format: None, percent: None },
+        PreviewPaneState::Loading {
+            format: Some(PreviewFormat::Office(OfficeKindView::Pptx)),
+            read: Some((45, Some(99))),
+        },
+        PreviewPaneState::Loading { format: None, read: None },
         PreviewPaneState::Ready {
             format: PreviewFormat::Markdown,
             integrity: Some(IntegrityBadge::Unverified),
-            body: PreviewBodyView::Text { text: String::from("# notes") },
+            body: PreviewBodyView::Text { text: Arc::from("# notes"), more: true, laid: TextLaid::Lines },
         },
         PreviewPaneState::Ready {
             format: PreviewFormat::Office(OfficeKindView::Docx),
@@ -308,15 +318,16 @@ fn the_files_of_one_folder_are_listed_with_the_way_back_to_the_first() {
     let props = ViewProps { folder: String::from("src/app"), ..page() };
     let mut rt = runtime(view(&props), Locale::ZhCn);
     let list = a11y(&rt, FILES_KEY);
-    assert_eq!((list.role(), list.label()), (A11yRole::ListBox, Some("文件")));
-    let row = |index| format!("{FILE_OPTION_KEY}#{index}");
-    let folder = a11y(&rt, &row(0));
-    assert_eq!((folder.role(), folder.label()), (A11yRole::ListBoxOption, Some("bin")));
-    assert_eq!(a11y(&rt, &row(1)).label(), Some("main.rs ●"), "an edit of it is not in the file");
+    assert_eq!((list.role(), list.label()), (A11yRole::Tree, Some("文件")));
+    let row = |name| tree_row_key(FILES_KEY, name);
+    let folder = a11y(&rt, &row("bin"));
+    assert_eq!((folder.role(), folder.label(), folder.is_expanded()), (A11yRole::TreeItem, Some("bin"), None));
+    let file = a11y(&rt, &row("main.rs"));
+    assert_eq!((file.label(), file.description()), (Some("main.rs"), Some("未保存")), "an edit is not in the file");
     let mut pressed = |key: &str| press(&mut rt, key).and_then(|intent| intent_action(&props, intent));
     let shows = |path: &str| Some(FeatureAction::ShowFolder { path: path.to_owned() });
-    assert_eq!(pressed(&row(0)), shows("src/bin"));
-    assert_eq!(pressed(&row(1)), Some(FeatureAction::OpenFile { path: String::from("src/main.rs") }));
+    assert_eq!(pressed(&row("bin")), shows("src/bin"));
+    assert_eq!(pressed(&row("main.rs")), Some(FeatureAction::OpenFile { path: String::from("src/main.rs") }));
     assert_eq!(pressed(&list_item_key(WAY_KEY, 0)), shows(""), "the open folder, by its name");
     assert_eq!(pressed(&list_item_key(WAY_KEY, 1)), shows("src"));
     let there = UiIntent::Choose { listbox: WAY_KEY, index: 2 };
@@ -368,13 +379,23 @@ fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
         Some(FeatureAction::Change { path: String::from("src/main.rs"), action: ChangeAction::Open })
     );
 
-    let lines: Vec<Option<String>> =
-        (0..4).map(|row| a11y(&rt, &codepuppy_ui::list_item_key(HUNKS_KEY, row)).label().map(str::to_owned)).collect();
-    assert_eq!(
-        lines,
-        [Some("@@ -1,2 +1,3 @@"), Some(" fn main() {"), Some("-    old();"), Some("+    new();")]
-            .map(|line| line.map(String::from))
-    );
+    let line = |kind, number, text: &str| DiffRow::Line(DiffLine { kind, number: Some(number), text: Arc::from(text) });
+    let lines = |page: &Node| match page.find(HUNKS_KEY) {
+        Some(Node::Diff { rows, .. }) => rows.to_vec(),
+        other => panic!("{other:?}"),
+    };
+    let changed = [line(DiffLineTint::Removed, 2, "    old();"), line(DiffLineTint::Added, 2, "    new();")];
+    let first = line(DiffLineTint::Same, 1, "fn main() {");
+    assert_eq!(lines(&view(&props)), [&[first][..], &changed].concat());
+    assert!(rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|text| text.contains("new();"))));
+    // What lies between two places is counted.
+    let mut later = props.clone();
+    later.hunks.push(UnifiedDiffHunkView {
+        header: String::from("@@ -40 +40,2 @@ fn other()"),
+        lines: vec![DiffLineView { kind: DiffLineKind::Added, text: String::from("more();") }],
+    });
+    let between = [DiffRow::Fold { count: 37, opens: false }, line(DiffLineTint::Added, 40, "more();")];
+    assert_eq!(lines(&view(&later))[3..], between);
     // Without a selected change no diff is drawn.
     let unselected = view(&ViewProps { selected_change: None, ..props.clone() });
     assert!(unselected.find(HUNKS_KEY).is_none());
@@ -412,13 +433,14 @@ fn only_the_button_of_its_tab_closes_a_terminal() {
 fn an_authorised_preview_shows_its_text_and_the_way_through_the_files_that_were_open() {
     let props = on(WorkspaceTab::Preview);
     let mut rt = runtime(view(&props), Locale::ZhCn);
-    let text = a11y(&rt, "workspace/preview-text");
-    assert_eq!(text.label(), Some("预览"));
-    assert!(text.is_read_only());
-    let preview_text = codepuppy_ui::widgets::preview_text_key("workspace/preview-text");
-    let shown = rt.elements().into_iter().find(|info| info.key.as_deref() == Some(preview_text.as_str())).unwrap();
-    assert_eq!(shown.text.as_deref(), Some("fn main() {}"));
-    assert!(!has(&rt, "workspace/preview-integrity"), "nobody recorded what a file of the folder says");
+    let page = view(&props);
+    let shown = <&CodeView>::try_from(page.find("workspace/preview-text").unwrap()).unwrap();
+    assert_eq!(shown.language.as_deref(), Some("rs"));
+    assert_eq!(shown.label, ChoiceLabel::Text(String::from("main.rs")));
+    assert!(rt.elements().into_iter().any(|info| info.text.as_deref() == Some("fn main() {}")));
+    let status =
+        |page: &Node| <&PreviewFrame>::try_from(page.find(PREVIEW_SURFACE_KEY).unwrap()).unwrap().status.clone();
+    assert_eq!(status(&page), None, "nobody recorded what a file of the folder says");
 
     let entries = entries(&mut rt, FILE_MENU_KEY);
     assert_eq!(entries.iter().map(|(_, _, can)| *can).take(2).collect::<Vec<_>>(), [true, false], "{entries:?}");
@@ -429,14 +451,14 @@ fn an_authorised_preview_shows_its_text_and_the_way_through_the_files_that_were_
     // What the chat produced says whether it is what was recorded of it.
     let mut product = props;
     product.preview.file = None;
-    for (integrity, says) in [(IntegrityBadge::Verified, "内容已核验"), (IntegrityBadge::Unverified, "内容未核验")]
-    {
-        let body = PreviewBodyView::Text { text: String::from("a") };
+    for (integrity, says) in [
+        (IntegrityBadge::Verified, (Status::Success, Message::WorkspacePreviewVerified)),
+        (IntegrityBadge::Unverified, (Status::Warning, Message::WorkspacePreviewUnverified)),
+    ] {
+        let body = PreviewBodyView::Text { text: Arc::from("a"), more: false, laid: TextLaid::Lines };
         product.preview.state =
             PreviewPaneState::Ready { format: PreviewFormat::Code, integrity: Some(integrity), body };
-        let rt = runtime(view(&product), Locale::ZhCn);
-        let said = a11y(&rt, "workspace/preview-integrity");
-        assert_eq!((said.role(), said.label()), (A11yRole::Label, Some(says)));
+        assert_eq!(status(&view(&product)), Some((says.0, says.1.into())));
     }
 }
 
@@ -468,7 +490,7 @@ fn a_refused_or_mismatched_preview_alerts_and_shows_no_body() {
     props.preview.state = PreviewPaneState::Ready {
         format: PreviewFormat::Code,
         integrity: Some(IntegrityBadge::Verified),
-        body: PreviewBodyView::Text { text: String::from(SECRET) },
+        body: PreviewBodyView::Text { text: Arc::from(SECRET), more: false, laid: TextLaid::Lines },
     };
     assert!(shows_secret(&runtime(view(&props), Locale::ZhCn)));
 
@@ -478,14 +500,11 @@ fn a_refused_or_mismatched_preview_alerts_and_shows_no_body() {
     ] {
         props.preview.state = state.clone();
         let rt = runtime(view(&props), Locale::ZhCn);
-        let alert = a11y(&rt, "workspace/preview-blocked");
-        assert_eq!(alert.role(), A11yRole::Alert, "{state:?}");
-        if let Some(label) = label {
-            assert_eq!(alert.label(), Some(label));
-        }
+        let card = a11y(&rt, "workspace/preview-blocked");
+        assert!(label.is_none_or(|label| card.label() == Some(label)), "{state:?}");
         assert!(!shows_secret(&rt), "{state:?} shows no body text");
         assert!(!has(&rt, "workspace/preview-text") && !has(&rt, PREVIEW_SURFACE_KEY), "{state:?}");
-        assert!(!has(&rt, "workspace/preview-integrity"), "{state:?}");
+        assert!(!has(&rt, "workspace/preview-open-with"), "{state:?} is handed to nobody");
     }
 }
 
@@ -512,9 +531,7 @@ fn a_preview_that_did_not_load_says_why_and_loads_the_same_file_again() {
             assert_eq!(intent_action(&props, reload), None);
             continue;
         }
-        let alert = a11y(&rt, "workspace/preview-failed");
-        assert_eq!(alert.role(), A11yRole::Alert);
-        said.insert(alert.label().unwrap().to_owned());
+        said.insert(a11y(&rt, "workspace/preview-failed").label().unwrap().to_owned());
         let again = Some(FeatureAction::OpenFile { path: String::from("docs/plan.md") });
         assert_eq!(press(&mut rt, "workspace/preview-reload").and_then(|intent| intent_action(&props, intent)), again);
         props.preview.file = None;
@@ -528,13 +545,15 @@ fn a_preview_that_did_not_load_says_why_and_loads_the_same_file_again() {
 fn what_is_shown_stands_in_the_surface_that_a_native_view_covers() {
     let loading = ViewProps {
         preview: PreviewPaneView {
-            state: PreviewPaneState::Loading { format: None, percent: None },
+            state: PreviewPaneState::Loading { format: None, read: None },
             ..PreviewPaneView::default()
         },
         ..on(WorkspaceTab::Preview)
     };
-    let rt = runtime(view(&loading), Locale::EnUs);
-    assert_eq!(a11y(&rt, "workspace/preview-loading").label(), Some("Loading…"));
+    let mut rt = runtime(view(&loading), Locale::EnUs);
+    assert!(has(&rt, "workspace/preview-loading"));
+    let given_up = press(&mut rt, "workspace/preview-loading:cancel").unwrap();
+    assert_eq!(intent_action(&loading, given_up), Some(FeatureAction::ClosePreview));
 
     let mcp = ViewProps {
         preview: PreviewPaneView {
@@ -549,7 +568,9 @@ fn what_is_shown_stands_in_the_surface_that_a_native_view_covers() {
     };
     let rt = runtime(view(&mcp), Locale::EnUs);
     assert!(rt.find(PREVIEW_SURFACE_KEY).is_some(), "the surface region is laid out for the native view");
-    assert!(!has(&rt, "workspace/preview-integrity"), "a live view claims no verification");
+    let page = view(&mcp);
+    let frame = <&PreviewFrame>::try_from(page.find("workspace/preview-frame").unwrap()).unwrap();
+    assert_eq!((frame.status.is_none(), frame.is_isolated), (true, true), "a live view claims no verification");
 
     let ready = |format, body| ViewProps {
         preview: PreviewPaneView {
@@ -563,8 +584,14 @@ fn what_is_shown_stands_in_the_surface_that_a_native_view_covers() {
         let nodes = rt.accessibility_tree().nodes;
         let child = nodes.iter().find(|(_, node)| node.author_id() == Some(key)).unwrap().0;
         let surface = nodes.iter().find(|(_, node)| node.author_id() == Some(PREVIEW_SURFACE_KEY));
-        assert!(surface.is_none_or(|(_, node)| node.children().contains(&child)), "{key}");
-        assert!(rt.find(key).is_some() && rt.find(PREVIEW_SURFACE_KEY).is_some(), "{key}");
+        let mut inside = surface.unwrap().1.children().to_vec();
+        while let Some(id) = inside.pop() {
+            if id == child {
+                return;
+            }
+            inside.extend(nodes.iter().find(|(at, _)| *at == id).unwrap().1.children());
+        }
+        panic!("{key} is not in the surface");
     };
     let sheet =
         |title: Option<&str>, text: &str| DocumentPageView { title: title.map(str::to_owned), text: text.into() };
@@ -577,41 +604,30 @@ fn what_is_shown_stands_in_the_surface_that_a_native_view_covers() {
         a11y(&rt, "workspace/preview-pages").value(),
         Some("━━ 1 · 预算 ━━\n\nItem │ Cost\n\n━━ 2 ━━\n\n—\n\n…")
     );
-    assert_eq!(a11y(&rt, "workspace/preview-text-only").label(), Some("TXT"));
     let said = "The original layout couldn’t be shown. This is the text and tables of the document.";
-    assert_eq!(a11y(&rt, "workspace/preview-not-laid-out").label(), Some(said));
+    assert!(rt.elements().into_iter().any(|info| info.text.as_deref() == Some(said)));
 
     let png = ImageView { media_type: Some("image/png"), size: Some((48, 32)), bytes: 1_587, ..ImageView::default() };
     let facts = "image/png · 48 × 32 · 1.5 KB";
     let pictured = |picture| ImageView { picture, ..png.clone() };
     let drawing = ImageView { bytes: 80, words: String::from("title"), more: true, ..ImageView::default() };
-    let shown = |image| runtime(view(&ready(PreviewFormat::Image, PreviewBodyView::Image(image))), Locale::EnUs);
-    let parts = [PICTURE_KEY, "workspace/preview-picture-loading", "workspace/preview-picture-failed"];
-    let rgba: std::sync::Arc<[u8]> = (0..48 * 32 * 4).map(|at| at as u8).collect();
-    let drawn = PictureView::Drawn { width: 48, height: 32, rgba: std::sync::Arc::clone(&rgba) };
+    let shown = |image| view(&ready(PreviewFormat::Image, PreviewBodyView::Image(image)));
+    let rgba: Arc<[u8]> = (0..48 * 32 * 4).map(|at| at as u8).collect();
+    let drawn = PictureView::Drawn { width: 48, height: 32, rgba: Arc::clone(&rgba) };
     assert!(!format!("{drawn:?}").contains("[0"), "pixels stay out of what is written of a page");
-    let states = [
-        (PictureView::None, None),
-        (drawn, Some(PICTURE_KEY)),
-        (PictureView::Decoding, Some("workspace/preview-picture-loading")),
-        (PictureView::Unreadable, Some("workspace/preview-picture-failed")),
-    ];
-    for (picture, part) in states {
-        let page = view(&ready(PreviewFormat::Image, PreviewBodyView::Image(pictured(picture))));
-        if let Some(Node::RasterImage { alt, width, height, rgba: mounted, .. }) = page.find(PICTURE_KEY) {
-            assert_eq!((alt.as_str(), *width, *height), (facts, 48, 32));
-            assert!(std::sync::Arc::ptr_eq(mounted, &rgba), "the pixels are handed on, not copied");
-        }
-        let rt = runtime(page, Locale::EnUs);
-        in_surface(&rt, "workspace/preview-image");
-        assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some(facts));
-        assert_eq!(parts.into_iter().filter(|key| has(&rt, key)).collect::<Vec<_>>(), Vec::from_iter(part));
-        part.into_iter().for_each(|key| in_surface(&rt, key));
-        assert!(!has(&rt, "workspace/preview-image-words"));
-    }
-    let rt = shown(drawing);
-    assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("80 B"));
-    assert_eq!(a11y(&rt, "workspace/preview-image-words").value(), Some("title\n…"));
+    let page = shown(pictured(drawn));
+    let picture = <&PreviewPicture>::try_from(page.find(PICTURE_KEY).unwrap()).unwrap();
+    assert_eq!((&picture.alt, picture.picture.width), (&ChoiceLabel::Text(facts.to_owned()), 48));
+    assert!(Arc::ptr_eq(&picture.picture.rgba, &rgba), "the pixels are handed on, not copied");
+    in_surface(&runtime(page, Locale::EnUs), PICTURE_KEY);
+    let cut = shown(pictured(PictureView::Unreadable));
+    let card = <&PreviewCard>::try_from(cut.find("workspace/preview-picture-failed").unwrap()).unwrap();
+    assert_eq!(card.fact, Some(ChoiceLabel::Text(facts.to_owned())));
+    in_surface(&runtime(cut, Locale::EnUs), "workspace/preview-picture-failed");
+    in_surface(&runtime(shown(pictured(PictureView::Decoding)), Locale::EnUs), "workspace/preview-loading");
+    let page = shown(drawing);
+    let words = <&CodeView>::try_from(page.find("workspace/preview-image-words").unwrap()).unwrap();
+    assert_eq!((&*words.code, &words.label), ("title\n…", &ChoiceLabel::Text(String::from("80 B"))));
 
     let empty = ViewProps::for_directory(None);
     let rt = runtime(view(&empty), Locale::EnUs);
@@ -738,8 +754,9 @@ fn a_picture_that_is_drawn_can_be_copied_wherever_it_is_from() {
         assert_eq!(words(&entries).contains(&"用默认应用打开"), opens, "{entries:?}");
         let taken = intent_action(&props, UiIntent::Command(COPY_IMAGE_COMMAND));
         assert_eq!(taken, copies.then_some(FeatureAction::CopyImage));
-        if let Some(Node::RasterImage { open, .. }) = page.find(PICTURE_KEY) {
-            assert_eq!(*open, opens.then_some(OPEN_WITH_COMMAND));
+        if let Some(picture) = page.find(PICTURE_KEY) {
+            let picture = <&PreviewPicture>::try_from(picture).unwrap();
+            assert_eq!(picture.open, opens.then_some(UiIntent::Command(OPEN_WITH_COMMAND)));
         }
     }
 }
@@ -795,6 +812,59 @@ fn a_typed_path_opens_a_folder_and_an_open_one_can_be_closed() {
     assert!(!has(&runtime(view(&open), Locale::ZhCn), "workspace/open-folder"));
     assert_eq!(intent_action(&open, UiIntent::Command(OPEN_FOLDER_COMMAND)), None);
     assert_eq!(press_entry(&open, FOLDER_MENU_KEY, "关闭工作目录"), Some(FeatureAction::CloseWorkspace));
+}
+
+/// A folder far down with names nobody can shorten: whatever names it stays inside the narrowest rail there is,
+/// and inside the usual one.
+#[test]
+fn a_long_way_to_a_folder_stays_inside_the_rail() {
+    let long = "a-project-with-a-name-that-nobody-would-want-to-type-twice-2026-12-24";
+    let deep = format!("/Users/someone/{long}/{long}/{long}");
+    let directory = CanonicalDirectory::new(deep.as_str()).unwrap();
+    let folder = |label: String| FolderChoiceView { directory: directory.clone(), label };
+    let named = ProducedFileView { path: format!("{long}/{long}/{long}.docx"), is_checked: true };
+    let change = |path: &str| ChangedFileView {
+        path: format!("{long}/{long}/{path}"),
+        kind: ChangeKind::Modified,
+        additions: 1200,
+        deletions: 3400,
+    };
+    let far = ViewProps {
+        directory: Some(directory.clone()),
+        folder: format!("{long}/{long}"),
+        folders: vec![folder(format!("{long} · {deep}")), folder(String::from("Code Puppy · 默认工作区"))],
+        typed: deep.clone(),
+        files: FilesState::Listed(vec![item(&format!("{long}/{long}/{long}.rs"), FileNodeKind::File)]),
+        produced: ProducedState::Files(vec![named]),
+        changes: Some(vec![change("a.rs"), change(&format!("{long}.rs"))]),
+        ..page()
+    };
+    let review = |review_shown| ViewProps { tab: WorkspaceTab::Review, review_shown, ..far.clone() };
+    let shown = |state| {
+        let file = Some(format!("{long}/{long}/{long}.pptx"));
+        let preview = PreviewPaneView { state, file, ..PreviewPaneView::default() };
+        ViewProps { tab: WorkspaceTab::Preview, preview, ..far.clone() }
+    };
+    let mut pages = vec![
+        ("the files", ViewProps { tab: WorkspaceTab::Files, ..far.clone() }),
+        ("the folders", ViewProps { tab: WorkspaceTab::Files, switching: true, ..far.clone() }),
+        ("the documents", ViewProps { tab: WorkspaceTab::Files, files_shown: FilesShown::Produced, ..far.clone() }),
+        ("no folder", ViewProps { directory: None, ..far.clone() }),
+        ("every change", review(ReviewShown::All)),
+        ("the turn", review(ReviewShown::Turn)),
+    ];
+    pages.extend(preview_states().into_iter().map(|state| ("a file", shown(state))));
+    for (what, props) in pages {
+        for (locale, width) in [(Locale::ZhCn, 320.0), (Locale::ZhCn, 400.0), (Locale::EnUs, 320.0)] {
+            let rt = runtime_at(view(&props), locale, width);
+            let is_outside = |rect: [f32; 4]| rect[0] < -0.5 || rect[0] + rect[2] > width + 0.5;
+            // What gleams over a page that is read runs over its edges, and nobody sees it there.
+            let is_seen = |info: &codepuppy_ui::host::ElementInfo| info.key.is_some() || info.text.is_some();
+            let outside = rt.elements().into_iter().filter(|info| is_seen(info) && is_outside(info.rect));
+            let outside: Vec<_> = outside.map(|info| (info.role, info.key, info.text, info.rect)).collect();
+            assert!(outside.is_empty(), "{what} {locale:?} {width}: {outside:?}");
+        }
+    }
 }
 
 #[test]
@@ -862,9 +932,8 @@ fn a_file_is_handed_on_unless_it_may_not_be_shown_or_is_gone() {
             assert_eq!(press_entry(&props, FILE_MENU_KEY, words).as_ref(), Some(action));
         }
     }
-    let elsewhere = ViewProps { has_finder: false, ..shown(Unsupported) };
-    let reveal = Some(FeatureAction::RevealFile { path: path() });
-    assert_eq!(press_entry(&elsewhere, FILE_MENU_KEY, "打开所在目录"), reveal);
+    let elsewhere = offered(&ViewProps { has_finder: false, ..shown(Unsupported) }, FILE_MENU_KEY);
+    assert!(!words(&elsewhere).contains(&"快速查看") && words(&elsewhere).contains(&"保存到…"), "{elsewhere:?}");
     for state in [Empty, Gone, NotAuthorised, IntegrityMismatch] {
         let props = shown(state);
         if props.rail().has_preview {
@@ -1068,17 +1137,16 @@ fn the_row_that_counts_unlisted_entries_lists_the_next_batch_while_there_is_one(
     let rows = vec![omitted("src/", "… +12", true), omitted("", "… +7", true), omitted("docs/", "… +1", false)];
     props.files = FilesState::Listed(rows);
     let mut rt = runtime(view(&props), Locale::ZhCn);
-    let key = |index| format!("{FILE_OPTION_KEY}#{index}");
-    for (index, label, folder) in [(0, "… +12", "src"), (1, "… +7", "")] {
-        let row = a11y(&rt, &key(index));
-        assert_eq!((row.label(), row.is_disabled()), (Some(label), false));
-        let intent = press(&mut rt, &key(index)).unwrap();
+    let key = |label| tree_row_key(FILES_KEY, label);
+    for (label, folder) in [("… +12", "src"), ("… +7", "")] {
+        assert!(!a11y(&rt, &key(label)).is_disabled());
+        let intent = press(&mut rt, &key(label)).unwrap();
         let more = FeatureAction::LoadMoreFiles { folder: folder.to_owned() };
         assert_eq!(intent_action(&props, intent), Some(more));
     }
     // What no listing can name offers nothing.
-    assert!(a11y(&rt, &key(2)).is_disabled());
-    assert_eq!(press(&mut rt, &key(2)), None);
+    assert!(a11y(&rt, &key("… +1")).is_disabled());
+    assert_eq!(press(&mut rt, &key("… +1")), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 2 }), None);
 }
 
@@ -1112,10 +1180,10 @@ fn changed(split: bool, can_split: bool) -> TurnState {
     let path: Arc<str> = Arc::from("src/main.rs");
     let (rows, places): (Vec<_>, Vec<_>) =
         rows.into_iter().map(|(row, segment)| (row, TurnPlace { path: Arc::clone(&path), segment })).unzip();
-    let summary = String::from("2");
     TurnState::Changed(TurnChangesView {
         files: 2,
-        summary,
+        additions: 2,
+        deletions: 2,
         split,
         can_split,
         all_open: false,
@@ -1126,25 +1194,23 @@ fn changed(split: bool, can_split: bool) -> TurnState {
 
 #[test]
 fn the_changes_of_a_turn_say_what_they_are_and_every_part_of_them_does_one_thing() {
-    let says = |state: TurnState, key: &str| {
+    let says = |state: TurnState| -> Option<(ChoiceLabel, Option<ChoiceLabel>)> {
         let page = view(&turn(state));
         page.validate().unwrap();
         for locale in [Locale::ZhCn, Locale::EnUs] {
             assert_eq!(I18nCatalog::new(locale).missing_keys(&page), Vec::<&str>::new());
         }
-        match page.find(key) {
-            Some(Node::Notice { message, .. } | Node::Alert { message, .. } | Node::Button { message, .. }) => {
-                Some(*message)
-            }
-            _ => None,
-        }
+        let empty = page.find("workspace/turn-state").and_then(|node| <&RailEmpty>::try_from(node).ok());
+        empty.map(|empty| (empty.title.clone(), empty.description.clone()))
     };
-    let state = "workspace/turn-state";
-    assert_eq!(says(TurnState::Reading, state), Some(Message::CommonLoading.key()));
-    assert_eq!(says(TurnState::NoRepository, state), Some(Message::WorkspaceTurnNoRepository.key()));
-    assert_eq!(says(TurnState::Clean, "workspace/turn-next"), Some(Message::WorkspaceTurnCleanNext.key()));
-    assert_eq!(says(TurnState::Failed, state), Some(Message::WorkspaceTurnFailed.key()));
-    assert_eq!(says(changed(false, true), "workspace/turn-all"), Some(Message::WorkspaceTurnExpandAll.key()));
+    let words = |title: Message, next: Message| Some((title.into(), Some(next.into())));
+    let none = words(Message::WorkspaceTurnNoRepository, Message::WorkspaceTurnNoRepositoryNext);
+    assert_eq!(says(TurnState::NoRepository), none);
+    let clean = words(Message::WorkspaceTurnClean, Message::WorkspaceTurnCleanNext);
+    assert_eq!(says(TurnState::Clean), clean);
+    for state in [TurnState::Reading, TurnState::Failed, changed(false, true)] {
+        assert_eq!(says(state), None);
+    }
 
     let asked = |state: TurnState, key: &str| {
         let props = turn(state);
@@ -1160,10 +1226,12 @@ fn the_changes_of_a_turn_say_what_they_are_and_every_part_of_them_does_one_thing
     let row = |row, press| diff_part_key(TURN_KEY, row, press);
     let shown = || changed(false, true);
     assert_eq!(asked(TurnState::Failed, "workspace/turn-read"), Some(TurnAction::Read));
-    assert_eq!(asked(shown(), "workspace/turn-all"), Some(TurnAction::ToggleAll));
-    assert_eq!(asked(shown(), "workspace/turn-split"), Some(TurnAction::Split(true)));
-    assert_eq!(asked(changed(true, true), "workspace/turn-unified"), Some(TurnAction::Split(false)));
-    assert_eq!(asked(changed(false, false), "workspace/turn-split"), None, "there is no room");
+    let all = all_files_key("workspace/turn-head");
+    assert_eq!(asked(shown(), &all), Some(TurnAction::ToggleAll));
+    let sides = |split: usize| list_item_key(TURN_LAYOUT_KEY, split);
+    assert_eq!(asked(shown(), &sides(1)), Some(TurnAction::Split(true)));
+    assert_eq!(asked(changed(true, true), &sides(0)), Some(TurnAction::Split(false)));
+    assert_eq!(asked(changed(false, false), &sides(1)), None, "there is no room");
     let toggle = TurnAction::ToggleFile { path: Arc::clone(&path) };
     assert_eq!(asked(shown(), &row(0, DiffPress::Open)), Some(toggle));
     let props = turn(shown());
@@ -1178,4 +1246,94 @@ fn the_changes_of_a_turn_say_what_they_are_and_every_part_of_them_does_one_thing
     // A press on a page that shows something else by now asks for nothing.
     let next = UiIntent::Diff { diff: TURN_KEY, row: 1, press: DiffPress::NextBlock };
     assert_eq!(intent_action(&page(), next), None);
+}
+
+/// A table stands in rows and a JSON document as its tree; what is cut or no JSON says so.
+#[test]
+fn a_file_of_data_stands_as_what_it_is() {
+    let props = |laid: TextLaid, more: bool| ViewProps {
+        preview: PreviewPaneView {
+            file: Some(String::from("data/a.csv")),
+            state: PreviewPaneState::Ready {
+                format: PreviewFormat::Code,
+                integrity: None,
+                body: PreviewBodyView::Text { text: Arc::from("a,b"), more, laid },
+            },
+            ..PreviewPaneView::default()
+        },
+        ..on(WorkspaceTab::Preview)
+    };
+    let note = |page: &Node| <&PreviewFrame>::try_from(page.find(PREVIEW_SURFACE_KEY).unwrap()).unwrap().note.clone();
+    let rows: Arc<[Vec<String>]> =
+        [["Region", "Total"], ["North", "12"]].map(|row| row.map(str::to_owned).to_vec()).into();
+    let table = |more| TextLaid::Table { rows: Arc::clone(&rows), more };
+    let page = view(&props(table(false), false));
+    assert_eq!(note(&page), None);
+    let rt = runtime(page, Locale::ZhCn);
+    assert!(has(&rt, "workspace/preview-table") && rt.find("workspace/preview-text").is_none());
+    let words = |rt: &Runtime<Window>| rt.elements().into_iter().filter_map(|info| info.text).collect::<Vec<_>>();
+    assert!(["Region", "Total", "North", "12"].iter().all(|cell| words(&rt).iter().any(|word| word == cell)));
+    assert_eq!(note(&view(&props(table(true), false))), Some(Message::WorkspacePreviewRowsCut.into()));
+
+    let row = |depth, name: Option<&str>, value| JsonRow { depth, name: name.map(str::to_owned), value };
+    let tree = vec![row(0, None, JsonWords::Object(1)), row(1, Some("name"), JsonWords::Word("null"))];
+    let tree = |more| TextLaid::Tree { rows: tree.clone(), more };
+    let mut rt = runtime(view(&props(tree(false), false)), Locale::ZhCn);
+    let is_open = |rt: &Runtime<Window>| words(rt).iter().any(|word| word.contains("null"));
+    assert!(is_open(&rt), "it is open at first");
+    assert_eq!(press(&mut rt, &json_row_key("workspace/preview-json", 0)), None, "the page itself folds it");
+    assert!(!is_open(&rt));
+
+    assert_eq!(note(&view(&props(tree(true), false))), Some(Message::WorkspacePreviewPartShown.into()));
+    assert_eq!(note(&view(&props(TextLaid::NoJson, false))), Some(Message::WorkspacePreviewNoJson.into()));
+    let cut = view(&props(TextLaid::NoJson, true));
+    assert_eq!(note(&cut), Some(Message::WorkspacePreviewExcerpt.into()), "it was cut before it was read");
+    assert!(cut.find("workspace/preview-text").is_some());
+}
+
+/// A text in Markdown is seen as it reads, with its links, or as it is written. Another text has one way only.
+#[test]
+fn a_text_in_markdown_is_read_or_seen_as_it_is_written() {
+    let text = |format, text: &str, shows_source| ViewProps {
+        preview: PreviewPaneView {
+            file: Some(String::from("docs/plan.md")),
+            state: PreviewPaneState::Ready {
+                format,
+                integrity: None,
+                body: PreviewBodyView::Text { text: Arc::from(text), more: false, laid: TextLaid::Lines },
+            },
+            ..PreviewPaneView::default()
+        },
+        shows_source,
+        ..on(WorkspaceTab::Preview)
+    };
+    let choose = |listbox, index| UiIntent::Choose { listbox, index };
+    let read = text(PreviewFormat::Markdown, "[one](a.md) [two](https://b.test)", false);
+    let mut rt = runtime(view(&read), Locale::ZhCn);
+    assert!(has(&rt, MARKDOWN_KEY) && rt.find("workspace/preview-text").is_none());
+    let link = |rt: &mut Runtime<Window>, number: usize| press(rt, &format!("{MARKDOWN_KEY}:link{number}")).unwrap();
+    for (number, address) in ["a.md", "https://b.test"].into_iter().enumerate() {
+        let pressed = link(&mut rt, number);
+        assert_eq!(intent_action(&read, pressed), Some(FeatureAction::OpenLink(address.to_owned())));
+    }
+    let ways = |rt: &mut Runtime<Window>, index: usize| press(rt, &list_item_key(READ_AS_KEY, index)).unwrap();
+    let as_written = ways(&mut rt, 1);
+    assert_eq!(intent_action(&read, as_written), Some(FeatureAction::ShowSource(true)));
+
+    let written = text(PreviewFormat::Markdown, "[one](a.md)", true);
+    let page = view(&written);
+    let shown = <&CodeView>::try_from(page.find("workspace/preview-text").unwrap()).unwrap();
+    assert_eq!((&*shown.code, shown.language.as_deref()), ("[one](a.md)", Some("md")));
+    let as_read = ways(&mut runtime(page, Locale::ZhCn), 0);
+    assert_eq!(intent_action(&written, as_read), Some(FeatureAction::ShowSource(false)));
+    assert_eq!(intent_action(&written, choose(MARKDOWN_KEY, 0)), None, "no link is drawn");
+
+    let code = text(PreviewFormat::Code, "[one](a.md)", false);
+    let editing = ViewProps { draft: Some(DraftView::default()), ..read };
+    for props in [code, editing] {
+        assert!(runtime(view(&props), Locale::ZhCn).find(READ_AS_KEY).is_none());
+        for listbox in [READ_AS_KEY, MARKDOWN_KEY] {
+            assert_eq!(intent_action(&props, choose(listbox, 0)), None, "{listbox}");
+        }
+    }
 }

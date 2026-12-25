@@ -2307,6 +2307,8 @@ mod tests {
         let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
         let of_a = notes_in(&rt, "a", &folder, true);
         drop(host.open_window_in(folder.clone()));
+        // What home reads of the configuration is not a change of a package.
+        host.flush_background();
         let turn = || {
             look(&host);
             std::mem::take(&mut *desk.launcher.turned.lock().unwrap())

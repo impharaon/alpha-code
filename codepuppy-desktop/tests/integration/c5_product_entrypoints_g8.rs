@@ -487,8 +487,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     until(&mut rt, "both changes", |rt| element(rt, &change(1, "open")).is_some());
     press(&mut rt, &change(0, "open"));
     until(&mut rt, "the diff", |rt| element(rt, "workspace/hunks").is_some());
-    let line = |rt: &Runtime<WindowShell>, at| text_of(rt, &action_list_key("workspace/hunks", at, "text"));
-    assert_eq!([line(&rt, 1), line(&rt, 2)].map(Option::unwrap), ["-one", "+two"]);
+    assert!(is_in(&rt, "one") && is_in(&rt, "two"), "what went and what came");
     press(&mut rt, &change(0, "revert"));
     until(&mut rt, "the change to go", |rt| element(rt, &change(1, "open")).is_none());
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/inner/main.rs")).unwrap(), "one\n");
@@ -510,8 +509,8 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
 
     // A preview belongs to its folder: opening another one takes it away.
     rail::enter(&mut rt, "README.md");
-    until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
-    assert_eq!(value(&rt, "workspace/preview-text"), "# read me\n");
+    until(&mut rt, "the preview", |rt| rail::reads(rt).is_some());
+    assert_eq!(rail::reads(&rt).as_deref(), Some("# read me\n"));
     let second = TempRoot::new("g8-workspace-second", BuildChannel::Dev);
     std::fs::create_dir_all(&second.path).unwrap();
     rail::of_folder(&mut rt, Message::WorkspaceClose);
@@ -573,8 +572,8 @@ fn the_preview_refuses_a_file_that_is_not_the_recorded_one() {
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Workspace);
     rail::enter(&mut rt, "report.md");
-    until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
-    assert_eq!(value(&rt, "workspace/preview-text"), "the report");
+    until(&mut rt, "the preview", |rt| rail::reads(rt).is_some());
+    assert_eq!(rail::reads(&rt).as_deref(), Some("the report"));
 
     // The same length, one byte changed.
     std::fs::write(&report, "the rep0rt").unwrap();
@@ -888,14 +887,14 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     press(&mut rt, "automation/result#0");
     until(&mut rt, "the report", |rt| host_of(rt).preview_pane(id_of(rt)).is_some());
     go(&mut rt, Surface::Workspace);
-    assert_eq!(value(&rt, "workspace/preview-text"), "今天有三件事");
+    assert_eq!(rail::reads(&rt).as_deref(), Some("今天有三件事"));
     let read = served().split_off(before);
     assert!(read.iter().all(|line| line.starts_with("GET ")), "a report is only read: {read:?}");
     let before = served().len();
     go(&mut rt, Surface::Automations);
     press(&mut rt, "automation/result#0");
     go(&mut rt, Surface::Workspace);
-    assert_eq!(value(&rt, "workspace/preview-text"), "今天有三件事");
+    assert_eq!(rail::reads(&rt).as_deref(), Some("今天有三件事"));
     assert_eq!(served().split_off(before), Vec::<String>::new(), "opening it again asks the engine nothing");
 
     // The user runs it now, its engine starts a cloud task, and the window closes in the middle. The

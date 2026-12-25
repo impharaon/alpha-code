@@ -48,7 +48,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::components::Component;
+use codepuppy_ui::components::{Component, InlineNotice, PreviewCard, RailEmpty};
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
@@ -1641,11 +1641,20 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
     }
 }
 
-/// The message of a drawn notice or alert.
+/// The message of a drawn notice, alert or card, or of a page that has nothing to show.
 pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
-    match node(rt, key)? {
-        Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
-        _ => None,
+    let node = node(rt, key)?;
+    let title = match &node {
+        Node::Alert { message, .. } | Node::Notice { message, .. } => return Some(message),
+        node => {
+            let card = <&PreviewCard>::try_from(node).ok().map(|card| &card.title);
+            let empty = || <&RailEmpty>::try_from(node).ok().map(|empty| &empty.title);
+            card.or_else(empty).or_else(|| <&InlineNotice>::try_from(node).ok().map(|notice| &notice.words))
+        }
+    };
+    match title? {
+        ChoiceLabel::Message(message) => Some(message),
+        ChoiceLabel::Text(_) => None,
     }
 }
 

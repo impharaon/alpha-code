@@ -519,6 +519,7 @@ mod tests {
             let host = host("applied");
             let open = || host.open_window(Surface::Workspace).window();
             let (window, other, notes) = (open(), open(), Notes::default());
+            host.flush_background();
             let (owner, noted) = (std::thread::current().id(), notes.clone());
             let work = move || -> Settle<SettingsScope> {
                 let worker = std::thread::current().id();

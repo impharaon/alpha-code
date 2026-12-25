@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId};
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_preview::MediaFormat;
 use raw_window_handle::HasWindowHandle;
 
 use super::super::EpochWipeReport;
@@ -513,23 +514,36 @@ fn only_the_application_s_own_page_runs_scripts_and_it_gets_the_document_as_data
     let (root, digest) = (DataRoot::new(), sha256(HTML));
     let backend = root.backend();
     backend.serve_documents(Arc::new(Always(HTML)));
-    let (sandbox, layout) = (WebSurfaceHandle(1), WebSurfaceHandle(2));
-    for (handle, spec) in [(sandbox, SurfaceSpec::HtmlPreviewSandbox), (layout, SurfaceSpec::OfficeLayout)] {
+    let (sandbox, layout, player) = (WebSurfaceHandle(1), WebSurfaceHandle(2), WebSurfaceHandle(3));
+    let views = [
+        (sandbox, SurfaceSpec::HtmlPreviewSandbox),
+        (layout, SurfaceSpec::OfficeLayout),
+        (player, SurfaceSpec::MediaPage),
+    ];
+    for (handle, spec) in views {
         let policy = policy(&spec, handle);
-        assert_eq!(policy.lays_out(), handle == layout);
+        assert_eq!(policy.lays_out(), handle != sandbox);
         assert_eq!((policy.profile, &policy.network), (WebSurfaceProfile::HtmlPreviewSandbox, &NetworkAccess::None));
         backend.create(handle, &policy).unwrap();
     }
-    let office = [OfficeFormat::Docx, OfficeFormat::Xlsx, OfficeFormat::Pptx].map(Some);
-    for format in [None, Some(OfficeFormat::Pdf)] {
+    let office = [OfficeFormat::Docx, OfficeFormat::Xlsx, OfficeFormat::Pptx].map(|of| Some(PageFormat::Office(of)));
+    let pdf = Some(PageFormat::Office(OfficeFormat::Pdf));
+    for format in [None, pdf] {
         assert_eq!(backend.load(layout, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+        assert_eq!(backend.load(player, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+    }
+    for format in MediaFormat::ALL.map(|of| Some(PageFormat::Media(of))) {
+        let url = preview_page_url(&digest, format);
+        assert_eq!([sandbox, layout].map(|view| backend.load(view, &url)), [Err(BackendFailure); 2], "{format:?}");
+        backend.load(player, &url).unwrap();
     }
     for format in office {
         assert_eq!(backend.load(sandbox, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+        assert_eq!(backend.load(player, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
         // Nobody named the folder of the page, so there is none.
         assert_eq!(backend.load(layout, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
     }
-    let pdf = preview_page_url(&digest, Some(OfficeFormat::Pdf));
+    let pdf = preview_page_url(&digest, pdf);
     backend.load(sandbox, &pdf).unwrap();
     let document = backend.surface(sandbox).unwrap().document.unwrap();
     assert_eq!((document.url.as_str(), document.body.as_deref()), (pdf.as_str(), Some(HTML)));
@@ -545,6 +559,9 @@ fn only_the_application_s_own_page_runs_scripts_and_it_gets_the_document_as_data
     assert!(files.iter().all(|file| header(&file.headers, "content-security-policy") == Some(OFFICE_LAYOUT_CSP)));
     assert_eq!(header(&files[1].headers, "content-type"), Some("text/javascript; charset=utf-8"));
     assert!(files[1].url.ends_with("/__codepuppy_office__/app.js"), "{}", files[1].url);
+    let files = media_page();
+    assert!(files.iter().all(|file| header(&file.headers, "content-security-policy") == Some(MEDIA_PAGE_CSP)));
+    assert_eq!(header(&files[1].headers, "content-type"), Some("text/css; charset=utf-8"));
 }
 
 #[test]

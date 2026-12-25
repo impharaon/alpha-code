@@ -61,8 +61,9 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
+use codepuppy_ui::components::{Picture, PreviewPicture};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use codepuppy_ui::{Message, Node, action_list_key};
+use codepuppy_ui::{Message, action_list_key};
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, CHAT_SEARCH, CHATS, CHATS_BUTTON, COMPOSER, ELICITATION_SUBMIT, TIER_BADGE, TIER_BUTTON,
@@ -449,9 +450,8 @@ fn a_project_is_opened_and_looked_at(run: &mut Run) {
     run.wait("the folder", |rt| rail::lists(rt, "chart.png"));
     rail::enter(&mut run.rt, "chart.png");
     run.wait("the picture", |rt| node(rt, "workspace/preview-picture").is_some());
-    let Some(Node::RasterImage { width, height, rgba, .. }) = node(&run.rt, "workspace/preview-picture") else {
-        panic!("no picture")
-    };
+    let shown = node(&run.rt, "workspace/preview-picture").unwrap();
+    let Picture { width, height, rgba } = <&PreviewPicture>::try_from(&shown).unwrap().picture.clone();
     assert_eq!(rgba.len(), usize::try_from(width * height * 4).unwrap());
     assert!(rgba.chunks(4).any(|pixel| pixel[..3] != [0; 3] && pixel[3] != 0), "it is not black");
 

@@ -18,14 +18,14 @@ pub enum LinkTarget {
     Outside,
 }
 
-/// Where `link` leads for a chat in `root`.
-pub fn link_target(link: &str, root: Option<&CanonicalDirectory>) -> LinkTarget {
+/// Where `link` leads in a text that lies in `folder` of `root`, by its path there: a chat lies in `root` itself.
+pub fn link_target(link: &str, root: Option<&CanonicalDirectory>, folder: &str) -> LinkTarget {
     if ["http://", "https://", "mailto:"].iter().any(|scheme| begins(link, scheme)) {
         LinkTarget::Address(link.to_owned())
     } else if link.starts_with('#') {
         LinkTarget::Place
     } else {
-        root.and_then(|root| file_below(link, root)).map_or(LinkTarget::Outside, LinkTarget::File)
+        root.and_then(|root| file_below(link, root, folder)).map_or(LinkTarget::Outside, LinkTarget::File)
     }
 }
 
@@ -33,8 +33,8 @@ fn begins(link: &str, scheme: &str) -> bool {
     link.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))
 }
 
-/// The path below `root` that `link` names as a file URL, as a whole path or from the folder on.
-fn file_below(link: &str, root: &CanonicalDirectory) -> Option<String> {
+/// The path below `root` that `link` names as a file URL, as a whole path or from `folder` on.
+fn file_below(link: &str, root: &CanonicalDirectory, folder: &str) -> Option<String> {
     // A query and a place in the file are not part of its name.
     let link = link.split(['?', '#']).next()?;
     let path = if begins(link, "file:") {
@@ -49,18 +49,22 @@ fn file_below(link: &str, root: &CanonicalDirectory) -> Option<String> {
         link
     };
     let path = percent_decode(path).ok()?.replace('\\', "/");
-    let mut path = path.as_str();
-    while let Some(rest) = path.strip_prefix("./") {
-        path = rest;
-    }
     let root = root.as_str().replace('\\', "/");
-    let below = match path.strip_prefix(root.trim_end_matches('/')) {
-        Some(below) if !root.is_empty() && below.starts_with('/') => &below[1..],
-        _ if path.starts_with('/') || has_scheme(path) => return None,
-        _ => path,
+    let (folder, below) = match path.strip_prefix(root.trim_end_matches('/')) {
+        Some(below) if !root.is_empty() && below.starts_with('/') => ("", &below[1..]),
+        _ if path.starts_with('/') || has_scheme(&path) => return None,
+        _ => (folder, path.as_str()),
     };
-    let is_name = |name: &str| !matches!(name, "" | "." | "..") && !name.chars().any(char::is_control);
-    below.split('/').all(is_name).then(|| below.to_owned())
+    let mut names: Vec<&str> = folder.split('/').filter(|name| !name.is_empty()).collect();
+    for name in below.split('/') {
+        match name {
+            "." => {}
+            ".." => drop(names.pop()?),
+            name if name.is_empty() || name.chars().any(char::is_control) => return None,
+            name => names.push(name),
+        }
+    }
+    (!names.is_empty()).then(|| names.join("/"))
 }
 
 /// Whether `link` begins with a scheme, or with the letter of a drive.
@@ -106,12 +110,30 @@ mod tests {
             ("", LinkTarget::Outside),
             ("?x", LinkTarget::Outside),
         ] {
-            assert_eq!(link_target(link, Some(&root)), target, "{link}");
+            assert_eq!(link_target(link, Some(&root), ""), target, "{link}");
         }
-        assert_eq!(link_target("src/main.rs", None), LinkTarget::Outside, "without a folder there is no file");
+        assert_eq!(link_target("src/main.rs", None, ""), LinkTarget::Outside, "without a folder there is no file");
         let drive = CanonicalDirectory::new("C:/work").unwrap();
         for link in ["file:///C:/work/a.md", "a.md"] {
-            assert_eq!(link_target(link, Some(&drive)), file("a.md"), "{link}");
+            assert_eq!(link_target(link, Some(&drive), ""), file("a.md"), "{link}");
         }
+    }
+
+    #[test]
+    fn a_link_of_a_file_begins_in_its_folder_and_stays_in_the_open_one() {
+        let root = CanonicalDirectory::new("/work/site").unwrap();
+        for (link, target) in [
+            ("plan.md", Some("docs/notes/plan.md")),
+            ("./a/../plan.md#goal", Some("docs/notes/plan.md")),
+            ("../report.md", Some("docs/report.md")),
+            ("../../README.md", Some("README.md")),
+            ("/work/site/README.md", Some("README.md")),
+            ("../../../other.md", None),
+            ("..//report.md", None),
+        ] {
+            let target = target.map_or(LinkTarget::Outside, |path| LinkTarget::File(path.to_owned()));
+            assert_eq!(link_target(link, Some(&root), "docs/notes"), target, "{link}");
+        }
+        assert_eq!(link_target("..", Some(&root), "docs"), LinkTarget::Outside, "a folder is no file");
     }
 }

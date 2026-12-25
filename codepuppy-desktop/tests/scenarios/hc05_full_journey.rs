@@ -122,19 +122,18 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     let pages = a11y_node(rt, "workspace/preview-pages").unwrap();
     assert!(pages.value().is_some_and(|text| text.contains("First bold & plain text")), "{pages:?}");
     rail::enter(rt, "chart.png");
-    until(rt, "the picture", |rt| node(rt, "workspace/preview-image").is_some());
-    let facts = text_of(rt, "workspace/preview-image").unwrap();
+    until(rt, "the picture", |rt| node(rt, feature_workspace::PICTURE_KEY).is_some());
+    let facts = label_of(rt, feature_workspace::PICTURE_KEY).unwrap();
     assert!(facts.starts_with("image/png · 48 × 32 · "), "{facts}");
 
     rail::enter(rt, "long");
     let more = format!("… +{}", FILES - BATCH);
     rail::finds(rt, &more);
     let last = format!("f{:04}.txt", FILES - 1);
-    assert_eq!(offers(rt, "workspace/file", &last), None, "not all of them are listed");
+    assert!(!rail::lists(rt, &last), "not all of them are listed");
     // That row is far below the window; the keyboard gets there from the end of the list.
-    let row = offers(rt, "workspace/file", &more).unwrap();
-    let first = offers(rt, "workspace/file", "f0000.txt").unwrap();
-    tab_to(rt, &first);
+    let row = rail::file(&more);
+    tab_to(rt, &rail::file("f0000.txt"));
     key(rt, Key::End, Mods::NONE);
     for _ in 0..10 {
         if focused(rt).as_ref() == Some(&row) {
@@ -144,7 +143,7 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     }
     assert_eq!(focused(rt), Some(row));
     key(rt, Key::Enter, Mods::NONE);
-    until(rt, "the other files", |rt| offers(rt, "workspace/file", &last).is_some());
+    until(rt, "the other files", |rt| rail::lists(rt, &last));
     // The way back stands above the list, which is scrolled to its end.
     tab_to(rt, &list_item_key(feature_workspace::WAY_KEY, 0));
     key(rt, Key::Enter, Mods::NONE);
@@ -336,9 +335,9 @@ fn the_task_runs_and_shows_its_report(world: &World, host: &DesktopHost, rt: &mu
     show_automation(rt, "巡检项目");
     assert_eq!(text_of(rt, "automation/run-0-status"), Some(said(rt, Message::AutomationRunSucceeded)));
     press(rt, "automation/result#0");
-    until(rt, "the report", |rt| node(rt, "workspace/preview-text").is_some());
+    until(rt, "the report", |rt| rail::reads(rt).is_some());
     assert!(host.shows(id_of(rt), Surface::Workspace), "the window goes where the report is");
-    assert_eq!(value(rt, "workspace/preview-text"), "一切正常");
+    assert_eq!(rail::reads(rt).as_deref(), Some("一切正常"));
     assert_eq!((world.engine.prompts_of("巡检项目"), runs_of(host).len()), (1, 1), "nothing ran twice");
 }
 

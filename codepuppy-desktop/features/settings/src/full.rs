@@ -65,6 +65,7 @@ const FONT_FIELDS: [SettingsTextField; 4] = [
 ];
 const ENDPOINTS_APPLY: &str = "settings.endpoints.apply";
 const CAPABILITY_SAVE: &str = "settings.capability.apply";
+const CAPABILITY_OPEN: &str = "settings.capability.open";
 const CLEAR_CREDENTIALS: &str = "settings.clear.credentials";
 const CLEAR_DATA: &str = "settings.clear.data";
 const CLEAR_KEEPS_KEY: &str = "settings/clear-keeps-key";
@@ -848,6 +849,8 @@ pub enum FeatureAction {
     ResetEndpoints,
     /// Store this text as the capability document.
     SaveCapability(String),
+    /// Open the file of the capability document, which something is wrong with, outside the application.
+    OpenCapabilityFile,
     /// Take back a call the user allowed for good: it is asked about again from now on.
     RevokeRule(SavedRuleView),
     /// Open the Code Puppy account page, where a membership or balance is topped up.
@@ -922,6 +925,7 @@ impl FeatureAction {
             | Self::SetEndpoint(..)
             | Self::ResetEndpoints
             | Self::SaveCapability(_)
+            | Self::OpenCapabilityFile
             | Self::RevokeRule(_)
             | Self::OpenAccount
             | Self::ClearCredentials
@@ -1290,6 +1294,7 @@ fn capability(props: &ViewProps, document: &CapabilityDocumentView) -> Vec<Node>
     if let Some(CapabilityProblemView { reason, file }) = &document.problem {
         nodes.push(Node::Alert { key: "settings/capability-problem", message: reason.key() });
         nodes.push(Node::Text { key: "settings/capability-file", text: file.clone() });
+        nodes.push(apply_button("settings/capability-open", Message::ConfigurationOpen, CAPABILITY_OPEN, true));
     }
     nodes.push(text_field(
         props,
@@ -1578,6 +1583,10 @@ fn command_action(props: &ViewProps, id: &str) -> Option<FeatureAction> {
         CAPABILITY_SAVE => {
             let edited = props.capability.as_ref().filter(|doc| doc.status == CapabilityDocumentStatus::Edited);
             return edited.map(|document| FeatureAction::SaveCapability(document.text.clone()));
+        }
+        CAPABILITY_OPEN => {
+            let is_wrong = props.capability.as_ref().is_some_and(|document| document.problem.is_some());
+            return is_wrong.then_some(FeatureAction::OpenCapabilityFile);
         }
         MEMORY_SAVE => {
             return props.memory.can_save().then(|| FeatureAction::SaveMemory(props.memory.text.clone()));

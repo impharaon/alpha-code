@@ -1,14 +1,13 @@
 //! What a turn changed, as the released client reviews it (`session-rail/review`): the head over the files,
 //! and the rows of a [`Node::Diff`]. Of a long one only the rows in view are made.
 
-use std::f32::consts::FRAC_PI_2;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use rune::text::advance;
 use rune::{
-    ColorSpan, Curve, El, GrowthSpec, Icon, LayoutHandler, LineCap, Pixels, Shape, TextStyle, TxHandler, col, el, row,
+    ColorSpan, El, GrowthSpec, Icon, LayoutHandler, LineCap, Pixels, Shape, TextStyle, TxHandler, col, el, row,
 };
 
 use super::code::{coloured_line, columns_of, pages};
@@ -19,7 +18,7 @@ use crate::i18n::Message;
 use crate::icons::stroked;
 use crate::render::{UiIntent, list_item_key};
 use crate::theme::Swatch;
-use crate::tokens::{motion, radius};
+use crate::tokens::radius;
 
 /// How high a line is at the usual size of text, and a line that has two sides.
 const LINE: f32 = 20.0;
@@ -254,17 +253,12 @@ impl Shown {
             .flatten()
             .collect::<Vec<_>>()
             .join(" ");
-        // A shape: an icon stands upright however it is turned, as rune is built here.
+        // Two shapes: a turned one stands upright, as rune is built here.
         let ink = palette.text_muted.color();
-        let arrow = Shape::new().stroke_svg("M9.5 18l6-6-6-6", 1.2, LineCap::Round, ink).view_box(24.0, 24.0);
-        let arrow = el()
-            .key(format!("{}:arrow", list_item_key(self.key, index)))
-            .size(12.0, 12.0)
-            .shape(arrow)
-            .a11y_hidden()
-            .animated_changes()
-            .rotate(if file.open { FRAC_PI_2 } else { 0.0 })
-            .rotate_motion(Curve::tween(motion::FAST, motion::EASE_OUT));
+        let points = if file.open { "M6 9.5l6 6 6-6" } else { "M9.5 18l6-6-6-6" };
+        let arrow = Shape::new().stroke_svg(points, 1.2, LineCap::Round, ink).view_box(24.0, 24.0);
+        let arrow =
+            el().key(format!("{}:arrow", list_item_key(self.key, index))).size(12.0, 12.0).shape(arrow).a11y_hidden();
         let folder = ColorSpan::new(0, file.folder.len() as u32, palette.text_muted.color());
         let name = draw
             .line(path.clone(), TextSize::Small, Weight::Regular, palette.text_primary)

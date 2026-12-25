@@ -25,9 +25,23 @@ export interface RuntimeManifest {
   sourceCommit: string
   node: string
   engine: string
-  /** Every file of the packaged engine but this one, by path. */
-  files: { path: string; bytes: number; sha256: string }[]
+  /** Every file of the packaged engine but this one, by path, and the links between them. */
+  files: ({ path: string; bytes: number; sha256: string } | { path: string; link: string })[]
   repaired: RepairedFile[]
+  /** What the services beside the engine are made of (`services.ts`). A manifest without it is of an engine that has none, and no candidate. */
+  components?: Component[]
+}
+
+export type License = { license: { id: string } | { name: string; url?: string } } | { expression: string }
+/** A part of the application as the bill names it. */
+export interface Component {
+  type: "application" | "library"
+  "bom-ref": string
+  name: string
+  version?: string
+  purl?: string
+  hashes?: { alg: "SHA-256"; content: string }[]
+  licenses?: License[]
 }
 
 interface Crate {
@@ -77,7 +91,8 @@ export function buildSbom(input: SbomInput): string {
   const { runtime, engineLock } = input
   // A crate that both pin is one component.
   const crates = [...cratesOf(input.cargoLock), ...(engineLock ? cratesOf(engineLock) : [])].map(crateComponent)
-  const node = runtime.files.find((file) => /^node\/(bin\/node|node\.exe)$/.test(file.path))
+  const files = runtime.files.flatMap((file) => ("link" in file ? [] : [file]))
+  const node = files.find((file) => /^node\/(bin\/node|node\.exe)$/.test(file.path))
   const components = [
     ...new Map(crates.map((crate) => [crate["bom-ref"], crate])).values(),
     { type: "application", "bom-ref": "engine:opencode", name: "opencode", version: runtime.engine },
@@ -89,7 +104,8 @@ export function buildSbom(input: SbomInput): string {
       purl: `pkg:generic/node@${runtime.node}`,
       ...(node ? { hashes: [{ alg: "SHA-256", content: node.sha256 }] } : {}),
     },
-    ...runtime.files.map((file) => ({
+    ...(runtime.components ?? []),
+    ...files.map((file) => ({
       type: "file",
       "bom-ref": `file:runtimes/engine/${file.path}`,
       name: `runtimes/engine/${file.path}`,

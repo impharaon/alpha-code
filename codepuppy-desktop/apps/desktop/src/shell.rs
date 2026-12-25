@@ -19,12 +19,13 @@ use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
-    KeyEvent, KeyPlatform, MenuItem, Mods, PasteContentHandler, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    KeyEvent, KeyPlatform, MenuItem, Mods, PasteContentHandler, PowerEvent, Runtime, Titlebar, Tx, WindowSpec, col,
+    open_window,
 };
-use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
+use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page, power_change};
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Locale,
     Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame,
@@ -56,6 +57,10 @@ pub(crate) enum SystemAsk {
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
     Focus(&'static str),
+    /// The same for a row of a list, or a part of one, which is scrolled into view.
+    FocusPart(String),
+    /// The row with this key gets the keyboard, in the middle of what is seen of its list. The path leads to it.
+    Centre { path: String, row: String },
     /// What is keyed so is scrolled into view.
     Reveal(String),
     /// The window goes full screen, or comes back.
@@ -78,6 +83,8 @@ pub(crate) enum SystemAsk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placed {
     Logs,
+    /// A copy of the database of the chats.
+    Chats,
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -502,6 +509,7 @@ impl WindowShell {
             .standard_menus()
             .on_open_url(window_link)
             .on_reopen(window_reopen)
+            .on_power(window_power)
             .on_close_request(window_close_request)
             .on_close(window_closed);
         let app = menu.into_iter().fold(app, App::menu_item);
@@ -681,13 +689,20 @@ fn about_panel() -> AboutPanel {
         .name("Code Puppy")
         .version(env!("CARGO_PKG_VERSION"))
         .build("")
-        .copyright("© 2025 opencode (MIT). Code Puppy fork build.")
+        .copyright(crate::bindings::about::COPYRIGHT)
         .credits("Built on OpenCode (MIT) — https://github.com/anomalyco/opencode")
 }
 
 fn window_about(_: &mut WindowShell, _: &mut Tx) {
     // Only a platform that has no such panel, and there is no such entry, refuses.
     about_panel().show().ok();
+}
+
+/// The computer sleeps or wakes. Every window hears of it.
+fn window_power(shell: &mut WindowShell, event: PowerEvent, _: &mut Tx) {
+    if let Some(change) = power_change(event) {
+        shell.host.power_changed(change);
+    }
 }
 
 /// The Dock icon was clicked, or the application opened again. Rune brings the window forward itself; one
@@ -855,6 +870,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
             })
             .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
+                shell.host.window_in_front(shell.window, is_focused);
                 if is_focused {
                     shell.host.window_focused();
                 } else {
@@ -924,6 +940,15 @@ impl WindowShell {
             SystemAsk::Focus(key) => {
                 let has_ring = ![feature_workspace::TERMINAL_SCREEN_KEY, gone::NEW_KEY].contains(&key);
                 tx.focus_when_shown(key, has_ring);
+            }
+            SystemAsk::FocusPart(key) => {
+                tx.scroll_into_view(key.clone());
+                tx.focus_when_shown(key, true);
+            }
+            SystemAsk::Centre { path, row } => {
+                // At once: a glide goes only as far as the piece around lines that were not made yet.
+                tx.scroll_center_in_instant(RAIL_KEY, path);
+                tx.focus_when_shown(row, true);
             }
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),

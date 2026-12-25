@@ -27,6 +27,7 @@ pub mod windows;
 
 /// Per-feature read-only projections and action forwarding.
 pub mod bindings {
+    pub mod about;
     pub mod account;
     pub mod automation;
     pub mod broken;

@@ -32,7 +32,11 @@ impl HostCore {
             TextInput::Name | TextInput::Prompt => self.shown_automation(window).map(TextOwner::Automation),
             TextInput::Sentence => None,
         };
-        self.question_at(window, key).map(TextOwner::Question).or_else(automation)
+        let dialog = || {
+            let (shown, dialog) = self.windows.get(&window)?.parts.extensions().dialog_of(key)?;
+            Some(TextOwner::Dialog(shown.clone(), dialog))
+        };
+        self.question_at(window, key).map(TextOwner::Question).or_else(automation).or_else(dialog)
     }
 }
 
@@ -341,6 +345,7 @@ impl DesktopHost {
             PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
             PageTextField::PlatformSearch => core.search_platform(window, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
+            PageTextField::LineComment => core.type_comment(window, text),
             PageTextField::Attachment => core.type_attachment(window, text),
             PageTextField::Automation(input) => core.type_automation(window, input, text),
             PageTextField::ChatSearch => core.type_chat_search(window, text),
@@ -430,9 +435,11 @@ impl DesktopHost {
         match open.owner {
             Some(TextOwner::Question(asked)) => return core.type_answer(asked, open.field, &open.shown),
             Some(TextOwner::Automation(id)) => return core.finish_automation_text(window, id, open.field, &open.shown),
-            None => {}
+            // What was typed in a dialog went with it.
+            Some(TextOwner::Dialog(..)) if core.text_owner(window, open.field) != open.owner => return,
+            Some(TextOwner::Dialog(..)) | None => {}
         }
-        let option = core.option_text(window, open.field);
+        let option = core.kept_option_text(window, open.field);
         let automation = || core.kept_automation_text(window, open.field);
         let kept = || {
             let (field, text) = core.windows.get(&window)?.kept_text(open.field)?;
@@ -570,6 +577,9 @@ impl DesktopHost {
     /// Takes a key for the text that has the focus: typed text and backspace edit the draft, settings text
     /// field, picker search or page text field. Any other key is left to [`Self::run_key`].
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
+        if focused == Some(feature_workspace::TURN_COMMENT_KEY) && self.comment_key(window, event) {
+            return true;
+        }
         let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
         if plain
             && let Some((field, current)) = self.focused_settings_field(window, focused)
@@ -588,7 +598,11 @@ impl DesktopHost {
                 return true;
             }
         }
-        if plain && let Some((field, current)) = self.focused_page_text(window, focused) {
+        // Return begins a line with ⌥ as well.
+        let is_return = event.key == Key::Enter && !(event.mods.cmd || event.mods.ctrl || event.mods.logo);
+        if (plain || is_return)
+            && let Some((field, current)) = self.focused_page_text(window, focused)
+        {
             let edited = match &event.key {
                 Key::Text(typed) => Some(typed_in(field, current, typed)),
                 Key::Enter if field.is_multiline() => Some(current + "\n"),

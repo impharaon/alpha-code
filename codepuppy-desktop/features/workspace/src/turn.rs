@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
+use codepuppy_contracts::session::{ChangeSide, CommentId};
 use codepuppy_ui::components::{Button, ChangesHead, InlineNotice, RailEmpty, RailPage, Skeleton};
 use codepuppy_ui::{DiffPress, DiffRow, Message, Node, Tone, UiIntent, nodes};
 
 use crate::FeatureAction;
+use crate::comments::{self, TurnNote};
 
 /// Key of the changed files and their lines.
 pub const TURN_KEY: &str = "workspace/turn-rows";
@@ -51,6 +53,8 @@ pub struct TurnChangesView {
     pub rows: Arc<[DiffRow]>,
     /// What each of `rows` is a row of.
     pub places: Arc<[TurnPlace]>,
+    /// What the rows say is written under the lines.
+    pub notes: Vec<TurnNote>,
 }
 
 /// The file a row belongs to, and the run of lines or the changed block it is part of.
@@ -82,6 +86,18 @@ pub enum TurnAction {
         path: Arc<str>,
         onwards: bool,
     },
+    /// Write about the line with this number.
+    Comment {
+        path: Arc<str>,
+        side: ChangeSide,
+        line: u32,
+    },
+    EditComment(CommentId),
+    RemoveComment(CommentId),
+    /// What is being written is a comment now.
+    SaveComment,
+    /// Give up what is being written.
+    CancelComment,
 }
 
 /// Whether the page has the height of the rail: it says that there is nothing.
@@ -113,7 +129,8 @@ pub(crate) fn view(turn: &TurnState) -> Vec<Node> {
         .sides(TURN_LAYOUT_KEY, shown.split, shown.can_split)
         .all(TURN_ALL_COMMAND, shown.all_open);
     let rows = Arc::clone(&shown.rows);
-    nodes![head, Node::Diff { key: TURN_KEY, label_message: Message::WorkspaceTurnLabel.key(), rows }]
+    let notes = Some(comments::nodes_of(&shown.notes));
+    nodes![head, Node::Diff { key: TURN_KEY, label_message: Message::WorkspaceTurnLabel.key(), rows, notes }]
 }
 
 /// What a press on [`view`] asks for.
@@ -143,10 +160,11 @@ pub(crate) fn intent_action(turn: &TurnState, intent: UiIntent) -> Option<Featur
                 }
                 (DiffRow::Blocks { .. }, DiffPress::PreviousBlock) => TurnAction::GoOn { path, onwards: false },
                 (DiffRow::Blocks { .. }, DiffPress::NextBlock) => TurnAction::GoOn { path, onwards: true },
+                (row, DiffPress::Comment(side)) => comments::comment_on(row, path, side)?,
                 _ => return None,
             }
         }
-        _ => return None,
+        _ => comments::intent_action(&shown.notes, intent)?,
     };
     Some(FeatureAction::Review(action))
 }

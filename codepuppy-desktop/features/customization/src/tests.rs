@@ -288,6 +288,7 @@ fn every_state_validates_and_resolves_in_both_locales() {
         RuntimeStatus::Enabled,
         RuntimeStatus::Disabled,
         RuntimeStatus::PendingReload,
+        RuntimeStatus::NotLoaded,
         RuntimeStatus::NeedsAuth,
         RuntimeStatus::NeedsConsent,
         RuntimeStatus::NeedsProjectTrust,
@@ -449,6 +450,7 @@ fn a_card_says_what_its_package_waits_for_and_how_to_go_on() {
     for (status, word) in [
         (RuntimeStatus::Disabled, "已关闭"),
         (RuntimeStatus::PendingReload, "正在生效"),
+        (RuntimeStatus::NotLoaded, "上次未能生效"),
         (RuntimeStatus::NeedsAuth, "需要登录"),
         (RuntimeStatus::NeedsConsent, "需要确认"),
         (RuntimeStatus::NeedsProjectTrust, "需要确认"),

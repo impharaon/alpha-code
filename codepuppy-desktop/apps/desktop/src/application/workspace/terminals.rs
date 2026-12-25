@@ -22,6 +22,8 @@ const TERMINAL_SIZE: PtySize = PtySize { columns: 80, rows: 24 };
 const ROOM_WITHIN: Duration = Duration::from_secs(1);
 /// How long one round goes on taking what a program still writes. Then the page shows it.
 const ROUND: Duration = Duration::from_millis(10);
+/// How often a program is told its size again that did not take it, without having written anything.
+const SIZE_REFUSALS: u8 = 3;
 /// Lines a selection goes on by while the pointer is held beyond the screen.
 const LINES_BEYOND: isize = 3;
 /// Lines of one turn of the wheel a program is told of at most.
@@ -48,6 +50,8 @@ pub(super) struct Terminal {
     size: PtySize,
     /// Its program has not been told that yet.
     is_size_untold: bool,
+    /// How often it did not take it since, although its terminal was set up.
+    size_refusals: u8,
     /// Typed before the program ran.
     early: Vec<u8>,
     /// Still to be done with its screen, in this order.
@@ -281,7 +285,7 @@ impl Own<'_, WorkspaceScope> {
     ) {
         if let Some(terminal) = self.terminals.get_mut(&lease) {
             terminal.is_drawn = false;
-            // It is told in the round for what it writes next. At once again nothing would have changed.
+            // It is told once its terminal is set up, or else in the round for what it writes next.
             terminal.is_size_untold |= is_size_untold;
         }
         effects.look_again(WorkspaceEffect::TerminalDrawn(lease));
@@ -354,6 +358,7 @@ impl HostCore {
             start: Some(Start { window, workspace: chat.workspace, lease: lease.clone(), spec, since: Instant::now() }),
             size: TERMINAL_SIZE,
             is_size_untold: false,
+            size_refusals: 0,
             early: Vec::new(),
             waiting: Vec::new(),
             is_drawn: false,
@@ -557,7 +562,7 @@ impl HostCore {
             if let Some(terminal) = self.workspace.terminals.get_mut(&lease).filter(|terminal| terminal.size != room)
                 && terminal.program == Program::Running
             {
-                (terminal.size, terminal.is_size_untold) = (room, true);
+                (terminal.size, terminal.is_size_untold, terminal.size_refusals) = (room, true, 0);
                 terminal.waiting.push(ScreenAct::Size(room));
             }
         }
@@ -591,13 +596,20 @@ impl HostCore {
             Vec::new()
         });
         let Some(terminal) = self.workspace.terminals.get_mut(&lease) else { return };
-        if output.is_empty() && terminal.waiting.is_empty() {
+        // A program that writes nothing hears of its size as well.
+        let takes_size = pty.takes_size(terminal.session);
+        let hears_size = terminal.is_size_untold && takes_size && terminal.size_refusals < SIZE_REFUSALS;
+        if output.is_empty() && terminal.waiting.is_empty() && !hears_size {
             return;
         }
         terminal.is_drawn = true;
         let acts = std::mem::take(&mut terminal.waiting);
         let (session, size) = (terminal.session, terminal.size);
         let size = std::mem::take(&mut terminal.is_size_untold).then_some(size);
+        if size.is_some() && takes_size {
+            // Whoever takes it is asked no more.
+            terminal.size_refusals = terminal.size_refusals.saturating_add(1);
+        }
         let round = Round { service: Arc::clone(&self.workspace.service), pty, lease, session, size, acts, output };
         let draw = move || -> Settle<WorkspaceScope> {
             let done = round.run();

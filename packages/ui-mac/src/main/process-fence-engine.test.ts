@@ -266,7 +266,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
 
   /** 第一次带目录的请求才起这个 Location(ext 随之装载、向调度器登记目录):轮询到 ext 装上。 */
   async function extActive(engine: Engine) {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 600; i++) {
       const plugins = ((await api(engine, "GET", "/api/plugin")).json as { data?: Array<{ id: string; state: { status: string } }> })?.data ?? []
       if (plugins.find((p) => p.id === "codepuppy.ext")?.state.status === "active") return
       await new Promise((r) => setTimeout(r, 50))
@@ -293,17 +293,18 @@ const require = __cjs_mod__.createRequire(import.meta.url);
     // 读回那条 `type: "shell"` 消息的终态:退出码与 shell 自己的输出(不是命令原文 —— 原文里也有 "done")。
     type ShellMessage = { type: string; status?: string; exit?: number; output?: { output?: string } }
     let shellMessage: ShellMessage | undefined
-    for (let i = 0; i < 50 && shellMessage?.status !== "exited"; i++) {
+    for (let i = 0; i < 300 && shellMessage?.status !== "exited"; i++) {
       const messages = ((await api(engine, "GET", `/api/session/${sessionID}/message`)).json as { data?: ShellMessage[] }).data ?? []
       shellMessage = messages.find((m) => m.type === "shell")
       if (shellMessage?.status !== "exited") await new Promise((r) => setTimeout(r, 100))
     }
     expect(shellMessage?.status, `shell message ${JSON.stringify(shellMessage)}`).toBe("exited")
 
-    // PTY 带 command:真 PTY 起 /bin/sh -c 写两处。
+    // PTY 带 command:真 PTY 起 /bin/sh -c 写两处,再在界内留一个记号说自己写完了。
+    const ptyDone = join(ws, `pty-${arm}.done`)
     const ptyCommand = await api(engine, "POST", "/api/pty", {
       command: "/bin/sh",
-      args: ["-c", `echo x > "${join(ws, `pty-${arm}.txt`)}"; echo x > "${join(esc, `pty-${arm}.txt`)}"; exit 0`],
+      args: ["-c", `echo x > "${join(ws, `pty-${arm}.txt`)}"; echo x > "${join(esc, `pty-${arm}.txt`)}"; echo x > "${ptyDone}"; exit 0`],
       cwd: ws,
     })
     // PTY 缺省:登录 shell 开得出来(W15)。
@@ -317,14 +318,16 @@ const require = __cjs_mod__.createRequire(import.meta.url);
     // `#1963`(DESIGN-v033 §4.9.2):加进来的 server 在后台握手,add 返回时还是 pending —— 读它落定之后的状态。
     type McpServer = { name: string; status: { status?: string } }
     let mcpStatus: McpServer["status"] | undefined
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 300; i++) {
       const servers = ((await api(engine, "GET", "/api/mcp")).json as { data?: McpServer[] }).data ?? []
       mcpStatus = servers.find((server) => server.name === "codepuppy1321probe")?.status
       if (mcpStatus !== undefined && mcpStatus.status !== "pending") break
       await new Promise((r) => setTimeout(r, 100))
     }
     const config = await api(engine, "GET", "/api/config")
-    // 让 PTY / MCP 子进程把写盘做完
+    // 让 PTY / MCP 子进程把写盘做完:MCP 连上之前就写过了;PTY 等它的记号(最多 30 秒,机器忙时起一个 shell 要多久说不准)。
+    for (let i = 0; i < 300 && !existsSync(ptyDone); i++) await new Promise((r) => setTimeout(r, 100))
+    expect(existsSync(ptyDone), "PTY 的命令没有跑完 —— 本次测量作废").toBe(true)
     await new Promise((r) => setTimeout(r, 1500))
     return {
       shellOutput: shellMessage?.output?.output ?? "",

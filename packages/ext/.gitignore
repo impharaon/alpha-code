@@ -1,1 +1,12 @@
 dist/
+
+# 应用随带的服务的构建产物(scripts/bundled-runtimes.manifest.ts);下载缓存在 ~/Library/Caches/codepuppy/,不在仓里。
+/native/*/build/
+/native/*/build.staging/
+/dist-video/
+/dist-cua-mcp/
+/out/
+# ui-mac 的 server.test.ts §4.8 用例里短暂出现的桩 rg。
+/resources/ripgrep/
+__pycache__/
+*.pyc

@@ -602,6 +602,12 @@ messages! {
     WorkspaceDiffLabel = "workspace.diff.label" { zh: "改动", en: "Changes" }
     WorkspaceTerminalTab = "workspace.terminal.tab" { zh: "终端", en: "Terminal" }
     WorkspacePreviewLabel = "workspace.preview.label" { zh: "预览", en: "Preview" }
+    WorkspaceBlockDiagram = "workspace.preview.block.diagram" { zh: "流程图", en: "Diagram" }
+    WorkspaceBlockChart = "workspace.preview.block.chart" { zh: "图表", en: "Chart" }
+    WorkspaceBlockTable = "workspace.preview.block.table" { zh: "数据表", en: "Table" }
+    WorkspaceBlockCallout = "workspace.preview.block.callout" { zh: "提示", en: "Note" }
+    WorkspaceBlockFormula = "workspace.preview.block.formula" { zh: "公式", en: "Formula" }
+    WorkspaceBlockOther = "workspace.preview.block.other" { zh: "回答内容", en: "From the answer" }
     WorkspacePreviewEmpty = "workspace.preview.empty" { zh: "选择文件后在此预览", en: "Choose a file to preview it here" }
     WorkspaceIntegrityMismatch = "workspace.preview.integrity-mismatch" {
         zh: "文件内容与记录不一致，没有显示预览",
@@ -738,6 +744,18 @@ messages! {
         zh: "助手在回合中修改文件后，改动会显示在这里。",
         en: "When the assistant edits files in a turn, the changes show up here."
     }
+    WorkspaceTurnComment = "workspace.turn.comment" { zh: "添加评论", en: "Add comment" }
+    WorkspaceTurnCommentLabel = "workspace.turn.comment.label" { zh: "评论第 {line} 行", en: "Comment on line {line}" }
+    WorkspaceTurnCommentPlaceholder = "workspace.turn.comment.placeholder" {
+        zh: "写下你对这一行的意见",
+        en: "What should change on this line?"
+    }
+    WorkspaceTurnCommentConfirm = "workspace.turn.comment.confirm" { zh: "评论", en: "Comment" }
+    WorkspaceTurnCommentSave = "workspace.turn.comment.save" { zh: "保存", en: "Save" }
+    WorkspaceTurnCommentCancel = "workspace.turn.comment.cancel" { zh: "取消", en: "Cancel" }
+    WorkspaceTurnCommentEmpty = "workspace.turn.comment.empty" { zh: "先写点内容", en: "Write something first" }
+    WorkspaceTurnCommentEdit = "workspace.turn.comment.edit" { zh: "编辑评论", en: "Edit comment" }
+    WorkspaceTurnCommentRemove = "workspace.turn.comment.remove" { zh: "删除评论", en: "Delete comment" }
     WorkspaceTurnFailed = "workspace.turn.failed" { zh: "没有读到本回合的改动", en: "The changes of this turn couldn’t be read" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
     WorkspaceTerminalNone = "workspace.terminal.none" { zh: "还没有终端", en: "No terminals yet" }
@@ -830,6 +848,10 @@ messages! {
     }
     WorkspaceGitMissing = "workspace.git.missing" { zh: "没有找到 Git，请先安装", en: "Git wasn’t found. Install it first." }
     WorkspaceGitRefused = "workspace.git.refused" { zh: "Git 没有执行这次操作，文件没有改动", en: "Git didn’t do this. Nothing was changed." }
+    WorkspaceGitChanged = "workspace.git.changed" {
+        zh: "这个文件刚才又变了，没有动它，列表已经更新",
+        en: "This file changed again, so it was left as it is. The list is up to date."
+    }
     WorkspaceGitTimedOut = "workspace.git.timed-out" {
         zh: "Git 没有及时完成，请先核对改动列表",
         en: "Git didn’t finish in time. Check the list of changes first."
@@ -1069,6 +1091,10 @@ messages! {
     CustomizationViewNamed = "customization.view.named" { zh: "查看 {}", en: "Show {}" }
     CustomizationInstalling = "customization.installing" { zh: "正在安装", en: "Installing" }
     CustomizationUpdateTo = "customization.update-to" { zh: "更新到 {}", en: "Update to {}" }
+    CustomizationNotLoaded = "customization.not-loaded" {
+        zh: "引擎没能重新载入，还在用原来的内容。发下一条消息时会换一个新的引擎。",
+        en: "The engine could not reload and still uses what was there before. Your next message starts a new one."
+    }
     CustomizationTurnOn = "customization.turn-on" { zh: "开启", en: "Turn on" }
     CustomizationManage = "customization.manage" { zh: "管理", en: "Manage" }
     CustomizationRemove = "customization.remove" { zh: "移除", en: "Remove" }
@@ -1254,6 +1280,7 @@ messages! {
     CustomizationFromFolder = "customization.from-folder" { zh: "本地文件夹", en: "A folder on this computer" }
     CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
     CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
+    CustomizationWordNotLoaded = "customization.word.not-loaded" { zh: "上次未能生效", en: "Didn't take effect last time" }
     CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
     CustomizationWordConfirm = "customization.word.confirm" { zh: "需要确认", en: "Needs your approval" }
     CustomizationWordCrashed = "customization.word.crashed" { zh: "启动异常", en: "Failed to start" }
@@ -1784,6 +1811,7 @@ messages! {
         en: "“{}” couldn’t be read. Try again."
     }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
+    ConversationCommentOutdated = "conversation.comment.outdated" { zh: "旧版本", en: "Older version" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
     ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }
@@ -1981,6 +2009,13 @@ messages! {
     CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
     CommandCheckForUpdates = "command.updates.check" { zh: "检查更新…", en: "Check for Updates…" }
     CommandExportLogs = "command.logs.export" { zh: "导出日志...", en: "Export Logs..." }
+    CommandRelaunch = "command.relaunch" { zh: "重启", en: "Restart" }
+    CommandChatsBackUp = "command.chats.backup" { zh: "立即备份会话数据库", en: "Back Up Chats Now" }
+    CommandChatsExport = "command.chats.export" { zh: "导出会话数据库…", en: "Export Chats…" }
+    CommandBackupsOpen = "command.chats.backups" { zh: "打开备份文件夹", en: "Open Backups Folder" }
+    CommandDataClear = "command.data.clear" { zh: "清除数据…", en: "Clear Data…" }
+    CommandUninstallHelp = "command.help.uninstall" { zh: "卸载与数据残留说明", en: "Uninstalling and What Stays" }
+    CommandLicences = "command.help.licences" { zh: "开源声明(NOTICE)", en: "Open Source Notices" }
     CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
     CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
     CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
@@ -1990,6 +2025,7 @@ messages! {
     MenuFile = "menu.file" { zh: "文件", en: "File" }
     MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
     MenuView = "menu.view" { zh: "视图", en: "View" }
+    MenuData = "menu.data" { zh: "数据", en: "Data" }
     MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
     MenuHelp = "menu.help" { zh: "帮助", en: "Help" }
     MenuAbout = "menu.app.about" { zh: "关于 Code Puppy", en: "About Code Puppy" }
@@ -2019,6 +2055,40 @@ messages! {
     UpdateReady = "update.ready" { zh: "更新 {} 已就绪", en: "Update {} is ready" }
     UpdateInstall = "update.install" { zh: "重启安装", en: "Restart to install" }
     UpdateLatest = "update.latest" { zh: "已是最新版本", en: "You're on the latest version" }
+    AboutLicences = "app.about.licences" {
+        zh: "完整许可与归属见「帮助 → 开源声明(NOTICE)」。",
+        en: "The full licences are in Help → Open Source Notices."
+    }
+    LicencesMissing = "app.licences-missing" {
+        zh: "这个版本没有附带开源声明",
+        en: "This build doesn't carry its open source notices"
+    }
+    RelaunchFailed = "app.relaunch-failed" {
+        zh: "没有重启成功，请退出后再打开",
+        en: "Couldn't restart. Quit the app and open it again"
+    }
+    AlertAnswered = "alert.answered" { zh: "助手已完成回答", en: "The assistant finished answering" }
+    AlertFailed = "alert.failed" { zh: "对话出错了", en: "A chat ran into an error" }
+    AlertWaits = "alert.waits" { zh: "有操作等待你批准", en: "Something waits for your approval" }
+    AlertToUseTool = "alert.to-use-tool" { zh: "使用工具", en: "Use a tool" }
+    AlertToInstall = "alert.to-install" { zh: "安装", en: "Install" }
+    AlertToRun = "alert.to-run" { zh: "运行命令", en: "Run a command" }
+    AlertToWrite = "alert.to-write" { zh: "改文件", en: "Edit files" }
+    AlertToRead = "alert.to-read" { zh: "读文件", en: "Read files" }
+    AlertToConnect = "alert.to-connect" { zh: "打开网页", en: "Open a web page" }
+    AlertToControl = "alert.to-control" { zh: "操作电脑", en: "Use the computer" }
+    AlertJobDone = "alert.job-done" { zh: "云任务已完成", en: "A cloud job is done" }
+    AlertJobFailed = "alert.job-failed" { zh: "云任务失败", en: "A cloud job failed" }
+    ChatsBackedUp = "chats.backed-up" { zh: "备份完成", en: "Backup finished" }
+    ChatsNothingToCopy = "chats.nothing-to-copy" { zh: "当前没有可操作的会话数据库", en: "There are no chats to copy yet" }
+    ChatsNotBackedUp = "chats.not-backed-up" {
+        zh: "备份没有完成：副本没有通过检查，没有保留",
+        en: "The backup didn't finish: the copy didn't pass its check and wasn't kept"
+    }
+    ChatsNotExported = "chats.not-exported" {
+        zh: "导出没有完成：副本没有通过检查，没有保留",
+        en: "The export didn't finish: the copy didn't pass its check and wasn't kept"
+    }
     LogsNotExported = "logs.not-exported" {
         zh: "导出没有完成，可以再试一次",
         en: "The export didn't finish. You can try again"
@@ -2100,6 +2170,7 @@ messages! {
     CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
     CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
+    AnswerOpenBlock = "answer.block.open" { zh: "在预览中打开", en: "Open in the preview" }
     CodeUnnamed = "code.unnamed" { zh: "代码", en: "Code" }
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }

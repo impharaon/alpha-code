@@ -17,6 +17,7 @@ function built(buildId: BuildId) {
     schemaVersion: 2, version: "0.4.0", buildId, sdkMode: BUILDS[buildId], sourceCommit: "0".repeat(40), node: NODE_VERSION, engine: ENGINE_VERSION,
     files: files.map((path) => ({ path, bytes: 1, sha256: "0".repeat(64) })),
     repaired: [{ path: WATCHER_MODULE, from: "@parcel/watcher@2.5.1", patch: "1".repeat(64), sha256: "0".repeat(64) }],
+    components: [{ type: "application", "bom-ref": "service:uv", name: "uv", version: "0.13.10" }],
   }
   const running: RunningEngine = {
     program: "node/bin/node", node: NODE_VERSION, electron: null, entry: "sidecar.js",
@@ -53,6 +54,7 @@ test("a manifest names its build, and one that does not is refused", () => {
     ["an older one", { ...ts.manifest, schemaVersion: 1 }, "version 1"],
     ["no build", { ...ts.manifest, buildId: undefined }, "names the build undefined"],
     ["another build", { ...ts.manifest, buildId: "legacy267" }, "names the build legacy267"],
+    ["no word of the services", { ...ts.manifest, components: [] }, "does not say what the services"],
     ["no mode", { ...ts.manifest, sdkMode: undefined }, "asks models through undefined"],
     ["the other mode", { ...ts.manifest, sdkMode: "rust" }, "asks models through rust"],
     ["the other mode of the other build", { ...rust.manifest, sdkMode: "ts" }, "asks models through ts"],

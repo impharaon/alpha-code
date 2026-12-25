@@ -33,6 +33,19 @@ const rail = (tab: string, then?: (view: Page) => Promise<unknown>) => async (vi
   await then?.(view)
   await view.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
 }
+/** 审查里打开 summary.ts,给一行写好评论,再给另一行打开输入框。 */
+const comment = rail("审查", async (view) => {
+  await view.getByRole("tabpanel").getByRole("button", { name: "summary.ts" }).first().click()
+  const write = async (line: string, note: string) => {
+    const at = view.locator(".a-rvw-dl", { hasText: line }).first()
+    await at.hover()
+    await at.getByRole("button", { name: "添加评论" }).click()
+    await view.locator(".a-rvw-cmtedit textarea").fill(note)
+  }
+  await write("summary(names = FILES)", "为什么要留一个默认值？")
+  await view.locator(".a-rvw-cmtedit").getByRole("button", { name: "评论", exact: true }).click()
+  await write("const said", "换个名字，叫 things")
+})
 /** 工作区文件列表里的一行。 */
 const row = (name: string) => (view: Page) => view.getByRole("treeitem", { name }).first().click()
 /** 设置里的一节。 */
@@ -186,6 +199,8 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   zoomed: { go: openChat, sees: ["输入法可以组字", "DeepSeek V4 Flash"] },
   files: { go: rail("文件"), sees: ["notes.txt", "本次产出"] },
   changes: { go: rail("审查", (view) => view.getByRole("tabpanel").getByRole("button", { name: "summary.ts" }).first().click()), sees: ["linesOf"] },
+  comments: { go: comment, sees: ["summary.ts:14 ·"] },
+  block: { go: async (view) => (await openChat(view), await button("在预览中打开")(view), await view.getByRole("tab", { name: "数据表" }).waitFor()), sees: ["右栏照正式版改"] },
   terminal: { go: rail("终端", (view) => view.getByRole("button", { name: "新建终端" }).first().click()), sees: ["运行中"] },
   preview: { go: rail("文件", row("周报.md")), sees: ["写验收记录"] },
   code: { go: rail("文件", async (view) => (await row("src")(view), await row("summary.ts")(view))), sees: ["readFileSync"] },

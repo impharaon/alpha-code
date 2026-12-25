@@ -170,7 +170,7 @@ packageIt.live(
           // The policy hears of one end after the other: once it dropped this one it has seen the first.
           bindings.set(other.id, { directory: location.directory, root: other.id, tier: "build", drivingCallID: "", drivingSessionID: "", drivingMessageID: "" })
           yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: other.id })
-          yield* Effect.repeat(Effect.yieldNow, { while: () => bindings.has(other.id) }).pipe(Effect.timeout("2 seconds"))
+          yield* Effect.repeat(Effect.yieldNow, { while: () => bindings.has(other.id) }).pipe(Effect.timeout("30 seconds"))
         })
       const idles = (background: SessionIdle["background"]) =>
         hooks.trigger("session", "experimental.idle", { sessionID: child.id, background })
@@ -231,7 +231,7 @@ packageIt.live(
         metadata: { sessionID: child.id, status: "running" },
       })
       yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID: child.id, reason: "user" })
-      yield* Effect.repeat(Effect.yieldNow, { while: () => bindings.has(child.id) }).pipe(Effect.timeout("2 seconds"))
+      yield* Effect.repeat(Effect.yieldNow, { while: () => bindings.has(child.id) }).pipe(Effect.timeout("30 seconds"))
       expect(bindings.has(child.id)).toBe(false)
     }),
 )

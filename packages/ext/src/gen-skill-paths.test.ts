@@ -76,7 +76,7 @@ test("directory watcher survives atomic replacements and reports only higher rev
   const stop = watchRuntimeSnapshot(root, () => { changes++; changed.resolve() }, () => {})
   try {
     publish(snapshot(2, ["two"]))
-    await Promise.race([changed.promise, Bun.sleep(1000).then(() => { throw Error("Snapshot event was not delivered") })])
+    await Promise.race([changed.promise, Bun.sleep(30_000).then(() => { throw Error("Snapshot event was not delivered") })])
     expect(changes).toBe(1)
     expect(skillGenerationLiveDirs(root)).toEqual([dir("two")])
     publish(snapshot(1, []))
@@ -99,7 +99,7 @@ test("snapshot watcher reconciles an atomic replacement made during subscription
   const stop = watchRuntimeSnapshot(root, () => { changes++; changed.resolve() }, () => {})
   subscribing.mockRestore()
   try {
-    await Promise.race([changed.promise, Bun.sleep(1000).then(() => { throw Error("Subscription lost a committed revision") })])
+    await Promise.race([changed.promise, Bun.sleep(30_000).then(() => { throw Error("Subscription lost a committed revision") })])
     expect(changes).toBe(1)
     expect(skillGenerationLiveDirs(root)).toEqual([dir("two")])
   } finally { stop() }

@@ -4,15 +4,16 @@
 //! unless it is named here. Credentials travel in the start message instead.
 
 use std::ffi::OsString;
+use std::path::Path;
 
 use codepuppy_platform::package_managers::Variables;
 use codepuppy_platform::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES, proxy_variables};
-use codepuppy_platform::{HostTarget, ProcessSpec, host_target};
+use codepuppy_platform::{HostTarget, ProcessSpec, host_target, user_variable};
 
 use super::{ManagedEngineSpec, ManagedNodeRuntime};
 
-/// What the engine, git, the package managers and the user's shell need of this process's own
-/// environment. The names are those of `packages/ext/host/main/sidecar-env.ts`.
+/// What the engine, git, the package managers and the user's shell need of the variables of the user.
+/// The names are those of `packages/ext/host/main/sidecar-env.ts`.
 const PASSED: &[&str] = &[
     "PATH",
     "USER",
@@ -54,7 +55,7 @@ pub struct OutsideVariables {
 
 /// The environments outside the fence of the engine of `spec`.
 pub fn outside_variables(spec: &ManagedEngineSpec) -> OutsideVariables {
-    outside(spec, |name| std::env::var_os(name))
+    outside(spec, user_variable)
 }
 
 fn outside(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString>) -> OutsideVariables {
@@ -71,16 +72,19 @@ fn outside(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString>)
     OutsideVariables { of_the_engine, of_the_user }
 }
 
-/// What passes of this process's own environment, which `ambient` reads.
+/// What passes of the variables of the user, which `ambient` reads.
 fn passed(ambient: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
     let system = if host_target() == HostTarget::Windows { PASSED_ON_WINDOWS } else { &[] };
     PASSED.iter().chain(system).filter_map(|name| ambient(name).map(|value| (*name, value))).collect()
 }
 
-/// The environment of the engine process; `ambient` reads this process's own.
+/// The environment of the engine process; `ambient` reads the variables of the user.
 fn variables(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
     let windows = host_target() == HostTarget::Windows;
-    let mut all = passed(&ambient);
+    let mut all = passed(|name| {
+        let value = ambient(name);
+        if name == "PATH" { with_search_tool(value, &spec.entry) } else { value }
+    });
     all.push(("HOME", spec.home.clone().into()));
     if windows {
         all.push(("USERPROFILE", spec.home.clone().into()));
@@ -113,8 +117,29 @@ fn variables(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString
     all
 }
 
+/// Where the installation has the search tool the engine works with, beside its entry.
+const SEARCH_TOOL: &str = "ripgrep";
+
+/// `path` with the search tool of the installation at `entry` behind everything the user has, if it carries one.
+fn with_search_tool(path: Option<OsString>, entry: &Path) -> Option<OsString> {
+    let tool = Some(entry.with_file_name(SEARCH_TOOL)).filter(|folder| folder.is_dir());
+    let Some(tool) = tool else { return path };
+    let own = path.unwrap_or_default();
+    let folders = std::env::split_paths(&own).filter(|folder| !folder.as_os_str().is_empty()).chain([tool]);
+    std::env::join_paths(folders).ok().or(Some(own))
+}
+
 /// The process that runs `bridge` with the engine's entry.
 pub(super) fn process(spec: &ManagedEngineSpec, bridge: &str) -> ProcessSpec {
+    process_of(spec, bridge, user_variable)
+}
+
+/// The same for a user whose variables `ambient` reads.
+pub(super) fn process_of(
+    spec: &ManagedEngineSpec,
+    bridge: &str,
+    ambient: impl Fn(&str) -> Option<OsString>,
+) -> ProcessSpec {
     let (ManagedNodeRuntime::Node(program) | ManagedNodeRuntime::ElectronAsNode(program)) = &spec.runtime;
     let command = ProcessSpec::new(program, &spec.working_directory)
         .arg("--eval")
@@ -122,9 +147,9 @@ pub(super) fn process(spec: &ManagedEngineSpec, bridge: &str) -> ProcessSpec {
         .arg(format!("// {}\n{bridge}", spec.root_mark))
         .arg("--")
         .arg(spec.entry.as_os_str());
-    variables(spec, |name| std::env::var_os(name))
-        .into_iter()
-        .fold(command, |command, (name, value)| command.env(name, value))
+    // The options of the user are for their own programs: the bridge has them for what the engine starts.
+    let of_the_bridge = |name| if name == "NODE_OPTIONS" { "CODEPUPPY_NODE_OPTIONS" } else { name };
+    variables(spec, ambient).into_iter().fold(command, |command, (name, value)| command.env(of_the_bridge(name), value))
 }
 
 #[cfg(test)]
@@ -174,6 +199,19 @@ mod tests {
         assert_eq!(read(&all, "NO_PROXY").as_deref(), Some("intranet.example,127.0.0.1,localhost,::1"));
         assert_eq!(read(&all, "no_proxy").as_deref(), Some("127.0.0.1,localhost,::1"));
         assert_eq!(read(&all, "ELECTRON_RUN_AS_NODE"), None);
+    }
+
+    #[test]
+    fn the_search_tool_of_the_installation_comes_behind_whatever_the_user_has() {
+        let engine = std::env::temp_dir().join(format!("cp-search-tool-{}", std::process::id()));
+        std::fs::create_dir_all(engine.join("ripgrep")).unwrap();
+        let entry = engine.join("sidecar.js");
+        let tool = engine.join("ripgrep").to_str().unwrap().to_owned();
+        let path = |own: Option<&str>, entry: &Path| with_search_tool(own.map(OsString::from), entry);
+        assert_eq!(path(Some("/usr/bin:/bin"), &entry), Some(format!("/usr/bin:/bin:{tool}").into()));
+        assert_eq!(path(None, &entry), Some(tool.into()));
+        std::fs::remove_dir_all(&engine).unwrap();
+        assert_eq!(path(Some("/usr/bin"), &entry), Some("/usr/bin".into()), "an installation without one");
     }
 
     #[test]

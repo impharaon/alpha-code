@@ -2,13 +2,14 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_desktop::WindowShell;
-use codepuppy_ui::components::{CodeView, Markdown, Tree, menu_item_key, popup_key, tree_row_key};
+use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_ui::components::{CodeView, Tree, menu_item_key, popup_key, tree_row_key};
 use codepuppy_ui::host::{Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message};
 use feature_workspace::{FILE_MENU_KEY, FILES_KEY, FOLDER_MENU_KEY, MARKDOWN_KEY, WAY_KEY, WorkspaceTab};
 
-use crate::entrypoints::{drawn, node, until};
-use crate::support::{a11y_node, element, key, label_of, press, refresh};
+use crate::entrypoints::{drawn, id_of, node, until};
+use crate::support::{a11y_node, element, host_of, key, label_of, press, refresh};
 
 /// Shows the page under `tab`.
 pub fn turn_to(rt: &mut Runtime<WindowShell>, tab: WorkspaceTab) {
@@ -47,8 +48,9 @@ pub fn reads(rt: &Runtime<WindowShell>) -> Option<String> {
     if let Some(page) = node(rt, "workspace/preview-text") {
         return Some(<&CodeView>::try_from(&page).unwrap().code.to_string());
     }
-    let page = node(rt, MARKDOWN_KEY)?;
-    Some(<&Markdown>::try_from(&page).unwrap().text.clone())
+    node(rt, MARKDOWN_KEY)?;
+    let PreviewStatus::Ready(shown) = host_of(rt).preview_pane(id_of(rt))?.status else { return None };
+    if let PreviewBody::Text { text, .. } = shown.body { Some(text.to_string()) } else { None }
 }
 
 /// Goes back to the folder that is open.

@@ -12,15 +12,17 @@ use std::time::Duration;
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, IdError, WindowId,
 };
-use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_engine::sidecar_wire::EngineRuntime;
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::system::scheduled_wake::{WAKE_LINK, step_out_of_job, wake_launch};
+use codepuppy_platform::system::sound_player::SoundPlayer;
 use codepuppy_platform::{
     ArrivedLaunch, DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, LaunchReceipt, RootOwnership,
     RootPreparationError, RunningInstance, claim_instance, claim_root, directory_identity, host_target,
     installed_program, native_data_dir, own_executable, prepare_channel_root,
 };
+use codepuppy_storage::resolve_data_layout;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
@@ -167,7 +169,7 @@ pub struct LaunchOptions {
 }
 
 /// Whether `argument` is a `codepuppy://` link (the scheme compares case-insensitively).
-fn is_deep_link(argument: &str) -> bool {
+pub(crate) fn is_deep_link(argument: &str) -> bool {
     argument.get(..DEEP_LINK_SCHEME.len()).is_some_and(|scheme| scheme.eq_ignore_ascii_case(DEEP_LINK_SCHEME))
 }
 
@@ -389,6 +391,10 @@ pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> R
         }
         if let Some(notices) = Notices::installed(&layout) {
             host.notify_by(notices);
+        }
+        let folder = resolve_data_layout(&layout).ok().map(|files| files.path(LayoutKey::Cache).join("sounds"));
+        if let Some(player) = folder.and_then(SoundPlayer::of_this_system) {
+            host.connect_sounds(Arc::new(player));
         }
         host.start_at_login_by(Arc::new(codepuppy_ui::system::SystemLoginItem));
     }

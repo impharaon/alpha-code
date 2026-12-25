@@ -103,17 +103,15 @@ fn a_closed_dialog_is_no_failure_and_a_refused_one_says_so() {
 }
 
 #[test]
-fn a_locked_screen_and_another_user_both_mean_that_the_user_left() {
+fn the_application_hears_of_the_sleep_and_of_nothing_else() {
     for (event, change) in [
-        (PowerEvent::WillSleep, PowerChange::WillSleep),
-        (PowerEvent::DidWake { user: true }, PowerChange::Woke { for_user: true }),
-        (PowerEvent::DidWake { user: false }, PowerChange::Woke { for_user: false }),
-        (PowerEvent::ScreenLocked, PowerChange::UserLeft),
-        (PowerEvent::SessionInactive, PowerChange::UserLeft),
-        (PowerEvent::ScreenUnlocked, PowerChange::UserIsBack),
-        (PowerEvent::SessionActive, PowerChange::UserIsBack),
+        (PowerEvent::WillSleep, Some(PowerChange::WillSleep)),
+        (PowerEvent::DidWake { user: true }, Some(PowerChange::Woke { for_user: true })),
+        (PowerEvent::DidWake { user: false }, Some(PowerChange::Woke { for_user: false })),
+        (PowerEvent::ScreenLocked, None),
+        (PowerEvent::ScreenUnlocked, None),
     ] {
-        assert_eq!(power_change(event), Some(change), "{event:?}");
+        assert_eq!(power_change(event), change, "{event:?}");
     }
 }
 

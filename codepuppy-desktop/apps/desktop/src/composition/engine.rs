@@ -10,6 +10,7 @@
 //! [`CommandEngineActivator`] is enough, through [`EngineLauncher`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -40,6 +41,7 @@ use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, Restarts, UnattendedDelivery,
 };
+use codepuppy_extensions::process::AppPlaces;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
@@ -48,11 +50,14 @@ use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
     PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
 };
-use codepuppy_workspace::{ToolWrite, TurnPatch};
+use codepuppy_settings::runtimes::RuntimesPort;
+use codepuppy_workspace::{ToolWrite, TurnPatches};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
+use super::local::FENCE_REVISION;
+use super::projects::UserProjects;
 use crate::application::SidecarAnswers;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
@@ -117,7 +122,7 @@ pub trait EngineLivePort: Send + Sync {
         self.connection().ok_or(EngineReadError::Refused)?.list_chats()
     }
     /// What the last turn of `session` changed. Waits for the engine, so never on the UI thread.
-    fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+    fn turn_changes(&self, session: &SessionId) -> Result<TurnPatches, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.turn_changes(session)
     }
     /// What the tools of `session` and its subagents wrote. Waits for the engine, so never on the UI thread.
@@ -169,6 +174,12 @@ pub trait EngineLivePort: Send + Sync {
     /// [`Self::open_directories`] for one directory.
     fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
         self.open_directories(std::slice::from_ref(directory), limit)
+    }
+    /// Sees to it that the engine writes in `project`, which the user opened, before it works there. It costs
+    /// nothing where the engine does already. Whatever becomes of it, the work goes on: it asks about a folder it
+    /// may not write in. Never on the UI thread.
+    fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
+        self.open_directory(project, limit);
     }
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
@@ -270,11 +281,22 @@ pub trait EngineActivatorPort: Send + Sync {
         true
     }
     /// The packages changed in a way an engine that runs takes only by loading its configuration again, which
-    /// says `builtin` of its own abilities too. Each is asked to, and does as soon as nothing runs in it.
-    /// Returns the number of the change, which [`SidecarAnswers::packages_loaded`] hears once every one of them
-    /// did; `None` when none runs, as one that starts later reads what there is by then.
-    fn load_packages(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    /// says `builtin` of its own abilities too. Each is asked to, and does as soon as nothing runs in it. The code
+    /// of a package an engine takes only as it starts: where that `is_new`, the ones that run have earlier code
+    /// from here on ([`Self::has_earlier_code`]). Returns the number of the change, which
+    /// [`SidecarAnswers::packages_loaded`] hears once every engine has it; `None` when none runs, as one that
+    /// starts later reads what there is by then.
+    fn load_packages(&self, _builtin: serde_json::Map<String, serde_json::Value>, _is_new: bool) -> Option<u64> {
         None
+    }
+    /// Whether the engine was started with other code of the packages than counts now, or could not load what
+    /// else changed about them.
+    fn has_earlier_code(&self, _instance: EngineInstanceId) -> bool {
+        false
+    }
+    /// Whether the same engine said that nothing runs in it since, so that another can take its place.
+    fn waits_for_another(&self, _instance: EngineInstanceId) -> bool {
+        false
     }
     /// A folder the user had opened for good is no longer. No fence in force can give one up, so an engine
     /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
@@ -283,6 +305,25 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Whether the engine still has a folder of that kind open.
     fn has_a_folder_taken_back(&self, _instance: EngineInstanceId) -> bool {
         false
+    }
+    /// The variable `name` as the engine has it. A connector it runs is given no other of this process's own
+    /// (`publishPluginEnvironment` of `packages/ui-mac/src/main/plugin-package-data.ts`).
+    fn variable(&self, _instance: EngineInstanceId, _name: &str) -> Option<String> {
+        None
+    }
+    /// The folder of the packages the installation of the engine comes with.
+    fn preinstalled_packages(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The large parts the installation of the engine fetches. An activator that runs no installation of its own
+    /// has none.
+    fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        None
+    }
+    /// What the installation of the engine has for `connector`. An activator that runs no installation of its
+    /// own has nothing.
+    fn app_places(&self, _instance: EngineInstanceId, _connector: &str) -> AppPlaces {
+        AppPlaces::default()
     }
 }
 
@@ -724,6 +765,8 @@ pub struct LazyEngine {
     at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
     /// Has the engine that runs know what is switched on for a folder ([`Self::prepare_folders_with`]).
     folders: OnceLock<Box<PrepareFolder>>,
+    /// The projects of the user ([`Self::open_projects`]).
+    projects: OnceLock<UserProjects>,
 }
 
 type PrepareFolder = dyn Fn(&CanonicalDirectory) + Send + Sync;
@@ -854,6 +897,7 @@ impl LazyEngine {
             brought_back: Mutex::default(),
             at_rest: None,
             folders: OnceLock::new(),
+            projects: OnceLock::new(),
         }
     }
 
@@ -889,8 +933,32 @@ impl LazyEngine {
         self.folders.set(Box::new(prepare)).ok();
     }
 
+    /// Whoever works in one of `projects` writes there: every engine has it open before a turn begins in it.
+    pub(crate) fn open_projects(&self, projects: UserProjects) {
+        // The composition hands them over once.
+        self.projects.set(projects).ok();
+    }
+
+    /// A window went to `folder`: the engine that runs has it open from now on, if it is a project of the user.
+    /// One that starts later finds it on record. Never on the UI thread.
+    pub fn folder_entered(&self, folder: &CanonicalDirectory) {
+        if let Some(running) = self.running_generation() {
+            self.on_live_of(running, "permissions.project", |live| self.open_project(live, folder));
+        }
+    }
+
+    fn open_project(&self, live: &dyn EngineLivePort, folder: &CanonicalDirectory) {
+        if self.projects.get().is_some_and(|projects| projects.holds(folder)) {
+            live.open_project(folder, FENCE_REVISION);
+        }
+    }
+
     /// Work is about to begin in `folder`, or in the engine's own.
     pub(crate) fn prepare(&self, engine: &EngineRuntimePorts, folder: Option<&CanonicalDirectory>) {
+        // First: what is started for the folder next keeps the fence it starts in.
+        if let Some(folder) = folder {
+            self.open_project(engine.live.as_ref(), folder);
+        }
         let own = || engine.live.connection()?.default_directory();
         if let (Some(prepare), Some(folder)) = (self.folders.get(), folder.or_else(own)) {
             prepare(folder);
@@ -1039,8 +1107,22 @@ impl LazyEngine {
 
     /// Has every engine that runs take up what changed about the packages
     /// ([`EngineActivatorPort::load_packages`]).
-    pub fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
-        self.activator.load_packages(builtin)
+    pub fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>, is_new: bool) -> Option<u64> {
+        self.activator.load_packages(builtin, is_new)
+    }
+
+    /// Ends every engine that has nothing to do and earlier code of the packages. Returns whether it ended one, in
+    /// whose place another is to start.
+    pub(crate) fn end_with_earlier_code(&self) -> bool {
+        let running: Vec<_> = {
+            let instances = self.generations.instances();
+            let known = instances.values().map(|instance| (instance.key.clone(), instance.generation, instance.engine));
+            known.collect()
+        };
+        let waits = |engine: Option<EngineInstanceId>| engine.is_some_and(|it| self.activator.waits_for_another(it));
+        let waiting = running.into_iter().filter(|(.., engine)| waits(*engine));
+        // Whether anything holds it is decided as it is stopped.
+        waiting.filter(|(key, generation, _)| self.registry.expire_idle(key, *generation).is_ok()).count() > 0
     }
 
     /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on;
@@ -1074,13 +1156,40 @@ impl LazyEngine {
         engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine))
     }
 
-    /// Stops the engine of `key` if it would call models the way the account did before, or write where the
-    /// user no longer lets it, so that the request at hand gets one that does not. An engine that still has
-    /// work keeps running, whoever asks: `true` then.
+    /// The variable `name` as the engine of `generation` has it.
+    pub(crate) fn variable_of(&self, generation: EngineGeneration, name: &str) -> Option<String> {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.and_then(|engine| self.activator.variable(engine, name))
+    }
+
+    /// The folder of the packages the installation comes with.
+    pub(crate) fn preinstalled_packages(&self) -> Option<PathBuf> {
+        self.activator.preinstalled_packages()
+    }
+
+    /// The large parts the installation fetches.
+    pub(crate) fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        self.activator.runtimes()
+    }
+
+    /// What the installation the engine of `generation` runs from has for `connector`.
+    pub(crate) fn app_places_in(&self, generation: EngineGeneration, connector: &str) -> AppPlaces {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.map(|engine| self.activator.app_places(engine, connector)).unwrap_or_default()
+    }
+
+    /// Stops the engine of `key` if it would call models the way the account did before, write where the user no
+    /// longer lets it or run earlier code of a package, so that the request at hand gets one that does not. An
+    /// engine that still has work keeps running, whoever asks: `true` then. For its code alone it takes the request
+    /// all the same, as the released client has it.
     fn outdated_at_work(&self, key: &ResourceKey) -> bool {
         let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
+        let is_up_to_date = self.activator.refresh_models(instance);
+        if is_up_to_date && !self.activator.has_earlier_code(instance) {
+            return false;
+        }
         // Whether anything holds it is decided as it is stopped, so no work gets in between.
-        if self.activator.refresh_models(instance) || self.registry.expire_idle(key, generation).is_ok() {
+        if self.registry.expire_idle(key, generation).is_ok() || is_up_to_date {
             return false;
         }
         let runs = |slot: SlotView| slot.generation == generation && slot.state() == RuntimeState::Ready;
@@ -1525,7 +1634,7 @@ impl LazyEngine {
         &self,
         session: &SessionId,
         generation: EngineGeneration,
-    ) -> Option<Result<Vec<TurnPatch>, EngineReadError>> {
+    ) -> Option<Result<TurnPatches, EngineReadError>> {
         self.on_live_of(generation, "conversation.changes", |live| live.turn_changes(session))
     }
 

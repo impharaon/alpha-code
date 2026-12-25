@@ -1,7 +1,7 @@
 //! What the page asks the user: to agree to an install, to a skill of a connector, and the dialogs the user opens.
 
 use codepuppy_ui::components::{
-    Banner, Button, ConsentDialog, ConsentItem, Dialog, SettingGroup, SettingRow, TextField,
+    Banner, Button, ConsentDialog, ConsentItem, Dialog, InlineNotice, SettingGroup, SettingRow, TextField,
 };
 use codepuppy_ui::{IconName, Tone};
 
@@ -76,6 +76,11 @@ pub(crate) fn project_trust() -> Node {
     let allow = Button::new("customization/project-trust-allow", Message::CustomizationProjectTrustAllow).sm();
     let trust = Banner::new("customization/project-trust", Tone::Info, Message::CustomizationProjectTrust);
     trust.actions(nodes![allow.press(GRANT_PROJECT_TRUST)]).into()
+}
+
+/// What was changed last does not count yet, and when it will.
+pub(crate) fn not_loaded() -> Node {
+    InlineNotice::new("customization/not-loaded", Tone::Warning, Message::CustomizationNotLoaded).into()
 }
 
 /// The skills of connectors that wait for the user.

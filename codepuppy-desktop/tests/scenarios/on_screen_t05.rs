@@ -261,13 +261,13 @@ impl Slice {
         if !(left..left + width).contains(&x) || !(top..top + height).contains(&y) {
             self.wrong.push(format!("{}-02-composing: {CANDIDATES}", self.prefix));
         }
-        // Not compared here: letters that are being composed are marked by the input method, and a page drawn
-        // without a window has none.
+        // Not drawn without a window here: that has the keyboard nowhere, so the letters would count as left, and
+        // letters that are left stay in the field.
         self.look("02-composing", Light);
-        assert_ne!(empty.differs_from(&self.drawn_without_it()), BTreeMap::new(), "a change of the page shows");
         self.window.writes(ASKED);
         self.window.until("the draft", |drawn| says(drawn, ASKED));
         assert_eq!(self.draft(), ASKED);
+        assert_ne!(empty.differs_from(&self.drawn_without_it()), BTreeMap::new(), "a change of the page shows");
 
         // Nobody is signed in: nothing is sent, the window says why, and the text stays.
         self.window.click("conversation/send");

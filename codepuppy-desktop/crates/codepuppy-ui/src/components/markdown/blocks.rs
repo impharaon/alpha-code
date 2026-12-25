@@ -159,7 +159,7 @@ impl<'a> Page<'a> {
             Block::Code { language, code } if self.measures.has_code_head => {
                 code_in_file(self.draw, key, code, language)
             }
-            Block::Code { language, code } => code_block(self.draw, key, code, language),
+            Block::Code { language, code } => code_block(self.draw, key, code, language, None),
             Block::Table { head, rows, sides } => self.table(key, head, rows, sides),
             Block::Rule => el().w_full().h(1.0).fill(palette.border_faint.color()).role("separator"),
         }

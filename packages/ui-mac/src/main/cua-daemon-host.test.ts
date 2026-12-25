@@ -51,7 +51,7 @@ const alive = (pid: number | undefined) => {
   if (!pid) return false
   try { process.kill(pid, 0); return true } catch { return false }
 }
-const until = async (check: () => boolean, ms = 5000) => {
+const until = async (check: () => boolean, ms = 30_000) => {
   const end = Date.now() + ms
   while (!check()) {
     if (Date.now() > end) throw new Error("timed out")

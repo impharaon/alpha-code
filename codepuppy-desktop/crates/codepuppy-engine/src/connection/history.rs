@@ -14,7 +14,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
 use codepuppy_session::{ChatListing, HistorySnapshot, LastAgent, LastModel, ListedChat, ListedProject};
-use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch};
+use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch, TurnPatches};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -129,6 +129,18 @@ pub(crate) fn read_messages(
 ) -> Result<(Vec<Value>, Option<String>), EngineReadError> {
     let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]).query("limit", limit);
     message_page(connection, request, cursor)
+}
+
+/// The same with the messages of the type `kind` alone.
+pub(super) fn read_messages_of(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    kind: &str,
+    limit: &str,
+    cursor: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>), EngineReadError> {
+    let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]);
+    message_page(connection, request.query("type", kind).query("limit", limit), cursor)
 }
 
 /// The page of `request` for messages, newest first, that begins at `cursor`.
@@ -414,14 +426,14 @@ fn turn_opened(connection: &EngineConnectionHandle, session: &SessionId) -> Resu
     Err(EngineReadError::Malformed)
 }
 
-/// The files the last turn of `session` changed, each with the diff of the whole file. The engine compared
+/// The message that opened the last turn of `session` and the files it changed, each with the diff of the whole file. The engine compared
 /// the folder before and after it. A file without a path is none, and one it does not say what became of
 /// was modified.
 pub(super) fn turn_changes(
     connection: &EngineConnectionHandle,
     session: &SessionId,
-) -> Result<Vec<TurnPatch>, EngineReadError> {
-    let Some(opened) = turn_opened(connection, session)? else { return Ok(Vec::new()) };
+) -> Result<TurnPatches, EngineReadError> {
+    let Some(opened) = turn_opened(connection, session)? else { return Ok(TurnPatches::default()) };
     let request = EngineRequest::get(&["api", "session", session.as_str(), "diff"]).query("from", &opened);
     let changed = read_list(connection, &request)?;
     let count = |file: &Value, name| {
@@ -441,7 +453,8 @@ pub(super) fn turn_changes(
             patch: text(file, "patch").unwrap_or_default().to_owned(),
         })
     };
-    Ok(changed.iter().filter_map(patch).collect())
+    let files = changed.iter().filter_map(patch).collect();
+    Ok(TurnPatches { opened: Some(MessageId::new(opened).map_err(|_| EngineReadError::Malformed)?), files })
 }
 
 /// What the tools of `session` wrote, and those of the subagents it sent out, and of theirs. One session

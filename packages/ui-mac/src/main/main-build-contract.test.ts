@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { mergeConfig } from "vite"
 import { createMainBuildContext, createMainBuildContract, mainBuildForBun, mainBuildForVite, readMainBuildContext } from "../../scripts/main-build-contract"
-import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../shared/connector-launchers-manifest"
+import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../../../ext/host/shared/connector-launchers-manifest"
 
 const packageDir = resolve(import.meta.dir, "../..")
 // Actual package metadata and scanner sources are the fixtures; no invented dependency format.
@@ -41,7 +41,7 @@ test("Vite and Bun share main definitions, externals, source aliases and virtual
 
 // #1891: the bundled Node launcher runs node entries from app.asar.unpacked, where neither chunks nor node_modules exist.
 test("a node entry builds into one file that the bundled Node launcher runs with nothing beside it", async () => {
-  const node = join(packageDir, CONNECTOR_LAUNCHER_BUILD_DIR, "mac-arm64", "node/bin/node")
+  const node = join(packageDir, "../ext", CONNECTOR_LAUNCHER_BUILD_DIR, "mac-arm64", "node/bin/node")
   expect(existsSync(node), "run bin/setup (scripts/native-prepare.sh prebuilds the connector launchers)").toBe(true)
   const root = mkdtempSync(join(tmpdir(), "main-build-node-entry-"))
   try {

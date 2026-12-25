@@ -174,8 +174,7 @@ impl DesktopHost {
     pub(crate) fn chat_copied(&self, window: WindowId, is_copied: bool) {
         let mut core = self.core.borrow_mut();
         if is_copied {
-            let now = core.kernel.clock.monotonic();
-            core.change_frame(window, |part| part.toast = Some((Message::ShellCopied, now))).ok();
+            core.say_done(window, Message::ShellCopied);
         } else {
             core.windows.tell(window, HostError::OperationRefused(Message::ShellCopyFailed));
         }
@@ -436,6 +435,12 @@ impl HostCore {
         change(self.own::<ShellScope>().window(window).ok_or(HostError::UnknownWindow)?);
         self.windows.redraw(window);
         Ok(())
+    }
+
+    /// `window` says for a moment that `what` went well.
+    pub(super) fn say_done(&mut self, window: WindowId, what: Message) {
+        let now = self.kernel.clock.monotonic();
+        self.change_frame(window, |part| part.toast = Some((what, now))).ok();
     }
 
     /// What `window` says of something that went well leaves by itself.

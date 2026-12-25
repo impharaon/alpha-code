@@ -118,6 +118,18 @@ name = "own_updates"
 path = "../../tests/scenarios/own_updates.rs"
 
 [[test]]
+name = "kept_chats"
+path = "../../tests/scenarios/kept_chats.rs"
+
+[[test]]
+name = "own_notices"
+path = "../../tests/scenarios/own_notices.rs"
+
+[[test]]
+name = "own_program"
+path = "../../tests/scenarios/own_program.rs"
+
+[[test]]
 name = "diagnosis"
 path = "../../tests/scenarios/diagnosis.rs"
 
@@ -257,3 +269,7 @@ path = "../../tests/scenarios/candidate_core_journey.rs"
 [[test]]
 name = "candidate_runtime_benchmarks"
 path = "../../tests/scenarios/candidate_runtime_benchmarks.rs"
+
+[[test]]
+name = "packaged_services"
+path = "../../tests/scenarios/packaged_services.rs"

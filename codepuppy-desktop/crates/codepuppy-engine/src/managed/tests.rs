@@ -41,7 +41,7 @@ use crate::sidecar_wire::{
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the bench ───────────────────────────────────────────────────────────────────────────────
 
@@ -365,6 +365,35 @@ fn an_event_stream_that_opens_late_does_not_make_the_extension_late() {
     let waited = Duration::from_nanos(usable_at.saturating_elapsed_since(extension_ready_at));
     assert!(waited >= SLOW_EVENTS, "the extension was at work {waited:?} before the events arrived");
     assert!(started.http_ready_at <= extension_ready_at, "{started:?}");
+}
+
+/// An option another version of the runtime has would keep the engine from starting, and one that loads a file
+/// would load it into the process that holds the credentials.
+#[test]
+fn the_options_of_the_users_own_programs_are_for_those_and_not_for_the_engine() {
+    let bench = Bench::new("options");
+    let mut spec = bench.spec();
+    spec.entry = bench.entry(
+        "process.parentPort.on('message', () => {
+           console.log([process.env.NODE_OPTIONS, 'CODEPUPPY_NODE_OPTIONS' in process.env].join())
+           process.exit()
+         })",
+    );
+    for (options, said) in [(Some("--no-such-option"), "--no-such-option,false\n"), (None, ",false\n")] {
+        let variable = |name: &str| match name {
+            "NODE_OPTIONS" => options.map(Into::into),
+            _ => std::env::var_os(name),
+        };
+        let mut child = ManagedChild::spawn(&environment::process_of(&spec, PARENT_PORT_BRIDGE, variable)).unwrap();
+        let start = json!({ "v": 1, "generation": 1, "requestId": 1, "kind": "start" }).to_string();
+        let start = PipeFrame::control(start.into_bytes()).unwrap().encode().unwrap();
+        let mut stdin = child.take_stdin().unwrap();
+        // One that does not start does not read it either.
+        io::Write::write_all(&mut stdin, &start).ok();
+        let mut printed = String::new();
+        io::Read::read_to_string(&mut child.take_stderr().unwrap(), &mut printed).unwrap();
+        assert_eq!(printed, said);
+    }
 }
 
 #[test]

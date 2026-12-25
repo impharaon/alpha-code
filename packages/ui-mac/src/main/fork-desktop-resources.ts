@@ -1,7 +1,6 @@
 import { existsSync, realpathSync } from "node:fs"
-import { dirname } from "node:path"
 import { resolveDesktopResources, type DesktopResourceSource, type DesktopResources } from "../shared/desktop-resources"
-import { resourcesRoot } from "./runtime-resources"
+import { packageDirectory, resourcesRoot } from "./runtime-resources"
 
 // One fork's desktop resources (moved out of server.ts for #1891 so the signed G0 harness forks with the same
 // resolution and launcher verification as spawnLocalServer, without loading the server module graph).
@@ -17,7 +16,7 @@ export function testBuildOutputsFlag(env: NodeJS.ProcessEnv = process.env): bool
 /** #1882 R-04:省略 options.resources 时的默认来源(只由显式状态决定,不探测目录)。 */
 export function defaultDesktopResourceSource(input: { packaged: boolean; env?: NodeJS.ProcessEnv }): DesktopResourceSource {
   if (input.packaged) return { kind: "packaged", resourcesRoot: resourcesRoot() }
-  const packageDir = dirname(resourcesRoot())
+  const packageDir = packageDirectory()
   return testBuildOutputsFlag(input.env) === false ? { kind: "source-only", packageDir } : { kind: "development-build", packageDir }
 }
 

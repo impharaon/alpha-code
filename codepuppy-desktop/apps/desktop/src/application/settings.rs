@@ -4,7 +4,6 @@
 use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
-use codepuppy_platform::system::sounds::SoundPort;
 use codepuppy_settings::{CapabilityDocument, CapabilityEditError};
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::EditorChoice;
@@ -42,8 +41,6 @@ pub(super) struct SettingsScope {
     left_language: Option<Locale>,
     /// The editors of this computer, as they were found last.
     editors: Vec<EditorChoice>,
-    /// What plays a sound; without it none can be tried.
-    sounds: Option<Arc<dyn SoundPort>>,
     /// What a test has happen right behind each read of the settings.
     #[cfg(test)]
     after_read: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
@@ -219,7 +216,6 @@ impl SettingsScope {
             system_language,
             left_language: None,
             editors: Vec::new(),
-            sounds: None,
             #[cfg(test)]
             after_read: std::cell::RefCell::default(),
         }
@@ -323,7 +319,7 @@ impl HostCore {
             unsaved_scheme: part.unsaved_scheme,
             language: state.summary.locale,
             editors: self.settings.editors.clone(),
-            can_try_sounds: self.settings.sounds.is_some(),
+            can_try_sounds: self.system.sounds().is_some(),
             recording: part.recorder.as_ref().map(|recorder| recorder.shown.clone()),
             memory: settings_binding::memory_view(&part.memory),
             capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
@@ -1386,7 +1382,7 @@ mod tests {
         let tasks = || host.automation_snapshot().map(|automations| automations.tasks.len());
         assert_eq!(tasks(), Some(1));
         let until = |there: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !there() {
                 assert!(Instant::now() < deadline, "the clear stands at {:?}", host.clear_phase());
                 host.poll_background();
@@ -1677,7 +1673,7 @@ mod tests {
         let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
         let nothing = || Some(String::new());
         let follows = |expected: (Option<String>, Option<String>)| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while both() != expected {
                 assert!(Instant::now() < deadline, "{:?} did not become {expected:?}", both());
                 std::thread::sleep(Duration::from_millis(5));

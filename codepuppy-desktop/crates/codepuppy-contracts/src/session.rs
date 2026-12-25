@@ -8,8 +8,10 @@ use crate::entities::{CanonicalDirectory, MessageId, SessionId};
 use crate::models::{EngineModelRef, ReasoningVariantId};
 use crate::primitives::{AmbiguousCause, MutationFailure};
 
+mod comments;
 mod elicitation;
 
+pub use comments::{ChangeSide, CommentId, CommentedLine};
 pub use elicitation::{
     ElicitationAnswer, ElicitationCondition, ElicitationField, ElicitationFieldKind, ElicitationNumber,
     ElicitationOperator, ElicitationOption, ElicitationOwner, ElicitationPrompt, ElicitationResolution,

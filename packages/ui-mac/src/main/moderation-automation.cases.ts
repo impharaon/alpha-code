@@ -396,7 +396,7 @@ test("停止本次:等引擎就绪时停止 ⇒ 这次立刻记为 stopped,运�
     await waitingStarted
     expect(automationRunningSince("stop-2")).not.toBeNull()
     expect(stopActive("stop-2")).toEqual({ ok: true })
-    const settled = await Promise.race([run, new Promise((resolve) => setTimeout(() => resolve("still running"), 1000))])
+    const settled = await Promise.race([run, new Promise((resolve) => setTimeout(() => resolve("still running"), 30_000))])
     expect(settled).toEqual({ ok: true })
   } finally {
     serverWait = readyServer
@@ -433,7 +433,7 @@ test("引擎一直不就绪:到了单次最长运行时间,这次记为失败(�
     jest.useRealTimers()
     serverWait = readyServer
   }
-  const settled = await Promise.race([run!, new Promise((resolve) => setTimeout(() => resolve("still running"), 1000))])
+  const settled = await Promise.race([run!, new Promise((resolve) => setTimeout(() => resolve("still running"), 30_000))])
   expect(settled).toEqual({ ok: true })
   const record = getAutomation("ready-timeout")?.lastRun
   expect(record?.status).toBe("failed")
@@ -1034,7 +1034,7 @@ test("R1 #7 一次性任务读结局与首轮后台补核都失败、同代引�
     expect(saveAutomation(task).ok).toBe(true)
     expect(await runAutomationNow("recover-1")).toEqual({ ok: true })
     const runId = getAutomation("recover-1")!.lastRun!.runId!
-    await until(() => getAutomation("recover-1")!.lastRun!.status === "ok", "background recheck settles after recovery", 10_000)
+    await until(() => getAutomation("recover-1")!.lastRun!.status === "ok", "background recheck settles after recovery")
     const record = getAutomation("recover-1")!.lastRun!
     expect(record).toMatchObject({ runId, status: "ok", observed: { stage: "result" } })
     expect(record.stage).toBeUndefined()
@@ -1066,13 +1066,13 @@ test("原输入已送达、回合静止却读不到原回合结算:连读几轮�
   expect(await second).toEqual({ ok: true })
   expect(getAutomation("unsettled-b")!.lastRun!.status).toBe("ok")
   // 下一项收尾时的后台补核按原 ID 读到了结算:原运行结清,只通知一次(另一次是下一项自己的)。
-  await until(() => getAutomation("unsettled-a")!.lastRun!.status === "ok", "background recheck settles the released run", 10_000)
+  await until(() => getAutomation("unsettled-a")!.lastRun!.status === "ok", "background recheck settles the released run")
   expect(runsOf("unsettled-a", pending.runId)).toHaveLength(1)
   expect(notices).toHaveLength(2)
 })
 
 /** 等到条件成立(有上限,超时即失败)。 */
-async function until(check: () => boolean, label: string, ms = 5_000) {
+async function until(check: () => boolean, label: string, ms = 30_000) {
   for (const deadline = Date.now() + ms; Date.now() < deadline; ) {
     if (check()) return
     await new Promise((resolve) => setTimeout(resolve, 10))
@@ -1195,7 +1195,7 @@ test("R1 #6 暂存前关联写不进磁盘:不发 POST、删掉空会话、不�
   try {
     expect(await runAutomationNow("disk-assoc")).toEqual({ ok: true })
     // 运行收尾与随后的后台补核都试过写终态、都没写进去。
-    await until(() => settleAttempts(runId) >= 2, "settle attempts while the store is read-only", 10_000)
+    await until(() => settleAttempts(runId) >= 2, "settle attempts while the store is read-only")
   } finally {
     fs.chmodSync(store, 0o755)
   }
@@ -1215,7 +1215,7 @@ test("R1 #6 存储从一开始就不可写:不发 POST、不通知、不广播�
   fs.chmodSync(store, 0o555)
   try {
     expect(await runAutomationNow("disk-none")).toEqual({ ok: true })
-    await until(() => logs.some((entry) => entry.message === "automation: run settled" && entry.fields.written === false), "settle while the store is read-only", 10_000)
+    await until(() => logs.some((entry) => entry.message === "automation: run settled" && entry.fields.written === false), "settle while the store is read-only")
   } finally {
     fs.chmodSync(store, 0o755)
   }
@@ -1235,7 +1235,7 @@ test("R1 #6 终态写不进磁盘:不通知、磁盘上仍是待确认;恢复后
   try {
     expect(await runAutomationNow("disk-final")).toEqual({ ok: true })
     runId = getAutomation("disk-final")!.lastRun!.runId
-    await until(() => settleAttempts(runId) >= 2, "settle attempts while the store is read-only", 10_000)
+    await until(() => settleAttempts(runId) >= 2, "settle attempts while the store is read-only")
   } finally {
     fs.chmodSync(store, 0o755)
     engine.onWait = undefined

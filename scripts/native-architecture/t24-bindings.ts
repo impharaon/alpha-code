@@ -127,7 +127,7 @@ export const SURFACES: Record<string, Binding> = {
         'install_offered(&mut rt, "Audio and video", &video);',
       ],
     },
-    seen: ["customization/"],
+    seen: ["SidebarTarget::Channel(CustomizationChannel::"],
     says: { gap: "定制中心" },
   },
   "overlay.automations": {
@@ -234,7 +234,7 @@ export const SURFACES: Record<string, Binding> = {
         '"what was there is kept"',
       ],
     },
-    seen: ["FirstWindow", "opencode-backup", "state/backups", "settings/repair"],
+    seen: ["Trouble::", "opencode-backup", "state/backups", "settings/repair"],
     says: { gap: "扩展账本" },
   },
   "inline.surface-recovery": {
@@ -501,7 +501,7 @@ export const IPC: Record<string, Binding> = {
         '"git has it staged"',
       ],
     },
-    seen: ["porcelain", "workspace/turn-state"],
+    seen: ["porcelain", "workspace/turn-state", "TURN_COMMENT_KEY"],
     says: { gap: "Git 改动" },
     published: /\/review-turn-diffs\.ts$/,
   },
@@ -597,7 +597,7 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::Active));",
       ],
     },
-    seen: ["customization/", "PackagesDb", "authorize(vec![command])", "lease.nodes"],
+    seen: ["customization/", "PackagesDb", "ask(&engine, command)", "lease.nodes"],
     absent: ["residuals_check", "list_generations"],
     says: { gap: "代次回滚", justification: "ext-factory-skill-ids" },
     published:
@@ -611,7 +611,7 @@ export const IPC: Record<string, Binding> = {
       says: [
         "show_packages(&mut run.rt);",
         'run.wait("the catalog", |rt| !offered(rt).is_empty());',
-        'installed(machine) == ["package:dev-kit"]',
+        "installed(machine) == with_the_kit",
       ],
     },
     seen: ["customization/request", "CatalogSource"],
@@ -627,7 +627,7 @@ export const IPC: Record<string, Binding> = {
       says: [
         "import_from(&mut run.rt, config.to_str().unwrap());",
         'press(&mut run.rt, "customization/consent:allow");',
-        'run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());',
+        'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
       ],
     },
     seen: ["import_file", "IMPORT_KEY"],
@@ -731,18 +731,31 @@ export const IPC: Record<string, Binding> = {
     published: /^storage-usage$|\/data-clear(-boot)?\.ts$/,
   },
   "ipc.feedback": {
-    action: "submit_feedback",
+    action: "export_logs",
     unserved: 1,
-    seen: ["FEEDBACK_URL", "codepuppy.cn/feedback", "account/menu-help", "logs_export"],
+    proof: {
+      says: [
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "unpacked(&place, &opened);",
+        "listening, apiKey=[REDACTED], for [REDACTED]",
+      ],
+    },
+    seen: ["codepuppy.cn/feedback", "account/menu-help"],
     absent: ["submit_feedback"],
     says: { gap: "反馈入口" },
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
   },
   "ipc.cli": {
-    action: "install_cli",
+    action: "CommandLineTool",
     unserved: 1,
-    seen: ["parse", "parse_arguments"],
-    absent: ["install_cli", "cli_installer"],
+    proof: {
+      says: [
+        "assert_eq!(installs(&mut desktop), ready);",
+        "CommandLineEntry::Found(Ok(CommandLineState::Taken(file.clone())))",
+        "CommandLineEntry::NotInstalled(SystemFailure::NotPermitted)",
+      ],
+    },
+    seen: ["install_command_line", "look_at_command_line", "tool"],
     says: { gap: "命令行工具" },
     published: /^install-cli$|\/cli-installer\.ts$/,
   },
@@ -923,15 +936,17 @@ export const COMMANDS: Record<string, Binding> = {
     seen: ["ExportLogs", "LogFiles", "logs_export"],
   },
   "app.relaunch": {
-    action: "LazyEngine",
+    action: "Relaunch",
     proof: {
       says: [
-        'Command::new("/bin/kill").args(["-9", &process.pid().to_string()])',
-        "assert!(second.ports().generation > first.ports().generation,",
+        "desktop.runs(Command::Relaunch);",
+        "assert_eq!((again.arranged.load(Ordering::SeqCst), desktop.says()), (1, None));",
+        "assert!(desktop.quits(),",
       ],
     },
-    seen: ["shutdown"],
-    says: { gap: "重启应用" },
+    seen: ["RelaunchFailed", "arrange", "opens"],
+    says: { gap: "真的重启" },
+    native: /^app\.relaunch$/,
   },
   "view.reload": {
     action: "WindowShell",
@@ -947,15 +962,16 @@ export const COMMANDS: Record<string, Binding> = {
     published: /^https:/,
   },
   "data.backup": {
-    action: "restore_from_backup",
+    action: "BackUpChats",
     proof: {
       says: [
-        "ledger.backup(at).unwrap()",
-        "whole.integrity_check().unwrap();",
-        "assert_eq!(ledger.restore_from_backup(spoiled), Err(PackagesDbError::Integrity));",
+        "assert_eq!(*desktop.folders.opened.lock().unwrap(), std::slice::from_ref(&folder));",
+        "let [copy] = desktop.backups().try_into().unwrap();",
+        'assert_eq!(chats_in(&copy), "第一条对话\\n"',
       ],
     },
-    says: { gap: "导出会话数据库" },
+    seen: ["ExportChats", "ChatsNotBackedUp"],
+    native: /^chats\.(backup|export|backups\.open)$/,
     published: /^label:.*(会话数据库|备份文件夹)/,
   },
   "data.clear": {
@@ -969,13 +985,21 @@ export const COMMANDS: Record<string, Binding> = {
     },
     seen: ["ClearData", "begin_clear", "settings/clear-data"],
     says: { gap: "清完应用不退出" },
+    native: /^data\.clear$/,
     published: /^label:清除数据/,
   },
   "help.static": {
-    action: "menu_label",
-    proof: { says: ['assert_eq!(named(Label::Menu("History")), None,'] },
-    absent: ["NOTICE"],
+    action: "Licences",
+    proof: {
+      says: [
+        "desktop.runs(Command::Licences);",
+        "(vec![notice.clone()], None)",
+        "assert_eq!(desktop.says(), refused(Message::LicencesMissing));",
+      ],
+    },
+    seen: ["UninstallHelp", "ABOUT_DIALOG", "menu_label"],
     says: { gap: "开源声明" },
+    native: /^(help\.(uninstall|licences)|app\.about)$/,
     published: /^label:(卸载|关于|开源声明)/,
   },
   "native.pages": {
@@ -1058,9 +1082,15 @@ export const CALLBACKS: Record<string, Binding> = {
     published: /^app:(requestSingleInstanceLock|second-instance|activate)$/,
   },
   "cli-installer": {
-    action: "install_cli",
-    seen: ["parse_arguments"],
-    absent: ["install_cli", "cli_installer"],
+    action: "CommandLineTool",
+    proof: {
+      says: [
+        "assert_eq!(installs(&mut desktop), ready);",
+        "CommandLineEntry::Found(Ok(CommandLineState::Taken(file.clone())))",
+        "CommandLineEntry::NotInstalled(SystemFailure::NotPermitted)",
+      ],
+    },
+    seen: ["install_command_line", "look_at_command_line", "tool"],
     says: { gap: "命令行工具安装器" },
     published: /(?!)/,
   },
@@ -1081,9 +1111,9 @@ export const CALLBACKS: Record<string, Binding> = {
   "sleep-wake": {
     action: "WakeDetector",
     proof: { says: ["world.clock.sleep_millis(HOUR / 2);", 'drive(&host, "the end", has_ended);'] },
-    seen: ["CatchUpPolicy", "catch_up", "notify_system_wake"],
+    seen: ["CatchUpPolicy", "catch_up", "notify_system_wake", "PowerChange::", "PowerEvent::"],
     absent: ["schtasks"],
-    says: { gap: "睡眠通知" },
+    says: { gap: "睡过去的时间" },
     published: /^power:/,
   },
   "shutdown-drain": {
@@ -1118,10 +1148,17 @@ export const CALLBACKS: Record<string, Binding> = {
     published: /^app:render-process-gone$/,
   },
   notifications: {
-    action: "SetSound",
-    proof: { says: ['let option = format!("settings/sound-agent#{index}");', '.sounds.agent, "yup-02");'] },
-    seen: ["NotificationTarget"],
-    says: { gap: "系统通知" },
+    action: "tell_user",
+    proof: {
+      says: [
+        "chat.answers(None);",
+        '(notice("助手已完成回答", ""), sound("staplebops-01"))',
+        "chat.sets(SettingsAction::SetNotification(AlertKind::Agent, false));",
+        'assert_eq!(chat.hears(), (vec![], sound("yup-02")));',
+      ],
+    },
+    seen: ["NotificationTarget", "ExecutionInterrupted", "NotificationPermission", ".sounds.agent"],
+    says: { gap: "弹过通知" },
     published: /^notification$/,
   },
   "login-item": {
@@ -1137,7 +1174,7 @@ export const CALLBACKS: Record<string, Binding> = {
     published: /^app:setLoginItemSettings$/,
   },
   updater: {
-    action: "install_after_quit",
+    action: "install_update",
     proof: {
       says: [
         'assert_eq!(installed.releases.calls(), ["check", "fetch 0.5.0"], "nothing is put in place by itself");',
@@ -1145,7 +1182,7 @@ export const CALLBACKS: Record<string, Binding> = {
       ],
     },
     seen: ["UpdateState::", "--stage-warm", "ReleaseManifestV1", "NotNewer"],
-    says: { gap: "候选包" },
+    says: { gap: "重启安装" },
     published: /^autoUpdater$/,
   },
 }
@@ -1680,7 +1717,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       says: [
         '("call_install", "codepuppy_hub_install", install)',
         'press_only(&mut run.rt, "customization/request:allow");',
-        'installed(machine) == ["package:dev-kit"]',
+        "installed(machine) == with_the_kit",
       ],
     },
     seen: ["customization/request"],
@@ -1760,7 +1797,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "a_connector_is_imported",
       says: [
         'let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });',
-        'run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());',
+        'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },

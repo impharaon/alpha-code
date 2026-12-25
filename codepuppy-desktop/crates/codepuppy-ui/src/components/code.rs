@@ -45,13 +45,18 @@ impl Token {
 }
 
 /// `code` as it stands in an answer: every line on one line, and what is too wide scrolls in its own frame.
-/// The button that copies it shows under the pointer and while the keyboard is on it.
-pub(super) fn code_block(draw: &Draw<'_>, key: &str, code: &str, language: &str) -> El {
+/// The button that copies it, and the one that has it opened by itself, show under the pointer and while the
+/// keyboard is on them.
+pub(super) fn code_block(draw: &Draw<'_>, key: &str, code: &str, language: &str, open: Option<TxHandler>) -> El {
     let palette = draw.palette();
     let float = row().pin(None, Some(5.0), Some(5.0), None).padding(2.0).radius(radius::MD);
     let float =
         outlined(raised(float.fill(palette.panel_background.color()), draw.theme.shadows.xs), palette.border_faint);
     let float = float.group_opacity(0.0, 1.0).child(copy_button(draw, format!("{key}:copy"), Message::CodeCopy, code));
+    let float = float.children(open.map(|open| {
+        let button = IconButton::new(format!("{key}:open"), IconName::Maximize, Message::AnswerOpenBlock);
+        button.sm().drawn(draw, Some(open))
+    }));
 
     let frame = col().w_full().radius(radius::MD).clip_rounded(radius::MD).hover_group().role("code");
     outlined(frame.fill(palette.subtle_background.color()), palette.border_faint)

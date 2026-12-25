@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use codepuppy_contracts::session::ChangeSide;
 use rune::clipboard;
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 
@@ -59,8 +60,33 @@ fn some() -> Vec<DiffRow> {
 }
 
 fn page(rows: impl Into<Arc<[DiffRow]>>, height: u16) -> Vec<Node> {
-    let changes = Node::Diff { key: KEY, label_message: Message::WorkspaceTurnLabel.key(), rows: rows.into() };
+    let changes =
+        Node::Diff { key: KEY, label_message: Message::WorkspaceTurnLabel.key(), rows: rows.into(), notes: None };
     nodes![Stack::column(VIEW).scrolls_at(height).child(changes)]
+}
+
+/// The same rows with `notes`, so that every line can be commented on.
+fn commented(rows: impl Into<Arc<[DiffRow]>>, notes: Vec<Node>) -> Vec<Node> {
+    let label_message = Message::WorkspaceTurnLabel.key();
+    let changes = Node::Diff { key: KEY, label_message, rows: rows.into(), notes: Some(notes) };
+    nodes![Stack::column(VIEW).scrolls_at(700).child(changes)]
+}
+
+fn note(key: &str, words: &str) -> Node {
+    let buttons = nodes![
+        IconButton::new(format!("{key}:edit"), IconName::Pencil, Message::WorkspaceTurnCommentEdit)
+            .sm()
+            .press(choose("test/notes", 0))
+    ];
+    LineComment::written(key.to_owned(), words, buttons).into()
+}
+
+fn editor(said: &str) -> Node {
+    let field = TextArea::new("test/editor:field", text("评论第 9 行"), said)
+        .rows(2)
+        .placeholder(Message::WorkspaceTurnCommentPlaceholder);
+    let save = Button::new("test/editor:save", Message::WorkspaceTurnCommentSave).sm().press(GO);
+    LineComment::editor("test/editor", field, nodes![save]).into()
 }
 
 fn row(index: usize) -> String {
@@ -259,7 +285,7 @@ fn two_sides_are_equally_wide_and_every_run_has_a_line_around_it() {
         cells.count()
     };
     assert_eq!([halves(2), halves(4), halves(5)], [1, 1, 1]);
-    assert!(shown(&rt, "test/changes:text1").is_none(), "and nothing scrolls sideways");
+    assert_ne!(element(&rt, "test/changes:text1").role, "region", "and nothing scrolls sideways");
 }
 
 #[test]
@@ -336,4 +362,98 @@ fn the_head_counts_and_offers_the_two_ways_and_the_button_for_all() {
     show(&mut rt, head(true, false, true));
     assert_eq!(read(&rt, &all_files_key(HEAD)).label(), Some("全部收起"));
     assert!(read(&rt, &list_item_key("test/sides", 1)).is_disabled(), "two sides have no room");
+}
+
+#[test]
+fn what_is_written_stands_under_its_line_and_the_lines_go_on() {
+    let rows = vec![
+        file("src/", "main.rs", (2, 0), true),
+        added(9, "one();"),
+        DiffRow::Notes(vec![1, 0]),
+        added(10_000_000, &"x".repeat(300)),
+    ];
+    let notes = vec![note("test/first", "为什么删掉这一行？\n先问一下。"), editor("")];
+    let mut rt = window(commented(rows.clone(), notes));
+    let at = |rt: &Runtime<Window>, key: &str| element(rt, key).rect;
+    let [x, _, width, _] = at(&rt, KEY);
+    let (line, box_, field) = (at(&rt, &row(1)), at(&rt, "test/editor"), at(&rt, "test/first"));
+    assert!(is_near(box_[0], x + 58.0) && is_near(box_[2], width - 68.0), "{box_:?}");
+    assert!(is_near(box_[1], line[1] + 24.0) && is_near(field[1], box_[1] + box_[3] + 8.0));
+    let next = at(&rt, &row(3));
+    assert!(is_near(next[1], field[1] + field[3] + 4.0), "no line between a comment and the lines after it");
+    // Two lines of 13 points and what is around them; a field of two lines is 72 high, as every one of them is.
+    assert!(is_near(field[3], 2.0 * 19.5 + 18.0), "{field:?}");
+    let least = element(&rt, "test/editor:field").rect[3];
+    assert!(is_near(least, 72.0), "{least}");
+    // The numbers of a file have one column, whatever stands between its lines.
+    let words = |text: &str| {
+        let found = rt.elements().into_iter().find(|info| info.text.as_deref().is_some_and(|it| it.starts_with(text)));
+        found.expect("drawn").rect[0]
+    };
+    assert!(is_near(words("one();"), words("xxx")));
+
+    // What is typed is shown at once, and the comment beside it is still there.
+    show(&mut rt, commented(rows, vec![note("test/first", "为什么？"), editor("换个名字")]));
+    let words: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+    for word in ["换个名字", "为什么？"] {
+        assert!(words.iter().any(|shown| shown == word), "{words:?}");
+    }
+    press_at(&mut rt, "test/first:edit");
+    press_at(&mut rt, "test/editor:save");
+    let presses = presses(&mut rt);
+    assert_eq!(presses, [choose("test/notes", 0), GO]);
+}
+
+#[test]
+fn the_pointer_and_the_keyboard_bring_out_the_way_to_a_comment() {
+    let mut rt = window(commented(some(), Vec::new()));
+    let ways = [(3, ChangeSide::New), (4, ChangeSide::Old), (5, ChangeSide::New)];
+    let [x, y, ..] = element(&rt, &row(4)).rect;
+    let way = element(&rt, &part(4, DiffPress::Comment(ChangeSide::Old))).rect;
+    assert_eq!(way, [x - 2.0, y + 1.0, 17.0, 17.0]);
+    presses(&mut rt);
+    for (index, side) in ways {
+        press_at(&mut rt, &part(index, DiffPress::Comment(side)));
+        assert_eq!(presses(&mut rt), [pressed(index, DiffPress::Comment(side))]);
+        assert_eq!(read(&rt, &part(index, DiffPress::Comment(side))).label(), Some("添加评论"));
+    }
+    let stops = stops(&mut rt);
+    assert!(ways.iter().all(|(index, side)| stops.contains(&part(*index, DiffPress::Comment(*side)))), "{stops:?}");
+    // A line has the keyboard when it is asked for there, and no Tab stops at it.
+    assert!(!stops.contains(&row(4)));
+    focus(&mut rt, &row(4));
+    assert_eq!(focused(&rt), Some(row(4)));
+
+    // Lines nobody can write under have none.
+    show(&mut rt, page(some(), 700));
+    assert!(shown(&rt, &part(4, DiffPress::Comment(ChangeSide::Old))).is_none());
+}
+
+#[test]
+fn what_is_written_about_two_sides_stands_side_by_side_within_the_run() {
+    let same = |number, text| Some(line(DiffLineTint::Same, number, text));
+    let rows = vec![
+        file("src/", "main.rs", (1, 1), true),
+        DiffRow::Pair(Some(line(DiffLineTint::Removed, 10, "old")), Some(line(DiffLineTint::Added, 10, "new"))),
+        DiffRow::PairNotes([vec![0], vec![1, 2]]),
+        DiffRow::Pair(None, Some(line(DiffLineTint::Added, 11, "more"))),
+        DiffRow::PairNotes([vec![], vec![3]]),
+        DiffRow::Pair(same(11, "end"), same(12, "end")),
+    ];
+    let keys = ["test/old", "test/new", "test/newer", "test/more"];
+    let rt = window(commented(rows, keys.iter().map(|key| note(key, "看这里")).collect()));
+    let at = |key: &str| element(&rt, key).rect;
+    let [x, _, width, _] = at(KEY);
+    let [old, new, newer, more] = keys.map(at);
+    let half = width / 2.0;
+    assert!(is_near(old[0], x + 34.0) && is_near(old[2], half - 44.0) && is_near(new[0], x + half + 34.0));
+    assert!(old[1] == new[1] && newer[1] > new[1] + new[3]);
+    // The run goes on behind what is written in it, and ends after the last of it.
+    let (first, second, after) = (at(&row(1)), at(&row(3)), at(&row(5)));
+    assert!(is_near(first[3], 20.2) && is_near(second[3], 19.2), "{first:?} {second:?}");
+    assert!(is_near(after[1], more[1] + more[3] + 5.0), "the end of the run: {after:?} {more:?}");
+    // The empty side of a pair cannot be written about.
+    let way = |index, side| shown(&rt, &part(index, DiffPress::Comment(side))).is_some();
+    assert_eq!([way(1, ChangeSide::Old), way(1, ChangeSide::New)], [true, true]);
+    assert_eq!([way(3, ChangeSide::Old), way(3, ChangeSide::New)], [false, true]);
 }

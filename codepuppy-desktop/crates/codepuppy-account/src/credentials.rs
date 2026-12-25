@@ -231,6 +231,12 @@ impl CredentialTable {
         self.tokens.keys().any(|purpose| matches!(purpose, TokenPurpose::PlatformAccess { .. }))
     }
 
+    /// When the first of the platform tokens ends.
+    pub(crate) fn platform_ends_at(&self) -> Option<UtcTimestamp> {
+        let platform = self.tokens.iter().filter(|(purpose, _)| matches!(purpose, TokenPurpose::PlatformAccess { .. }));
+        platform.map(|(_, token)| token.expires_at).min()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty() && self.refresh_token.is_none()
     }

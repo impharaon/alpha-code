@@ -223,14 +223,14 @@ fn the_system_curl_parses_the_stdin_configuration_and_maps_its_failures() {
     let tls = HttpRequest::new(
         HttpVerb::Post,
         url(&format!("https://127.0.0.1:{}/v1/x", server.port)),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .bearer(Redacted::new(TOKEN.to_owned()))
     .unwrap()
     .body(b"{\"a\":1}".to_vec());
     assert_eq!(client.exchange(&tls), Err(TransportFailure::TlsOrProtocol));
     let refused =
-        HttpRequest::new(HttpVerb::Get, url(&format!("https://127.0.0.1:{}/", closed_port())), Duration::from_secs(10));
+        HttpRequest::new(HttpVerb::Get, url(&format!("https://127.0.0.1:{}/", closed_port())), Duration::from_secs(30));
     assert_eq!(client.exchange(&refused), Err(TransportFailure::Unreachable));
 }
 

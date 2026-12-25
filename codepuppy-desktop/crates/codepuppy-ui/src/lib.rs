@@ -70,7 +70,7 @@ pub use commands::{
     Command, CommandRegistry, DesktopMenu, EditChord, ShortcutReport, ShortcutRow, held_modifiers, key_in_place,
     name_menus, recorded_chord, same_chord,
 };
-pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
+pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_line_path, diff_part_key};
 pub use frame::{
     ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageSlot, RailToggle, WindowFrame, page_window, window_frame,
 };
@@ -370,6 +370,9 @@ pub enum Node {
         key: &'static str,
         label_message: &'static str,
         rows: std::sync::Arc<[DiffRow]>,
+        /// What the rows say is written under the lines. With it, though it is empty, every line can be
+        /// commented on.
+        notes: Option<Vec<Node>>,
     },
     /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
     /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
@@ -494,6 +497,7 @@ impl Node {
         match self {
             Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
             Self::VirtualList { items, .. } => items,
+            Self::Diff { notes, .. } => notes.as_deref().unwrap_or_default(),
             Self::Component(component) => component.part().nodes(),
             _ => &[],
         }
@@ -504,6 +508,7 @@ impl Node {
         match self {
             Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
             Self::VirtualList { items, .. } => items,
+            Self::Diff { notes, .. } => notes.as_deref_mut().unwrap_or_default(),
             Self::Component(component) => component.part_mut().nodes_mut(),
             _ => &mut [],
         }
@@ -632,7 +637,8 @@ impl Node {
             }
             Self::Diff { label_message, rows, .. } => {
                 check_message(label_message)?;
-                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)
+                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)?;
+                check_children(self.children(), seen)
             }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());

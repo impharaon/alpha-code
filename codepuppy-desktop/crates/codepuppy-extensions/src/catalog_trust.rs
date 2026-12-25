@@ -710,6 +710,9 @@ pub struct CommittedChannel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogTrustState {
     roots: Vec<TrustRoot>,
+    /// The last trust document a root signed itself. It names the key that signed the one held now, if that is
+    /// another.
+    anchor: Option<SignedDocument>,
     trust: Option<VerifiedTrust>,
     advisories: Option<VerifiedAdvisories>,
     channels: BTreeMap<String, CommittedChannel>,
@@ -721,11 +724,23 @@ fn channel_key(channel: ReleaseChannel) -> String {
 
 impl CatalogTrustState {
     pub const fn new(roots: Vec<TrustRoot>) -> Self {
-        Self { roots, trust: None, advisories: None, channels: BTreeMap::new() }
+        Self { roots, anchor: None, trust: None, advisories: None, channels: BTreeMap::new() }
     }
 
     pub const fn committed_trust(&self) -> Option<&VerifiedTrust> {
         self.trust.as_ref()
+    }
+
+    /// What a kept publication needs to be [taken up](Self::restore) again beside its own documents.
+    pub const fn anchor(&self) -> Option<&SignedDocument> {
+        self.anchor.as_ref()
+    }
+
+    fn commit_trust(&mut self, trust: VerifiedTrust) {
+        if self.roots.iter().any(|root| root.key_id == trust.document.key_id) {
+            self.anchor = Some(trust.signed.clone());
+        }
+        self.trust = Some(trust);
     }
 
     pub const fn committed_advisories(&self) -> Option<&VerifiedAdvisories> {
@@ -990,7 +1005,7 @@ impl CatalogTrustState {
         let trust = self.effective_trust(candidate, now, FRESH, verifier)?;
         if candidate.trust.is_some() && self.trust.as_ref() != Some(&trust) {
             persist(store.persist_trust(&trust.signed), PersistStage::Trust)?;
-            self.trust = Some(trust.clone());
+            self.commit_trust(trust.clone());
         }
         let snapshot = self.verify_snapshot(candidate, &trust, now, FRESH, verifier)?;
         let advisories = self.verify_advisories(candidate, &trust, &snapshot, now, FRESH, verifier)?;
@@ -1014,19 +1029,31 @@ impl CatalogTrustState {
 
     /// Takes up a publication that was verified and kept before, or came with the app: every signature, pin
     /// and revocation holds as for a fetched one, and only the expiry and the windows of the keys do not count.
-    /// It is all of it or nothing, and nothing is written.
+    /// Its trust is signed by a root, or by a key the trust document `anchor` names, which a root signed. It is
+    /// all of it or nothing, and nothing is written.
     pub fn restore(
         &mut self,
         kept: &CatalogCandidate,
+        anchor: Option<&SignedDocument>,
         now: UtcTimestamp,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<CoherentCatalogSet, CatalogTrustError> {
-        let trust = self.effective_trust(kept, now, CACHED, verifier)?;
-        let snapshot = self.verify_snapshot(kept, &trust, now, CACHED, verifier)?;
-        let advisories = self.verify_advisories(kept, &trust, &snapshot, now, CACHED, verifier)?;
-        let set = self.coherent_set(kept, &trust, snapshot, now, CACHED, verifier)?;
-        (self.trust, self.advisories) = (Some(trust), Some(advisories));
-        self.commit(&set);
+        let mut state = self.clone();
+        let of_a_root = Self::new(self.roots.clone());
+        let anchor = anchor.and_then(|anchor| of_a_root.verify_trust(anchor, now, CACHED, verifier).ok());
+        let held = self.trust.as_ref().map(|trust| trust.document.sequence);
+        // An earlier one than is held says nothing that one does not.
+        if let Some(anchor) = anchor.filter(|anchor| held < Some(anchor.document.sequence)) {
+            state.commit_trust(anchor);
+        }
+        let trust = state.effective_trust(kept, now, CACHED, verifier)?;
+        let snapshot = state.verify_snapshot(kept, &trust, now, CACHED, verifier)?;
+        let advisories = state.verify_advisories(kept, &trust, &snapshot, now, CACHED, verifier)?;
+        let set = state.coherent_set(kept, &trust, snapshot, now, CACHED, verifier)?;
+        state.commit_trust(trust);
+        state.advisories = Some(advisories);
+        state.commit(&set);
+        *self = state;
         Ok(set)
     }
 

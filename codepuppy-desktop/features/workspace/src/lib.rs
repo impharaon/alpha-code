@@ -10,6 +10,7 @@
 //! [`Message`].
 #![forbid(unsafe_code)]
 
+mod comments;
 mod files;
 mod preview;
 mod review;
@@ -19,13 +20,17 @@ mod turn;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
+use codepuppy_contracts::primitives::{LeaseId, ResourceLease, RevisionToken};
 use codepuppy_contracts::terminal::TerminalView;
+pub use comments::{
+    TURN_COMMENT_CANCEL_COMMAND, TURN_COMMENT_EDITOR_KEY, TURN_COMMENT_KEY, TURN_COMMENT_SAVE_COMMAND,
+    TURN_COMMENTS_KEY, TurnNote,
+};
 pub use turn::{
     TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
 };
 
-use codepuppy_ui::components::{Item, JsonRow, TabbedPage, Tabs, markdown_file_link};
+use codepuppy_ui::components::{Item, JsonRow, MarkdownFile, TabbedPage, Tabs, markdown_link};
 use codepuppy_ui::{Command, IconName, Message, Node, TerminalAct, UiIntent};
 
 /// Key of the tabs of the page.
@@ -306,6 +311,8 @@ pub struct ChangedFileView {
     pub kind: ChangeKind,
     pub additions: u32,
     pub deletions: u32,
+    /// What the file held then, `None` when there was none.
+    pub seen: Option<RevisionToken>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -448,9 +455,11 @@ pub enum PreviewBodyView {
 /// How the words of a text stand on the page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TextLaid {
-    /// As the lines of the file, or as it reads when it is one in Markdown.
+    /// As the lines of the file.
     #[default]
     Lines,
+    /// As a file in Markdown reads. Its source is there as lines.
+    Page(MarkdownFile),
     /// As the rows of a table, the first of them its head.
     Table {
         rows: Arc<[Vec<String>]>,
@@ -570,6 +579,8 @@ pub struct PreviewPaneView {
     pub can_forward: bool,
     /// The file of the folder it is on, by its path in it; `None` for anything else.
     pub file: Option<String>,
+    /// The block of an answer it is on, by its language.
+    pub answer: Option<String>,
     /// What a native view shows can be made larger and smaller.
     pub zoom: Option<ZoomView>,
     /// The native view still lays the document out and shows nothing of it.
@@ -578,6 +589,11 @@ pub struct PreviewPaneView {
 }
 
 impl PreviewPaneView {
+    /// Whether it is on a block that is drawn and not read: it has no text to turn to.
+    fn is_drawn_block(&self) -> bool {
+        self.answer.as_ref().is_some_and(|language| !matches!(language.as_str(), "md" | "markdown"))
+    }
+
     /// What it is shown as, once that is known.
     const fn format(&self) -> Option<PreviewFormat> {
         match &self.state {
@@ -845,7 +861,25 @@ impl ViewProps {
 
     /// Whether the file that is open is a text in Markdown, which is shown in two ways.
     fn reads_markdown(&self) -> bool {
-        self.draft.is_none() && self.markdown().is_some()
+        self.draft.is_none() && !self.preview.is_drawn_block() && self.markdown().is_some()
+    }
+
+    /// The address of the link with this number in a text in Markdown.
+    fn link_of_page(&self, number: usize) -> Option<String> {
+        let PreviewPaneState::Ready { body: PreviewBodyView::Text { text, laid, .. }, .. } = &self.preview.state else {
+            return None;
+        };
+        if let TextLaid::Page(file) = laid { file.link(number) } else { markdown_link(text, number) }
+    }
+
+    /// Whether a text in Markdown is seen as it reads.
+    fn draws_markdown(&self) -> bool {
+        self.draws_block() || (self.reads_markdown() && !self.shows_source)
+    }
+
+    /// Whether a block of an answer is seen as it is drawn there.
+    fn draws_block(&self) -> bool {
+        self.draft.is_none() && self.preview.is_drawn_block() && self.markdown().is_some()
     }
 
     fn markdown(&self) -> Option<&str> {
@@ -915,8 +949,10 @@ pub enum FeatureAction {
     OpenFile {
         path: String,
     },
+    /// Do this to a changed file, which is the one that was `seen` ([`ChangedFileView::seen`]).
     Change {
         path: String,
+        seen: Option<RevisionToken>,
         action: ChangeAction,
     },
     /// Read what the last turn changed.
@@ -1035,6 +1071,7 @@ pub fn view(props: &ViewProps) -> Node {
         WorkspaceTab::Files if files::is_empty(props) => page.children(vec![files::view(props)]),
         WorkspaceTab::Files => page.scrolls().children(vec![files::view(props)]),
         WorkspaceTab::Terminal => page.children(vec![terminals::view(props)]),
+        WorkspaceTab::Preview if props.draws_block() => page.scrolls().subtle().children(preview::view(props)),
         WorkspaceTab::Preview if preview::scrolls(props) => page.scrolls().children(preview::view(props)),
         WorkspaceTab::Preview => page.children(preview::view(props)),
     }
@@ -1099,8 +1136,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(DISCARD_FILE_COMMAND) => {
             props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)
         }
-        UiIntent::Command(TURN_ALL_COMMAND | TURN_READ_COMMAND)
-        | UiIntent::Choose { listbox: TURN_LAYOUT_KEY, .. }
+        UiIntent::Command(
+            TURN_ALL_COMMAND | TURN_READ_COMMAND | TURN_COMMENT_SAVE_COMMAND | TURN_COMMENT_CANCEL_COMMAND,
+        )
+        | UiIntent::Choose { listbox: TURN_LAYOUT_KEY | TURN_COMMENTS_KEY, .. }
         | UiIntent::Diff { .. }
             if props.reviews(ReviewShown::Turn) =>
         {
@@ -1123,8 +1162,8 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: READ_AS_KEY, index } if props.reads_markdown() => {
             (index < 2).then_some(FeatureAction::ShowSource(index == 1))
         }
-        UiIntent::Choose { listbox: MARKDOWN_KEY, index } if props.reads_markdown() && !props.shows_source => {
-            props.markdown().and_then(|text| markdown_file_link(text, index)).map(FeatureAction::OpenLink)
+        UiIntent::Choose { listbox: MARKDOWN_KEY, index } if props.draws_markdown() => {
+            props.link_of_page(index).map(FeatureAction::OpenLink)
         }
         UiIntent::Choose { listbox: WAY_KEY, index } if props.lists(FilesShown::All) => {
             let names: Vec<&str> = files::folder_names(&props.folder).collect();

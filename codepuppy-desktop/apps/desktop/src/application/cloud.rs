@@ -1125,12 +1125,11 @@ impl HostCore {
         })
     }
 
-    /// Whether the keywords read for the current account let the draft of `key` be sent; without a
-    /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
+    /// Whether the keywords read for the current account let the draft of `key` be sent, with the comments that
+    /// go along; without a list they let everything. A refused draft stays as it is, so it can be changed and sent.
     pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
-        let text = models_binding::draft_text(self.conversation.snapshot(), key);
         let refused = HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked);
-        if self.text_passes(text) { Ok(()) } else { Err(refused) }
+        if self.text_passes(&self.draft_words(key)) { Ok(()) } else { Err(refused) }
     }
 
     /// Whether the keywords read for the current account let `text` go to a model.
@@ -1794,7 +1793,7 @@ impl CloudScope {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use codepuppy_account::{
         AccessToken, AccountIdentity, CredentialRecord, CredentialSlot, DiscoveredEndpoints, EndpointSet, EndpointUrl,
@@ -1810,6 +1809,7 @@ mod tests {
     use codepuppy_engine::sidecar_wire::CloudCallContext;
     use codepuppy_models::{CatalogModel, EngineModelsSnapshot, ModelCatalog};
     use codepuppy_platform::filesystem::list_tree;
+    use codepuppy_platform::system::notifications::NotificationPermission;
     use codepuppy_platform::{
         CloudCredentialPort, CloudRouteTable, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse,
         PlatformCloudTransport, TransportFailure,
@@ -1823,6 +1823,7 @@ mod tests {
 
     use super::*;
     use crate::PlatformWriteHardening;
+    use crate::application::notices::tests::Center;
 
     const PNG: &[u8] = b"png-bytes-for-test";
     const ARTIFACT: &str = "art_tool_image_generate_00000000000000000000000000000000";
@@ -2371,6 +2372,52 @@ mod tests {
         let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
         assert_eq!(asked, [DISPATCH, "GET /v1/cloud/jobs/job_1"]);
         assert_eq!(host.0.read().unwrap().runs().len(), 1, "a status that did not arrive changes nothing");
+    }
+
+    /// Whoever waits for a job hears once how it ended, after they allowed notices. One that was stopped is no news.
+    #[test]
+    fn the_end_of_a_job_is_told_once_and_a_click_leads_to_where_the_cloud_is() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let cloud = Cloud::start(move |line| {
+            let status = |job: &str, status: &str| {
+                format!(r#"{{"schema_version":1,"job_id":"{job}","status":"{status}"}}"#).into_bytes()
+            };
+            match line {
+                DISPATCH => (202, status(&format!("job_{}", made.fetch_add(1, Ordering::SeqCst)), "queued")),
+                "GET /v1/cloud/jobs/job_0" => (200, status("job_0", "completed")),
+                "GET /v1/cloud/jobs/job_1" => (200, status("job_1", "failed")),
+                "GET /v1/cloud/jobs/job_2" => (200, status("job_2", "cancelled")),
+                "GET /v1/cloud/jobs/job_3" => (200, status("job_3", "running")),
+                _ => (404, Vec::new()),
+            }
+        });
+        let (connected, project) = (connected(&cloud), Folder::new("told"));
+        for _ in 0..4 {
+            let reply = called(&connected, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#);
+            assert!(matches!(reply, CloudCallReply::Succeeded { .. }), "{reply:?}");
+        }
+        let (host, _engine) = application("jobs-told", connected);
+        let center = Center::with(NotificationPermission::NotAsked);
+        host.notify_by(center.notices());
+        let look = || {
+            host.core.borrow_mut().follow_account_cloud().unwrap();
+            host.flush_background();
+            host.poll_background();
+            host.flush_background();
+        };
+        look();
+        assert_eq!((center.shown(), center.asked()), (Vec::new(), 2), "the user is asked first");
+        center.answer(NotificationPermission::Allowed);
+        let told = center.shown();
+        let mut said: Vec<_> = told.iter().map(|notice| (notice.title.as_str(), notice.body.as_str())).collect();
+        said.sort_unstable_by_key(|(_, job)| *job);
+        assert_eq!(said, [("云任务已完成", "job_0"), ("云任务失败", "job_1")]);
+        look();
+        assert_eq!(center.shown().len(), 2, "once");
+
+        center.click(&told[0]);
+        let links: Vec<_> = host.later_launches().into_iter().flat_map(|launch| launch.links).collect();
+        assert_eq!(links, ["codepuppy://extensions"]);
     }
 
     #[test]

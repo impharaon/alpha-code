@@ -13,8 +13,10 @@ mod layout;
 mod links;
 mod memory;
 mod produced;
+mod projects;
 mod registry;
 mod review;
+mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
@@ -31,7 +33,7 @@ pub use app_state::{
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
-    MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_run, parse_deep_link,
+    MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_chat, link_to_run, parse_deep_link,
 };
 pub use files::{
     ChangesFound, Closes, FOLDER_ENTRIES, FileError, FileFailure, FileRecoveryAction, FileReplacePort, FileSave,
@@ -52,11 +54,13 @@ pub use memory::{
     encode_memory, memory_context_limit, memory_revision,
 };
 pub use produced::{FinishedFile, ToolWrite, WriteKind};
+pub use projects::{OpenedProjects, ProjectChange};
 pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, VIEW_RETRY_MS, WorkspaceRegistry};
 pub use review::{
     REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,
     TurnPatch, block_row,
 };
+pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
 pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
 pub use terminal_input::{
     MouseAct, MouseButton, MouseEncoding, MouseReports, TerminalKey, TerminalModes, TerminalMods,
@@ -268,6 +272,11 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
 
     fn work(&self) -> MutexGuard<'_, BTreeMap<WindowId, WindowWork>> {
         self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a window has `workspace` still, be it that it shows another one now.
+    pub fn is_attached(&self, workspace: &WorkspaceId) -> bool {
+        self.registry().is_attached(workspace)
     }
 
     /// Lets `act` read or change what `window` is in the middle of.

@@ -1,9 +1,10 @@
 //! Derived config of the one engine (writer `engine-config-projection`, design §4.7 G1, U-28).
 //!
 //! The user capability config is read only. The engine, for conversations and automation runs alike,
-//! takes the last-good input: it advances only to a document that parsed, and a failed read or an
-//! invalid edit leaves it exactly as it was (absent if it never existed). Mirrors
-//! `writeUserEngineConfig` in `packages/ui-mac/src/main/engine-explicit-config.ts` for the user layer.
+//! takes the last-good input: what is the user's in it advances only to a document that parsed, and a
+//! failed read or an invalid edit leaves that as it was (absent if it never existed). What the application
+//! puts below and above it advances all the same. Mirrors `writeEngineConfigFiles` in
+//! `packages/ui-mac/src/main/engine-explicit-config.ts`, whose two files are one here.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,6 +25,9 @@ const LEGACY_TOP_LEVEL: [(&str, &str); 2] = [("agent", "agents"), ("command", "c
 /// Members `mcp` may hold; anything else is a flat legacy server entry.
 const MCP_MEMBERS: [&str; 2] = ["servers", "timeout"];
 const FILE_TOKEN: &str = "{file:";
+/// Begins the first line of a last-good document with layers: a comment, in which the user's part is kept as it
+/// was before they were put to it.
+const USERS_PART: &str = "// codepuppy-user:";
 
 /// Raw storage the projection needs. Paths are resolved by `codepuppy-storage` only.
 pub trait EngineConfigStore {
@@ -87,7 +91,7 @@ pub enum ProjectionOutcome {
     Written,
     /// The new projection equals the current last-good document; nothing was written.
     Unchanged,
-    /// The last-good document was left untouched.
+    /// The user's part of the last-good document is the one it had; without layers it was left untouched.
     KeptLastGood { cause: KeepCause, last_good: LastGoodState },
     /// The atomic write failed; `Definite` keeps the old document, `Ambiguous` may not.
     WriteFailed(MutationFailure<StorageFailure>),
@@ -264,25 +268,76 @@ pub fn merge_runtime_overlay(user: &Map<String, Value>, overlay: &Map<String, Va
     merged
 }
 
-fn encode(document: &Map<String, Value>) -> Option<Vec<u8>> {
-    let mut bytes = serde_json::to_vec_pretty(document).ok()?;
+/// What the application puts to the user's own configuration.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConfigLayers {
+    /// Counts where the user's own says nothing. A command of theirs takes the place of the one of its name.
+    pub below: Map<String, Value>,
+    /// Counts whatever the user's own says: what they decided on the pages of the application.
+    pub above: Map<String, Value>,
+}
+
+impl ConfigLayers {
+    fn around(&self, user: &Map<String, Value>) -> Map<String, Value> {
+        let mut below = self.below.clone();
+        if let (Some(Value::Object(commands)), Some(own)) = (below.get_mut("commands"), record(user.get("commands"))) {
+            commands.retain(|name, _| own.get(name).is_none_or(Value::is_null));
+        }
+        merge_runtime_overlay(&self.above, &merge_runtime_overlay(user, &below))
+    }
+}
+
+/// The document for `user`, with the `layers` around it when there are any.
+fn encode(user: Map<String, Value>, layers: Option<&ConfigLayers>) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let document = match layers {
+        None => user,
+        Some(layers) => {
+            // The engine fills in what these name before it reads the comments as such.
+            let kept = serde_json::to_string(&user).ok()?;
+            let kept = kept.replace(FILE_TOKEN, "\\u007bfile:").replace("{env:", "\\u007benv:");
+            bytes.extend(format!("{USERS_PART}{kept}\n").into_bytes());
+            layers.around(&user)
+        }
+    };
+    serde_json::to_writer_pretty(&mut bytes, &document).ok()?;
     bytes.push(b'\n');
     Some(bytes)
 }
 
-/// Projects the user capability config into the last-good input of the engine, merged with the
-/// runtime `overlay`.
-pub fn project_user_engine_config(
-    store: &dyn EngineConfigStore,
-    overlay: Option<&Map<String, Value>>,
-) -> ProjectionReport {
-    store.with_projection_lock(&mut || project_locked(store, overlay))
+/// The user's part of the last-good document. `None` when it cannot be told apart.
+fn users_part(store: &dyn EngineConfigStore) -> Option<Map<String, Value>> {
+    let bytes = match store.read_last_good() {
+        Ok(RawReadOutcome::Bytes(bytes)) => bytes,
+        // The user never had a configuration that could be read.
+        Ok(RawReadOutcome::Missing) => return Some(Map::new()),
+        Err(_) => return None,
+    };
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let kept = text.lines().next().and_then(|first| first.strip_prefix(USERS_PART));
+    match kept.map_or_else(|| parse_jsonc(&bytes).ok(), |kept| serde_json::from_str(kept).ok())? {
+        Value::Object(user) => Some(user),
+        _ => None,
+    }
+}
+
+/// Projects the user capability config into the last-good input of the engine, with the `layers` around it.
+pub fn project_user_engine_config(store: &dyn EngineConfigStore, layers: Option<&ConfigLayers>) -> ProjectionReport {
+    store.with_projection_lock(&mut || project_locked(store, layers))
 }
 
 /// The read-to-commit section of one projection; runs under the projection lock.
-fn project_locked(store: &dyn EngineConfigStore, overlay: Option<&Map<String, Value>>) -> ProjectionReport {
+fn project_locked(store: &dyn EngineConfigStore, layers: Option<&ConfigLayers>) -> ProjectionReport {
     let report = |outcome, diagnostics| ProjectionReport { outcome, diagnostics };
-    let keep = |cause| ProjectionOutcome::KeptLastGood { cause, last_good: last_good_state(store) };
+    let keep = |cause| {
+        let kept = ProjectionOutcome::KeptLastGood { cause, last_good: last_good_state(store) };
+        let Some(layers) = layers else { return kept };
+        // Nothing of a document nobody can read is the user's; the engine could not read it either.
+        match put(store, users_part(store).unwrap_or_default(), Some(layers)) {
+            failed @ ProjectionOutcome::WriteFailed(_) => failed,
+            _ => kept,
+        }
+    };
     let source = match store.read_user_config() {
         Ok(RawReadOutcome::Missing) => b"{}".to_vec(),
         Ok(RawReadOutcome::Bytes(bytes)) => bytes,
@@ -299,21 +354,21 @@ fn project_locked(store: &dyn EngineConfigStore, overlay: Option<&Map<String, Va
     if let Some(base) = store.user_config_dir() {
         user.values_mut().for_each(|value| rebase_value(value, base));
     }
-    let projected = match overlay {
-        Some(overlay) => merge_runtime_overlay(&user, overlay),
-        None => user,
-    };
-    let Some(bytes) = encode(&projected) else {
-        return report(ProjectionOutcome::WriteFailed(MutationFailure::definite(StorageFailure::Other)), diagnostics);
+    report(put(store, user, layers), diagnostics)
+}
+
+/// Makes the last-good document the one for `user`.
+fn put(store: &dyn EngineConfigStore, user: Map<String, Value>, layers: Option<&ConfigLayers>) -> ProjectionOutcome {
+    let Some(bytes) = encode(user, layers) else {
+        return ProjectionOutcome::WriteFailed(MutationFailure::definite(StorageFailure::Other));
     };
     if matches!(store.read_last_good(), Ok(RawReadOutcome::Bytes(current)) if current == bytes) {
-        return report(ProjectionOutcome::Unchanged, diagnostics);
+        return ProjectionOutcome::Unchanged;
     }
-    let outcome = match store.write_last_good(&bytes) {
+    match store.write_last_good(&bytes) {
         Ok(()) => ProjectionOutcome::Written,
         Err(failure) => ProjectionOutcome::WriteFailed(failure),
-    };
-    report(outcome, diagnostics)
+    }
 }
 
 /// The engine config files of one data root.

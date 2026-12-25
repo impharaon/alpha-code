@@ -68,7 +68,6 @@ use codepuppy_storage::packages_db::{GrantRecord, PackageKey};
 use codepuppy_storage::{PackagesDb, PackagesDbError, RuntimeSnapshotInputs, TxOp};
 use codepuppy_ui::{Locale, Message, Node};
 use entrypoints::{DETAIL_MENU, INSTALLED, cards, choose_in, choose_only, open_installed, package_status, words_of};
-use feature_automation::FeatureAction as AutomationAction;
 use fixtures::*;
 use packages::*;
 use serde_json::{Value, json};
@@ -329,16 +328,14 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(live_entries(&published(&composition), "acme:sheets"), Some(Vec::new()));
 }
 
-/// A press in the Customization Center never waits for the ledger: the change is made behind the
-/// work queued before it, the page keeps the committed rows until it lands, and a programmatic
-/// change never overtakes it.
+/// What is pressed in the Customization Center reaches the ledger and the engine's snapshot in the order it was
+/// asked for: a programmatic change never overtakes it. That a press only queues its change is shown beside the
+/// page (`application/customization.rs`), where the lane of the ledger can be kept busy.
 #[test]
-fn a_customization_press_changes_the_ledger_off_the_frame_and_in_order() {
+fn a_customization_press_and_a_programmatic_change_land_in_the_order_they_were_asked_for() {
     let root = TempRoot::new("w2-ext-lane", BuildChannel::Dev);
     let composition = sealed_composition(&root);
-    let mut world = World::new(clock());
-    let inbox = Arc::new(ModelInbox::default());
-    world.inbox = Some(Arc::clone(&inbox));
+    let world = World::new(clock());
     let office = PackageKey { id: pid("acme:office"), scope: InstallScope::Global };
     let host = start_host(&composition, config(), &world);
     host.install_package(&install(&definition("office"), false, false)).unwrap();
@@ -347,20 +344,9 @@ fn a_customization_press_changes_the_ledger_off_the_frame_and_in_order() {
     let state = |host: &DesktopHost| host.package_state(&office.id, &office.scope);
     let enabled = package_status;
 
-    // An automation's prompt is on its way to the engine: the change waits behind it.
-    let gate = inbox.hold();
-    host.upsert_automation(hourly("auto-ahead")).unwrap();
+    // Nobody waits for the press before the next change is asked for.
     let window = rt.state.window();
-    host.automation_action(window, AutomationAction::RunNow(AutomationId::new("auto-ahead").unwrap())).unwrap();
-    gate.wait_entered(1);
     choose_only(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
-    assert_eq!(host.pending_background_jobs(), 2, "the press only queued the change");
-    assert_eq!(state(&host), Some(PackageRuntimeState::Active), "the committed row is shown until it changes");
-    assert_eq!(enabled(&rt).as_deref(), Some(Message::CustomizationWordReady.key()));
-    assert_ne!(live_entries(&published(&composition), "acme:office"), Some(Vec::new()));
-
-    // A programmatic install waits for it, so the ledger sees both in the order they were asked.
-    gate.open();
     host.install_package(&install(&definition("sheets"), false, false)).unwrap();
     assert_eq!(state(&host), Some(PackageRuntimeState::Disabled));
     let snapshot = published(&composition);

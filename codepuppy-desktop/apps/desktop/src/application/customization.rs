@@ -599,7 +599,7 @@ impl Own<'_, ExtensionsScope> {
                 if awaited == Some(&Awaited::Catalog) {
                     self.catalog_asked(false);
                 }
-                (None, Some(error.into()).filter(|_| !press.is_quiet))
+                (None, (!press.is_quiet).then(|| error.into()))
             }
         };
         self.answer(press, said);
@@ -1344,14 +1344,14 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.kernel.redraw();
-        if action == CustomizationAction::SignIn {
-            drop(guard);
-            return self.run_command(window, Command::AccountSignIn);
-        }
         let mut own = core.own::<ExtensionsScope>();
         let page = own.window(window).ok_or(HostError::UnknownWindow)?;
         match action {
-            CustomizationAction::SignIn => {}
+            CustomizationAction::SignIn => {
+                drop(own);
+                drop(guard);
+                return self.run_command(window, Command::AccountSignIn);
+            }
             CustomizationAction::SelectChannel(channel) => {
                 page.channel = channel;
                 page.search.clear();
@@ -3986,6 +3986,47 @@ mod tests {
         let rt = desk.start();
         let builtin = host(&rt).core.borrow().extensions.view.builtin.engine_config();
         assert_eq!(Value::Object(builtin), json!({ "agents": { "plan": { "hidden": true } } }), "it is kept");
+    }
+
+    /// A press never waits for the ledger. While its lane is busy the window goes on drawing what is on record,
+    /// and a second press does not overtake the first.
+    #[test]
+    fn a_press_waits_its_turn_off_the_frame_and_the_page_keeps_what_is_on_record_until_then() {
+        let desk = Desk::new("off-the-frame");
+        let offer = Offer::connector(false);
+        let key = offer.key();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        let (menu, published) = ("customization/detail:menu", desk.published());
+        let on_record = |rt: &Runtime<WindowShell>| (state(rt, &key), status(rt));
+        let before = on_record(&rt);
+        assert_eq!(before, (Some(PackageRuntimeState::NeedsAuth), says(Message::CustomizationWordSignIn)));
+        let press_entry = |rt: &mut Runtime<WindowShell>, at| {
+            press_only(rt, menu);
+            press_only(rt, &menu_item_key(menu, at));
+        };
+        let entry = |rt: &Runtime<WindowShell>, message: Message| {
+            let page = page(rt);
+            let entries = &page.component::<Menu>(menu).unwrap().entries;
+            let is_it = |entry: &MenuEntry| matches!(entry, MenuEntry::Item(item) if item.label == message.into());
+            entries.iter().position(is_it).unwrap()
+        };
+        let [switch, remove] =
+            [Message::CustomizationTurnOn, Message::CustomizationRemove].map(|message| entry(&rt, message));
+
+        let release = host(&rt).core.borrow_mut().hold_lane(LaneName::Host);
+        press_entry(&mut rt, switch);
+        assert_eq!(host(&rt).pending_background_jobs(), 2, "the press only queued the change");
+        assert_eq!(on_record(&rt), before);
+        press_entry(&mut rt, remove);
+        assert_eq!(on_record(&rt), before);
+        assert_eq!(desk.published(), published, "nothing was written yet");
+
+        release.send(()).unwrap();
+        settle(&mut rt);
+        assert_eq!((error(&rt), state(&rt, &key), status(&rt)), (None, None, None), "switched off, then removed");
+        assert_eq!(desk.published_package(&key), None);
     }
 
     /// What the user changes about the abilities of the engine is on record, on the page and with the engine.

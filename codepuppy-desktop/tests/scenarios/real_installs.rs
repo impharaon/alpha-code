@@ -35,6 +35,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use codepuppy_contracts::permissions::PermissionTier;
 use computer::*;
 use support::*;
 
@@ -631,6 +632,53 @@ fn every_manager_installs_where_it_usually_does() {
         let said = run.command("gem install --no-document --local ./cp-gem-1.0.0.gem", ONCE);
         assert!(said.cards.len() == 1 && said.cards[0].contains("你的账号不能写入那里"), "{said:#?}");
         said.is(1, &["write permissions"]);
+    });
+}
+
+/// A Python of pyenv has a folder of its own, where pip installs without being told to. The user is asked for that
+/// folder before it runs, once, and everybody finds the program. In an environment of the project it asks nobody.
+#[test]
+fn pip_installs_into_the_python_of_pyenv_it_runs_with() {
+    const NAME: &str = "pip_installs_into_the_python_of_pyenv_it_runs_with";
+    let sets_up = |computer: &Computer, _: &Path| {
+        computer.has_sources(&["cp-wheel", "cp-uv", "cp-pipx"]);
+        if computer.has_pyenv().is_some() {
+            write(&computer.folder.join("there"), b"");
+        }
+    };
+    on_a_computer(NAME, sets_up, |run| {
+        let computer = run.computer;
+        if !computer.folder.join("there").exists() {
+            return;
+        }
+        run.writes_in_the_project();
+        let version = computer.home().join(".pyenv/versions/3.11.0");
+        let wheel = |name: &str| format!("./{name}-1.0.0-py3-none-any.whl");
+
+        // An environment of the project is the project's, and nobody is asked for the folder of pyenv.
+        let own = "python3 -m venv .venv && . .venv/bin/activate && pip install --no-index";
+        run.command(&format!("{own} {} && cp-pipx", wheel("cp_pipx")), DENY).is(0, &["cp-pipx 1.0.0"]);
+        assert!(!version.join("bin/cp-pipx").exists());
+
+        // A no is a no, and nothing was put anywhere else.
+        let install = format!("pip3 install --no-index {}", wheel("cp_wheel"));
+        let said = run.command(&install, DENY);
+        said.asked_for(std::slice::from_ref(&version));
+        said.is(1, &["The user declined this tool call"]);
+        assert!(!version.join("bin/cp-wheel").exists() && !computer.home().join(".local/bin/cp-wheel").exists());
+
+        let said = run.command(&install, ONCE);
+        said.asked_for(std::slice::from_ref(&version));
+        said.is(1, &["Successfully installed cp-wheel-1.0.0", "cp-wheel: ready, call it by its name."]);
+        run.everybody_finds("cp-wheel");
+
+        // Where every command is asked about it is the card of the command that names the folder, and opens it for that
+        // alone.
+        run.begins_a_chat();
+        run.choose_tier(PermissionTier::Ask);
+        let said = run.command(&format!("python3 -m pip install --no-index {}", wheel("cp_uv")), ONCE);
+        said.named("pip", &wheel("cp_uv"), &version);
+        said.is(1, &["cp-uv: ready, call it by its name."]);
     });
 }
 

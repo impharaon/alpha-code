@@ -1,6 +1,8 @@
 //! Which single command installs a program for the whole computer, and what the user has to have agreed to before it
 //! runs outside the fence (`software-install-command.ts`; what brew may do is in `package-manager-plan.ts`).
 
+use std::path::{Path, PathBuf};
+
 use super::PlannedKind;
 use super::managers::{Installs, Manager, told_to_brew};
 
@@ -19,20 +21,26 @@ fn works_globally<'a, 'w>(
     words: &'a [&'w str],
     by: impl Fn(&Manager) -> Option<Installs>,
 ) -> Option<(&'static Manager, &'a [&'w str])> {
-    let (manager, args) = match words {
-        ["python" | "python3", "-m", module, args @ ..] if *module == "pip" => (Manager::called(module)?, args),
-        [name, args @ ..] => (Manager::called(name)?, args),
+    let (name, args) = match words {
+        ["python" | "python3", "-m", module, args @ ..] if *module == "pip" => (module, args),
+        [name, args @ ..] => (name, args),
         [] => return None,
     };
-    let (_, own) = parted(manager, args);
-    let verb = own.first().copied().unwrap_or_default();
-    let works = match by(manager)? {
-        Installs::By(verbs) => verbs.contains(&verb),
-        Installs::Globally(verbs) => verbs.contains(&verb) && is_global(manager, args),
-        Installs::Within(group, commands) => verb == group && own.get(1).is_some_and(|own| commands.contains(own)),
-        Installs::With(command, option) => verb == command && args.contains(&option),
+    let works = |manager: &&Manager| {
+        let (_, own) = parted(manager, args);
+        let verb = own.first().copied().unwrap_or_default();
+        by(manager).is_some_and(|by| match by {
+            Installs::By(verbs) => verbs.contains(&verb),
+            Installs::Globally(verbs) => verbs.contains(&verb) && is_global(manager, args),
+            Installs::Within(group, commands) => verb == group && own.get(1).is_some_and(|own| commands.contains(own)),
+            Installs::With(command, option) => verb == command && args.contains(&option),
+            Installs::Without(command, options) => {
+                let says = |arg: &&str| options.contains(&arg.split_once('=').map_or(*arg, |(option, _)| option));
+                verb == command && !args.iter().any(says)
+            }
+        })
     };
-    works.then_some((manager, args))
+    Manager::all_called(name).find(works).map(|manager| (manager, args))
 }
 
 /// The options among `args`, with the values of those that have one, and the words that are neither.
@@ -98,6 +106,43 @@ pub(super) fn assigned_name(word: &str) -> Option<&str> {
     let is_name =
         name.bytes().next().is_some_and(is_letter) && name.bytes().all(|byte| is_letter(byte) || byte.is_ascii_digit());
     is_name.then_some(name)
+}
+
+/// Where a shell is, and finds the same programs, once it has run `words` in `at`: `None` when nobody can tell without
+/// running them. `words` is `None` for a command that is not read.
+pub(super) fn goes_on_in(at: &Path, words: Option<&[String]>) -> Option<PathBuf> {
+    /// What changes which programs a shell finds, and by which version manager they are.
+    const CHANGES: [&str; 23] = [
+        ".",
+        "source",
+        "eval",
+        "exec",
+        "export",
+        "unset",
+        "set",
+        "typeset",
+        "declare",
+        "alias",
+        "unalias",
+        "hash",
+        "pushd",
+        "popd",
+        "conda",
+        "mamba",
+        "micromamba",
+        "activate",
+        "deactivate",
+        "workon",
+        "pyenv",
+        "asdf",
+        "mise",
+    ];
+    let words = words?;
+    match (words.get(program_index(words)).map(|name| last_part(name))?, words) {
+        ("cd", [_, to]) if !to.starts_with('-') => Some(at.join(to)),
+        ("cd", _) => None,
+        (name, _) => (!CHANGES.contains(&name)).then(|| at.to_path_buf()),
+    }
 }
 
 /// Which of `words` is the program, after what is written in front of it (`programIndex`).

@@ -12,9 +12,9 @@ use super::command::{singles, word_at_home};
 use super::homebrew::{first_executable, installation_of};
 use super::installer::interpreter_line;
 use super::installs::{
-    assigned_name, global_change, global_install, last_part, parted, program_index, runs_as_written,
+    assigned_name, global_change, global_install, goes_on_in, last_part, parted, program_index, runs_as_written,
 };
-use super::managers::{Held, Manager, PUTS_ON_THE_PATH, Told, VOLTA, is_understood};
+use super::managers::{Held, Installs, Manager, NOWHERE, PUTS_ON_THE_PATH, Told, VOLTA, is_understood};
 use super::{EnginePackageManagers, PlannedCommand, Variables};
 use crate::fence::SANDBOX_EXEC;
 use crate::fs_identity::{canonical_path, identity_of};
@@ -75,7 +75,7 @@ impl EnginePackageManagers {
     /// out.
     pub fn of_commands(&self, commands: &[String], cwd: &Path, fence: impl Fn() -> Option<String>) -> Vec<Destination> {
         let Some(home) = self.home() else { return Vec::new() };
-        let commands: Vec<_> = commands.iter().filter_map(|command| words_of(command, &home)).collect();
+        let commands: Vec<_> = commands.iter().map(|command| words_of(command, &home)).collect();
         self.destinations(&commands, cwd, &fence)
     }
 
@@ -90,13 +90,13 @@ impl EnginePackageManagers {
     ) -> Vec<Destination> {
         let Some(home) = self.home() else { return Vec::new() };
         let read = singles(text).unwrap_or_default();
-        let words =
-            read.iter().filter_map(|single| single.words.iter().map(|word| word_at_home(word.raw, &home)).collect());
-        let mut commands: Vec<Vec<String>> = words.collect();
+        let words = read.iter().map(|single| single.words.iter().map(|word| word_at_home(word.raw, &home)).collect());
+        let mut commands: Vec<Option<Vec<String>>> = words.collect();
         // What it is told in front of it is not among the words the user agreed to.
-        let is_read =
-            |words: &Vec<String>| commands.iter().any(|read| read[program_index(read)..] == *words || read == words);
-        let elsewhere: Vec<_> = approved.iter().filter(|words| !is_read(words)).cloned().collect();
+        let is_read = |words: &Vec<String>| {
+            commands.iter().flatten().any(|read| read[program_index(read)..] == *words || read == words)
+        };
+        let elsewhere: Vec<_> = approved.iter().filter(|words| !is_read(words)).cloned().map(Some).collect();
         commands.extend(elsewhere);
         self.destinations(&commands, cwd, &fence)
     }
@@ -121,15 +121,21 @@ impl EnginePackageManagers {
 
     fn destinations(
         &self,
-        commands: &[Vec<String>],
+        commands: &[Option<Vec<String>>],
         cwd: &Path,
         fence: &dyn Fn() -> Option<String>,
     ) -> Vec<Destination> {
         let mut ask = asked_once(fence);
-        commands.iter().filter_map(|words| self.destination(words, cwd, &mut ask)).collect()
+        let (mut found, mut at) = (Vec::new(), Some(cwd.to_path_buf()));
+        for words in commands {
+            found.extend(words.as_ref().and_then(|words| self.destination(words, cwd, at.as_deref(), &mut ask)));
+            at = at.and_then(|at| goes_on_in(&at, words.as_deref()));
+        }
+        found
     }
 
-    fn destination(&self, words: &[String], cwd: &Path, ask: Ask<'_>) -> Option<Destination> {
+    /// Where `words` goes, which a shell runs that was started in `cwd` and is `at` now, as long as that can be told.
+    fn destination(&self, words: &[String], cwd: &Path, at: Option<&Path>, ask: Ask<'_>) -> Option<Destination> {
         let (in_front, words) = words.split_at(program_index(words));
         let program = words.first()?;
         let name = last_part(program);
@@ -138,6 +144,8 @@ impl EnginePackageManagers {
             Some(found) => (Work::Installs, found.0.installs, found),
             None => global_change(&own).and_then(|found| Some((Work::Changes, found.0.changes?, found)))?,
         };
+        // Which Python one runs with is said by where it runs and by what ran before it.
+        let cwd = if matches!(by, Installs::Without(..)) { at? } else { cwd };
         let (options, named) = parted(manager, args);
         if named.first() == Some(&PUTS_ON_THE_PATH) {
             return None;
@@ -228,10 +236,18 @@ impl Asker<'_> {
     fn places(&self, variables: &Variables, ask: Ask<'_>) -> Option<Places> {
         let program = first_executable(self.program, self.cwd, variables)?;
         let leads_to = canonical_path(&program).ok()?;
-        let targets = match leads_to.file_name() {
+        let mut targets = match leads_to.file_name() {
             Some(name) if name == "volta-shim" => &VOLTA[..],
             _ => self.manager.targets,
         };
+        if !self.manager.otherwise.is_empty() {
+            let mut says = targets.iter().flat_map(|target| target.told);
+            match says.find_map(|told| self.told(*told, &program, variables, ask)) {
+                Some(folder) if folder == NOWHERE => return None,
+                Some(folder) if may_write(Path::new(&folder)) => {}
+                _ => targets = self.manager.otherwise,
+            }
+        }
         let mut places = Places::default();
         for target in targets {
             let folder = target.told.iter().find_map(|told| self.told(*told, &program, variables, ask))?;

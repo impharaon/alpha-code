@@ -564,6 +564,64 @@ fn goes(bench: &Bench, told: &[(&str, &str)], command: &str) -> Option<(Vec<Stri
     Some((folders, writes, engine.is_their_own(&to, fence)))
 }
 
+/// Without `--user` pip installs into the Python it runs with, when that is the user's and nobody else looks after it,
+/// and otherwise where `--user` says. Which Python that is nobody knows once another was put in front.
+#[test]
+fn pip_installs_into_the_python_it_runs_with() {
+    let bench = Bench::new("own-python", TELLS);
+    let home = bench.folder.join("home");
+    // It is the one of the home, unless a file where it is started names another, as with pyenv.
+    let says = r#"case "$*" in "-m site --user-base") echo "$HOME/python";;
+        "-I -c "*) if test -f version; then cat version; else cat "$HOME/version"; fi;; esac"#;
+    program(&bench.folder.join("bin/own-python"), &format!("#!/bin/sh\n{says}"));
+    symlink("own-python", bench.folder.join("bin/python3")).unwrap();
+    program(&bench.folder.join("bin/pip3"), &format!("#!{}/bin/own-python\n", bench.folder.display()));
+    for folder in ["home/3.1", "home/3.2", "project/sub"] {
+        fs::create_dir_all(bench.folder.join(folder)).unwrap();
+    }
+    let is = |at: &str, says: &str| fs::write(bench.folder.join(at).join("version"), says).unwrap();
+    let version = |name: &str| home.join(name).display().to_string();
+    let into = |folder: &str, own: bool| Some((vec![folder.to_owned()], vec![folder.to_owned()], own));
+    let user = ["/home/python/bin", "/home/python/lib/python"].map(str::to_owned).to_vec();
+    let user = Some((vec![String::from("/home/python")], user, true));
+
+    is("home", &version("3.1"));
+    for command in
+        ["pip3 install x", "python3 -m pip install -i https://mirror.example -r all.txt", "pip3 install -e ."]
+    {
+        assert_eq!(goes(&bench, &[], command), into("/home/3.1", true), "{command}");
+    }
+    assert_eq!(goes(&bench, &[], "pip3 install --user x"), user, "the command says it");
+    for elsewhere in ["--target=x", "--prefix /x", "-t x", "--dry-run", "--help"] {
+        assert_eq!(goes(&bench, &[], &format!("pip3 install {elsewhere} x")), None, "{elsewhere}");
+    }
+    // An environment, or a Python that pip refuses. One the user may not write, and one that does not say it.
+    for (said, goes_to) in [("/", None), ("/usr", user.clone()), ("", user)] {
+        is("home", said);
+        assert_eq!(goes(&bench, &[], "pip3 install x"), goes_to, "{said:?}");
+    }
+
+    is("home", &version("3.1"));
+    is("project/sub", &version("3.2"));
+    let path = format!("{}/bin:/usr/bin:/bin", bench.folder.display());
+    let engine = bench.engine_of(&[("HOME", home.to_str().unwrap()), ("PATH", &path)], None);
+    let fence = || Some(String::from("(version 1)(allow default)"));
+    let folders = |line: &[&str]| -> Vec<PathBuf> {
+        let line: Vec<_> = line.iter().map(|command| (*command).to_owned()).collect();
+        let found = engine.of_commands(&line, &bench.folder.join("project"), fence);
+        let text = engine.of_a_shell(&line.join(" && "), &[], &bench.folder.join("project"), fence);
+        assert_eq!(found, text);
+        found.into_iter().flat_map(|to| to.folders).collect()
+    };
+    assert_eq!(folders(&["ls", "pip3 install x"]), [home.join("3.1")]);
+    assert_eq!(folders(&["cd sub", "pip3 install x"]), [home.join("3.2")]);
+    for before in
+        [". .venv/bin/activate", "source \"$X\"", "export PATH=/x", "PATH=/x", "conda activate x", "cd \"$X\""]
+    {
+        assert!(folders(&[before, "pip3 install x"]).is_empty(), "{before}");
+    }
+}
+
 /// Each manager says itself where it installs, or its variables do, and an option of the command before either. Only
 /// what the user's own settings say is their own word.
 #[test]

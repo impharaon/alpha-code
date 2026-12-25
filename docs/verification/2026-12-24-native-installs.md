@@ -13,7 +13,7 @@ last_reviewed: 2026-12-25
 
 日期 2026-12-24 至 25，Refs impharaon/alpha-work#366。判据是 alpha-work `docs/specs/codepuppy-native-upgrade/execution-permissions.md`「权限生命周期」与「软件安装的两项验收」、同目录 `assets/permission-acceptance.json` 的场景编号，以及 `docs/specs/child-process-write-fence/spec.md` BR-07 至 BR-11。不以正式版的做法为准。
 
-覆盖 brew、npm、pnpm、yarn、bun、pip、pipx、uv、cargo、go、gem，以及 nvm、fnm、volta、asdf、mise 管理的 Node。port 和 mas 本机没有，标为待证。扩展声明的附加安装由应用自带的 `npx`、`uvx` 执行，已是安装器表里的一行，用真实扩展走一遍仍待证。
+覆盖 brew、npm、pnpm、yarn、bun、pip、pipx、uv、cargo、go、gem，以及 nvm、fnm、volta、asdf、mise 管理的 Node 和 pyenv 管理的 Python。port 和 mas 本机没有，标为待证。扩展声明的附加安装由应用自带的 `npx`、`uvx` 执行，已是安装器表里的一行，用真实扩展走一遍仍待证。
 
 ## 怎样测的
 
@@ -65,10 +65,12 @@ last_reviewed: 2026-12-25
 | 26 | 转到后台的长安装，结束时同样说明装在哪里、能不能用，失败了再试不用再批 | 22:35 补充 B | 只有安装器自己的输出，再试要再批 | 同左。超过时限的命令会自动转到后台，大的 `brew install` 都走这里 | 两端 | 结果回到对话时才算这次安装结束，说明和保留批准的规则与前台相同 | `register-policy.test.ts` 同一条用例的后台步骤，`what_npm_installs_…` 的 `cp-seventh` 一步 |
 | 27 | 用户的账号本来就写不进的地方（如 `/usr/share`）不弹卡，但要说明原因 | 5 失败时读到真实原因 | 弹目录卡，批准后仍写不进 | 不弹卡，只写「系统拒绝了这次写入」，没有说是账号没有权限 | 两端 | 宿主对这种地方单独作答，模型和改文件工具的卡片都读到「这个账号在这台电脑上没有权限写那里，应用里批准也打不开」，并建议换一个自己的目录 | `register-policy.test.ts`「a folder the system keeps from this user…」，`production_composition_g6` 的 `a_starting_engine_is_answered_…`，`nobody_is_asked_to_open_a_folder_they_may_not_write` |
 | 28 | 用户自己的文件放在别人的目录里（如管理员目录下的一份配置），仍然可以批准写入 | 「没有少掉能力」 | 弹卡，批准后能写 | 不弹卡，写不进 | 原生端（本任务 `57c58ca016` 带进来的） | 文件或目录有一个写得进就照旧问 | `wave1_engine_security` 的 `a_running_engine_learns_…`，`of-others/theirs.conf` 一行 |
+| 29 | pyenv 里（conda 同理，待证）直接 `pip install x`，程序装进这个 Python 自己的目录，装完叫得出名字 | 第 1、2 点 | 不问，装到 `~/.local`，对话和用户的终端都叫不出名字，pyenv 下还以失败结束 | 同左 | 两端 | 运行前问这个 Python 自己的目录：平时弹一张目录卡，「请求审批」档写在命令自己的卡上，都只有一张，批准就放开。项目里的虚拟环境不问。系统自带的 Python 用户改不了，pip 仍装到家目录，装完说明这个目录不在 `PATH` 上（目录的判断有单元用例，用系统 Python 实装一遍待证） | `pip_installs_into_the_python_of_pyenv_it_runs_with`，`codepuppy-platform` 的 `pip_installs_into_the_python_it_runs_with` |
 
-第 19 至 26 条先红后绿，红的是同一条用例：
+第 19 至 26 条和第 29 条先红后绿，红的是同一条用例：
 
 - 第 19 条在 `d792bbe304` 的宿主代码上：批准装一次 `cp-tiny` 之后，`npm uninstall -g` 不问就删掉了。
+- 第 29 条改动前用真实的 pyenv 和 pip 跑：一张卡都没有，`cp-wheel` 装进 `~/.local/bin`，命令以 `pyenv: cannot rehash` 失败。
 - 第 20、21 条在改动前的策略代码上六问错三问，第 25 条四问错两问，第 26 条少了说明。
 - 第 22 条用改动前的引擎包：重开应用后 `zsh: command not found: cp-other`。
 - 第 23 条：引擎被强行结束后等了 120 秒，`npm i -g` 仍在运行。
@@ -100,7 +102,7 @@ last_reviewed: 2026-12-25
 
 ## 批准的生命周期
 
-规则在 `codepuppy-permissions/src/installs.rs`，策略端在 `packages/ext/src/policy/install-approval.ts`。
+规则在 `codepuppy-permissions` 的 `installs.rs` 和 `write_locations.rs`，记录由 `codepuppy-storage` 的 `WriteLocationsStore` 一处写，策略端在 `packages/ext/src/policy/install-approval.ts`。
 
 | 场景编号 | 结果 |
 | --- | --- |
@@ -154,8 +156,8 @@ last_reviewed: 2026-12-25
 
 下面几项没有改动。
 
-1. **pyenv、conda 里的 `pip install x` 装到了别处。** 围栏里 pip 写不进这个 Python 自己的目录，改装到 `~/.local`，程序不在 `PATH` 上，对话和用户的终端都叫不出名字。在用户自己的终端里装，两处都能用。已定：正确的目录写在安装的同一张卡上，批准即放开，不多问一次；运行前问不出目录时照旧，装完说明叫不出名字及原因。待做。
-2. **port、mas 待证**，本机没有装。conda 同样没有装，上一条只在 pyenv 上测过。
+1. **pip 前面换过环境时问不出目录。** 同一行里先 `source …/activate`、`export`、`conda activate` 或 `pyenv global` 再 `pip install`，运行前不知道是哪一个 Python，照旧不问，装到哪里只有 pip 自己的输出说明。`cd 目录 && pip install` 按那个目录问。
+2. **port、mas 待证**，本机没有装。conda 同样没有装，第 29 条只在 pyenv 上测过。
 3. **yarn 第一次联网多一张网络卡。** `registry.yarnpkg.com` 不在随应用发布的已知站点里，`registry.npmjs.org` 在。卡片可以记住，是否列入由 owner 决定。
 4. **cargo 配置文件里的 `install.root` 没有读**，写在那里的目录仍是失败一次再弹目录卡。
 5. **三种情况没有测，待证。** 用户的系统代理指向一个关掉的端口（宿主读的是本机网络设置，用例不改它）；应用自己在安装中途崩溃；没有装苹果开发者工具的 Mac。

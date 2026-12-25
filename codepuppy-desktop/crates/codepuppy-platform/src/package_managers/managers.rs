@@ -32,6 +32,8 @@ pub(super) enum Installs {
     Within(&'static str, &'static [&'static str]),
     /// This one does with this option.
     With(&'static str, &'static str),
+    /// This one does unless one of these options says where it installs instead, or that it does not.
+    Without(&'static str, &'static [&'static str]),
 }
 
 impl Installs {
@@ -111,6 +113,8 @@ pub(super) struct Manager {
     pub valued: &'static [&'static str],
     /// Where it installs. Brew has a way of its own.
     pub targets: &'static [Target],
+    /// Where it installs when nobody says that, or the user may not write there.
+    pub otherwise: &'static [Target],
     /// Whether it takes the options of a command beside a question.
     pub hears_options: bool,
     /// Where it installs unless it is told otherwise, by folders of the home of the user.
@@ -129,6 +133,7 @@ const fn manager(names: &'static [&'static str], runner: Runner, installs: Insta
         flags: "g",
         valued: &[],
         targets: &[],
+        otherwise: &[],
         hears_options: false,
         usual: &[],
         told_by: &[],
@@ -291,6 +296,13 @@ const BUN: Manager = Manager {
 };
 const PIP: Manager = Manager {
     valued: &[
+        "-i",
+        "--index-url",
+        "--extra-index-url",
+        "-f",
+        "--find-links",
+        "-c",
+        "--constraint",
         "--proxy",
         "--cert",
         "--client-cert",
@@ -312,6 +324,29 @@ const PIP: Manager = Manager {
     told_by: &["PYTHONUSERBASE", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL"],
     ..manager(&["pip", "pip3"], Runner::Shell, Installs::With("install", "--user"))
 };
+/// Told nothing, it installs into the Python it runs with, which is that of a version manager or of conda then. The
+/// extension of the engine cannot tell that from the words, so its folder is asked about like that of a command without
+/// a card.
+const PIP_IN_ITS_PYTHON: Manager = Manager {
+    valued: PIP.valued,
+    targets: &[whole(&[Told::ItsPython(&["-I", "-c", ITS_FOLDER])], &["bin"])],
+    otherwise: PIP.targets,
+    ..manager(
+        &["pip", "pip3"],
+        Runner::Shell,
+        Installs::Without(
+            "install",
+            &["--user", "--target", "-t", "--prefix", "--root", "--python", "--dry-run", "--help", "-h"],
+        ),
+    )
+};
+/// Has a Python say its folder, or [`NOWHERE`] when pip installs nothing there for the whole computer: into an
+/// environment of one project, or into a Python that something else looks after, which pip refuses.
+const ITS_FOLDER: &str = "import os, sys, sysconfig
+managed = os.path.exists(os.path.join(sysconfig.get_path('stdlib'), 'EXTERNALLY-MANAGED'))
+print('/' if managed or sys.prefix != sys.base_prefix else sys.prefix)";
+/// What a manager says that installs nothing for the whole computer.
+pub(super) const NOWHERE: &str = "/";
 const UV: Manager = Manager {
     valued: &["--directory", "--project", "--cache-dir", "--python", "-p", "--config-file", "--color"],
     targets: &[
@@ -451,8 +486,8 @@ const MAS: Manager = Manager {
 /// These run one package and put nothing on the computer that is called by name.
 const RUNS_ONE: Manager = manager(&["uvx", "npx"], Runner::Application, Installs::By(&[]));
 
-const MANAGERS: [&Manager; 14] =
-    [&BREW, &NPM, &PNPM, &YARN, &BUN, &PIP, &PIPX, &UV, &CARGO, &GO, &GEM, &PORT, &MAS, &RUNS_ONE];
+const MANAGERS: [&Manager; 15] =
+    [&BREW, &NPM, &PNPM, &YARN, &BUN, &PIP, &PIP_IN_ITS_PYTHON, &PIPX, &UV, &CARGO, &GO, &GEM, &PORT, &MAS, &RUNS_ONE];
 
 /// Whether what an extension declares for its add-on with `program` is run by the launchers of the application.
 pub(super) fn is_run_by_the_application(program: &str) -> bool {
@@ -462,7 +497,12 @@ pub(super) fn is_run_by_the_application(program: &str) -> bool {
 impl Manager {
     /// The one whose program is called `name`.
     pub fn called(name: &str) -> Option<&'static Self> {
-        MANAGERS.into_iter().find(|manager| manager.names.contains(&name))
+        Self::all_called(name).next()
+    }
+
+    /// The same, once for each way it installs.
+    pub fn all_called(name: &str) -> impl Iterator<Item = &'static Self> {
+        MANAGERS.into_iter().filter(move |manager| manager.names.contains(&name))
     }
 
     /// The name it goes by.

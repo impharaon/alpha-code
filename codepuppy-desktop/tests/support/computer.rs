@@ -247,6 +247,36 @@ impl Computer {
         true
     }
 
+    /// The pyenv of this computer in the home of the user, with one version of Python, which every shell starts with.
+    /// Returns where that version is, when there is a pyenv and such a Python.
+    pub fn has_pyenv(&self) -> Option<PathBuf> {
+        let (pyenv, python) = (of_this_computer("pyenv")?, of_this_computer("python3.11")?);
+        let root = self.home().join(".pyenv");
+        for part in ["bin", "libexec", "pyenv.d", "completions"] {
+            copied(&pyenv.ancestors().nth(2).unwrap().join(part), &root.join(part));
+        }
+        let version = root.join("versions/3.11.0");
+        copied(python.ancestors().nth(2).unwrap(), &version);
+        // This one comes from a manager that keeps it for itself. What pyenv builds has no such note.
+        std::fs::remove_file(version.join("lib/python3.11/EXTERNALLY-MANAGED")).ok();
+        let pip = "import sys\nfrom pip._internal.cli.main import main\nsys.exit(main())\n";
+        for name in ["pip", "pip3"] {
+            let own = version.join("bin").join(name);
+            std::fs::remove_file(&own).ok();
+            script(&own, &format!("#!{}\n{pip}", version.join("bin/python3.11").display()));
+        }
+        write(&root.join("version"), b"3.11.0\n");
+        let path = [root.join("shims"), root.join("bin")];
+        let mut finds = Command::new(root.join("bin/pyenv"));
+        did(self
+            .has(&mut finds)
+            .arg("rehash")
+            .env("PYENV_ROOT", &root)
+            .env("PATH", format!("{}:{SYSTEM_PATH}", path[1].display())));
+        self.shells_start_with(&path, &format!("export PYENV_ROOT='{}'", root.display()));
+        Some(version)
+    }
+
     /// How many times somebody asked the registry for `package`.
     pub fn was_fetched(&self, package: &str) -> usize {
         let heard = std::fs::read_to_string(self.folder.join("registry/heard")).unwrap_or_default();
@@ -645,7 +675,7 @@ impl Run<'_> {
         }
     }
 
-    fn choose_tier(&mut self, tier: PermissionTier) {
+    pub fn choose_tier(&mut self, tier: PermissionTier) {
         let choice = match tier {
             PermissionTier::ReadOnly => "conversation/tier-read-only",
             PermissionTier::Ask => "conversation/tier-ask",

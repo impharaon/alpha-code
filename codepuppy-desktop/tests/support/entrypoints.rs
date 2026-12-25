@@ -38,7 +38,9 @@ use codepuppy_desktop::{
     ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, PlatformWriteHardening, Surface,
     UserFiles, WindowShell, compose_for_profile,
 };
-use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, JsonDocument};
+use codepuppy_engine::sidecar_wire::{
+    CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, JsonDocument, PluginRefusal,
+};
 use codepuppy_engine::{
     ConnectionIdentity, ConnectionSpec, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
     EngineLiveNotification, EngineReadError, HostReply, LiveEngineRegistrationSource, SidecarInbound,
@@ -1680,10 +1682,10 @@ impl EngineActivatorPort for Engine {
         drop(connections);
     }
 
-    fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+    fn signs_of_life(&self, _: EngineInstanceId) -> Option<(u64, Vec<PluginRefusal>)> {
         let mut state = self.state();
         state.beats += u64::from(!state.hung);
-        Some(state.beats)
+        Some((state.beats, Vec::new()))
     }
 
     fn end_hung(&self, instance: EngineInstanceId) {

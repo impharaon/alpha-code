@@ -1113,9 +1113,8 @@ impl HostCore {
         self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place()).ok();
     }
 
-    /// Looks once in a while whether the engines that run still give a sign of life: code of a package that does
-    /// not return holds up every chat, and no engine ends by itself for that. Such an engine is ended, and what
-    /// comes after that is as after any other loss of it.
+    /// Looks once in a while whether the code of a package in the engine that runs is still being loaded long after
+    /// that began: the chats of its folder wait for it. Such an engine makes room for one without that code.
     pub(super) fn follow_plugin_code(&mut self) {
         let now = self.kernel.clock.monotonic();
         if self.extensions.looked.is_some_and(|last| now.saturating_elapsed_since(last) < LOOK_NANOS) {
@@ -1126,7 +1125,7 @@ impl HostCore {
         let found = {
             // Whoever holds it is done soon.
             let Ok(mut host) = host.try_lock() else { return };
-            host.look_at_code(&engine.signs_of_life(), clock.as_ref())
+            host.look_at_code(engine.running_generation(), clock.as_ref())
         };
         self.extensions.looked = Some(now);
         if found.is_empty() {
@@ -1137,7 +1136,7 @@ impl HostCore {
             // Only now: the next engine finds held back what is not to be loaded any more.
             for event in found {
                 if let SupervisorEvent::GenerationFailed { generation, .. } = event {
-                    engine.end_hung(generation);
+                    engine.hangs(generation);
                 }
             }
             Box::new(move |own, _, _| {
@@ -2924,13 +2923,10 @@ mod tests {
         })
         .unwrap();
         // The engine lives; what it loads does not come to an end.
-        let beats = std::cell::Cell::new(0);
         let judged = |after: u32| {
             desk.clock.advance_millis(after);
             host.flush_background();
-            beats.set(beats.get() + 1);
-            let engines = BTreeMap::from([(GENERATION, beats.get())]);
-            host.core.borrow_mut().extensions_inline(|host, clock| host.look_at_code(&engines, clock))
+            host.core.borrow_mut().extensions_inline(|host, clock| host.look_at_code(Some(GENERATION), clock))
         };
         assert_eq!(judged(0), []);
         host.power_changed(PowerChange::WillSleep);

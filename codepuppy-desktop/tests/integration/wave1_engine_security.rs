@@ -31,6 +31,7 @@ use codepuppy_contracts::pipe_frame::{PipeFrame, StreamCloseReason};
 use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_engine::life::{Fact, Life, Need, Next};
 use codepuppy_engine::multiplexer::{NoBody, Settlement, encode_control};
 use codepuppy_engine::sidecar_wire::{CredentialsTable, ProcessFence, StartCommandInput, StartRefusal};
 use codepuppy_engine::{MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome, SettleReason, StartCommand};
@@ -406,7 +407,7 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
         };
     // Two post-activation crashes inside the window trip the threshold.
     for (index, generation) in [G1, G2].into_iter().enumerate() {
-        supervisor.engine_started(generation, &clock);
+        supervisor.engine_started(generation);
         let attempt = format!("att-{index}");
         begin(&mut supervisor, &attempt, generation, &clock).unwrap();
         supervisor.import_settled(&HostCodeAttemptId::new(attempt.as_str()).unwrap(), &clock).unwrap();
@@ -422,34 +423,26 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
     assert!(matches!(supervisor.quarantine_state(&package("flaky")), QuarantineState::Tripped { .. }));
     assert!(supervisor.excluded_packages().contains(&package("flaky")));
     let g3 = EngineGeneration::new(3);
-    supervisor.engine_started(g3, &clock);
+    supervisor.engine_started(g3);
     assert!(begin(&mut supervisor, "att-3", g3, &clock).is_err(), "a quarantined package does not run again");
     supervisor.reenable(&package("flaky")).unwrap();
     assert_eq!(supervisor.quarantine_state(&package("flaky")), QuarantineState::Clear);
 
-    // Sleep: an active package without heartbeats for longer than the stall limit is fine.
-    let mut supervisor = HostCodeSupervisor::default();
-    supervisor.engine_started(G1, &clock);
-    begin(&mut supervisor, "steady", G1, &clock).unwrap();
-    supervisor.import_settled(&HostCodeAttemptId::new("steady").unwrap(), &clock).unwrap();
-    supervisor.notify_system_sleep();
+    // Sleep: an engine with such code in it that gives no sign of life for longer than it may is fine.
+    let mut life = Life::default();
+    let looked = Fact::Looked { engine: G1, runs_code: Some(true) };
+    for fact in [Fact::Starts(G1), Fact::Heard(G1, Vec::new()), Fact::Started(G1), looked, Fact::Slept] {
+        life.take(fact, clock.monotonic());
+    }
     clock.advance_millis(10 * 60_000);
-    assert_eq!(supervisor.tick(&clock), [], "nothing is judged while asleep");
-    supervisor.notify_system_wake(&clock);
+    assert_eq!(life.next(Need::Nobody, clock.monotonic()), Next::Keep, "nothing is judged while asleep");
+    life.take(Fact::Woke, clock.monotonic());
     clock.advance_millis(20_000);
-    assert!(
-        !supervisor.tick(&clock).iter().any(|event| matches!(event, SupervisorEvent::GenerationFailed { .. })),
-        "the grace window covers the first heartbeat after wake"
-    );
+    let next = life.next(Need::Nobody, clock.monotonic());
+    assert_eq!(next, Next::Keep, "the grace window covers the first sign of life after wake");
     // Past the grace window, silence is a stall again.
     clock.advance_millis(60_000);
-    let stalled = supervisor.tick(&clock);
-    assert!(
-        stalled
-            .iter()
-            .any(|event| matches!(event, SupervisorEvent::GenerationFailed { reason: TripReason::HeartbeatStall, .. })),
-        "{stalled:?}"
-    );
+    assert_eq!(life.next(Need::Nobody, clock.monotonic()), Next::Now);
 }
 
 /// The conversation page over a real data root: files, history and approvals as a window has them.

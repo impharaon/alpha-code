@@ -39,7 +39,7 @@ use codepuppy_engine::configuration::HandOver;
 pub use codepuppy_engine::life::Aspect;
 use codepuppy_engine::life::{End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
-use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
+use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, PluginRefusal, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, SessionLine, UnattendedDelivery,
@@ -276,13 +276,13 @@ pub trait EngineActivatorPort: Send + Sync {
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport;
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
-    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can.
-    /// `None` for one that gives none, whose silence means nothing.
-    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<u64> {
+    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can, and
+    /// the plugins it would not load as it did so last. `None` for one that gives none, whose silence means nothing.
+    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<(u64, Vec<PluginRefusal>)> {
         None
     }
-    /// Ends an engine that gives no sign of life any more. Nobody asked it to end, and whoever
-    /// [watches](Self::watch_losses) hears of it as of any other that ends by itself.
+    /// Gives up an engine nothing comes from any more: [ending it](Self::deactivate_engine), which follows, waits for
+    /// nothing it would have to hear.
     fn end_hung(&self, _instance: EngineInstanceId) {}
     /// Tells `watcher` from now on about every engine that ends without being asked to. An
     /// activator that cannot notice one has nothing to tell.
@@ -557,7 +557,9 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
     }
 
     fn stop_instance(&self, handle: &EngineRuntimePorts, within_ms: u32) -> StopReport {
-        self.generations.let_go(handle.generation);
+        if self.generations.let_go(handle.generation) == Some(End::Silent) {
+            self.activator.end_hung(handle.instance);
+        }
         self.activator.deactivate_engine(handle.instance, within_ms)
     }
 
@@ -605,6 +607,8 @@ struct Instance {
     lists: u64,
     /// How often the user had closed a project just before it was started.
     closings: u64,
+    /// How often it had given a sign of life by the last look.
+    signs: Option<u64>,
 }
 
 impl Generations {
@@ -625,8 +629,8 @@ impl Generations {
         let registers_for = self.registers_for.get().map(|now| now());
         let lists = self.lists.load(Ordering::SeqCst);
         let closings = self.projects.get().map_or(0, UserProjects::closings);
-        let (engine, end, live) = (None, None, None);
-        let instance = Instance { key, generation: lease, engine, end, live, registers_for, lists, closings };
+        let (engine, end, live, signs) = (None, None, None, None);
+        let instance = Instance { key, generation: lease, engine, end, live, registers_for, lists, closings, signs };
         self.instances().insert(generation, instance);
         self.note(Fact::Starts(generation));
     }
@@ -636,16 +640,44 @@ impl Generations {
     }
 
     /// The only way [`Life`] hears of anything. How an engine ended is kept as long as the host has it: that is still
-    /// asked once another one was started.
-    fn note(&self, fact: Fact) {
+    /// asked once another one was started. Returns it when that is what ended it.
+    fn note(&self, fact: Fact) -> Option<End> {
         let mut instances = self.instances();
         let mut life = self.life();
         life.take(fact, self.clock.monotonic());
-        let latest = life.latest();
-        if let Some((generation, Some(end))) = latest
-            && let Some(instance) = instances.get_mut(&generation)
-        {
-            instance.end = Some(end);
+        let (generation, end) = life.latest()?;
+        let instance = instances.get_mut(&generation).filter(|instance| instance.end.is_none())?;
+        instance.end = end;
+        end
+    }
+
+    /// The engine of `generation` is gone by `fact`. Returns whether nobody wanted that: whoever used it hears of it.
+    fn lose(&self, generation: EngineGeneration, fact: Fact) -> bool {
+        let is_lost = self.note(fact).is_some_and(ended_by_itself);
+        if is_lost {
+            self.latest().take_if(|(held, _)| *held == generation);
+            *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
+        }
+        is_lost
+    }
+
+    /// The host looks after `instance`, the engine of `generation`.
+    fn look_after(
+        &self,
+        activator: &dyn EngineActivatorPort,
+        generation: EngineGeneration,
+        instance: EngineInstanceId,
+    ) {
+        if let Some((signs, refused)) = activator.signs_of_life(instance) {
+            let before = self.instances().get_mut(&generation).and_then(|engine| engine.signs.replace(signs));
+            if before != Some(signs) {
+                self.note(Fact::Heard(generation, refused));
+            }
+        }
+        let runs_code = self.answers.get().and_then(|answers| answers.runs_code(generation));
+        self.note(Fact::Looked { engine: generation, runs_code });
+        if activator.waits_for_another(instance) {
+            self.note(Fact::Waits(generation));
         }
     }
 
@@ -693,12 +725,12 @@ impl Generations {
     }
 
     fn started(&self, ports: &EngineRuntimePorts) {
+        // It may have ended already. Nobody looks after it before that.
+        self.note(Fact::Started(ports.generation));
         if let Some(instance) = self.instances().get_mut(&ports.generation) {
             instance.engine = Some(ports.instance);
             instance.live = Some(Arc::clone(&ports.live));
         }
-        // It may have ended already.
-        self.note(Fact::Started(ports.generation));
     }
 
     /// The engine started for `key` that has not ended.
@@ -731,11 +763,6 @@ impl Generations {
         (*started_for == now).then(|| (now, models.clone()))
     }
 
-    /// How the engine of `generation` ended, while the host has it.
-    fn end_of(&self, generation: EngineGeneration) -> Option<End> {
-        self.instances().get(&generation)?.end
-    }
-
     /// The start of an engine came to nothing, or nobody waited for it any more.
     fn not_started(&self, start: &EngineStart) {
         if !start.cancel.is_cancelled() {
@@ -745,16 +772,21 @@ impl Generations {
     }
 
     /// The host has the engine of `generation` end, whoever wanted that, and knows it no longer. Code of a package that
-    /// is still in it is not to blame. Never on the UI thread.
-    fn let_go(&self, generation: EngineGeneration) {
+    /// is still in it is to blame if nothing came from that engine any more. Returns how it ended. Never on the UI
+    /// thread.
+    fn let_go(&self, generation: EngineGeneration) -> Option<End> {
         self.note(Fact::LetGo(generation));
-        let gone = self.instances().remove(&generation);
+        let gone = self.instances().remove(&generation)?;
         self.latest().take_if(|(held, _)| *held == generation);
-        // Of one that ended by itself they heard as it did.
-        let was_to_end = gone.is_some_and(|instance| !instance.end.is_some_and(ended_by_itself));
-        if let (true, Some(answers)) = (was_to_end, self.answers.get()) {
-            answers.engine_let_go(generation);
+        if let Some(answers) = self.answers.get() {
+            match gone.end {
+                // They heard of it as it did.
+                Some(End::Broke) => {}
+                Some(End::Silent) => answers.engine_broke(generation, TripReason::HeartbeatStall),
+                Some(End::Planned | End::NotStarted) | None => answers.engine_let_go(generation),
+            }
         }
+        gone.end
     }
 }
 
@@ -765,14 +797,9 @@ const fn ended_by_itself(end: End) -> bool {
 
 impl EngineLossWatcher for Generations {
     fn engine_lost(&self, generation: EngineGeneration) {
-        self.note(Fact::Ended(generation));
-        if !self.end_of(generation).is_some_and(ended_by_itself) {
-            // It was to end.
-            return;
-        }
-        self.latest().take_if(|(held, _)| *held == generation);
-        *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
-        if let Some(answers) = self.answers.get() {
+        if self.lose(generation, Fact::Ended(generation))
+            && let Some(answers) = self.answers.get()
+        {
             answers.engine_broke(generation, TripReason::SidecarUnexpectedExit);
         }
     }
@@ -1197,7 +1224,9 @@ impl LazyEngine {
             match self.poll(starting) {
                 EnginePoll::Starting => return,
                 EnginePoll::Ready(held) => self.give_back(held),
-                EnginePoll::Failed(_) => self.generations.note(Fact::NotBroughtBack),
+                EnginePoll::Failed(_) => {
+                    self.generations.note(Fact::NotBroughtBack);
+                }
             }
             *brought_back = None;
         }
@@ -1207,7 +1236,9 @@ impl LazyEngine {
         match self.request(LeaseOwner::Application, EngineDemand::RECOVERY) {
             Ok(EngineAnswer::Ready(held)) => self.give_back(held),
             Ok(EngineAnswer::Starting(starting)) => *brought_back = Some(starting),
-            Err(_) => self.generations.note(Fact::NotBroughtBack),
+            Err(_) => {
+                self.generations.note(Fact::NotBroughtBack);
+            }
         }
     }
 
@@ -1255,23 +1286,14 @@ impl LazyEngine {
         }
     }
 
-    /// How often each engine that runs gave a sign of life so far, of those that give any.
-    pub(crate) fn signs_of_life(&self) -> BTreeMap<EngineGeneration, u64> {
-        let running: Vec<_> = {
-            let instances = self.generations.instances();
-            let running = instances.iter().filter(|(_, instance)| instance.end.is_none());
-            running.filter_map(|(generation, instance)| Some((*generation, instance.engine?))).collect()
-        };
-        let given = |(generation, engine)| Some((generation, self.activator.signs_of_life(engine)?));
-        running.into_iter().filter_map(given).collect()
+    /// The code of a plugin in the engine of `generation` does not come back, and is not to be loaded any more.
+    pub(crate) fn hangs(&self, generation: EngineGeneration) {
+        self.generations.note(Fact::Hangs(generation));
     }
 
-    /// Ends the engine of `generation`, which gives no sign of life any more. Never on the UI thread.
-    pub(crate) fn end_hung(&self, generation: EngineGeneration) {
-        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
-        if let Some(engine) = engine {
-            self.activator.end_hung(engine);
-        }
+    /// The computer `sleeps` from now on, or woke.
+    pub(crate) fn power_changed(&self, sleeps: bool) {
+        self.generations.note(if sleeps { Fact::Slept } else { Fact::Woke });
     }
 
     /// Has every engine that runs take up what changed about the packages
@@ -1280,15 +1302,19 @@ impl LazyEngine {
         self.activator.load_packages(builtin, is_new)
     }
 
-    /// Looks after the engine, as every now and then: one that is to make room for another though nobody needs one ends
-    /// here once it has nothing to do. Returns whether that other one is to start now.
+    /// Looks after the engine, as every now and then. One nothing comes from any more is lost here and now, and then
+    /// [ended](Self::settle_losses). One that is to make room for another though nobody needs one ends as soon as it has
+    /// nothing to do. Returns whether that other one is to start now.
     pub(crate) fn look_after(&self) -> bool {
         let Some((key, (engine, generation, instance))) = self.running() else { return false };
-        if self.activator.waits_for_another(instance) {
-            self.generations.note(Fact::Waits(engine));
-        }
-        if !matches!(self.generations.follows(Need::Nobody), Next::WhenIdle { .. }) {
-            return false;
+        self.generations.look_after(self.activator.as_ref(), engine, instance);
+        match self.generations.follows(Need::Nobody) {
+            Next::Now => {
+                self.generations.lose(engine, Fact::Replaced(engine));
+                return false;
+            }
+            Next::WhenIdle { .. } => {}
+            Next::Keep | Next::BringBack(_) | Next::UntilUsed | Next::GiveUp => return false,
         }
         // It may have taken up meanwhile what it was behind in.
         let follows = self.follows_for(engine, instance, Need::Nobody);

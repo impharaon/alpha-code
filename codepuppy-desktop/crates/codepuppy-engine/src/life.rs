@@ -92,8 +92,9 @@ pub enum Fact {
     Waits(EngineGeneration),
     /// It gave a sign of life, and says which plugins it would not load. One that never gives any is not judged by it.
     Heard(EngineGeneration, Vec<PluginRefusal>),
-    /// The host looks after it, as every few seconds, and says whether it `runs_code` of a plugin.
-    Looked { engine: EngineGeneration, runs_code: bool },
+    /// The host looks after it, as every few seconds, and says whether it `runs_code` of a plugin, unless that cannot
+    /// be told at this moment.
+    Looked { engine: EngineGeneration, runs_code: Option<bool> },
     /// Whoever watches the plugins says that the code of one does not come back.
     Hangs(EngineGeneration),
     /// The host has it end because that [follows](Next::Now) though somebody uses it.
@@ -254,7 +255,7 @@ impl Life {
             }
             Fact::Looked { engine: generation, runs_code } => {
                 let Some(engine) = self.present(generation) else { return };
-                engine.runs_code = runs_code;
+                engine.runs_code = runs_code.unwrap_or(engine.runs_code);
                 // Whatever was said while the host stood still, it could not hear.
                 if engine.looked.replace(now).is_some_and(|before| has_passed(before, GRACE, now)) {
                     self.wakes(now);
@@ -464,7 +465,8 @@ mod tests {
 
     #[test]
     fn an_engine_that_says_nothing_any_more_ends_and_sooner_where_a_plugin_may_stand_in_it() {
-        let look = |second, runs_code| (second, Looked { engine: ONE, runs_code });
+        let look = |second, runs_code| (second, Looked { engine: ONE, runs_code: Some(runs_code) });
+        let no_word_of_plugins = |second| (second, Looked { engine: ONE, runs_code: None });
         let heard = |second| (second, Heard(ONE, vec![]));
         let table = [
             ("in a plugin, a moment too soon", vec![look(5, true)], 29, Keep),
@@ -472,12 +474,14 @@ mod tests {
             ("without one, a moment too soon", vec![look(5, false)], 119, Keep),
             ("without one", vec![look(5, false)], 120, Now),
             ("the plugin is gone", vec![look(5, true), look(20, false)], 119, Keep),
+            ("it is there as far as anybody knows", vec![look(5, true), no_word_of_plugins(20)], 30, Now),
             ("it said something", vec![look(5, true), heard(20)], 49, Keep),
             ("and then nothing", vec![look(5, true), heard(20)], 50, Now),
             ("the computer sleeps", vec![look(5, true), (6, Slept)], 999, Keep),
             ("it has just woken", vec![look(5, true), (6, Slept), (99, Woke)], 158, Keep),
             ("it woke long ago", vec![look(5, true), (6, Slept), (99, Woke)], 159, Now),
             ("the host stood still itself", vec![look(5, true), look(40, true)], 99, Keep),
+            ("whatever it knows of the plugins", vec![look(5, true), no_word_of_plugins(40)], 99, Keep),
             ("and goes on", vec![look(5, true), look(40, true)], 100, Now),
             ("it says something as the computer woke", vec![look(5, true), (9, Woke), heard(10)], 68, Keep),
             ("a plugin that never finished loading", vec![(5, Hangs(ONE))], 5, Now),
@@ -589,7 +593,7 @@ mod tests {
             behind([Account]),
             Waits(ONE),
             Hangs(ONE),
-            Looked { engine: ONE, runs_code: true },
+            Looked { engine: ONE, runs_code: Some(true) },
             Replaced(ONE),
             LetGo(ONE),
             Ended(ONE),

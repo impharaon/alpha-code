@@ -190,24 +190,37 @@ impl<'a> Run<'a> {
         self.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
     }
 
+    /// Sends the engine `signal`, and returns its process.
+    fn signals_its_engine(&self, signal: &str) -> u32 {
+        let process = self.engine.process(EnginePurpose::Interactive).unwrap().pid();
+        assert!(Command::new("/bin/kill").args([signal, &process.to_string()]).status().unwrap().success());
+        process
+    }
+
     /// Ends the engine as a crash does, and returns its process.
     fn kills_its_engine(&self) -> u32 {
-        let process = self.engine.process(EnginePurpose::Interactive).unwrap().pid();
-        assert!(Command::new("/bin/kill").args(["-9", &process.to_string()]).status().unwrap().success());
-        process
+        self.signals_its_engine("-9")
     }
 
     /// The engine is gone, and nobody presses anything until the chat says what became of its turn.
     fn loses_its_engine(&mut self) {
         let process = self.kills_its_engine();
-        let clock = Arc::clone(&self.machine.world.clock);
+        self.gets_another_than(process, 10);
+    }
+
+    /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
+    /// runs. The clock goes on by `step` at a time; returns how many milliseconds went by.
+    fn gets_another_than(&mut self, process: u32, step: u32) -> u32 {
+        let (clock, passed) = (Arc::clone(&self.machine.world.clock), std::cell::Cell::new(0));
         self.wait("what became of the turn", |rt| {
-            clock.advance_millis(10);
+            clock.advance_millis(step);
+            passed.set(passed.get() + step);
             node(rt, CUT_OFF).is_some()
         });
         assert!(node(&self.rt, STOP).is_none() && node(&self.rt, "conversation/syncing").is_none());
         assert!(element(&self.rt, WINDOW_ERROR_KEY).is_none());
         assert_ne!(self.engine.process(EnginePurpose::Interactive).unwrap().pid(), process);
+        passed.get()
     }
 
     /// Ends the application and with it its engine.
@@ -1200,6 +1213,24 @@ fn an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on() {
         assert_eq!(told(&machine).len(), before + 2, "{command}");
     }
     assert!(std::path::Path::new(machine.world.directory().as_str()).join("notes.txt").exists());
+    run.quits();
+}
+
+/// `engineRestart`: the engine is there and says nothing any more, as when something in it does not come back. After two
+/// minutes, and no sooner, it goes for good and another one takes its place.
+#[test]
+fn an_engine_that_stands_still_in_a_turn_is_replaced_and_the_chat_goes_on() {
+    let machine = machine("chat-stands-still");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let held = run.is_answered("a long story", "once upon");
+    let process = run.signals_its_engine("-STOP");
+    let passed = run.gets_another_than(process, 1_000);
+    drop(held);
+    assert!((120_000..180_000).contains(&passed), "{passed}");
+    assert_eq!((rows(&run.rt), told(&machine).len()), (vec!["a long story".to_owned(), "once upon".to_owned()], 1));
+    run.asks("go on", "and so they did");
+    assert_eq!(told(&machine)[1], ["a long story", "go on"]);
     run.quits();
 }
 

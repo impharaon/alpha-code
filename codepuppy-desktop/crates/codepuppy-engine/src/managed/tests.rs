@@ -492,7 +492,8 @@ fn a_late_stop_of_a_replaced_engine_leaves_its_successor_running() {
     assert_eq!(stop(1), None);
     assert_eq!(second.state(), RuntimeState::Ready);
     assert!(stop(2).unwrap().is_released());
-    assert!(!group_runs(second.pid()));
+    // What was killed is there until the system has taken it away.
+    eventually("nothing of it is left", || !group_runs(second.pid()));
 }
 
 // ── working ─────────────────────────────────────────────────────────────────────────────────
@@ -977,13 +978,17 @@ fn a_signal_that_says_the_engine_is_broken_ends_it_whoever_listens() {
 #[test]
 fn an_engine_that_hangs_is_ended_from_outside_and_reported_as_any_other_loss() {
     let bench = Bench::new("hangs");
+    let hangs = |started: &StartedEngine| {
+        eventually("a heartbeat", || started.process.heartbeats() == 1);
+        let asking = thread::spawn({
+            let connection = started.connection.clone();
+            move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+        });
+        eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+        asking
+    };
     let started = bench.start();
-    eventually("a heartbeat", || started.process.heartbeats() == 1);
-    let asking = thread::spawn({
-        let connection = started.connection.clone();
-        move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
-    });
-    eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+    let asking = hangs(&started);
     assert!(lock(&bench.host.lost).is_empty() && group_runs(started.process.pid()), "it does not end by itself");
 
     let asked = Instant::now();
@@ -995,8 +1000,16 @@ fn an_engine_that_hangs_is_ended_from_outside_and_reported_as_any_other_loss() {
     assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
     assert!(bench.connections.is_empty() && !group_runs(started.process.pid()));
 
+    // Whoever stops one that was given up gives it no time to end by itself either.
     let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
-    assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
+    let next = bench.supervisor.start(&next).unwrap();
+    assert_eq!(next.process.state(), RuntimeState::Ready);
+    let asking = hangs(&next);
+    let asked = Instant::now();
+    next.process.give_up();
+    let stopped = bench.supervisor.stop_generation(next.process.purpose(), next.process.generation(), SOON).unwrap();
+    assert!(stopped.is_released() && asked.elapsed() < Duration::from_secs(4), "{stopped:?} {:?}", asked.elapsed());
+    assert!(asking.join().unwrap() && !group_runs(next.process.pid()));
 }
 
 #[test]

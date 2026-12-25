@@ -32,7 +32,7 @@ use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_account::FeatureAction as AccountAction;
-use plugin::{begins_to_load, install_plugin, loads};
+use plugin::{begins_to_load, install_plugin, install_plugin_called, loads};
 use support::*;
 
 const ASKED: &str = "sum up the notes";
@@ -110,12 +110,17 @@ impl Desk {
     fn is_ended(&mut self, count: usize) {
         let world = &self.world;
         until(&mut self.rt, "the end of the engine", |_| world.engine.state().ended_hung.len() == count);
+        // Whom it is put down to is recorded as it ends, and shown with the next look.
+        self.host.poll_background();
         self.host.flush_background();
     }
 
     fn is_held_back(&self) -> bool {
-        let state = self.host.package_state(&self.plugin, &InstallScope::Global);
-        matches!(state, Some(PackageRuntimeState::Quarantined(_)))
+        self.holds_back(&self.plugin)
+    }
+
+    fn holds_back(&self, plugin: &PackageId) -> bool {
+        matches!(self.host.package_state(plugin, &InstallScope::Global), Some(PackageRuntimeState::Quarantined(_)))
     }
 
     /// The page of the plugin says that it does not start.
@@ -217,6 +222,23 @@ fn plugin_code_that_never_ends_loading_is_held_back_at_once() {
     assert_eq!(send(&desk.world, &mut desk.rt, NEXT), session);
     assert_eq!(desk.begins(), HostCodeBeginReply::Refused(HostCodeError::Quarantined));
     assert_eq!((desk.world.engine.prompts_of(ASKED), desk.ended()), (1, 1));
+    desk.quits();
+}
+
+/// Another one that had loaded is in the same engine and ends with it. It is not to blame, nor taken for one that went
+/// down with the application when that is started the next time.
+#[test]
+fn a_plugin_beside_one_that_never_ends_loading_is_not_held_back() {
+    let mut desk = Desk::new("plugin-beside");
+    let other = install_plugin_called(&desk.world, &desk.host, "notes");
+    loads(&desk.world, &desk.host, &other);
+    assert!(matches!(desk.begins(), HostCodeBeginReply::Admitted(_)));
+    desk.passes(65_000);
+    desk.is_ended(1);
+    let held_back = |desk: &Desk| [&desk.plugin, &other].map(|plugin| desk.holds_back(plugin));
+    assert_eq!(held_back(&desk), [true, false]);
+    let desk = desk.starts_again(false);
+    assert_eq!(held_back(&desk), [true, false]);
     desk.quits();
 }
 

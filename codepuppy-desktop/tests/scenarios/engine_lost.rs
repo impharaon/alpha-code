@@ -116,6 +116,15 @@ impl Talk {
         refresh(&mut self.rt);
     }
 
+    /// `seconds` pass in which the application goes on by itself, waiting for no answer of its engine.
+    fn waits(&self, seconds: u32) {
+        for _ in 0..seconds / 5 {
+            self.world.clock.advance_millis(5_000);
+            self.host.poll_background();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// Whether the page only says that it loads.
     fn is_loading(&self) -> bool {
         node(&self.rt, LOADING).is_some() && element(&self.rt, READ_AGAIN).is_none()
@@ -162,6 +171,30 @@ fn a_turn_its_engine_ended_in_is_named_without_a_press_and_the_next_message_goes
     assert_eq!((talk.world.engine.start_count(), brought_back(&talk.host)), (starts + 1, 1));
     talk.goes_on();
     assert_eq!(talk.world.engine.start_count(), starts + 1);
+    talk.quits();
+}
+
+/// `engineRestart`: it neither ends nor answers, and every chat waits for it. It may be at something long, so it has two
+/// minutes, not counting those the computer slept. No package is in it that could be to blame.
+#[test]
+fn an_engine_that_says_nothing_any_more_makes_room_and_its_turn_is_named() {
+    let mut talk = Talk::begun("silent-turn");
+    let starts = talk.world.engine.start_count();
+    let ended = |talk: &Talk| talk.world.engine.state().ended_hung.len();
+    talk.world.engine.state().hung = true;
+    talk.waits(60);
+    talk.world.clock.advance_millis(3_600_000);
+    talk.waits(145);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!((ended(&talk), talk.world.engine.start_count()), (0, starts));
+    talk.waits(10);
+    until(&mut talk.rt, "the end of the engine", |_| talk.world.engine.state().ended_hung.len() == 1);
+    talk.passes(1_000);
+    talk.is_named();
+    assert_eq!((talk.world.engine.start_count(), brought_back(&talk.host)), (starts + 1, 1));
+    talk.goes_on();
+    talk.waits(300);
+    assert_eq!((ended(&talk), talk.world.engine.start_count()), (1, starts + 1), "the next one gives signs of life");
     talk.quits();
 }
 

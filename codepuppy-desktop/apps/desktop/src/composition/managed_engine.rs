@@ -42,10 +42,10 @@ use codepuppy_engine::sidecar_wire::{
     HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
     HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
     NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
-    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion, VideoUnderstandReply,
-    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
-    WriteScopeUnavailable,
+    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, PluginRefusal, ReloadOutcome,
+    SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion,
+    VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
+    WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -2446,8 +2446,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         lock(&self.running).remove(&instance);
     }
 
-    fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
-        Some(self.known(instance)?.running.get()?.0.heartbeats())
+    fn signs_of_life(&self, instance: EngineInstanceId) -> Option<(u64, Vec<PluginRefusal>)> {
+        let known = self.known(instance)?;
+        let (process, _) = known.running.get()?;
+        Some((process.heartbeats(), process.heartbeat().map(|beat| beat.refusals).unwrap_or_default()))
     }
 
     fn end_hung(&self, instance: EngineInstanceId) {

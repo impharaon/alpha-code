@@ -1486,7 +1486,7 @@ impl ExtensionsHost {
         clock: &dyn ClockPort,
     ) -> Self {
         let mut supervisor = HostCodeSupervisor::new(SupervisorPolicy::default());
-        supervisor.engine_started(generation, clock);
+        supervisor.engine_started(generation);
         let crate::composition::PackagesLedger { existing, create } = ledger;
         let ledger = match existing {
             Ok(Some(db)) => Ledger::Open(Box::new(db)),
@@ -2274,6 +2274,11 @@ impl ExtensionsHost {
     /// The host has the engine of `generation` end: that is how the loads end that are still in it.
     pub(super) fn host_code_let_go(&mut self, generation: EngineGeneration) {
         self.supervisor.planned_stop(generation);
+        self.end_loads_of(generation);
+    }
+
+    /// Records that the loads the engine of `generation` still has end with it as planned.
+    fn end_loads_of(&mut self, generation: EngineGeneration) {
         let of_it = self.attempts.iter().filter(|(_, load)| load.generation == generation);
         let loads: Vec<HostCodeAttemptId> = of_it.map(|(load, _)| load.clone()).collect();
         for load in loads {
@@ -2291,14 +2296,19 @@ impl ExtensionsHost {
         self.supervisor.notify_system_wake(clock);
     }
 
-    /// What the supervisor makes of the code of the packages in `engines`, those that run, each with how often it
-    /// gave a sign of life so far. It is for [`Self::record`] to keep, which needs the disk.
+    /// What the supervisor makes of the code of the packages in the engine that is `running`. It is for
+    /// [`Self::record`] to keep, which needs the disk.
     pub(super) fn look_at_code(
         &mut self,
-        engines: &BTreeMap<EngineGeneration, u64>,
+        running: Option<EngineGeneration>,
         clock: &dyn ClockPort,
     ) -> Vec<SupervisorEvent> {
-        self.supervisor.look(engines, clock)
+        self.supervisor.look(running, clock)
+    }
+
+    /// Whether the engine of `generation` has code of a package in it.
+    pub(super) fn runs_code(&self, generation: EngineGeneration) -> bool {
+        self.supervisor.runs_code(generation)
     }
 
     /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
@@ -2329,7 +2339,9 @@ impl ExtensionsHost {
                 SupervisorEvent::AttemptHealthy { attempt } => {
                     self.record_phase(attempt, HostCodePhase::Healthy).ok();
                 }
-                _ => {}
+                // It ends for one of them, and so do the others that are in it.
+                SupervisorEvent::GenerationFailed { generation, .. } => self.end_loads_of(*generation),
+                SupervisorEvent::PackageQuarantined { .. } => {}
             }
         }
         for event in events {

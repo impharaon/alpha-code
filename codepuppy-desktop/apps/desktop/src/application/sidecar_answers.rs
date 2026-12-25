@@ -233,6 +233,12 @@ impl InstalledPackages {
         let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
         Some(ask(&mut host))
     }
+
+    /// The same without a wait. `None` while somebody else asks.
+    fn glance<T>(&self, ask: impl FnOnce(&ExtensionsHost) -> T) -> Option<T> {
+        let host = self.host.upgrade()?;
+        host.try_lock().ok().map(|host| ask(&host))
+    }
 }
 
 /// How long an engine that asks for an install is kept waiting for the user. It gives up after twenty
@@ -572,6 +578,12 @@ impl SidecarAnswers {
         written
     }
 
+    /// Whether the engine of `generation` has code of a package in it. Waits for nothing: `None` when that cannot be told
+    /// at this moment.
+    pub fn runs_code(&self, generation: EngineGeneration) -> Option<bool> {
+        self.packages.glance(|host| host.runs_code(generation))
+    }
+
     /// The host has the engine of `generation` end. Whatever becomes of what it had loaded of the packages, none of
     /// them is to blame.
     pub fn engine_let_go(&self, generation: EngineGeneration) {
@@ -581,8 +593,8 @@ impl SidecarAnswers {
         }
     }
 
-    /// The engine of `generation` ended without being asked to. What it had loaded of the packages
-    /// may have brought it down, and one that keeps doing so is not loaded again.
+    /// The engine of `generation` ended without being asked to, or nothing came from it any more. What it had loaded of
+    /// the packages may have done that, and one that keeps doing so is not loaded again.
     pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
         // While the data root is cleared there is nothing of a package left to find.
         let Some(admitted) = self.admit() else { return };

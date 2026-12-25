@@ -36,7 +36,7 @@ impl Rig {
 
     fn start(&mut self, generation: u64) -> EngineGeneration {
         let generation = EngineGeneration::new(generation);
-        self.supervisor.engine_started(generation, &self.clock);
+        self.supervisor.engine_started(generation);
         generation
     }
 
@@ -222,11 +222,9 @@ fn a_stalled_import_trips_and_stops_its_generation_without_blaming_bystanders() 
     let generation = rig.start(1);
     rig.activate("ok", "bystander", generation);
     rig.begin("hang", "hanger", generation).unwrap();
-    rig.advance(30_000);
-    rig.supervisor.heartbeat(generation, &rig.clock);
+    rig.advance(59_999);
     assert!(rig.supervisor.tick(&rig.clock).is_empty());
-    rig.advance(30_000);
-    rig.supervisor.heartbeat(generation, &rig.clock);
+    rig.advance(1);
     let events = rig.supervisor.tick(&rig.clock);
     assert!(matches!(
         rig.supervisor.quarantine_state(&package("hanger")),
@@ -237,29 +235,28 @@ fn a_stalled_import_trips_and_stops_its_generation_without_blaming_bystanders() 
     assert_eq!(rig.supervisor.quarantine_state(&package("bystander")), QuarantineState::Clear);
 }
 
+/// When an engine counts as silent is decided where it is looked after (`codepuppy_engine::life`).
 #[test]
-fn a_lost_heartbeat_fails_the_generation_and_counts_once_per_package() {
+fn an_engine_that_fell_silent_counts_once_per_package_in_it() {
     let mut rig = Rig::new();
     let generation = rig.start(1);
     rig.activate("a1", "quiet", generation);
-    rig.advance(29_999);
-    assert!(rig.supervisor.tick(&rig.clock).is_empty());
-    rig.advance(1);
-    let events = rig.supervisor.tick(&rig.clock);
-    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall }));
-    assert_eq!(rig.phase("a1"), AttemptPhase::Failed { trip_reason: TripReason::HeartbeatStall });
-    assert!(quarantined(&events).is_empty(), "one stall is below the crash threshold");
-    assert!(rig.supervisor.tick(&rig.clock).is_empty(), "a failed generation is judged once");
+    let reason = TripReason::HeartbeatStall;
+    let failed = SupervisorEvent::AttemptFailed { attempt: attempt("a1"), package: package("quiet"), reason };
+    let events = rig.crash(generation, None, reason);
+    let expected = [failed, SupervisorEvent::GenerationFailed { generation, reason }];
+    assert_eq!(events, expected, "one stall is below the crash threshold");
+    assert_eq!(rig.phase("a1"), AttemptPhase::Failed { trip_reason: reason });
+    assert_eq!(rig.crash(generation, None, TripReason::SidecarUnexpectedExit), [], "it is judged once");
 }
 
 #[test]
-fn sleep_and_wake_never_trip_a_false_heartbeat_stall_or_handshake_timeout() {
+fn sleep_and_wake_never_trip_a_false_handshake_timeout() {
     let mut rig = Rig::new();
     let generation = rig.start(1);
     rig.activate("live", "awake", generation);
     rig.begin("loading", "importer", generation).unwrap();
     rig.advance(10_000);
-    rig.supervisor.heartbeat(generation, &rig.clock);
 
     rig.supervisor.notify_system_sleep();
     rig.advance(3_600_000); // the lid stayed closed for an hour
@@ -269,12 +266,11 @@ fn sleep_and_wake_never_trip_a_false_heartbeat_stall_or_handshake_timeout() {
     rig.advance(29_999);
     assert!(rig.supervisor.tick(&rig.clock).is_empty(), "still inside the grace window");
     rig.advance(29_000);
-    assert!(rig.supervisor.tick(&rig.clock).is_empty(), "heartbeat basis is the end of the grace window");
+    assert!(rig.supervisor.tick(&rig.clock).is_empty(), "an import has the whole of its time again");
     assert_eq!(rig.phase("live"), AttemptPhase::Active);
     assert_eq!(rig.phase("loading"), AttemptPhase::Importing);
 
-    // A heartbeat resumes normal supervision; a truly stalled import is still caught later.
-    rig.supervisor.heartbeat(generation, &rig.clock);
+    // One that truly stalls is still caught later.
     rig.advance(2_000);
     let events = rig.supervisor.tick(&rig.clock);
     assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HandshakeTimeout }));
@@ -282,62 +278,21 @@ fn sleep_and_wake_never_trip_a_false_heartbeat_stall_or_handshake_timeout() {
 }
 
 #[test]
-fn a_heartbeat_inside_the_grace_window_keeps_the_stall_clock_at_its_end() {
-    let mut rig = Rig::new();
-    let generation = rig.start(1);
-    rig.activate("live", "awake", generation);
-    rig.supervisor.notify_system_sleep();
-    rig.advance(600_000);
-    rig.supervisor.notify_system_wake(&rig.clock);
-    rig.advance(5_000);
-    rig.supervisor.heartbeat(generation, &rig.clock);
-    rig.advance(54_000); // 29 s after the grace window ended
-    assert!(rig.supervisor.tick(&rig.clock).is_empty());
-    rig.advance(1_000); // 30 s after the grace window ended
-    let events = rig.supervisor.tick(&rig.clock);
-    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall }));
-}
-
-#[test]
 fn without_the_grace_window_the_same_sleep_would_have_tripped() {
     let mut rig = Rig::new();
     let generation = rig.start(1);
-    rig.activate("live", "awake", generation);
+    rig.begin("loading", "importer", generation).unwrap();
     rig.advance(3_600_000);
     let events = rig.supervisor.tick(&rig.clock);
-    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall }));
+    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HandshakeTimeout }));
 }
 
 impl Rig {
-    /// The host looks `after` some time and finds that the engines gave so many signs of life by then.
-    fn look(&mut self, after: u32, engines: &[(EngineGeneration, u64)]) -> Vec<SupervisorEvent> {
+    /// The host looks `after` some time and finds that engine `running`.
+    fn look(&mut self, after: u32, running: Option<EngineGeneration>) -> Vec<SupervisorEvent> {
         self.advance(after);
-        self.supervisor.look(&engines.iter().copied().collect(), &self.clock)
+        self.supervisor.look(running, &self.clock)
     }
-}
-
-#[test]
-fn a_host_that_looks_again_and_again_finds_the_engine_that_fell_silent() {
-    let mut rig = Rig::new();
-    let (silent, lively) = (EngineGeneration::new(1), EngineGeneration::new(2));
-    rig.activate("a1", "quiet", silent);
-    rig.activate("a2", "good", lively);
-    // They took long to start, and have lived until they are seen for the first time.
-    assert_eq!(rig.look(31_000, &[(silent, 0), (lively, 0)]), []);
-    for beat in 1..=5 {
-        assert_eq!(rig.look(5_000, &[(silent, 0), (lively, beat)]), [], "{beat}");
-    }
-    let mut events = rig.look(5_000, &[(silent, 0), (lively, 6)]);
-    events.retain(|event| !matches!(event, SupervisorEvent::AttemptHealthy { .. }));
-    let reason = TripReason::HeartbeatStall;
-    assert_eq!(
-        events,
-        [
-            SupervisorEvent::AttemptFailed { attempt: attempt("a1"), package: package("quiet"), reason },
-            SupervisorEvent::GenerationFailed { generation: silent, reason },
-        ],
-        "the other goes on"
-    );
 }
 
 #[test]
@@ -349,10 +304,7 @@ fn code_that_hangs_while_it_is_loaded_is_held_back_as_soon_as_its_engine_counts_
             rig.activate("ok", bystander, generation);
         }
         rig.begin("hang", "hanger", generation).unwrap();
-        for _ in 0..6 {
-            assert_eq!(rig.look(5_000, &[(generation, 1)]), []);
-        }
-        rig.look(5_000, &[(generation, 1)]);
+        rig.crash(generation, None, TripReason::HeartbeatStall);
         let held = rig.supervisor.quarantine_state(&package("hanger"));
         assert!(matches!(held, QuarantineState::Tripped { reason: TripReason::HeartbeatStall, .. }), "{held:?}");
         assert_eq!(rig.supervisor.excluded_packages().len(), 1, "nobody else is");
@@ -365,25 +317,40 @@ fn an_engine_that_does_not_run_any_more_is_not_held_to_anything() {
     let generation = EngineGeneration::new(1);
     rig.activate("a1", "good", generation);
     rig.begin("a2", "slow", generation).unwrap();
-    rig.look(5_000, &[(generation, 1)]);
+    rig.look(5_000, Some(generation));
     for _ in 0..20 {
-        assert_eq!(rig.look(5_000, &[]), []);
+        assert_eq!(rig.look(5_000, None), []);
     }
 }
 
 /// As after a sleep of the computer that nobody told of.
 #[test]
-fn the_time_in_which_nobody_looked_is_not_silence() {
+fn the_time_in_which_nobody_looked_does_not_count() {
     let mut rig = Rig::new();
     let generation = EngineGeneration::new(1);
-    rig.activate("a1", "good", generation);
-    rig.look(5_000, &[(generation, 1)]);
-    assert_eq!(rig.look(3_600_000, &[(generation, 1)]), []);
+    rig.begin("a1", "slow", generation).unwrap();
+    rig.look(5_000, Some(generation));
+    assert_eq!(rig.look(3_600_000, Some(generation)), []);
     for _ in 0..11 {
-        assert_eq!(rig.look(5_000, &[(generation, 1)]), [], "it finds its feet first");
+        assert_eq!(rig.look(5_000, Some(generation)), [], "it has the whole of its time again");
     }
-    let failed = SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall };
-    assert!(rig.look(5_000, &[(generation, 1)]).contains(&failed), "and is held to it from then on");
+    let failed = SupervisorEvent::GenerationFailed { generation, reason: TripReason::HandshakeTimeout };
+    assert!(rig.look(5_000, Some(generation)).contains(&failed), "and is held to it from then on");
+}
+
+/// Whoever looks after the engine waits less long for one with such code in it.
+#[test]
+fn an_engine_has_code_in_it_from_its_load_to_its_end() {
+    let mut rig = Rig::new();
+    let (one, two) = (rig.start(1), rig.start(2));
+    let runs = |rig: &Rig| [one, two].map(|generation| rig.supervisor.runs_code(generation));
+    assert_eq!(runs(&rig), [false, false]);
+    rig.begin("a1", "good", one).unwrap();
+    assert_eq!(runs(&rig), [true, false]);
+    rig.supervisor.import_settled(&attempt("a1"), &rig.clock).unwrap();
+    assert_eq!(runs(&rig), [true, false]);
+    rig.supervisor.planned_stop(one);
+    assert_eq!(runs(&rig), [false, false]);
 }
 
 #[test]
@@ -393,7 +360,6 @@ fn active_attempts_become_healthy_after_the_healthy_period() {
     rig.activate("a1", "good", generation);
     for _ in 0..5 {
         rig.advance(12_000);
-        rig.supervisor.heartbeat(generation, &rig.clock);
         let events = rig.supervisor.tick(&rig.clock);
         if rig.phase("a1") == AttemptPhase::Healthy {
             assert_eq!(events, vec![SupervisorEvent::AttemptHealthy { attempt: attempt("a1") }]);

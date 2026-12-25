@@ -365,6 +365,8 @@ impl Running {
         if let Some(report) = stopped.filter(StopReport::is_released) {
             return report;
         }
+        // One whose pipe is closed hears nothing any more, and gets no time for what it would do then.
+        let drain = if self.link.has_ended() { Duration::ZERO } else { drain };
         // A degraded engine is drained instead; one already stopping is tried again.
         let _ = self.step(RuntimeEvent::Invalidate) || self.step(RuntimeEvent::Drain);
         let deadline = self.after(drain);

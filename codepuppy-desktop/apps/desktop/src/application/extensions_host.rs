@@ -2005,6 +2005,16 @@ impl ExtensionsHost {
         self.snapshot.publish_typed(proof, snapshot).map_err(|_| CustomizationError::SnapshotUnpublished)
     }
 
+    /// Says to the engine that starts that nothing is installed, where there is no ledger: nothing was published
+    /// then, and without any snapshot it runs none of the connectors of the user's own configuration either.
+    pub fn tell_nothing_installed(&self) {
+        if matches!(self.ledger, Ledger::NotCreated) {
+            // A folder it cannot be written to takes the configuration of the engine no more either, which ends
+            // that start.
+            self.snapshot.publish_nothing_installed().ok();
+        }
+    }
+
     /// Republishes from `committed` and finishes it. A read or publication that fails leaves the
     /// transaction committed and the last good snapshot in place: the next startup's recovery
     /// republishes it.

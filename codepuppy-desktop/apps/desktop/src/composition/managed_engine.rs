@@ -819,6 +819,13 @@ impl EngineDesk {
         self.admitted().map(|(answers, admitted)| answers.builtin_config(&admitted)).unwrap_or_default()
     }
 
+    /// Has the packages of the host say so to an engine that starts when none was ever installed.
+    fn tell_nothing_installed(&self) {
+        if let Some((answers, admitted)) = self.admitted() {
+            answers.tell_nothing_installed(&admitted);
+        }
+    }
+
     /// Whether the cloud tools would answer `engine` now: what it is told when it asks that itself.
     fn cloud_ready(&self, engine: &AskingEngine) -> bool {
         let Some((answers, admitted)) = self.admitted() else { return false };
@@ -1804,6 +1811,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let changes = self.desk.changes.load(Ordering::SeqCst);
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
+        self.desk.tell_nothing_installed();
         if !self.desk.ownership.end_left_behind(self.config.limits.drain) {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }

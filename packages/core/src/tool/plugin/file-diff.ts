@@ -1,5 +1,6 @@
 import { FileDiff } from "@opencode/schema/file-diff"
 import { formatPatch, structuredPatch } from "diff"
+import { MAX_COMPARED, wholeChange } from "./codepuppy-whole-change.js"
 
 export function fileDiff(
   file: string,
@@ -8,7 +9,9 @@ export function fileDiff(
   status: typeof FileDiff.Info.Type.status = "modified",
 ): typeof FileDiff.Info.Type {
   if (before === "" || after === "") return whole(file, before, after, status)
-  const patch = structuredPatch(file, file, before, after)
+  // codepuppy(alpha-work#366): a comparison without a limit holds the whole engine; past it the change is given whole.
+  const patch = structuredPatch(file, file, before, after, undefined, undefined, { maxEditLength: MAX_COMPARED })
+  if (!patch) return wholeChange(file, before, after, status)
   let additions = 0
   let deletions = 0
   for (const hunk of patch.hunks)

@@ -47,6 +47,17 @@ impl ApprovalsView {
         asked.map(|card| card.request.clone()).collect()
     }
 
+    /// The calls the engine waits for the user for, by the session each is of. One whose answer is on its way is none.
+    pub(super) fn unanswered(&self) -> BTreeMap<SessionId, BTreeSet<PartId>> {
+        let mut calls: BTreeMap<SessionId, BTreeSet<PartId>> = BTreeMap::new();
+        for card in self.pending.iter().filter(|card| card.asker == ApprovalAsker::Engine) {
+            if let Some(call) = &card.call {
+                calls.entry(card.session.clone()).or_default().insert(call.clone());
+            }
+        }
+        calls
+    }
+
     /// The requests the chat `session` or a subagent of it waits for, the oldest first.
     pub(super) fn of_chat<'a>(
         &'a self,

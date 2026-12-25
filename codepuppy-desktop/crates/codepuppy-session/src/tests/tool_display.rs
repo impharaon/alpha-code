@@ -4,10 +4,10 @@ use codepuppy_contracts::entities::{CanonicalToolId, RiskClassification, ToolAut
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use super::session;
-use super::timeline::{live, mid, pid};
+use super::timeline::{history, live, message, mid, pid};
 use crate::Command;
 use crate::service::SessionService;
-use crate::timeline::{PartContent, PartPayload, TimelineEvent};
+use crate::timeline::{HistoryExecution, HistoryPart, MessageRole, PartContent, PartPayload, TimelineEvent};
 use crate::tool_display::{
     CallFacts, MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, OwnTools, REDACTED, RedactionReason, ReportedToolCall,
     ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings,
@@ -369,4 +369,59 @@ fn a_report_that_vouches_for_nothing_says_only_how_the_call_stands() {
     assert!(!ours.summary.is_empty() && !ours.is_metadata_only());
     let later = card_after(2, ToolOrigin::Plugin, ToolAuthority::NotAsserted, ToolCallStatus::Unknown);
     assert_eq!(later, ToolDisplaySnapshotV1 { status: ToolCallStatus::Unknown, ..ours });
+}
+
+/// The user was still asked about each of these calls as the engine ended. Only the host knows that: the engines after it
+/// say of every call that had begun that nobody knows what became of it.
+#[test]
+fn a_call_the_user_was_still_asked_about_never_ran() {
+    use ToolCallStatus::{Completed, NotRun, Running, Unknown};
+    let calls = [
+        ("builtin::shell", ToolOrigin::Builtin, Running, [NotRun; 2]),
+        ("mcp:search:web_search", ToolOrigin::Mcp, Running, [NotRun; 2]),
+        ("builtin::execute", ToolOrigin::Builtin, Running, [Running, Unknown]),
+        ("builtin::generate_image", ToolOrigin::Builtin, Running, [Running, Unknown]),
+        ("plugin:notes:tidy", ToolOrigin::Plugin, Running, [Running, Unknown]),
+        ("builtin::read", ToolOrigin::Builtin, Completed, [Completed; 2]),
+    ];
+    let reported = |id: &str, origin, status| {
+        PartPayload::ToolCall(ReportedToolCall { status, ..report_of(id, origin, ToolAuthority::NotAsserted) })
+    };
+    let mut sessions = SessionService::new();
+    let stands = |sessions: &SessionService| {
+        let timeline = sessions.snapshot().timeline(&session("ses_1")).unwrap();
+        let parts = &timeline.message(&mid("msg_1")).unwrap().parts;
+        let status = |id: &str| match &parts.iter().find(|part| part.id == pid(id)).unwrap().content {
+            PartContent::ToolCall(call) => call.display.status,
+            other => panic!("{other:?}"),
+        };
+        calls.map(|(id, ..)| status(id))
+    };
+    let gives_up = |sessions: &mut SessionService, first: u64| {
+        for (seq, (id, origin, status, _)) in (first..).zip(calls) {
+            let part = reported(id, origin, if status == Running { Unknown } else { status });
+            let event = TimelineEvent::PartUpserted { message_id: mid("msg_1"), part_id: pid(id), part };
+            sessions.apply_live_event(session("ses_1"), live(2, seq, event));
+        }
+    };
+    for (seq, (id, origin, status, _)) in (1..).zip(calls) {
+        let part = reported(id, origin, status);
+        let event = TimelineEvent::PartUpserted { message_id: mid("msg_1"), part_id: pid(id), part };
+        sessions.apply_live_event(session("ses_1"), live(1, seq, event));
+    }
+    sessions.apply(Command::StreamDisconnected).unwrap();
+    let asked = calls.iter().map(|(id, ..)| pid(id)).collect();
+    sessions.apply(Command::EndUnanswered { session: session("ses_1"), calls: asked }).unwrap();
+    assert_eq!(stands(&sessions), calls.map(|(.., [at_once, _])| at_once));
+
+    // What the next engine has of them, and what it says as the chat goes on.
+    let kept = calls.map(|(id, origin, status, _)| {
+        let status = if status == Running { Unknown } else { status };
+        HistoryPart { id: pid(id), payload: reported(id, origin, status) }
+    });
+    let told = history(2, 1, vec![message("msg_1", MessageRole::Assistant, kept.into())], HistoryExecution::CutOff);
+    sessions.apply(Command::ApplyHistory { session: session("ses_1"), snapshot: told }).unwrap();
+    assert_eq!(stands(&sessions), calls.map(|(.., [_, later])| later));
+    gives_up(&mut sessions, 2);
+    assert_eq!(stands(&sessions), calls.map(|(.., [_, later])| later));
 }

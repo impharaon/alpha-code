@@ -190,24 +190,37 @@ impl<'a> Run<'a> {
         self.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
     }
 
+    /// Sends the engine `signal`, and returns its process.
+    fn signals_its_engine(&self, signal: &str) -> u32 {
+        let process = self.engine.process(EnginePurpose::Interactive).unwrap().pid();
+        assert!(Command::new("/bin/kill").args([signal, &process.to_string()]).status().unwrap().success());
+        process
+    }
+
     /// Ends the engine as a crash does, and returns its process.
     fn kills_its_engine(&self) -> u32 {
-        let process = self.engine.process(EnginePurpose::Interactive).unwrap().pid();
-        assert!(Command::new("/bin/kill").args(["-9", &process.to_string()]).status().unwrap().success());
-        process
+        self.signals_its_engine("-9")
     }
 
     /// The engine is gone, and nobody presses anything until the chat says what became of its turn.
     fn loses_its_engine(&mut self) {
         let process = self.kills_its_engine();
-        let clock = Arc::clone(&self.machine.world.clock);
+        self.gets_another_than(process, 10);
+    }
+
+    /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
+    /// runs. The clock goes on by `step` at a time; returns how many milliseconds went by.
+    fn gets_another_than(&mut self, process: u32, step: u32) -> u32 {
+        let (clock, passed) = (Arc::clone(&self.machine.world.clock), std::cell::Cell::new(0));
         self.wait("what became of the turn", |rt| {
-            clock.advance_millis(10);
+            clock.advance_millis(step);
+            passed.set(passed.get() + step);
             node(rt, CUT_OFF).is_some()
         });
         assert!(node(&self.rt, STOP).is_none() && node(&self.rt, "conversation/syncing").is_none());
         assert!(element(&self.rt, WINDOW_ERROR_KEY).is_none());
         assert_ne!(self.engine.process(EnginePurpose::Interactive).unwrap().pid(), process);
+        passed.get()
     }
 
     /// Ends the application and with it its engine.
@@ -1203,6 +1216,24 @@ fn an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on() {
     run.quits();
 }
 
+/// `engineRestart`: the engine is there and says nothing any more, as when something in it does not come back. After two
+/// minutes, and no sooner, it goes for good and another one takes its place.
+#[test]
+fn an_engine_that_stands_still_in_a_turn_is_replaced_and_the_chat_goes_on() {
+    let machine = machine("chat-stands-still");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let held = run.is_answered("a long story", "once upon");
+    let process = run.signals_its_engine("-STOP");
+    let passed = run.gets_another_than(process, 1_000);
+    drop(held);
+    assert!((120_000..180_000).contains(&passed), "{passed}");
+    assert_eq!((rows(&run.rt), told(&machine).len()), (vec!["a long story".to_owned(), "once upon".to_owned()], 1));
+    run.asks("go on", "and so they did");
+    assert_eq!(told(&machine)[1], ["a long story", "go on"]);
+    run.quits();
+}
+
 /// The same of an automation: its run is over once the engine is, says so, and is not started a second time.
 #[test]
 fn a_run_of_an_automation_ends_with_its_engine_and_says_so() {
@@ -1287,6 +1318,35 @@ fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     assert_eq!(told(&machine).last().unwrap().len(), 4, "it is told once");
     assert_eq!(status(&run), unknown, "nobody looked: {:?}", drawn(&run.rt));
     assert_eq!(ran(&machine), "begun\nended\n");
+    run.quits();
+}
+
+/// `engineRestart`: the user was still asked about a command as its engine ended, so it never ran. The card goes at once,
+/// the step says so, and it still does when the next engine, which only knows that the call had begun, gives it up.
+#[test]
+fn a_command_nobody_allowed_before_its_engine_was_gone_did_not_run() {
+    let machine = machine("chat-unanswered");
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    machine.gateway.calls_next("call_asked", "shell", &command_that_waits(&machine));
+    run.send("build it", SEND);
+    let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
+    run.wait("the card", asks);
+    run.kills_its_engine();
+    run.wait("the end of the card", |rt| !asks(rt));
+    unfold_steps(&mut run.rt);
+    let status = |run: &Run| label_of(&run.rt, "conversation/item-tool:call_asked");
+    let not_run = Some(String::from("Run of the test Not run"));
+    assert_eq!(status(&run), not_run, "no other engine had to say so: {:?}", drawn(&run.rt));
+    let clock = Arc::clone(&machine.world.clock);
+    run.wait("what became of the turn", |rt| {
+        clock.advance_millis(10);
+        node(rt, CUT_OFF).is_some()
+    });
+    assert_eq!(status(&run), not_run, "{:?}", drawn(&run.rt));
+    run.asks("go on", "it is built");
+    assert_eq!((status(&run), ran(&machine)), (not_run, String::new()), "{:?}", drawn(&run.rt));
     run.quits();
 }
 

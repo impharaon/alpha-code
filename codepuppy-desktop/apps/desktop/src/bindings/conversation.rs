@@ -80,6 +80,7 @@ const fn tool_status(status: ToolCallStatus) -> ToolStatusView {
         ToolCallStatus::Completed => ToolStatusView::Done,
         ToolCallStatus::Error => ToolStatusView::Error,
         ToolCallStatus::Unknown => ToolStatusView::Unknown,
+        ToolCallStatus::NotRun => ToolStatusView::NotRun,
     }
 }
 

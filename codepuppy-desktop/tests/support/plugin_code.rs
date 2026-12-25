@@ -18,7 +18,12 @@ use crate::packages::{PLUGIN_ENTRY, host_code, install, pid};
 
 /// Installs the plugin the user agreed to.
 pub fn install_plugin(world: &World, host: &DesktopHost) -> PackageId {
-    let definition = host_code("guard");
+    install_plugin_called(world, host, "guard")
+}
+
+/// Installs a plugin called `name`, to which the user agreed.
+pub fn install_plugin_called(world: &World, host: &DesktopHost, name: &str) -> PackageId {
+    let definition = host_code(name);
     host.install_package(&install(&definition, false, true)).unwrap();
     let snapshot = std::fs::read(world.root.compose().runtime_snapshot.path()).unwrap();
     let snapshot: Value = serde_json::from_slice(&snapshot).unwrap();

@@ -36,14 +36,17 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::configuration::HandOver;
+pub use codepuppy_engine::life::Aspect;
+use codepuppy_engine::life::{End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
-use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
+use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, PluginRefusal, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
-    LiveModelsFileAdapter, RegistersFor, Restarts, SessionLine, UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, SessionLine, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
+use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::package_managers::Destination;
@@ -263,33 +266,6 @@ impl std::fmt::Debug for EngineRuntimePorts {
     }
 }
 
-/// What an engine that runs can be behind in: it has it from its start, or could not take it up since.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Aspect {
-    /// Who it works for, where it calls models and with which keys of the user.
-    Account,
-    /// The folders it writes in: one the user took back is still open.
-    Folders,
-    /// The code of the packages and what else changed about them.
-    Packages,
-    /// The files it reads as it starts: the user's configuration, his endpoints and the lists of models.
-    Files,
-    /// The projects of the user: one he closed since may still be open in it. The activator does not know that.
-    Projects,
-}
-
-/// Nothing new begins on an engine that is behind in one of these: the user allows that no longer. With earlier files or
-/// packages, or a project that was closed, it takes the work all the same while something else runs in it, as the
-/// released client has it.
-const CLOSING: [Aspect; 2] = [Aspect::Account, Aspect::Folders];
-
-impl Aspect {
-    /// Whether `demand` goes by it: what only reads needs nothing of what changed in the files.
-    fn is_of(self, demand: EngineDemand) -> bool {
-        self != Self::Files || demand.begins_a_turn()
-    }
-}
-
 /// Starts, stops and leaves engines. Called off the UI thread only, once per instance.
 pub trait EngineActivatorPort: Send + Sync {
     /// Who runs the engines of this activator: only a managed one is ever stopped.
@@ -300,13 +276,13 @@ pub trait EngineActivatorPort: Send + Sync {
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport;
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
-    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can.
-    /// `None` for one that gives none, whose silence means nothing.
-    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<u64> {
+    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can, and
+    /// the plugins it would not load as it did so last. `None` for one that gives none, whose silence means nothing.
+    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<(u64, Vec<PluginRefusal>)> {
         None
     }
-    /// Ends an engine that gives no sign of life any more. Nobody asked it to end, and whoever
-    /// [watches](Self::watch_losses) hears of it as of any other that ends by itself.
+    /// Gives up an engine nothing comes from any more: [ending it](Self::deactivate_engine), which follows, waits for
+    /// nothing it would have to hear.
     fn end_hung(&self, _instance: EngineInstanceId) {}
     /// Tells `watcher` from now on about every engine that ends without being asked to. An
     /// activator that cannot notice one has nothing to tell.
@@ -331,8 +307,9 @@ pub trait EngineActivatorPort: Send + Sync {
     fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
         HandOver::NoneRuns
     }
-    /// Whether the engine works by an earlier `aspect` than counts now, so that only another one has it throughout:
-    /// the one place that says so. It waits for nothing, whichever thread asks.
+    /// Whether the engine works by an earlier `aspect` than counts now, so that only another one has it throughout.
+    /// [`Life`] says what follows from that. It waits for nothing, whichever thread asks. Which projects were closed it
+    /// does not know.
     fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool;
     /// Brings a running engine up to date with what its account calls models with now, as far as it
     /// takes that while it runs, and without waiting for it.
@@ -556,17 +533,19 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
                 cancel: context.cancel.clone(),
             };
             self.generations.starting(start.generation, context);
-            let ports =
-                self.activator.activate_engine(&start).inspect_err(|_| self.generations.gone(start.generation))?;
+            let ports = self.activator.activate_engine(&start).inspect_err(|_| self.generations.not_started(&start))?;
             self.note_readiness(ports.live.as_ref());
             // What the account calls models with may have changed while the engine started. Nobody
             // was given this one yet, so the start goes on with another.
             self.activator.refresh_models(ports.instance);
-            let is_closed = || CLOSING.into_iter().any(|aspect| self.activator.is_behind(ports.instance, aspect));
-            if context.cancel.is_cancelled() || !is_closed() {
+            let follows = || {
+                let generations = &self.generations;
+                generations.follows_for(self.activator.as_ref(), ports.generation, ports.instance, Need::Look)
+            };
+            if context.cancel.is_cancelled() || follows() != Some(Next::Now) {
                 break ports;
             }
-            self.generations.gone(ports.generation);
+            self.generations.let_go(ports.generation);
             if self.activator.deactivate_engine(ports.instance, SUPERSEDED_GRACE_MS) == StopReport::Unconfirmed {
                 return Err(StartFailure::with_leftovers("engine-superseded"));
             }
@@ -578,17 +557,20 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
     }
 
     fn stop_instance(&self, handle: &EngineRuntimePorts, within_ms: u32) -> StopReport {
-        self.generations.gone(handle.generation);
+        if self.generations.let_go(handle.generation) == Some(End::Silent) {
+            self.activator.end_hung(handle.instance);
+        }
         self.activator.deactivate_engine(handle.instance, within_ms)
     }
 
     fn disconnect_instance(&self, handle: &EngineRuntimePorts) {
-        self.generations.gone(handle.generation);
+        self.generations.let_go(handle.generation);
         self.activator.disconnect_engine(handle.instance);
     }
 }
 
-/// The engine generations handed out and what the engine of the latest registered.
+/// The engine generations handed out, what the engine of the latest registered and how each ended. Whatever is to
+/// follow from that [`Life`] says.
 struct Generations {
     /// The generation of the next start.
     next: AtomicU64,
@@ -602,9 +584,11 @@ struct Generations {
     /// The projects of the user ([`EngineOnDemand::open_projects`]).
     projects: OnceLock<UserProjects>,
     clock: Arc<dyn ClockPort>,
-    restarts: Mutex<Restarts>,
+    life: Mutex<Life>,
     /// The last one that ended by itself, until it is [asked for](LazyEngine::take_loss).
     lost: Mutex<Option<EngineGeneration>>,
+    /// Hears how each engine ended: code of a package may be to blame for that.
+    answers: OnceLock<SidecarAnswers>,
 }
 
 struct Instance {
@@ -612,8 +596,8 @@ struct Instance {
     generation: LeaseGeneration,
     /// Its name to the activator, once it runs.
     engine: Option<EngineInstanceId>,
-    /// It ended without being asked to.
-    lost: bool,
+    /// How it ended, once it has.
+    end: Option<End>,
     /// What the engine reports, kept until it is stopped, so what it said last can still be
     /// read once it is lost.
     live: Option<Arc<dyn EngineLivePort>>,
@@ -623,6 +607,8 @@ struct Instance {
     lists: u64,
     /// How often the user had closed a project just before it was started.
     closings: u64,
+    /// How often it had given a sign of life by the last look.
+    signs: Option<u64>,
 }
 
 impl Generations {
@@ -643,53 +629,124 @@ impl Generations {
         let registers_for = self.registers_for.get().map(|now| now());
         let lists = self.lists.load(Ordering::SeqCst);
         let closings = self.projects.get().map_or(0, UserProjects::closings);
-        let (engine, lost, live) = (None, false, None);
-        let instance = Instance { key, generation: lease, engine, lost, live, registers_for, lists, closings };
+        let (engine, end, live, signs) = (None, None, None, None);
+        let instance = Instance { key, generation: lease, engine, end, live, registers_for, lists, closings, signs };
         self.instances().insert(generation, instance);
+        self.note(Fact::Starts(generation));
     }
 
-    /// Whether `engine` may have a project open the user closed since it was started.
-    fn has_a_closed_project(&self, engine: EngineInstanceId) -> bool {
-        let instances = self.instances();
-        let closings = instances.values().find(|instance| instance.engine == Some(engine)).map(|it| it.closings);
-        closings.zip(self.projects.get()).is_some_and(|(closings, projects)| projects.closed_since(closings))
+    fn life(&self) -> MutexGuard<'_, Life> {
+        self.life.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn restarts(&self) -> MutexGuard<'_, Restarts> {
-        self.restarts.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The only way [`Life`] hears of anything. How an engine ended is kept as long as the host has it: that is still
+    /// asked once another one was started. Returns it when that is what ended it.
+    fn note(&self, fact: Fact) -> Option<End> {
+        let mut instances = self.instances();
+        let mut life = self.life();
+        life.take(fact, self.clock.monotonic());
+        let (generation, end) = life.latest()?;
+        let instance = instances.get_mut(&generation).filter(|instance| instance.end.is_none())?;
+        instance.end = end;
+        end
     }
 
-    fn started(&self, ports: &EngineRuntimePorts) {
-        if let Some(instance) = self.instances().get_mut(&ports.generation) {
-            instance.engine = Some(ports.instance);
-            instance.live = Some(Arc::clone(&ports.live));
-            // It may have ended already.
-            if !instance.lost {
-                self.restarts().runs(self.clock.monotonic());
+    /// The engine of `generation` is gone by `fact`. Returns whether nobody wanted that: whoever used it hears of it.
+    fn lose(&self, generation: EngineGeneration, fact: Fact) -> bool {
+        let is_lost = self.note(fact).is_some_and(ended_by_itself);
+        if is_lost {
+            self.latest().take_if(|(held, _)| *held == generation);
+            *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
+        }
+        is_lost
+    }
+
+    /// The host looks after `instance`, the engine of `generation`.
+    fn look_after(
+        &self,
+        activator: &dyn EngineActivatorPort,
+        generation: EngineGeneration,
+        instance: EngineInstanceId,
+    ) {
+        if let Some((signs, refused)) = activator.signs_of_life(instance) {
+            let before = self.instances().get_mut(&generation).and_then(|engine| engine.signs.replace(signs));
+            if before != Some(signs) {
+                self.note(Fact::Heard(generation, refused));
             }
+        }
+        let runs_code = self.answers.get().and_then(|answers| answers.runs_code(generation));
+        self.note(Fact::Looked { engine: generation, runs_code });
+        if activator.waits_for_another(instance) {
+            self.note(Fact::Waits(generation));
         }
     }
 
-    /// The engine started for `key` that did not end by itself.
+    /// What follows for `need` as it is now.
+    fn follows(&self, need: Need) -> Next {
+        self.life().next(need, self.clock.monotonic())
+    }
+
+    /// The same by all `instance`, the engine of `generation`, is behind in now. `None` when it is not the one that was
+    /// started last.
+    fn follows_for(
+        &self,
+        activator: &dyn EngineActivatorPort,
+        generation: EngineGeneration,
+        instance: EngineInstanceId,
+        need: Need,
+    ) -> Option<Next> {
+        self.note(Fact::Behind(generation, self.behind(activator, generation, instance)));
+        let life = self.life();
+        let is_last = life.latest().is_some_and(|(last, _)| last == generation);
+        is_last.then(|| life.next(need, self.clock.monotonic()))
+    }
+
+    /// All `instance`, the engine of `generation`, is behind in: what its activator says, the lists of models this
+    /// application kept since, and the projects the user closed since.
+    fn behind(
+        &self,
+        activator: &dyn EngineActivatorPort,
+        generation: EngineGeneration,
+        instance: EngineInstanceId,
+    ) -> BTreeSet<Aspect> {
+        let had = self.instances().get(&generation).map(|started| (started.lists, started.closings));
+        let (lists, closings) = had.unzip();
+        let is_behind = |aspect: &Aspect| {
+            activator.is_behind(instance, *aspect)
+                || match aspect {
+                    Aspect::Files => lists.is_some_and(|had| had != self.lists.load(Ordering::SeqCst)),
+                    Aspect::Projects => {
+                        closings.zip(self.projects.get()).is_some_and(|(had, projects)| projects.closed_since(had))
+                    }
+                    Aspect::Account | Aspect::Folders | Aspect::Packages => false,
+                }
+        };
+        Aspect::ALL.into_iter().filter(is_behind).collect()
+    }
+
+    fn started(&self, ports: &EngineRuntimePorts) {
+        // It may have ended already. Nobody looks after it before that.
+        self.note(Fact::Started(ports.generation));
+        if let Some(instance) = self.instances().get_mut(&ports.generation) {
+            instance.engine = Some(ports.instance);
+            instance.live = Some(Arc::clone(&ports.live));
+        }
+    }
+
+    /// The engine started for `key` that has not ended.
     fn of_key(&self, key: &ResourceKey) -> Option<(EngineGeneration, LeaseGeneration, EngineInstanceId)> {
         let instances = self.instances();
-        let mut running = instances.iter().filter(|(_, instance)| &instance.key == key && !instance.lost);
+        let mut running = instances.iter().filter(|(_, instance)| &instance.key == key && instance.end.is_none());
         running.find_map(|(engine, instance)| Some((*engine, instance.generation, instance.engine?)))
     }
 
-    /// Whether another list of models was kept since `engine` was started.
-    fn has_earlier_lists(&self, engine: EngineInstanceId) -> bool {
-        let lists = self.lists.load(Ordering::SeqCst);
-        self.instances().values().any(|instance| instance.engine == Some(engine) && instance.lists != lists)
-    }
-
     fn registered(&self, generation: EngineGeneration, facts: Result<EngineModelsSnapshot, CatalogError>) {
-        // Held while writing, so an engine that is lost right now is not kept as the running one.
+        // Held while writing, so an engine that ends right now is not kept as the running one.
         let instances = self.instances();
         let mut latest = self.latest();
         // A start that was given up may still come up after the one that took its place.
         let superseded = latest.as_ref().is_some_and(|(held, _)| *held > generation);
-        if !superseded && instances.get(&generation).is_some_and(|instance| !instance.lost) {
+        if !superseded && instances.get(&generation).is_some_and(|instance| instance.end.is_none()) {
             *latest = Some((generation, facts));
         }
     }
@@ -706,29 +763,44 @@ impl Generations {
         (*started_for == now).then(|| (now, models.clone()))
     }
 
-    fn is_restart_due(&self) -> bool {
-        self.restarts().is_due(self.clock.monotonic())
+    /// The start of an engine came to nothing, or nobody waited for it any more.
+    fn not_started(&self, start: &EngineStart) {
+        if !start.cancel.is_cancelled() {
+            self.note(Fact::NotStarted(start.generation));
+        }
+        self.let_go(start.generation);
     }
 
-    /// The engine that was to be brought back did not start.
-    fn did_not_start(&self) {
-        self.restarts().lost(self.clock.monotonic());
-    }
-
-    fn gone(&self, generation: EngineGeneration) {
-        self.instances().remove(&generation);
+    /// The host has the engine of `generation` end, whoever wanted that, and knows it no longer. Code of a package that
+    /// is still in it is to blame if nothing came from that engine any more. Returns how it ended. Never on the UI
+    /// thread.
+    fn let_go(&self, generation: EngineGeneration) -> Option<End> {
+        self.note(Fact::LetGo(generation));
+        let gone = self.instances().remove(&generation)?;
         self.latest().take_if(|(held, _)| *held == generation);
+        if let Some(answers) = self.answers.get() {
+            match gone.end {
+                // They heard of it as it did.
+                Some(End::Broke) => {}
+                Some(End::Silent) => answers.engine_broke(generation, TripReason::HeartbeatStall),
+                Some(End::Planned | End::NotStarted) | None => answers.engine_let_go(generation),
+            }
+        }
+        gone.end
     }
+}
+
+/// Whether nobody wanted the end of an engine that ran.
+const fn ended_by_itself(end: End) -> bool {
+    matches!(end, End::Broke | End::Silent)
 }
 
 impl EngineLossWatcher for Generations {
     fn engine_lost(&self, generation: EngineGeneration) {
-        let mut instances = self.instances();
-        if let Some(instance) = instances.get_mut(&generation) {
-            instance.lost = true;
-            self.latest().take_if(|(held, _)| *held == generation);
-            self.restarts().lost(self.clock.monotonic());
-            *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
+        if self.lose(generation, Fact::Ended(generation))
+            && let Some(answers) = self.answers.get()
+        {
+            answers.engine_broke(generation, TripReason::SidecarUnexpectedExit);
         }
     }
 }
@@ -929,9 +1001,9 @@ impl EngineDemand {
         self.subject != AUTOMATION_RUN
     }
 
-    /// Whether a turn begins with it, of the user or of an automation.
-    fn begins_a_turn(&self) -> bool {
-        [CONVERSATION_SEND, AUTOMATION_RUN].contains(&self.subject)
+    /// A turn begins with it, of the user or of an automation, or something only reads.
+    fn need(&self) -> Need {
+        if [CONVERSATION_SEND, AUTOMATION_RUN].contains(&self.subject) { Need::Turn } else { Need::Look }
     }
 }
 
@@ -963,8 +1035,9 @@ impl LazyEngine {
             registers_for: OnceLock::new(),
             projects: OnceLock::new(),
             clock: Arc::clone(&watch),
-            restarts: Mutex::default(),
+            life: Mutex::default(),
             lost: Mutex::default(),
+            answers: OnceLock::new(),
         });
         let owner = activator.engine_owner();
         activator.watch_losses(Arc::clone(&generations) as Arc<dyn EngineLossWatcher>);
@@ -1060,6 +1133,8 @@ impl LazyEngine {
 
     /// Hands `answers` to what starts the engines, before the first of them is started.
     pub(crate) fn answer_with(&self, answers: SidecarAnswers) {
+        // The composition hands them over once.
+        self.generations.answers.set(answers.clone()).ok();
         self.activator.answer_with(answers);
     }
 
@@ -1131,32 +1206,45 @@ impl LazyEngine {
         self.generations.lost.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    /// Starts an engine while the one that is gone `is_missed`: at once, but after a loss later each time, and only a
-    /// few times in a row ([`Restarts`]). It never waits, so it is called again and again. Nothing the earlier engine
-    /// was asked to do is asked of the next.
-    pub fn bring_back(&self, is_missed: bool) {
+    /// A chat ran on the engine that is gone, so another one is [brought back](Self::bring_back) however it ended.
+    pub fn left_a_chat(&self) {
+        self.generations.note(Fact::Missed);
+    }
+
+    /// Nobody waits any more for what the engine that is gone was at.
+    pub fn nobody_waits(&self) {
+        self.generations.note(Fact::NotMissed);
+    }
+
+    /// Starts the engine that is to come by itself ([`Next::BringBack`]), if any `may_start` now. It never waits, so it
+    /// is called again and again. Nothing the earlier engine was asked to do is asked of the next.
+    pub fn bring_back(&self, may_start: bool) {
         let mut brought_back = self.brought_back.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(starting) = &*brought_back {
             match self.poll(starting) {
                 EnginePoll::Starting => return,
                 EnginePoll::Ready(held) => self.give_back(held),
-                EnginePoll::Failed(_) => self.generations.did_not_start(),
+                EnginePoll::Failed(_) => {
+                    self.generations.note(Fact::NotBroughtBack);
+                }
             }
             *brought_back = None;
         }
-        if !is_missed || self.is_running(EnginePurpose::Interactive) || !self.generations.is_restart_due() {
+        if !may_start || self.generations.follows(Need::Nobody) != Next::BringBack(Duration::ZERO) {
             return;
         }
         match self.request(LeaseOwner::Application, EngineDemand::RECOVERY) {
             Ok(EngineAnswer::Ready(held)) => self.give_back(held),
             Ok(EngineAnswer::Starting(starting)) => *brought_back = Some(starting),
-            Err(_) => self.generations.did_not_start(),
+            Err(_) => {
+                self.generations.note(Fact::NotBroughtBack);
+            }
         }
     }
 
     /// Whether so many engines were lost in a row that none is brought back any more until somebody presses for one.
     pub fn stays_down(&self) -> bool {
-        self.generations.restarts().have_failed()
+        self.generations.follows(Need::Nobody) == Next::GiveUp
     }
 
     /// Reports every engine that ended by itself as broken, so that the next request gets a new one
@@ -1164,7 +1252,7 @@ impl LazyEngine {
     fn settle_losses(&self) {
         let lost: Vec<(EngineGeneration, ResourceKey, LeaseGeneration)> = {
             let instances = self.generations.instances();
-            let lost = instances.iter().filter(|(_, instance)| instance.lost);
+            let lost = instances.iter().filter(|(_, instance)| instance.end.is_some_and(ended_by_itself));
             lost.map(|(engine, instance)| (*engine, instance.key.clone(), instance.generation)).collect()
         };
         for (engine, key, generation) in lost {
@@ -1198,23 +1286,14 @@ impl LazyEngine {
         }
     }
 
-    /// How often each engine that runs gave a sign of life so far, of those that give any.
-    pub(crate) fn signs_of_life(&self) -> BTreeMap<EngineGeneration, u64> {
-        let running: Vec<_> = {
-            let instances = self.generations.instances();
-            let running = instances.iter().filter(|(_, instance)| !instance.lost);
-            running.filter_map(|(generation, instance)| Some((*generation, instance.engine?))).collect()
-        };
-        let given = |(generation, engine)| Some((generation, self.activator.signs_of_life(engine)?));
-        running.into_iter().filter_map(given).collect()
+    /// The code of a plugin in the engine of `generation` does not come back, and is not to be loaded any more.
+    pub(crate) fn hangs(&self, generation: EngineGeneration) {
+        self.generations.note(Fact::Hangs(generation));
     }
 
-    /// Ends the engine of `generation`, which gives no sign of life any more. Never on the UI thread.
-    pub(crate) fn end_hung(&self, generation: EngineGeneration) {
-        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
-        if let Some(engine) = engine {
-            self.activator.end_hung(engine);
-        }
+    /// The computer `sleeps` from now on, or woke.
+    pub(crate) fn power_changed(&self, sleeps: bool) {
+        self.generations.note(if sleeps { Fact::Slept } else { Fact::Woke });
     }
 
     /// Has every engine that runs take up what changed about the packages
@@ -1223,18 +1302,37 @@ impl LazyEngine {
         self.activator.load_packages(builtin, is_new)
     }
 
-    /// Ends every engine that has nothing to do and earlier code of the packages. Returns whether it ended one, in
-    /// whose place another is to start.
-    pub(crate) fn end_with_earlier_code(&self) -> bool {
-        let running: Vec<_> = {
-            let instances = self.generations.instances();
-            let known = instances.values().map(|instance| (instance.key.clone(), instance.generation, instance.engine));
-            known.collect()
-        };
-        let waits = |engine: Option<EngineInstanceId>| engine.is_some_and(|it| self.activator.waits_for_another(it));
-        let waiting = running.into_iter().filter(|(.., engine)| waits(*engine));
+    /// Looks after the engine, as every now and then. One nothing comes from any more is lost here and now, and then
+    /// [ended](Self::settle_losses). One that is to make room for another though nobody needs one ends as soon as it has
+    /// nothing to do. Returns whether that other one is to start now.
+    pub(crate) fn look_after(&self) -> bool {
+        let Some((key, (engine, generation, instance))) = self.running() else { return false };
+        self.generations.look_after(self.activator.as_ref(), engine, instance);
+        match self.generations.follows(Need::Nobody) {
+            Next::Now => {
+                self.generations.lose(engine, Fact::Replaced(engine));
+                return false;
+            }
+            Next::WhenIdle { .. } => {}
+            Next::Keep | Next::BringBack(_) | Next::UntilUsed | Next::GiveUp => return false,
+        }
+        // It may have taken up meanwhile what it was behind in.
+        let follows = self.follows_for(engine, instance, Need::Nobody);
+        let Some(Next::WhenIdle { is_awaited, .. }) = follows else { return false };
         // Whether anything holds it is decided as it is stopped.
-        waiting.filter(|(key, generation, _)| self.registry.expire_idle(key, *generation).is_ok()).count() > 0
+        self.registry.expire_idle(&key, generation).is_ok() && is_awaited
+    }
+
+    /// The engine of the conversations while one runs, with its key.
+    fn running(&self) -> Option<(ResourceKey, (EngineGeneration, LeaseGeneration, EngineInstanceId))> {
+        let key = self.key(EnginePurpose::Interactive).ok()?;
+        let running = self.generations.of_key(&key)?;
+        Some((key, running))
+    }
+
+    /// What follows for `need` of the engine `instance` of `generation` ([`Generations::follows_for`]).
+    fn follows_for(&self, generation: EngineGeneration, instance: EngineInstanceId, need: Need) -> Option<Next> {
+        self.generations.follows_for(self.activator.as_ref(), generation, instance, need)
     }
 
     /// Hands the user's own configuration to every engine that runs
@@ -1243,21 +1341,15 @@ impl LazyEngine {
         self.activator.hand_over_configuration(builtin)
     }
 
-    /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on;
-    /// the next request that finds it idle replaces it. One that nothing needs ends now, with the processes it
-    /// runs inside that fence.
+    /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on until
+    /// that is done. One that nothing needs ends now, with the processes it runs inside that fence.
     pub fn folder_taken_back(&self) {
         self.activator.folder_taken_back();
-        let running: Vec<_> = {
-            let instances = self.generations.instances();
-            let known = instances.values().map(|instance| (instance.key.clone(), instance.generation, instance.engine));
-            known.collect()
-        };
-        for (key, generation, engine) in running {
-            if engine.is_some_and(|engine| self.activator.is_behind(engine, Aspect::Folders)) {
-                // Whether anything holds it is decided as it is stopped.
-                self.registry.expire_idle(&key, generation).ok();
-            }
+        let Some((key, (engine, generation, instance))) = self.running() else { return };
+        // One that another takes the place of ends as it is [looked after](Self::look_after).
+        if let Some(Next::WhenIdle { is_awaited: false, .. }) = self.follows_for(engine, instance, Need::Nobody) {
+            // Whether anything holds it is decided as it is stopped.
+            self.registry.expire_idle(&key, generation).ok();
         }
     }
 
@@ -1268,16 +1360,11 @@ impl LazyEngine {
         self.key(demand.purpose).is_ok_and(|key| self.outdated_at_work(&key, demand))
     }
 
-    /// Whether the engine that runs for `purpose` still has a folder open the user took back.
-    fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
-        let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
-        running.is_some_and(|(.., instance)| self.activator.is_behind(instance, Aspect::Folders))
-    }
-
-    /// The same of the engine of `generation`.
-    pub(crate) fn has_a_folder_taken_back_in(&self, generation: EngineGeneration) -> bool {
+    /// Whether nothing new may run inside the fence of the engine of `generation`: it still has a folder open the user
+    /// took back.
+    pub(crate) fn keeps_out_of_the_fence_of(&self, generation: EngineGeneration) -> bool {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
-        engine.is_some_and(|engine| self.activator.is_behind(engine, Aspect::Folders))
+        engine.is_some_and(|engine| self.follows_for(generation, engine, Need::InTheFence) != Some(Next::Keep))
     }
 
     /// The variable `name` as the engine of `generation` has it.
@@ -1319,35 +1406,25 @@ impl LazyEngine {
         self.generations.lists.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn is_behind(&self, engine: EngineInstanceId, aspect: Aspect) -> bool {
-        self.activator.is_behind(engine, aspect)
-            || aspect == Aspect::Files && self.generations.has_earlier_lists(engine)
-            || aspect == Aspect::Projects && self.generations.has_a_closed_project(engine)
-    }
-
     /// Stops the engine of the conversations if it has read other files than there are now, whoever still reads from
     /// it. For somebody who knows that no work of the user runs in it.
     pub(crate) fn renew_for_files(&self) {
-        let Ok(key) = self.key(EnginePurpose::Interactive) else { return };
-        if let Some((_, generation, instance)) = self.generations.of_key(&key)
-            && self.is_behind(instance, Aspect::Files)
+        if let Some((key, (engine, generation, instance))) = self.running()
+            && self.generations.behind(self.activator.as_ref(), engine, instance).contains(&Aspect::Files)
         {
             self.registry.retire(&key, generation);
         }
     }
 
-    /// Stops the engine of `key` if it is behind in what `demand` goes by, so that the request at hand gets one that is
-    /// not. An engine that still has work keeps running, whoever asks: `true` then, where nothing new may begin on it.
+    /// Stops the engine of `key` if another is to take its place for `demand`, so that the request at hand gets that
+    /// one. An engine that still has work keeps running, whoever asks: `true` then, where nothing new may begin on it.
     fn outdated_at_work(&self, key: &ResourceKey, demand: EngineDemand) -> bool {
-        let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
+        let Some((engine, generation, instance)) = self.generations.of_key(key) else { return false };
         self.activator.refresh_models(instance);
-        let is_behind = |aspect: Aspect| aspect.is_of(demand) && self.is_behind(instance, aspect);
-        let is_closed = CLOSING.into_iter().any(is_behind);
-        if !is_closed && ![Aspect::Packages, Aspect::Files, Aspect::Projects].into_iter().any(is_behind) {
-            return false;
-        }
+        let follows = self.follows_for(engine, instance, demand.need());
+        let Some(Next::WhenIdle { takes_work, .. }) = follows else { return false };
         // Whether anything holds it is decided as it is stopped, so no work gets in between.
-        if self.registry.expire_idle(key, generation).is_ok() || !is_closed {
+        if self.registry.expire_idle(key, generation).is_ok() || takes_work {
             return false;
         }
         let runs = |slot: SlotView| slot.generation == generation && slot.state() == RuntimeState::Ready;
@@ -1542,7 +1619,8 @@ impl LazyEngine {
         demand: EngineDemand,
         call: impl FnOnce(&EngineConnectionHandle) -> T,
     ) -> Option<T> {
-        if !self.has_a_folder_taken_back(demand.purpose) {
+        let running = self.key(demand.purpose).ok().and_then(|key| self.generations.of_key(&key));
+        if !running.is_some_and(|(engine, ..)| self.keeps_out_of_the_fence_of(engine)) {
             return self.on_connection(demand, call);
         }
         let held = match self.request(LeaseOwner::Application, demand).ok()? {
@@ -1623,7 +1701,7 @@ impl LazyEngine {
     fn join(&self, generation: EngineGeneration, owner: LeaseOwner, demand: EngineDemand) -> Option<HeldEngine> {
         let (key, instance) = {
             let instances = self.generations.instances();
-            let running = instances.get(&generation).filter(|instance| !instance.lost)?;
+            let running = instances.get(&generation).filter(|instance| instance.end.is_none())?;
             (Arc::new(running.key.clone()), running.generation)
         };
         let activation = self.activation(demand, crate::runtime::scope_of(&owner)).ok()?;
@@ -2051,7 +2129,14 @@ impl LazyEngine {
 
     /// The account changed: engines of the earlier one stop and requests made under it end.
     pub fn account_changed(&self, epoch: AccountEpoch) {
+        // At once: the engine of the next one may start before this one has ended, however it does.
+        let latest = self.generations.life().latest();
+        if let Some((generation, None)) = latest {
+            self.generations.note(Fact::LetGo(generation));
+        }
         self.account_epoch.store(epoch.get(), Ordering::SeqCst);
+        // It may go on for some seconds, but not with the credentials of whoever is gone.
+        self.refresh_models();
         self.registry.invalidate(&FenceChange::Account(epoch));
         self.turns().clear();
     }

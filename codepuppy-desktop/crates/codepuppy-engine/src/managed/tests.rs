@@ -33,8 +33,8 @@ use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
-    EgressProxyEnv, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
-    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerReply,
+    EgressProxyEnv, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostCodeError, HostReply, HubInstallReply,
+    HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerReply,
     PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound, SkillConsentCommand,
     SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
@@ -229,6 +229,17 @@ impl Drop for Bench {
 /// Whether any process of the group `leader` led is left.
 fn group_runs(leader: u32) -> bool {
     Command::new("/bin/kill").args(["-0", "--", &format!("-{leader}")]).output().unwrap().status.success()
+}
+
+/// The leader of a group nobody else ends: its desktop is gone.
+struct EndsWithItsTest(u32);
+
+impl Drop for EndsWithItsTest {
+    fn drop(&mut self) {
+        if group_runs(self.0) {
+            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", self.0)]).output();
+        }
+    }
 }
 
 fn listens(connection: &EngineConnectionHandle) -> bool {
@@ -481,7 +492,8 @@ fn a_late_stop_of_a_replaced_engine_leaves_its_successor_running() {
     assert_eq!(stop(1), None);
     assert_eq!(second.state(), RuntimeState::Ready);
     assert!(stop(2).unwrap().is_released());
-    assert!(!group_runs(second.pid()));
+    // What was killed is there until the system has taken it away.
+    eventually("nothing of it is left", || !group_runs(second.pid()));
 }
 
 // ── working ─────────────────────────────────────────────────────────────────────────────────
@@ -943,17 +955,41 @@ fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
     assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
 }
 
+/// A signal that says the process is broken comes from the very instruction it goes back to once somebody listened:
+/// an engine that lets anybody listen takes a whole core and neither works nor ends.
+#[test]
+fn a_signal_that_says_the_engine_is_broken_ends_it_whoever_listens() {
+    let bench = Bench::new("broken");
+    let signals = [("SIGILL", 4), ("SIGTRAP", 5), ("SIGABRT", 6), ("SIGFPE", 8), ("SIGBUS", 10), ("SIGSEGV", 11)];
+    for (generation, (name, number)) in (1..).zip(signals.into_iter().chain([("SIGSYS", 12)])) {
+        let spec = ManagedEngineSpec { generation: EngineGeneration::new(generation), ..bench.spec() };
+        let started = bench.supervisor.start(&spec).unwrap();
+        let broken = EngineRequest::post(&["test", "broken"], &json!({ "signal": name }));
+        assert!(started.connection.send(&broken).is_err(), "{name}");
+        eventually(name, || !lock(&bench.host.lost).is_empty());
+        let lost = lock(&bench.host.lost).pop().unwrap();
+        let StopOutcome::AlreadyExited(status) = lost.report.process else { panic!("{name}: {lost:?}") };
+        let signal = format!("signal: {number} ({name})");
+        assert!(status.to_string().starts_with(&signal), "{signal}: {lost:?}");
+        assert!(!group_runs(started.process.pid()), "{name}");
+    }
+}
+
 /// Nothing in it hears a request to stop, and its pipe stays open for as long as it runs.
 #[test]
 fn an_engine_that_hangs_is_ended_from_outside_and_reported_as_any_other_loss() {
     let bench = Bench::new("hangs");
+    let hangs = |started: &StartedEngine| {
+        eventually("a heartbeat", || started.process.heartbeats() == 1);
+        let asking = thread::spawn({
+            let connection = started.connection.clone();
+            move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+        });
+        eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+        asking
+    };
     let started = bench.start();
-    eventually("a heartbeat", || started.process.heartbeats() == 1);
-    let asking = thread::spawn({
-        let connection = started.connection.clone();
-        move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
-    });
-    eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+    let asking = hangs(&started);
     assert!(lock(&bench.host.lost).is_empty() && group_runs(started.process.pid()), "it does not end by itself");
 
     let asked = Instant::now();
@@ -965,8 +1001,16 @@ fn an_engine_that_hangs_is_ended_from_outside_and_reported_as_any_other_loss() {
     assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
     assert!(bench.connections.is_empty() && !group_runs(started.process.pid()));
 
+    // Whoever stops one that was given up gives it no time to end by itself either.
     let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
-    assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
+    let next = bench.supervisor.start(&next).unwrap();
+    assert_eq!(next.process.state(), RuntimeState::Ready);
+    let asking = hangs(&next);
+    let asked = Instant::now();
+    next.process.give_up();
+    let stopped = bench.supervisor.stop_generation(next.process.purpose(), next.process.generation(), SOON).unwrap();
+    assert!(stopped.is_released() && asked.elapsed() < Duration::from_secs(4), "{stopped:?} {:?}", asked.elapsed());
+    assert!(asking.join().unwrap() && !group_runs(next.process.pid()));
 }
 
 #[test]
@@ -986,6 +1030,36 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
     // Closes the engine's input, as the end of this process would.
     link.end();
     eventually("it exits", || matches!(child.try_status(), Ok(Some(status)) if status.success()));
+}
+
+/// The desktop was killed while the engine runs a loop of a plugin: no message and no timer of that thread is handled any
+/// more, and nobody is left to end it from outside.
+#[test]
+fn an_engine_that_stands_still_does_not_outlive_the_desktop() {
+    let bench = Bench::new("orphan-stands");
+    let pid = bench.root.join("pid");
+    let entry = bench.entry(&format!(
+        "import {{ spawn }} from 'node:child_process'
+         import {{ writeFileSync }} from 'node:fs'
+         spawn(process.execPath, ['--eval', 'setTimeout(() => {{}}, 600000)'], {{ stdio: 'ignore' }})
+         writeFileSync({pid:?}, String(process.pid))
+         for (;;);"
+    ));
+    let mut desktop = RawBridge::under_a_desktop_of_its_own(&entry);
+    let leader = || std::fs::read_to_string(&pid).ok()?.parse::<u32>().ok();
+    eventually("the engine runs", || leader().is_some());
+    let leader = leader().unwrap();
+    let _left = EndsWithItsTest(leader);
+    // As long as the desktop is there it may stand as long as it likes: only the desktop says when that is too long.
+    thread::sleep(HOST_GONE_GRACE * 4);
+    assert!(group_runs(leader));
+
+    let killed = Instant::now();
+    desktop.child.kill().unwrap();
+    desktop.child.wait().unwrap();
+    drop(desktop.child.stdin.take());
+    eventually("nothing of it is left", || !group_runs(leader));
+    assert!(killed.elapsed() >= HOST_GONE_GRACE, "it had its time to end by itself: {:?}", killed.elapsed());
 }
 
 #[test]
@@ -1040,15 +1114,33 @@ struct RawBridge {
     frames: std::sync::mpsc::Receiver<PipeFrame>,
 }
 
+/// How long an engine without a desktop has in [`RawBridge::under_a_desktop_of_its_own`].
+const HOST_GONE_GRACE: Duration = Duration::from_millis(200);
+
 impl RawBridge {
     fn start(entry: &Path) -> Self {
-        let mut child = Command::new(on_path("node"))
-            .args(["--eval", PARENT_PORT_BRIDGE, "--"])
-            .arg(entry)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut node = Command::new(on_path("node"));
+        Self::of(node.args(["--eval", PARENT_PORT_BRIDGE, "--"]).arg(entry))
+    }
+
+    /// The same below a process that stands for the desktop: it leads the engine's group no more than the real one does,
+    /// and a test can kill it. The engine waits a shorter time than in earnest, and looks for the desktop more often.
+    fn under_a_desktop_of_its_own(entry: &Path) -> Self {
+        let mut bridge = PARENT_PORT_BRIDGE.to_owned();
+        for (name, value) in [("HOST_GONE_GRACE_MS", HOST_GONE_GRACE.as_millis()), ("HOST_LOOK_MS", 20)] {
+            let at = bridge.find(&format!("const {name} = ")).unwrap_or_else(|| panic!("the bridge has no {name}"));
+            let end = at + bridge[at..].find('\n').unwrap();
+            bridge.replace_range(at..end, &format!("const {name} = {value}"));
+        }
+        let mut shell = Command::new("/bin/sh");
+        // With job control what it starts leads a group of its own.
+        shell.args(["-c", "set -m; \"$@\" & wait", "desktop"]).arg(on_path("node"));
+        Self::of(shell.args(["--eval", &bridge, "--"]).arg(entry))
+    }
+
+    fn of(command: &mut Command) -> Self {
+        let mut child =
+            command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let (sender, frames) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -1308,6 +1400,33 @@ fn an_engine_tells_of_each_model_step_once_and_only_a_host_that_reads_it() {
     let refused = engine.output().iter().filter(|line| line.contains("an engine diagnostic was not taken")).count();
     assert_eq!(refused, 1, "{:?}", engine.output());
     assert_eq!(printed(&engine, "[codepuppy] a diagnostic was not sent: the pipe is full"), 1, "{:?}", engine.output());
+}
+
+/// The entry says it with every beat (`packages/ext/host/main/sidecar.ts`), and nobody else knows it.
+#[test]
+fn a_beat_says_which_plugins_the_engine_would_not_run() {
+    let bench = Bench::new("refusals");
+    let process = start_with(
+        &bench,
+        &bench.supervisor,
+        "const refused = { packageId: 'com.example.notes', scopeKey: 'global', entryId: 'main', directory: '/work/repo' }
+         const beat = (refusals) => port.postMessage({ type: 'engine.heartbeat', refusals })
+         told('refused', () => beat([{ ...refused, code: 'policy-denied' }]))
+         told('runs again', () => beat([]))",
+    );
+    let says = |what: &str| {
+        let beats = process.heartbeats();
+        tell(&process, what, None);
+        eventually(what, || process.heartbeats() > beats);
+        process.heartbeat().unwrap().refusals
+    };
+    eventually("a heartbeat", || process.heartbeats() == 1);
+    let refused = says("refused");
+    assert_eq!(
+        refused.iter().map(|one| (one.package_id.as_str(), one.code)).collect::<Vec<_>>(),
+        [("com.example.notes", HostCodeError::PolicyDenied)]
+    );
+    assert_eq!(says("runs again"), []);
 }
 
 /// How often the engine printed `line`.

@@ -26,8 +26,8 @@ pub mod unsent;
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId,
-    WorkspaceId,
+    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId, SessionId,
+    WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -468,6 +468,11 @@ pub enum Command {
     },
     /// The engine event stream dropped; every timeline waits for a history snapshot.
     StreamDisconnected,
+    /// The engine ended while the user was still asked about these calls of `session`.
+    EndUnanswered {
+        session: SessionId,
+        calls: BTreeSet<PartId>,
+    },
     /// The event stream is back under `generation`.
     StreamReconnected {
         generation: EngineGeneration,

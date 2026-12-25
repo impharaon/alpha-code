@@ -14,7 +14,9 @@ import { Console } from "node:console"
 import { EventEmitter } from "node:events"
 import { writeSync } from "node:fs"
 import * as http from "node:http"
+import { constants } from "node:os"
 import { pathToFileURL } from "node:url"
+import { Worker } from "node:worker_threads"
 
 const CONTROL = 1
 const STREAM_OPEN = 2
@@ -30,6 +32,8 @@ const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 const ENVELOPE_VERSION = 1
 /** The entry closes the engine within five seconds of a stop; this only catches one that does not. */
 const HOST_GONE_GRACE_MS = 6_000
+/** How often it is looked whether the host still runs. */
+const HOST_LOOK_MS = 1_000
 const ENGINE_ANSWER_MS = 5_000
 /** Bytes the host may send on a stream before this side has handed them on. */
 const WINDOW_BYTES = 256 * 1024
@@ -39,6 +43,51 @@ const UNCLAIMED_MS = 1_000
 const MAX_LINE_BYTES = 16 * 1024 * 1024
 
 const entry = process.argv.at(-1)
+
+// ── the end of this process ───────────────────────────────────────────────────────────────────
+
+/** A process that gets one of these is broken. By their number: `SIGIOT` is another name of `SIGABRT`. */
+const BROKEN = new Set(
+  ["SIGILL", "SIGTRAP", "SIGABRT", "SIGFPE", "SIGBUS", "SIGSEGV", "SIGSYS"].flatMap((name) => constants.signals[name] ?? []),
+)
+
+// Node has the system hand it a signal as soon as somebody listens for it, and the process then goes back to where the
+// signal came from. For one of these that is the instruction that raised it: it raises it again, on and on, and no
+// listener is ever called. So nobody is given one, whoever listens, and it ends the process as it does everywhere.
+for (const listening of process.listeners("newListener")) {
+  process.off("newListener", listening)
+  process.on("newListener", (name, listener) => {
+    if (!BROKEN.has(constants.signals[name])) listening.call(process, name, listener)
+  })
+}
+
+/** Not 0 once this side knows that the host is gone. */
+const hostLost = new Int32Array(new SharedArrayBuffer(4))
+
+/**
+ * Ends this process and what it started once the host is gone and the grace is over. It runs on a thread of its own and
+ * has only what it is given: the one everything else runs on may stand, in a loop or in a call that does not return.
+ */
+function endWithoutHost() {
+  const { hostLost, host, look, grace } = require("node:worker_threads").workerData
+  while (process.ppid === host && Atomics.wait(hostLost, 0, 0, look) === "timed-out");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, grace)
+  try {
+    process.kill(-process.pid, "SIGKILL")
+  } catch {
+    // It leads no group.
+    process.kill(process.pid, "SIGKILL")
+  }
+}
+
+const watch = new Worker(`(${endWithoutHost})()`, {
+  eval: true,
+  // None of the options of this process, among them this very script.
+  execArgv: [],
+  workerData: { hostLost, host: process.ppid, look: HOST_LOOK_MS, grace: HOST_GONE_GRACE_MS },
+})
+watch.on("error", (error) => console.error("nobody looks for the host any more:", error))
+watch.unref()
 
 // How this process was started is no setting for the shells and servers the engine starts.
 delete process.env.ELECTRON_RUN_AS_NODE
@@ -149,8 +198,11 @@ async function announceReady(message) {
 
 let beating = false
 
-/** The entry beats before the engine listens, too: a beat the engine cannot answer is not one. */
-async function beat() {
+/**
+ * The entry beats before the engine listens, too: a beat the engine cannot answer is not one. `refusals` are the plugins
+ * it would not run.
+ */
+async function beat(refusals) {
   if (beating) return
   beating = true
   try {
@@ -158,6 +210,7 @@ async function beat() {
     notice("engine.heartbeat", {
       monotonicMs: Math.floor(performance.now()),
       activeTurns: Object.keys(active.data).length,
+      refusals,
     })
   } catch {
     // Said by the missing beat.
@@ -232,7 +285,7 @@ port.postMessage = (message) => {
     case "error":
       return fail("engine-start-failed", message.error?.message)
     case "engine.heartbeat":
-      return void beat()
+      return void beat(message.refusals)
     case "stopped":
       return // The exit that follows says so.
   }
@@ -600,7 +653,8 @@ let leaving = false
 function hostGone() {
   if (leaving) return
   leaving = true
-  setTimeout(() => process.exit(0), HOST_GONE_GRACE_MS).unref()
+  Atomics.store(hostLost, 0, 1)
+  Atomics.notify(hostLost, 0)
   for (const stream of [...streams.values()]) stream.end("generation-ended")
   deliver({ type: "stop" })
 }

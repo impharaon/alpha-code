@@ -2666,6 +2666,7 @@ messages! {
         en: "Couldn’t make a transcript. The file is sent as it is."
     }
     ConversationToolUnknown = "conversation.tool.unknown" { zh: "结果未知", en: "Outcome unknown" }
+    ConversationToolNotRun = "conversation.tool.not-run" { zh: "未执行", en: "Not run" }
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
     ConversationNoChat = "conversation.no-chat" { zh: "请先打开一个对话", en: "Open a chat first." }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }

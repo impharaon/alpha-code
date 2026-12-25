@@ -43,7 +43,6 @@ use crate::sse::EngineEventStream;
 
 mod environment;
 mod link;
-mod restarts;
 mod tool_policy;
 
 pub use self::environment::{OutsideVariables, outside_variables};
@@ -52,7 +51,6 @@ pub use self::link::{
     SidecarReply, StreamEnded, UnattendedDelivery,
 };
 use self::link::{Link, Pipes, Startup};
-pub use self::restarts::Restarts;
 pub use self::tool_policy::write_tool_policy;
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
@@ -367,6 +365,8 @@ impl Running {
         if let Some(report) = stopped.filter(StopReport::is_released) {
             return report;
         }
+        // One whose pipe is closed hears nothing any more, and gets no time for what it would do then.
+        let drain = if self.link.has_ended() { Duration::ZERO } else { drain };
         // A degraded engine is drained instead; one already stopping is tried again.
         let _ = self.step(RuntimeEvent::Invalidate) || self.step(RuntimeEvent::Drain);
         let deadline = self.after(drain);

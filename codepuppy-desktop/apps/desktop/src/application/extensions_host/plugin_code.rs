@@ -40,6 +40,21 @@ impl ExtensionsHost {
         self.record_crash(report, clock, None)
     }
 
+    /// The host has the engine of `generation` end: that is how the loads end that are still in it.
+    pub(in crate::application) fn host_code_let_go(&mut self, generation: EngineGeneration) {
+        self.supervisor.planned_stop(generation);
+        self.end_loads_of(generation);
+    }
+
+    /// Records that the loads the engine of `generation` still has end with it as planned.
+    fn end_loads_of(&mut self, generation: EngineGeneration) {
+        let of_it = self.attempts.iter().filter(|(_, load)| load.generation == generation);
+        let loads: Vec<HostCodeAttemptId> = of_it.map(|(load, _)| load.clone()).collect();
+        for load in loads {
+            self.record_phase(&load, HostCodePhase::PlannedStop).ok();
+        }
+    }
+
     /// The computer goes to sleep: the code of a package is not held to what it does not do meanwhile.
     pub fn system_sleeps(&mut self) {
         self.supervisor.notify_system_sleep();
@@ -50,14 +65,19 @@ impl ExtensionsHost {
         self.supervisor.notify_system_wake(clock);
     }
 
-    /// What the supervisor makes of the code of the packages in `engines`, those that run, each with how often it
-    /// gave a sign of life so far. It is for [`Self::record`] to keep, which needs the disk.
+    /// What the supervisor makes of the code of the packages in the engine that is `running`. It is for
+    /// [`Self::record`] to keep, which needs the disk.
     pub(in crate::application) fn look_at_code(
         &mut self,
-        engines: &BTreeMap<EngineGeneration, u64>,
+        running: Option<EngineGeneration>,
         clock: &dyn ClockPort,
     ) -> Vec<SupervisorEvent> {
-        self.supervisor.look(engines, clock)
+        self.supervisor.look(running, clock)
+    }
+
+    /// Whether the engine of `generation` has code of a package in it.
+    pub(in crate::application) fn runs_code(&self, generation: EngineGeneration) -> bool {
+        self.supervisor.runs_code(generation)
     }
 
     /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
@@ -88,7 +108,9 @@ impl ExtensionsHost {
                 SupervisorEvent::AttemptHealthy { attempt } => {
                     self.record_phase(attempt, HostCodePhase::Healthy).ok();
                 }
-                _ => {}
+                // It ends for one of them, and so do the others that are in it.
+                SupervisorEvent::GenerationFailed { generation, .. } => self.end_loads_of(*generation),
+                SupervisorEvent::PackageQuarantined { .. } => {}
             }
         }
         for event in events {
@@ -336,6 +358,7 @@ impl ExtensionsHost {
 const fn ledger_reason(reason: TripReason) -> HostCodeTripReason {
     match reason {
         TripReason::ImportCrash => HostCodeTripReason::LoadFailed,
+        TripReason::IncompleteStart => HostCodeTripReason::IncompleteStart,
         TripReason::HandshakeTimeout => HostCodeTripReason::StartupStall,
         TripReason::HeartbeatStall => HostCodeTripReason::HeartbeatLost,
         TripReason::UncaughtException | TripReason::SidecarUnexpectedExit | TripReason::RepeatedCrashThreshold => {
@@ -347,9 +370,8 @@ const fn ledger_reason(reason: TripReason) -> HostCodeTripReason {
 /// The supervisor's name for a trip the ledger recorded.
 pub(super) const fn supervisor_reason(reason: HostCodeTripReason) -> TripReason {
     match reason {
-        HostCodeTripReason::LoadFailed | HostCodeTripReason::IncompleteStart | HostCodeTripReason::ReservedId => {
-            TripReason::ImportCrash
-        }
+        HostCodeTripReason::LoadFailed | HostCodeTripReason::ReservedId => TripReason::ImportCrash,
+        HostCodeTripReason::IncompleteStart => TripReason::IncompleteStart,
         HostCodeTripReason::StartupStall => TripReason::HandshakeTimeout,
         HostCodeTripReason::HeartbeatLost => TripReason::HeartbeatStall,
         HostCodeTripReason::EngineExit => TripReason::SidecarUnexpectedExit,

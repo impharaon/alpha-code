@@ -46,7 +46,8 @@ use codepuppy_models::suggestion_counts;
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_platform::HostTarget;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagnostic_line};
 
@@ -701,11 +702,36 @@ pub struct EngineBuild {
     pub sdk_mode: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineHeartbeat {
     pub monotonic_ms: u64,
     pub active_turns: u32,
+    /// The plugins it would not run in some folder, as it is now.
+    #[serde(default, deserialize_with = "readable")]
+    pub refusals: Vec<PluginRefusal>,
+}
+
+/// A plugin the engine did not run in `directory`, and why (`RuntimePluginRefusal` of
+/// `packages/schema/src/codepuppy-runtime-plugins.ts`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRefusal {
+    pub package_id: PackageId,
+    pub scope_key: String,
+    pub entry_id: String,
+    /// The folder by the engine's name for it.
+    pub directory: String,
+    pub code: HostCodeError,
+}
+
+/// What can be read of a list. A sign of life is one whatever else it brings.
+fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
+    let all = match Value::deserialize(from)? {
+        Value::Array(all) => all,
+        _ => Vec::new(),
+    };
+    Ok(all.into_iter().filter_map(|one| serde_json::from_value(one).ok()).collect())
 }
 
 /// Whether what a step's tools rest on still held from an earlier step.
@@ -1599,7 +1625,7 @@ impl UnattendedLedger {
 /// carried verbatim and only exposed as text.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct JsonDocument(serde_json::Value);
+pub struct JsonDocument(Value);
 
 impl JsonDocument {
     pub fn from_json_text(text: &str) -> Result<Self, WireError> {

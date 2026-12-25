@@ -224,6 +224,19 @@ pub enum ToolStatusView {
     Error,
     /// The engine ended while it ran, and it may have done its work all the same.
     Unknown,
+    /// The engine ended before the user allowed it.
+    NotRun,
+}
+
+impl ToolStatusView {
+    /// What there is to say of a call its engine left behind. It is marked like one that failed, and counted as none.
+    const fn left_behind(self) -> Option<Message> {
+        match self {
+            Self::Unknown => Some(Message::ConversationToolUnknown),
+            Self::NotRun => Some(Message::ConversationToolNotRun),
+            Self::Running | Self::Waiting | Self::Done | Self::Error => None,
+        }
+    }
 }
 
 /// When something was.

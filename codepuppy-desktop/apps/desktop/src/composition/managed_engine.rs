@@ -42,10 +42,10 @@ use codepuppy_engine::sidecar_wire::{
     HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
     HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
     NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
-    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion, VideoUnderstandReply,
-    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
-    WriteScopeUnavailable,
+    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, PluginRefusal, ReloadOutcome,
+    SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion,
+    VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
+    WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -367,14 +367,9 @@ struct CredentialSources {
     connectors: OnceLock<Arc<dyn ConnectorCredentials>>,
 }
 
-/// Why there is no table for an engine.
+/// There is no table for an engine now: one of the owners cannot tell its part, or the engine does not run yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NoTable {
-    /// It works for an account that is not the current one any more, and ends for that.
-    AccountGone,
-    /// One of the owners cannot tell its part now, or the engine does not run yet.
-    NotNow,
-}
+struct NoTable;
 
 impl CredentialSources {
     /// What the engine of `epoch` calls models with; `None` once another account is the current one.
@@ -582,12 +577,14 @@ impl KnownEngine {
     }
 
     /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
-    /// calls another.
+    /// calls another, and one whose account is gone has an empty table until it has ended.
     fn table(&self, sources: &CredentialSources) -> Result<(CredentialsTable, Given), NoTable> {
-        let mut models = sources.models(self.account_epoch).ok_or(NoTable::AccountGone)?;
+        let Some(mut models) = sources.models(self.account_epoch) else {
+            return sources.table(ModelAccess::default(), Vec::new()).ok_or(NoTable);
+        };
         models.platform.take_if(|platform| Some(&platform.base_url) != self.endpoint.as_ref());
-        let connectors = sources.connectors(self.account_epoch).map_err(|_| NoTable::NotNow)?;
-        sources.table(models, connectors).ok_or(NoTable::NotNow)
+        let connectors = sources.connectors(self.account_epoch).map_err(|_| NoTable)?;
+        sources.table(models, connectors).ok_or(NoTable)
     }
 
     /// Gives it the table that counts now, which it takes for its next call.
@@ -617,10 +614,10 @@ impl KnownEngine {
         credentials: CredentialsTable,
         given: Given,
     ) -> Result<Arc<PushedRevision>, NoTable> {
-        let (process, _) = self.running.get().ok_or(NoTable::NotNow)?;
+        let (process, _) = self.running.get().ok_or(NoTable)?;
         let revision = handed.revision.saturating_add(1);
         let pushed = process.push_credentials(CredentialsSnapshot { revision, credentials });
-        let pushed = Arc::new(pushed.map_err(|_| NoTable::NotNow)?);
+        let pushed = Arc::new(pushed.map_err(|_| NoTable)?);
         *handed = Handed { last: given, revision, receipt: Some((Arc::clone(&pushed), Instant::now())) };
         Ok(pushed)
     }
@@ -630,7 +627,7 @@ impl KnownEngine {
     fn tell_credentials(self: &Arc<Self>, sources: &Arc<CredentialSources>, reply: SidecarReply) {
         let mut handed = lock(&self.handed);
         let table = self.table(sources);
-        let missing = table.as_ref().err() == Some(&NoTable::NotNow);
+        let missing = table.is_err();
         let answer = table.map_or(CredentialsReply::Unavailable, |(credentials, given)| {
             handed.last = given;
             CredentialsReply::Current(credentials)
@@ -668,7 +665,7 @@ impl KnownEngine {
         let handed = lock(&self.handed);
         match self.table(sources) {
             Ok((_, given)) => handed.last == given || self.is_gone(),
-            Err(missing) => missing == NoTable::AccountGone || self.is_gone(),
+            Err(NoTable) => self.is_gone(),
         }
     }
 
@@ -681,8 +678,7 @@ impl KnownEngine {
                     self.running.get().map(|(process, _)| process.notify(&reload));
                     return;
                 }
-                Err(NoTable::AccountGone) => return,
-                Ok(_) | Err(NoTable::NotNow) => {}
+                Ok(_) | Err(NoTable) => {}
             }
             let until = Instant::now() + pause;
             while !self.is_gone() && Instant::now() < until {
@@ -1071,14 +1067,11 @@ impl EngineDesk {
         }
     }
 
-    /// The engine of `generation` broke. Whether a package it had loaded is to blame is the host's to
-    /// find out.
-    fn broke(&self, generation: EngineGeneration, reason: TripReason) {
-        self.forget(generation);
-        self.tell_loaded();
-        if let Some(admitted) = self.admitted() {
-            aside(admitted, move |(answers, admitted)| answers.engine_broke_admitted(&admitted, generation, reason))
-                .ok();
+    /// The start of the engine of `generation` broke. Whether a package it was loading is to blame is the host's to find
+    /// out, and it has before anybody hears that the start is over: what is left of the loads is not to blame.
+    fn start_broke(&self, generation: EngineGeneration, reason: TripReason) {
+        if let Some(answers) = self.answers.get() {
+            answers.engine_broke(generation, reason);
         }
     }
 }
@@ -1177,12 +1170,15 @@ impl SidecarHost for EngineDesk {
         }
     }
 
+    /// The watcher may take the time it needs: this thread has nothing more to read.
     fn engine_lost(&self, lost: EngineLost) {
+        let generation = lost.report.generation;
+        self.forget(generation);
+        self.tell_loaded();
         let watcher = lock(&self.watcher).clone();
         if let Some(watcher) = watcher {
-            watcher.engine_lost(lost.report.generation);
+            watcher.engine_lost(generation);
         }
-        self.broke(lost.report.generation, TripReason::SidecarUnexpectedExit);
     }
 }
 
@@ -1280,9 +1276,8 @@ impl FenceInputs {
         spec.free_places.extend_from_slice(places);
         spec.loopback_egress_proxy_port = *proxy_port;
         let profile = compile_seatbelt_profile(&spec).ok()?;
-        let own = spec.engine_storage.into_iter().chain([spec.scratch]);
-        let writable = spec.writable_roots.into_iter().chain(own).collect();
-        Some((profile.text, WriteFence { revision: 0, writable, free: spec.free_places }))
+        let (writable, free) = spec.into_writes();
+        Some((profile.text, WriteFence { revision: 0, writable, free }))
     }
 }
 
@@ -2106,8 +2101,10 @@ impl ManagedEngineActivator {
         let code = match ended {
             Ok(Ok(started)) => return Ok(started),
             Ok(Err(failure)) => {
-                if let Some(reason) = broken_by(&failure.cause) {
-                    self.desk.broke(start.generation, reason);
+                // One nobody waits for any more was to end.
+                let reason = broken_by(&failure.cause).filter(|_| !start.cancel.is_cancelled());
+                if let Some(reason) = reason {
+                    self.desk.start_broke(start.generation, reason);
                 }
                 failure_code(&failure.cause)
             }
@@ -2449,8 +2446,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         lock(&self.running).remove(&instance);
     }
 
-    fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
-        Some(self.known(instance)?.running.get()?.0.heartbeats())
+    fn signs_of_life(&self, instance: EngineInstanceId) -> Option<(u64, Vec<PluginRefusal>)> {
+        let known = self.known(instance)?;
+        let (process, _) = known.running.get()?;
+        Some((process.heartbeats(), process.heartbeat().map(|beat| beat.refusals).unwrap_or_default()))
     }
 
     fn end_hung(&self, instance: EngineInstanceId) {
@@ -2530,12 +2529,16 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn refresh_models(&self, instance: EngineInstanceId) {
         let Some(engine) = self.known(instance) else { return };
         let sources = &self.desk.credentials;
-        let Some(models) = sources.models(engine.account_epoch) else { return };
+        let Some(models) = sources.models(engine.account_epoch) else {
+            // It ends for that, and until then carries nothing of whoever is gone.
+            engine.keep_current(sources).ok();
+            return;
+        };
         if engine.has_expired(&models) || engine.is_of_another(&models, sources) || self.keeps_a_folder(&engine) {
             return;
         }
         // The credentials of a connector are no reason for another engine: it gets them when they can be told.
-        if let Ok(false) | Err(NoTable::NotNow) = engine.keep_current(sources) {
+        if let Ok(false) | Err(NoTable) = engine.keep_current(sources) {
             engine.recover(sources);
         }
     }

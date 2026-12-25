@@ -13,7 +13,7 @@ use codepuppy_ui::components::{
     Meter, PageScaffold, Phase, SettingGroup, SettingRow, Skeleton, Spacer, Stack, Text, async_boundary,
 };
 use codepuppy_ui::csv::{CsvField, csv_file};
-use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Message, Node, Tone, UiIntent, nodes};
+use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Locale, Message, Node, Tone, UiIntent, nodes};
 
 /// Command id of the button that gives up the sign-in that is open in the browser.
 pub const CANCEL_SIGN_IN_COMMAND: &str = "account.sign-in.cancel";
@@ -108,6 +108,8 @@ pub struct AmountView {
     pub shown: String,
     /// What the bills are sorted by: hundredths of its unit.
     pub hundredths: i64,
+    /// What it counts, for the file: a currency, or the allowance of a plan.
+    pub unit: String,
     /// Money or allowance the account got.
     pub is_gain: bool,
 }
@@ -343,9 +345,15 @@ pub fn bills_file(found: &[BillView], catalog: &I18nCatalog) -> String {
     let rows = found.iter().map(|bill| {
         let kind = bill.kind.map_or_else(|| CsvField::Words(NO_KIND.to_owned()), words);
         let amount = CsvField::Number(hundredths(bill.amount.hundredths));
-        vec![CsvField::Words(bill.full_time.clone()), words(bill.content), kind, amount]
+        let unit = CsvField::Words(bill.amount.unit.clone());
+        vec![CsvField::Words(bill.full_time.clone()), words(bill.content), kind, amount, unit]
     });
-    csv_file(BILL_HEADS.map(|head| catalog.text(head).to_owned()), rows)
+    let unit_head = match catalog.locale() {
+        Locale::ZhCn => "单位",
+        Locale::EnUs => "Unit",
+    };
+    let heads = BILL_HEADS.into_iter().map(|head| catalog.text(head).to_owned()).chain([unit_head.to_owned()]);
+    csv_file(heads, rows)
 }
 
 /// `amount` hundredths as a decimal number without zeros at its end: `-12.5`.

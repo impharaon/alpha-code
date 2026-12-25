@@ -189,6 +189,15 @@ pub struct LedgerPage {
     pub next: Option<LedgerCursor>,
 }
 
+impl LedgerPage {
+    /// Where reading goes on for whoever wants all that happened from `since` on. `None` when this page reaches past
+    /// it, or is the last one.
+    pub fn next_from(&self, since: UtcTimestamp) -> Option<LedgerCursor> {
+        let reaches = self.transactions.last().is_some_and(|oldest| oldest.created_at < since);
+        self.next.filter(|_| !reaches)
+    }
+}
+
 #[derive(Deserialize)]
 struct LedgerPageWire {
     schema_version: u32,

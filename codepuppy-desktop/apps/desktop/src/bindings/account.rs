@@ -28,7 +28,7 @@ use crate::application::account::overview::{AccountReads, ReadFailure, Reading, 
 /// Characters of the nonce the account page shows so the user recognises their sign-in.
 const STATE_HINT_CHARS: usize = 6;
 /// How many days the chart of the costs has.
-const SPEND_DAYS: u16 = 7;
+pub(crate) const SPEND_DAYS: u16 = 7;
 /// How many lines of the ledger the bills are.
 const BILL_LINES: usize = 50;
 /// How many days the line of the tokens in the menu has at most.
@@ -222,10 +222,10 @@ fn bills(said: &Said<Vec<LedgerTransaction>>, locale: Locale) -> Vec<BillView> {
 /// Money and allowance are two units; what is only held moves neither.
 fn amount(entry: &LedgerTransaction, locale: Locale) -> AmountView {
     let is_held = entry.kind == LedgerKind::ReservationCreated;
-    let (shown, hundredths, moved) = match entry.amount {
+    let (shown, hundredths, unit, moved) = match entry.amount {
         LedgerAmount::Wallet(money) => {
             let shown = if is_held { yuan(money.amount_minor.unsigned_abs()) } else { format_change(&money) };
-            (shown, money.amount_minor, money.amount_minor)
+            (shown, money.amount_minor, money.currency.as_str().to_owned(), money.amount_minor)
         }
         LedgerAmount::Allowance(points) => {
             let sign = match points {
@@ -235,14 +235,14 @@ fn amount(entry: &LedgerTransaction, locale: Locale) -> AmountView {
                 _ => "−",
             };
             let points_shown = grouped(points.unsigned_abs());
-            let shown = match locale {
-                Locale::ZhCn => format!("{sign}{points_shown} 额度"),
-                Locale::EnUs => format!("{sign}{points_shown} allowance"),
+            let unit = match locale {
+                Locale::ZhCn => "额度",
+                Locale::EnUs => "allowance",
             };
-            (shown, points.saturating_mul(100), points)
+            (format!("{sign}{points_shown} {unit}"), points.saturating_mul(100), unit.to_owned(), points)
         }
     };
-    AmountView { shown, hundredths, is_gain: !is_held && moved > 0 }
+    AmountView { shown, hundredths, unit, is_gain: !is_held && moved > 0 }
 }
 
 /// What the menu of the picture shows of what the account service said last.

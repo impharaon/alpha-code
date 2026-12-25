@@ -133,10 +133,56 @@ fn the_page_shows_what_the_account_has_and_paid_for_and_saves_the_bills() {
     assert_eq!(error(&rt), None);
     let saved = std::fs::read_to_string(&place).unwrap();
     let lines: Vec<&str> = saved.trim_start_matches('\u{feff}').lines().collect();
-    assert_eq!(lines[0], "Time,What for,Kind,Amount");
-    assert_eq!(lines[1], "2026-12-22 12:00:00,Chat,Usage,-12.5");
-    assert_eq!(lines[4], "2026-12-18 12:00:00,Top-up,—,200");
+    // An amount is a number that can be summed up, and what it counts stands beside it.
+    assert_eq!(lines[0], "Time,What for,Kind,Amount,Unit");
+    assert_eq!(lines[1], "2026-12-22 12:00:00,Chat,Usage,-12.5,CNY");
+    assert_eq!(lines[2], "2026-12-22 12:00:00,Chat,Allowance used,-8,allowance");
+    assert_eq!(lines[4], "2026-12-18 12:00:00,Top-up,—,200,CNY");
     world.nothing_left_this_computer();
+}
+
+/// More lines than one page of the ledger holds: the costs of the seven days are the sum of all of them, however many
+/// pages they are on, and what lies before those days is not read. When the third (last) page is refused, no partial
+/// sum is shown on initial load, and a later refresh keeps the complete sum with an incomplete notice.
+#[test]
+fn the_costs_of_the_days_are_those_of_every_page_of_the_ledger() {
+    let world = world("account-pages");
+    let used = |seq: u64, days_ago| line(seq, "usage_settled", ("wallet", -100), days_ago, Some("model.invoke.chat"));
+    // ¥1 a line: 101 today, 300 on the first of the seven days, and three more pages before those days.
+    let lines = |newest: u64| -> Vec<Value> {
+        let day = |seq| [7, 6, 0][usize::from(seq > 600) + usize::from(seq > 900)];
+        (1..=newest).rev().map(|seq| used(seq, day(seq))).collect()
+    };
+    world.platform.state().ledger["transactions"] = json!(lines(1_001));
+    // Initial load: pages 1 (1001..=802) and 2 (801..=602) succeed, page 3 (before=602) is refused.
+    world.platform.state().account_errors.insert(format!("{LEDGER}?before=602"), 503);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    assert_eq!(world.platform.count(LEDGER), 3, "two pages succeeded and the third was refused");
+    assert!(element(&rt, "account/spend-chart").is_none(), "no partial sum is shown when a page is missing");
+    assert!(says(&rt, "The account service answered with an error (http-5xx)"), "{:?}", drawn(&rt));
+
+    // Retrying once the third page answers reads all three pages and stops past the first of the seven days.
+    world.platform.state().account_errors.clear();
+    press(&mut rt, "account/bills:retry");
+    refresh(&mut rt);
+    for words in ["¥401.00", "12-16:¥300.00", "Today:¥101.00"] {
+        assert!(says(&rt, words), "{words} in {:?}", drawn(&rt));
+    }
+    assert_eq!(world.platform.count(LEDGER), 6, "the third page reaches past the first of the days");
+
+    // Refresh with the third page (before=603) refused: what is shown is not a partial sum, and says it is not new.
+    world.platform.state().ledger["transactions"] = json!(lines(1_002));
+    world.platform.state().account_errors.insert(format!("{LEDGER}?before=603"), 503);
+    look_at_account_again(&mut rt);
+    let refused = "Not refreshed: The account service answered with an error (http-5xx)";
+    assert!(says(&rt, "¥401.00") && says(&rt, refused), "{:?}", drawn(&rt));
+    assert_eq!(world.platform.count(LEDGER), 9, "the refresh also reached the third page before failing");
+    world.platform.state().account_errors.clear();
+    press(&mut rt, "account/ledger-old:retry");
+    refresh(&mut rt);
+    assert!(says(&rt, "¥402.00") && !says(&rt, refused), "{:?}", drawn(&rt));
 }
 
 /// The costs of today are those of the day the answer came on, and what is shown of a moment is what the clock

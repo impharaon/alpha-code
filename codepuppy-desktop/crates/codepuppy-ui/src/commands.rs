@@ -491,7 +491,7 @@ pub enum DesktopMenu {
     Application,
     File,
     View,
-    /// What this computer keeps of the chats.
+    /// What this computer keeps.
     Data,
     /// macOS has the rest of what is in it in the menu of the application.
     Help,

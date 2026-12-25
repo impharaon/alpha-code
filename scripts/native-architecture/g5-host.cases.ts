@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test"
 import { join, resolve } from "node:path"
 import { collectHostViolations } from "./g5-host"
+import { LOOKED_THROUGH } from "./g5-methods"
 import { readWorkspaceSources } from "./rules"
 
 type Tree = Map<string, string>
@@ -42,9 +43,16 @@ impl DesktopHost {
     }
 }
 
+impl Kernel {
+    pub(super) fn lane(&mut self) -> &mut Lane {
+        &mut self.lane
+    }
+}
+
 impl HostCore {
     pub(super) fn lane(&mut self) -> &mut Lane {
-        &mut self.kernel.lane
+        self.windows.changed();
+        self.kernel.lane()
     }
 }
 
@@ -105,6 +113,7 @@ impl HostCore {
         self.submit(work);
         self.drafts.revision += 1;
         self.cloud.ask(window);
+        self.own::<CloudScope>().answered(window);
         if self.cloud == Page::none() {
             Self::told(&self.cloud);
         }
@@ -144,6 +153,16 @@ impl CloudScope {
 
     fn last(&mut self) -> &mut Vec<u64> {
         &mut self.asked
+    }
+}
+
+impl Own<'_, CloudScope> {
+    pub(super) fn answered(&mut self, window: u64) {
+        self.closed(window);
+    }
+
+    fn closed(&mut self, window: u64) {
+        self.asked.retain(|asked| *asked != window);
     }
 }
 `,
@@ -192,13 +211,18 @@ test("G5: nobody hands the whole host on, whatever it is called", () => {
     ["another handle on it", add("drafts.rs", "impl DesktopHost {\n    fn later(&self) {\n        keep(Rc::clone(&self.core));\n    }\n}"), "drafts.rs", "Rc::clone"],
     ["the inside of a macro", add("drafts.rs", "later!(|core: &mut HostCore| core.save(1));"), "drafts.rs", "later!"],
     ["a lane of the kernel", edit("drafts.rs", "        core.save(window);\n", "        core.lane().push(window);\n"), "drafts.rs", "core.lane()"],
+    ["a lane asked of the kernel itself", edit("drafts.rs", "self.cloud.ask(window);", "self.kernel.lane().push(window);"), "drafts.rs", "self.kernel.lane()"],
   ]
   for (const [name, apply, file, mark] of reaches) expect(found(apply(tree())), name).toEqual([expect.stringContaining("host-core-reach " + at(apply(tree()), file, mark))])
 })
 
 test("G5: nobody but a use case writes its state, whatever it is called", () => {
   const writes: Array<[string, Mutation, string, string]> = [
-    ["its state asked for", edit("drafts.rs", "self.cloud.ask(window);", "self.own::<CloudScope>();"), "drafts.rs", "own::<CloudScope>"],
+    ["its state asked for", edit("drafts.rs", "self.cloud.ask(window);", "self.own::<CloudScope>();"), "drafts.rs", "own::<CloudScope>();"],
+    ["its state asked for to write in its window", edit("drafts.rs", "self.cloud.ask(window);", "self.own::<CloudScope>().window(window);"), "drafts.rs", "own::<CloudScope>().window"],
+    ["what its module keeps to itself", edit("drafts.rs", "self.cloud.ask(window);", "self.own::<CloudScope>().closed(window);"), "drafts.rs", "own::<CloudScope>().closed"],
+    ["what no module offers", edit("drafts.rs", "self.cloud.ask(window);", "self.own::<CloudScope>().forget(window);"), "drafts.rs", "own::<CloudScope>().forget"],
+    ["what another module says it offers", add("drafts.rs", "impl Own<'_, CloudScope> {\n    pub(super) fn forget(&mut self) {}\n}"), "drafts.rs", "impl Own<'_, CloudScope>"],
     ["a receipt of it", add("drafts.rs", "fn keep(_: Settle<CloudScope>) {}"), "drafts.rs", "fn keep("],
     ["what it keeps in a window", add("cloud.rs", "fn keep(_: &mut DraftWindow) {}"), "cloud.rs", "fn keep("],
     ["an alias", add("drafts.rs", "type Theirs = super::cloud::CloudScope;"), "drafts.rs", "type Theirs"],
@@ -220,6 +244,32 @@ test("G5: nobody but a use case writes its state, whatever it is called", () => 
   for (const [name, apply, file, mark] of writes) expect(found(apply(tree())), name).toEqual([expect.stringContaining("use-case-state " + at(apply(tree()), file, mark))])
 })
 
+test("G5: what is of one use case, or of none, is no method of the host", () => {
+  const method = (body: string, file = "settings.rs") => add(file, "impl HostCore {\n    fn it(&mut self) {\n        " + body + "\n    }\n}")
+  const misplaced: Array<[string, Mutation, string, string?]> = [
+    ["one use case", method("self.cloud.ask(1);"), "cloud alone"],
+    ["one use case and its windows", method("self.cloud.ask(1);\n        self.windows.redraw(1);"), "cloud alone"],
+    ["one use case by its state", method("self.own::<CloudScope>().answered(1);"), "cloud alone"],
+    ["one use case through another method", both(method("self.ask_cloud();"), add("drafts.rs", "impl HostCore {\n    fn ask_cloud(&mut self) {\n        self.cloud.ask(1);\n    }\n}")), "cloud alone"],
+    ["the kernel", method("self.kernel.redraw();"), "kernel alone"],
+    ["nothing", method("later(1);"), "no use case"],
+    ["the windows", method("self.windows.redraw(1);"), "no use case"],
+    ["one use case in a module below", method("self.cloud.ask(1);", "settings/rows.rs"), "cloud alone", "settings/rows.rs"],
+  ]
+  for (const [name, apply, why, file = "settings.rs"] of misplaced) {
+    const files = apply(tree())
+    expect(found(files), name).toEqual([expect.stringContaining("host-core-method " + at(files, file, "fn it("))])
+    expect(found(files)[0], name).toContain(why)
+  }
+  for (const apply of [
+    method("self.cloud.ask(1);\n        self.drafts.save(1);"),
+    method("self.cloud.ask(1);\n        self.kernel.redraw();"),
+    method("self.kernel.redraw();\n        self.windows.redraw(1);"),
+    method("self.save(1);"),
+    add("settings.rs", "impl DesktopHost {\n    fn it(&self) {\n        self.core.borrow_mut().cloud.ask(1);\n    }\n}"),
+  ]) expect(found(apply(tree()))).toEqual([])
+})
+
 test("G5: a host that cannot be read passes nothing", () => {
   const unread: Array<[Mutation, string]> = [
     [edit("use_cases.rs", "use_cases! {\n    Drafts", "cases! {\n    Drafts"), "no use_cases! lists the use cases of the host"],
@@ -235,12 +285,14 @@ test("G5: a host that cannot be read passes nothing", () => {
 const real = readWorkspaceSources(join(resolve(import.meta.dir, "../.."), "codepuppy-desktop"))
 test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one that reaches into another fails", () => {
   expect(found(real)).toEqual([])
+  expect(LOOKED_THROUGH.filter(file => !real.has(IN + file))).toEqual([])
   for (const [file, code, mark, rule] of [
     ["automation.rs", "type Whole = Box<dyn FnOnce(&mut HostCore) + Send>;", "type Whole", "host-core-reach"],
     ["settings.rs", "fn reach(own: &mut Own<'_, AutomationScope>) {\n    own.window(window);\n}", "fn reach", "use-case-state"],
     ["mod.rs", "pub(crate) use self::cloud::CloudScope as Shared;", "as Shared", "use-case-state"],
     ["conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n    }\n}", "mem::take", "use-case-state"],
-    ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.lane(LaneName::Files).close();\n    }\n}", "self.lane", "host-core-reach"],
+    ["startup.rs", "impl HostCore {\n    fn is_known(&self) -> bool {\n        self.models.is_known()\n    }\n}", "fn is_known", "host-core-method"],
+    ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.kernel.lane(LaneName::Files).close();\n    }\n}", "self.kernel.lane", "host-core-reach"],
   ] as const) {
     const changed = add(file, code)(real)
     expect(found(changed), file).toEqual([expect.stringContaining(rule + " " + at(changed, file, mark))])

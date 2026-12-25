@@ -32,19 +32,20 @@ use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
+use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, CredentialRefEntry, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest, EgressProxyEnv, EngineReload,
-    EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply, HostCodeError,
-    HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply, HubStatusReply,
-    HubViewReply, InstallSubjectFailure, LaunchIdentity, NativeFileSyncFailure, NativeFileSyncReply,
+    CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, CredentialRefEntry,
+    CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest,
+    EgressProxyEnv, EngineReload, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply,
+    HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
+    HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
     NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ProjectConfigSections,
-    ProjectConfigViewReply, ReloadOutcome, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply,
-    UnattendedSession, UnfenceReply, UserFilesQuestion, VideoUnderstandReply, WorkspaceWriteProbe,
-    WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
+    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion, VideoUnderstandReply,
+    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
+    WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -56,22 +57,24 @@ use codepuppy_engine::{
 };
 use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package};
 use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
+use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
-use codepuppy_platform::package_managers::{Variables, helper_beside};
+use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
 use codepuppy_platform::{
-    CurlFileFetcher, EnginePackageManagers, FenceTarget, FileFetchPort, HomebrewInstallation, HostTarget, LoginShell,
-    PackageManagerSetup, PackageStop, RootOwnership, SystemClock, compile_seatbelt_profile, host_target,
-    own_executable, own_folder, packaged_resources, prepare_channel_root, user_home, user_proxy,
+    CurlFileFetcher, FenceTarget, FileFetchPort, HomebrewInstallation, HostTarget, LoginShell, PackageManagerSetup,
+    RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, own_folder, packaged_resources,
+    prepare_channel_root, user_home, user_proxy,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -91,17 +94,19 @@ use super::account_link::AccountLink;
 use super::chats::{copy_before_change, database_of};
 use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
 use super::connectors::{PackagedCredentials, programs_of};
+use super::containers::{DockerPlan, LinePipe};
 use super::documents::{Asking, DocumentKit, Documents, InUse};
 use super::egress::EngineEgress;
 use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
     EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
-use super::free_places::{HOMEBREW, tool_variables};
-use super::launches::{Launches, Proxied};
-use super::local::data_root_fence_of;
+use super::free_places::{HOMEBREW, agree, agreed, places_for, tool_variables};
+use super::launches::{AskingLaunch, Launches, Proxied};
+use super::local::{data_root_fence_of, protected_in};
+use super::local_reach::LocalReach;
 use super::login_shell;
-use super::package_commands;
+use super::package_commands::PackageCommands;
 use super::pinned_files::{NotThere, PINNED_FILES_MANIFEST, PinnedFiles};
 use super::runtimes::PinnedRuntimes;
 use super::services::{Installed, Services};
@@ -447,9 +452,8 @@ struct KnownEngine {
     handed: Mutex<Handed>,
     /// The variables it was started with, and those of its shells.
     variables: Variables,
-    /// What its shells have run outside its fence, and the extensions whose commands count for that; `None` where
-    /// it has no fence or no proxy.
-    packages: Option<(EnginePackageManagers, ExtensionRuntimeSnapshotStore)>,
+    /// What its shells install; `None` where it has no fence or no proxy.
+    packages: Option<PackageCommands>,
     /// Itself, once it runs.
     running: OnceLock<(ManagedEngineProcess, EngineConnectionHandle)>,
     /// It is being given the credentials it had to load without.
@@ -482,43 +486,22 @@ impl Handed {
 }
 
 impl KnownEngine {
-    /// Runs the package managers of a command of its shells outside the fence, or notes how that command goes.
+    /// Runs the package managers of a command of its shells, or notes how that command goes.
     fn package_manager(&self, request: &PackageManagerControl) -> PackageManagerReply {
-        const REFUSED: PackageManagerReply = PackageManagerReply::UNAVAILABLE;
-        let Some((packages, extensions)) = &self.packages else { return REFUSED };
-        match request {
-            PackageManagerControl::Authorize { input } => {
-                let fence = lock(&self.fence).clone();
-                let lease = package_commands::authorize(packages, input, extensions, fence.as_ref());
-                lease.and_then(|lease| PackageManagerReply::leased(lease).ok()).unwrap_or(REFUSED)
-            }
-            PackageManagerControl::Bind { execution_id, pid } => {
-                if packages.bind(execution_id, *pid) {
-                    PackageManagerReply::NOTED
-                } else {
-                    REFUSED
-                }
-            }
-            PackageManagerControl::Finish { execution_id } => {
-                packages.finish(execution_id, PackageStop::Cancelled);
-                PackageManagerReply::NOTED
-            }
-            PackageManagerControl::Cancel { execution_id, reason } => {
-                packages.finish(execution_id, *reason);
-                PackageManagerReply::NOTED
-            }
-        }
+        let writes = lock(&self.fence).clone();
+        let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref()));
+        answer.unwrap_or(PackageManagerReply::UNAVAILABLE)
     }
 
     /// Ends what runs outside its fence. Nothing new is started for it.
     fn close_packages(&self) {
-        if let Some((packages, _)) = &self.packages {
-            packages.close(PackageStop::EngineDisconnected);
+        if let Some(packages) = &self.packages {
+            packages.close();
         }
     }
 
     fn have_packages_ended(&self, within: Duration) -> bool {
-        self.packages.as_ref().is_none_or(|(packages, _)| packages.has_ended(within))
+        self.packages.as_ref().is_none_or(|packages| packages.have_ended(within))
     }
 
     fn asking(&self) -> AskingEngine {
@@ -540,6 +523,20 @@ impl KnownEngine {
         told.is_none_or(
             |told| matches!(told, Some(HostReply::WriteProbe(told)) if told.outcome == WriteProbeOutcome::Writable),
         )
+    }
+
+    /// Whether its commands may have a part in what is at `place`. Without a fence they are the user's own.
+    fn reaches(&self, place: &Path) -> bool {
+        lock(&self.fence).as_ref().is_some_and(|fence| fence.reaches(place))
+    }
+
+    /// A stream to it. Its connectors start as it does, and one may be ready before it is known to run.
+    fn open_stream(&self) -> Option<Arc<dyn LinePipe>> {
+        while self.running.get().is_none() && !self.is_gone() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (process, _) = self.running.get()?;
+        Some(Arc::new(process.open_stream().ok()?))
     }
 
     /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
@@ -732,14 +729,19 @@ impl Question {
                 Some(HostReply::PinnedFile(engine.launches.file(self.reply.request(), asked, &progress)))
             }
             (SidecarInbound::ConnectorLaunch(asked), answers, Some(engine)) => {
-                let programs = |of: &LaunchIdentity| programs_of(&answers.as_ref()?.0, &of.server, &of.directory);
                 let of = Arc::downgrade(engine);
                 let report = move |evidence| {
                     if let Some((process, _)) = of.upgrade().as_ref().and_then(|engine| engine.running.get()) {
                         process.notify(&HostNotice::EgressEvidence(evidence)).ok();
                     }
                 };
-                Some(HostReply::ConnectorLaunch(engine.launches.answer(asked, programs, report)))
+                let by = AskingLaunch {
+                    programs: &|of| programs_of(&answers.as_ref()?.0, &of.server, &of.directory),
+                    report: Arc::new(report),
+                    may_write: &|place| engine.reaches(place),
+                    opens: &|| engine.open_stream(),
+                };
+                Some(HostReply::ConnectorLaunch(engine.launches.answer(asked, &by)))
             }
             (SidecarInbound::NetworkActivity(report), _, Some(engine)) => {
                 Some(HostReply::NetworkActivity(engine.confirm(report)))
@@ -819,12 +821,6 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
             outcome: WriteProbeOutcome::Unknown,
             detail: Some(error()),
         }),
-        // Untrusted: nothing executable of a project is let through unasked (ADR-049#project-trust).
-        SidecarInbound::ProjectConfigView(asked) => HostReply::ProjectConfigView(ProjectConfigViewReply::new(
-            asked.directory.clone(),
-            false,
-            ProjectConfigSections::default(),
-        )),
         SidecarInbound::HostCodeBegin(_) => {
             HostReply::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::RuntimeUnavailable))
         }
@@ -899,6 +895,13 @@ impl EngineDesk {
     /// packages of the host.
     fn builtin_config(&self) -> Map<String, Value> {
         self.admitted().map(|(answers, admitted)| answers.builtin_config(&admitted)).unwrap_or_default()
+    }
+
+    /// Has the packages of the host say so to an engine that starts when none was ever installed.
+    fn tell_nothing_installed(&self) {
+        if let Some((answers, admitted)) = self.admitted() {
+            answers.tell_nothing_installed(&admitted);
+        }
     }
 
     /// Whether the cloud tools would answer `engine` now: what it is told when it asks that itself.
@@ -1054,6 +1057,15 @@ impl SidecarHost for EngineDesk {
             // It may be on its way for minutes, which nothing of the host waits for.
             answers = None;
         }
+        if let (
+            SidecarInbound::ConnectorLaunch(ConnectorLaunchRequest::ContainerStart { identity, .. }),
+            Some(engine),
+        ) = (&message, &engine)
+        {
+            // So is an image, and a Docker that has to be opened first.
+            engine.launches.awaits_container(identity);
+            answers = None;
+        }
         let question = Question { answers, engine, credentials, asked_at, message, reply };
         if let Err(question) = aside(question, Question::answer) {
             question.send(None);
@@ -1110,6 +1122,8 @@ pub struct ManagedEngineActivator {
     files: Arc<PinnedFiles>,
     /// The one computer driver of every engine.
     computer: Arc<ComputerDriver>,
+    /// What the connectors of every engine reach on this computer.
+    reach: Arc<LocalReach>,
     /// The folders its engines make documents in now.
     documents: Arc<InUse>,
     /// The proxies its engines leave through, once the composition handed them over.
@@ -1133,7 +1147,7 @@ struct Plan {
     spec: ManagedEngineSpec,
     known: KnownEngine,
     /// `None` where this system has no fence.
-    fence: Option<FenceInputs>,
+    fence: Option<Arc<LiveFence>>,
 }
 
 /// What the fence of one engine is compiled from, now and whenever the user opens another folder.
@@ -1153,6 +1167,11 @@ impl FenceInputs {
     /// is told of where it may write. Every folder is looked at each time, those that are open already
     /// included: what is no longer what the user opened is closed.
     fn compile(&self, opened: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
+        self.compile_with(opened, &[])
+    }
+
+    /// The same with `places` open beside those of the list.
+    fn compile_with(&self, opened: &[CanonicalDirectory], places: &[OpenPlace]) -> Option<(String, WriteFence)> {
         let Self { layout, folders, prepared, proxy_port } = self;
         let folders = [folders, opened].concat();
         let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
@@ -1166,6 +1185,7 @@ impl FenceInputs {
             prepared.data_root.as_str(),
             relative_path(LayoutKey::Libreoffice)
         )));
+        spec.free_places.extend_from_slice(places);
         spec.loopback_egress_proxy_port = *proxy_port;
         let profile = compile_seatbelt_profile(&spec).ok()?;
         let own = spec.engine_storage.into_iter().chain([spec.scratch]);
@@ -1175,13 +1195,47 @@ impl FenceInputs {
 }
 
 /// The fence of a running engine, which opens with every folder the user grants while it runs.
-struct LiveFence {
+pub(super) struct LiveFence {
     inputs: FenceInputs,
     /// Held while the engine takes a revision: each holds everything the ones before it opened.
     opened: Mutex<Opened>,
 }
 
 impl LiveFence {
+    /// The profile a program is started under now.
+    pub fn profile(&self) -> Option<String> {
+        self.profile_with(&[])
+    }
+
+    /// The same with `places` open too, for one command. What is protected stays closed in them.
+    pub fn profile_with(&self, places: &[OpenPlace]) -> Option<String> {
+        let opened = lock(&self.opened).directories.clone();
+        self.inputs.compile_with(&opened, places).map(|(profile, _)| profile)
+    }
+
+    /// The places an installation that writes `writes` needs, `None` when one of them never opens.
+    pub fn places_for(&self, writes: &[OpenPlace]) -> Option<Vec<OpenPlace>> {
+        let Prepared { home, data, data_root, .. } = &self.inputs.prepared;
+        let listed = protected_in(&self.inputs.layout, data_root, Some(home), Some(data))?;
+        places_for(writes, &listed, home)
+    }
+
+    /// Whether the user agreed to an installation that writes `places`: its card named them, or that of an earlier
+    /// one, which they allowed for good.
+    pub fn is_agreed(&self, places: &[OpenPlace], named: &[OpenPlace]) -> bool {
+        if places.iter().all(|place| named.contains(place)) {
+            agree(&self.inputs.layout, places);
+            return true;
+        }
+        let agreed = self.agreed();
+        places.iter().all(|place| agreed.contains(place))
+    }
+
+    /// The places that were ever open to an installation.
+    pub fn agreed(&self) -> Vec<OpenPlace> {
+        agreed(&self.inputs.layout)
+    }
+
     /// Opens every one of `wanted` by one revision, which `revise` hands to the engine and hears back
     /// about; `in_force` is the fence the engine works under. One that may not be opened keeps the others
     /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open.
@@ -1487,7 +1541,22 @@ impl ManagedEngineActivator {
         let mut config = ManagedEngineConfig::bundled(&data).switched_by(read_variable);
         config.install = EngineInstall::of_this_application(&data);
         let own = Self::new(layout, roots, config, ownership)?.asking_the_login_shell();
-        Ok(own.fetching_with(Arc::new(CurlFileFetcher::default())).driving_with(None, Arc::new(show_screen_access)))
+        let own = own.fetching_with(Arc::new(CurlFileFetcher::default()));
+        let docker = DockerPlan::of(&own.home().unwrap_or_default());
+        Ok(Self { reach: LocalReach::new(docker), ..own.driving_with(None, Arc::new(show_screen_access)) })
+    }
+
+    /// The same, whose connectors run in the containers of the Docker that listens at one of `places`. `opens`
+    /// opens it, and says no when that did not begin. Installed are the applications in `folder`. Without this
+    /// there are neither, and nothing opens one.
+    #[must_use]
+    pub fn containing_with(
+        self,
+        places: Vec<PathBuf>,
+        opens: Box<dyn Fn() -> bool + Send + Sync>,
+        folder: PathBuf,
+    ) -> Self {
+        Self { reach: LocalReach::new(DockerPlan::at(places, opens, folder)), ..self }
     }
 
     /// The same for a user who has in a chat what they have in a terminal: their login shell is asked for it
@@ -1582,6 +1651,7 @@ impl ManagedEngineActivator {
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             files: Self::files(&config.install, &layout, None),
             computer: Self::computer(&config, &layout, None, None),
+            reach: LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new())),
             documents: Arc::default(),
             layout,
             config,
@@ -1606,11 +1676,13 @@ impl ManagedEngineActivator {
         install.missing().map_or(Ok(install), |missing| Err(StartFailure::clean(missing.code())))
     }
 
+    /// The home of the user its engines work for.
+    fn home(&self) -> Option<PathBuf> {
+        self.config.home.clone().or_else(|| user_home().ok())
+    }
+
     fn prepare(&self) -> Result<Prepared, StartFailure> {
-        let home = match &self.config.home {
-            Some(home) => home.clone(),
-            None => user_home().map_err(|_| StartFailure::clean("engine-home-unknown"))?,
-        };
+        let home = self.home().ok_or_else(|| StartFailure::clean("engine-home-unknown"))?;
         prepare_channel_root(self.layout.layout()).map_err(|_| StartFailure::clean("engine-data-root-refused"))?;
         let directory = |path: &Path| {
             prepare_engine_directory(path).map_err(|_| StartFailure::clean("engine-directory-unavailable"))
@@ -1652,7 +1724,7 @@ impl ManagedEngineActivator {
         &self,
         installed: BTreeSet<String>,
         builtin: Map<String, Value>,
-    ) -> Result<(), StartFailure> {
+    ) -> Result<HandOver, StartFailure> {
         let factory = self.config.install.factory_skills().iter().map(|skills| text(skills)).collect::<Vec<_>>();
         let factory = factory.into_iter().collect::<Result<Vec<_>, _>>()?;
         let skills: Vec<_> = factory.into_iter().chain(installed).chain([PROJECT_SKILLS.to_owned()]).collect();
@@ -1661,17 +1733,16 @@ impl ManagedEngineActivator {
         let layers = ConfigLayers { below: below.into_iter().collect(), above: builtin };
         match project_user_engine_config(&self.user_config, Some(&layers)).outcome {
             ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
-            ProjectionOutcome::Written | ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => {
-                Ok(())
-            }
+            ProjectionOutcome::Written => Ok(HandOver::Changed),
+            ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => Ok(HandOver::Same),
         }
     }
 
     /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
     /// engine would take up the one it has and call that a success.
-    fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<(), StartFailure>) {
+    fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<HandOver, StartFailure>) {
         match handed {
-            Ok(()) => engine.load_packages(change),
+            Ok(_) => engine.load_packages(change),
             Err(_) => self.desk.not_loaded(engine, change),
         }
     }
@@ -1786,18 +1857,17 @@ impl ManagedEngineActivator {
         let taken_back = self.taken_back.load(Ordering::SeqCst);
         // The fence and the rules are one account's, also when a sign-in is restored meanwhile.
         let account = sources.policy_account(start.account_epoch);
-        let fence = (host_target() == HostTarget::MacOs).then(|| FenceInputs {
-            layout: self.layout.clone(),
-            folders: [self.policy.folders_of(&account), self.projects.folders()].concat(),
-            prepared: prepared.clone(),
-            proxy_port,
+        let fence = (host_target() == HostTarget::MacOs).then(|| {
+            let folders = [self.policy.folders_of(&account), self.projects.folders()].concat();
+            let inputs = FenceInputs { layout: self.layout.clone(), folders, prepared: prepared.clone(), proxy_port };
+            Arc::new(LiveFence { inputs, opened: Mutex::default() })
         });
         let refused = || StartFailure::clean("engine-fence-refused");
         let fence_runtime = match fence {
             Some(_) => Some(FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new()).map_err(|_| refused())?),
             None => None,
         };
-        let compiled = fence.as_ref().map(|fence| fence.compile(&[]).ok_or_else(refused)).transpose()?;
+        let compiled = fence.as_ref().map(|fence| fence.inputs.compile(&[]).ok_or_else(refused)).transpose()?;
         let (seatbelt_profile, writes) = compiled.unzip();
         // Before anything below is made of the variables of the user. It is held by the fence of the engine and
         // leaves as that does.
@@ -1835,6 +1905,7 @@ impl ManagedEngineActivator {
             prepared.home.clone(),
             proxied,
             Arc::clone(&self.computer),
+            Arc::clone(&self.reach),
         ));
         bootstrap.launchers = launches.launchers().cloned();
         // Without those of the connectors it starts all the same: a chat needs none of them, and they
@@ -1888,7 +1959,7 @@ impl ManagedEngineActivator {
         };
         let OutsideVariables { of_the_engine, of_the_user } = outside_variables(&spec);
         known.variables.clone_from(&of_the_engine);
-        if let (Some(_), Some(port), Some(egress)) = (&fence, proxy_port, self.egress.get()) {
+        if let (Some(fence), Some(port), Some(egress)) = (&fence, proxy_port, self.egress.get()) {
             let launches = Arc::clone(&known.launches);
             // Without a service of their own the package managers stay in the fence, and the engine starts all the same.
             let opened = egress.package_managers().open(PackageManagerSetup {
@@ -1901,7 +1972,7 @@ impl ManagedEngineActivator {
                 addons: Arc::new(move || launches.addon_runners()),
             });
             let extensions = ExtensionRuntimeSnapshotStore::new(&self.layout, Arc::new(PlatformWriteHardening));
-            known.packages = opened.ok().map(|opened| (opened, extensions));
+            known.packages = opened.ok().map(|opened| PackageCommands::new(opened, extensions, Arc::clone(fence)));
         }
         Ok(Plan { spec, known, fence })
     }
@@ -1945,7 +2016,7 @@ struct LiveConnection {
     connection: EngineConnectionHandle,
     known: Arc<KnownEngine>,
     credentials: Arc<CredentialSources>,
-    fence: Option<LiveFence>,
+    fence: Option<Arc<LiveFence>>,
     events: EngineEventStream,
     /// On `clock`, the supervisor's own.
     http_ready_at: MonotonicInstant,
@@ -2008,6 +2079,10 @@ impl EngineLivePort for LiveConnection {
         if self.extension_active() && !is_open(std::slice::from_ref(project), &self.known.fence) {
             self.open_directory(project, limit);
         }
+    }
+
+    fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
+        self.known.packages.as_ref().map(|packages| packages.destinations(asked, cwd)).unwrap_or_default()
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {
@@ -2073,6 +2148,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let changes = self.desk.changes.load(Ordering::SeqCst);
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
+        self.desk.tell_nothing_installed();
         if !self.desk.ownership.end_left_behind(self.config.limits.drain) {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
@@ -2126,7 +2202,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
             connection: connection.clone(),
             known: Arc::clone(&known),
             credentials: Arc::clone(&self.desk.credentials),
-            fence: fence.map(|inputs| LiveFence { inputs, opened: Mutex::default() }),
+            fence,
             events,
             http_ready_at,
             extension_ready_at,
@@ -2216,6 +2292,17 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.desk.credentials.connectors.set(connectors).ok();
     }
 
+    fn hand_over_configuration(&self, builtin: Map<String, Value>) -> HandOver {
+        if lock(&self.desk.engines).is_empty() {
+            return HandOver::NoneRuns;
+        }
+        self.hand_over_user_config(live_packages(&self.layout).skills, builtin).unwrap_or(HandOver::Failed)
+    }
+
+    fn has_earlier_configuration(&self, _: EngineInstanceId) -> bool {
+        self.user_config.is_written_since()
+    }
+
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
     /// as it loads the configuration of a folder, and keeps them with it: those it is handed later
     /// reach the folders it opens from then on, and the others only in an engine started anew. Its
@@ -2295,6 +2382,16 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let running = lock(&self.running);
         running.get(&instance).map(|engine| engine.known.launches.app_places(connector)).unwrap_or_default()
     }
+
+    fn app_state(&self, instance: EngineInstanceId, app: &NeededApp<'_>) -> Option<AppState> {
+        // It looks at all that runs, which nothing else waits for.
+        let known = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known))?;
+        known.launches.app_state(app, &|place| known.reaches(place))
+    }
+
+    fn contains(&self, instance: EngineInstanceId, folder: &str, connector: &str) -> bool {
+        lock(&self.running).get(&instance).is_some_and(|engine| engine.known.launches.contains(folder, connector))
+    }
 }
 
 #[cfg(test)]
@@ -2332,12 +2429,13 @@ pub(crate) mod tests {
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new("/nowhere").unwrap() };
         let files = Arc::new(PinnedFiles::new(PathBuf::new(), &resolve_data_layout(&layout).unwrap(), None));
         let computer = ComputerDriver::new(DriverPlan::of(PathBuf::new(), PathBuf::new(), None), || false, None);
+        let reach = LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new()));
         KnownEngine {
             generation,
             account_epoch: AccountEpoch::new(0),
             policy_account: AccountPartition::Anonymous,
             taken_back: 0,
-            launches: Arc::new(Launches::new(files, None, PathBuf::new(), None, computer)),
+            launches: Arc::new(Launches::new(files, None, PathBuf::new(), None, computer, reach)),
             documents: None,
             tool_policy: PathBuf::new(),
             fence: Mutex::default(),

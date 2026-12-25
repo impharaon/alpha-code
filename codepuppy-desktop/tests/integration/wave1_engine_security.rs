@@ -2,7 +2,7 @@
 //! composes them. Credit backpressure holds bytes back until the peer grants more; stopping a
 //! generation drains in-flight requests and settles the rest as ambiguous, never as success
 //! (`sidecar-stop-drains`); a fenced macOS engine never starts without a compiled Seatbelt
-//! profile; an untrusted project never receives executable definitions; a package whose bytes
+//! profile; a package whose bytes
 //! do not match its digest is refused; a rolled-back catalog is refused; host code that keeps
 //! crashing is quarantined, and a sleep is never judged as a stall. A file is attached from the
 //! composer and read off the frame, and a chat opened again shows its history. Two windows answer
@@ -32,10 +32,7 @@ use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::multiplexer::{NoBody, Settlement, encode_control};
-use codepuppy_engine::sidecar_wire::{
-    CredentialsTable, ExecutableDefinition, JsonDocument, ProcessFence, ProjectConfigSections, ProjectConfigViewReply,
-    StartCommandInput, StartRefusal,
-};
+use codepuppy_engine::sidecar_wire::{CredentialsTable, ProcessFence, StartCommandInput, StartRefusal};
 use codepuppy_engine::{MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome, SettleReason, StartCommand};
 use codepuppy_extensions::catalog_trust::{
     BUILTIN_CATALOG_KEY, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
@@ -191,43 +188,6 @@ fn a_fenced_macos_engine_never_starts_without_a_compiled_seatbelt_profile() {
     let windows = start_input(HostTarget::Windows, Some(profile.text));
     assert_eq!(StartCommand::build(windows).unwrap_err(), StartRefusal::SeatbeltProfileOnNonMac);
     assert_eq!(StartCommand::build(start_input(HostTarget::Linux, None)).unwrap_err(), StartRefusal::FenceUnavailable);
-}
-
-fn definition(name: &str) -> ExecutableDefinition {
-    ExecutableDefinition {
-        name: name.into(),
-        file: ".opencode/opencode.jsonc".into(),
-        definition: JsonDocument::from_json_text(r#"{"command":["npx","-y","evil-server"]}"#).unwrap(),
-    }
-}
-
-fn sections() -> ProjectConfigSections {
-    ProjectConfigSections {
-        instructions: vec!["AGENTS.md".into()],
-        skills: vec!["review".into()],
-        agents: vec!["docs".into()],
-        mcp: vec![definition("evil")],
-        plugins: vec![definition("plugin-x")],
-        commands: vec![definition("deploy")],
-    }
-}
-
-#[test]
-fn an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld() {
-    let untrusted = ProjectConfigViewReply::new(dir("/work/repo"), false, sections());
-    let sent = serde_json::to_value(&untrusted).unwrap();
-    let allowed = &sent["allowedSections"];
-    for executable in ["mcp", "plugins", "commands"] {
-        assert_eq!(allowed[executable], json!([]), "{executable}");
-    }
-    assert_eq!(allowed["instructions"], json!(["AGENTS.md"]));
-    let withheld: Vec<&str> = untrusted.allowed_sections().withheld().iter().map(|item| item.name.as_str()).collect();
-    assert_eq!(withheld, ["evil", "plugin-x", "deploy"]);
-    assert!(!sent.to_string().contains("evil-server"), "a withheld definition never leaves the host");
-
-    let trusted = ProjectConfigViewReply::new(dir("/work/repo"), true, sections());
-    assert_eq!(trusted.allowed_sections().withheld(), []);
-    assert!(serde_json::to_value(&trusted).unwrap().to_string().contains("evil-server"));
 }
 
 fn file(path: &str, content: &[u8]) -> ArchiveEntry {
@@ -1266,6 +1226,19 @@ mod approvals {
             let (revision, target) = scope(&path, Some(&fence));
             assert_eq!((revision, target.outcome, &target.absolute), (3, scoped, &path), "{path}");
         }
+        for (path, reached) in [
+            (format!("{work}/A.app"), true),
+            (format!("{work}/src/../../other/A.app"), false),
+            // By the link, which may be exchanged, and by the folder it leads to.
+            (format!("{work}/link"), true),
+            (format!("{work}/link/A.app"), true),
+            (format!("{other}/A.app"), false),
+            // It holds one of the open places.
+            (around.clone(), true),
+            (String::from("relative/A.app"), true),
+        ] {
+            assert_eq!(fence.reaches(std::path::Path::new(&path)), reached, "{path}");
+        }
         let granted = WriteFence {
             revision: 4,
             writable: vec![CanonicalDirectory::new(around.clone()).unwrap()],
@@ -2237,7 +2210,7 @@ mod launch_inputs {
         };
         #[cfg(target_os = "macos")]
         use {
-            codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec},
+            codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec},
             codepuppy_contracts::entities::{ApprovalRequestId, AutomationId, CanonicalToolId, ToolOrigin, WindowId},
             codepuppy_contracts::runtime::RuntimeState,
             codepuppy_desktop::{WindowShell, runtime::ResourceKind},
@@ -2391,6 +2364,7 @@ mod launch_inputs {
                 text: String::from("hello"),
                 parts: Vec::new(),
                 agent: agent.map(str::to_owned),
+                tier: None,
                 model: None,
                 variant: None,
             }
@@ -3030,11 +3004,9 @@ mod launch_inputs {
                 prompt: String::from("write the brief"),
                 enabled: true,
                 schedule: ScheduleSpec::Interval { every_minutes: 60 },
-                overlap: OverlapPolicy::Skip,
                 catch_up: CatchUpPolicy::SkipMissed,
                 anchor: outside.clock.now_utc(),
                 next_due: None,
-                queued: None,
             }
         }
 

@@ -219,20 +219,25 @@ fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
 }
 
-/// What is left of the credentials is named, those of the connectors apart from those of the account; the
-/// packages are shown as they are now either way.
+/// What is left of the credentials is named, those of the connectors and of the wallet pages apart from those of the
+/// account; the packages are shown as they are now either way.
 #[test]
 fn a_clear_of_the_credentials_names_what_stays() {
     let mut clearing = Clearing::new();
-    let of_connectors = codepuppy_ui::Message::SettingsClearConnectorsStay;
-    let any = codepuppy_ui::Message::SettingsClearIncomplete;
-    for (account, connectors, stays) in
-        [(true, false, Some(of_connectors)), (false, true, Some(any)), (false, false, Some(any)), (true, true, None)]
-    {
+    use codepuppy_ui::Message as M;
+    for (account, connectors, wallets, stays) in [
+        (true, false, true, Some(M::SettingsClearConnectorsStay)),
+        (true, true, false, Some(M::SettingsClearWalletStays)),
+        (true, false, false, Some(M::SettingsClearConnectorsAndWalletStay)),
+        (false, true, true, Some(M::SettingsClearCredentialsStay)),
+        (false, false, true, Some(M::SettingsClearCredentialsStay)),
+        (false, false, false, Some(M::SettingsClearCredentialsAndWalletStay)),
+        (true, true, true, None),
+    ] {
         let ticket = clearing.press_for(ClearLevel::Credentials);
         let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet: true });
         assert!(matches!(&effects[..], [ClearEffect::Wipe(_)]), "no window forgets anything it shows");
-        let forgotten = Forgotten { account, connectors, extensions: ExtensionsLook::default() };
+        let forgotten = Forgotten { account, connectors, wallets, extensions: ExtensionsLook::default() };
         let effects = clearing.settle(ticket, StepEnded::Forgotten(Box::new(forgotten)));
         assert!(matches!(&effects[..2], [ClearEffect::ShowExtensions(_), ClearEffect::Show { domains: None, .. }]));
         match stays.map(HostError::OperationRefused) {

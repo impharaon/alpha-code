@@ -25,8 +25,8 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
     CloudCallReply, CloudCallRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
-    ProjectConfigSections, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
-    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
+    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest,
+    UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
@@ -420,6 +420,11 @@ impl SidecarAnswers {
         self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
     }
 
+    /// See [`ExtensionsHost::tell_nothing_installed`].
+    pub fn tell_nothing_installed(&self, admitted: &AdmittedAnswer) {
+        self.extensions(admitted, |host| host.tell_nothing_installed());
+    }
+
     /// Every engine that runs works by the packages as they were with `change`, or none runs.
     pub fn packages_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
         if self.extensions(admitted, |host| host.engine_loaded(change)) == Some(true) {
@@ -457,13 +462,6 @@ impl SidecarAnswers {
         Some(match asked {
             SidecarInbound::WriteProbe(probe) => HostReply::WriteProbe(self.writes.write_probe(probe, fence)),
             SidecarInbound::WriteScope(request) => HostReply::WriteScope(self.writes.write_scope(request, fence)),
-            SidecarInbound::ProjectConfigView(request) => {
-                // The host reads none of a project's own configuration, so it has no section to hand on.
-                let sections = ProjectConfigSections::default();
-                HostReply::ProjectConfigView(
-                    self.extensions(admitted, |host| host.project_config_view(&request.directory, sections))?,
-                )
-            }
             SidecarInbound::HostCodeBegin(request) => {
                 let at = self.clock.now_utc();
                 let reply = self.extensions(admitted, |host| host.host_code_begin(engine.generation, request, at))?;

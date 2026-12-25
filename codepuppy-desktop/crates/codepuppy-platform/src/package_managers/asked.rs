@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::command::{Single, Word, singles, static_word};
 use super::installs::{
-    assigned_name, global_manager, is_work_of_brew, last_part, may_be_given, may_leave, program_index,
+    assigned_name, global_install, is_work_of_brew, last_part, may_be_given, may_leave, program_index,
 };
 use super::{Assignment, PlannedCommand, PlannedKind, Variables};
 use crate::fs_identity::canonical_path;
@@ -106,7 +106,7 @@ impl ShellCommand<'_> {
             if self.declared.iter().any(|declared| *declared == runs) {
                 PlannedKind::Addon
             } else {
-                global_manager(&[&[name], &runs[1..]].concat()).map(|_| PlannedKind::Install)?
+                global_install(&[&[name], &runs[1..]].concat()).map(|_| PlannedKind::Install)?
             }
         };
         may_leave(kind, &runs, self.approved).then_some(kind)

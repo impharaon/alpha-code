@@ -124,9 +124,10 @@ export type ConnectorLaunchHost = {
   bridgeCurrent?(server: { directory: string; server: string }): Promise<boolean>
   /**
    * The launch of an installed, enabled container entry; undefined when this server is not one (or `requested.command[0]` is not
-   * `docker`). A container entry that cannot start throws a ConnectorLaunchFailure.
+   * `docker`). A container entry that cannot start throws a ConnectorLaunchFailure. It may take minutes (an image to fetch,
+   * Docker to open); `signal` gives it back meanwhile. Asked again for the same launch once the earlier one was released.
    */
-  container?(identity: LaunchIdentity, requested: ConnectorLaunchRequest): Promise<{ launch: ContainerLaunch; release(): void } | undefined>
+  container?(identity: LaunchIdentity, requested: ConnectorLaunchRequest, signal?: AbortSignal): Promise<{ launch: ContainerLaunch; release(): void } | undefined>
 }
 /** #2000: a local server's configured launch, before preparation rewrites it to the prepared executable. */
 export type ConnectorLaunchRequest = { command: readonly string[]; environment: Readonly<Record<string, string>> }

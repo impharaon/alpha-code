@@ -978,8 +978,15 @@ impl HostCore {
             let Some(next) = state.opening.front() else { return };
             let projects = next.is_by_user().then(|| self.workspace.projects.clone());
             let Some(directory) = next.folder().filter(|_| staged) else {
-                if let Some(Opening::Link { route, by_user }) = state.opening.pop_front() {
-                    self.land(window, &route, by_user);
+                match state.opening.pop_front() {
+                    Some(Opening::Link { route, by_user }) => {
+                        self.land(window, &route, by_user);
+                    }
+                    Some(Opening::File { folder, path }) => {
+                        let found = self.attach(&folder, window, true);
+                        self.file_folder_found(window, path, found);
+                    }
+                    Some(Opening::Folder { .. }) | None => {}
                 }
                 continue;
             };
@@ -1028,6 +1035,7 @@ impl HostCore {
             (Some(Opening::Link { route, .. }), Ok(folder)) => {
                 self.arrive(window, &route, Some(folder));
             }
+            (Some(Opening::File { path, .. }), found) => self.file_folder_found(window, path, found),
             // Nothing was waiting for the answer of a link any more, so the window says it.
             (Some(Opening::Link { .. }), Err(error)) => {
                 self.windows.tell(window, error);
@@ -2092,13 +2100,14 @@ impl Opening {
     const fn is_by_user(&self) -> bool {
         match self {
             Self::Folder { by_user, .. } | Self::Link { by_user, .. } => *by_user,
+            Self::File { .. } => true,
         }
     }
 
     /// The folder that has to be looked up before this can be opened.
     pub(super) fn folder(&self) -> Option<CanonicalDirectory> {
         match self {
-            Self::Folder { directory, .. } => Some(directory.clone()),
+            Self::Folder { directory, .. } | Self::File { folder: directory, .. } => Some(directory.clone()),
             Self::Link { route: DeepLinkRoute::OpenChat { directory, .. }, .. } => {
                 CanonicalDirectory::new(directory.as_deref()?).ok()
             }
@@ -3236,8 +3245,13 @@ mod tests {
         type_text(&mut rt, "echo added");
         let edited = "#!/bin/sh\necho one more\necho added\necho two\n";
         assert_eq!(folder.read("src.sh"), "#!/bin/sh\necho one\necho two\n", "nothing is written before it is saved");
-        let diff: Vec<String> = draft(&host).unwrap().diff.iter().map(|line| line.text.clone()).collect();
-        assert_eq!(diff, ["echo one", "echo one more", "echo added"]);
+        let parts = draft(&host).unwrap().diff;
+        let diff = parts[0]
+            .lines
+            .iter()
+            .filter(|line| line.kind != feature_workspace::DiffLineKind::Context)
+            .map(|line| &line.text);
+        assert_eq!(diff.collect::<Vec<_>>(), ["echo one", "echo one more", "echo added"]);
 
         // Another file, and back: what was typed is still there and marked.
         open(&mut rt, "other.md");
@@ -3427,10 +3441,14 @@ mod tests {
 
     impl<'a> Editing<'a> {
         fn new(folder: &'a Folder, disk: Option<FolderDisk>) -> Self {
+            Self::as_high_as(3200.0, folder, disk)
+        }
+
+        fn as_high_as(height: f32, folder: &'a Folder, disk: Option<FolderDisk>) -> Self {
             let host = real_host(Some(folder), |environment| environment.workspace_disk = disk);
             let shell = host.open_window(Surface::Workspace);
             let window = shell.window();
-            let mut rt = shell.headless((1280.0, 3200.0), Env::new(false, 2.0));
+            let mut rt = shell.headless((1280.0, height), Env::new(false, 2.0));
             draw(&mut rt);
             Self { folder, host, window, rt }
         }
@@ -3494,7 +3512,7 @@ mod tests {
         page.press("workspace/file-save");
         let changed = Message::WorkspaceFileChangedOutside;
         let versions = |draft: feature_workspace::DraftView| -> Vec<String> {
-            draft.diff.into_iter().map(|line| line.text).collect()
+            draft.diff.into_iter().flat_map(|part| part.lines).map(|line| line.text).collect()
         };
         assert_eq!(versions(page.stays_for(changed, FAILED)), ["theirs", "one mine"], "both are there to compare");
         assert_eq!(folder.read("a.txt"), "theirs\n");
@@ -3515,6 +3533,41 @@ mod tests {
         page.stays_for(changed, FAILED);
         page.press("workspace/file-discard");
         page.holds("b.txt", "theirs\n");
+    }
+
+    /// Whoever saves over somebody else's version has seen all that goes with it, however far below what they typed.
+    #[test]
+    fn a_long_file_changed_elsewhere_shows_every_place_that_differs() {
+        let lines: String = (2..300).map(|line| format!("line {line}\n")).collect();
+        let folder = Folder::new("changed-long", &[("a.txt", &format!("one\n{lines}last\n"))]);
+        let mut page = Editing::as_high_as(16_000.0, &folder, None);
+        page.edit("a.txt");
+        page.outside("sed -i '' 's/^last$/theirs/' a.txt");
+        page.press("workspace/file-save");
+        page.stays_for(Message::WorkspaceFileChangedOutside, FAILED);
+        let drawn = |page: &Editing, words: &str| {
+            let elements = page.rt.elements();
+            elements
+                .iter()
+                .any(|info| info.key.as_deref() != Some("workspace/input") && info.text.as_deref() == Some(words))
+        };
+        for words in ["one", "one mine", "theirs", "last"] {
+            assert!(drawn(&page, words), "{words}");
+        }
+        for (words, near) in
+            [("line 2", true), ("line 4", true), ("line 299", true), ("line 100", false), ("line 200", false)]
+        {
+            assert_eq!(drawn(&page, words), near, "{words} did not change");
+        }
+
+        // What is there now is no text: it says so, and both ways out are there.
+        page.outside("printf 'theirs\\0' >a.txt");
+        page.press("workspace/file-overwrite");
+        let draft = page.stays_for(Message::WorkspaceFileChangedOutside, FAILED);
+        assert!(draft.incomparable && draft.diff.is_empty());
+        assert!(page.rt.find("workspace/draft-incomparable").is_some());
+        page.press("workspace/file-overwrite");
+        page.holds("a.txt", &format!("one mine\n{lines}last\n"));
     }
 
     #[test]

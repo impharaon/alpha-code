@@ -23,8 +23,9 @@ use std::time::Instant;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
+use codepuppy_engine::configuration::InEffect;
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityEditError, CapabilityEditService, DomainError as SettingsError,
+    CapabilityDocument, CapabilityEditError, CapabilityEditService, ClashingPlace, DomainError as SettingsError,
 };
 use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
@@ -124,16 +125,13 @@ impl WriterState {
 pub type DesktopCapabilities = CapabilityEditService<CapabilityConfigFileStore>;
 
 /// The capability document as the windows edit it. A window's text is its own draft; what is known here
-/// is the stored text it is compared with and the revision it was typed over. Reads and saves run on a
-/// background lane, never here.
+/// is the stored text it is compared with. Reads and saves run on a background lane, never here.
 #[derive(Default)]
 pub struct CapabilityDesk {
     /// `None` until the composition connects the editor: no page then offers one.
     service: Option<Arc<DesktopCapabilities>>,
     /// The document as last read; `None` until a window asked for it.
     stored: Option<Result<CapabilityDocument, CapabilityEditError>>,
-    /// window → the revision its text was typed over, once the stored document moved on from it.
-    typed_over: BTreeMap<WindowId, RevisionToken>,
     /// The texts on their way to the disk.
     saving: Vec<(WindowId, String)>,
 }
@@ -147,11 +145,17 @@ impl CapabilityDesk {
         self.service.clone()
     }
 
-    /// The document with `typed`, the text of the window it is shown in.
-    pub fn view(&self, typed: Option<&String>) -> Option<CapabilityDocumentView> {
+    /// The document with `typed`, the text of the window it is shown in, which met `clashes` when it was saved.
+    /// What is stored counts from `in_effect` on.
+    pub fn view(
+        &self,
+        typed: Option<&String>,
+        clashes: &[ClashingPlace],
+        in_effect: InEffect,
+    ) -> Option<CapabilityDocumentView> {
         let saving = typed.is_some_and(|typed| self.saving.iter().any(|(_, text)| text == typed));
         let file = self.service.as_ref()?.ports().path();
-        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, file))
+        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, clashes, file, in_effect))
     }
 
     /// Whether what was last read has no effect: the engine goes on with the last one it could use.
@@ -163,21 +167,18 @@ impl CapabilityDesk {
         }
     }
 
-    /// The document was read again. Every window of `typing` has a text of its own: it stays an edit of
-    /// what that window showed when it was typed, so saving it over anything newer is a conflict.
-    pub fn read(
-        &mut self,
-        found: Result<CapabilityDocument, CapabilityEditError>,
-        typing: impl IntoIterator<Item = WindowId>,
-    ) {
-        let typing: Vec<WindowId> = typing.into_iter().collect();
-        self.typed_over.retain(|window, _| typing.contains(window));
-        if let Some(Ok(before)) = &self.stored {
-            for window in typing {
-                self.typed_over.entry(window).or_insert_with(|| before.revision.clone());
-            }
-        }
+    /// The document was read again.
+    pub fn read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>) {
         self.stored = Some(found);
+    }
+
+    /// The text of the document, which is what is typed over; the reason why there is none while none was read.
+    pub fn stored(&self) -> Result<&str, HostError> {
+        match &self.stored {
+            None => Err(SettingsError::Write(SettingsWriteError::ReadFailed).into()),
+            Some(Err(error)) => Err(error.clone().into()),
+            Some(Ok(stored)) => Ok(&stored.text),
+        }
     }
 
     /// Whether an earlier text of `window` is still on its way.
@@ -185,23 +186,14 @@ impl CapabilityDesk {
         self.saving.iter().any(|(saving, _)| *saving == window)
     }
 
-    /// Takes `text` of `window` for saving and returns the revision it is an edit of; the reason why there
-    /// is none while no document it could be an edit of was read.
-    pub fn begin_save(&mut self, window: WindowId, text: &str) -> Result<RevisionToken, HostError> {
-        let shown = match &self.stored {
-            None => return Err(SettingsError::Write(SettingsWriteError::ReadFailed).into()),
-            Some(Err(error)) => return Err(error.clone().into()),
-            Some(Ok(stored)) => stored.revision.clone(),
-        };
-        let base = self.typed_over.get(&window).cloned().unwrap_or(shown);
-        self.saving.push((window, text.to_owned()));
-        Ok(base)
+    /// `text` of `window` is on its way to the disk.
+    pub fn begin_save(&mut self, window: WindowId, text: String) {
+        self.saving.push((window, text));
     }
 
-    /// The save of `window` ended, however it did. Its text is an edit of the document read since.
+    /// The save of `window` ended, however it did.
     pub fn save_ended(&mut self, window: WindowId) {
         self.saving.retain(|(saving, _)| *saving != window);
-        self.typed_over.remove(&window);
     }
 
     /// Forgets the document and every edit of it; the editor stays connected.

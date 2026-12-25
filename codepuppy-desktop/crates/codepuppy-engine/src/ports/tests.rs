@@ -9,6 +9,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::ReasoningVariantId;
+use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, UNSANDBOXED_AGENT};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_models::RegisteredFor;
 use codepuppy_session::{HeldBack, MediaKind, PrefetchKey};
@@ -88,6 +89,7 @@ fn submission() -> PromptSubmissionSnapshot {
         text: String::from("fix it"),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -195,15 +197,15 @@ fn a_new_session_is_created_and_configured_before_its_one_prompt() {
         [
             "GET /api/session/ses_1",
             "POST /api/session",
-            "POST /api/session/ses_1/agent",
             "POST /api/session/ses_1/model",
+            "POST /api/session/ses_1/agent",
             "POST /api/session/ses_1/prompt",
         ]
     );
     assert_eq!(requests[1].json(), json!({ "id": "ses_1", "location": { "directory": "/work/repo" } }));
-    assert_eq!(requests[2].json(), json!({ "agent": "plan" }));
     let model = json!({ "providerID": "codepuppy", "id": "claude-opus-5-5", "variant": "high" });
-    assert_eq!(requests[3].json(), json!({ "model": model }));
+    assert_eq!(requests[2].json(), json!({ "model": model }));
+    assert_eq!(requests[3].json(), json!({ "agent": "plan" }));
     assert_eq!(
         requests[4].json(),
         json!({ "id": "msg_1", "text": "fix it\ntranscript", "delivery": "steer",
@@ -275,6 +277,65 @@ fn a_selection_already_in_force_is_not_repeated_and_a_failed_one_sends_no_prompt
         });
         assert_eq!(external(&server).submit(&selected), definite(expected), "{reply}");
         assert_eq!(count(&server, "POST /api/session/ses_1/prompt"), 0);
+    }
+}
+
+/// An engine whose `ses_1` works as `agent` and answers a new model and a prompt with these statuses. What it
+/// works as in the end is left in the first of what comes back.
+fn working_as(agent: Value, model: u16, prompt: u16) -> (Arc<Mutex<Value>>, LoopbackServer) {
+    let works_as = Arc::new(Mutex::new(agent));
+    let held = Arc::clone(&works_as);
+    let server = LoopbackServer::start(move |request| match (request.line().as_str(), model, prompt) {
+        ("GET /api/session/ses_1", ..) => ok(json!({ "id": "ses_1", "agent": *held.lock().unwrap() })),
+        ("POST /api/session/ses_1/agent", ..) => {
+            *held.lock().unwrap() = request.json()["agent"].clone();
+            no_content()
+        }
+        ("POST /api/session/ses_1/model", 204, _) => no_content(),
+        ("POST /api/session/ses_1/prompt", _, 200) => admitted(request),
+        (_, model, 200) => error(model, "InvalidRequestError"),
+        (_, _, prompt) => error(prompt, "ConflictError"),
+    });
+    (works_as, server)
+}
+
+/// What the user sees as the tier of a chat is what their message runs in, whatever the session was left with. A
+/// session that has the engine's own agent, or whose tier nobody knows, is not touched.
+#[test]
+fn a_message_runs_in_the_tier_its_chat_shows() {
+    let of = |tier| PromptSubmissionSnapshot { tier, ..submission() };
+    let others = json!(UNSANDBOXED_AGENT);
+    for (tier, had, works_as) in [
+        (Some(PermissionTier::Auto), others.clone(), json!("build")),
+        (Some(PermissionTier::Auto), json!("build"), json!("build")),
+        (Some(PermissionTier::Auto), Value::Null, Value::Null),
+        (Some(PermissionTier::Ask), others.clone(), json!(ASK_AGENT)),
+        (None, others.clone(), others),
+    ] {
+        let (agent, server) = working_as(had.clone(), 204, 200);
+        assert_eq!(external(&server).submit(&of(tier)), PromptAdmission::Admitted);
+        assert_eq!(*agent.lock().unwrap(), works_as, "{tier:?} {had}");
+        let switches = usize::from(had != works_as);
+        assert_eq!(count(&server, "POST /api/session/ses_1/agent"), switches, "{tier:?} {had}");
+    }
+}
+
+/// A message that does not go out changes nothing of what the session may do: neither where its model is refused
+/// nor where it is refused itself.
+#[test]
+fn a_message_that_did_not_go_out_leaves_the_tier_of_the_session() {
+    let model = EngineModelRef { provider_id: ProviderId::new("p").unwrap(), model_id: ModelId::new("m").unwrap() };
+    let agent = Some(UNSANDBOXED_AGENT.to_owned());
+    let message = PromptSubmissionSnapshot { agent, model: Some(model), ..submission() };
+    for (model, prompt, refused) in
+        [(400, 200, DefiniteSendError::SelectionFailed), (204, 409, DefiniteSendError::Conflict)]
+    {
+        for before in [json!(ASK_AGENT), Value::Null] {
+            let (agent, server) = working_as(before.clone(), model, prompt);
+            assert_eq!(external(&server).submit(&message), definite(refused));
+            let after = agent.lock().unwrap().clone();
+            assert!(after == before || (before.is_null() && after == "build"), "{before}: {after}");
+        }
     }
 }
 
@@ -890,6 +951,7 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
         automation: AutomationId::new("daily").unwrap(),
         workspace_directory: None,
         prompt: String::from("summarise"),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -910,12 +972,18 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
 
     // One that was made in a project works there, wherever the engine starts its own sessions.
     let project = CanonicalDirectory::new("/work/project-b").unwrap();
-    let in_project = StageRequest { workspace_directory: Some(project), ..request.clone() };
+    let model =
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("pro").unwrap() };
+    let in_project = StageRequest { workspace_directory: Some(project), model: Some(model), ..request.clone() };
     assert_eq!(connect(spec).stage(&in_project), Ok(()));
     let created = server.requests()[2].json();
     assert_eq!(
-        (&created["location"], &created["agent"]),
-        (&json!({ "directory": "/work/project-b" }), &json!("build"))
+        (&created["location"], &created["agent"], &created["model"]),
+        (
+            &json!({ "directory": "/work/project-b" }),
+            &json!("build"),
+            &json!({ "id": "pro", "providerID": "codepuppy" })
+        )
     );
 
     let dropping = LoopbackServer::start(|request| match request.line().as_str() {
@@ -933,8 +1001,8 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     assert_eq!(refusing.lines(), ["POST /api/session"]);
 }
 
-/// What the desktop asks a model itself: a session with a name, so that no model gives it one, which works
-/// alone, is no conversation and is taken away again.
+/// What the desktop asks a model itself: a session with a name, so that no model gives it one, which can do
+/// nothing, is no conversation and is taken away again.
 #[test]
 fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
     let server = LoopbackServer::start(|request| match request.line().as_str() {
@@ -956,7 +1024,7 @@ fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
         json!({
             "id": "ses_1", "location": { "directory": "/work/project-b" }, "metadata": run, "agent": "build",
             "title": "自动化解析（临时）",
-            "permissions": [{ "action": "subagent", "resource": "*", "effect": "deny" }],
+            "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
         })
     );
     // It starts at once, as what a person sends does.

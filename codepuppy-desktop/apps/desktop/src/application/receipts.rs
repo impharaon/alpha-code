@@ -14,6 +14,9 @@
 //! A job that was accepted always ends: with its receipt, or as lost when its worker ended first or did not
 //! return before the application quit. What being lost means is the use case's to say ([`Job::if_lost`]),
 //! and so is what it means that nothing of it was begun ([`Job::if_not_begun`]).
+//!
+//! Handing a job over is the host's: the kernel has the lanes, the start what goes ahead of it, and what it is good
+//! for is of the account, the engine and the window it was asked under.
 
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
@@ -74,6 +77,7 @@ pub(super) struct Job<S: UseCase> {
     not_begun: Option<Settle<S>>,
     is_told: bool,
     has_kept_place: bool,
+    is_for_account: bool,
     draws_all: bool,
 }
 
@@ -90,6 +94,7 @@ impl<S: UseCase> Job<S> {
             not_begun: None,
             is_told: true,
             has_kept_place: false,
+            is_for_account: false,
             draws_all: true,
         }
     }
@@ -152,6 +157,13 @@ impl<S: UseCase> Job<S> {
         self
     }
 
+    /// What it writes is for the account it was asked for alone: once that has gone the job is lost instead of
+    /// begun, as the next step of another is.
+    pub(super) const fn for_its_account(mut self) -> Self {
+        self.is_for_account = true;
+        self
+    }
+
     /// However the job ends, its receipt says itself which windows are drawn for it. Else they all are.
     pub(super) const fn draws_what_it_says(mut self) -> Self {
         self.draws_all = false;
@@ -177,23 +189,25 @@ pub(super) struct HostWork {
     not_begun: Option<HostReceipt>,
     is_told: bool,
     has_kept_place: bool,
+    is_for_account: bool,
     draws_all: bool,
 }
 
 impl<S: UseCase> From<Job<S>> for HostWork {
     fn from(job: Job<S>) -> Self {
-        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place, draws_all } = job;
+        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place, .. } = job;
         Self {
             lane,
             window,
             within,
             request,
+            is_for_account: job.is_for_account,
+            draws_all: job.draws_all,
             work: Box::new(move || S::receipt(work())),
             lost: lost.map(S::receipt),
             not_begun: not_begun.map(S::receipt),
             is_told,
             has_kept_place,
-            draws_all,
         }
     }
 }
@@ -289,21 +303,23 @@ impl HostCore {
         self.next(job.into(), standing)
     }
 
-    /// Refused work comes back with its reason and what settles it as lost. The next step of something is not
-    /// run any more once its account has gone from the account domain, which this thread may not know yet.
+    /// Refused work comes back with its reason and what settles it as lost. The next step of something, or what is
+    /// [written for its account](Job::for_its_account), is not run any more once that has gone from the account
+    /// domain, which this thread may not know yet.
     fn queue_work(&mut self, job: HostWork, is_next: bool) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
         let (lane, has_kept_place) = (job.lane, job.has_kept_place);
         let (ticket, work) = self.ticketed(job, is_next);
-        let to = self.lane(lane);
+        let to = self.kernel.lane(lane);
         let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
         queued.map_err(|refused| (refused.reason, refused.meta.lost))
     }
 
     /// `job` as a lane takes it, asked for now.
     pub(super) fn ticketed(&mut self, job: HostWork, is_next: bool) -> (Ticket, LaneWork<Option<HostReceipt>>) {
-        let HostWork { window, within, request, work, lost, not_begun, is_told, draws_all, .. } = job;
+        let HostWork { window, within, request, work, lost, not_begun, is_told, is_for_account, draws_all, .. } = job;
         let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told, draws_all };
-        let is_bound = is_next && within.contains(&Scope::Account) && self.start.account_known();
+        let is_bound = is_next && within.contains(&Scope::Account) || is_for_account;
+        let is_bound = is_bound && self.start.account_known();
         let account = self.account.service().filter(|_| is_bound).cloned();
         let epoch = ticket.origin.account;
         let work = move || {
@@ -374,6 +390,7 @@ impl HostCore {
         if draws_all {
             self.kernel.redraw();
         }
+        self.begin_waiting_changes();
         self.begin_look_ups();
         true
     }
@@ -617,9 +634,9 @@ mod tests {
             if is_gone {
                 core.account.set_epoch(AccountEpoch::new(9));
             }
-            let ended = core.lane(LaneName::Files).finish();
+            let ended = core.kernel.lane(LaneName::Files).finish();
             core.absorb_jobs(ended);
-            assert_eq!(core.lane(LaneName::Host).pending(), taken, "gone: {is_gone}, look: {is_look}");
+            assert_eq!(core.kernel.lane(LaneName::Host).pending(), taken, "gone: {is_gone}, look: {is_look}");
         }
     }
 
@@ -639,11 +656,11 @@ mod tests {
         let mut core = host.core.borrow_mut();
         let release = core.hold_lane(LaneName::Cloud);
         core.submit(first).unwrap();
-        let ended = core.lane(LaneName::Files).finish();
+        let ended = core.kernel.lane(LaneName::Files).finish();
         core.absorb_jobs(ended);
         account.forget_all_credentials();
         drop(release);
-        let ended = core.lane(LaneName::Cloud).finish();
+        let ended = core.kernel.lane(LaneName::Cloud).finish();
         core.absorb_jobs(ended);
         assert_eq!(notes.take(), ["next lost Current"], "it began for an account that has gone");
     }

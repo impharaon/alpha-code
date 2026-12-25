@@ -120,6 +120,9 @@ function containerLaunchAsInstalled(entry: StdioEntry, requested: ConnectorLaunc
   return { args: requested.command.slice(2), environment }
 }
 
+/** Docker Desktop, which a container connector waits for (`DOCKER_APP_ID` of main's container-connectors.ts). */
+const DOCKER_APP = "com.docker.docker"
+
 /** The container's channel over the MessagePort main transferred: JSON-RPC lines out, lines and the end in; early lines wait for a listener. */
 type ChannelPort = { postMessage(message: unknown): void; on(event: "message", listener: (event: { data: unknown }) => void): void; on(event: "close", listener: () => void): void; start(): void; close(): void }
 function portChannel(port: ChannelPort): ConnectorChannel {
@@ -174,7 +177,10 @@ export function createConnectorLaunchSidecarHost(input: {
 }) {
   const files = createPinnedFileRequester(input.post, input.sidecarGeneration)
   const pending = new Map<number, { resolve: (value: unknown, ports?: readonly unknown[]) => void; reject: (error: Error) => void }>()
-  /** The app endpoints each server was last launched with (empty too), by workspace and server; what `bridgeCurrent` compares. */
+  /**
+   * The app endpoints each server was last launched with (empty too), by workspace and server; what `bridgeCurrent` compares.
+   * For a container that Docker was missing for, those of Docker as it failed.
+   */
   const bridges = new Map<string, { identity: LaunchIdentity; bundleId: string; endpoints: AppEndpointsV1 }>()
   const serverKey = (server: { directory: string; server: string }) => JSON.stringify([server.directory, server.server])
   const evidence = new Map<string, ConnectorEgressEvidence[]>()
@@ -276,40 +282,54 @@ export function createConnectorLaunchSidecarHost(input: {
             const recorded = bridges.get(serverKey(server))
             if (!recorded) return true
             const entry = installedLocalEntry(snapshot(), server)?.entry
-            if (entry?.appEndpoints?.bundleId !== recorded.bundleId) {
+            if ((entry?.container ? DOCKER_APP : entry?.appEndpoints?.bundleId) !== recorded.bundleId) {
               bridges.delete(serverKey(server))
               return true
             }
             return sameEndpoints(recorded.endpoints, await appEndpoints(recorded.identity, recorded.bundleId))
           },
           /** §4.4: main runs the installed container entry; this side only checks the launch and wraps main's channel. */
-          async container(identity, requested) {
+          async container(identity, requested, signal) {
             if (requested.command[0] !== "docker") return undefined
             const entry = installedLocalEntry(snapshot(), identity)?.entry
             if (!entry?.container) return undefined
             const checked = containerLaunchAsInstalled(entry, requested)
             if (!checked) throw { kind: "unknown", detail: "launch differs from the installed container entry" } satisfies ConnectorLaunchFailure
+            bridges.delete(serverKey(identity))
             await host.beginEgress(identity)
-            const [started, ports] = await requestWithPorts({ operation: "container-start", identity, start: { image: entry.container.image, ...checked } }).catch((error: unknown) => {
+            let released = false
+            const giveBack = () => {
+              if (released) return
+              released = true
               host.endEgress(identity)
-              throw containerFailure(error)
+              notify({ type: "codepuppy.connector-launch.container-release", sidecarGeneration: input.sidecarGeneration, identity })
+            }
+            // An image takes minutes; one nobody waits for any more is given back while main still makes it.
+            signal?.addEventListener("abort", giveBack, { once: true })
+            if (signal?.aborted) giveBack()
+            const [started, ports] = await requestWithPorts({ operation: "container-start", identity, start: { image: entry.container.image, ...checked } }).catch(async (error: unknown) => {
+              signal?.removeEventListener("abort", giveBack)
+              if (!released) host.endEgress(identity)
+              const failure = containerFailure(error)
+              // Docker is an application as any other a connector needs: what of it is open now, so that `bridgeCurrent` sees it come.
+              const endpoints = failure.kind === "docker" ? await appEndpoints(identity, DOCKER_APP).catch(() => undefined) : undefined
+              if (endpoints) bridges.set(serverKey(identity), { identity, bundleId: DOCKER_APP, endpoints })
+              throw failure
             })
+            signal?.removeEventListener("abort", giveBack)
             const port = ports[0] as ChannelPort | undefined
             const key = started && typeof started === "object" && "key" in started && typeof started.key === "string" ? started.key : undefined
-            if (!port || !key) {
-              host.endEgress(identity)
-              throw { kind: "unknown", detail: "container start returned no channel" } satisfies ConnectorLaunchFailure
+            if (!port || !key || released) {
+              port?.close()
+              if (!released) host.endEgress(identity)
+              throw { kind: "unknown", detail: released ? "container given back while it started" : "container start returned no channel" } satisfies ConnectorLaunchFailure
             }
             const channel = portChannel(port)
-            let released = false
             return {
               launch: { runner: "container" as const, key, command: ["docker", entry.container.image, ...checked.args] as [string, ...string[]], channel },
               release: () => {
-                if (released) return
-                released = true
-                channel.close()
-                host.endEgress(identity)
-                notify({ type: "codepuppy.connector-launch.container-release", sidecarGeneration: input.sidecarGeneration, identity })
+                if (!released) channel.close()
+                giveBack()
               },
             }
           },

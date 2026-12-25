@@ -176,7 +176,7 @@ fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatc
         VideoPlan::ResendNotReceived { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() }
     );
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
-    restarted.resend_not_received(&request_id, &video_call(clip()), &planner, &h.ctx()).unwrap();
+    restarted.send_again(&request_id, &video_call(clip()), &planner, &h.ctx()).unwrap();
     let resent = h.transport.sent(1);
     assert_eq!((resent.request_id(), resent.idempotency_key()), (&request_id, Some(&idempotency_key)));
     assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
@@ -200,6 +200,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             state: PendingState::PreCommitted,
             video: Some(clip()),
             asked_by: Vec::new(),
+            order: None,
         }],
         ..PendingRunsDocument::default()
     };

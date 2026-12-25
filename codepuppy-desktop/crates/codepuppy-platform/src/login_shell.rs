@@ -8,26 +8,21 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock, mpsc};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{PoisonError, RwLock};
+use std::time::Duration;
 
 use codepuppy_contracts::primitives::Redacted;
 use serde::{Deserialize, Serialize};
 
 use crate::fence::SANDBOX_EXEC;
-use crate::process::{ManagedChild, ProcessSpec};
+use crate::process::ProcessSpec;
 use crate::proxy::proxy_variables;
-use crate::subprocess::{ToolRun, run};
+use crate::subprocess::{Silent, ToolRun, printed_by, run};
 use crate::{HostTarget, host_target};
 
 /// How long it may take to say it once.
 const ANSWER: Duration = Duration::from_secs(5);
-/// How long the rest of what it said is waited for once it has ended: a program it left running may hold the
-/// pipe for good.
-const REST: Duration = Duration::from_millis(200);
 /// More than the system lets a program export.
 const ANSWER_BYTES: usize = 1024 * 1024;
 /// What the files of a shell may do that is only asked where it finds its programs: they write nothing and reach
@@ -207,51 +202,12 @@ impl LoginShell {
             None => ProcessSpec::new(&self.program, &self.home),
         };
         let spec = self.given.iter().fold(spec, |spec, (name, value)| spec.env(name, value));
-        let Ok(mut child) = ManagedChild::spawn(&spec.arg(mode).arg("-c").arg("env -0")) else { return Said::Nothing };
-        let deadline = Instant::now() + self.limit;
-        drop(child.take_stdin());
-        // What it complains about is read so that it never waits for that, and kept nowhere.
-        let complaints = child.take_stderr().map(|pipe| follow(pipe, usize::MAX));
-        let Some(printed) = child.take_stdout().map(|pipe| follow(pipe, ANSWER_BYTES)) else { return Said::Nothing };
-        drop(complaints);
-        let status = loop {
-            match child.try_status() {
-                Ok(Some(status)) => break status,
-                Ok(None) if is_waited_for() && Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-                Ok(None) => {
-                    child.stop(Duration::ZERO);
-                    return Said::TooLate;
-                }
-                Err(_) => return Said::Nothing,
-            }
-        };
-        let mut said = Vec::new();
-        while let Ok(part) = printed.recv_timeout(REST) {
-            said.extend(part);
+        match printed_by(&spec.arg(mode).arg("-c").arg("env -0"), self.limit, ANSWER_BYTES, is_waited_for) {
+            Ok(said) if said.contains(&0) => Said::Exports(ShellExports::of(&said, &self.given)),
+            Ok(_) | Err(Silent::Failed) => Said::Nothing,
+            Err(Silent::TooLate) => Said::TooLate,
         }
-        let exports = ShellExports::of(&said, &self.given);
-        if status.success() && said.contains(&0) { Said::Exports(exports) } else { Said::Nothing }
     }
-}
-
-/// Reads `pipe` on a thread of its own up to its end, or until it told more than `cap` bytes.
-fn follow(mut pipe: impl Read + Send + 'static, cap: usize) -> mpsc::Receiver<Vec<u8>> {
-    let (tell, told) = mpsc::channel();
-    thread::spawn(move || {
-        let (mut chunk, mut left) = ([0_u8; 16 * 1024], cap);
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(read) if read > 0 && read <= left => {
-                    left -= read;
-                    // Nobody listens to what it complains about.
-                    tell.send(chunk[..read].to_vec()).ok();
-                }
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                _ => return,
-            }
-        }
-    });
-    told
 }
 
 /// The shell the system has on record for this user.
@@ -277,6 +233,7 @@ mod tests {
     use std::fs::{Permissions, create_dir_all, read_to_string, set_permissions, write};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
 
     use super::*;
 

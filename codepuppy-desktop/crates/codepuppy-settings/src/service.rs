@@ -18,18 +18,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
-    CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError, SettingsWriteRejection,
-    SettingsWriteResult, SettingsWriteSuccess, UpdaterPersistentStateV1, WslServerConfigV1,
+    CodePuppySettings, SettingsAuthority, SettingsWriteError, SettingsWriteRejection, SettingsWriteResult,
+    SettingsWriteSuccess, UpdaterPersistentStateV1, WslServerConfigV1,
 };
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use crate::document::{
     RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
 };
-use crate::endpoints::apply_endpoint_patch;
 use crate::merge::rebase;
 use crate::sha256::revision_of;
-use crate::validate::{checked_ui, normalize_ui, validate_ui};
+use crate::validate::{checked_ui, validate_ui};
 use crate::{Command, DesktopFieldPatch, DocumentState, DomainError, Ports, Snapshot};
 
 /// Authorities remembered so a revision-only submission can still rebase on its base.
@@ -94,23 +93,20 @@ impl From<SettingsDocument> for Parent {
             SettingsDocument::Missing { document, revision } => {
                 Self::Typed { ui: Box::new(document.ui), revision, sections: Sections::default() }
             }
-            SettingsDocument::Valid { document, revision, unknown } => Self::Typed {
+            SettingsDocument::Valid { document, revision } => Self::Typed {
                 ui: Box::new(document.ui),
                 revision,
                 sections: Sections {
                     desktop: document.desktop,
                     updater: document.updater,
                     endpoints: document.endpoints,
-                    unknown,
                 },
             },
-            SettingsDocument::UiInvalid { raw_ui_json, desktop, updater, endpoints, unknown, raw_revision } => {
-                Self::Raw {
-                    raw_ui: raw_ui_json,
-                    revision: raw_revision,
-                    sections: Sections { desktop, updater, endpoints, unknown },
-                }
-            }
+            SettingsDocument::UiInvalid { raw_ui_json, desktop, updater, endpoints, raw_revision } => Self::Raw {
+                raw_ui: raw_ui_json,
+                revision: raw_revision,
+                sections: Sections { desktop, updater, endpoints },
+            },
             SettingsDocument::Corrupt { raw_bytes } => Self::Corrupt { raw_bytes },
         }
     }
@@ -291,9 +287,8 @@ impl<P: Ports> SettingsService<P> {
             candidate
         } else {
             let merged = base_ui
-                .map(|base| normalize_ui(base.clone()))
                 .filter(|base| ui_revision(base) == *expected_revision)
-                .and_then(|base| rebase(&base, &candidate, &ui))
+                .and_then(|base| rebase(base, &candidate, &ui))
                 .filter(|merged| validate_ui(merged).is_ok());
             match merged {
                 Some(merged) => merged,
@@ -387,21 +382,6 @@ impl<P: Ports> SettingsService<P> {
         }
     }
 
-    /// An explicit user edit of the pinned endpoints. The patch is validated before anything is
-    /// read; `ui` (even an invalid one, byte-exact), `desktop`, `updater` and unknown sections are
-    /// carried over. Login discovery never calls this.
-    pub fn patch_endpoints(&self, patch: &EndpointOverridesV1) -> Result<Snapshot, DomainError> {
-        if apply_endpoint_patch(&EndpointOverridesV1::default(), patch).is_err() {
-            return Err(DomainError::Write(SettingsWriteError::InvalidInput));
-        }
-        let mut refused = false;
-        let snapshot = self.patch_sections(|sections| match apply_endpoint_patch(&sections.endpoints, patch) {
-            Ok(next) => sections.endpoints = next,
-            Err(_) => refused = true,
-        })?;
-        if refused { Err(DomainError::Write(SettingsWriteError::InvalidInput)) } else { Ok(snapshot) }
-    }
-
     /// Explicit repair. An invalid or corrupt document is first preserved through
     /// [`Ports::quarantine_corrupt`], then replaced by a valid document whose `ui` is
     /// `replacement_ui` (or the defaults); usable sections are kept. On a healthy document it
@@ -463,7 +443,6 @@ impl<P: Ports> SettingsService<P> {
             }),
             Command::PatchDesktopField(patch) => self.patch_desktop_field(patch),
             Command::PatchUpdater(updater) => self.patch_updater(updater),
-            Command::PatchEndpoints(patch) => self.patch_endpoints(&patch),
         }
     }
 }

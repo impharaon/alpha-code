@@ -23,7 +23,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, InstallScope, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
@@ -47,7 +47,7 @@ use codepuppy_ui::frame::{
 };
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
@@ -858,14 +858,13 @@ fn the_sidebar_lists_the_chats_of_every_project() {
     assert_eq!((shown.directory, title(&rt).as_str()), (notes.clone(), "Minutes of Monday"));
     assert_eq!(a11y_node(&rt, &chat("ses_notes")).unwrap().is_selected(), Some(true));
     // What works for the user writes in the projects they went to (`child-process-write-fence` BR-03).
-    let opened = || world.root.compose().projects.folders();
-    assert_eq!(opened(), [notes.clone(), world.directory()]);
+    has_on_record(&world, &mut rt, &[notes.clone(), world.directory()]);
 
     // A new chat of a project is in its folder.
     choose(&mut rt, &project_part_key(&shop, "menu"), "New chat in this project");
     until(&mut rt, "the new chat", |rt| host.chat(id_of(rt)).is_some_and(|chat| chat.directory == shop));
     assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);
-    assert_eq!(opened(), [shop.clone(), notes.clone(), world.directory()]);
+    has_on_record(&world, &mut rt, &[shop.clone(), notes.clone(), world.directory()]);
 
     press(&mut rt, &project_key(&shop));
     assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is folded");
@@ -1165,6 +1164,13 @@ fn a_new_chat_is_one_shortcut_away_on_every_page() {
     }
 }
 
+/// Waits until `folders` and no others are on record as the projects of the user, the one opened last first. They are
+/// written a moment after the window shows one.
+#[track_caller]
+fn has_on_record(world: &World, rt: &mut Runtime<WindowShell>, folders: &[CanonicalDirectory]) {
+    until(rt, &format!("{folders:?} on record"), |_| world.root.compose().projects.folders() == folders);
+}
+
 /// The folder for whoever is in no project, which nobody made yet.
 fn default_folder(home: &TempRoot) -> CanonicalDirectory {
     std::fs::create_dir_all(&home.path).unwrap();
@@ -1228,7 +1234,8 @@ fn a_chat_needs_no_folder_to_be_chosen_first() {
     until(&mut rt, "it is in no project", |rt| is_in(rt, &default, None));
     press(&mut rt, &chat("ses_shop0"));
     until(&mut rt, "the project", |rt| is_in(rt, &shop, Some("ses_shop0")));
-    assert_eq!(world.root.compose().projects.folders(), [shop], "the default folder is no project");
+    // The default folder is no project.
+    has_on_record(&world, &mut rt, &[shop]);
     drop((beside, rt, host));
     let mut rt = window(&start_by_itself(&world, &default), FIRST_PAGE, WINDOW_SIZE.0);
     until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
@@ -1339,11 +1346,9 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
             prompt: name.into(),
             enabled: true,
             schedule: ScheduleSpec::Interval { every_minutes },
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: world.clock.now_utc(),
             next_due: None,
-            queued: None,
         })
         .unwrap();
     }
@@ -1386,33 +1391,34 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
     assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"), "one that is paused asks for nothing");
 }
 
-/// Nothing goes before the user said yes to what goes: Escape and 「取消」 leave everything as it is.
+/// 「清除数据…」 of the menu asks what is to go, on whatever page the window is. Nothing goes before the user said yes
+/// to that: Escape and 「取消」 leave everything as it is.
 #[test]
 fn a_clear_is_asked_about_before_anything_goes() {
     let world = World::new("shell-clear");
     let host = world.start();
-    let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
-    press(&mut rt, SettingsSectionTab::Diagnostics.tab_key());
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
     let is_idle = || matches!(host.clear_phase(), ClearPhase::Idle);
     let (cancel, confirm) = ("app/clear-dialog:cancel", "app/clear-dialog:confirm");
-    for (button, yes) in
-        [("settings/clear-credentials", "Clear and sign out"), ("settings/clear-data", "Delete permanently")]
-    {
-        scroll_to(&mut rt, button);
-        press_only(&mut rt, button);
-        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+    for (level, yes) in [(ClearLevel::Credentials, "Clear and sign out"), (ClearLevel::Data, "Delete permanently")] {
+        ask_to_clear(&mut rt, level);
         assert_eq!(label_of(&rt, confirm).as_deref(), Some(yes));
         press(&mut rt, cancel);
-        assert!(element(&rt, confirm).is_none() && is_idle(), "{button}");
-        press_only(&mut rt, button);
-        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+        assert!(element(&rt, confirm).is_none() && is_idle(), "{level:?}");
+        ask_to_clear(&mut rt, level);
         key(&mut rt, Key::Escape, Mods::NONE);
         until(&mut rt, "its end", |rt| element(rt, confirm).is_none());
-        assert!(is_idle(), "{button}");
+        assert!(is_idle(), "{level:?}");
     }
+    // The question what is to go can be left the same way.
+    host.run_command(id_of(&rt), Command::ClearData).unwrap();
+    until(&mut rt, "what is to go", |rt| element(rt, "app/clear-dialog:data").is_some());
+    assert_eq!(label_of(&rt, "app/clear-dialog:credentials").as_deref(), Some("Credentials only"));
+    press(&mut rt, cancel);
+    assert!(element(&rt, "app/clear-dialog:data").is_none() && is_idle());
 
     // What would go is counted meanwhile, and what stays is said with it.
-    press_only(&mut rt, "settings/clear-data");
+    ask_to_clear(&mut rt, ClearLevel::Data);
     until(&mut rt, "how much it is", |rt| says_somewhere(rt, &["This deletes about ", "your project files"]));
     press_only(&mut rt, confirm);
     until(&mut rt, "the clear", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));

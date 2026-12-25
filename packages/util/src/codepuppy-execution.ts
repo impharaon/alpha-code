@@ -104,6 +104,8 @@ export interface ExecutionLifecycleHost {
   readonly files: (origin: ExecutionOrigin | undefined) => ExecutionFiles
   readonly fsUtil: (origin: ExecutionOrigin | undefined) => FSUtil.Interface
   readonly decide: (origin: ExecutionOrigin | undefined) => Effect.Effect<FenceDecision>
+  /** The next command of `origin` runs under `profile` in place of the engine's fence. An unfenced one stays unfenced. */
+  readonly within: (origin: ExecutionOrigin, profile: string) => void
 }
 const hostKey = Symbol.for("codepuppy.execution.host")
 export function publishExecutionHost(host: ExecutionLifecycleHost): void {

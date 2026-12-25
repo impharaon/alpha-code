@@ -35,6 +35,12 @@ pub trait ClockPort: Send + Sync {
     fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
         0
     }
+
+    /// The IANA name of the zone that clock is in (`Asia/Shanghai`), for whoever goes by it elsewhere; `None`
+    /// when the operating system does not say it.
+    fn local_zone_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Mints identifiers in the formats the owning systems require.
@@ -56,6 +62,7 @@ pub struct ManualClock {
     /// The moments the clock on the wall is turned at, in their order, and how many seconds it is ahead of UTC from
     /// then on.
     turned: Mutex<Vec<(UtcTimestamp, i32)>>,
+    local_zone: Mutex<Option<String>>,
 }
 
 impl ManualClock {
@@ -78,6 +85,12 @@ impl ManualClock {
     pub fn turn_at(&self, moment: UtcTimestamp, minutes: i32) {
         self.turned.lock().unwrap_or_else(PoisonError::into_inner).push((moment, minutes.saturating_mul(60)));
     }
+
+    /// The same for a place in the zone called `name`.
+    pub fn move_to_zone(&self, name: &str, minutes: i32) {
+        self.move_to_offset(minutes);
+        *self.local_zone.lock().unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
+    }
 }
 
 impl ClockPort for ManualClock {
@@ -93,6 +106,10 @@ impl ClockPort for ManualClock {
         let turned = self.turned.lock().unwrap_or_else(PoisonError::into_inner);
         let last = turned.iter().rfind(|(since, _)| *since <= at);
         last.map_or_else(|| self.local_offset.load(Ordering::SeqCst), |(_, seconds)| *seconds)
+    }
+
+    fn local_zone_name(&self) -> Option<String> {
+        self.local_zone.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 

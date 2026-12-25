@@ -143,6 +143,7 @@ vision.system-note                                               template  syste
 vision.video-frame-note                                          template  system                   255    1024   25%
 attachment.read                                                  wrapper   attachment-block         242    1024   24%
 cloud-run.return                                                 wrapper   cloud-run-return         217    1024   21%
+install.outcome                                                  wrapper   tool-output               41    1024    4%
 media.read                                                       wrapper   attachment-block         453    1024   44%
 media.unavailable                                                wrapper   attachment-block         197    1024   19%
 package.agent-memory                                             wrapper   system                   104    1024   10%
@@ -167,7 +168,7 @@ rebrand.identity-gpt-astra                                       rebrand   syste
 rebrand.identity-gpt-astra-6.3                                   rebrand   system                    66     512   13%
 rebrand.identity-trinity                                         rebrand   system                    97     512   19%
 rebrand.worktree-hint                                            rebrand   system                   245     512   48%
-fragments: 167; injected bytes: 45997; declared limits total: 219648
+fragments: 168; injected bytes: 46038; declared limits total: 220672
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)

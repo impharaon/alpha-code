@@ -249,7 +249,7 @@ fn a_copy_that_is_not_whole_is_not_kept_and_said() {
 fn the_menu_leads_to_where_data_is_cleared() {
     let mut desktop = Desktop::new("chats-clear");
     desktop.runs(Command::ClearData);
-    for button in ["settings/clear-credentials", "settings/clear-data"] {
+    for button in ["app/clear-dialog:credentials", "app/clear-dialog:data"] {
         assert!(desktop.rt.find(button).is_some(), "{button} is not there");
     }
     assert!(desktop.root.path.exists());

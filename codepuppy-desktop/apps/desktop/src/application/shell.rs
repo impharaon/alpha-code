@@ -119,6 +119,8 @@ pub(super) enum ShellEffect {
     },
     /// The stored arrangement was read: the windows are as wide as they were.
     Arranged,
+    /// A window says beside its page that something went well.
+    Say(WindowId, Message),
 }
 
 impl ShellScope {
@@ -194,6 +196,7 @@ impl HostCore {
             ShellEffect::Copy { window, text } => {
                 self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: true })
             }
+            ShellEffect::Say(window, message) => self.say_done(window, message),
             ShellEffect::Arranged => {
                 for state in self.windows.values_mut() {
                     arrange_columns(&self.shell.layout, &mut state.columns);

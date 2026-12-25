@@ -93,6 +93,11 @@ impl ClearScope {
     pub(super) fn is_running(&self) -> bool {
         self.clear.is_running()
     }
+
+    /// Which clear level is currently under way, if any.
+    pub(super) fn running_level(&self) -> Option<ClearLevel> {
+        self.clear.running_level()
+    }
 }
 
 /// What a clear has the host do.
@@ -230,11 +235,17 @@ impl DataClear {
         self.coordinator.phase()
     }
 
+    fn running_level(&self) -> Option<ClearLevel> {
+        match self.phase() {
+            ClearPhase::Quiescing { level, .. }
+            | ClearPhase::ReadyToWipe { level, .. }
+            | ClearPhase::Wiping { level, .. } => Some(*level),
+            _ => None,
+        }
+    }
+
     fn is_running(&self) -> bool {
-        matches!(
-            self.phase(),
-            ClearPhase::Quiescing { .. } | ClearPhase::ReadyToWipe { .. } | ClearPhase::Wiping { .. }
-        )
+        self.running_level().is_some()
     }
 
     /// Starts the clear of `level` that `window` pressed for: `running` has to end first.

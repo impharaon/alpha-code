@@ -18,6 +18,7 @@
 //! Handing a job over is the host's: the kernel has the lanes, the start what goes ahead of it, and what it is good
 //! for is of the account, the engine and the window it was asked under.
 
+#[cfg(test)]
 use super::begin::NotNow;
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
@@ -320,9 +321,10 @@ impl HostCore {
         self.queue_work(job.into(), false).map_err(|(reason, _)| reason)
     }
 
-    /// At the end of the application [what begins by itself](Job::by_itself) is still written down.
+    /// At the end of the application, and during a clear that does not remove what it writes,
+    /// [what begins by itself](Job::by_itself) is still handed over.
     fn may_be_handed_over<S: UseCase>(&self, job: &Job<S>) -> Result<(), TaskSubmitError> {
-        let waits = job.is_by_itself && self.may_begin() == Err(NotNow::Clearing);
+        let waits = job.is_by_itself && self.may_begin().is_err_and(|why| why.stops_by_itself(job.lane));
         if waits { Err(TaskSubmitError::Clearing) } else { Ok(()) }
     }
 
@@ -628,15 +630,43 @@ mod tests {
     }
 
     /// At the end of the application nothing begins any more, and what changed until then is still written down.
+    /// During a clear, only what writes into what that clear removes waits.
     #[test]
     fn what_changed_is_written_when_nothing_begins_any_more() {
-        let (host, notes) = (host("ending"), Notes::default());
-        assert_eq!(host.core.borrow().may_begin(), Ok(()));
-        host.core.borrow_mut().kernel.is_ending = true;
-        assert_eq!(host.core.borrow().may_begin(), Err(NotNow::Ending));
-        host.core.borrow_mut().submit(notes.job(LaneName::Host, "a text").by_itself()).unwrap();
-        host.core.borrow_mut().finish_all();
+        let (ending, notes) = (host("ending"), Notes::default());
+        assert_eq!(ending.core.borrow().may_begin(), Ok(()));
+        ending.core.borrow_mut().kernel.is_ending = true;
+        assert_eq!(ending.core.borrow().may_begin(), Err(NotNow::Ending));
+        ending.core.borrow_mut().submit(notes.job(LaneName::Host, "a text").by_itself()).unwrap();
+        ending.core.borrow_mut().finish_all();
         assert_eq!(notes.take(), ["a text", "a text Current"]);
+
+        // Credentials clear stops credential renewals, never user text on Host or Folder lanes.
+        let cred = host("clearing-credentials");
+        let _gen = cred.begin_clear(ClearLevel::Credentials, 5_000).unwrap();
+        assert_eq!(cred.core.borrow().may_begin(), Err(NotNow::Clearing(ClearLevel::Credentials)));
+        assert_eq!(
+            cred.core.borrow_mut().submit(notes.job(LaneName::Renewal, "renew").by_itself()),
+            Err(TaskSubmitError::Clearing)
+        );
+        cred.core.borrow_mut().submit(notes.job(LaneName::Host, "draft").by_itself()).unwrap();
+        cred.core.borrow_mut().finish_all();
+        assert_eq!(notes.take(), ["draft", "draft Current"]);
+        cred.core.borrow_mut().submit(notes.job(LaneName::Folder, "recent").by_itself()).unwrap();
+        cred.core.borrow_mut().finish_all();
+        assert_eq!(notes.take(), ["recent", "recent Current"]);
+
+        // Data clear stops every by-itself writer into the data root.
+        let data = host("clearing-data");
+        let _gen = data.begin_clear(ClearLevel::Data, 5_000).unwrap();
+        assert_eq!(data.core.borrow().may_begin(), Err(NotNow::Clearing(ClearLevel::Data)));
+        for lane in [LaneName::Host, LaneName::Folder, LaneName::Renewal] {
+            assert_eq!(
+                data.core.borrow_mut().submit(notes.job(lane, "blocked").by_itself()),
+                Err(TaskSubmitError::Clearing),
+                "{lane:?}"
+            );
+        }
     }
 
     /// A late receipt is told which of the things it was for has gone, and what it raises for them is dropped.

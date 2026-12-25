@@ -110,9 +110,14 @@ impl Wipe {
     pub(super) fn run(self, root: &ClearedRoot, writes: &WriteGate) -> ClearReceipt {
         std::thread::sleep(self.pause);
         let is_data = self.level == ClearLevel::Data;
-        let (signed_out, until, alone) =
-            if is_data { (None, self.until, writes.shut(self.until)) } else { self.sign_out(root, writes) };
-        let runs = if alone.is_none() {
+        let (signed_out, until, alone, quiet) = if is_data {
+            (None, self.until, writes.shut(self.until), true)
+        } else {
+            self.sign_out(root, writes)
+        };
+        let runs = if !quiet {
+            Some(ClearSubsystem::EngineSidecars)
+        } else if alone.is_none() {
             Some(ClearSubsystem::BackgroundWriters)
         } else {
             (!self.running.end(until)).then_some(ClearSubsystem::EngineSidecars)
@@ -152,13 +157,13 @@ impl Wipe {
         &self,
         root: &ClearedRoot,
         writes: &'gate WriteGate,
-    ) -> (Option<bool>, Instant, Option<Shut<'gate>>) {
+    ) -> (Option<bool>, Instant, Option<Shut<'gate>>, bool) {
         let (last_try, mut until, mut is_gone) = (Instant::now() + CLEAR_WITHIN, self.until, None);
         loop {
             let turn = root.end_sign_in();
             // It may be answered as it ends, so it is over before the engine is asked what it keeps.
             if writes.shut(until).is_none() {
-                return (is_gone, until, None);
+                return (is_gone, until, None, true);
             }
             // An engine starts for whoever is signed in, so before that account goes, and while the gate is open: it
             // may wait for what goes through there.
@@ -166,14 +171,19 @@ impl Wipe {
             if is_gone.is_some() {
                 until = Instant::now() + CLEAR_WITHIN;
             }
+            // Wait for the engine to stop before shutting WriteGate so quitting during a credentials clear
+            // never starves user text writes on LaneName::Host.
+            if !self.running.end(until) {
+                return (is_gone, until, None, false);
+            }
             root.end_sign_in();
             let alone = writes.shut(until);
             let is_last = root.end_sign_in() <= turn + 2;
             if is_last || alone.is_none() {
-                return (is_gone, until, alone);
+                return (is_gone, until, alone, true);
             }
             if Instant::now() >= last_try {
-                return (Some(false), until, alone);
+                return (Some(false), until, alone, true);
             }
         }
     }

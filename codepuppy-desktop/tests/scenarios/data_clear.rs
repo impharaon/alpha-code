@@ -1029,3 +1029,58 @@ fn a_clear_of_the_credentials_takes_what_the_wallet_stored_with_the_system() {
     assert_eq!(host.job_error(window), None);
     assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size), Some(19), "the rest stays");
 }
+
+/// Clearing only the credentials leaves chats and files alone: quitting before the clear finishes still writes
+/// out unsent drafts and unsaved editor text so reopening the application keeps them.
+#[test]
+fn quitting_during_a_credentials_clear_keeps_unsent_drafts_and_unsaved_files() {
+    let root = TempRoot::new("clear-credentials-quit", BuildChannel::Dev);
+    let engine_db = root.path.join("opencode/data/opencode/opencode.db");
+    fs::create_dir_all(engine_db.parent().unwrap()).unwrap();
+    fs::write(&engine_db, b"").unwrap();
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "notes", Surface::Workspace);
+    let project = host.chat(other).unwrap().directory;
+    fs::write(Path::new(project.as_str()).join("notes.txt"), "original\n").unwrap();
+    host.workspace_action(other, WorkspaceAction::OpenFile { path: String::from("notes.txt") }).unwrap();
+    for _ in 0..3 {
+        host.poll_background();
+        host.flush_background();
+    }
+    host.workspace_action(other, WorkspaceAction::EditFile).unwrap();
+    for _ in 0..3 {
+        host.poll_background();
+        host.flush_background();
+    }
+    host.workspace_action(other, WorkspaceAction::EditLine { index: 0 }).unwrap();
+
+    // Hold the engine start that removes connector sign-ins so the credentials clear stays in flight while we quit.
+    let starts = outside.engine.hold_starts();
+    host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
+    poll_until(&host, "the credentials clear in flight", |host| {
+        matches!(host.clear_phase(), ClearPhase::Wiping { level: ClearLevel::Credentials, .. })
+    });
+    host.conversation_action(other, ConversationAction::EditDraft(String::from("draft during credentials clear")))
+        .unwrap();
+    type_into(&host, other, feature_workspace::FOLDER_INPUT_KEY, "edited during credentials clear");
+
+    // Hold the engine start past shutdown's deadline, as a slow connector sign-out does while the user quits.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2200));
+        starts.open();
+    });
+    host.shutdown(Duration::from_secs(2));
+    release.join().unwrap();
+    drop((_rt, _drawn, host));
+
+    let drafts = fs::read_to_string(root.path.join("state/drafts.json")).unwrap_or_default();
+    assert!(drafts.contains("draft during credentials clear"), "{drafts}");
+    let unsaved = fs::read_to_string(root.path.join("state/unsaved-files.json")).unwrap_or_default();
+    assert!(unsaved.contains("edited during credentials clear"), "{unsaved}");
+
+    outside.engine.count_from_here();
+    let (reopened, window2, _rt2) = start(&outside, &root, &Arc::default());
+    assert_eq!(reopened.draft(window2), "draft during credentials clear");
+}

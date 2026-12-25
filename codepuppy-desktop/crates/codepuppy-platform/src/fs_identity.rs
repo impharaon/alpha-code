@@ -147,6 +147,42 @@ pub(crate) fn open_contained_file(contained: &ContainedFile) -> Result<(File, Me
     Ok((file, opened))
 }
 
+/// The revision of the regular file at `path`: the SHA-256 of its content when it is at most
+/// `digest_up_to` bytes, otherwise a SHA-256 over its file identity, length and modification time.
+pub fn file_revision(path: &Path, digest_up_to: u64) -> io::Result<Sha256Digest> {
+    let canonical = canonical_path(path)?;
+    let mut file = open_refusing_links(&canonical)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    if metadata.len() <= digest_up_to {
+        let mut hasher = Sha256Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = match file.read(&mut buffer) {
+                Ok(0) => return Ok(hasher.finalize()),
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            hasher.update(&buffer[..read]);
+        }
+    }
+    let (device, inode) = identity_of(&canonical, &metadata)?;
+    let modified = metadata.modified()?;
+    let stamp = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => {
+            format!("stat:v1:{device}:{inode}:{}:+{}:{}", metadata.len(), since.as_secs(), since.subsec_nanos())
+        }
+        Err(before) => {
+            let diff = before.duration();
+            format!("stat:v1:{device}:{inode}:{}:-{}:{}", metadata.len(), diff.as_secs(), diff.subsec_nanos())
+        }
+    };
+    Ok(Sha256Digest::hash_bytes(stamp.as_bytes()))
+}
+
 /// The size and digest of the regular file `relative` below `root` as it is now, read in pieces:
 /// it may be larger than memory. A link that leads out of `root` is refused.
 pub fn digest_contained_file(root: &Path, relative: &Path) -> Result<(u64, Sha256Digest), ContainmentError> {
@@ -374,5 +410,49 @@ mod tests {
         assert_eq!(repo, identity_of_path(Path::new(r"C:\repo"), 133_000_000_000_000_000));
         assert_ne!(repo, identity_of_path(Path::new(r"C:\other"), 133_000_000_000_000_000), "a link swapped in");
         assert_ne!(repo, identity_of_path(Path::new(r"C:\repo"), 133_000_000_000_000_001), "created in its place");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_revision_hashes_content_up_to_limit_and_uses_stat_identity_above_it() {
+        use std::time::{Duration, SystemTime};
+
+        let root = std::env::temp_dir().join(format!("cp-fs-revision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let small = root.join("small.txt");
+        std::fs::write(&small, b"hello").unwrap();
+        assert_eq!(file_revision(&small, 16).unwrap(), Sha256Digest::hash_bytes(b"hello"));
+
+        let large = root.join("large.bin");
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        std::fs::write(&large, b"0123456789abcdef0123").unwrap();
+        File::options().write(true).open(&large).unwrap().set_modified(t1).unwrap();
+        let r1 = file_revision(&large, 8).unwrap();
+        assert_ne!(r1, Sha256Digest::hash_bytes(b"0123456789abcdef0123"));
+        assert_eq!(file_revision(&large, 8).unwrap(), r1);
+
+        // Length change
+        std::fs::write(&large, b"0123456789abcdef01234").unwrap();
+        File::options().write(true).open(&large).unwrap().set_modified(t1).unwrap();
+        let r_len = file_revision(&large, 8).unwrap();
+        assert_ne!(r_len, r1);
+
+        // Modification time change
+        File::options().write(true).open(&large).unwrap().set_modified(t2).unwrap();
+        let r_mtime = file_revision(&large, 8).unwrap();
+        assert_ne!(r_mtime, r_len);
+
+        // Identity change with identical length and mtime
+        let other = root.join("other.bin");
+        std::fs::write(&other, b"0123456789abcdef01234").unwrap();
+        File::options().write(true).open(&other).unwrap().set_modified(t2).unwrap();
+        std::fs::rename(&other, &large).unwrap();
+        let r_id = file_revision(&large, 8).unwrap();
+        assert_ne!(r_id, r_mtime);
+
+        assert!(file_revision(&root, 16).is_err(), "directories are refused");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

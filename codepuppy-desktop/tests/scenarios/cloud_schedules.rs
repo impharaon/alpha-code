@@ -29,6 +29,7 @@ use codepuppy_ui::Message;
 use codepuppy_ui::components::menu_item_key;
 use codepuppy_ui::host::{Env, Runtime};
 use feature_automation::TextInput;
+use feature_workspace::WorkspaceTab;
 use serde_json::{Value, json};
 
 use entrypoints::*;
@@ -346,7 +347,10 @@ fn what_the_cloud_ran_is_on_the_page_once_with_its_files_in_the_project() {
 
     // The user finds the first of them, and looking again brings nothing twice.
     press(&mut rt, "automation/result#0");
-    until(&mut rt, "the file", |rt| host_of(rt).preview_pane(id_of(rt)).is_some_and(|pane| pane.current().is_some()));
+    until(&mut rt, "the file", |rt| rail::reads(rt).is_some());
+    assert_eq!(rail::reads(&rt).as_deref(), std::str::from_utf8(REPORT).ok(), "{:?}", drawn(&rt));
+    let is_chosen = |tab: WorkspaceTab| a11y_node(&rt, tab.key()).and_then(|node| node.is_selected());
+    assert_eq!((is_chosen(WorkspaceTab::Preview), is_chosen(WorkspaceTab::Files)), (Some(true), Some(false)));
     let read_once = world.platform.count("GET /v1/cloud/artifacts/art_report/content");
     host.shutdown(PATIENCE);
     drop((rt, host));

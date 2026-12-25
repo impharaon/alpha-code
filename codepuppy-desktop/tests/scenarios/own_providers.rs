@@ -367,6 +367,64 @@ fn an_endpoint_that_does_not_work_says_why_and_what_was_typed_stays() {
     world.nothing_left_this_computer();
 }
 
+/// A window has the dialog of a service open, and another question to one waits, while a second window gives the
+/// service another address and another key. A key goes to the address it was given for, and to no other.
+#[test]
+fn a_key_goes_to_the_address_it_was_given_for_while_another_window_changes_both() {
+    let world = World::new("providers-two-windows");
+    let services = [(GATEWAY, KEY), (MOVED, NEW_KEY)].map(|(host, key)| (host.to_owned(), vec![key.to_owned()]));
+    world.platform.state().services = services.into();
+    let host = world.start();
+    let mut rt = window(&host);
+    add_gateway(&mut rt);
+    saves(&mut rt);
+    let mut other = window(&host);
+
+    // Without a key the dialog asks with the stored one, also at an address that was typed for it.
+    edits_gateway(&mut other);
+    retype(&mut other, ADDRESS, &address(MOVED));
+    presses(&mut other, TEST_TYPED);
+    assert_eq!(questions(&world), [gateway_asked(MOVED, KEY)]);
+    retype(&mut other, ADDRESS, &address(GATEWAY));
+
+    // The question of the row waits for its turn while the service moves.
+    let held = Arc::new(StepGate::default());
+    world.platform.state().service_answers = Some(held.clone());
+    press_only(&mut rt, &row("company-llm", "test"));
+    until(&mut rt, "the question", |_| world.platform.state().service_asked.len() == 1);
+    let mut third = window(&host);
+    press_only(&mut third, &row("company-llm", "test"));
+    let menu = row("company-llm", "more");
+    press_only(&mut rt, &menu);
+    press_only(&mut rt, &menu_item_key(&menu, 0));
+    press_only(&mut rt, ADDRESS);
+    for _ in 0..address(GATEWAY).len() {
+        rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
+    }
+    types(&mut rt, ADDRESS, &address(MOVED));
+    types(&mut rt, TYPED_KEY, NEW_KEY);
+    press_only(&mut rt, SAVE);
+    until(&mut rt, "the save", |rt| element(rt, DIALOG).is_none());
+    world.platform.state().service_answers = None;
+    held.release(2);
+    until(&mut rt, "the answers", |rt| host_of(rt).pending_background_jobs() == 0);
+    let before = gateway_asked(GATEWAY, KEY);
+    assert_eq!(questions(&world), [before.clone(), before], "they were asked before it moved");
+
+    // The dialog that was open has the address the service has now, and asks there.
+    refresh(&mut other);
+    presses(&mut other, TEST_TYPED);
+    assert_eq!(questions(&world), [gateway_asked(MOVED, NEW_KEY)]);
+    assert_eq!(value(&other, ADDRESS), address(MOVED));
+    retype(&mut other, NAME, "Our LLM");
+    saves(&mut other);
+    let entry = stored(&world)["providers"][0].clone();
+    assert_eq!((&entry["name"], &entry["baseURL"]), (&json!("Our LLM"), &json!(address(MOVED))));
+    presses(&mut other, &row("company-llm", "test"));
+    assert_eq!(questions(&world), [gateway_asked(MOVED, NEW_KEY)], "the key is still there");
+    world.nothing_left_this_computer();
+}
+
 /// The key of a service or the list of the services cannot be written while its address and its key are changed. The
 /// service stays where it was with the key it had, also in the next run, and the same press moves both later.
 #[cfg(unix)]
@@ -441,6 +499,31 @@ fn a_new_service_whose_key_was_not_stored_is_added_by_the_next_press() {
     assert_eq!(ids, [&json!("company-llm")]);
     presses(&mut rt, &row("company-llm", "test"));
     assert_eq!(questions(&world), [gateway_asked(GATEWAY, KEY)]);
+    world.nothing_left_this_computer();
+}
+
+/// The dialog was open before the service got another key, and the user typed an address into it that is neither
+/// the old nor the new one. The key they typed elsewhere does not go there.
+#[test]
+fn a_new_key_does_not_go_to_an_address_that_was_typed_before_it() {
+    let world = World::new("providers-other-address");
+    let services = [(GATEWAY, KEY), (MOVED, NEW_KEY)].map(|(host, key)| (host.to_owned(), vec![key.to_owned()]));
+    world.platform.state().services = services.into();
+    let host = world.start();
+    let mut rt = window(&host);
+    add_gateway(&mut rt);
+    saves(&mut rt);
+    let mut other = window(&host);
+    edits_gateway(&mut other);
+    retype(&mut other, ADDRESS, &address(MOVED));
+    edits_gateway(&mut rt);
+    fill(&mut rt, TYPED_KEY, NEW_KEY);
+    saves(&mut rt);
+
+    refresh(&mut other);
+    presses(&mut other, TEST_TYPED);
+    assert_eq!(questions(&world), []);
+    assert!(says_now(&other, text(Message::ProvidersTestNoKey)), "{}", page(&other));
     world.nothing_left_this_computer();
 }
 

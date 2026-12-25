@@ -83,8 +83,8 @@ struct CustomEndpoints {
     switched_off: BTreeSet<ProviderId>,
     /// Counts accepted saves; only the latest one clears `pending`.
     seq: u64,
-    /// The endpoints whose key is being stored before they are, by the save of their form.
-    keyed_first: BTreeMap<u64, ServiceAt>,
+    /// The endpoints that are being saved with a key, by the save of a form, with its window.
+    keyed_saves: BTreeMap<u64, (WindowId, ServiceAt)>,
     /// The window for which an engine is started once the keys no endpoint has any more are gone.
     registers: Option<WindowId>,
     /// Why the last save failed.
@@ -332,7 +332,7 @@ impl ModelsScope {
                 pending: None,
                 switched_off: BTreeSet::new(),
                 seq: 0,
-                keyed_first: BTreeMap::new(),
+                keyed_saves: BTreeMap::new(),
                 registers: None,
                 error: None,
             },
@@ -952,7 +952,7 @@ impl HostCore {
             return Ok(());
         };
         let list = self.models.latest_custom_list()?;
-        let taken = self.models.custom.keyed_first.values().map(|service| service.provider.clone()).collect();
+        let taken = self.models.custom.keyed_saves.values().map(|(_, service)| service.provider.clone()).collect();
         let service = match models_binding::list_with(&list, &form, &taken) {
             Ok((provider, next)) => match next.get(&provider) {
                 Some(entry) => models_binding::place_of(entry),
@@ -969,8 +969,8 @@ impl HostCore {
             open.saving = Some(seq);
             open.problem = None;
         }
-        let key =
-            models_binding::typed_key(&form).or_else(|| self.stored_key(&form).filter(|(at, _)| *at != service)?.1);
+        let key = models_binding::typed_key(&form)
+            .or_else(|| self.stored_key(window, &form).filter(|(at, _)| *at != service)?.1);
         let save = FormSave { window, seq, form, service, key: None };
         let begun = match key {
             Some(key) => self.store_form_key(save.clone(), key),
@@ -983,11 +983,15 @@ impl HostCore {
         begun.or_else(|error| self.custom_form_ended(&save, Err(error)))
     }
 
-    /// The key a `form` without one stands for, and the address it is stored for.
-    fn stored_key(&self, form: &CustomProviderForm) -> Option<(ServiceAt, Option<Redacted<String>>)> {
+    /// The key the `form` of `window` stands for without one, and the address it is stored for. It goes along to
+    /// an address that was typed, but not once another window gives the endpoint another key.
+    fn stored_key(&self, window: WindowId, form: &CustomProviderForm) -> Option<(ServiceAt, Option<Redacted<String>>)> {
         let list = self.models.service.snapshot().custom_providers.as_ref()?;
         let service = models_binding::place_of(list.get(form.editing.as_ref()?)?);
-        let key = self.account.service()?.service_key(&service);
+        let mut saves = self.models.custom.keyed_saves.values();
+        let is_behind = form.is_behind || saves.any(|(of, saved)| *of != window && saved.provider == service.provider);
+        let goes_there = !is_behind || service.address == form.base_url.trim();
+        let key = self.account.service()?.service_key(&service).filter(|_| goes_there);
         Some((service, key))
     }
 
@@ -1013,7 +1017,7 @@ impl HostCore {
             effects.settle(ModelsEffect::FormKeyed { save: lost, stored: Err(HostError::Interrupted) });
             effects.look_again(ModelsEffect::LooseKeys);
         }))?;
-        self.models.custom.keyed_first.insert(seq, service);
+        self.models.custom.keyed_saves.insert(seq, (window, service));
         Ok(())
     }
 
@@ -1044,7 +1048,6 @@ impl HostCore {
 
     /// The key of a form save is stored, or not. Its endpoint follows, which puts the key into force.
     fn custom_form_keyed(&mut self, save: FormSave, stored: Result<(), HostError>) -> Result<(), HostError> {
-        self.models.custom.keyed_first.remove(&save.seq);
         match stored.and_then(|()| self.form_write(save.clone())) {
             Ok((seq, next, write)) => {
                 // Before it goes on: nobody may take it, which settles it at once.
@@ -1058,6 +1061,7 @@ impl HostCore {
     /// A form save is over. The form closes once everything typed into it is stored; text typed since
     /// keeps it open, and so does a failure, which leaves the endpoint the key it had.
     fn custom_form_ended(&mut self, save: &FormSave, ended: Result<(), HostError>) -> Result<(), HostError> {
+        self.models.custom.keyed_saves.remove(&save.seq);
         if let Err(error) = &ended {
             self.undo_form_key(save, error);
         }
@@ -1079,6 +1083,9 @@ impl HostCore {
             }
         }
         if ended.is_ok() {
+            if save.key.is_some() {
+                self.change_forms_of(provider, |of, form| form.is_behind |= of != save.window);
+            }
             self.forget_tests(provider);
             self.models.custom.registers = Some(save.window);
         }
@@ -1106,6 +1113,16 @@ impl HostCore {
         self.submit(undo).ok();
     }
 
+    /// Changes the form of every window that has one open for the endpoint `provider`.
+    fn change_forms_of(&mut self, provider: &ProviderId, change: impl Fn(WindowId, &mut CustomProviderForm)) {
+        for window in self.windows.ids() {
+            let mut own = self.own::<ModelsScope>();
+            if own.form(window).is_some_and(|form| form.editing.as_ref() == Some(provider)) {
+                own.window(window).into_iter().for_each(|part| part.change_form(|form| change(window, form)));
+            }
+        }
+    }
+
     /// Forgets the switch and the tests of every endpoint of `before` that `now` no longer has.
     fn forget_removed(&mut self, before: &CustomProvidersV1, now: &CustomProvidersV1) {
         for entry in before.entries().iter().filter(|entry| !now.contains(&entry.provider_id)) {
@@ -1122,7 +1139,8 @@ impl HostCore {
         let is_known = matches!(custom.list, CustomListState::Loaded | CustomListState::NotStored);
         let lists = self.models.service.snapshot().custom_providers.iter().chain(&custom.pending);
         let kept = lists.flat_map(CustomProvidersV1::entries).map(models_binding::place_of);
-        let kept: BTreeSet<ServiceAt> = kept.chain(custom.keyed_first.values().cloned()).collect();
+        let kept: BTreeSet<ServiceAt> =
+            kept.chain(custom.keyed_saves.values().map(|(_, service)| service.clone())).collect();
         let loose = is_known && !self.keyed_services().is_subset(&kept);
         let Some(service) = self.account.service().cloned().filter(|_| loose) else {
             return self.register_when_due();
@@ -1262,6 +1280,12 @@ impl HostCore {
             std::mem::replace(&mut self.models.custom.list, CustomListState::Loaded) != CustomListState::NotRead;
         if known {
             self.forget_removed(&before, &list);
+            for now in list.entries() {
+                let changed = before.get(&now.provider_id).filter(|before| *before != now);
+                changed.into_iter().for_each(|before| {
+                    self.change_forms_of(&now.provider_id, |_, form| models_binding::follow(form, before, now));
+                });
+            }
             if models_binding::document_of(&before) != models_binding::document_of(&list) {
                 self.outdate_engine();
             }

@@ -309,7 +309,9 @@ impl HostCore {
         let Some(form) = self.own::<ModelsScope>().form(window).cloned() else { return Ok(()) };
         let asked = match &form.built_in {
             Some(provider) => self.service_of(provider),
-            None => Some((providers_binding::typed_service(&form), self.stored_key(&form).and_then(|(_, key)| key))),
+            None => {
+                Some((providers_binding::typed_service(&form), self.stored_key(window, &form).and_then(|(_, key)| key)))
+            }
         };
         let Some((target, stored)) = asked else { return Ok(()) };
         self.ask_service(window, Asked::Typed, target, models_binding::typed_key(&form).or(stored))

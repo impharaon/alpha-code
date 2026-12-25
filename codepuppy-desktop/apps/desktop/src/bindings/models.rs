@@ -213,6 +213,21 @@ pub fn form_of(entry: &CustomProviderEntryV1) -> CustomProviderForm {
     }
 }
 
+/// Gives an open `form` what changed of its endpoint from `before` to `now`, except where something else is typed.
+pub fn follow(form: &mut CustomProviderForm, before: &CustomProviderEntryV1, now: &CustomProviderEntryV1) {
+    fn take<T: PartialEq>(shown: &mut T, before: &T, now: T) {
+        if shown == before {
+            *shown = now;
+        }
+    }
+    let (before, now) = (form_of(before), form_of(now));
+    take(&mut form.name, &before.name, now.name);
+    take(&mut form.protocol, &before.protocol, now.protocol);
+    take(&mut form.base_url, &before.base_url, now.base_url);
+    take(&mut form.model, &before.model, now.model);
+    take(&mut form.images, &before.images, now.images);
+}
+
 /// `entry` as its key knows it.
 pub fn place_of(entry: &CustomProviderEntryV1) -> ServiceAt {
     ServiceAt { provider: entry.provider_id.clone(), address: entry.base_url.clone() }
@@ -441,6 +456,22 @@ mod tests {
         assert!(!entry.enabled && entry.has_credential, "the switch and the key are not the form's");
         assert_eq!(typed_key(&form).unwrap().expose_secret(), "sk-relay");
         assert!(!format!("{form:?}{:?}", document_of(&next)).contains("sk-relay"), "the key goes nowhere else");
+    }
+
+    #[test]
+    fn an_open_form_follows_its_endpoint_except_where_something_is_typed() {
+        let before = unkeyed().entries()[0].clone();
+        let mut now = before.clone();
+        (now.display_name, now.base_url) = (String::from("Theirs"), String::from("https://moved.example.com/v1"));
+        now.models.truncate(1);
+        let (mut form, mut typed) = (form_of(&before), form_of(&before));
+        follow(&mut form, &before, &now);
+        assert_eq!(form, form_of(&now));
+        typed.set_text(CustomProviderField::Name, String::from("Mine"));
+        typed.set_text(CustomProviderField::ApiKey, String::from("sk-mine"));
+        follow(&mut typed, &before, &now);
+        let mine = CustomProviderForm { name: String::from("Mine"), api_key: typed.api_key.clone(), ..form };
+        assert_eq!((typed.api_key.expose_secret().as_str(), &typed), ("sk-mine", &mine));
     }
 
     #[test]

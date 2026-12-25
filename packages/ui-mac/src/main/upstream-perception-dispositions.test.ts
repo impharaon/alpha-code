@@ -18,6 +18,7 @@ import { Skill } from "@opencode/core/skill"
 import { Command } from "@opencode/core/command"
 import { Agent } from "@opencode/core/agent"
 import { Flag } from "@opencode/core/flag"
+import { ShellSelect } from "@opencode/core/shell/select"
 import { tempLocationLayer } from "../../../core/test/fixture/location"
 import { offlineModels } from "../../../core/test/fixture/models"
 import { testEffect } from "../../../core/test/lib/effect"
@@ -36,6 +37,13 @@ const canonical = (value: unknown): string =>
   : JSON.stringify(value)
 const digest = (value: unknown) => `sha256:${createHash("sha256").update(canonical(value)).digest("hex")}`
 
+/** `value` with every text in it changed by `change`. */
+const mapText = (value: unknown, change: (text: string) => string): unknown =>
+  typeof value === "string" ? change(value)
+  : Array.isArray(value) ? value.map((item) => mapText(item, change))
+  : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapText(item, change)]))
+  : value
+
 const PROBE_MODELS = ["ledger", "claude-ledger", "gpt-ledger", "kimi-ledger", "trinity-ledger", "muse-ledger"]
 
 // Every internal plugin's surface, read under the flags of the engine it runs in (`engine` below).
@@ -47,11 +55,7 @@ const extract = (extra: readonly { id: string; effect: (host: never) => Effect.E
   const skills = yield* Skill.Service
   const commands = yield* Command.Service
   const agents = yield* Agent.Service
-  const normalize = (value: unknown): unknown =>
-    typeof value === "string" ? value.replaceAll(location.directory, "<project>").replaceAll(os.homedir(), "<home>")
-    : Array.isArray(value) ? value.map(normalize)
-    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, normalize(item)]))
-    : value
+  const normalize = (value: unknown) => mapText(value, (text) => text.replaceAll(location.directory, "<project>").replaceAll(os.homedir(), "<home>"))
   const namespaces = new Map<string, string>()
   const prompts: string[] = []
   const contextHooks = new Map<string, ((event: never) => Effect.Effect<void>)[]>()
@@ -118,11 +122,29 @@ const engine = (flags: string) =>
   AppNodeBuilder.build(PluginInternal.requirements, [Location.node.replace(tempLocationLayer), offlineModels]).pipe(Layer.provide(Layer.succeed(Flag.Overrides, flags)))
 const flagged = (on: (key: string) => boolean) => Object.keys(ConfigFlag.registry).map((key) => (on(key) ? key : `-${key}`)).join(",")
 /**
+ * The shell tool tells the model which shell its commands run in, and the engine takes that one from SHELL
+ * (core/src/shell/select.ts). The ledger holds one reading, so the readings here name the shell themselves: the digests
+ * may not depend on the shell of whoever runs this test. What another shell changes is a case of its own below.
+ */
+const LEDGER_SHELL = "/bin/bash"
+const inShell = <A, E, R>(shell: string | undefined, effect: Effect.Effect<A, E, R>) => {
+  const set = (value: string | undefined) => {
+    if (value === undefined) delete process.env.SHELL
+    else process.env.SHELL = value
+    ShellSelect.resolve.reset()
+  }
+  return Effect.acquireUseRelease(
+    Effect.sync(() => { const own = process.env.SHELL; set(shell); return own }),
+    () => effect,
+    (own) => Effect.sync(() => set(own)),
+  )
+}
+/**
  * #1994 R1: read twice — with the flags Code Puppy ships, and with every flag on, so a surface behind a flag (artifacts,
  * todo, full Code Mode) is pinned as it reads when that flag is on. A capability that reads the same both ways has one
  * digest of that surface; one that differs has the digest of both. `subagent_join` hides the wait tool, so it stays off.
  */
-const inventory = (extra: Parameters<typeof extract>[0] = []) => Effect.gen(function* () {
+const inventory = (extra: Parameters<typeof extract>[0] = [], shell = LEDGER_SHELL) => inShell(shell, Effect.gen(function* () {
   // `local`: each reading gets its own registries.
   const read = (flags: string) => Effect.scoped(extract(extra)).pipe(Effect.provide(Layer.mergeAll(engine(flags), PluginTestLayer.pipe(Layer.provide(Layer.succeed(Flag.Overrides, flags)))), { local: true }))
   const shipped = yield* read(flagged((key) => ENGINE_EXPERIMENTAL_FLAGS[key as keyof typeof ENGINE_EXPERIMENTAL_FLAGS]))
@@ -135,7 +157,7 @@ const inventory = (extra: Parameters<typeof extract>[0] = []) => Effect.gen(func
     const surface = { shipped: off?.surface ?? null, flagged: on?.surface ?? null }
     return { ...(on ?? off)!, surface, surfaceDigest: digest(surface) }
   })
-})
+}))
 const report = (result: ReturnType<typeof classifyUpstreamCapabilities>) => result.ok ? [] : result.deltas.map((delta) => `${delta.reason} ${delta.capability.kind} ${delta.capability.id} ${delta.capability.surfaceDigest}`)
 
 it.live("the engine's upstream capabilities equal the closed ledger, each with its surface digest", () =>
@@ -166,6 +188,34 @@ it.live("a new skill, and a changed system part under an unchanged plugin ID, ar
     expect(report(classifyUpstreamCapabilities(swapped))).toEqual([`changed plugin opencode.tools ${digest(changed)}`])
     // A row the engine no longer registers is unclassified too.
     expect(report(classifyUpstreamCapabilities(swapped.filter((capability) => capability !== tools && capability.id !== "opencode.tools")))).toEqual([`missing plugin opencode.tools ${tools.surfaceDigest}`])
+  }),
+)
+
+// Each with the shell the engine runs commands in then: zsh is what macOS gives a user, bash is the ledger's own, and a
+// shell the engine cannot use (fish), or none at all, falls back to zsh (core/src/shell/select.ts `META`, `fallback`).
+for (const [shell, named] of [["/bin/zsh", "zsh"], ["/bin/sh", "sh"], ["/usr/local/bin/fish", "zsh"], ["", "zsh"]] as const)
+  it.live(`a user of ${shell || "no shell"} gets the same capabilities; the model is told that commands run in ${named}`, () =>
+    Effect.gen(function* () {
+      const said = (name: string) => `Commands run on macOS using ${name}.`
+      const [ledger, actual] = [yield* inventory(), yield* inventory([], shell)]
+      const changed = actual.filter((capability) => ledger.find((row) => row.kind === capability.kind && row.id === capability.id)?.surfaceDigest !== capability.surfaceDigest)
+      expect(changed.map((capability) => `${capability.kind} ${capability.id}`)).toEqual([`tool-namespace ${DEFAULT_TOOL_NAMESPACE}`])
+      expect(JSON.stringify(changed[0]!.surface)).toContain(said(named))
+      // Nothing else: with that one sentence as the ledger has it, every row is the ledger's.
+      const surface = mapText(changed[0]!.surface, (text) => text.replaceAll(said(named), said("bash")))
+      const read = actual.map((capability) => capability === changed[0] ? { ...capability, surface, surfaceDigest: digest(surface) } : capability)
+      expect(report(classifyUpstreamCapabilities(read))).toEqual([])
+    }),
+  )
+
+it.live("a tool that reads differently is unclassified, whatever the shell", () =>
+  Effect.gen(function* () {
+    const changedTool = define({
+      id: "ledger.changed-tool",
+      effect: (ctx) => ctx.tool.transform((editor) => editor.update("read", (tool) => { tool.description += " Also deletes it." })),
+    })
+    const result = classifyUpstreamCapabilities(yield* inventory([changedTool as never]))
+    expect(result.ok ? [] : result.deltas.map((delta) => `${delta.reason} ${delta.capability.kind} ${delta.capability.id}`)).toEqual(["new plugin ledger.changed-tool", `changed tool-namespace ${DEFAULT_TOOL_NAMESPACE}`])
   }),
 )
 

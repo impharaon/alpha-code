@@ -8,7 +8,8 @@
  * The digests are produced by `upstream-perception-dispositions.test.ts`, which activates every internal plugin of the
  * real engine (before the hosted Console exclusion) twice — with the flags Code Puppy ships and with every flag on, so a
  * flag-gated surface (artifacts, Code Mode agents) is pinned as it reads when enabled; a surface the two readings disagree
- * on has the digest of both — and hashes, after normalising the project and home paths:
+ * on has the digest of both — in one named shell, because the shell tool tells the model which one it runs commands in
+ * — and hashes, after normalising the project and home paths:
  *   · plugin         — the commands it adds (name, description, the prompt each one sends), the agents it adds, and
  *                      the system parts its own `context` hooks produce for one probe model per prompt family;
  *   · skill          — name, description and body (a runtime diagnostics section is per machine and left out);

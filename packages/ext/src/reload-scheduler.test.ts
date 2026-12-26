@@ -166,7 +166,10 @@ describe("reload-scheduler(I5 规则,OpenCode 2 进程级路由)", () => {
     expect(reports).toEqual([{ generation: 4, scope: "global", outcome: "waiting", directories: ["/a"], error: "1 session(s) busy" }])
   })
 
-  test("重载失败保留重试;连败 3 次停止自动重试,仍报最后一条 failed;绝不报 reloaded", async () => {
+  // I-46 / AC-14 / AC-19 (replaces #1804 adapter auto-retry): once POST /api/location/reload is sent and returns an
+  // error whose effect is unknown (e.g. 503 after LocationServiceMap.settle), the adapter never automatically retries
+  // a second POST; it reports failed once and leaves recovery to a new explicit generation or engine replacement.
+  test("重载返回错误且效果未明 ⇒ 不自动重发第二次 POST,报一次 failed;绝不报 reloaded", async () => {
     const engine = fakeEngine()
     engine.state.reloadFails = 5
     const { s, reports } = scheduler(engine.fetch)
@@ -177,13 +180,12 @@ describe("reload-scheduler(I5 规则,OpenCode 2 进程级路由)", () => {
       s.poke()
     }
     await s.settled()
-    expect(engine.state.reloads).toBe(3)
-    expect(reports.map((r) => r.outcome)).toEqual(["failed", "failed", "failed"])
-    expect(reports.at(-1)?.error).toBe("reload failed 3 times — restart the app to apply")
+    expect(engine.state.reloads).toBe(1)
+    expect(reports.map((r) => r.outcome)).toEqual(["failed"])
+    expect(reports.at(-1)?.error).toBe("reload outcome unconfirmed — use reload now or restart the app")
   })
 
-  // The failed report promises "retrying when the engine is idle": with no further session event the retry still happens.
-  test("重载失败后没有任何后续事件也会在空闲时再试一次", async () => {
+  test("重载失败后空闲时不自动二次 POST;新的明确重载请求照常执行", async () => {
     const engine = fakeEngine()
     engine.state.reloadFails = 1
     const reports: ReloadReport[] = []
@@ -199,7 +201,10 @@ describe("reload-scheduler(I5 规则,OpenCode 2 进程级路由)", () => {
     s.request({ generation: 7, scope: "global", reason: "x" })
     await s.settled()
     expect(reports.map((r) => r.outcome)).toEqual(["failed"])
-    for (const deadline = Date.now() + 30_000; reports.length < 2 && Date.now() < deadline; ) await Bun.sleep(5)
+    await Bun.sleep(40)
+    await s.settled()
+    expect(engine.state.reloads).toBe(1)
+    s.request({ generation: 8, scope: "global", reason: "user: reload now", force: true })
     await s.settled()
     expect(engine.state.reloads).toBe(2)
     expect(reports.map((r) => r.outcome)).toEqual(["failed", "reloaded"])
@@ -341,5 +346,87 @@ describe("reload-scheduler(I5 规则,OpenCode 2 进程级路由)", () => {
     await s.settled()
     expect(engine.state.reloads).toBe(1)
     expect(reports.at(-1)).toEqual({ generation: 11, scope: { directory: "/a" }, outcome: "reloaded", directories: [] })
+  })
+
+  // I-46 / AC-14 / AC-19: a reload that took effect whose HTTP answer was lost is NOT executed a second time.
+  test("重载已生效但应答丢失 ⇒ 核实已重建后报 reloaded,绝不第二次 POST location/reload", async () => {
+    let reloads = 0
+    const reports: ReloadReport[] = []
+    const oldToken = {}
+    const newToken = {}
+    const fetch: EngineFetch = async (request) => {
+      const path = new URL(request.url).pathname
+      if (request.method === "GET" && path === "/api/session/active") return Response.json({ data: {} })
+      if (request.method === "POST" && path === "/api/location/reload") {
+        reloads += 1
+        // Engine already rebuilt /a with a fresh Location registration, then the HTTP response was lost.
+        s.unregister("/a", oldToken)
+        s.register("/a", newToken)
+        s.ready("/a", newToken)
+        throw new Error("ECONNRESET")
+      }
+      return new Response("not found", { status: 404 })
+    }
+    const s = createReloadScheduler({
+      engine: () => fetch,
+      report: (r) => void reports.push(r),
+      log: () => {},
+      error: () => {},
+      statusTimeoutMs: 20,
+      retryDelayMs: 10,
+    })
+    s.register("/a", oldToken)
+    s.ready("/a", oldToken)
+    s.request({ generation: 31, origin: "ledger-commit", scope: "global", reason: "installed skill" })
+    await s.settled()
+    await Bun.sleep(40)
+    s.poke()
+    await s.settled()
+    expect(reloads).toBe(1)
+    expect(reports).toEqual([{ generation: 31, scope: "global", outcome: "reloaded", directories: ["/a"] }])
+  })
+
+  // I-46 / AC-14 / AC-19: a reload whose answer was lost and whose effect is still unknown is never automatically sent a second time.
+  test("重载应答丢失且效果未明 ⇒ 不自动重发第二次 POST,报一次 failed;后续延迟重建完成后报 reloaded", async () => {
+    let reloads = 0
+    const reports: ReloadReport[] = []
+    const oldToken = {}
+    const newToken = {}
+    const fetch: EngineFetch = async (request) => {
+      const path = new URL(request.url).pathname
+      if (request.method === "GET" && path === "/api/session/active") return Response.json({ data: {} })
+      if (request.method === "POST" && path === "/api/location/reload") {
+        reloads += 1
+        throw new Error("ETIMEDOUT")
+      }
+      return new Response("not found", { status: 404 })
+    }
+    const s = createReloadScheduler({
+      engine: () => fetch,
+      report: (r) => void reports.push(r),
+      log: () => {},
+      error: () => {},
+      statusTimeoutMs: 20,
+      retryDelayMs: 10,
+    })
+    s.register("/a", oldToken)
+    s.ready("/a", oldToken)
+    s.request({ generation: 32, origin: "ledger-commit", scope: "global", reason: "installed skill" })
+    await s.settled()
+    await Bun.sleep(50)
+    s.poke()
+    await s.settled()
+    // Replaying the same generation also never triggers a second POST.
+    s.request({ generation: 32, origin: "ledger-commit", scope: "global", reason: "installed skill" })
+    await s.settled()
+    expect(reloads).toBe(1)
+    expect(reports.map((r) => r.outcome)).toEqual(["failed"])
+    // Late rebuild observation settles generation 32 as reloaded without sending any second POST.
+    s.unregister("/a", oldToken)
+    s.register("/a", newToken)
+    s.ready("/a", newToken)
+    await s.settled()
+    expect(reloads).toBe(1)
+    expect(reports.at(-1)).toEqual({ generation: 32, scope: "global", outcome: "reloaded", directories: ["/a"] })
   })
 })

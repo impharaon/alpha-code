@@ -21,8 +21,10 @@
 //   · 有会话在跑且不是 force ⇒ 零重载,等下一次会话事件再判(重载会取消任何一个会话里开着的审批卡,所以等的是全进程)。
 //   · 全部明确空闲(或 force)⇒ **再查一次**(把「查到重载」的窗口压到一次进程内往返;这一次也不许查不到)
 //     ⇒ 恰好一次 `location/reload` ⇒ 向 main 逐个 generation 报 reloaded。
-//   · 重载失败 ⇒ 保留队列、报 failed;稍后自己再判一次(引擎空闲就重载,有会话在跑就照常等会话事件),不依赖还会不会有
-//     下一次事件;连败 3 次停止自动重试(仍报最后一条 failed)。绝不降级成「可用」。
+//   · 重载应答丢失或报错 ⇒ 先核实所有已登记 Location 是否已重建(新 token ready 或已注销):
+//     已重建 ⇒ 报 reloaded(绝不发第二次 POST);重建中 ⇒ 等 ready 后报 reloaded;仍未明 ⇒ 报一次 failed 并移出队列,
+//     绝不自动重发第二次 POST(I-46:效果未明的操作不自动重试,交由 extensions 的 `Loads` 留作未载入或由下一次明确请求决定);
+//     若之后迟到完成全部重建则补报 reloaded。绝不降级成「可用」。
 //   · 一直忙(> 5 分钟):只记一行日志,继续等 —— 不打断(约束 4);用户要立刻生效走 force。
 //
 // 凭据恢复(DESIGN-v033-core-reliability §4.6):origin credential-recovery 的请求在没有已就绪(ready)的 Location 时不报完成 ——
@@ -88,14 +90,16 @@ export type ReloadScheduler = {
 }
 
 type Queued = { generation?: number; origin?: ReloadOrigin; scope: ReloadScope; reason: string; force: boolean; since: number }
+type UnconfirmedReload = { members: Queued[]; before: Map<string, object>; directories: string[]; reportedFailed: boolean }
 
 const STATUS_TIMEOUT_MS = 3_000
-/** After a failed reload, when the scheduler judges again by itself (a busy engine still waits for its session events). */
+/** After an unknown read-only status check, when the scheduler checks again by itself (a busy engine waits for session events). */
 const RETRY_DELAY_MS = 1_000
 const MAX_FAILURES = 3
 const LONG_WAIT_MS = 5 * 60 * 1000
 const UNAVAILABLE = "engine status unavailable — restart the app if this persists"
 const UNAVAILABLE_GAVE_UP = `engine status unavailable ${MAX_FAILURES} times — use reload now or restart the app`
+const RELOAD_UNCONFIRMED = "reload outcome unconfirmed — use reload now or restart the app"
 
 export function createReloadScheduler(deps: {
   /** 进程内引擎;sidecar 在 `start()` 的 Transform 里同步发布,ext 只在 setup 之后取(I1 第 3 条)。 */
@@ -113,7 +117,8 @@ export function createReloadScheduler(deps: {
   const instances = new Map<string, object>()
   const readyInstances = new Map<string, object>()
   let queue: Queued[] = []
-  let failures = 0
+  let unconfirmed: UnconfirmedReload | undefined
+  const reloadedGenerations = new Set<number>()
   let unknowns = 0
   let heldLogged = false
   let running: Promise<void> | undefined
@@ -121,7 +126,7 @@ export function createReloadScheduler(deps: {
   const lastWaiting = new Map<number, string>()
   let longWaitLogged: Queued | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
-  /** A failed reload is judged again without waiting for an event that may never come. */
+  /** An unknown read-only status check is re-checked without waiting for an event that may never come. */
   function retryLater() {
     if (retry) return
     retry = setTimeout(() => {
@@ -129,6 +134,35 @@ export function createReloadScheduler(deps: {
       if (queue.length > 0) tick()
     }, retryDelayMs)
     ;(retry as { unref?: () => void }).unref?.()
+  }
+
+  /** Whether a reload sent while `before` tokens were registered has already taken effect on every directory. */
+  function reloadEffect(before: Map<string, object>): "applied" | "applying" | "unclear" {
+    let sawRebuilding = false
+    for (const [directory, previous] of before) {
+      const current = instances.get(directory)
+      if (current === undefined) continue
+      if (current === previous) return "unclear"
+      if (readyInstances.get(directory) !== current) sawRebuilding = true
+    }
+    return sawRebuilding ? "applying" : "applied"
+  }
+
+  function rememberReloaded(members: Queued[]) {
+    for (const member of members) {
+      if (member.generation !== undefined) reloadedGenerations.add(member.generation)
+    }
+  }
+
+  function settleUnconfirmedIfApplied(): boolean {
+    if (!unconfirmed) return false
+    if (reloadEffect(unconfirmed.before) !== "applied") return false
+    const done = unconfirmed
+    unconfirmed = undefined
+    rememberReloaded(done.members)
+    reportAll(done.members, "reloaded", done.directories)
+    settle(done.members)
+    return true
   }
 
   /** 进程级 active 会话数;查不到 ⇒ "unknown"。 */
@@ -184,6 +218,7 @@ export function createReloadScheduler(deps: {
     const unloaded = candidates.filter((item) => item.scope !== "global" && !instances.has(item.scope.directory))
     for (const item of unloaded)
       deps.log(`[@codepuppy/ext] reload: nothing loaded for ${item.scope === "global" ? "any directory" : item.scope.directory} — the next load reads the new state (${item.reason})`)
+    rememberReloaded(unloaded)
     reportAll(unloaded, "reloaded", [])
     settle(unloaded)
     const members = queue.filter((item) => !held.includes(item))
@@ -192,6 +227,7 @@ export function createReloadScheduler(deps: {
     const reasons = [...new Set(members.map((member) => member.reason))].join("; ")
     if (directories.length === 0) {
       deps.log(`[@codepuppy/ext] reload: nothing loaded for any directory — the next load reads the new state (${reasons})`)
+      rememberReloaded(members)
       reportAll(members, "reloaded", [])
       settle(members)
       return
@@ -232,24 +268,35 @@ export function createReloadScheduler(deps: {
         return
       }
     }
+    const before = new Map(directories.map((dir) => [dir, instances.get(dir)!]))
+    if (unconfirmed && !unconfirmed.reportedFailed) {
+      reportAll(unconfirmed.members, "failed", unconfirmed.directories, RELOAD_UNCONFIRMED)
+    }
+    unconfirmed = undefined
     try {
       const result = await call("POST", "/api/location/reload")
       if (result.error) throw new Error(`HTTP ${result.error.status}`)
     } catch (error) {
-      deps.error(`[@codepuppy/ext] reload: location reload failed — ${error instanceof Error ? error.message : String(error)}`)
-      failures += 1
-      if (failures >= MAX_FAILURES) {
-        failures = 0
-        deps.error(`[@codepuppy/ext] reload FAILED ${MAX_FAILURES}x — giving up; changes appear after an app restart (${reasons})`)
-        reportAll(members, "failed", directories, `reload failed ${MAX_FAILURES} times — restart the app to apply`)
+      const effect = reloadEffect(before)
+      if (effect === "applied") {
+        deps.log(`[@codepuppy/ext] reload: response lost after all ${directories.length} director${directories.length === 1 ? "y" : "ies"} rebuilt — reporting reloaded (${reasons})`)
+        rememberReloaded(members)
+        reportAll(members, "reloaded", directories)
         settle(members)
         return
       }
-      reportAll(members, "failed", directories, `reload failed (attempt ${failures}/${MAX_FAILURES}); retrying when the engine is idle`)
-      retryLater()
+      settle(members)
+      if (effect === "applying") {
+        unconfirmed = { members, before, directories, reportedFailed: false }
+        deps.log(`[@codepuppy/ext] reload: response lost while Locations are rebuilding — waiting for ready without re-posting (${reasons})`)
+        return
+      }
+      unconfirmed = { members, before, directories, reportedFailed: true }
+      deps.error(`[@codepuppy/ext] reload: location reload outcome unconfirmed — ${error instanceof Error ? error.message : String(error)}`)
+      reportAll(members, "failed", directories, RELOAD_UNCONFIRMED)
       return
     }
-    failures = 0
+    rememberReloaded(members)
     deps.log(`[@codepuppy/ext] reload executed for ${directories.length} loaded director${directories.length === 1 ? "y" : "ies"}${force ? " (forced)" : ""} — ${reasons}`)
     reportAll(members, "reloaded", directories)
     settle(members)
@@ -287,11 +334,27 @@ export function createReloadScheduler(deps: {
     ready(directory, token) {
       if (instances.get(directory) !== token) return
       readyInstances.set(directory, token)
+      settleUnconfirmedIfApplied()
       if (queue.length > 0) tick()
     },
     request(input) {
-      // main 在 sidecar ready 时会重发全部在途代际:同一 generation 只排一次(幂等)。
-      if (input.generation !== undefined && queue.some((item) => item.generation === input.generation)) return tick()
+      // main 在 sidecar ready 时会重发全部在途代际:同一 generation 只排一次(幂等),已发送且未明/已生效的绝不重发。
+      if (input.generation !== undefined) {
+        if (reloadedGenerations.has(input.generation)) {
+          deps.report({
+            generation: input.generation,
+            scope: input.scope === "global" ? "global" : { directory: input.scope.directory },
+            outcome: "reloaded",
+            directories: [...instances.keys()],
+          })
+          return
+        }
+        if (unconfirmed?.members.some((item) => item.generation === input.generation)) {
+          settleUnconfirmedIfApplied()
+          return
+        }
+        if (queue.some((item) => item.generation === input.generation)) return tick()
+      }
       queue.push({
         ...(input.generation !== undefined ? { generation: input.generation } : {}),
         ...(input.origin !== undefined ? { origin: input.origin } : {}),

@@ -1674,3 +1674,131 @@ fn audit_10_definition_digest_without_secrets_never_marks_rotated_key_unchanged(
         "a definition digest that does not cover secrets must never report Unchanged"
     );
 }
+
+#[test]
+fn conflicting_entries_receive_disambiguated_install_names_and_clean_plugins() {
+    let mut input = fixture_scan_input();
+    input.existing.push(ExistingEntry {
+        kind: ForeignKind::McpServer,
+        name: String::from("events"),
+        scope: ForeignScope::User,
+        package_id: Some(PackageId::new("local:already-events").unwrap()),
+        fingerprint: None,
+    });
+    let report = scan(&input);
+
+    // Built-in command `review` from Codex gets disambiguated and passes `check_names()`.
+    let review = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::Command, "review");
+    assert_eq!(review.install_name, "review-codex");
+    assert!(review.conflicts.contains(&NameConflict::BuiltinCommand));
+    let review_install = review.plugin_for_install().unwrap().unwrap().accept().unwrap();
+    assert_eq!(review_install.definition.check_names(), Ok(()));
+    assert_eq!(review_install.definition.entries[0].name, "review-codex");
+
+    // Existing manual `events` stays untouched; project `events` gets a disambiguated install name.
+    let events = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "events");
+    assert_eq!(events.install_name, "events-project");
+    assert!(events.conflicts.iter().any(|c| matches!(c, NameConflict::AlreadyInstalled { .. })));
+    let events_install = events.plugin_for_install().unwrap().unwrap().accept().unwrap();
+    assert_eq!(events_install.definition.entries[0].name, "events-project");
+
+    // Three `github` servers (Claude User, Claude Project, Codex User) all get distinct install names.
+    let gh_claude_user =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "github");
+    let gh_claude_proj =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "github");
+    let gh_codex_user = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "github");
+    assert_eq!(gh_claude_user.install_name, "github");
+    assert_eq!(gh_claude_proj.install_name, "github-project");
+    assert_eq!(gh_codex_user.install_name, "github-codex");
+
+    // Every importable entry has a unique `(kind, install_name)` and passes `accept()` + `check_names()`.
+    let mut seen_install = BTreeSet::new();
+    for entry in &report.entries {
+        if !matches!(entry.outcome, EntryOutcome::Importable(_)) {
+            assert_eq!(entry.plugin_for_install(), Ok(None));
+            continue;
+        }
+        assert!(
+            seen_install.insert((entry.kind, entry.install_name.clone())),
+            "duplicate install_name {:?} for {:?}",
+            entry.install_name,
+            entry.identity
+        );
+        let accepted = entry.plugin_for_install().unwrap().unwrap().accept().unwrap();
+        assert_eq!(accepted.definition.check_names(), Ok(()));
+        assert_eq!(accepted.definition.entries[0].name, entry.install_name);
+    }
+
+    // Re-scanning after installing under `install_name` (as `ExtensionsHost` reports from `packages.db`)
+    // preserves each entry's `install_name` and recognizes `ExistingMatch::Unchanged`.
+    let installed_records: Vec<ExistingEntry> = report
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let EntryOutcome::Importable(item) = &e.outcome else { return None };
+            let accepted = e.plugin_for_install().unwrap().unwrap().accept().unwrap();
+            let need_digests: Vec<(&str, codepuppy_contracts::primitives::Sha256Digest)> =
+                item.secrets.iter().map(|s| (s.need_id.as_str(), secret_digest(&s.value.to_redacted()))).collect();
+            let fp = content_fingerprint_of(accepted.definition.digest, &need_digests);
+            assert_eq!(fp, item.content_fingerprint);
+            Some(ExistingEntry {
+                kind: e.kind,
+                name: e.install_name.clone(),
+                scope: e.scope,
+                package_id: e.identity.package_id(),
+                fingerprint: Some(fp),
+            })
+        })
+        .chain(std::iter::once(ExistingEntry {
+            kind: ForeignKind::McpServer,
+            name: String::from("events"),
+            scope: ForeignScope::User,
+            package_id: Some(PackageId::new("local:already-events").unwrap()),
+            fingerprint: None,
+        }))
+        .collect();
+    let mut after_input = fixture_scan_input();
+    after_input.existing = installed_records;
+    let after = scan(&after_input);
+    for entry in &after.entries {
+        if matches!(entry.outcome, EntryOutcome::Importable(_)) {
+            assert_eq!(entry.existing, ExistingMatch::Unchanged, "{} should be Unchanged", entry.install_name);
+            assert!(!entry.can_import());
+        }
+    }
+    assert!(after.default_selection().is_empty());
+}
+
+#[test]
+fn missing_env_vars_and_selection_helpers_track_unset_variables_and_user_choices() {
+    let report = scan(&fixture_scan_input());
+    // Default selection includes every importable entry and excludes unimportable entries.
+    let selected = report.default_selection();
+    let importable_ids: BTreeSet<ForeignIdentity> = report
+        .entries
+        .iter()
+        .filter(|e| matches!(e.outcome, EntryOutcome::Importable(_)))
+        .map(|e| e.identity.clone())
+        .collect();
+    assert_eq!(selected, importable_ids);
+
+    // Disabled source item starts disabled upon import; enabled ones start enabled.
+    let disabled =
+        find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "disabled_local");
+    assert!(!disabled.desired_enabled());
+    let enabled = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "github");
+    assert!(enabled.desired_enabled());
+
+    // `missing_env_vars` reports unset variables without defaults and omits set ones or ones with defaults.
+    let docs = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "docs-remote");
+    let docs_item = expect_importable(docs);
+    assert_eq!(docs_item.missing_env_vars(|_| false), vec![String::from("DOCS_BEARER_VAR")]);
+    assert!(docs_item.missing_env_vars(|name| name == "DOCS_BEARER_VAR").is_empty());
+
+    // `reconcile_selection` keeps only still-importable entries from the previous selection.
+    let mut partial = BTreeSet::new();
+    partial.insert(docs.identity.clone());
+    partial.insert(disabled.identity.clone());
+    assert_eq!(report.reconcile_selection(&partial), partial);
+}

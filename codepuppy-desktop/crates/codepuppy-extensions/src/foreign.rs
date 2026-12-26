@@ -15,7 +15,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::PackageId;
-use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher};
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
 use serde_json::{Map, Number, Value, json};
 
 use crate::admission::canonical_json;
@@ -33,7 +33,34 @@ use crate::package_validator::check_kernel_path;
 pub const MAX_CLAUDE_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 /// Largest `.mcp.json`, `config.toml`, agent, command, or prompt file read into memory (4 MiB).
 pub const MAX_DEFINITION_BYTES: usize = 4 * 1024 * 1024;
+/// Package option key used to remember a foreign entry's content fingerprint when its secrets are
+/// not currently opened (for example, while disabled or when the key store is locked).
+pub const FOREIGN_FINGERPRINT_OPTION: &str = "_codepuppy_foreign_fingerprint";
 const OWN_COMMANDS: [&str; 3] = ["init", "review", "customize-opencode"];
+
+/// One-way SHA-256 digest of a redacted secret value, matching [`SecretValue::digest`].
+pub fn secret_digest(value: &Redacted<String>) -> Sha256Digest {
+    Sha256Digest::hash_bytes(value.expose_secret().as_bytes())
+}
+
+/// Content fingerprint covering a foreign package's canonical manifest digest and every extracted
+/// credential digest (by sorted `need_id`). Used by both [`scan`] and the ledger projection so
+/// unchanged / changed detection stays identical across restarts and secret rotations.
+pub fn content_fingerprint_of(manifest_digest: Sha256Digest, need_digests: &[(&str, Sha256Digest)]) -> Sha256Digest {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(b"codepuppy.foreign.content.v2\0");
+    hasher.update(manifest_digest.as_bytes());
+    hasher.update(b"\0secrets\0");
+    let mut ordered: Vec<(&str, Sha256Digest)> = need_digests.to_vec();
+    ordered.sort_by(|a, b| a.0.cmp(b.0));
+    for (need_id, digest) in ordered {
+        hasher.update(need_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EnvReference {
@@ -282,6 +309,18 @@ pub struct ImportableItem {
     pub content_fingerprint: Sha256Digest,
 }
 
+impl ImportableItem {
+    /// Environment variables referenced as `${NAME}` without a fallback default that are currently
+    /// unset according to `is_set`.
+    pub fn missing_env_vars(&self, mut is_set: impl FnMut(&str) -> bool) -> Vec<String> {
+        self.env_references
+            .iter()
+            .filter(|env| !env.has_default && !is_set(&env.name))
+            .map(|env| env.name.clone())
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnimportableReason {
     FileTooLarge { bytes: usize, limit: usize },
@@ -343,6 +382,10 @@ pub struct ForeignEntry {
     pub place: PlaceId,
     pub kind: ForeignKind,
     pub name: String,
+    /// Name under which this entry will be installed; equals [`Self::name`] unless a conflict with
+    /// an already-installed entry, another discovered source, or a built-in command requires
+    /// disambiguation (shown to the user before import).
+    pub install_name: String,
     pub source_file: String,
     pub scope: ForeignScope,
     pub outcome: EntryOutcome,
@@ -350,9 +393,49 @@ pub struct ForeignEntry {
     pub conflicts: Vec<NameConflict>,
 }
 
+impl ForeignEntry {
+    /// Whether this entry can currently be selected and imported.
+    pub const fn can_import(&self) -> bool {
+        matches!(self.outcome, EntryOutcome::Importable(_)) && !matches!(self.existing, ExistingMatch::Unchanged)
+    }
+
+    /// Whether this entry should start enabled when imported (false if disabled in its source tool).
+    pub fn desired_enabled(&self) -> bool {
+        match &self.outcome {
+            EntryOutcome::Importable(item) => !item.disabled_in_source,
+            EntryOutcome::Unimportable(_) => false,
+        }
+    }
+
+    /// Returns the converted plugin ready to install under [`Self::install_name`], preserving the
+    /// stable `id`, files, and extracted secrets while applying any disambiguated `sourceName`.
+    pub fn plugin_for_install(&self) -> Result<Option<ConvertedPlugin>, UnimportableReason> {
+        let EntryOutcome::Importable(item) = &self.outcome else { return Ok(None) };
+        let plugin = apply_install_name(&item.plugin, &self.install_name);
+        plugin.clone().accept().map_err(UnimportableReason::RejectedPackage)?;
+        Ok(Some(plugin))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanReport {
     pub entries: Vec<ForeignEntry>,
+}
+
+impl ScanReport {
+    /// Default checkbox selection on initial scan: every importable entry that is new or changed.
+    pub fn default_selection(&self) -> BTreeSet<ForeignIdentity> {
+        self.entries.iter().filter(|entry| entry.can_import()).map(|entry| entry.identity.clone()).collect()
+    }
+
+    /// Preserves prior checkbox selections across a rescan, dropping disappeared or already-imported entries.
+    pub fn reconcile_selection(&self, previous: &BTreeSet<ForeignIdentity>) -> BTreeSet<ForeignIdentity> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.can_import() && previous.contains(&entry.identity))
+            .map(|entry| entry.identity.clone())
+            .collect()
+    }
 }
 
 /// Reads and translates every provided foreign setup file into a unified list of entries.
@@ -425,6 +508,7 @@ impl Collector {
             place: f.place,
             kind,
             name: name.to_owned(),
+            install_name: name.to_owned(),
             source_file: f.path.clone(),
             scope,
             outcome,
@@ -790,7 +874,7 @@ fn finalize_entry(
     plugin.definition["source"]["entryName"] = Value::String(entry_key.to_owned());
     let env_references = collect_env_references(&plugin.definition["entries"][0]);
     plugin.clone().accept().map_err(UnimportableReason::RejectedPackage)?;
-    let content_fingerprint = compute_content_fingerprint(&canonical_json(&plugin.definition), &secrets);
+    let content_fingerprint = compute_content_fingerprint(&plugin.definition, &secrets);
     Ok(ImportableItem { plugin, secrets, env_references, unmapped_fields, disabled_in_source, content_fingerprint })
 }
 
@@ -913,7 +997,125 @@ fn toml_to_json(value: &toml::Value) -> Value {
 
 // ── Existing-item & conflict reconciliation ──────────────────────────────────────────────
 
+fn apply_install_name(plugin: &ConvertedPlugin, install_name: &str) -> ConvertedPlugin {
+    let pkg_name = package_name(install_name);
+    let current_source = plugin.definition["entries"][0]["sourceName"].as_str();
+    let current_pkg = plugin.definition["name"].as_str();
+    if current_source == Some(install_name) && current_pkg == Some(pkg_name.as_str()) {
+        return plugin.clone();
+    }
+    let mut updated = plugin.clone();
+    updated.definition["name"] = Value::String(pkg_name);
+    if let Some(entry) = updated.definition["entries"].as_array_mut().and_then(|arr| arr.first_mut()) {
+        entry["sourceName"] = Value::String(install_name.to_owned());
+    }
+    updated
+}
+
+fn is_valid_install_name(kind: ForeignKind, name: &str, taken: &BTreeSet<(ForeignKind, String)>) -> bool {
+    !name.trim().is_empty()
+        && !name.chars().any(char::is_control)
+        && !(kind == ForeignKind::Command && OWN_COMMANDS.contains(&name))
+        && !taken.contains(&(kind, name.to_owned()))
+}
+
+fn disambiguate_name(
+    base: &str,
+    tool: ForeignTool,
+    scope: ForeignScope,
+    kind: ForeignKind,
+    taken: &BTreeSet<(ForeignKind, String)>,
+) -> String {
+    let tool_tag = match tool {
+        ForeignTool::ClaudeCode => "claude",
+        ForeignTool::Codex => "codex",
+    };
+    let scope_tag = match scope {
+        ForeignScope::User => "user",
+        ForeignScope::Project => "project",
+    };
+    let candidates = match scope {
+        ForeignScope::Project => {
+            [format!("{base}-{scope_tag}"), format!("{base}-{tool_tag}-{scope_tag}"), format!("{base}-{tool_tag}")]
+        }
+        ForeignScope::User => {
+            [format!("{base}-{tool_tag}"), format!("{base}-{tool_tag}-{scope_tag}"), format!("{base}-{scope_tag}")]
+        }
+    };
+    for candidate in candidates {
+        if is_valid_install_name(kind, &candidate, taken) {
+            return candidate;
+        }
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}-{tool_tag}-{n}");
+        if is_valid_install_name(kind, &candidate, taken) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
 fn reconcile_existing_and_conflicts(entries: &mut [ForeignEntry], existing: &[ExistingEntry]) {
+    let mut taken_install: BTreeSet<(ForeignKind, String)> = BTreeSet::new();
+    let mut matched_existing: Vec<Option<usize>> = vec![None; entries.len()];
+    let mut matched_known_indices: BTreeSet<usize> = BTreeSet::new();
+
+    // Pass 1: match already-imported entries by stable `package_id` first so they retain their
+    // previously installed name (or pick the same deterministic disambiguated name on synthetic scans).
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        let Some((known_idx, known)) = existing
+            .iter()
+            .enumerate()
+            .find(|(_, k)| k.package_id.as_ref().map(PackageId::as_str) == Some(entry.identity.package_id_str()))
+        else {
+            continue;
+        };
+        matched_existing[idx] = Some(known_idx);
+        matched_known_indices.insert(known_idx);
+        if matches!(entry.outcome, EntryOutcome::Importable(_)) {
+            let chosen = if is_valid_install_name(entry.kind, &known.name, &taken_install) {
+                known.name.clone()
+            } else {
+                disambiguate_name(&entry.name, entry.tool, entry.scope, entry.kind, &taken_install)
+            };
+            taken_install.insert((entry.kind, chosen.clone()));
+            entry.install_name = chosen;
+        }
+    }
+
+    // Reserve every unrelated already-installed component name so new imports never overwrite them.
+    for (known_idx, known) in existing.iter().enumerate() {
+        if !matched_known_indices.contains(&known_idx) {
+            taken_install.insert((known.kind, known.name.clone()));
+        }
+    }
+
+    // Pass 2: assign install names for new importable entries, disambiguating conflicts deterministically.
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        if matched_existing[idx].is_some() || !matches!(entry.outcome, EntryOutcome::Importable(_)) {
+            continue;
+        }
+        let chosen = if is_valid_install_name(entry.kind, &entry.name, &taken_install) {
+            entry.name.clone()
+        } else {
+            disambiguate_name(&entry.name, entry.tool, entry.scope, entry.kind, &taken_install)
+        };
+        taken_install.insert((entry.kind, chosen.clone()));
+        entry.install_name = chosen;
+    }
+
+    // Pass 3: recompute content fingerprints against the effective installed definition (with `install_name`).
+    for entry in entries.iter_mut() {
+        let install_name = entry.install_name.clone();
+        if let EntryOutcome::Importable(item) = &mut entry.outcome {
+            let installed = apply_install_name(&item.plugin, &install_name);
+            item.content_fingerprint = compute_content_fingerprint(&installed.definition, &item.secrets);
+        }
+    }
+
+    // Pass 4: classify `existing` match and `conflicts`.
     let peers: Vec<_> = entries
         .iter()
         .map(|e| (e.kind, e.name.clone(), e.tool, e.scope, e.place, e.source_file.clone(), e.identity.clone()))
@@ -963,20 +1165,11 @@ fn reconcile_existing_and_conflicts(entries: &mut [ForeignEntry], existing: &[Ex
     }
 }
 
-fn compute_content_fingerprint(canonical_definition: &str, secrets: &[ExtractedSecret]) -> Sha256Digest {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(b"codepuppy.foreign.content.v1\0");
-    hasher.update(canonical_definition.as_bytes());
-    hasher.update(b"\0secrets\0");
-    let mut ordered: Vec<&ExtractedSecret> = secrets.iter().collect();
-    ordered.sort_by(|a, b| a.need_id.cmp(&b.need_id));
-    for secret in ordered {
-        hasher.update(secret.need_id.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(secret.value.digest().as_bytes());
-        hasher.update(b"\0");
-    }
-    hasher.finalize()
+fn compute_content_fingerprint(definition: &Value, secrets: &[ExtractedSecret]) -> Sha256Digest {
+    let manifest_digest = Sha256Digest::hash_bytes(canonical_json(definition).as_bytes());
+    let need_digests: Vec<(&str, Sha256Digest)> =
+        secrets.iter().map(|secret| (secret.need_id.as_str(), secret.value.digest())).collect();
+    content_fingerprint_of(manifest_digest, &need_digests)
 }
 
 fn normalize_path_key(path: &str) -> String {

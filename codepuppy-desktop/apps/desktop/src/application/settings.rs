@@ -14,7 +14,7 @@ use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::{ComponentView, EditorChoice};
 
-use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
+use super::memory_worker::{MemoryBatch, MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use super::settings_writer::{DesktopCapabilities, SettingsEdit, SettingsWriter, WriteDone, WriteJob};
 use super::*;
 use crate::bindings::build_identity::version_view;
@@ -393,9 +393,6 @@ impl Own<'_, SettingsScope> {
                     }
                 }
                 MemoryPurpose::Write(window) => {
-                    if result.is_ok() {
-                        self.memory_context_error = None;
-                    }
                     // Every other window adopts what the write left, whatever the outcome.
                     let stored = match &result {
                         Ok(projection) => Some(projection.clone()),
@@ -415,18 +412,25 @@ impl Own<'_, SettingsScope> {
         }
     }
 
+    /// Records the latest `memory-context/` refresh outcome and redraws every window if the status changed.
+    fn apply_memory_sync(&mut self, sync: Result<(), HostError>) -> bool {
+        let next = sync.err();
+        if self.memory_context_error == next {
+            return false;
+        }
+        self.memory_context_error = next;
+        for other in self.windows() {
+            self.redraw(other);
+        }
+        true
+    }
+
     /// Takes over the settings writes that ended, in the windows that asked for them. `published` is what they led
     /// to.
     fn writes_ended(&mut self, ready: Vec<WriteDone>, published: &SettingsSnapshot, now: MonotonicInstant) {
         for WriteDone { window, seq, row, effect, memory_sync } in ready {
             if let Some(sync) = memory_sync {
-                let next = sync.err();
-                if self.memory_context_error != next {
-                    self.memory_context_error = next;
-                    for other in self.windows() {
-                        self.redraw(other);
-                    }
-                }
+                self.apply_memory_sync(sync);
             }
             if effect != WriteEffect::Read {
                 self.redraw(window);
@@ -593,7 +597,10 @@ impl HostCore {
             let error = Some(settings_binding::last_error(reason, settings.state));
             for key in [feature_settings::MEMORY_INJECT_KEY, feature_settings::MEMORY_LIMIT_KEY] {
                 if saves.get(key).is_none_or(|save| save.status != codepuppy_ui::components::SaveStatus::Saving) {
-                    saves.insert(key, feature_settings::RowSave { status: codepuppy_ui::components::SaveStatus::Error, error });
+                    saves.insert(
+                        key,
+                        feature_settings::RowSave { status: codepuppy_ui::components::SaveStatus::Error, error },
+                    );
                 }
             }
         }
@@ -712,14 +719,22 @@ impl HostCore {
         self.settings.memory.submit(job);
     }
 
-    /// Applies finished memory jobs to the windows they are for.
-    fn absorb_memory(&mut self, ready: Vec<MemoryDone>) -> bool {
-        if ready.is_empty() {
+    /// Applies finished memory jobs and background `memory-context/` refresh outcomes to every window.
+    fn absorb_memory(&mut self, batch: MemoryBatch) -> bool {
+        if batch.jobs.is_empty() && batch.context_sync.is_none() {
             return false;
         }
-        self.own::<SettingsScope>().memory_ended(ready);
-        self.kernel.redraw();
-        true
+        let had_jobs = !batch.jobs.is_empty();
+        let mut own = self.own::<SettingsScope>();
+        if had_jobs {
+            own.memory_ended(batch.jobs);
+        }
+        let sync_changed = batch.context_sync.is_some_and(|sync| own.apply_memory_sync(sync));
+        drop(own);
+        if had_jobs {
+            self.kernel.redraw();
+        }
+        had_jobs || sync_changed
     }
 
     /// Applies finished settings writes to the windows that asked for them. What the settings are by then is no news
@@ -2035,10 +2050,7 @@ mod tests {
         host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
         host.flush_background();
         assert_eq!(refusal(&host, window), None);
-        assert_eq!(
-            row_state(other, "settings/memory-inject:row").0,
-            codepuppy_ui::components::SaveStatus::Error
-        );
+        assert_eq!(row_state(other, "settings/memory-inject:row").0, codepuppy_ui::components::SaveStatus::Error);
         host.settings_action(window, SettingsAction::SaveMemory(String::from("- of the user\n"))).unwrap();
         host.flush_background();
         let said = node(&host, window, "settings/memory-status");
@@ -2048,10 +2060,7 @@ mod tests {
         host.settings_action(other, SettingsAction::Retry(feature_settings::MEMORY_INJECT_KEY)).unwrap();
         host.flush_background();
         assert!(!host.settings_snapshot().ui.unwrap().value.memory.inject);
-        assert_eq!(
-            row_state(other, "settings/memory-inject:row").0,
-            codepuppy_ui::components::SaveStatus::Error
-        );
+        assert_eq!(row_state(other, "settings/memory-inject:row").0, codepuppy_ui::components::SaveStatus::Error);
 
         // Once writable, Retry brings running engines into sync and clears the error across every window.
         super::input::tests::run_tool("/bin/rm", &["-f", "memory-context"], root.0.layout.root());
@@ -2094,6 +2103,28 @@ mod tests {
                 "external reload win={win:?}"
             );
         }
+
+        // Once writable again, the background refresh (without Retry/Reload) syncs running engines and clears
+        // the error on every open settings window.
+        super::input::tests::run_tool("/bin/rm", &["-f", "memory-context"], root.0.layout.root());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut cleared = false;
+        while Instant::now() < deadline {
+            host.poll_background();
+            let all_ok = [window, other].into_iter().all(|win| {
+                ["settings/memory-inject:row", "settings/memory-max-items:row"]
+                    .into_iter()
+                    .all(|key| row_state(win, key).0 != codepuppy_ui::components::SaveStatus::Error)
+            });
+            if all_ok {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(cleared, "background refresh must clear stale memory-context error once writable");
+        let limit_file = folder.join(codepuppy_workspace::MEMORY_CONTEXT_LIMIT_FILE);
+        assert_eq!(std::fs::read_to_string(&limit_file).unwrap().trim(), r#"{"maxItems":9}"#);
     }
 
     #[test]

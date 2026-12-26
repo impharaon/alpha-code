@@ -663,16 +663,11 @@ impl MemoryContext {
         Some(CarriedUnder { settings, open: open.into_iter().map(|open| (open.project, open.directory)).collect() })
     }
 
-    /// Whether the settings or the open projects changed since the last refresh or the last time this
-    /// was asked: the caller refreshes then. Reads no file.
-    pub fn take_due(&self) -> bool {
+    /// Whether the settings or the open projects changed since the last refresh that succeeded.
+    /// Reads no file and never advances `followed`.
+    pub fn is_due(&self) -> bool {
         let Some(now) = self.now() else { return false };
-        let mut followed = self.followed.lock().unwrap_or_else(PoisonError::into_inner);
-        if followed.as_ref() == Some(&now) {
-            return false;
-        }
-        *followed = Some(now);
-        true
+        self.followed.lock().unwrap_or_else(PoisonError::into_inner).as_ref() != Some(&now)
     }
 
     /// [`Self::refresh`], unless every memory in the files is stored as it was when they were made of it.
@@ -690,16 +685,15 @@ impl MemoryContext {
     pub fn refresh(&self) -> Result<(), MutationFailure<StorageFailure>> {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(now) = self.now() else { return Ok(()) };
-        *self.followed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now.clone());
         // Until all of it worked the files are not known to say what is stored.
         let made_of = |of| *self.made_of.lock().unwrap_or_else(PoisonError::into_inner) = of;
         made_of(None);
         let mut read = ReadMemories::new();
         let written = self.written_before()?;
         let mut scopes = BTreeMap::from([(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate))]);
-        let open = now.open.into_iter();
-        scopes
-            .extend(open.map(|(id, folder)| (MemoryContextKey::of_directory(&folder), Some(MemoryScope::Project(id)))));
+        for (id, folder) in &now.open {
+            scopes.insert(MemoryContextKey::of_directory(folder), Some(MemoryScope::Project(id.clone())));
+        }
         for key in written.iter().flatten() {
             scopes.entry(key.clone()).or_insert_with(|| project_of(key));
         }
@@ -723,6 +717,7 @@ impl MemoryContext {
             let outcomes: Vec<_> = files.iter().map(|(name, text)| self.write(name, text)).collect();
             outcomes.into_iter().collect::<Result<(), _>>()?;
         }
+        *self.followed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
         made_of(Some(read));
         Ok(())
     }
@@ -834,5 +829,40 @@ mod tests {
         for refused in ["", "../etc/passwd", "/etc/passwd", "src/../../x", "./src"] {
             assert!(!stays_below(refused), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_failed_memory_context_refresh_does_not_advance_followed() {
+        let dir = std::env::temp_dir().join(format!("cp-mem-ctx-followed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let layout = codepuppy_contracts::layout::DataRootLayout {
+            channel: codepuppy_contracts::layout::BuildChannel::Dev,
+            root: codepuppy_contracts::layout::DataRoot::new(dir.clone()).unwrap(),
+        };
+        let composed =
+            crate::compose(&layout, &codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let settings = Arc::new(SettingsService::new(SettingsPortsBox::new(Box::new(composed.settings))));
+        settings.reload().unwrap();
+        let memory = Arc::new(DesktopMemory::new(
+            MemoryPortsBox(Box::new(composed.memory)),
+            SharedClock(Arc::new(codepuppy_platform::SystemClock::new())),
+        ));
+        let workspaces = Arc::new(DesktopWorkspaces::new(
+            HostWorkspaces { folders: Arc::new(LexicalWorkspaces), pty: None },
+            IdentityOptions::default(),
+        ));
+        let context = MemoryContext::new(&dir, settings, memory, workspaces);
+        assert!(context.is_due(), "fresh context has not synced yet");
+
+        let blocker = dir.join(MEMORY_CONTEXT_DIR);
+        std::fs::write(&blocker, b"blocked").unwrap();
+        assert!(context.refresh().is_err(), "refresh must fail while memory-context is a file");
+        assert!(context.is_due(), "failed refresh must not advance followed");
+
+        std::fs::remove_file(&blocker).unwrap();
+        context.refresh().unwrap();
+        assert!(!context.is_due(), "successful refresh advances followed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

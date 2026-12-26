@@ -15,6 +15,8 @@
 mod engine_connectors;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
 #[path = "../support/production.rs"]
 mod production;
 #[path = "../support/desktop.rs"]
@@ -2617,12 +2619,10 @@ mod launch_inputs {
         use codepuppy_contracts::permissions::PermissionTier;
         use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted};
         use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
-        use codepuppy_desktop::composition::engine::{
-            ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened,
-        };
+        use codepuppy_desktop::composition::engine::DirectoryOpened;
         use codepuppy_desktop::composition::local::{LocalDirectoryApprovals, ProjectDirectoryApprovals};
         use codepuppy_engine::managed::RevisionDelivery;
-        use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse, PackageLanguageOpen};
+        use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
         use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, FenceGrantFailure};
         use codepuppy_permissions::tool_policy::ToolPolicyPartition;
         use codepuppy_permissions::unfence::UNSANDBOXED_AGENT;
@@ -3092,111 +3092,161 @@ mod launch_inputs {
             bench.stop(&engine);
         }
 
-        /// The connectors of a test, whose credentials it changes; `None` while they cannot be told.
-        struct Connectors(Mutex<Option<&'static str>>);
+        /// Renews the signed-in account's platform credential through the real account service and
+        /// returns the new access token.
+        fn renew_platform(host: &DesktopHost, tag: &str) -> String {
+            use codepuppy_account::{RenewalAction, RenewalOutcome};
 
-        impl Connectors {
-            fn new(value: Option<&'static str>) -> Arc<Self> {
-                Arc::new(Self(Mutex::new(value)))
-            }
-
-            fn have(&self, value: Option<&'static str>) {
-                *self.0.lock().unwrap() = value;
-            }
+            let account = host.account_service().unwrap();
+            let snap = account.snapshot();
+            let renewal = account.begin_or_join_renewal(snap.epoch, snap.credential_generation).unwrap();
+            let RenewalAction::Initiate { ticket_id, .. } = renewal else { panic!("{renewal:?}") };
+            let renewed = RenewalOutcome::Renewed { credentials: crate::fixtures::issued(tag), discovery: None };
+            account.settle_renewal(ticket_id, snap.epoch, renewed).unwrap();
+            crate::fixtures::token(host)
         }
 
-        impl ConnectorCredentials for Connectors {
-            fn entries(&self, _: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
-                let value = self.0.lock().unwrap().ok_or(ConnectorCredentialsUnavailable)?;
-                let value = Redacted::new(value.to_owned());
-                Ok(vec![CredentialRefEntry::new("/connectors/notes", value, CredentialUse::Inline).unwrap()])
+        /// Installs `acme:notes` with a single sensitive secret option (`token`) if not already installed,
+        /// and saves `value` through the real Customization options flow so `PackagedCredentials` hands it
+        /// to engines via `answer_with`.
+        fn save_package_secret(host: &DesktopHost, window: WindowId, value: &str, install_first: bool) {
+            use codepuppy_contracts::entities::InstallScope;
+            use codepuppy_ui::host::Ime;
+            use feature_customization::{FeatureAction as Press, ItemRef, option_input};
+
+            if install_first {
+                let mut definition = crate::packages::definition("notes");
+                let (entry, file) =
+                    (definition["entries"][0]["id"].clone(), definition["entries"][0]["sourcePath"].clone());
+                definition["secrets"] = json!([{
+                    "id": "token", "componentId": entry, "label": "token",
+                    "targets": [{ "file": file, "pointer": "/token" }],
+                }]);
+                definition["options"] = json!({
+                    "key": {
+                        "type": "string", "title": "Key", "description": "Key",
+                        "required": true, "sensitive": true, "default": { "secret": "token" },
+                    }
+                });
+                host.install_package(&crate::packages::install(&definition, false, false)).unwrap();
             }
+            let item = ItemRef { id: crate::packages::pid("acme:notes"), scope: InstallScope::Global };
+            host.flush_background();
+            host.customization_action(window, Press::OpenOptions(item.clone())).unwrap();
+            assert!(host.handle_ime(window, &Ime::Commit(value.to_owned()), Some(option_input(0))));
+            host.customization_action(window, Press::SaveOptions(item)).unwrap();
+            host.flush_background();
         }
 
         #[test]
         fn a_folder_is_loaded_with_the_credentials_that_count_then_and_never_with_older_ones() {
             let (bench, outside) = (Bench::new("s3a1-credentials"), Outside::new(CountingEngine::managed()));
             let extension = Extension::of(&bench);
-            let connectors = Connectors::new(Some("one"));
-            bench.activator.connect_with(connectors.clone());
             let host = bench.host(&outside);
-            let (window, _rt) = open_drawn(&host, Surface::Settings);
+            let (window, _rt) = open_drawn(&host, Surface::Customization);
             poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
             sign_in(&host, &outside, window, "user-7");
-            let engine = bench.run(host.account_snapshot().unwrap().epoch);
-
-            // One table of both owners, in which the platform's credential stays the same throughout.
-            let starts = extension.heard("start");
-            let started = values(&starts.last().unwrap()["credentials"]);
-            let [_, platform] = started.as_slice() else { panic!("{} entries", started.len()) };
-            let with = |connector: &str| vec![connector.to_owned(), platform.clone()];
-            assert!(started == with("one") && !platform.is_empty());
             // Before the sign-in the host may have warmed up an engine for nobody, which was told as the user came.
             let pushes = |told: &[Value]| {
                 let of_it = told.iter().filter(|told| told["type"] == "credentials" && told.get("revision").is_some());
                 of_it.map(|told| told["credentials"].clone()).collect::<Vec<_>>()
             };
+            assert!(pushes(&extension.heard_all()).iter().all(|given| *given == json!({})));
+            save_package_secret(&host, window, "FAKE-one", true);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+
+            // One table of both owners (PackagedCredentials via answer_with + AccountLink).
+            let starts = extension.heard("start");
+            let started = values(&starts.last().unwrap()["credentials"]);
+            let platform_one = crate::fixtures::token(&host);
+            assert!(
+                started.len() == 2 && started.contains(&platform_one) && started.contains(&String::from("FAKE-one")),
+                "{started:?}"
+            );
+            let has_both = |got: &[String], connector: &str, platform: &str| {
+                got.len() == 2 && got.contains(&connector.to_owned()) && got.contains(&platform.to_owned())
+            };
             let told = extension.heard_all();
             let start = told.iter().rposition(|told| told["type"] == "start").unwrap();
-            assert!(pushes(&told[..start]).iter().all(|given| *given == json!({})), "{told:?}");
             let pushed = || pushes(&extension.heard_all()[start..]).len();
 
-            connectors.have(Some("two"));
-            assert!(extension.pull() == Some(with("two")), "nobody told the engine before it asked");
+            let platform_two = renew_platform(&host, "two");
+            assert!(
+                extension.pull().is_some_and(|got| has_both(&got, "FAKE-one", &platform_two)),
+                "nobody told the engine before it asked"
+            );
             assert_eq!(pushed(), 0);
             assert!(bench.is_current(&engine));
             assert_eq!(pushed(), 0, "it has them");
-            connectors.have(Some("three"));
-            assert_eq!(engine.live.push_credentials(SOON), RevisionDelivery::Applied);
-            connectors.have(Some("four"));
-            assert!(bench.is_current(&engine), "a connector is no reason for another engine");
-            let four = extension.hears("credentials", |told| told["revision"] == 2);
-            assert!(values(&four["credentials"]) == with("four"));
 
-            // They cannot be told: it is given none, not the ones of before, and the current ones as soon as
-            // there are any. Then it loads once more, and stays the engine it is.
-            connectors.have(None);
-            assert_eq!((extension.pull(), extension.pull()), (None, None));
-            assert_eq!(engine.live.push_credentials(SOON), RevisionDelivery::NotDelivered);
-            assert!(extension.heard("codepuppy.reload.request").is_empty());
-            connectors.have(Some("five"));
-            let reload = extension.hears("codepuppy.reload.request", |_| true);
-            assert_eq!(reload["origin"], "credential-recovery");
-            let five = extension.hears("credentials", |told| told["revision"] == reload["generation"]);
-            assert!(values(&five["credentials"]) == with("five"));
+            let platform_three = renew_platform(&host, "three");
+            assert_eq!(engine.live.push_credentials(SOON), RevisionDelivery::Applied);
+            assert!(extension.pull().is_some_and(|got| has_both(&got, "FAKE-one", &platform_three)));
+
+            let platform_four = renew_platform(&host, "four");
+            assert!(bench.is_current(&engine), "a credential renewal is no reason for another engine");
+            let four = extension.hears("credentials", |told| {
+                told["revision"] == 2 && values(&told["credentials"]).contains(&platform_four)
+            });
+            assert!(has_both(&values(&four["credentials"]), "FAKE-one", &platform_four));
+
+            // Updating the package secret pushes the new table through PackagedCredentials and triggers reload.
+            save_package_secret(&host, window, "FAKE-five", false);
+            let five = extension.hears("credentials", |told| {
+                told.get("revision").is_some() && values(&told["credentials"]).contains(&String::from("FAKE-five"))
+            });
+            let reload = extension.hears("codepuppy.reload.request", |told| {
+                told["origin"] == "credential-recovery" && told["generation"] == five["revision"]
+            });
+            assert!(has_both(&values(&five["credentials"]), "FAKE-five", &platform_four));
 
             // The engine waited in vain for an answer.
             extension.say(&json!({ "type": "credentials.unavailable", "id": 900 }));
             let next = reload["generation"].as_u64().unwrap() + 1;
-            extension.hears("codepuppy.reload.request", |reload| reload["generation"] == next);
+            extension.hears("codepuppy.reload.request", |reload| {
+                reload["origin"] == "credential-recovery" && reload["generation"] == next
+            });
             assert_eq!(extension.heard("start").len(), starts.len(), "it was never started again");
             let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output();
-            assert!(!["five", platform].iter().any(|secret| says(&output, secret)), "a credential in the log");
+            assert!(
+                !["FAKE-five", platform_four.as_str()].iter().any(|secret| says(&output, secret)),
+                "a credential in the log"
+            );
             bench.stop(&engine);
         }
 
         #[test]
         fn credentials_the_engine_did_not_confirm_are_given_to_it_again() {
-            let bench = Bench::new("s3a1-unconfirmed");
+            let (bench, outside) = (Bench::new("s3a1-unconfirmed"), Outside::new(CountingEngine::managed()));
             let extension = Extension::of(&bench);
-            let connectors = Connectors::new(Some("one"));
-            bench.activator.connect_with(connectors.clone());
-            let engine = bench.run(EPOCH);
+            let host = bench.host(&outside);
+            let (window, _rt) = open_drawn(&host, Surface::Settings);
+            poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+            sign_in(&host, &outside, window, "user-7");
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
             let refresh = || assert!(bench.is_current(&engine));
+            let told = extension.heard_all();
+            let start = told.iter().rposition(|told| told["type"] == "start").unwrap();
             // Everything it was told and said before is through once it has an answer over the same pipe.
             let pushed = || {
                 assert!(extension.pull().is_some());
-                let told = extension.heard("credentials").into_iter().filter(|told| told.get("revision").is_some());
-                told.map(|told| (told["revision"].as_u64().unwrap(), values(&told["credentials"]))).collect::<Vec<_>>()
-            };
-            let two = |revisions: &[u64]| -> Vec<_> {
-                revisions.iter().map(|revision| (*revision, vec![String::from("two")])).collect()
+                let told = extension.heard_all()[start..]
+                    .iter()
+                    .filter(|told| told["type"] == "credentials" && told.get("revision").is_some())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                told.into_iter()
+                    .map(|told| (told["revision"].as_u64().unwrap(), values(&told["credentials"])))
+                    .collect::<Vec<_>>()
             };
             refresh();
             assert_eq!(pushed(), [], "it was started with them");
 
             extension.confirms_credentials(false);
-            connectors.have(Some("two"));
+            let token_two = renew_platform(&host, "two");
+            let two = |revisions: &[u64]| -> Vec<_> {
+                revisions.iter().map(|revision| (*revision, vec![token_two.clone()])).collect()
+            };
             refresh();
             refresh();
             assert_eq!(pushed(), two(&[1]), "its word may still be on the way");
@@ -3218,9 +3268,9 @@ mod launch_inputs {
             assert_eq!(pushed().len(), 3, "it has them");
 
             extension.confirms_credentials(true);
-            connectors.have(Some("three"));
+            let token_three = renew_platform(&host, "three");
             refresh();
-            assert_eq!(pushed().last(), Some(&(4, vec![String::from("three")])));
+            assert_eq!(pushed().last(), Some(&(4, vec![token_three])));
             wait();
             refresh();
             assert_eq!(pushed().len(), 4);
@@ -3234,11 +3284,14 @@ mod launch_inputs {
         fn an_engine_whose_user_signed_out_finds_no_credential_any_more() {
             let (bench, outside) = (Bench::new("s3a1-signed-out"), Outside::new(CountingEngine::managed()));
             let extension = Extension::of(&bench);
-            bench.activator.connect_with(Connectors::new(Some("one")));
             let host = bench.host(&outside);
-            let (window, _rt) = open_drawn(&host, Surface::Settings);
+            let (window, _rt) = open_drawn(&host, Surface::Customization);
             poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
             sign_in(&host, &outside, window, "user-7");
+            poll_until(&host, "prewarmed engine gone", |_| {
+                bench.activator.process(EnginePurpose::Interactive).is_none()
+            });
+            save_package_secret(&host, window, "FAKE-one", true);
             let engine = bench.run(host.account_snapshot().unwrap().epoch);
             assert_eq!(extension.pull().map(|given| given.len()), Some(2), "of the platform and of the connector");
             sign_out(&host, window);
@@ -3264,16 +3317,23 @@ mod launch_inputs {
 
         #[test]
         fn an_engine_that_starts_while_the_connectors_cannot_tell_gets_their_credentials_later() {
-            let bench = Bench::new("s3a1-late");
+            let (bench, outside) = (Bench::new("s3a1-late"), Outside::new(CountingEngine::managed()));
             let extension = Extension::of(&bench);
-            let connectors = Connectors::new(None);
-            bench.activator.connect_with(connectors.clone());
-            let engine = bench.run(EPOCH);
-            assert_eq!(extension.heard("start")[0]["credentials"], json!({}));
-            connectors.have(Some("late"));
-            let reload = extension.hears("codepuppy.reload.request", |_| true);
-            let late = extension.hears("credentials", |told| told["revision"] == reload["generation"]);
-            assert_eq!(values(&late["credentials"]), ["late"]);
+            let host = bench.host(&outside);
+            let (window, _rt) = open_drawn(&host, Surface::Customization);
+            poll_until(&host, "the restore", |h| h.schedule_l2_restore() && h.pending_background_jobs() == 0);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            assert_eq!(extension.heard("start").last().unwrap()["credentials"], json!({}));
+
+            // Saving a package secret later pushes it via PackagedCredentials (`answer_with`) and reloads.
+            save_package_secret(&host, window, "FAKE-late", true);
+            let late = extension.hears("credentials", |told| {
+                told.get("revision").is_some() && values(&told["credentials"]).contains(&String::from("FAKE-late"))
+            });
+            let _reload = extension.hears("codepuppy.reload.request", |told| {
+                told["origin"] == "credential-recovery" && told["generation"] == late["revision"]
+            });
+            assert_eq!(values(&late["credentials"]), ["FAKE-late"]);
 
             let open = PackageLanguageOpen::new("/work/repo", "file:///work/repo/a.rs").unwrap();
             assert!(engine.live.package_file_opened(open));
@@ -4239,6 +4299,18 @@ mod launch_inputs {
             chat.says_of_the_turn("session.execution.succeeded");
             reaches(|phase| matches!(phase, RunPhase::Running { .. } | RunPhase::Succeeded { .. }));
             assert!(!chat.writes_in(&opened) && chat.extension.heard("start").len() == 1 + 2);
+        }
+
+        /// A host-wired managed engine activator must refuse to start with `engine-not-wired`
+        /// instead of falling back to empty defaults when any host port is missing.
+        #[test]
+        fn a_host_wired_engine_refuses_to_start_when_a_host_port_is_missing() {
+            use codepuppy_desktop::composition::account_link::AccountLink;
+
+            let bench = Bench::new("s3a1-unwired");
+            bench.activator.call_models_as(Arc::new(AccountLink::default()));
+            let failure = bench.activator.activate_engine(&bench.start(EPOCH)).unwrap_err();
+            assert_eq!((failure.code.as_str(), failure.cleaned_up), ("engine-not-wired", true));
         }
     }
 }

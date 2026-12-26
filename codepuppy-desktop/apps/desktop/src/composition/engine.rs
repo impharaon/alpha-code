@@ -6,8 +6,7 @@
 //! and it is reclaimed when no turn, request or recovery holds it.
 //!
 //! The adapter that knows how to start and speak to an engine plugs in through
-//! [`EngineActivatorPort`] (it owns the whole instance) or, when the process handling of
-//! [`CommandEngineActivator`] is enough, through [`EngineLauncher`].
+//! [`EngineActivatorPort`] (it owns the whole instance).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -50,7 +49,6 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::package_managers::Destination;
-use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, Helper,
@@ -229,7 +227,7 @@ pub enum DirectoryOpened {
 
 /// The credentials of the connectors, as whoever keeps them hands them out for the one table an engine
 /// gets. The account keeps the others, and neither of the two reads what the other has.
-pub trait ConnectorCredentials: Send + Sync {
+pub(super) trait ConnectorCredentials: Send + Sync {
     /// Those that count now for the account of `epoch`, each under the path a connector names it by. Also
     /// asked for on the UI thread, so they come from memory.
     fn entries(&self, epoch: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable>;
@@ -239,7 +237,7 @@ pub trait ConnectorCredentials: Send + Sync {
 /// none at all, rather than of a table that lacks them; one that starts gets these later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the credentials of the connectors cannot be told now")]
-pub struct ConnectorCredentialsUnavailable;
+pub(super) struct ConnectorCredentialsUnavailable;
 
 /// How long ago an engine was seen to be ready. Ages, because its adapter need not share the clock of
 /// whoever asks; both are told at the same moment.
@@ -299,9 +297,6 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the account its engines call models as, once, before the first start. An activator
     /// that does not configure its engines has no use for it.
     fn call_models_as(&self, _account: Arc<AccountLink>) {}
-    /// Hands over the credentials of the connectors its engines run, once, before the first start. An
-    /// activator that does not configure its engines has no use for them.
-    fn connect_with(&self, _connectors: Arc<dyn ConnectorCredentials>) {}
     /// Hands the user's own configuration, as it is stored now, to the engines that run, with `builtin` in it. They
     /// work by it once they loaded it, which [`Self::load_packages`] asks them to.
     fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
@@ -365,128 +360,6 @@ pub trait EngineActivatorPort: Send + Sync {
 /// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
 pub trait EngineLossWatcher: Send + Sync {
     fn engine_lost(&self, generation: EngineGeneration);
-}
-
-// ── an activator that runs the engine as a process of its own ────────────────────────────────
-
-/// A child the launcher may talk to while it connects.
-pub struct EngineChild<'a> {
-    pub supervisor: &'a ProcessSupervisor,
-    pub id: SupervisedId,
-}
-
-/// What the process handling below does not know: which command runs the engine and how to speak
-/// to it once it runs.
-pub trait EngineLauncher: Send + Sync {
-    /// The command that runs a managed engine for `start`. Refusing here starts nothing.
-    fn engine_command(&self, start: &EngineStart) -> Result<ProcessSpec, StartFailure>;
-    /// Waits until the engine answers and returns its ports. `child` is `None` for an engine
-    /// someone else runs.
-    fn connect_engine(
-        &self,
-        start: &EngineStart,
-        instance: EngineInstanceId,
-        child: Option<EngineChild<'_>>,
-    ) -> Result<EngineRuntimePorts, StartFailure>;
-}
-
-/// Runs engines as supervised children, or connects to one that already runs.
-pub struct CommandEngineActivator {
-    owner: ServerOwner,
-    launcher: Arc<dyn EngineLauncher>,
-    supervisor: ProcessSupervisor,
-    next: AtomicU64,
-    running: Mutex<BTreeMap<EngineInstanceId, SupervisedId>>,
-}
-
-impl CommandEngineActivator {
-    /// Engines this process starts from the launcher's command, owns and stops.
-    pub fn command(launcher: Arc<dyn EngineLauncher>) -> Self {
-        Self::owned_by(ServerOwner::Managed, launcher)
-    }
-
-    /// An engine that already runs on this machine: connected to and left running.
-    pub fn loopback(launcher: Arc<dyn EngineLauncher>) -> Self {
-        Self::owned_by(ServerOwner::External, launcher)
-    }
-
-    fn owned_by(owner: ServerOwner, launcher: Arc<dyn EngineLauncher>) -> Self {
-        Self {
-            owner,
-            launcher,
-            supervisor: ProcessSupervisor::new(),
-            next: AtomicU64::new(0),
-            running: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    /// Children and connections this activator holds now.
-    pub fn supervised(&self) -> usize {
-        self.supervisor.len()
-    }
-
-    fn running(&self) -> MutexGuard<'_, BTreeMap<EngineInstanceId, SupervisedId>> {
-        self.running.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn stop(&self, id: SupervisedId, within_ms: u32) -> StopReport {
-        match self.supervisor.release(id, Duration::from_millis(u64::from(within_ms))) {
-            Some(ReleaseOutcome::Stopped(StopOutcome::Unreaped)) => StopReport::Unconfirmed,
-            Some(ReleaseOutcome::Stopped(_) | ReleaseOutcome::Disconnected) | None => StopReport::Released,
-        }
-    }
-}
-
-/// How long a child whose start failed gets to exit before it is killed.
-const FAILED_START_GRACE_MS: u32 = 2_000;
-
-impl EngineActivatorPort for CommandEngineActivator {
-    fn engine_owner(&self) -> ServerOwner {
-        self.owner.clone()
-    }
-
-    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
-        let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
-        let id = if self.owner == ServerOwner::Managed {
-            let spec = self.launcher.engine_command(start)?;
-            self.supervisor.spawn_managed(&spec).map_err(|_| StartFailure::clean("engine-spawn-failed"))?
-        } else {
-            self.supervisor
-                .track_external(self.owner.clone())
-                .map_err(|_| StartFailure::clean("engine-owner-mismatch"))?
-        };
-        let child = (self.owner == ServerOwner::Managed).then_some(EngineChild { supervisor: &self.supervisor, id });
-        let connected = self.launcher.connect_engine(start, instance, child);
-        // A start nobody waits for any more is still returned: the registry disposes of it.
-        match connected {
-            Ok(ports) => {
-                self.running().insert(instance, id);
-                Ok(ports)
-            }
-            Err(failure) => Err(match self.stop(id, FAILED_START_GRACE_MS) {
-                StopReport::Released => failure,
-                StopReport::Unconfirmed => StartFailure { cleaned_up: false, ..failure },
-            }),
-        }
-    }
-
-    fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
-        let known = self.running().remove(&instance);
-        known.map_or(StopReport::Released, |id| self.stop(id, within_ms))
-    }
-
-    fn disconnect_engine(&self, instance: EngineInstanceId) {
-        let known = self.running().remove(&instance);
-        if let Some(id) = known {
-            // Releasing an external server only forgets the connection.
-            self.supervisor.release(id, Duration::ZERO);
-        }
-    }
-
-    /// It configures none of its engines, so there is nothing one could be behind in.
-    fn is_behind(&self, _instance: EngineInstanceId, _aspect: Aspect) -> bool {
-        false
-    }
 }
 
 /// How long an engine that was out of date before anybody got it has to end.
@@ -1605,6 +1478,20 @@ impl LazyEngine {
         }
     }
 
+    /// Runs `call` on an engine that is up to date for `demand`: one that is being replaced and
+    /// takes nothing new is waited for until its replacement is ready.
+    fn with_up_to_date_engine<T>(
+        &self,
+        demand: EngineDemand,
+        call: impl FnOnce(&EngineRuntimePorts) -> T,
+    ) -> Result<T, AcquireError> {
+        let held = match self.request(LeaseOwner::Application, demand)? {
+            EngineAnswer::Ready(held) => held,
+            EngineAnswer::Starting(starting) => self.wait(&starting)?,
+        };
+        self.try_using(held, call)
+    }
+
     /// Runs `call` on the connection to the engine that runs, or to one started for it. The engine is
     /// not reclaimed meanwhile, however long that takes; one that stops ends the connection. `None`
     /// when no engine can be asked.
@@ -1623,11 +1510,7 @@ impl LazyEngine {
         if !running.is_some_and(|(engine, ..)| self.keeps_out_of_the_fence_of(engine)) {
             return self.on_connection(demand, call);
         }
-        let held = match self.request(LeaseOwner::Application, demand).ok()? {
-            EngineAnswer::Ready(held) => held,
-            EngineAnswer::Starting(starting) => self.wait(&starting).ok()?,
-        };
-        self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
+        self.with_up_to_date_engine(demand, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
     /// Runs `call` on the connection to the engine of `generation`. `None` once that engine is gone:
@@ -2254,8 +2137,8 @@ impl EngineControlPort for LazyEngine {
                 self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
             }
             EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
-            // What the engine does now is ended for it, so it goes to the one that does it.
-            EngineControl::SendNow(_) => self.with_engine_at_work(EngineDemand::user("conversation.send"), ask).ok(),
+            // Goes to the running engine when it still takes work, or waits for its replacement when it does not.
+            EngineControl::SendNow(_) => self.with_up_to_date_engine(EngineDemand::user(CONVERSATION_SEND), ask).ok(),
             EngineControl::Interrupt { .. }
             | EngineControl::StopCommand { .. }
             | EngineControl::CancelQueued { .. }

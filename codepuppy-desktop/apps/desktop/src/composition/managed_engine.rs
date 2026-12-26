@@ -49,11 +49,11 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
-    EngineEventStream, EngineLiveNotification, EngineLost, EngineReadError, HostReply, LiveEngineRegistrationSource,
-    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime,
-    PerceptionFiles, ProjectionOutcome, SessionCapabilities, SidecarCall, SidecarHost, SidecarInbound, SidecarReply,
-    StartError, StartedEngine, UnattendedDelivery, factory_commands, plan_instructions, prepare_engine_directory,
-    project_user_engine_config, resolve_engine_storage,
+    EngineElicitation, EngineEventStream, EngineLiveNotification, EngineLost, EngineReadError, HostReply,
+    LiveEngineRegistrationSource, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
+    ManagedNodeRuntime, PerceptionFiles, ProjectionOutcome, SessionCapabilities, SessionLine, SidecarCall, SidecarHost,
+    SidecarInbound, SidecarReply, StartError, StartedEngine, UnattendedDelivery, factory_commands, plan_instructions,
+    prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
@@ -80,7 +80,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
-    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, InboxEvent,
+    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, InboxEvent,
     PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
@@ -91,6 +91,7 @@ use codepuppy_storage::{
     resolve_data_layout, write_durable,
 };
 use codepuppy_ui::system::show_screen_access;
+use codepuppy_workspace::{ToolWrite, TurnPatches};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -1221,6 +1222,9 @@ pub struct ManagedEngineActivator {
     documents: Arc<InUse>,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
+    /// True once any host-level port (`leave_through`, `call_models_as`, `answer_with`) has been wired;
+    /// starting with partial host wiring then fails loudly with `engine-not-wired` instead of empty defaults.
+    host_wired: AtomicBool,
     /// The one its supervisor tells the time by.
     clock: Arc<dyn ClockPort>,
     next: AtomicU64,
@@ -1604,6 +1608,7 @@ impl ManagedEngineActivator {
             homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
             asks_login_shell: false,
             egress: OnceLock::new(),
+            host_wired: AtomicBool::new(false),
             clock,
             next: AtomicU64::new(0),
             taken_back: AtomicU64::new(0),
@@ -2013,8 +2018,36 @@ impl EngineLivePort for LiveConnection {
         self.connection.fetch_pending_approvals(session)
     }
 
+    fn chats(&self) -> Result<ChatListing, EngineReadError> {
+        self.connection.list_chats()
+    }
+
+    fn turn_changes(&self, session: &SessionId) -> Result<TurnPatches, EngineReadError> {
+        self.connection.turn_changes(session)
+    }
+
+    fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+        self.connection.tool_writes(session)
+    }
+
+    fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
+        self.connection.fetch_pending_elicitations(directory)
+    }
+
+    fn folder_viewed(&self, directory: &CanonicalDirectory) -> bool {
+        self.connection.folder_viewed(directory).is_ok()
+    }
+
     fn connection(&self) -> Option<&EngineConnectionHandle> {
         Some(&self.connection)
+    }
+
+    fn lineage(&self, session: &SessionId, directory: &CanonicalDirectory) -> Option<Vec<SessionId>> {
+        self.connection.session_lineage(session, &self.connection.directories().to_engine(directory).ok()?)
+    }
+
+    fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
+        self.connection.session_lines(asked)
     }
 
     fn extension_active(&self) -> bool {
@@ -2042,6 +2075,10 @@ impl EngineLivePort for LiveConnection {
         fence.open(directories, &self.known.fence, |revision| {
             self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
         })
+    }
+
+    fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
+        self.open_directories(std::slice::from_ref(directory), limit)
     }
 
     fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
@@ -2178,6 +2215,14 @@ impl ManagedEngineActivator {
             thread::spawn(move || engine.launches.clean_up(&|place| engine.reaches(place)));
         }
     }
+    fn is_host_wiring_complete(&self) -> bool {
+        self.egress.get().is_some()
+            && self.desk.credentials.account.get().is_some()
+            && self.desk.credentials.connectors.get().is_some()
+            && self.desk.answers.get().is_some()
+            && self.desk.diagnostics.get().is_some()
+            && lock(&self.desk.watcher).is_some()
+    }
 }
 
 impl EngineActivatorPort for ManagedEngineActivator {
@@ -2186,6 +2231,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        if self.host_wired.load(Ordering::SeqCst) && !self.is_host_wiring_complete() {
+            return Err(StartFailure::clean("engine-not-wired"));
+        }
         let changes = self.desk.changes.load(Ordering::SeqCst);
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
@@ -2331,6 +2379,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn answer_with(&self, answers: SidecarAnswers) {
+        self.host_wired.store(true, Ordering::SeqCst);
         let packaged = Arc::new(PackagedCredentials(answers.clone()));
         if self.desk.credentials.connectors.set(packaged).is_ok() {
             let desk = Arc::downgrade(&self.desk);
@@ -2345,15 +2394,13 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn leave_through(&self, egress: Arc<EngineEgress>) {
         // The composition hands them over once.
+        self.host_wired.store(true, Ordering::SeqCst);
         self.egress.set(egress).ok();
     }
 
     fn call_models_as(&self, account: Arc<AccountLink>) {
+        self.host_wired.store(true, Ordering::SeqCst);
         self.desk.credentials.account.set(account).ok();
-    }
-
-    fn connect_with(&self, connectors: Arc<dyn ConnectorCredentials>) {
-        self.desk.credentials.connectors.set(connectors).ok();
     }
 
     fn hand_over_configuration(&self, builtin: Map<String, Value>) -> HandOver {
@@ -2728,5 +2775,36 @@ pub(crate) mod tests {
         desk.forget(known);
         desk.step_measured(known, PermissionStep { request_id: 2, step_id: "msg_two".to_owned(), ..step.clone() });
         assert_eq!(kept.engine_permissions(), [(known, step)]);
+    }
+
+    /// While package credentials cannot be told, the table is refused rather than built without them.
+    #[test]
+    fn unavailable_connector_credentials_withhold_the_whole_table_until_available() {
+        struct Toggle(Mutex<Option<&'static str>>);
+        impl ConnectorCredentials for Toggle {
+            fn entries(&self, _: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
+                let value = lock(&self.0).ok_or(ConnectorCredentialsUnavailable)?;
+                let entry = CredentialRefEntry::new(
+                    "/connectors/notes",
+                    Redacted::new(value.to_owned()),
+                    CredentialUse::Inline,
+                )
+                .unwrap();
+                Ok(vec![entry])
+            }
+        }
+        let toggle = Arc::new(Toggle(Mutex::new(None)));
+        let sources = CredentialSources {
+            secrets: PathBuf::from("/secrets"),
+            account: OnceLock::new(),
+            connectors: OnceLock::new(),
+        };
+        sources.connectors.set(toggle.clone()).ok().unwrap();
+        let known = engine(EngineGeneration::new(1));
+        assert!(known.table(&sources).is_err(), "partial table must not be returned while connectors cannot tell");
+        *lock(&toggle.0) = Some("ready");
+        let (table, given) = known.table(&sources).unwrap();
+        assert_eq!(table.len(), 1);
+        assert!(given.table.is_some());
     }
 }

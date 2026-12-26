@@ -546,14 +546,9 @@ const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Bytes of changed files read to know them again, over one listing. A file beyond it is known by its size and
 /// by when it was written.
 const SEEN_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum files inspected (opened/stated) during one `changes()` listing so large untracked trees never block
-/// the serial Files lane; remaining entries keep their name and what `git` reported without opening them.
+/// Maximum files opened during one `changes()` listing so large untracked trees never block the
+/// serial Files lane; remaining entries keep their `stat_revision` stamp (one `lstat`, no open).
 const SEEN_FILES: usize = 256;
-
-/// Marker token carried by a `GitChange` that was listed after the file/byte read budget ran out.
-fn unread_token(path: &str) -> RevisionToken {
-    RevisionToken::of_bytes(&[b"\0codepuppy-git-unread\0", path.as_bytes()].concat())
-}
 
 #[cfg(test)]
 thread_local! {
@@ -586,12 +581,12 @@ impl WorkspaceGit {
         let mut unread = SEEN_BYTES;
         let mut unread_files = SEEN_FILES;
         for change in found.values_mut().filter(|change| change.kind != GitChangeKind::Deleted) {
-            if unread_files == 0 || unread == 0 {
-                change.seen = Some(unread_token(&change.path));
-                continue;
-            }
-            unread_files -= 1;
-            change.seen = self.seen(&change.path, &mut unread).0;
+            change.seen = if unread_files > 0 && unread > 0 {
+                unread_files -= 1;
+                self.seen(&change.path, &mut unread).0
+            } else {
+                self.seen(&change.path, &mut 0).0
+            };
         }
         if !found.is_empty() {
             count_lines(&mut found, &compared("--numstat")?);
@@ -603,19 +598,12 @@ impl WorkspaceGit {
             if path.ends_with('/') {
                 continue;
             }
-            if unread_files == 0 || unread == 0 {
-                let change = GitChange {
-                    path: path.clone(),
-                    kind: GitChangeKind::Added,
-                    additions: 0,
-                    deletions: 0,
-                    seen: Some(unread_token(&path)),
-                };
-                found.insert(path, change);
-                continue;
-            }
-            unread_files -= 1;
-            let (seen, content) = self.seen(&path, &mut unread);
+            let (seen, content) = if unread_files > 0 && unread > 0 {
+                unread_files -= 1;
+                self.seen(&path, &mut unread)
+            } else {
+                (self.seen(&path, &mut 0).0, Vec::new())
+            };
             let content = if content.len() as u64 > budget { Vec::new() } else { content };
             budget -= content.len() as u64;
             let ends = content.iter().filter(|byte| **byte == b'\n').count();
@@ -649,10 +637,9 @@ impl WorkspaceGit {
     pub fn stage(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
-        let seen = self.resolve_seen(&path, seen)?;
-        self.change(&path, seen.as_ref(), "add")?;
+        self.change(&path, seen, "add")?;
         // Nothing is written over, but git may have read what another program saved meanwhile.
-        if self.is_as_seen(&path, seen.as_ref()) { Ok(()) } else { Err(GitError::Changed) }
+        if self.is_as_seen(&path, seen) { Ok(()) } else { Err(GitError::Changed) }
     }
 
     /// Puts back what is staged at `relative` in place of the file that was `seen` there, handing
@@ -666,7 +653,6 @@ impl WorkspaceGit {
     ) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
-        let seen = self.resolve_seen(&path, seen)?;
         let staged = self.read(&["ls-files", "-s", "-z", "--", &path])?;
         let place = self.place(&path);
         let is_folder = place.symlink_metadata().is_ok_and(|stat| stat.is_dir());
@@ -677,21 +663,11 @@ impl WorkspaceGit {
         }
         match staged.get(..7) {
             Some(mode @ (b"100644 " | b"100755 ")) if seen.is_none() || !is_folder => {
-                self.put_back(&path, seen.as_ref(), mode == b"100755 ", store, files)
+                self.put_back(&path, seen, mode == b"100755 ", store, files)
             }
             // What git keeps of a link or a repository of its own is not the content of a file.
-            _ => self.change(&path, seen.as_ref(), "checkout"),
+            _ => self.change(&path, seen, "checkout"),
         }
-    }
-
-    /// If `seen` came from a file listed past the `changes()` read budget, inspects that single file
-    /// now so staging/reverting has no new limit while still detecting concurrent edits during the action.
-    fn resolve_seen(&self, path: &str, seen: Option<&RevisionToken>) -> Result<Option<RevisionToken>, GitError> {
-        if seen == Some(&unread_token(path)) {
-            let mut unread = SEEN_BYTES;
-            return self.seen(path, &mut unread).0.map(Some).ok_or(GitError::Changed);
-        }
-        Ok(seen.cloned())
     }
 
     /// Declares the expected target state and index-byte writer, then hands execution to the single
@@ -803,8 +779,8 @@ impl WorkspaceGit {
             // The deletion of a file is staged also when a folder has taken its place.
             return self.place(path).symlink_metadata().map_or(true, |stat| stat.is_dir());
         }
-        // It may have been listed after so many others that it was not read.
-        [SEEN_BYTES, 0].iter_mut().any(|unread| self.seen(path, unread).0.as_ref() == seen)
+        // It may have been listed beyond the file/byte open budget and stamped by stat_revision.
+        [0, SEEN_BYTES].iter_mut().any(|unread| self.seen(path, unread).0.as_ref() == seen)
     }
 
     /// What lies at `path` now, and its bytes while `unread` lasts. A link counts as what it says, as for git.
@@ -815,7 +791,9 @@ impl WorkspaceGit {
         if stat.is_dir() {
             return (Some(RevisionToken::of_bytes(b"a folder")), Vec::new());
         }
-        if let Ok(target) = place.read_link() {
+        if stat.file_type().is_symlink()
+            && let Ok(target) = place.read_link()
+        {
             let says = target.into_os_string().into_encoded_bytes();
             return (Some(RevisionToken::of_bytes(&[b"a link to ", &*says].concat())), says);
         }

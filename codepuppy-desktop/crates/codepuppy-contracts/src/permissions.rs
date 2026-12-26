@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const READONLY_AGENT: &str = "codepuppy-readonly";
 /// Engine agent of [`PermissionTier::Ask`].
 pub const ASK_AGENT: &str = "codepuppy-ask";
+/// Engine agent of [`PermissionTier::Auto`], when explicitly named (`build`).
+pub const AUTO_AGENT: &str = "build";
 /// Engine agent of [`PermissionTier::FullUnsandboxed`].
 pub const UNSANDBOXED_AGENT: &str = "codepuppy-unsandboxed";
 
@@ -48,10 +50,23 @@ impl PermissionTier {
         }
     }
 
+    /// The tier an agent's name itself stands for (`codepuppy-readonly`, `codepuppy-ask`,
+    /// `build`, `codepuppy-unsandboxed`). `None` for any other agent name (an extension's,
+    /// a command's, a subagent's, or empty), which carries no tier of its own.
+    pub fn named_by_agent(agent: &str) -> Option<Self> {
+        match agent {
+            READONLY_AGENT => Some(Self::ReadOnly),
+            ASK_AGENT => Some(Self::Ask),
+            AUTO_AGENT => Some(Self::Auto),
+            UNSANDBOXED_AGENT => Some(Self::FullUnsandboxed),
+            _ => None,
+        }
+    }
+
     /// The tier of a chat whose last user message named `agent`. An agent that is no tier's own
     /// (`build`, or one the user picked) runs as [`PermissionTier::Auto`].
     pub fn from_agent_name(agent: Option<&str>) -> Self {
-        Self::ALL.into_iter().find(|tier| agent.is_some() && tier.agent_name() == agent).unwrap_or_default()
+        agent.and_then(Self::named_by_agent).unwrap_or_default()
     }
 }
 

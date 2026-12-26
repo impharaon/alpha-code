@@ -468,12 +468,7 @@ impl SidecarAnswers {
 
     /// [`Self::answer`] carrying the wire frame id `request_id` so an in-flight cloud call can be
     /// cancelled by `(engine.generation, request_id)`.
-    pub fn answer_request(
-        &self,
-        engine: &AskingEngine,
-        request_id: u64,
-        asked: &SidecarInbound,
-    ) -> Option<HostReply> {
+    pub fn answer_request(&self, engine: &AskingEngine, request_id: u64, asked: &SidecarInbound) -> Option<HostReply> {
         if let SidecarInbound::CloudCallCancelled { request } = asked {
             self.cancel_cloud_call(engine.generation, *request);
             return None;
@@ -1054,7 +1049,12 @@ mod tests {
         };
         let unfence = |admitted: &AdmittedAnswer, generation: u64| {
             let mut sessions = EngineSessions::default();
-            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT), None);
+            sessions.prompted(
+                &chat,
+                Some(codepuppy_contracts::permissions::PermissionTier::FullUnsandboxed),
+                Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT),
+                None,
+            );
             let request: UnfenceRequest = serde_json::from_value(serde_json::json!({
                 "id": "u-1", "messageID": "msg_1", "callID": "call_1", "tool": "shell",
                 "session": { "generation": generation, "sessionID": "ses_1", "directory": "/work" },

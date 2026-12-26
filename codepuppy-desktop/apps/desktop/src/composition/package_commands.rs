@@ -17,13 +17,14 @@ use codepuppy_permissions::installs::{
     AllowedInstall, Changeable, ShownPlaces, ToolCall, declared_commands, folders_to_ask_about, is_one_closed,
     opened_for_run,
 };
-use codepuppy_permissions::rules::AccountPartition;
+use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, WorkspacePartition};
 use codepuppy_platform::package_managers::{
     Called, Destination, EnginePackageManagers, Landed, PackageStop, ShellCommand,
 };
 use codepuppy_storage::runtime_snapshot::read_published;
 use codepuppy_storage::{ExtensionRuntimeSnapshotStore, WriteLocationsStore};
 
+use super::engine::AllowedInstallGrant;
 use super::free_places::locations;
 use super::managed_engine::LiveFence;
 use crate::application::approval_desk::WriteFence;
@@ -37,6 +38,14 @@ pub(super) struct PackageCommands {
     /// Whose rules the engine goes by.
     account: AccountPartition,
     shown: Mutex<ShownPlaces>,
+}
+
+/// The engine's project partition for `cwd` (matching `partitions_of` in `capability-rules.json`).
+fn workspace_of(cwd: &Path) -> WorkspacePartition {
+    CanonicalDirectory::new(cwd.to_string_lossy().into_owned())
+        .ok()
+        .and_then(|dir| codepuppy_engine::project_of(&dir))
+        .map_or(WorkspacePartition::UserGlobal, |project_id| WorkspacePartition::Project { project_id })
 }
 
 impl PackageCommands {
@@ -60,19 +69,36 @@ impl PackageCommands {
         found
     }
 
-    /// The user allowed `installs` for good, as their card showed them.
-    pub fn allowed_for_good(&self, installs: &[Destination]) {
-        for to in installs {
+    /// The user allowed `grant` for good, as its card showed it, bound directly to the project and command
+    /// carried with the decision (never matched by words against another card).
+    pub fn allowed_for_good(&self, grant: &AllowedInstallGrant<'_>) {
+        let workspace = match grant.project {
+            Some(project_id) => WorkspacePartition::Project { project_id: project_id.clone() },
+            None => match grant.directory {
+                Some(directory) => workspace_of(Path::new(directory.as_str())),
+                None => return,
+            },
+        };
+        let partition = PolicyPartition { account: self.account.clone(), workspace };
+        for to in grant.installs {
+            let command = grant
+                .commands
+                .iter()
+                .find(|resource| to.packages.iter().all(|pkg| resource.contains(pkg.as_str())))
+                .cloned();
             if let Some((needs, also)) = self.places_of(to) {
-                let install = self.install(to, [needs, also].concat());
+                let mut install = self.install(&partition, to, [needs, also].concat());
+                if let Some(command) = command {
+                    install = install.with_command(command);
+                }
                 // One that is not kept has its folders asked about again.
                 self.locations.change(|known| known.allow_for_good(install)).ok();
             }
         }
     }
 
-    fn install(&self, to: &Destination, places: Vec<OpenPlace>) -> AllowedInstall {
-        AllowedInstall::new(&self.account, to.manager, &to.packages, places)
+    fn install(&self, partition: &PolicyPartition, to: &Destination, places: Vec<OpenPlace>) -> AllowedInstall {
+        AllowedInstall::new(partition, to.manager, &to.packages, places)
     }
 
     fn shown(&self) -> MutexGuard<'_, ShownPlaces> {
@@ -125,6 +151,8 @@ impl PackageCommands {
         let tried = self.shown().of_the_tries(&before);
         let for_good = asked.allowed_for_good.then(|| self.locations.read().ok()).flatten();
         let writes = writes.map(WriteFence::open);
+        let partition =
+            PolicyPartition { account: self.account.clone(), workspace: workspace_of(Path::new(&asked.cwd)) };
         let (mut agreed, mut closed) = (Vec::new(), Vec::new());
         for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
             let Some((needs, also)) = self.places_of(&to) else { continue };
@@ -133,7 +161,8 @@ impl PackageCommands {
             }
             let places = [needs, also].concat();
             let is_their_own = || asked.switched_on && self.managers.is_their_own(&to, profile);
-            if self.install(&to, places.clone()).needs_no_question(&tried, for_good.as_ref(), is_their_own) {
+            if self.install(&partition, &to, places.clone()).needs_no_question(&tried, for_good.as_ref(), is_their_own)
+            {
                 agreed.extend(places);
             } else {
                 // Where each really is, without what has to be made on the way there.
@@ -204,4 +233,134 @@ impl PackageCommands {
 fn declared(extensions: &ExtensionRuntimeSnapshotStore) -> Vec<Vec<String>> {
     let installed = read_published(extensions.path()).unwrap_or_default();
     declared_commands(installed.packages.iter().flat_map(|package| package.live("mcp")))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::path::PathBuf;
+
+    use codepuppy_contracts::entities::ProjectId;
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
+    use codepuppy_platform::package_managers::{PackageManagerSetup, PackageManagers, Work};
+
+    use super::*;
+    use crate::composition::PlatformWriteHardening;
+    use crate::composition::terminals::tests::sh;
+
+    #[test]
+    fn install_allowed_for_project_a_never_stores_for_project_b_with_same_words() {
+        let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let make = "cd \"$1\" && cd \"$(mktemp -d ./cp-pkg-scope.XXXXXX)\" && mkdir -p home data proj_a/.hg proj_b/.hg prefix_a prefix_b && printf 'eng_a' > proj_a/.hg/opencode && printf 'eng_b' > proj_b/.hg/opencode && pwd -P";
+        let base = PathBuf::from(sh(make, &beside).trim_end());
+        assert!(base.is_absolute() && base != beside);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                sh("rm -rf \"$1\"", &self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let [home, data, proj_a, proj_b, prefix_a, prefix_b] =
+            ["home", "data", "proj_a", "proj_b", "prefix_a", "prefix_b"].map(|n| base.join(n));
+        let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(data).unwrap(),
+        })
+        .unwrap();
+        let managers = PackageManagers::default()
+            .open(PackageManagerSetup {
+                helper: PathBuf::from("/usr/bin/true"),
+                port: 0,
+                installations: Vec::new(),
+                variables: Default::default(),
+                own_variables: Default::default(),
+                user_proxy: || None,
+                addons: Arc::new(|| None),
+            })
+            .unwrap();
+        let extensions = ExtensionRuntimeSnapshotStore::new(&layout, Arc::new(PlatformWriteHardening));
+        let ws_a = CanonicalDirectory::new(proj_a.to_string_lossy().into_owned()).unwrap();
+        let fence = Arc::new(LiveFence::for_test(layout.clone(), home, ws_a));
+        let packages = PackageCommands::new(managers, extensions, fence, (layout, AccountPartition::Anonymous));
+
+        let words = vec!["yarn".into(), "global".into(), "add".into(), "cp-yarn".into()];
+        let dest = |prefix: &Path| Destination {
+            work: Work::Installs,
+            manager: "yarn",
+            words: words.clone(),
+            packages: vec!["cp-yarn".into()],
+            folders: vec![prefix.to_path_buf()],
+            programs: vec![prefix.to_path_buf()],
+            writes: vec![OpenPlace::Folder(prefix.to_string_lossy().into_owned())],
+            also: Vec::new(),
+            is_theirs: true,
+            leaves: false,
+        };
+        let dest_a = dest(&prefix_a);
+        let dest_b = dest(&prefix_b);
+        let dir_a = CanonicalDirectory::new(proj_a.to_string_lossy().into_owned()).unwrap();
+        let dir_b = CanonicalDirectory::new(proj_b.to_string_lossy().into_owned()).unwrap();
+        let commands = [String::from("yarn global add cp-yarn")];
+
+        // Even when both Project A and Project B have open cards for the exact same command words,
+        // pressing "always allow" on Project A carries Project A's own directory/command (no search by words).
+        let grant_a = AllowedInstallGrant {
+            project: None,
+            directory: Some(&dir_a),
+            commands: &commands,
+            installs: std::slice::from_ref(&dest_a),
+        };
+        packages.allowed_for_good(&grant_a);
+        let _unused_b = (&dir_b, &dest_b);
+
+        let part_a = PolicyPartition {
+            account: AccountPartition::Anonymous,
+            workspace: WorkspacePartition::Project { project_id: ProjectId::new("eng_a").unwrap() },
+        };
+        let part_b = PolicyPartition {
+            account: AccountPartition::Anonymous,
+            workspace: WorkspacePartition::Project { project_id: ProjectId::new("eng_b").unwrap() },
+        };
+        let install_a = AllowedInstall::new(
+            &part_a,
+            "yarn",
+            &[String::from("cp-yarn")],
+            vec![OpenPlace::Folder(prefix_a.to_string_lossy().into_owned())],
+        );
+        let install_b_leak = AllowedInstall::new(
+            &part_b,
+            "yarn",
+            &[String::from("cp-yarn")],
+            vec![OpenPlace::Folder(prefix_a.to_string_lossy().into_owned())],
+        );
+        let kept = packages.locations.read().unwrap();
+        assert!(kept.is_allowed_for_good(&install_a), "project A's allowed install must be stored for project A");
+        assert!(
+            !kept.is_allowed_for_good(&install_b_leak),
+            "project A's allowed install must NOT be stored for project B"
+        );
+        // Revoking by Project A's command removes Project A's install (proves command was carried too).
+        let mut after_revoke = kept;
+        after_revoke.take_back_install(std::slice::from_ref(&part_a), "yarn global add cp-yarn");
+        assert!(!after_revoke.is_allowed_for_good(&install_a), "carried command must match on revoke");
+
+        // A grant carrying neither project nor directory stores nothing.
+        let orphan = AllowedInstallGrant {
+            project: None,
+            directory: None,
+            commands: &commands,
+            installs: std::slice::from_ref(&dest_b),
+        };
+        packages.allowed_for_good(&orphan);
+        assert!(
+            !packages.locations.read().unwrap().is_allowed_for_good(&AllowedInstall::new(
+                &part_b,
+                "yarn",
+                &[String::from("cp-yarn")],
+                vec![OpenPlace::Folder(prefix_b.to_string_lossy().into_owned())],
+            )),
+            "grant without project or directory must not be stored"
+        );
+    }
 }

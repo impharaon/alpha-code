@@ -1022,3 +1022,128 @@ fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
     assert_eq!(fs::read_to_string(mount_real.join("at-root.txt")).unwrap(), "orig-at-root");
     assert!(!record_file.exists(), "mountpoint root record removed once volume returns and folder opens");
 }
+
+/// End-to-end I-45 matrix through the real `WorkspaceFileStore`, `PlatformWorkspaceFs`, `PlatformFolderGit`
+/// and `WindowWork`: deleted-and-recreated, another-object-in-place, and Git revert/stage at files 256, 257
+/// (untouched across real `renamex_swap` ctime bump), and 259 (same-length overwrite with restored mtime).
+#[cfg(unix)]
+#[test]
+fn i45_matrix_deleted_recreated_object_swap_and_stamped_git_revert_through_real_store() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let scratch = TempRoot::new("ports-i45-matrix", BuildChannel::Dev);
+    let real = RealFolder::new(&scratch);
+    for path in ["reborn-diff.txt", "reborn-same.txt", "obj.txt"] {
+        real.put(path, b"one\n");
+    }
+    let mut replay = Replay { disk: real.disk(), folder: &real, work: WindowWork::default(), answers: Vec::new() };
+
+    // 1) Deleted and made again with different content: disk keeps recreated bytes, editor keeps user's draft.
+    replay.open("reborn-diff.txt", "mine");
+    real.remove("reborn-diff.txt");
+    real.put("reborn-diff.txt", b"reborn-diff\n");
+    replay.save("reborn-diff.txt", false);
+    let ans_diff = replay.answers.pop().unwrap();
+    assert!(ans_diff.contains("ChangedOutside"), "{ans_diff}");
+    assert!(ans_diff.contains("reborn-diff") && ans_diff.contains("mine"), "{ans_diff}");
+    assert_eq!(fs::read_to_string(real.root.join("reborn-diff.txt")).unwrap(), "reborn-diff\n");
+    assert_eq!(replay.work.drafts[&replay.key("reborn-diff.txt")].line(), "mine");
+
+    // 2) Deleted and made again with identical content (new inode, same bytes): never a conflict.
+    replay.open("reborn-same.txt", "mine");
+    real.remove("reborn-same.txt");
+    real.put("reborn-same.txt", b"one\n");
+    replay.save("reborn-same.txt", false);
+    assert_eq!(fs::read_to_string(real.root.join("reborn-same.txt")).unwrap(), "mine\n");
+
+    // 3) Another object (directory) replaces the file under the same name: refused, child intact, draft kept.
+    replay.open("obj.txt", "mine");
+    real.remove("obj.txt");
+    fs::create_dir_all(real.root.join("obj.txt")).unwrap();
+    fs::write(real.root.join("obj.txt/child.txt"), "kept-child\n").unwrap();
+    let real_root = real.root();
+    let mut direct_req = codepuppy_workspace::FileCommitRequest {
+        root: &real_root,
+        place: "obj.txt",
+        kind: codepuppy_workspace::CommitKind::Save,
+        expected: codepuppy_workspace::ExpectedTarget::present_digest(RevisionToken::of_bytes(b"one\n"), None),
+        source: codepuppy_workspace::CommitSource::Bytes { bytes: b"mine\n", expected_bytes: Some(b"one\n") },
+    };
+    let direct_store = WorkspaceFileStore::in_record_file(
+        real.root.with_extension("direct-commits.json"),
+        Arc::new(codepuppy_desktop::PlatformWriteHardening),
+        codepuppy_platform::pty::keep_permissions,
+    );
+    assert!(matches!(
+        direct_store.commit_file(&mut direct_req, &codepuppy_platform::PlatformWorkspaceFs),
+        codepuppy_workspace::CommitOutcome::Changed {
+            match_kind: codepuppy_workspace::TargetMatch::AnotherObject(codepuppy_workspace::ObjectKind::Directory),
+            ..
+        }
+    ));
+    replay.save("obj.txt", false);
+    let ans_obj = replay.answers.pop().unwrap();
+    assert!(ans_obj.contains("Some("), "directory swap must be refused, not saved: {ans_obj}");
+    assert_eq!(fs::read_to_string(real.root.join("obj.txt/child.txt")).unwrap(), "kept-child\n");
+    assert_eq!(replay.work.drafts[&replay.key("obj.txt")].line(), "mine");
+
+    // 4) Files 256, 257 (untouched across real renamex_swap), and 259 (same-length + restored mtime) through real store.
+    let git_scratch = TempRoot::new("ports-i45-git259", BuildChannel::Dev);
+    fs::create_dir_all(&git_scratch.path).unwrap();
+    let repo_dir = fs::canonicalize(&git_scratch.path).unwrap();
+    let names: Vec<String> = (0..259usize).map(|at| format!("f{at:03}.txt")).collect();
+    for name in &names {
+        fs::write(repo_dir.join(name), "staged\n").unwrap();
+    }
+    let run_git = |args: &[&str]| {
+        let out =
+            std::process::Command::new("/usr/bin/env").arg("git").args(args).current_dir(&repo_dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        out.stdout
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "-A"]);
+    run_git(&["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgSign=false", "commit", "-qm", "init"]);
+    for name in &names {
+        fs::write(repo_dir.join(name), "mine01\n").unwrap();
+    }
+    let data = TempRoot::new("ports-i45-data", BuildChannel::Dev);
+    let comp = data.compose();
+    let files: Arc<dyn FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn FileReplacePort> = Arc::new(WorkspaceFileStore::new(
+        &comp.layout,
+        Arc::new(codepuppy_desktop::PlatformWriteHardening),
+        codepuppy_platform::pty::keep_permissions,
+    ));
+    let git = codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files));
+    let root = CanonicalDirectory::new(repo_dir.to_str().unwrap()).unwrap();
+    let listed = git.changes(&root).unwrap();
+    assert_eq!(listed.len(), 259);
+    let (f256, f257, f259) = (&listed[255], &listed[256], &listed[258]);
+
+    // File 256 (last inside open budget): external write rejected, staged version stays in git index.
+    fs::write(repo_dir.join(&f256.path), "theirs-256\n").unwrap();
+    assert_eq!(git.revert(&root, &f256.path, f256.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(git.stage(&root, &f256.path, f256.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(fs::read_to_string(repo_dir.join(&f256.path)).unwrap(), "theirs-256\n");
+    assert_eq!(run_git(&["show", &format!(":{}", f256.path)]), b"staged\n");
+
+    // File 257 (first past open budget, stamped): untouched revert through REAL WorkspaceFileStore succeeds!
+    git.revert(&root, &f257.path, f257.seen.as_ref()).unwrap();
+    assert_eq!(fs::read_to_string(repo_dir.join(&f257.path)).unwrap(), "staged\n");
+
+    // File 259 (last, stamped): same-length in-place overwrite with mtime restored rejected via ctime!
+    let p259 = repo_dir.join(&f259.path);
+    let orig_mtime = fs::symlink_metadata(&p259).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let mut handle = fs::OpenOptions::new().write(true).open(&p259).unwrap();
+    handle.write_all(b"back59\n").unwrap();
+    handle.sync_all().unwrap();
+    handle.set_modified(orig_mtime).unwrap();
+    drop(handle);
+    assert_eq!(git.revert(&root, &f259.path, f259.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(git.stage(&root, &f259.path, f259.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(fs::read_to_string(&p259).unwrap(), "back59\n");
+    assert_eq!(run_git(&["show", &format!(":{}", f259.path)]), b"staged\n");
+}

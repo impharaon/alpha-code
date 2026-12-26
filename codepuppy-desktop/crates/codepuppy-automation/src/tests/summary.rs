@@ -75,6 +75,8 @@ fn run(of: &str, name: &str, minutes: i64, phase: RunPhase) -> RunRecord {
         summary: None,
         was_sign_in_unreadable: false,
         account: None,
+        from_other_clock: false,
+        by_hand: false,
     }
 }
 

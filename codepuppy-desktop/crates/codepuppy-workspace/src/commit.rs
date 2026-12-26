@@ -313,8 +313,18 @@ pub enum CommitSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnknownCommit {
     DurabilityUnconfirmed,
-    ExchangeUncertain,
-    RollbackUnconfirmed,
+    ExchangeUncertain { original_slot: CommitSlot },
+    RollbackUnconfirmed { original_slot: CommitSlot },
+}
+
+impl UnknownCommit {
+    /// Which slot holds the displaced original (or `Target` when the target was already placed/restored).
+    pub const fn original_slot(self) -> CommitSlot {
+        match self {
+            Self::DurabilityUnconfirmed => CommitSlot::Target,
+            Self::ExchangeUncertain { original_slot } | Self::RollbackUnconfirmed { original_slot } => original_slot,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,7 +452,7 @@ fn inspect_is_own(
 enum RollbackResult {
     Restored,
     Superseded,
-    Uncertain,
+    Uncertain(CommitSlot),
 }
 
 /// Shared guarded atomic-swap rollback for both [`commit_target`] and [`recover_commit`].
@@ -455,7 +465,7 @@ fn rollback_swap(
 ) -> RollbackResult {
     for _ in 0..MAX_ROLLBACK_SWAPS {
         let Ok((_, still_ours)) = inspect_is_own(ops, CommitSlot::Target, target_digest.as_ref(), target_id) else {
-            return RollbackResult::Uncertain;
+            return RollbackResult::Uncertain(CommitSlot::Staged);
         };
         if !still_ours {
             return RollbackResult::Superseded;
@@ -463,10 +473,10 @@ fn rollback_swap(
         match ops.exchange() {
             ExchangeResult::Swapped => {}
             ExchangeResult::TargetMissing => return RollbackResult::Superseded,
-            _ => return RollbackResult::Uncertain,
+            _ => return RollbackResult::Uncertain(CommitSlot::Staged),
         }
         let Ok((out, came_back)) = inspect_is_own(ops, CommitSlot::Staged, target_digest.as_ref(), target_id) else {
-            return RollbackResult::Uncertain;
+            return RollbackResult::Uncertain(CommitSlot::Target);
         };
         if came_back {
             return RollbackResult::Restored;
@@ -477,7 +487,7 @@ fn rollback_swap(
         staged_digest = out.digest().cloned();
         staged_id = out.identity();
     }
-    RollbackResult::Uncertain
+    RollbackResult::Uncertain(CommitSlot::Staged)
 }
 
 enum PlaceholderOutcome {
@@ -574,7 +584,7 @@ pub fn commit_target(
     match ops.exchange() {
         ExchangeResult::Swapped => {
             let Ok((displaced, m)) = inspect_for_match(ops, CommitSlot::Staged, expected) else {
-                return CommitOutcome::Unknown(UnknownCommit::ExchangeUncertain);
+                return CommitOutcome::Unknown(UnknownCommit::ExchangeUncertain { original_slot: CommitSlot::Staged });
             };
             if !m.is_conflict() {
                 ops.remove(CommitSlot::Staged);
@@ -596,7 +606,9 @@ pub fn commit_target(
                     ops.remove(CommitSlot::Staged);
                     CommitOutcome::Changed { match_kind: m, unproven }
                 }
-                RollbackResult::Uncertain => CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed),
+                RollbackResult::Uncertain(original_slot) => {
+                    CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot })
+                }
             }
         }
         ExchangeResult::TargetMissing => {
@@ -607,7 +619,9 @@ pub fn commit_target(
             ops.remove(CommitSlot::Staged);
             CommitOutcome::Failed(err)
         }
-        ExchangeResult::Unknown => CommitOutcome::Unknown(UnknownCommit::ExchangeUncertain),
+        ExchangeResult::Unknown => {
+            CommitOutcome::Unknown(UnknownCommit::ExchangeUncertain { original_slot: CommitSlot::Staged })
+        }
         ExchangeResult::Unsupported => {
             unproven.push(UnprovenWindow::NonExchangePlaceholderGap);
             commit_without_exchange(ops, expected, staged_id, unproven)
@@ -651,7 +665,9 @@ fn commit_without_exchange(
                     unproven: unproven.clone(),
                 }
             }
-            PlaceholderOutcome::Failed { .. } => CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed),
+            PlaceholderOutcome::Failed { .. } => {
+                CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot: CommitSlot::Aside })
+            }
         }
     };
 
@@ -789,7 +805,7 @@ pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<Reco
                     ops.remove(CommitSlot::Staged);
                     RecoveryVerdict::ConflictRecovered
                 }
-                RollbackResult::Uncertain => RecoveryVerdict::LeftUncertain,
+                RollbackResult::Uncertain(_) => RecoveryVerdict::LeftUncertain,
             },
         );
     }
@@ -823,6 +839,7 @@ mod tests {
         staged: RefCell<TargetState>,
         aside: RefCell<TargetState>,
         unsupported_exchange: bool,
+        fail_placeholder: bool,
         on_exchange: RefCell<Vec<ExchangeHook>>,
         next_id: RefCell<u64>,
         removed_log: RefCell<Vec<CommitSlot>>,
@@ -835,6 +852,7 @@ mod tests {
                 staged: RefCell::new(staged),
                 aside: RefCell::new(aside),
                 unsupported_exchange: false,
+                fail_placeholder: false,
                 on_exchange: RefCell::new(Vec::new()),
                 next_id: RefCell::new(90),
                 removed_log: RefCell::new(Vec::new()),
@@ -891,6 +909,9 @@ mod tests {
             HardLinkResult::Linked
         }
         fn create_empty_placeholder(&self) -> PlaceholderResult {
+            if self.fail_placeholder {
+                return PlaceholderResult::Failed(FileFailure::NoPermission);
+            }
             if !matches!(*self.target.borrow(), TargetState::Absent) {
                 return PlaceholderResult::AlreadyExists;
             }
@@ -1018,6 +1039,18 @@ mod tests {
         );
         assert_eq!(*ops.target.borrow(), reg(2, "theirs"));
         assert_eq!(*ops.removed_log.borrow(), vec![CommitSlot::Staged]);
+
+        // When non-exchange placement and restore both fail after deleting Staged, Unknown names CommitSlot::Aside.
+        let mut ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        ops.unsupported_exchange = true;
+        ops.fail_placeholder = true;
+        let out = commit_target(&ops, &ExpectedTarget::present_digest(rev("one"), id(1)), &rev("mine"), id(10));
+        assert_eq!(
+            out,
+            CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed { original_slot: CommitSlot::Aside })
+        );
+        assert_eq!(*ops.staged.borrow(), TargetState::Absent);
+        assert_eq!(*ops.aside.borrow(), reg(1, "one"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The ledger against a real SQLite WAL database on disk, including interrupted changes across reopen.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use codepuppy_account::{
@@ -1594,4 +1594,54 @@ fn a_child_killed_during_atomic_install_with_secrets_leaves_either_both_or_neith
             vec![(String::from("token"), String::from("FAKE-v1-secret"))],
         )
     );
+}
+
+#[test]
+fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_error() {
+    let (_root, layout, _hardening, db) = open("db-commit-files");
+    let pkg = install("pkg.alpha", LedgerScope::Global, 10);
+    let tree_root = layout.path(LayoutKey::Packages).join(digest(110).to_hex());
+    let files = BTreeMap::from([
+        (String::from("manifest.json"), pkg.manifest_json.as_bytes().to_vec()),
+        (String::from("bin/tool"), b"#!/bin/sh\n".to_vec()),
+    ]);
+    let tree = PackageTree { root: tree_root.clone(), files: &files, programs: BTreeSet::from(["bin/tool"]) };
+    let mut marked = Vec::new();
+    let cfg = config(&[("mode", r#""fast""#)], &[("token", "FAKE-files-secret")]);
+    let committed = db
+        .commit_package_files(
+            &pkg,
+            &[tree],
+            Some(&cfg),
+            |path| {
+                marked.push(path.to_path_buf());
+                Ok(())
+            },
+            AT,
+        )
+        .unwrap();
+    assert_eq!(marked, vec![tree_root.join("bin/tool")]);
+    assert!(tree_root.join("manifest.json").is_file());
+    db.finish(committed, AT).unwrap();
+    let rows = db.installed_packages().unwrap();
+    assert_eq!(content_of(&rows[0]), ContentDigest::new(digest(110)));
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-files-secret"))]);
+
+    // A failing executable hook aborts the prepared tx and leaves prior rows & secrets intact.
+    let pkg_v2 = install("pkg.alpha", LedgerScope::Global, 20);
+    let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
+    let tree_v2 = PackageTree { root: v2_root, files: &files, programs: BTreeSet::from(["bin/tool"]) };
+    let cfg_v2 = config(&[], &[("token", "FAKE-v2-fail")]);
+    let err = db
+        .commit_package_files(
+            &pkg_v2,
+            &[tree_v2],
+            Some(&cfg_v2),
+            |_| Err(io::Error::from(ErrorKind::PermissionDenied)),
+            AT,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PackageCommitError::FilesUnwritten(_)));
+    assert_eq!(db.installed_packages().unwrap()[0].generation, 1);
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-files-secret"))]);
 }

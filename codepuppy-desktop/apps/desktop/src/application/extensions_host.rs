@@ -119,13 +119,13 @@ use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{
     ChannelStateRecord, ChannelTarget, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState, GrantRecord,
     HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerPackage,
-    LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey, ProjectTrustRecord, SecretOpenPlan,
-    SkillConsentKey, TrustDecision,
+    LedgerScope, Materialization, PackageCommitError, PackageConfig, PackageInstall, PackageKey, PackageTree,
+    ProjectTrustRecord, SecretOpenPlan, SkillConsentKey, TrustDecision, content_of, write_tree,
 };
 use codepuppy_storage::{
     CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding,
-    LedgerCommit, PackagesDb, PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, RuntimeSnapshotInputs, TxOp,
-    classify, read_raw, relative_path, resolve_data_layout, resolve_engine_storage_paths, write_durable,
+    LedgerCommit, PackagesDb, PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, RuntimeSnapshotInputs,
+    read_raw, relative_path, resolve_data_layout, resolve_engine_storage_paths, write_durable,
 };
 use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionValue};
 use serde_json::{Map, Value, json};
@@ -740,14 +740,6 @@ impl CatalogFetch {
 
 type Files = BTreeMap<String, Vec<u8>>;
 
-/// Files of a package, with the folder they are unpacked into.
-struct Tree<'a> {
-    root: PathBuf,
-    files: &'a Files,
-    /// Those of them that can be run.
-    programs: BTreeSet<&'a str>,
-}
-
 /// A package a verified catalog offers, with the publication that vouches for it.
 #[derive(Clone)]
 struct Offer {
@@ -867,21 +859,25 @@ impl PackageFetch {
         };
         let package = PackageFiles { definition, files, code, set, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
-        package.trees(&packages, &runtime).iter().try_for_each(write_tree).ok();
+        package
+            .trees(&packages, &runtime)
+            .iter()
+            .try_for_each(|tree| write_tree(tree, &PlatformWriteHardening, make_executable))
+            .ok();
         Ok(package)
     }
 }
 
 impl PackageFiles {
     /// The trees of the package, each with the folder it is unpacked into.
-    fn trees(&self, packages: &Path, runtime: &Path) -> Vec<Tree<'_>> {
+    fn trees(&self, packages: &Path, runtime: &Path) -> Vec<PackageTree<'_>> {
         let can_run = |node: &ArchiveNode| matches!(node, ArchiveNode::File { mode, .. } if mode & 0o111 != 0);
-        let own = Tree {
+        let own = PackageTree {
             root: packages.join(self.definition.content.digest().to_hex()),
             files: &self.files,
             programs: self.definition.tree.iter().filter(|e| can_run(&e.node)).map(|e| e.path.as_str()).collect(),
         };
-        let code = self.code.iter().map(|(code, _)| Tree {
+        let code = self.code.iter().map(|(code, _)| PackageTree {
             root: runtime.join(code.digest.digest().to_hex()),
             files: &code.files,
             // The engine loads it; nothing of it is run.
@@ -1344,50 +1340,6 @@ const fn transport_of(endpoint: &ConnectorEndpoint) -> ConnectorTransport {
         ConnectorEndpoint::LocalApp { .. } => ConnectorTransport::LocalAppBundle,
         ConnectorEndpoint::Container { .. } => ConnectorTransport::DockerContainer,
     }
-}
-
-/// Writes the files of a tree, whose folder is named by the digest of what it holds: one that is already there with
-/// the same content is left alone. Admission proved every path relative and contained.
-fn write_tree(Tree { root, files, programs }: &Tree<'_>) -> Result<(), CustomizationError> {
-    for (path, content) in *files {
-        let target = root.join(path);
-        if !matches!(read_raw(&target), Ok(RawReadOutcome::Bytes(held)) if held == *content) {
-            write_durable(&target, content, Confidentiality::Ordinary, &PlatformWriteHardening)
-                .map_err(CustomizationError::FilesUnwritten)?;
-        }
-        if programs.contains(path.as_str()) {
-            make_executable(&target).map_err(|error| unwritten(classify(&error)))?;
-        }
-    }
-    Ok(())
-}
-
-const fn unwritten(failure: StorageFailure) -> CustomizationError {
-    CustomizationError::FilesUnwritten(MutationFailure::definite(failure))
-}
-
-/// Puts the text of every live skill where `snapshot` tells the engine to find it, before the engine
-/// is told. The files beside it stay in the package, where the extension has the model read them. A package
-/// whose files are not there contributes nothing to read and is left as it is.
-fn project_skills(snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), CustomizationError> {
-    let text = |entry: &RuntimeEntry, field: &str| entry.entry.get(field).and_then(Value::as_str).map(str::to_owned);
-    let sources = snapshot.packages.iter().flat_map(|package| {
-        let live = package.entries.iter().filter(|entry| entry.live());
-        let skills = live.filter(|entry| text(entry, "kind").as_deref() == Some("skill"));
-        skills.map(|entry| text(entry, "sourcePath").map(|path| Path::new(&package.package_root).join(path)))
-    });
-    // The snapshot lists one directory for each live skill, in this same order.
-    for (source, projected) in sources.zip(&snapshot.enabled_skill_dirs) {
-        let Some(source) = source else { continue };
-        let Ok(RawReadOutcome::Bytes(content)) = read_raw(&source) else { continue };
-        let files = BTreeMap::from([(String::from("SKILL.md"), content)]);
-        write_tree(&Tree { root: PathBuf::from(&projected.dir), files: &files, programs: BTreeSet::new() })?;
-    }
-    Ok(())
-}
-
-fn content_of(package: &LedgerPackage) -> ContentDigest {
-    package.content.unwrap_or_else(|| ContentDigest::new(package.manifest_digest))
 }
 
 fn is_package_on(package: &LedgerPackage) -> bool {
@@ -1996,7 +1948,7 @@ impl ExtensionsHost {
     fn publish(&self, proof: &LedgerCommit) -> Result<(), CustomizationError> {
         let snapshot = self.committed.snapshot.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let Ledger::Open(db) = &self.ledger else { return Err(CustomizationError::SnapshotUnpublished) };
-        project_skills(snapshot)?;
+        db.project_skills(snapshot).map_err(CustomizationError::FilesUnwritten)?;
         self.snapshot.publish_typed(proof, snapshot).map_err(|_| CustomizationError::SnapshotUnpublished)?;
         // What cannot be removed now is with the next change.
         db.sweep_skills(snapshot);
@@ -2037,7 +1989,7 @@ impl ExtensionsHost {
     fn install_with(
         &mut self,
         install: &PackageInstall,
-        trees: &[Tree<'_>],
+        trees: &[PackageTree<'_>],
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
@@ -2052,17 +2004,12 @@ impl ExtensionsHost {
                 }
             }
         }
-        let db = self.db(at)?;
-        let prepared = db.begin(TxOp::Install, at)?;
-        let written = trees.iter().try_for_each(write_tree);
-        let committed = match written.and_then(|()| Ok(db.install_package_tx(&prepared, &record, at)?)) {
-            Ok(committed) => committed,
-            Err(error) => {
-                // The prepared entry is rolled back; nothing it would have written is visible.
-                db.abort(&prepared, at).ok();
-                return Err(error);
-            }
-        };
+        let committed = self.db(at)?.commit_package_files(&record, trees, None, make_executable, at).map_err(
+            |error| match error {
+                PackageCommitError::FilesUnwritten(failure) => CustomizationError::FilesUnwritten(failure),
+                PackageCommitError::Ledger(error) => CustomizationError::Ledger(error),
+            },
+        )?;
         // The new rows carry no trip: the replaced version's quarantine no longer applies.
         self.supervisor.package_upgraded(&record.package_id);
         self.forget_connectors(|key, _| key.id == record.package_id);

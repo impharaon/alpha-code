@@ -8,6 +8,7 @@
 //! ever sees a half-installed package. A committed entry stays `committed` until the projections it owes
 //! (the runtime snapshot) are published and [`PackagesDb::finish`] marks it `done`.
 
+mod files;
 mod records;
 mod schema;
 mod skills;
@@ -38,11 +39,12 @@ use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
+pub use files::{PackageCommitError, PackageTree, project_skills, write_tree};
 pub use records::{
     ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
     GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponent,
     LedgerComponentKind, LedgerPackage, LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey,
-    ProjectTrustRecord, QuarantinedPackage, SkillConsentKey, TrustDecision,
+    ProjectTrustRecord, QuarantinedPackage, SkillConsentKey, TrustDecision, content_of,
 };
 pub use schema::PACKAGES_TABLES;
 pub use snapshot::{EntryKey, RuntimeSnapshotInputs};

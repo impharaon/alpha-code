@@ -124,34 +124,33 @@ fn row_node(props: &ViewProps, index: usize, row: &ForeignRowView) -> Node {
         Badge::new(format!("{key}:scope"), row.scope).look(BadgeLook::Source).into(),
         Badge::new(format!("{key}:kind"), row.kind).look(BadgeLook::Source).into(),
     ];
+    match &row.status {
+        ForeignRowStatus::New => {}
+        ForeignRowStatus::Changed => {
+            badges.push(
+                StatusMark::new(format!("{key}:status"), Status::Warning)
+                    .label(Message::CustomizationForeignStatusChanged)
+                    .into(),
+            );
+        }
+        ForeignRowStatus::Imported => {
+            badges.push(
+                StatusMark::new(format!("{key}:status"), Status::Success)
+                    .label(Message::CustomizationForeignStatusImported)
+                    .into(),
+            );
+        }
+        ForeignRowStatus::Unimportable(_) => {
+            badges.push(
+                StatusMark::new(format!("{key}:status"), Status::Error)
+                    .label(Message::CustomizationForeignStatusCannot)
+                    .into(),
+            );
+        }
+    }
     if let Some(live) = row.live_status {
         let (word, status) = live.word();
         badges.push(StatusMark::new(format!("{key}:live"), status).label(word).into());
-    } else {
-        match &row.status {
-            ForeignRowStatus::New => {}
-            ForeignRowStatus::Changed => {
-                badges.push(
-                    StatusMark::new(format!("{key}:status"), Status::Warning)
-                        .label(Message::CustomizationForeignStatusChanged)
-                        .into(),
-                );
-            }
-            ForeignRowStatus::Imported => {
-                badges.push(
-                    StatusMark::new(format!("{key}:status"), Status::Success)
-                        .label(Message::CustomizationForeignStatusImported)
-                        .into(),
-                );
-            }
-            ForeignRowStatus::Unimportable(_) => {
-                badges.push(
-                    StatusMark::new(format!("{key}:status"), Status::Error)
-                        .label(Message::CustomizationForeignStatusCannot)
-                        .into(),
-                );
-            }
-        }
     }
     let source = say.filled(Message::CustomizationForeignSource, &row.source_file);
     let mut below: Vec<Node> = Vec::new();
@@ -193,7 +192,9 @@ pub(crate) fn dialog(props: &ViewProps) -> Node {
     let say = props.catalog_of();
     let foreign = &props.foreign;
     let is_importing = foreign.phase == ForeignPhase::Importing;
+    let is_ready = foreign.phase == ForeignPhase::Ready;
     let has_rows = !foreign.rows.is_empty();
+    let show_rows = matches!(foreign.phase, ForeignPhase::Ready | ForeignPhase::Importing) && has_rows;
     let selected = foreign.selected_count();
     let has_path = !props.import_path.trim().is_empty();
     let field = TextField::new(IMPORT_INPUT_KEY, Message::CustomizationImportPath, &props.import_path).submit(IMPORT);
@@ -243,21 +244,21 @@ pub(crate) fn dialog(props: &ViewProps) -> Node {
     let mut dialog =
         Dialog::new("customization/import", Message::CustomizationImport).close(CLOSE_DIALOG).children(body);
 
-    if has_rows {
+    if show_rows {
         let action_label = say.filled(Message::CustomizationForeignAction, &selected.to_string());
         let start = Button::primary(FOREIGN_IMPORT_KEY, action_label)
-            .enabled(selected > 0 && !is_importing)
+            .enabled(is_ready && selected > 0)
             .busy(is_importing)
             .press(FOREIGN_IMPORT);
         let rescan = Button::ghost(FOREIGN_RESCAN_KEY, Message::CustomizationForeignRescan)
             .sm()
-            .enabled(!is_importing)
+            .enabled(is_ready)
             .press(FOREIGN_RESCAN);
         dialog = dialog.size(DialogSize::Large).footer_start(nodes![rescan]).footer(nodes![cancel, start]);
     } else {
         let start =
             Button::primary(IMPORT_KEY, Message::CustomizationImport).enabled(has_path && !is_importing).press(IMPORT);
-        if foreign.phase == ForeignPhase::Ready {
+        if is_ready {
             let rescan =
                 Button::ghost(FOREIGN_RESCAN_KEY, Message::CustomizationForeignRescan).sm().press(FOREIGN_RESCAN);
             dialog = dialog.footer_start(nodes![rescan]);
@@ -272,21 +273,19 @@ pub(crate) fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<Featu
     if props.dialog != Some(PageDialog::Import) {
         return None;
     }
-    let is_importing = props.foreign.phase == ForeignPhase::Importing;
+    let is_ready = props.foreign.phase == ForeignPhase::Ready;
     match intent {
         UiIntent::Choose { listbox: FOREIGN_TOGGLE, index } => {
-            if is_importing {
+            if !is_ready {
                 return None;
             }
             let row = props.foreign.rows.get(index)?;
             row.status.is_selectable().then_some(FeatureAction::ToggleForeign(index))
         }
         UiIntent::Command(FOREIGN_IMPORT) => {
-            (!is_importing && props.foreign.selected_count() > 0).then_some(FeatureAction::ImportForeign)
+            (is_ready && props.foreign.selected_count() > 0).then_some(FeatureAction::ImportForeign)
         }
-        UiIntent::Command(FOREIGN_RESCAN) => {
-            (!is_importing && props.foreign.phase != ForeignPhase::Loading).then_some(FeatureAction::RefreshForeign)
-        }
+        UiIntent::Command(FOREIGN_RESCAN) => is_ready.then_some(FeatureAction::RefreshForeign),
         _ => None,
     }
 }

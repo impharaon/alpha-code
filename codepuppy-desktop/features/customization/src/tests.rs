@@ -1127,20 +1127,35 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
         }
     }
 
-    let props = ViewProps {
-        dialog: Some(PageDialog::Import),
-        foreign: ForeignImportView { phase: ForeignPhase::Ready, rows: sample_rows() },
-        ..full()
-    };
-    let mut rt = runtime(props.clone());
-    assert_eq!(press(&mut rt, &foreign_check_key(0)), Some(FeatureAction::ToggleForeign(0)));
-    assert_eq!(press(&mut rt, &foreign_check_key(1)), Some(FeatureAction::ToggleForeign(1)));
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 2 }), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 3 }), None);
-    assert_eq!(press(&mut rt, FOREIGN_IMPORT_KEY), Some(FeatureAction::ImportForeign));
-    assert_eq!(press(&mut rt, FOREIGN_RESCAN_KEY), Some(FeatureAction::RefreshForeign));
-    assert_eq!(says(&rt, &format!("{}:rename", foreign_row_key(0))).1, "保留原有项，新项以「github-claude」导入");
-    assert_eq!(says(&rt, &format!("{}:live", foreign_row_key(2))).1, "已就绪");
+    for locale in Locale::ALL {
+        let say = I18nCatalog::new(locale);
+        let props = ViewProps {
+            locale,
+            dialog: Some(PageDialog::Import),
+            foreign: ForeignImportView { phase: ForeignPhase::Ready, rows: sample_rows() },
+            ..full()
+        };
+        let mut rt = runtime(props.clone());
+        assert_eq!(press(&mut rt, &foreign_check_key(0)), Some(FeatureAction::ToggleForeign(0)));
+        assert_eq!(press(&mut rt, &foreign_check_key(1)), Some(FeatureAction::ToggleForeign(1)));
+        assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 2 }), None);
+        assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 3 }), None);
+        assert_eq!(press(&mut rt, FOREIGN_IMPORT_KEY), Some(FeatureAction::ImportForeign));
+        assert_eq!(press(&mut rt, FOREIGN_RESCAN_KEY), Some(FeatureAction::RefreshForeign));
+        assert_eq!(
+            says(&rt, &format!("{}:rename", foreign_row_key(0))).1,
+            say.filled(Message::CustomizationForeignWillInstallAs, "github-claude")
+        );
+        assert_eq!(says(&rt, &format!("{}:live", foreign_row_key(2))).1, say.text(Message::CustomizationWordReady));
+        assert_eq!(
+            says(&rt, &format!("{}:status", foreign_row_key(1))).1,
+            say.text(Message::CustomizationForeignStatusChanged)
+        );
+        assert_eq!(
+            says(&rt, &format!("{}:live", foreign_row_key(1))).1,
+            say.text(Message::CustomizationStatusEnabled)
+        );
+    }
 
     // While importing, double press and toggle are refused.
     let importing = ViewProps {
@@ -1151,4 +1166,47 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
     assert_eq!(intent_action(&importing, UiIntent::Command("customization.foreign.import")), None);
     assert_eq!(intent_action(&importing, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 0 }), None);
     assert!(a11y(&runtime(importing), FOREIGN_IMPORT_KEY).is_disabled());
+}
+
+#[test]
+fn changed_row_shows_both_source_status_and_live_status_and_loading_blocks_actions() {
+    let changed_live_row = ForeignRowView {
+        name: String::from("github"),
+        install_name: String::from("github"),
+        tool: Message::CustomizationForeignClaude,
+        scope: Message::CustomizationForeignScopeUser,
+        kind: Message::CustomizationForeignKindMcp,
+        source_file: String::from("/home/u/.claude.json"),
+        status: ForeignRowStatus::Changed,
+        selected: true,
+        disabled_in_source: false,
+        notes: Vec::new(),
+        failure: None,
+        live_status: Some(RuntimeStatus::Ready),
+    };
+
+    for locale in Locale::ALL {
+        let say = I18nCatalog::new(locale);
+        let props = ViewProps {
+            locale,
+            dialog: Some(PageDialog::Import),
+            foreign: ForeignImportView { phase: ForeignPhase::Ready, rows: vec![changed_live_row.clone()] },
+            ..full()
+        };
+        let rt = runtime(props);
+        let row_key = foreign_row_key(0);
+        assert_eq!(says(&rt, &format!("{row_key}:status")).1, say.text(Message::CustomizationForeignStatusChanged));
+        assert_eq!(says(&rt, &format!("{row_key}:live")).1, say.text(Message::CustomizationWordReady));
+    }
+
+    // While rescanning (`Loading`) with stale rows present, rows are not shown and import/toggle are blocked.
+    let loading = ViewProps {
+        dialog: Some(PageDialog::Import),
+        foreign: ForeignImportView { phase: ForeignPhase::Loading, rows: vec![changed_live_row] },
+        ..full()
+    };
+    let rt = runtime(loading.clone());
+    assert!(absent(&rt, FOREIGN_IMPORT_KEY), "import button must not appear while Loading");
+    assert_eq!(intent_action(&loading, UiIntent::Command("customization.foreign.import")), None);
+    assert_eq!(intent_action(&loading, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 0 }), None);
 }

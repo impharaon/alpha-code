@@ -6,31 +6,14 @@
 
 use super::*;
 
-/// What a connector waits for before it may run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnectorWait {
-    Key,
-    SignIn,
-}
-
 /// A connector of an installed package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldConnector {
     /// Its id in the definition of the package.
     pub entry_id: String,
     pub transport: ConnectorTransport,
-    pub waits: Option<ConnectorWait>,
-    /// How it is by its last test; `None` while nobody tested it as it is now.
-    pub health: Option<ConnectorHealth>,
-    /// What it failed at then, where that is known.
-    pub failure: Option<ConnectorFailure>,
-}
-
-/// What the last test of a connector found.
-pub(super) struct Tested {
-    verdict: Verdict,
-    /// The instance that was asked.
-    instance: ResourceKey,
+    /// It is on and allowed as its package is, and waits and works by itself.
+    pub standing: Standing,
 }
 
 /// A connector's sign-in, ready to be asked of the user.
@@ -73,7 +56,7 @@ pub struct ConnectionTest {
 /// What it ended in, by the entry of each connector.
 pub struct TestOutcome {
     key: PackageKey,
-    found: Vec<(String, Tested)>,
+    found: Vec<(String, Verdict, Seen)>,
 }
 
 impl ConnectionTest {
@@ -81,9 +64,12 @@ impl ConnectionTest {
     pub fn run(self) -> TestOutcome {
         let Self { runtime, window, key, connectors } = self;
         let found = connectors.into_iter().map(|connector| {
-            let verdict = runtime.as_ref().map_or(Verdict::Unknown, |runtime| runtime.test(&connector, window));
-            let LaunchedConnector { key: instance, launch } = connector;
-            (launch.connector.entry_id, Tested { verdict, instance })
+            let (verdict, by) =
+                runtime.as_ref().map_or((Verdict::Unknown, None), |runtime| runtime.test(&connector, window));
+            let ConnectorLaunch { package, connector, .. } = *connector.launch;
+            let revision = entry_of(&package, &connector).map(|entry| setup_of(&package, entry));
+            let revision = revision.unwrap_or(package.manifest_digest);
+            (connector.entry_id, verdict, Seen { by, revision, works: verdict.into() })
         });
         TestOutcome { key, found: found.collect() }
     }
@@ -112,42 +98,17 @@ impl ExtensionsHost {
         connectors.collect()
     }
 
-    /// How the connector `entry` of the package `key` is by its last test. One that answered through an instance
-    /// which was reclaimed since is dormant, not failed and not unauthorized (ADR-059#runtime).
-    fn health_of(&self, key: &PackageKey, entry: &str) -> Option<ConnectorHealth> {
-        let tested = self.tested.get(&(key.clone(), entry.to_owned()))?;
-        let health = tested.verdict.health()?;
-        let runs = || self.runtime.as_ref().is_some_and(|runtime| runtime.runs(&tested.instance));
-        Some(if health == ConnectorHealth::Connected && !runs() { ConnectorHealth::Dormant } else { health })
-    }
-
-    /// How the package is by the last tests of its connectors that are on.
-    pub(super) fn connector_health(&self, key: &PackageKey) -> Option<ConnectorHealth> {
-        let on = self.runtime_package(key).map(connectors_of).unwrap_or_default();
-        health_of_package(on.iter().filter_map(|connector| self.health_of(key, &connector.entry_id)))
-    }
-
     /// The connectors of the package `key` in its order, those that are switched off among them.
-    pub(super) fn held_connectors(&self, key: &PackageKey) -> Vec<HeldConnector> {
+    pub(super) fn held_connectors(&self, key: &PackageKey, of: Standing) -> Vec<HeldConnector> {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
+        let read = self.loads.read(key, self.present());
         let unmet = self.unmet(key);
         let entries: Vec<Value> = package.entries.iter().map(|entry| entry.entry.clone()).collect();
         let held = connector_definitions(&entries, &package.secrets).into_iter().map(|connector| {
             let needs = unmet.iter().find(|(own, _)| own.entry_id == connector.entry_id).map(|(_, needs)| needs);
-            let tested = self.tested.get(&(key.clone(), connector.entry_id.clone()));
-            HeldConnector {
-                transport: transport_of(&connector.endpoint),
-                waits: needs.map(|needs| match needs.login {
-                    Some(_) if needs.secrets.is_empty() => ConnectorWait::SignIn,
-                    _ => ConnectorWait::Key,
-                }),
-                health: self.health_of(key, &connector.entry_id),
-                failure: tested.and_then(|tested| match tested.verdict {
-                    Verdict::Failed(failure) => failure,
-                    Verdict::Healthy | Verdict::NeedsAuth | Verdict::Unknown => None,
-                }),
-                entry_id: connector.entry_id,
-            }
+            let works = entry_of(package, &connector).map(|entry| self.works(key, package, entry));
+            let standing = Standing { waits: needs.map(wait_of), works: Works::of_package(read, works), ..of };
+            HeldConnector { transport: transport_of(&connector.endpoint), standing, entry_id: connector.entry_id }
         });
         held.collect()
     }
@@ -155,7 +116,7 @@ impl ExtensionsHost {
     /// Drops what was found of the connectors `is_meant` picks by package and entry, and ends their instances: what
     /// they were started from is replaced or switched off. Their authorization stays.
     pub(super) fn forget_connectors(&mut self, is_meant: impl Fn(&PackageKey, &str) -> bool) {
-        self.tested.retain(|(key, entry), _| !is_meant(key, entry));
+        self.seen.retain(|(key, entry), _| !is_meant(key, entry));
         if let Some(runtime) = &self.runtime {
             runtime
                 .retire(|launch| key_of(&launch.package).is_some_and(|key| is_meant(&key, &launch.connector.entry_id)));
@@ -185,11 +146,15 @@ impl ExtensionsHost {
         let mut unmet = self.unmet(key);
         unmet.retain(|(connector, _)| is_meant(connector));
         let declared = unmet.iter().find_map(|(connector, needs)| Some((connector.clone(), needs.login.clone()?)));
-        // Its service refused what is held, or asks for a sign-in nobody announced.
+        // Its service refused what is held, or asks for a sign-in nobody announced. That stays so with another engine.
         let asked_for = || {
-            let mut wants = connectors_of(package).into_iter().filter(|connector| {
-                is_meant(connector) && self.health_of(key, &connector.entry_id) == Some(ConnectorHealth::NeedsAuth)
-            });
+            let is_asked = |entry: &String| {
+                let seen = self.seen.get(&(key.clone(), entry.clone()));
+                seen.is_some_and(|seen| seen.works == Works::NeedsSignIn)
+            };
+            let mut wants = connectors_of(package)
+                .into_iter()
+                .filter(|connector| is_meant(connector) && is_asked(&connector.entry_id));
             wants.find_map(|connector| {
                 let ConnectorEndpoint::Http { url: Some(server_url), .. } = connector.endpoint.clone() else {
                     return None;
@@ -207,10 +172,15 @@ impl ExtensionsHost {
         })?;
         let authorizer =
             self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
+        let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
+        let name = entry_of(package, &connector).and_then(|entry| entry.host_name.clone());
+        let project = project_of(package);
         self.signing_in = Some((key.clone(), connector.entry_id.clone()));
         let request = AuthorizationRequest {
             package: key.id.clone(),
             entry_id: connector.entry_id,
+            name: name.ok_or(CustomizationError::NothingToAuthorize)?,
+            project,
             connector: connector.name,
             login,
         };
@@ -274,7 +244,7 @@ impl ExtensionsHost {
             let account = connector.needs.login.as_ref().and_then(|login| {
                 connections.iter().find(|record| record.authorizes(&connector.entry_id, login, self.last_seen))
             });
-            let identity = json!([key.id.as_str(), scope_key(&key.scope), connector.entry_id]).to_string();
+            let identity = json!([key.id.as_str(), key.project(), connector.entry_id]).to_string();
             let connection = account.map_or("none", ConnectionRecordV1::id);
             let launch = self.launch_of(package, connector, project.map(|(_, path)| path.clone()));
             let instance = self.instance_key(&launch, &identity, connection, project.map(|(workspace, _)| workspace));
@@ -322,10 +292,10 @@ impl ExtensionsHost {
         let TestOutcome { key, mut found } = outcome;
         // What was switched off meanwhile is not asked any more.
         let on = connectors_of(self.runtime_package(&key).ok_or(DomainError::NotInstalled)?);
-        found.retain(|(entry, _)| on.iter().any(|connector| connector.entry_id == *entry));
-        let verdict = Verdict::of_all(found.iter().map(|(_, tested)| tested.verdict));
-        for (entry, tested) in found.into_iter().filter(|(_, tested)| tested.verdict != Verdict::Unknown) {
-            self.tested.insert((key.clone(), entry), tested);
+        found.retain(|(entry, ..)| on.iter().any(|connector| connector.entry_id == *entry));
+        let verdict = Verdict::of_all(found.iter().map(|(_, verdict, _)| *verdict));
+        for (entry, _, seen) in found {
+            self.hear(&key, &entry, seen);
         }
         if verdict == Verdict::Unknown { Err(CustomizationError::Untestable) } else { Ok(verdict) }
     }
@@ -335,6 +305,6 @@ impl ExtensionsHost {
     pub fn reclaim_idle_connectors(&self) -> bool {
         let Some(runtime) = &self.runtime else { return false };
         runtime.registry.tick();
-        !self.tested.is_empty()
+        !self.seen.is_empty()
     }
 }

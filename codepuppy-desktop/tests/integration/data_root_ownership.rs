@@ -58,7 +58,7 @@ use codepuppy_platform::{
     directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
-use codepuppy_workspace::{AppStateCommand, ClearLevel};
+use codepuppy_workspace::ClearLevel;
 use feature_settings::SettingsSectionTab;
 use processes::{ENDS_WITHIN, NO_SCREEN, Started, open_application};
 use production::*;
@@ -801,9 +801,13 @@ fn the_application_writes_in_the_data_root_it_claimed_wherever_the_path_leads_by
     std::fs::remove_file(&link.path).unwrap();
     std::os::unix::fs::symlink(&other.path, &link.path).unwrap();
 
-    host.apply_app_state(AppStateCommand::CompleteOnboarding).unwrap();
+    let window = host.open_window(Surface::Settings).window();
+    host.settings_action(window, feature_settings::FeatureAction::SetLanguage(codepuppy_ui::Locale::ZhCn)).unwrap();
+    host.flush_background();
+    let app = root.path.join(codepuppy_storage::relative_path(codepuppy_contracts::layout::LayoutKey::App));
     let written = |root: &TempRoot| std::fs::read_dir(&root.path).unwrap().count();
-    assert_eq!((written(&root), written(&other)), (1, 0));
+    assert!(app.is_file(), "the write landed in the claimed data root");
+    assert_eq!(written(&other), 0, "nothing was written where the symlink was moved");
 }
 
 /// A run without a window that writes or starts an engine does neither on the data root of another process,

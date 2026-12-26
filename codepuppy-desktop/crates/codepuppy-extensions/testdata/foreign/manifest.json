@@ -1,0 +1,62 @@
+{
+  "generated": "synthetic-only (no personal or user data)",
+  "checkedDate": "2026-12-25",
+  "fixtures": [
+    {
+      "file": "claude-user.json",
+      "tool": "claude-code",
+      "place": "~/.claude.json",
+      "docPage": "https://code.claude.com/docs/en/mcp",
+      "docVersion": "Claude Code MCP scopes (user top-level mcpServers + local projects[<path>].mcpServers)",
+      "checkedDate": "2026-12-25"
+    },
+    {
+      "file": "claude-project.mcp.json",
+      "tool": "claude-code",
+      "place": "<project>/.mcp.json",
+      "docPage": "https://code.claude.com/docs/en/mcp",
+      "docVersion": "Claude Code project .mcp.json schema with ${VAR} / ${VAR:-default} expansion",
+      "checkedDate": "2026-12-25"
+    },
+    {
+      "file": "claude-agent-reviewer.md",
+      "tool": "claude-code",
+      "place": "~/.claude/agents/code-reviewer.md",
+      "docPage": "https://code.claude.com/docs/en/sub-agents",
+      "docVersion": "Claude Code custom subagent YAML frontmatter (disallowedTools, model, effort, memory, maxTurns, skills, hooks, isolation, permissionMode)",
+      "checkedDate": "2026-12-25"
+    },
+    {
+      "file": "claude-command-deploy.md",
+      "tool": "claude-code",
+      "place": "<project>/.claude/commands/release/deploy.md",
+      "docPage": "https://code.claude.com/docs/en/skills",
+      "docVersion": "Claude Code custom slash commands / skills YAML frontmatter (description, argument-hint, allowed-tools, disable-model-invocation, $ARGUMENTS)",
+      "checkedDate": "2026-12-25"
+    },
+    {
+      "file": "codex-config.toml",
+      "tool": "codex",
+      "place": "~/.codex/config.toml",
+      "docPage": "https://developers.openai.com/codex/config-reference",
+      "docVersion": "OpenAI Codex CLI config.toml ([mcp_servers.*] with env, env_vars, http_headers, env_http_headers, bearer_token_env_var, enabled, startup_timeout_sec, tool_timeout_sec; [agents.*] with config_file and inline developer_instructions)",
+      "checkedDate": "2026-12-25"
+    },
+    {
+      "file": "codex-prompt-review.md",
+      "tool": "codex",
+      "place": "~/.codex/prompts/review.md",
+      "docPage": "https://developers.openai.com/codex/custom-prompts",
+      "docVersion": "OpenAI Codex CLI custom prompts Markdown frontmatter (description, argument-hint, $1/$ARGUMENTS/$TARGET placeholders)",
+      "checkedDate": "2026-12-25"
+    },
+    {
+      "file": "codex-agent-security.toml",
+      "tool": "codex",
+      "place": "~/.codex/agents/security_auditor.toml",
+      "docPage": "https://developers.openai.com/codex/subagents",
+      "docVersion": "OpenAI Codex CLI standalone custom subagent TOML (name, description, developer_instructions, model, model_reasoning_effort, sandbox_mode, nickname_candidates)",
+      "checkedDate": "2026-12-25"
+    }
+  ]
+}

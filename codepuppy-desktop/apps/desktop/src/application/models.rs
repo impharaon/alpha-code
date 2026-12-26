@@ -35,7 +35,6 @@ use super::account::AccountEffect;
 use super::cloud::renewed;
 use super::engine_events::not_started;
 use super::receipts::nothing;
-use super::workspace::store_app_state;
 use super::*;
 use crate::composition::PlatformWriteHardening;
 use crate::composition::engine::EngineDemand;
@@ -82,6 +81,8 @@ struct CustomEndpoints {
     pending: Option<CustomProvidersV1>,
     /// Those the user switched off, which the document does not say.
     switched_off: BTreeSet<ProviderId>,
+    /// The last set of switched-off services confirmed on disk.
+    confirmed_switched_off: BTreeSet<ProviderId>,
     /// How many changes of that are on their way to the disk.
     switching: usize,
     /// Counts accepted saves; only the latest one clears `pending`.
@@ -333,9 +334,12 @@ const fn unread_list(list: CustomListState) -> HostError {
     }))
 }
 
-/// The endpoints the user switched off in an earlier run.
-fn switched_off(left: &AppStateFileStore) -> BTreeSet<ProviderId> {
-    left.read().map(|document| document.state().services_off).unwrap_or_default()
+/// The endpoints the user switched off on disk; `None` when the file cannot be read or is damaged.
+fn switched_off(left: &AppStateFileStore) -> Option<BTreeSet<ProviderId>> {
+    match left.read().ok()? {
+        AppStateDocument::Missing { state } | AppStateDocument::Valid { state, .. } => Some(state.services_off),
+        AppStateDocument::Corrupt { .. } => None,
+    }
 }
 
 /// Nobody heard how a save ended: what is on the disk is read back.
@@ -403,6 +407,7 @@ impl ModelsScope {
                 list: CustomListState::NotRead,
                 pending: None,
                 switched_off: BTreeSet::new(),
+                confirmed_switched_off: BTreeSet::new(),
                 switching: 0,
                 seq: 0,
                 keyed_saves: BTreeMap::new(),
@@ -618,9 +623,13 @@ impl HostCore {
             ModelsEffect::SwitchStored(off) => {
                 let switching = &mut self.models.custom.switching;
                 *switching = switching.saturating_sub(1);
+                if let Some(confirmed) = &off {
+                    self.models.custom.confirmed_switched_off.clone_from(confirmed);
+                }
                 // Only the last one knows what became of all of them.
-                if let (0, Some(off)) = (*switching, off) {
-                    self.models.show_switches(off);
+                if *switching == 0 {
+                    let shown = off.unwrap_or_else(|| self.models.custom.confirmed_switched_off.clone());
+                    self.models.show_switches(shown);
                 }
             }
             ModelsEffect::Restored { custom } => self.endpoints_restored(custom),
@@ -659,6 +668,7 @@ impl HostCore {
         models.custom.pending = None;
         models.custom.error = None;
         models.custom.switched_off.clear();
+        models.custom.confirmed_switched_off.clear();
         models.custom.registers = None;
         models.keys = ByokKeyStatus::default();
         models.lists = Lists::default();
@@ -674,7 +684,10 @@ impl HostCore {
         let read = move || -> Settle<ModelsScope> {
             let (custom, off) = (custom.read_document(), switched_off(&left));
             Box::new(move |own, _, effects| {
-                own.custom.switched_off = off;
+                if let Some(off) = off {
+                    own.custom.confirmed_switched_off.clone_from(&off);
+                    own.custom.switched_off = off;
+                }
                 effects.look_again(ModelsEffect::Restored { custom });
                 None
             })
@@ -819,13 +832,13 @@ impl HostCore {
 
     /// The user picked `model` for the chat `window` shows, and for no other. A reasoning variant the chat
     /// had stays only if the model lists it.
-    fn choose_model(&mut self, window: WindowId, model: ModelKey) {
+    fn choose_model(&mut self, window: WindowId, model: ModelKey) -> Result<(), HostError> {
         let settings = self.settings.shared_snapshot();
         let asked = ChatChoice { explicit: Some(model.clone()), ..self.window_choice(window, &settings) };
         let variant = self.models.service.snapshot_for(&asked).variant;
         self.pick_model(window, ModelPick { model: model.clone(), variant });
         self.windows.show_picker(window, false);
-        self.keep_last_used(model);
+        self.keep_last_used(window, model)
     }
 
     /// The user asked for `variant` of the model the chat of `window` is on, which picks the two together.
@@ -854,14 +867,16 @@ impl HostCore {
     }
 
     /// Writes `model` down on the host lane as the one used last, for the list of the next run. A disk that
-    /// refuses it changes nothing in this run.
-    fn keep_last_used(&mut self, model: ModelKey) {
+    /// refuses it changes nothing in this run, and `window` hears why.
+    fn keep_last_used(&mut self, window: WindowId, model: ModelKey) -> Result<(), HostError> {
         let store = self.models.app_state.clone();
-        let keep = Job::on(LaneName::Host, move || {
-            store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model))).ok();
-            nothing::<ModelsScope>()
-        });
-        self.submit(keep).ok();
+        let keep = Job::on(LaneName::Host, move || -> Settle<ModelsScope> {
+            let kept = store.update(AppStateCommand::SetSelectedModel(Some(model)));
+            Box::new(move |_, _, _| kept.err().map(HostError::AppState))
+        })
+        .asked_in(window)
+        .across_engine();
+        self.submit(keep).map_err(HostError::from)
     }
 
     /// Takes over from the account which built-in providers have a key: the pages list them by it, and the
@@ -1389,14 +1404,14 @@ impl HostCore {
         }
         let store = self.models.app_state.clone();
         let keep = move || -> Settle<ModelsScope> {
-            let kept = store_app_state(&store, &AppStateCommand::SetServiceOff { service, is_off: !enabled });
-            let off = switched_off(&store);
+            let kept = store.update(AppStateCommand::SetServiceOff { service, is_off: !enabled });
+            let off = kept.as_ref().ok().map(|state| state.services_off.clone()).or_else(|| switched_off(&store));
             Box::new(move |_, _, effects| {
-                effects.settle(ModelsEffect::SwitchStored(Some(off)));
+                effects.settle(ModelsEffect::SwitchStored(off));
                 kept.err().map(HostError::AppState)
             })
         };
-        let keep = Job::on(LaneName::Host, keep).asked_in(window);
+        let keep = Job::on(LaneName::Host, keep).asked_in(window).across_engine();
         let keep = keep.if_lost(|_, _, effects| effects.settle(ModelsEffect::SwitchStored(None)));
         if let Err(refused) = self.submit(keep) {
             self.models.show_switches(before);
@@ -1457,7 +1472,9 @@ impl HostCore {
     /// Reads what is stored about models here: the custom endpoint document, the platform catalog and
     /// what else an earlier run left, with the keys there are.
     pub(super) fn load_custom_providers(&mut self) {
-        self.models.custom.switched_off = switched_off(&self.models.app_state);
+        let off = switched_off(&self.models.app_state).unwrap_or_default();
+        self.models.custom.confirmed_switched_off.clone_from(&off);
+        self.models.custom.switched_off = off;
         self.read_custom_providers();
         let stored = StoredCatalog::at(&self.platform_catalog_path());
         self.models.take_stored_catalog(stored);
@@ -1734,7 +1751,7 @@ impl DesktopHost {
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         match action {
             PickerAction::SetSearchQuery(query) => part.picker_query = query,
-            PickerAction::Select(model) => core.choose_model(window, model),
+            PickerAction::Select(model) => core.choose_model(window, model)?,
             PickerAction::SelectVariant(variant) => core.choose_variant(window, variant),
             PickerAction::ToggleCustomProvider { provider_id, enabled } => {
                 core.toggle_custom(Some(window), provider_id, enabled)?;
@@ -1826,10 +1843,7 @@ impl DesktopHost {
                 core.discover_models();
                 return Ok(());
             }
-            ModelsAction::Select(model) => {
-                core.choose_model(window, model);
-                return Ok(());
-            }
+            ModelsAction::Select(model) => return core.choose_model(window, model),
             _ => {}
         }
         let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
@@ -3244,5 +3258,63 @@ mod tests {
         let catalog = host.core.borrow().models.catalog.catalog.clone().unwrap();
         let ids: Vec<&str> = catalog.platform_models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["qwen4-max"]);
+    }
+
+    #[test]
+    fn a_model_or_switch_save_failure_is_still_reported_after_engine_replacement() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        let entry = codepuppy_models::custom_providers::CustomProviderEntryV1 {
+            provider_id: ProviderId::new("lab").unwrap(),
+            display_name: String::from("Lab"),
+            protocol: codepuppy_models::catalog_wire::ProviderProtocol::OpenAiCompatible,
+            base_url: String::from("https://lab.example.com/v1"),
+            models: vec![codepuppy_models::custom_providers::CustomModelEntryV1 {
+                id: ModelId::new("lab-large").unwrap(),
+                image_input: false,
+            }],
+            enabled: true,
+            has_credential: false,
+        };
+        host.edit_custom_providers(CustomProviderEdit::Add(entry)).unwrap();
+
+        let app_path = root.0.join(codepuppy_storage::relative_path(LayoutKey::App));
+        write(&app_path, b"{not valid json");
+        let expected = Some(HostError::AppState(AppStateWriteError::Corrupt));
+
+        // 1. Model choice write fails after the engine generation advances: the original window hears of it.
+        let mut page = Page::open(&host);
+        let release = host.core.borrow_mut().hold_lane(LaneName::Host);
+        let model = model_key(ModelSource::Platform, PLATFORM, "glm-5.3");
+        host.models_action(page.window, ModelsAction::Select(model.clone())).unwrap();
+        let next_gen = EngineGeneration::new(host.core.borrow().server.generation().get() + 1);
+        host.session_stream_reconnected(next_gen);
+        drop(release);
+        page.settle();
+        assert_eq!(host.job_error(page.window), expected, "model choice failure survives engine replacement");
+
+        // 2. Service switch write fails after the engine generation advances: the original window hears of it.
+        let mut page2 = Page::open(&host);
+        let release = host.core.borrow_mut().hold_lane(LaneName::Host);
+        host.picker_action(
+            page2.window,
+            PickerAction::ToggleCustomProvider { provider_id: ProviderId::new("lab").unwrap(), enabled: false },
+        )
+        .unwrap();
+        let next_gen = EngineGeneration::new(host.core.borrow().server.generation().get() + 1);
+        host.session_stream_reconnected(next_gen);
+        drop(release);
+        page2.settle();
+        assert_eq!(host.job_error(page2.window), expected, "service switch failure survives engine replacement");
+
+        // 3. An account change still suppresses stale failures.
+        let mut page3 = Page::open(&host);
+        let release = host.core.borrow_mut().hold_lane(LaneName::Host);
+        host.models_action(page3.window, ModelsAction::Select(model)).unwrap();
+        host.core.borrow_mut().account.set_epoch(AccountEpoch::new(99));
+        drop(release);
+        page3.settle();
+        assert_eq!(host.job_error(page3.window), None, "account change still suppresses stale failure");
     }
 }

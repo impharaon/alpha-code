@@ -190,24 +190,37 @@ impl<'a> Run<'a> {
         self.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
     }
 
+    /// Sends the engine `signal`, and returns its process.
+    fn signals_its_engine(&self, signal: &str) -> u32 {
+        let process = self.engine.process(EnginePurpose::Interactive).unwrap().pid();
+        assert!(Command::new("/bin/kill").args([signal, &process.to_string()]).status().unwrap().success());
+        process
+    }
+
     /// Ends the engine as a crash does, and returns its process.
     fn kills_its_engine(&self) -> u32 {
-        let process = self.engine.process(EnginePurpose::Interactive).unwrap().pid();
-        assert!(Command::new("/bin/kill").args(["-9", &process.to_string()]).status().unwrap().success());
-        process
+        self.signals_its_engine("-9")
     }
 
     /// The engine is gone, and nobody presses anything until the chat says what became of its turn.
     fn loses_its_engine(&mut self) {
         let process = self.kills_its_engine();
-        let clock = Arc::clone(&self.machine.world.clock);
+        self.gets_another_than(process, 10);
+    }
+
+    /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
+    /// runs. The clock goes on by `step` at a time; returns how many milliseconds went by.
+    fn gets_another_than(&mut self, process: u32, step: u32) -> u32 {
+        let (clock, passed) = (Arc::clone(&self.machine.world.clock), std::cell::Cell::new(0));
         self.wait("what became of the turn", |rt| {
-            clock.advance_millis(10);
+            clock.advance_millis(step);
+            passed.set(passed.get() + step);
             node(rt, CUT_OFF).is_some()
         });
         assert!(node(&self.rt, STOP).is_none() && node(&self.rt, "conversation/syncing").is_none());
         assert!(element(&self.rt, WINDOW_ERROR_KEY).is_none());
         assert_ne!(self.engine.process(EnginePurpose::Interactive).unwrap().pid(), process);
+        passed.get()
     }
 
     /// Ends the application and with it its engine.
@@ -960,6 +973,16 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
         choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
     };
     is_offered(&mut run, "@marker", true);
+    // Nobody asks an engine to load an agent: it says itself which list of the packages it goes by.
+    packages(&mut run);
+    press(&mut run.rt, &rows[4]);
+    let is_ready = |rt: &Runtime<WindowShell>| {
+        let status = node(rt, "customization/detail-status");
+        let status =
+            status.and_then(|status| Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?)));
+        status.as_deref() == Some(Message::CustomizationWordReady.key())
+    };
+    run.wait("the engine has read it", is_ready);
     for package in [0, 1, 3, 4] {
         switches(&mut run, package);
     }
@@ -1203,6 +1226,24 @@ fn an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on() {
     run.quits();
 }
 
+/// `engineRestart`: the engine is there and says nothing any more, as when something in it does not come back. After two
+/// minutes, and no sooner, it goes for good and another one takes its place.
+#[test]
+fn an_engine_that_stands_still_in_a_turn_is_replaced_and_the_chat_goes_on() {
+    let machine = machine("chat-stands-still");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let held = run.is_answered("a long story", "once upon");
+    let process = run.signals_its_engine("-STOP");
+    let passed = run.gets_another_than(process, 1_000);
+    drop(held);
+    assert!((120_000..180_000).contains(&passed), "{passed}");
+    assert_eq!((rows(&run.rt), told(&machine).len()), (vec!["a long story".to_owned(), "once upon".to_owned()], 1));
+    run.asks("go on", "and so they did");
+    assert_eq!(told(&machine)[1], ["a long story", "go on"]);
+    run.quits();
+}
+
 /// The same of an automation: its run is over once the engine is, says so, and is not started a second time.
 #[test]
 fn a_run_of_an_automation_ends_with_its_engine_and_says_so() {
@@ -1287,6 +1328,99 @@ fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     assert_eq!(told(&machine).last().unwrap().len(), 4, "it is told once");
     assert_eq!(status(&run), unknown, "nobody looked: {:?}", drawn(&run.rt));
     assert_eq!(ran(&machine), "begun\nended\n");
+    run.quits();
+}
+
+/// `engineRestart`, `restore`: what waited is sent at once, before anything else happens in its chat on the engine that
+/// came. It goes out in the tier the chat was in, here outside the fence, and the model hears in one go with it what
+/// became of the command that was left.
+#[test]
+fn a_message_that_waited_is_sent_at_once_on_the_next_engine_as_on_the_one_before() {
+    let machine = machine("chat-now-anew");
+    let outside = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("unfenced-{}", std::process::id()));
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::FullUnsandboxed);
+    machine.gateway.calls_next("call_cut", "shell", &command_that_waits(&machine));
+    run.send("build it", SEND);
+    run.wait("the command", |_| ran(&machine) == "begun\n");
+    run.queues("keep it", &[]);
+    run.loses_its_engine();
+    let writes = json!({ "command": format!("echo kept >> '{}'", outside.display()), "description": "keep it" });
+    machine.gateway.calls_next("call_outside", "shell", &writes);
+    machine.gateway.says_next("it is kept");
+    run.asks_of("keep it", AT_ONCE);
+    run.wait("the answer", |rt| shows(rt, "it is kept") || element(rt, &card("allow-once")).is_some());
+    let written = std::fs::read_to_string(&outside).unwrap_or_default();
+    std::fs::remove_file(&outside).ok();
+    assert_eq!(written, "kept\n", "{:?}", drawn(&run.rt));
+    run.ends_with("it is kept");
+    let users = told(&machine);
+    let [asked, note, next] = users[1].as_slice() else { panic!("{users:?}") };
+    assert_eq!((asked.as_str(), next.as_str()), ("build it", "keep it"), "in one go");
+    assert!(note.contains("shell") && note.contains("nobody knows what became of them"), "{note}");
+    lets_it_end(&machine);
+    run.quits();
+}
+
+/// `engineRestart`: the first thing the next engine does for the chat is to sum it up, and what waited goes out behind
+/// that by itself. The sum says nothing of the command that was left, so the model hears of it with that message.
+#[test]
+fn what_waited_behind_the_sum_of_a_chat_goes_out_with_what_became_of_its_command() {
+    let machine = machine("chat-sum-anew");
+    let mut run = Run::start(&machine);
+    run.begins();
+    machine.gateway.says_next_of("first", 40_000);
+    run.send("the plan", SEND);
+    run.ends_with("first");
+    run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some());
+    machine.gateway.calls_next("call_cut", "shell", &command_that_waits(&machine));
+    run.send("build it", SEND);
+    run.wait("the command", |_| ran(&machine) == "begun\n");
+    run.queues("and then", &[]);
+    run.loses_its_engine();
+    let before = told(&machine).len();
+    machine.gateway.says_next("## Objective\nwhat was said so far");
+    machine.gateway.says_next("then that");
+    press(&mut run.rt, CONTEXT_BUTTON);
+    press(&mut run.rt, COMPACT);
+    run.ends_with("then that");
+    let users = told(&machine);
+    assert_eq!(users.len(), before + 2, "the sum and one answer: {users:?}");
+    let last = users.last().unwrap();
+    assert_eq!(last.last().map(String::as_str), Some("and then"), "{last:?}");
+    assert!(last.iter().any(|text| text.contains("nobody knows what became of them")), "{last:?}");
+    assert!(waiting(&run.rt).is_empty() && element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    lets_it_end(&machine);
+    run.quits();
+}
+
+/// `engineRestart`: the user was still asked about a command as its engine ended, so it never ran. The card goes at once,
+/// the step says so, and it still does when the next engine, which only knows that the call had begun, gives it up.
+#[test]
+fn a_command_nobody_allowed_before_its_engine_was_gone_did_not_run() {
+    let machine = machine("chat-unanswered");
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    machine.gateway.calls_next("call_asked", "shell", &command_that_waits(&machine));
+    run.send("build it", SEND);
+    let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
+    run.wait("the card", asks);
+    run.kills_its_engine();
+    run.wait("the end of the card", |rt| !asks(rt));
+    unfold_steps(&mut run.rt);
+    let status = |run: &Run| label_of(&run.rt, "conversation/item-tool:call_asked");
+    let not_run = Some(String::from("Run of the test Not run"));
+    assert_eq!(status(&run), not_run, "no other engine had to say so: {:?}", drawn(&run.rt));
+    let clock = Arc::clone(&machine.world.clock);
+    run.wait("what became of the turn", |rt| {
+        clock.advance_millis(10);
+        node(rt, CUT_OFF).is_some()
+    });
+    assert_eq!(status(&run), not_run, "{:?}", drawn(&run.rt));
+    run.asks("go on", "it is built");
+    assert_eq!((status(&run), ran(&machine)), (not_run, String::new()), "{:?}", drawn(&run.rt));
     run.quits();
 }
 
@@ -1559,4 +1693,186 @@ fn what_an_allowed_project_names_does_not_change_who_pays() {
         assert_eq!(subagent, [("user", OWN_MODEL.to_owned())]);
         run.quits();
     });
+}
+
+/// I-41 (U-39, design 4.12): when the real engine admits a prompt but its answer is lost, changing only the
+/// permission tier to `Ask` and sending again keeps the same message id and carries the new tier's execution
+/// agent. Whether the read-only probe finds the message or a second HTTP post reaches the real engine, the
+/// engine keeps ONE message with that id and the chat shows it once.
+#[test]
+fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use codepuppy_contracts::entities::MessageId;
+    use codepuppy_contracts::permissions::ASK_AGENT;
+    use codepuppy_contracts::ports::TimestampedIdMint;
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
+    use codepuppy_engine::EngineConnectionHandle;
+    use codepuppy_session::{
+        Command as SessionCommand, PromptOrigin, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
+        SessionService, SubmitOutcome,
+    };
+
+    /// Wraps the real engine's `Ports` implementation so a test can drop the answer after the real engine
+    /// actually admitted the prompt (the real engine process has no response-drop switch of its own).
+    struct LoseFirstAnswer {
+        conn: EngineConnectionHandle,
+        lose_next_answer: AtomicBool,
+        probe_unknown: AtomicBool,
+        sent: Mutex<Vec<PromptSubmissionSnapshot>>,
+        probed: Mutex<Vec<MessageId>>,
+    }
+
+    impl PromptTransportPort for LoseFirstAnswer {
+        fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+            self.sent.lock().unwrap().push(submission.clone());
+            let real = self.conn.submit(submission);
+            assert_eq!(real, PromptAdmission::Admitted, "the real engine must admit the prompt first");
+            if self.lose_next_answer.swap(false, Ordering::SeqCst) {
+                return PromptAdmission::Rejected {
+                    failure: SendFailure::Ambiguous {
+                        correlation_id: submission.message_id.as_str().to_owned(),
+                        cause: AmbiguousCause::Timeout,
+                    },
+                };
+            }
+            real
+        }
+    }
+
+    impl PromptReconcilePort for LoseFirstAnswer {
+        fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
+            self.probed.lock().unwrap().push(message.clone());
+            if self.probe_unknown.load(Ordering::SeqCst) {
+                ReconcileOutcome::StillUnknown
+            } else {
+                self.conn.probe_admitted(session, message)
+            }
+        }
+    }
+
+    let machine = machine("chat-tier-retry");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("ready", "ready too");
+
+    let session = run.session();
+    let directory = machine.world.directory();
+    let chat_key = run.host.draft_key(id_of(&run.rt)).unwrap();
+    let bound = run.host.session_snapshot().bound_model(&chat_key).map(|(m, v)| (m.clone(), v.cloned()));
+    let (model, variant) = bound.map_or((None, None), |(m, v)| (Some(m), v));
+    let ids = TimestampedIdMint::new(NOW + 10_000, 99);
+
+    {
+        let conn = run.engine.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+        let port = LoseFirstAnswer {
+            conn: conn.clone(),
+            lose_next_answer: AtomicBool::new(true),
+            probe_unknown: AtomicBool::new(true),
+            sent: Mutex::new(Vec::new()),
+            probed: Mutex::new(Vec::new()),
+        };
+        let mut sessions = SessionService::new();
+        let prepare_draft = |sessions: &mut SessionService, text: &str| {
+            sessions.apply(SessionCommand::EditDraft { key: chat_key.clone(), text: text.to_owned() }).unwrap();
+            sessions
+                .apply(SessionCommand::SetDraftModel {
+                    key: chat_key.clone(),
+                    model: model.clone(),
+                    variant: variant.clone(),
+                })
+                .unwrap();
+        };
+
+        // 1) Admitted by the real engine, answer lost; user changes tier to Ask and retries while probe works:
+        // read-only probe confirms the old id without sending a second prompt.
+        machine.gateway.says_next("answered first");
+        sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Auto }).unwrap();
+        prepare_draft(&mut sessions, "check the notes");
+        let first = sessions.submit_prompt(&chat_key, directory.clone(), PromptOrigin::Composer, &port, &ids).unwrap();
+        let SubmitOutcome::Unconfirmed { message_id: first_id, .. } = first else {
+            panic!("expected unconfirmed first attempt: {first:?}");
+        };
+        port.probe_unknown.store(false, Ordering::SeqCst);
+        sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Ask }).unwrap();
+        let retried =
+            sessions.submit_prompt(&chat_key, directory.clone(), PromptOrigin::Composer, &port, &ids).unwrap();
+        assert_eq!(
+            retried,
+            SubmitOutcome::Admitted { session_id: Some(session.clone()), message_id: first_id.clone() }
+        );
+        assert!(port.probed.lock().unwrap().contains(&first_id), "must probe the old id read-only first");
+        assert_eq!(port.sent.lock().unwrap().len(), 1, "probing found it; nothing was sent a second time");
+        run.ends_with("answered first");
+        let history = conn.fetch_history_snapshot(&session).unwrap();
+        assert_eq!(history.messages.iter().filter(|m| m.id == first_id).count(), 1);
+        assert_eq!(rows(&run.rt).iter().filter(|row| *row == "check the notes").count(), 1);
+        let engine_agent_first = history.last_agent.as_ref().and_then(|last| last.agent.as_deref());
+        assert_eq!(
+            PermissionTier::from_agent_name(engine_agent_first),
+            PermissionTier::Auto,
+            "real engine kept Auto for the already-admitted first message"
+        );
+        assert_eq!(
+            sessions.snapshot().submitted_tier(&chat_key),
+            Some(PermissionTier::Auto),
+            "submitted_tier must reflect Auto (the running step), not Ask chosen since"
+        );
+        assert_eq!(
+            sessions.snapshot().tier(&chat_key),
+            Some(PermissionTier::Ask),
+            "Ask stays chosen for the next message"
+        );
+
+        // 2) Admitted by the real engine, answer lost and probe still unknown; user changes tier to Ask and
+        // retries: the second HTTP post carries the SAME message id and Ask's execution agent, and the real
+        // engine deduplicates it to ONE message.
+        machine.gateway.says_next("answered second");
+        port.lose_next_answer.store(true, Ordering::SeqCst);
+        port.probe_unknown.store(true, Ordering::SeqCst);
+        sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Auto }).unwrap();
+        prepare_draft(&mut sessions, "check again");
+        let second = sessions.submit_prompt(&chat_key, directory.clone(), PromptOrigin::Composer, &port, &ids).unwrap();
+        let SubmitOutcome::Unconfirmed { message_id: second_id, .. } = second else {
+            panic!("expected unconfirmed second attempt: {second:?}");
+        };
+        // Wait for the already-admitted attempt 1 turn to settle under Auto before the HTTP retry switches
+        // the session agent to Ask, keeping the engine's recorded agent for `second_id` deterministic.
+        run.ends_with("answered second");
+        sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Ask }).unwrap();
+        let retried_http = sessions.submit_prompt(&chat_key, directory, PromptOrigin::Composer, &port, &ids).unwrap();
+        assert_eq!(
+            retried_http,
+            SubmitOutcome::Admitted { session_id: Some(session.clone()), message_id: second_id.clone() }
+        );
+        {
+            let sent = port.sent.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            assert_eq!(sent[1].message_id, second_id);
+            assert_eq!(sent[2].message_id, second_id, "tier change keeps the same message id");
+            assert_eq!(sent[2].agent.as_deref(), Some(ASK_AGENT), "retry carries Ask execution agent");
+            assert_eq!(sent[2].tier, Some(PermissionTier::Ask));
+        }
+        let history = conn.fetch_history_snapshot(&session).unwrap();
+        assert_eq!(history.messages.iter().filter(|m| m.id == second_id).count(), 1);
+        assert_eq!(rows(&run.rt).iter().filter(|row| *row == "check again").count(), 1);
+        let engine_agent_second = history.last_agent.as_ref().and_then(|last| last.agent.as_deref());
+        assert_eq!(
+            PermissionTier::from_agent_name(engine_agent_second),
+            PermissionTier::Auto,
+            "the already-admitted message ran under Auto, not re-run under Ask"
+        );
+        assert_eq!(
+            sessions.snapshot().submitted_tier(&chat_key),
+            Some(PermissionTier::Ask),
+            "HTTP retry switched the session agent to Ask"
+        );
+        assert_eq!(sessions.snapshot().tier(&chat_key), Some(PermissionTier::Ask));
+        assert_eq!(told(&machine).len(), 3, "each user message ran once");
+    }
+
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
 }

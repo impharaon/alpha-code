@@ -32,7 +32,7 @@ pub const PACKAGE_SCHEMA: &str = "codepuppy.plugin-package.v2";
 pub const HOST_CODE_CAPABILITY: &str = "host-code";
 
 /// The ledger's closed set of component kinds (`components.kind`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LedgerEntryKind {
     Skill,
     Agent,
@@ -46,6 +46,47 @@ pub enum LedgerEntryKind {
     HostPlugin,
     /// A kind the validator has no model for; no definition can declare it.
     Cloud,
+}
+
+impl LedgerEntryKind {
+    /// Whether a part of this kind runs something on this computer, so that a project does not bring it along
+    /// unasked.
+    pub const fn runs(self) -> bool {
+        matches!(self, Self::Mcp | Self::Hook | Self::Lsp | Self::Monitor | Self::HostPlugin)
+    }
+
+    pub const ALL: [Self; 10] = [
+        Self::Skill,
+        Self::Agent,
+        Self::Command,
+        Self::Mcp,
+        Self::Hook,
+        Self::Lsp,
+        Self::Monitor,
+        Self::OutputStyle,
+        Self::HostPlugin,
+        Self::Cloud,
+    ];
+
+    /// The word a definition, the ledger and the engine have for it.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Agent => "agent",
+            Self::Command => "command",
+            Self::Mcp => "mcp",
+            Self::Hook => "hook",
+            Self::Lsp => "lsp",
+            Self::Monitor => "monitor",
+            Self::OutputStyle => "output-style",
+            Self::HostPlugin => "opencode-plugin",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    pub fn of_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.word() == word)
+    }
 }
 
 /// Why an install was refused. Nothing of it may reach the ledger.

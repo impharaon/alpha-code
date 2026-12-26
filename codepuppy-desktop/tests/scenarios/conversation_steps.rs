@@ -112,18 +112,19 @@ fn the_step_that_waits_for_the_user_is_the_one_that_is_asked_about() {
     let goes_on = [Some(TurnStepState::Running), Some(TurnStepState::Waiting)];
     chat.wait("that the first goes on", |rt| states(rt) == goes_on);
     assert_eq!(title(&chat.rt).as_deref(), Some(asks));
-    // Escape goes to the composer first, and from there it puts the card aside.
+    // Escape returns focus to the composer and never dismisses the card.
     for _ in 0..2 {
         key(&mut chat.rt, Key::Escape, Mods::NONE);
     }
-    chat.wait("that the card is put aside", |rt| element(rt, &card("allow-once")).is_none());
+    assert!(element(&chat.rt, &card("allow-once")).is_some(), "Escape must not dismiss the approval card");
     assert_eq!((states(&chat.rt), title(&chat.rt).as_deref()), (goes_on, Some(asks)));
 
     write(&std::path::Path::new(machine.world.directory().as_str()).join("go"), b"");
     let first = [Some(TurnStepState::Done), Some(TurnStepState::Waiting)];
     chat.wait("the end of the first", |rt| states(rt) == first);
-    // Whoever comes back to the chat finds the card again.
+    // The approval card stays visible even on another page, and when returning to the chat.
     go(&mut chat.rt, Surface::Settings);
+    chat.wait("the card on settings", |rt| element(rt, &card("allow-once")).is_some());
     go(&mut chat.rt, Surface::Conversation);
     chat.wait("the card again", |rt| element(rt, &card("allow-once")).is_some());
     press(&mut chat.rt, &card("allow-once"));

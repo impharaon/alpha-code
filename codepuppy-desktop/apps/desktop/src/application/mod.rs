@@ -41,14 +41,14 @@ use codepuppy_session::{
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
 use codepuppy_storage::{
     AppStateFileStore, AppStateWriteError, ApprovalDecisionJournalStore, CustomProvidersDocumentError,
-    CustomProvidersDocumentV1, DataRootWiper, ExtensionRuntimeSnapshotStore, app_state_revision,
+    CustomProvidersDocumentV1, DataRootWiper, ExtensionRuntimeSnapshotStore,
 };
 use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, KeyPlatform};
 use codepuppy_ui::{
     Column, Command, CommandRegistry, DesktopTheme, Locale, Message, Node, StartupTimeline, ThemeChoice, UiIntent,
 };
 use codepuppy_workspace::{
-    AppStateCommand, AppStateDocument, AppStateV1, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
+    AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
     Command as WorkspaceCommand, DataClearCoordinator, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions,
     Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
 };
@@ -513,7 +513,8 @@ impl DesktopHost {
             runtimes: RuntimesScope::start(runtimes),
         };
         if !is_staged {
-            core.workspace.start_with_unsaved();
+            let protected = Arc::clone(core.approvals.protected());
+            core.workspace.start_with_unsaved(&protected);
             core.load_custom_providers();
         }
         // A restored sign-in is the account's current state: every subscriber hears it before the

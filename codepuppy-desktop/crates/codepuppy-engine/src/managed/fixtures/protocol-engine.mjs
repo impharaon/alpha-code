@@ -11,6 +11,7 @@
 // are the test's own.
 import { spawn } from "node:child_process"
 import * as http from "node:http"
+import { constants } from "node:os"
 
 const sessions = new Map()
 const streams = new Set()
@@ -159,6 +160,19 @@ async function inTest(route, body) {
   if (route === "exit") process.exit(3)
   // What a plugin that does not return makes of the engine it runs in.
   if (route === "hang") for (;;);
+  // A native module broke this process, which stands in it: the signal of that comes while no listener could be called.
+  // One listens for every signal there is a name for, as `signal-exit` (3.0.7 and 4.1.0, `signals.js`) does for most.
+  if (route === "broken") {
+    for (const name of Object.keys(constants.signals)) {
+      try {
+        process.on(name, () => {})
+      } catch {
+        // Nobody can listen for this one.
+      }
+    }
+    process.kill(process.pid, body.signal)
+    for (;;);
+  }
   return [200, {}]
 }
 

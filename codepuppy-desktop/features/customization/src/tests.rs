@@ -37,8 +37,12 @@ fn part(kind: PartKind, name: &str) -> PartView {
         sends: if kind == PartKind::Cloud { vec![String::from("你写的问题")] } else { Vec::new() },
         minutes: (kind == PartKind::Cloud).then_some(10),
         reach: (kind == PartKind::Connector).then(|| Reach::Program(format!("npx {name}"))),
-        connector: (kind == PartKind::Connector)
-            .then_some(ConnectorView { transport: ConnectorTransport::Stdio, standing: Standing::Fine }),
+        connector: (kind == PartKind::Connector).then_some(ConnectorView {
+            transport: ConnectorTransport::Stdio,
+            status: RuntimeStatus::Enabled,
+            needs: None,
+            failed_at: None,
+        }),
     }
 }
 
@@ -63,7 +67,6 @@ fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
         item: item(id),
         about: about(name, "dev", parts),
         status: RuntimeStatus::Enabled,
-        needs_key: false,
         has_options: false,
         update: None,
         is_from_catalog: true,
@@ -288,9 +291,12 @@ fn every_state_validates_and_resolves_in_both_locales() {
     }
     for status in [
         RuntimeStatus::Enabled,
+        RuntimeStatus::Ready,
+        RuntimeStatus::Failed,
         RuntimeStatus::Disabled,
         RuntimeStatus::PendingReload,
         RuntimeStatus::NotLoaded,
+        RuntimeStatus::NeedsKey,
         RuntimeStatus::NeedsAuth,
         RuntimeStatus::NeedsConsent,
         RuntimeStatus::NeedsProjectTrust,
@@ -464,8 +470,11 @@ fn a_card_says_what_its_package_waits_for_and_how_to_go_on() {
     let key = installed_key(&item("mcp:git"));
     let shown = |package: InstalledPackage| runtime(ViewProps { installed: vec![package], ..ViewProps::default() });
     let of = |status| connector("mcp:git", "Git", status);
-    assert!(absent(&shown(of(RuntimeStatus::Enabled)), &format!("{key}:status")));
+    for status in [RuntimeStatus::Enabled, RuntimeStatus::Ready] {
+        assert!(absent(&shown(of(status)), &format!("{key}:status")), "{status:?}");
+    }
     for (status, word) in [
+        (RuntimeStatus::Failed, "连接失败"),
         (RuntimeStatus::Disabled, "已关闭"),
         (RuntimeStatus::PendingReload, "正在生效"),
         (RuntimeStatus::NotLoaded, "上次未能生效"),
@@ -481,7 +490,7 @@ fn a_card_says_what_its_package_waits_for_and_how_to_go_on() {
     assert_eq!(press(&mut rt, &format!("{key}:authorize")), Some(sign_in));
     let mut rt = shown(of(RuntimeStatus::Quarantined));
     assert_eq!(press(&mut rt, &format!("{key}:reset")), Some(FeatureAction::ResetQuarantine(item("mcp:git"))));
-    let waits_for_key = InstalledPackage { needs_key: true, has_options: true, ..of(RuntimeStatus::NeedsAuth) };
+    let waits_for_key = InstalledPackage { has_options: true, ..of(RuntimeStatus::NeedsKey) };
     let mut rt = shown(waits_for_key);
     assert_eq!(says(&rt, &format!("{key}:status")).1, "待配置");
     assert_eq!(press(&mut rt, &format!("{key}:fill")), Some(FeatureAction::OpenOptions(item("mcp:git"))));
@@ -627,7 +636,7 @@ fn a_search_finds_names_and_descriptions_wherever_the_package_is_listed() {
 #[test]
 fn the_page_of_a_package_switches_updates_and_removes_it_and_leads_back() {
     let mut rt = runtime(showing(Shown::Package(item("package:kit"))));
-    assert_eq!(says(&rt, "customization/detail-status").1, "已就绪");
+    assert_eq!(says(&rt, "customization/detail-status").1, "已启用");
     assert_eq!(says(&rt, "customization/detail-scope").1, "生效范围：我的所有项目");
     assert_eq!(says(&rt, "customization/detail-version").1, "v1.0.0");
     let switch = "customization/installed/all/package:kit/mcp:库:switch";
@@ -658,17 +667,23 @@ fn the_page_of_a_package_switches_updates_and_removes_it_and_leads_back() {
 /// Of several connectors each says how it is itself, and its button is for that one.
 #[test]
 fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
-    let of = |name: &str, standing| PartView {
-        connector: Some(ConnectorView { transport: ConnectorTransport::Http, standing }),
-        ..part(PartKind::Connector, name)
+    let of = |name: &str, status| {
+        let needs = match status {
+            RuntimeStatus::NeedsKey => Some(ConnectorNeed::Key),
+            RuntimeStatus::NeedsAuth => Some(ConnectorNeed::SignIn),
+            _ => None,
+        };
+        let failed_at = (status == RuntimeStatus::Failed).then_some(Message::CustomizationFailureProgram);
+        let connector = ConnectorView { transport: ConnectorTransport::Http, status, needs, failed_at };
+        PartView { connector: Some(connector), ..part(PartKind::Connector, name) }
     };
-    let missing = Standing::Failed(Some(Message::CustomizationFailureProgram));
     let parts = vec![
-        of("库", Standing::Fine),
-        of("笔记", Standing::NeedsSignIn),
-        of("地图", Standing::NeedsKey),
-        of("视频", missing),
-        PartView { is_on: false, ..of("旧的", missing) },
+        of("库", RuntimeStatus::Ready),
+        of("新的", RuntimeStatus::Enabled),
+        of("笔记", RuntimeStatus::NeedsAuth),
+        of("地图", RuntimeStatus::NeedsKey),
+        of("视频", RuntimeStatus::Failed),
+        PartView { is_on: false, ..of("旧的", RuntimeStatus::Failed) },
     ];
     let shown = |status, parts: &[PartView]| {
         let package =
@@ -678,9 +693,14 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
     };
     let key = |name: &str| format!("customization/installed/all/package:kit/mcp:{name}");
     let mut rt = shown(RuntimeStatus::NeedsAuth, &parts);
-    for (name, word) in
-        [("库", "已就绪"), ("笔记", "需要登录"), ("地图", "待配置"), ("视频", "连接失败"), ("旧的", "已关闭")]
-    {
+    for (name, word) in [
+        ("库", "已就绪"),
+        ("新的", "已启用"),
+        ("笔记", "需要登录"),
+        ("地图", "待配置"),
+        ("视频", "连接失败"),
+        ("旧的", "已关闭"),
+    ] {
         assert_eq!(says(&rt, &format!("{}:status", key(name))).1, word, "{name}");
     }
     let (kit, of) = (item("package:kit"), |name: &str| Some(format!("mcp:{name}")));
@@ -698,11 +718,12 @@ fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
     assert_eq!(told("视频"), Some(because.to_owned().into()));
     assert_eq!(told("旧的"), Some(String::from("旧的 的用途").into()));
 
-    // The package is not called ready over a connector that does not work.
-    let rt = shown(RuntimeStatus::Enabled, &parts);
-    assert_eq!(says(&rt, "customization/detail-status").1, "连接失败");
-    let rt = shown(RuntimeStatus::Enabled, &parts[..1]);
-    assert_eq!(says(&rt, "customization/detail-status").1, "已就绪");
+    // The word of the package is its own, whatever its parts say.
+    for (status, word) in
+        [(RuntimeStatus::Failed, "连接失败"), (RuntimeStatus::Ready, "已就绪"), (RuntimeStatus::Enabled, "已启用")]
+    {
+        assert_eq!(says(&shown(status, &parts), "customization/detail-status").1, word);
+    }
 }
 
 /// The only part of a package is switched with it: a package that is on and does nothing would say it works.

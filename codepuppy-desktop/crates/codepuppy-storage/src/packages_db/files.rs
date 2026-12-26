@@ -13,6 +13,8 @@ use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use serde_json::Value;
 
+#[cfg(test)]
+use super::CommitHooks;
 use super::{CommittedTx, PackageConfig, PackageInstall, PackagesDb, PackagesDbError, TxOp};
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
 use crate::runtime_snapshot::{ExtensionRuntimeSnapshotV1, RuntimeEntry};
@@ -161,15 +163,48 @@ impl PackagesDb {
     /// Commits a package's files, optional config/secrets, and ledger row in one transaction and one
     /// order: begin prepared tx -> write package/runtime trees -> stage sealed secrets & commit
     /// SQLite rows -> return [`CommittedTx`] (whose [`finish`](Self::finish) sweeps old trees).
-    /// Any failure rolls back the prepared transaction and removes staged files/secrets without
-    /// touching prior committed rows.
+    /// Any failure rolls back the prepared transaction and sweeps unreferenced trees and staged
+    /// files/secrets without touching prior committed rows.
     pub fn commit_package_files(
+        &self,
+        install: &PackageInstall,
+        trees: &[PackageTree<'_>],
+        config: Option<&PackageConfig>,
+        make_executable: impl FnMut(&Path) -> io::Result<()>,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackageCommitError> {
+        self.commit_package_files_inner(
+            install,
+            trees,
+            config,
+            make_executable,
+            at,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn commit_package_files_hooked(
+        &self,
+        install: &PackageInstall,
+        trees: &[PackageTree<'_>],
+        config: Option<&PackageConfig>,
+        make_executable: impl FnMut(&Path) -> io::Result<()>,
+        at: UtcTimestamp,
+        hooks: CommitHooks<'_>,
+    ) -> Result<CommittedTx, PackageCommitError> {
+        self.commit_package_files_inner(install, trees, config, make_executable, at, Some(hooks))
+    }
+
+    fn commit_package_files_inner(
         &self,
         install: &PackageInstall,
         trees: &[PackageTree<'_>],
         config: Option<&PackageConfig>,
         mut make_executable: impl FnMut(&Path) -> io::Result<()>,
         at: UtcTimestamp,
+        #[cfg(test)] hooks: Option<CommitHooks<'_>>,
     ) -> Result<CommittedTx, PackageCommitError> {
         let prepared = self.begin(TxOp::Install, at)?;
         let written = trees
@@ -177,10 +212,19 @@ impl PackagesDb {
             .try_for_each(|tree| write_tree(tree, self.hardening.as_ref(), &mut make_executable))
             .map_err(PackageCommitError::FilesUnwritten);
         let committed = written.and_then(|()| {
-            self.install_package_with_config_tx(&prepared, install, config, at).map_err(PackageCommitError::Ledger)
+            self.install_package_with_config_tx_inner(
+                &prepared,
+                install,
+                config,
+                at,
+                #[cfg(test)]
+                hooks,
+            )
+            .map_err(PackageCommitError::Ledger)
         });
         if committed.is_err() {
             self.abort(&prepared, at).ok();
+            self.collect_garbage().ok();
         }
         committed
     }

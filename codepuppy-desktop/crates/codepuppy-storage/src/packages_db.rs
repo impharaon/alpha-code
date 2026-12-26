@@ -324,6 +324,14 @@ impl RecoveryReport {
     }
 }
 
+/// Test-only commit-boundary hooks used by crash-recovery tests to pause inside the real
+/// install path right after staging files/secrets and right after SQLite commits.
+#[cfg(test)]
+pub(super) struct CommitHooks<'a> {
+    pub before_commit: Option<&'a dyn Fn(&[(String, String)])>,
+    pub after_commit: Option<&'a dyn Fn(&CommittedTx)>,
+}
+
 /// Exclusive in-process claim on one `prepared` transaction while it stages files and commits.
 struct PreparedTxClaim<'a> {
     in_flight: &'a Mutex<HashSet<String>>,
@@ -838,6 +846,24 @@ impl PackagesDb {
         config: Option<&PackageConfig>,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
+        self.install_package_with_config_tx_inner(
+            prepared,
+            install,
+            config,
+            at,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(super) fn install_package_with_config_tx_inner(
+        &self,
+        prepared: &PreparedTx,
+        install: &PackageInstall,
+        config: Option<&PackageConfig>,
+        at: UtcTimestamp,
+        #[cfg(test)] hooks: Option<CommitHooks<'_>>,
+    ) -> Result<CommittedTx, PackagesDbError> {
         self.require_recovered()?;
         let _claim = self.claim_prepared(prepared)?;
         validate_install(install)?;
@@ -858,6 +884,10 @@ impl PackagesDb {
             Some(cfg) => self.stage_secrets(prepared, &package_key, cfg)?,
             None => Vec::new(),
         };
+        #[cfg(test)]
+        if let Some(before) = hooks.as_ref().and_then(|hooks| hooks.before_commit) {
+            before(&written);
+        }
         let after = AfterCommit::PACKAGE_CHANGE;
         let after_json = after.encode()?;
         let tx = prepared.tx_id.as_str();
@@ -891,12 +921,17 @@ impl PackagesDb {
             }
             Ok(())
         })?;
-        Ok(CommittedTx {
+        let committed = CommittedTx {
             tx_id: prepared.tx_id.clone(),
             staging: Some(prepared.staging.clone()),
             after,
             proof: LedgerCommit(()),
-        })
+        };
+        #[cfg(test)]
+        if let Some(after_hook) = hooks.as_ref().and_then(|hooks| hooks.after_commit) {
+            after_hook(&committed);
+        }
+        Ok(committed)
     }
 
     /// Rolls back a prepared transaction: marks it `aborted` before removing its staging and

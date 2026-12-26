@@ -664,7 +664,7 @@ const foundation: FoundationInputs = {
 test("§6.8: all 15 architecture, runtime, permission and plan-table inputs are locked to one merged documentation commit", () => {
   expect(snapshotNames.length).toBe(15)
   expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
-  expect(lock.commit).toBe("ddb958e1d445ff5fa6970068170b8aa5dc2a4173")
+  expect(lock.commit).toBe("50b99b122d5ff92f1b21b192a0048e19ee952317")
   expect(verifySnapshot()).toBe(lock.commit)
   for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json", "permission-acceptance.json", "permission-evidence.schema.json", "plan-tables.json"]) {
     const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))

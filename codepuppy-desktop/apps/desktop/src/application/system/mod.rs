@@ -120,6 +120,8 @@ pub(crate) struct SystemWindow {
     is_in_front: bool,
     /// The chats it showed or began, also those it left again.
     chats: BTreeSet<SessionId>,
+    /// The current application-wide quit request was already handed to this window.
+    quit_asked: bool,
 }
 
 impl SystemWindow {
@@ -139,14 +141,40 @@ impl SystemWindow {
 
 impl WindowPart for SystemWindow {
     fn forget(&mut self) -> Self {
-        // No clear changes what is in front.
-        let kept = Self { is_in_front: self.is_in_front, ..Self::default() };
+        // No clear changes what is in front or whether this window already took a pending quit.
+        let kept = Self { is_in_front: self.is_in_front, quit_asked: self.quit_asked, ..Self::default() };
         std::mem::replace(self, kept)
     }
 
     fn take_back(&mut self, mut left: Self, _: bool) {
         left.chats.append(&mut self.chats);
-        *self = Self { is_in_front: self.is_in_front, ..left };
+        *self = Self { is_in_front: self.is_in_front, quit_asked: self.quit_asked, ..left };
+    }
+}
+
+impl Own<'_, SystemScope> {
+    /// Marks a fresh application-wide quit request so any open or later window hands it to the shell once.
+    pub(in crate::application) fn request_quit(&mut self) {
+        self.wants_to_quit = true;
+        for window in self.windows() {
+            if let Some(part) = self.window(window) {
+                part.quit_asked = false;
+            }
+        }
+    }
+
+    /// Clears any earlier application-wide quit request when a new relaunch or update hand-over starts or fails.
+    pub(in crate::application) fn clear_quit(&mut self) {
+        self.wants_to_quit = false;
+    }
+
+    /// Whether `window` should hand the active application-wide quit request to the shell on this poll.
+    pub(in crate::application) fn take_quit_for(&mut self, window: WindowId) -> bool {
+        if !self.wants_to_quit {
+            return false;
+        }
+        let Some(part) = self.window(window) else { return false };
+        !std::mem::replace(&mut part.quit_asked, true)
     }
 }
 
@@ -222,40 +250,29 @@ impl HostCore {
     /// The application quits and opens again. What it works on ends with it, as with any other end.
     pub(super) fn relaunch(&mut self, window: WindowId) -> Result<(), HostError> {
         const NOT_OPENED: HostError = HostError::OperationRefused(Message::RelaunchFailed);
+        self.own::<SystemScope>().clear_quit();
         let again = self.system.relaunch.clone().ok_or(NOT_OPENED)?;
         let arrange = move || -> Settle<SystemScope> {
             let arranged = again.once_ended();
-            Box::new(move |_, _, effects| match arranged {
+            Box::new(move |own, _, effects| match arranged {
                 Ok(()) => {
                     effects.settle(SystemEffect::Quit);
                     None
                 }
-                Err(_) => Some(NOT_OPENED),
+                Err(_) => {
+                    own.clear_quit();
+                    Some(NOT_OPENED)
+                }
             })
         };
         Ok(self.submit(Job::on(LaneName::Files, arrange).asked_in(window).within(&[]))?)
     }
 
     /// Has the application quit, as its menu does. The request belongs to the application rather than a single
-    /// window so closing another window or having none left never drops it.
+    /// window so closing another window or having none left never drops it, while each open window hands it to the
+    /// shell at most once per request.
     fn quit(&mut self) {
-        self.system.wants_to_quit = true;
-        self.deliver_quit();
-    }
-
-    /// Delivers a pending application-wide quit request to every open window (deduplicated) and wakes idle or
-    /// hidden windows to take it.
-    pub(super) fn deliver_quit(&mut self) {
-        if !self.system.wants_to_quit || self.kernel.is_ending || self.kernel.has_ended {
-            return;
-        }
-        for window in self.windows.ids() {
-            if let Some(state) = self.windows.get_mut(&window)
-                && !state.asks.iter().any(|ask| matches!(ask, SystemAsk::Quit))
-            {
-                state.asks.push(SystemAsk::Quit);
-            }
-        }
+        self.own::<SystemScope>().request_quit();
         self.kernel.waker.wake();
     }
 }

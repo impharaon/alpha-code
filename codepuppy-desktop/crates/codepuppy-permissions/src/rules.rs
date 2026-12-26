@@ -26,7 +26,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 
 use crate::egress_cua::normalize_egress_host;
-use crate::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk, path_within};
+use crate::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
 
 /// The only supported capability rules document version.
 pub const CAPABILITY_RULES_VERSION: u32 = 1;
@@ -94,8 +94,11 @@ impl PolicySelector {
             Self::Tool(tool) => facts.canonical_tool_id == *tool,
             Self::DirectoryScope(dir) => {
                 let targets = directory_targets(facts);
-                let covered =
-                    |target: &Option<String>| target.as_deref().is_some_and(|path| path_within(path, dir.as_str()));
+                let covered = |target: &Option<String>| {
+                    target
+                        .as_deref()
+                        .is_some_and(|path| crate::directory_fence::directory_path_covers(dir.as_str(), path))
+                };
                 match purpose {
                     MatchPurpose::Grant => !targets.is_empty() && targets.iter().all(covered),
                     // A target that cannot be placed cannot be shown to lie outside the scope.
@@ -336,7 +339,12 @@ impl CapabilityGrant {
     }
 
     /// Whether this grant covers one requested resource (`capabilityRulesAllow`).
+    /// Folder grants (`external_directory` and `external_directory_read`) treat `*` and `?` in the
+    /// folder's name as literal characters and cover only that literal folder and paths below it.
     pub fn covers(&self, resource: &str) -> bool {
+        if self.action == EXTERNAL_DIRECTORY_ACTION || self.action == EXTERNAL_DIRECTORY_READ_ACTION {
+            return folder_grant_covers(&self.resource, self.exact, resource);
+        }
         if self.exact { resource == self.resource } else { wildcard_match(resource, &self.resource) }
     }
 
@@ -502,8 +510,76 @@ pub fn persistable_rules_for_call(
     (!rules.is_empty()).then_some(rules).ok_or(RulesDocumentError::NotPersistable)
 }
 
+/// Normalizes a folder path for literal folder-rule comparison, optionally stripping one trailing
+/// `/*` card wildcard suffix. Rejects empty paths, filesystem roots and `..` traversal segments.
+pub fn normalize_literal_folder_path(raw: &str, strip_trailing_wildcard: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    let is_unc = trimmed.starts_with("//") || trimmed.starts_with("\\\\");
+    let mut normalized = trimmed.replace('\\', "/");
+    if strip_trailing_wildcard && let Some(stripped) = normalized.strip_suffix("/*") {
+        normalized = stripped.to_owned();
+    }
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if !is_unc {
+        while normalized.contains("//") {
+            normalized = normalized.replace("//", "/");
+        }
+    }
+    if normalized.is_empty() || normalized.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    let is_drive_only = matches!(normalized.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic());
+    let has_path = normalized.starts_with('/')
+        || matches!(normalized.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+        || normalized
+            .split_once(':')
+            .is_some_and(|(prefix, rest)| !prefix.is_empty() && rest.starts_with('/') && rest.len() > 1);
+    (!is_drive_only && has_path).then_some(normalized)
+}
+
+fn folder_grant_covers(rule_resource: &str, exact: bool, requested: &str) -> bool {
+    let Some(rule_folder) = normalize_literal_folder_path(rule_resource, !exact) else {
+        return false;
+    };
+    let Some(target) = normalize_literal_folder_path(requested, true) else {
+        return false;
+    };
+    crate::directory_fence::directory_path_covers(&rule_folder, &target)
+}
+
+/// The exact literal folder rules that remember a read-only external directory card (`external_directory_read`):
+/// strips at most one trailing `/*` card suffix so `*` and `?` in the folder's own name are stored as literal
+/// characters (`exact: true`), collapsing any subfolder already covered by an ancestor in `resources`.
+pub fn literal_folder_read_rules(resources: &[String], saved_at: SavedAt) -> Option<Vec<CapabilityRule>> {
+    let mut folders: Vec<String> = Vec::new();
+    for raw in resources {
+        let folder = normalize_literal_folder_path(raw, true)?;
+        if folders.iter().any(|open| crate::directory_fence::directory_path_covers(open, &folder)) {
+            continue;
+        }
+        folders.retain(|open| !crate::directory_fence::directory_path_covers(&folder, open));
+        folders.push(folder);
+    }
+    let mut rules = Vec::with_capacity(folders.len());
+    for folder in folders {
+        let grant = CapabilityGrant {
+            action: EXTERNAL_DIRECTORY_READ_ACTION.to_owned(),
+            resource: folder,
+            exact: true,
+            saved_at: saved_at.clone(),
+        };
+        if grant.validate().is_err() {
+            return None;
+        }
+        rules.push(CapabilityRule::from(grant));
+    }
+    (!rules.is_empty()).then_some(rules)
+}
+
 /// The capability rules that remember what a non-shell capability request explicitly named in
-/// `request.save` (`edit`, `read`, `external_directory` read, `webfetch`, `task`, …). Returns `None`
+/// `request.save` (`edit`, `read`, `webfetch`, `task`, …). Returns `None`
 /// when `action` or `save` carries nothing persistable.
 pub fn capability_rules_from_save(action: &str, save: &[String], saved_at: SavedAt) -> Option<Vec<CapabilityRule>> {
     if action.is_empty() {
@@ -927,11 +1003,20 @@ impl CapabilityRulesDocument {
         self.grants_for(partition).iter().cloned().map(CapabilityRule::from).collect()
     }
 
-    /// Whether the user allowed every command of this call for good in `partition`: each command has
-    /// an exact `shell` grant saved there, matching `capabilityRulesAllow` of `ext`.
+    /// Whether the user allowed every command (or directory-write target) of this call for good in
+    /// `partition`, matching `capabilityRulesAllow` of `ext`.
     pub fn remembers(&self, partition: &PolicyPartition, facts: &ApprovalFacts) -> bool {
-        let Some(commands) = shell_commands(facts) else { return false };
         let grants = self.grants_for(partition);
+        if let Some(targets) = &facts.target_identity {
+            return targets.iter().all(|target| {
+                grants.iter().any(|grant| {
+                    grant.action == EXTERNAL_DIRECTORY_ACTION
+                        && !grant.exact
+                        && grant.covers(target.canonical_dir.as_str())
+                })
+            });
+        }
+        let Some(commands) = shell_commands(facts) else { return false };
         commands
             .iter()
             .all(|command| grants.iter().any(|grant| grant.exact && grant.key() == (SHELL_ACTION, command.as_str())))

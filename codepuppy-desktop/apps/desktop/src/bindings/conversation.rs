@@ -15,9 +15,10 @@ use codepuppy_contracts::session::{
     ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat,
 };
 use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
-use codepuppy_permissions::can_remember_request;
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
+use codepuppy_permissions::{can_remember_request, remembers_all_project_edits};
+use codepuppy_platform::package_managers::Work;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
     AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
@@ -666,13 +667,49 @@ pub fn approval_view(
     } else {
         session.chat_name(&asked.session).filter(|title| !title.trim().is_empty())
     };
+    // "Always" is offered only where it can be remembered without widening it.
+    let mut allow_always = can_remember_request(&asked.facts, asked.remember.as_ref());
+    let mut lines: Vec<String> = Vec::new();
+    if !asked.installs.is_empty() {
+        // What is allowed: which folder is written, and by whom.
+        for to in &asked.installs {
+            let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
+            let is_new = to.work == Work::Installs;
+            lines.push(catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs));
+        }
+    }
+    match &asked.facts.action {
+        ApprovalAction::ComputerUse { .. } => {
+            // It is allowed for the session at most, which the card says next to the button.
+            let [always, session_label] =
+                [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
+            allow_always = true;
+            lines.push(format!("{always}：{session_label}"));
+        }
+        ApprovalAction::NetworkTunnel { destination } => {
+            if asked.egress_idle {
+                lines.push(catalog.text(Message::ApprovalConnectionIdle).to_owned());
+            }
+            lines.push(catalog.text(Message::ApprovalConnectionUntilQuit).to_owned());
+            let site = site_words(destination.host(), catalog);
+            if !site.is_empty() {
+                lines.push(site);
+            }
+        }
+        ApprovalAction::Write if allow_always && remembers_all_project_edits(&asked.facts, asked.remember.as_ref()) => {
+            let [always, project, files] =
+                [Message::ApprovalAllowAlways, Message::CustomizationScopeProject, Message::PaletteFiles]
+                    .map(|message| catalog.text(message));
+            lines.push(format!("{always}：{project} · {files}"));
+        }
+        _ => {}
+    }
     let card = InlineApprovalView {
         title: asked.title.clone(),
-        scope_detail: String::new(),
+        scope_detail: lines.join("\n").trim().to_owned(),
         source,
         risk: effective_risk(&asked.facts, asked.declared_risk),
-        // "Always" is offered only where it can be remembered without widening it.
-        allow_always: can_remember_request(&asked.facts, asked.remember.as_ref()),
+        allow_always,
     };
     let owner = session.timeline(&asked.session);
     let subject = approval_subject(&asked.facts, owner.and_then(|chat| own_part(chat, &asked.facts.canonical_tool_id)));
@@ -730,6 +767,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                         comments: comments.len().max(item.comments),
                         tier: item.tier.or(runs_in).filter(|runs| Some(*runs) != props.tier),
                         is_on_its_way: true,
+                        stays_in_old_engine: false,
                     });
                 }
             }
@@ -762,6 +800,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                     comments: comments.len(),
                     tier: queued_tier,
                     is_on_its_way: false,
+                    stays_in_old_engine: session.stays_in_old_fence(timeline.session_id(), &queued.id),
                 }
             })
             .collect();

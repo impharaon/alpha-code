@@ -1474,10 +1474,12 @@ fn a_chat_says_how_full_it_is_and_is_summed_up() {
     press(&mut rt, CONTEXT_BUTTON);
     press(&mut rt, COMPACT);
     until(&mut rt, "the request", |_| world.engine.state().compacted == [session.clone()]);
+    // Ruling (I-41, permissions): the tier that is shown is the tier that runs; Compact switches to the user's
+    // choice (`ReadOnly`) before running instead of keeping the previously submitted `FullUnsandboxed`.
     let compact = EngineControl::Compact {
         session: SessionId::new(session.as_str()).unwrap(),
         directory: world.directory().clone(),
-        tier: Some(PermissionTier::FullUnsandboxed),
+        tier: Some(PermissionTier::ReadOnly),
     };
     poll_until(&host, "its answer", |host| host.engine_controls().last() == Some(&(compact.clone(), Ok(()))));
     assert!(node(&rt, CONTEXT_GROUPS).is_none(), "it closed");

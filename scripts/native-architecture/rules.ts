@@ -152,16 +152,25 @@ export function checkPolicy(policy: Policy, contracts: Record<string, { writer: 
   assert.equal(contracts.UserSettingsV1.writer, resources.settings.writer, "G1 document owner")
   assert.equal(contracts.SettingsWriteResult.writer, resources.settings.writer, "G1 submission owner")
 
-  const layoutOwners: Record<string, { kind: string; writer?: string }> = policy.configuration.layoutOwners
+  const layoutOwners: Record<string, { kind: string; writer?: string; path?: string; nativeOnly?: boolean }> = policy.configuration.layoutOwners
+  const sharedKeys = Object.entries(layoutOwners).filter(([, s]) => !s.nativeOnly).map(([k]) => k).sort()
   assert.deepEqual(
-    Object.keys(layoutOwners).sort(),
+    sharedKeys,
     LIVE_LAYOUT_ENTRIES.map(([key]) => key).sort(),
     "G1 LAYER_LAYOUT keys drifted from policy layoutOwners",
   )
   assert.equal(layoutOwners.ui?.kind, "retired-in-native", "G1 state/ui bypass must stay retired")
   assert.equal(layoutOwners.chatArchiveCursor?.kind, "relocated-to-state-cloud", "G1 archive cursor must live in state/cloud")
+  const seenNativePaths = new Set<string>()
   for (const [key, spec] of Object.entries(layoutOwners)) {
     if (spec.writer) assert(Object.hasOwn(writers, spec.writer), "G1 unknown layout writer " + key)
+    if (spec.nativeOnly === undefined) continue
+    assert.equal(spec.nativeOnly, true, "G1 nativeOnly must be true when present on " + key)
+    assert(typeof spec.path === "string" && spec.path && !spec.path.startsWith("/") && !spec.path.split("/").includes(".."),
+      "G1 invalid nativeOnly path on " + key)
+    assert(!seenNativePaths.has(spec.path), "G1 duplicate nativeOnly path " + spec.path)
+    seenNativePaths.add(spec.path)
+    if (spec.kind !== "directory") assert(spec.writer, "G1 nativeOnly entry missing writer " + key)
   }
   for (const staticName of policy.configuration.staticContracts) {
     assert(Object.hasOwn(contracts, staticName), "G1 missing static config contract " + staticName)
@@ -420,6 +429,74 @@ export function checkManifests(
     const layer = pkg ? rules.layers.get(pkg) : undefined
     assert(pkg && layer, "G4 unregistered package source " + file)
     checkRustSource(file, raw, pkg, layer, rules.policy)
+  }
+  if (files.has("crates/codepuppy-storage/src/layout.rs")) checkNativeLayoutOwners(files, rules.policy)
+}
+
+/** Verifies every `nativeOnly` layout entry in `architecture.json` against `layout.rs` and its single writer store. */
+export function checkNativeLayoutOwners(files: Map<string, string>, policy: Policy) {
+  const layoutOwners = policy.configuration.layoutOwners as Record<string, { kind: string; writer?: string; path?: string; nativeOnly?: boolean }>
+  const nativeEntries = Object.entries(layoutOwners).filter(([, spec]) => spec.nativeOnly)
+  if (!nativeEntries.length) return
+  const layoutFile = "crates/codepuppy-storage/src/layout.rs"
+  const layoutRaw = files.get(layoutFile)
+  assert(layoutRaw, "G1 nativeOnly layout verification requires " + layoutFile)
+  const layoutToks = stripCfgTestTokens(lexRust(layoutRaw, layoutFile), layoutFile)
+  const layoutKeyRel = new Map<string, string>()
+  const cloudFileRel = new Map<string, string>()
+  const layoutDirs = new Set<string>()
+  const strConsts = (toks: RustToken[]) => {
+    const out = new Map<string, string>()
+    for (let i = 0; i < toks.length - 6; i += 1) {
+      if (toks[i]!.value === "const" && toks[i + 1]!.kind === "ident" && toks[i + 2]!.value === ":") {
+        const eq = toks.findIndex((t, j) => j > i + 2 && j < i + 10 && t.value === "=")
+        if (eq !== -1 && toks[eq + 1]?.kind === "string") out.set(toks[i + 1]!.value, toks[eq + 1]!.value)
+      }
+    }
+    return out
+  }
+  for (const val of strConsts(layoutToks).values()) layoutDirs.add(val)
+  for (let i = 0; i < layoutToks.length - 5; i += 1) {
+    if (layoutToks[i + 1]!.value === "::" && layoutToks[i + 2]!.kind === "ident" && layoutToks[i + 3]!.value === "=" && layoutToks[i + 4]!.value === ">" && layoutToks[i + 5]?.kind === "string") {
+      if (layoutToks[i]!.value === "LayoutKey") { layoutKeyRel.set(layoutToks[i + 2]!.value, layoutToks[i + 5]!.value); layoutDirs.add(layoutToks[i + 5]!.value) }
+      if (layoutToks[i]!.value === "CloudStateFile") cloudFileRel.set(layoutToks[i + 2]!.value, layoutToks[i + 5]!.value)
+    }
+  }
+  const writersByPath = new Map<string, Set<string>>()
+  for (const [file, raw] of files) {
+    if (!file.startsWith("crates/codepuppy-storage/src/") || !file.endsWith(".rs") || /(?:^|\/)tests\.rs$|_test\.rs$|\/tests\//.test(file)) continue
+    const toks = stripCfgTestTokens(lexRust(raw, file), file)
+    const consts = strConsts(toks)
+    const hasWrite = toks.some((t, i) => t.value === "write_durable" || (t.value === "DocumentFile" && toks[i + 1]?.value === "::" && toks[i + 2]?.value === "new"))
+    if (!hasWrite) continue
+    const record = (p: string | undefined) => { if (p) writersByPath.set(p, (writersByPath.get(p) ?? new Set()).add(file)) }
+    for (let i = 0; i < toks.length - 4; i += 1) {
+      if (toks[i]!.value === "cloud_state_path" && toks[i + 1]!.value === "(") {
+        let specific: string | undefined
+        for (let j = i + 2; j < Math.min(toks.length - 2, i + 12); j += 1) {
+          if (toks[j]!.value === "CloudStateFile" && toks[j + 1]!.value === "::" && toks[j + 2]!.kind === "ident") { specific = cloudFileRel.get(toks[j + 2]!.value); break }
+        }
+        if (specific) record(specific)
+        else for (const p of cloudFileRel.values()) record(p)
+      }
+      if (toks[i]!.value === "LayoutKey" && toks[i + 1]!.value === "::" && toks[i + 2]!.kind === "ident" && toks[i + 3]!.value === ")" && toks[i + 4]!.value === "." && toks[i + 5]?.value === "join" && toks[i + 6]?.value === "(") {
+        const base = layoutKeyRel.get(toks[i + 2]!.value)
+        const arg = toks[i + 7]
+        const seg = arg?.kind === "string" ? arg.value : arg?.kind === "ident" ? consts.get(arg.value) : undefined
+        if (base && seg) record(`${base}/${seg}`)
+      }
+    }
+  }
+  for (const [key, spec] of nativeEntries) {
+    const p = spec.path!
+    if (spec.kind === "directory") {
+      assert(layoutDirs.has(p), `G1 nativeOnly directory ${key} (${p}) missing from ${layoutFile}`)
+      continue
+    }
+    const parent = posix.dirname(p)
+    assert(layoutDirs.has(parent), `G1 nativeOnly ${key} (${p}) parent ${parent} missing from ${layoutFile}`)
+    const stores = [...(writersByPath.get(p) ?? [])].sort()
+    assert.equal(stores.length, 1, `G1 nativeOnly ${key} (${p}, writer ${spec.writer}) expected 1 storage writer, found ${stores.length}: ${stores.join(", ") || "none"}`)
   }
 }
 
@@ -934,12 +1011,15 @@ export function collectQualifiedPaths(tokens: RustToken[]): string[][] {
   return paths
 }
 
-function matchesControlledLayoutLiteral(rawValue: string) {
+function matchesControlledLayoutLiteral(rawValue: string, policy?: Policy) {
   const norm = rawValue.trim().replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").replace(/\/+$/, "")
   if (!norm) return false
-  if (LAYOUT_REL_PATHS.has(norm)) return true
-  if (CONTROLLED_FILE_BASENAMES.has(posix.basename(norm))) return true
-  for (const rel of LAYOUT_REL_PATHS) {
+  const nativePaths = Object.values((policy?.configuration?.layoutOwners ?? {}) as Record<string, { path?: string; nativeOnly?: boolean }>)
+    .filter(s => s.nativeOnly && s.path).map(s => s.path!)
+  if (LAYOUT_REL_PATHS.has(norm) || nativePaths.includes(norm)) return true
+  const base = posix.basename(norm)
+  if (CONTROLLED_FILE_BASENAMES.has(base) || nativePaths.some(p => /\.[a-z0-9]+$/i.test(p) && posix.basename(p) === base)) return true
+  for (const rel of [...LAYOUT_REL_PATHS, ...nativePaths]) {
     if (!rel.includes("/")) continue
     if (norm.startsWith(rel + "/") || norm.endsWith("/" + rel) || norm.includes("/" + rel + "/")) return true
   }
@@ -1126,7 +1206,7 @@ function checkRustSource(file: string, raw: string, pkg: string, layer: Layer, p
   if (pkg !== "codepuppy-storage") {
     for (const tok of prod) {
       if (tok.kind === "string") {
-        assert(!matchesControlledLayoutLiteral(tok.value),
+        assert(!matchesControlledLayoutLiteral(tok.value, policy),
           "G1 " + file + ": use codepuppy-storage layout instead of hardcoded path " + tok.text)
       }
     }

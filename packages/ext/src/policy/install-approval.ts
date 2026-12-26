@@ -13,8 +13,15 @@ const LIMIT = 256
 /** How a command ended: `stopped` by the user, or by itself. */
 export type CommandEnd = "worked" | "failed" | "stopped"
 type Call = { sessionID: string; messageID: string; callID: string }
+type ApprovalSource = "card" | "saved"
 /** `requests` is what its card stands for, in `cwd`: the whole line, and each of its installs. None where nobody saw one. */
-type Approval = { commands: readonly (readonly string[])[]; cwd: string; requests: readonly (readonly string[])[]; isSaved: () => boolean }
+type Approval = {
+  commands: readonly (readonly string[])[]
+  cwd: string
+  requests: readonly (readonly string[])[]
+  source: ApprovalSource
+  isSaved: () => boolean
+}
 const approvals = new Map<string, Approval>()
 /** The approved calls whose command was started: only one that the user let run has a result. */
 const started = new Map<string, Approval>()
@@ -26,6 +33,12 @@ const folders = new Set<string>()
 
 const keyOf = (call: Call) => JSON.stringify([call.sessionID, call.messageID, call.callID])
 const placeOf = (sessionID: string, cwd: string) => JSON.stringify([sessionID, cwd])
+
+function clearFailedRequests(sessionID: string, cwd: string, requests: readonly (readonly string[])[]) {
+  const known = failed.get(placeOf(sessionID, cwd))
+  if (!known) return
+  for (const request of requests) known.delete(JSON.stringify(request))
+}
 
 function keep<Value>(all: Map<string, Value>, key: string, value: Value) {
   all.delete(key)
@@ -40,9 +53,17 @@ function keep<Value>(all: Map<string, Value>, key: string, value: Value) {
  * The user is asked about `call`, or allowed what it does before. `card` is what the card of it stands for in `cwd`: `line` is every
  * command of the request, `installs` those of them whose words are `commands`; `isSaved` says whether the user allowed it for good.
  */
-export function recordInstallApproval(call: Call, commands: readonly (readonly string[])[], card?: { cwd: string; line: readonly string[]; installs: readonly string[]; isSaved: () => boolean }) {
-  if (commands.length) keep(approvals, keyOf(call), { commands, cwd: card?.cwd ?? "", requests: card ? [card.line, ...card.installs.map((install) => [install])] : [], isSaved: card?.isSaved ?? (() => true) })
-  else approvals.delete(keyOf(call))
+export function recordInstallApproval(
+  call: Call,
+  commands: readonly (readonly string[])[],
+  card?: { cwd: string; line: readonly string[]; installs: readonly string[]; isSaved: () => boolean; saved?: boolean },
+) {
+  if (commands.length) {
+    const requests = card ? [card.line, ...card.installs.map((install) => [install])] : []
+    const source: ApprovalSource = !card || card.saved ? "saved" : "card"
+    if (source === "saved" && card) clearFailedRequests(call.sessionID, card.cwd, requests)
+    keep(approvals, keyOf(call), { commands, cwd: card?.cwd ?? "", requests, source, isSaved: card?.isSaved ?? (() => true) })
+  } else approvals.delete(keyOf(call))
 }
 
 export function takeInstallApproval(call: Call): readonly (readonly string[])[] {
@@ -50,7 +71,11 @@ export function takeInstallApproval(call: Call): readonly (readonly string[])[] 
   const approval = approvals.get(key)
   approvals.delete(key)
   if (!approval) return []
-  keep(started, key, approval)
+  // When the user answered the card with "always allow", the rule is already saved when execution starts:
+  // record `source: "saved"` now so revoking that rule mid-install never turns a failure into an "allow once" retry.
+  const source: ApprovalSource = approval.source === "saved" || approval.isSaved() ? "saved" : "card"
+  if (source === "saved") clearFailedRequests(call.sessionID, approval.cwd, approval.requests)
+  keep(started, key, { ...approval, source })
   return approval.commands
 }
 
@@ -74,8 +99,9 @@ export function settleInstall(call: Call, end: CommandEnd | undefined): readonly
   started.delete(key)
   outcomes.delete(key)
   if (end === "failed" || (end === "worked" && installs.some((install) => install.fenced))) {
-    // The rule answers for the next try, for as long as the user lets it.
-    if (requests.length && !approval?.isSaved()) keep(failed, place, new Map([...(failed.get(place) ?? []), ...requests.map((request) => [request, call] as const)]))
+    // Only a one-time card approval (`source === "card"`) establishes retry eligibility; a saved rule answers only while it stands.
+    if (requests.length && approval?.source === "card" && !approval.isSaved())
+      keep(failed, place, new Map([...(failed.get(place) ?? []), ...requests.map((request) => [request, call] as const)]))
   } else for (const request of requests) failed.get(place)?.delete(request)
   return installs
 }

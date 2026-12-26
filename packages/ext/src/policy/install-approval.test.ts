@@ -85,7 +85,7 @@ test("a compound install saved per command in capability-rules.json is read by l
     writeDoc([
       { action: "shell", resource: "npm i -g cp-third", effect: "allow", match: "exact", at },
       { action: "shell", resource: "cp-third", effect: "allow", match: "exact", at },
-      { action: "external_directory_read", resource: "/outside/sub/*", effect: "allow", at },
+      { action: "external_directory_read", resource: "/outside/sub", effect: "allow", match: "exact", at },
     ])
 
     const readSaved = () => loadCapabilityRules(file, "anonymous", "prj_1", "user-global")
@@ -119,6 +119,82 @@ test("a compound install saved per command in capability-rules.json is read by l
     expect(coversInstall(line)).toBe(false)
     expect(approvedBefore("ses_compound", line)).toBe(false)
     expect(approvedBefore("ses_compound", [line[0]!])).toBe(false)
+
+    // Item 1: permanent allow chosen on the card, then revoked WHILE the install is running, must NOT create
+    // a free "allowed once" retry when that running install subsequently fails.
+    const midCall = call("ses_mid_revoke", "call_mid")
+    writeDoc([])
+    recordInstallApproval(midCall, [["npm", "i", "-g", "cp-third"]], {
+      cwd: "/p",
+      line,
+      installs: [line[0]!],
+      isSaved: () => coversInstall([line[0]!]),
+    })
+    // User answers "always allow": desktop persists capability-rules.json before releasing the call.
+    writeDoc([
+      { action: "shell", resource: "npm i -g cp-third", effect: "allow", match: "exact", at },
+      { action: "shell", resource: "cp-third", effect: "allow", match: "exact", at },
+    ])
+    takeInstallApproval(midCall)
+    // While the install is running, the user revokes the permanent rule in Settings.
+    writeDoc([{ action: "shell", resource: "cp-third", effect: "allow", match: "exact", at }])
+    settleInstall(midCall, "failed")
+    expect(approvedBefore("ses_mid_revoke", line)).toBe(false)
+    expect(approvedBefore("ses_mid_revoke", [line[0]!])).toBe(false)
+
+    // Item 1b: if an earlier allow-once failed (`failed` populated), and then a permanent rule runs and is revoked
+    // mid-install before failing, the permanent rule superseded the old one-time retry so the next try still asks.
+    const onceCall = call("ses_supersede", "call_once")
+    writeDoc([])
+    recordInstallApproval(onceCall, [["npm", "i", "-g", "cp-third"]], {
+      cwd: "/p",
+      line,
+      installs: [line[0]!],
+      isSaved: () => coversInstall([line[0]!]),
+    })
+    takeInstallApproval(onceCall)
+    settleInstall(onceCall, "failed")
+    expect(approvedBefore("ses_supersede", [line[0]!])).toBe(true)
+    const savedCall = call("ses_supersede", "call_saved")
+    writeDoc([
+      { action: "shell", resource: "npm i -g cp-third", effect: "allow", match: "exact", at },
+      { action: "shell", resource: "cp-third", effect: "allow", match: "exact", at },
+    ])
+    recordInstallApproval(savedCall, [["npm", "i", "-g", "cp-third"]], {
+      cwd: "/p",
+      line,
+      installs: [line[0]!],
+      isSaved: () => coversInstall([line[0]!]),
+      saved: true,
+    })
+    takeInstallApproval(savedCall)
+    writeDoc([])
+    settleInstall(savedCall, "failed")
+    expect(approvedBefore("ses_supersede", [line[0]!])).toBe(false)
+
+    // Item 3: literal folder rules cover the folder and sub-folders below it on whole path components, never siblings.
+    writeDoc([
+      { action: "external_directory", resource: "/outside/one/*", effect: "allow", at },
+      { action: "external_directory_read", resource: "/outside/QA?", effect: "allow", match: "exact", at },
+      { action: "external_directory_read", resource: "/outside/*", effect: "allow", match: "exact", at },
+    ])
+    for (const [action, probe, expected] of [
+      ["external_directory", "/outside/one/*", true],
+      ["external_directory", "/outside/one/within/*", true],
+      ["external_directory", "/outside/one/within/notes.md", true],
+      ["external_directory", "/outside/one-more/*", false],
+      ["external_directory_read", "/outside/QA?/*", true],
+      ["external_directory_read", "/outside/QA?/within/*", true],
+      ["external_directory_read", "/outside/QA?/notes.md", true],
+      ["external_directory_read", "/outside/QA1/*", false],
+      ["external_directory_read", "/outside/QA1/within/*", false],
+      ["external_directory_read", "/outside/QA?/../QA1/*", false],
+      ["external_directory_read", "/outside/*/*", true],
+      ["external_directory_read", "/outside/*/within/*", true],
+      ["external_directory_read", "/outside/other/*", false],
+    ] as const) {
+      expect(capabilityRulesAllow(readSaved(), action, [probe])).toBe(expected)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

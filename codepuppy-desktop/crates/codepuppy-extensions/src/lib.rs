@@ -19,6 +19,8 @@
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`foreign`]: reading and translating existing Claude Code and Codex setups (MCP servers,
 //!   agents, commands) with immediate secret separation (U-37).
+//! * [`foreign_import`]: pure naming, fingerprinting, idempotency, batch-failure and retry rules
+//!   for foreign-setup takeover imports (U-37).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
 //! * [`container`]: a connector that is a container image, as Docker is asked for it.
@@ -26,6 +28,7 @@
 //! * [`project_extensions`]: what a project brings along that waits for the user, and when they are asked.
 //! * [`project_plugin`]: a plugin of a project as the package the ledger has of it.
 //! * [`reach`]: which services a connector that is on opens the way to.
+//! * [`recovery`]: pure rules for settling interrupted ledger transactions and unfinished loads.
 //! * [`secrets`]: custody state of sealed package credentials (I-44).
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
@@ -54,6 +57,7 @@ pub mod definition;
 pub mod encoding;
 pub mod facts;
 pub mod foreign;
+pub mod foreign_import;
 pub mod governance;
 pub mod host_code;
 pub mod kept_catalog;
@@ -65,6 +69,7 @@ pub mod project_extensions;
 pub mod project_plugin;
 pub mod published;
 pub mod reach;
+pub mod recovery;
 pub mod secrets;
 pub mod settings;
 mod sha256;

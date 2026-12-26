@@ -404,7 +404,7 @@ impl DesktopHost {
         };
         if let Some((key, text)) = core.leave_draft(window, draft) {
             // A refused edit leaves the draft as it was.
-            core.append_draft(&key, &text).ok();
+            core.conversation.append_draft(&key, &text).ok();
             return false;
         }
         if let Some((field, text)) = core.own::<SettingsScope>().leave_setting(window, setting) {

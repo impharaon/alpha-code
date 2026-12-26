@@ -20,6 +20,7 @@ enum DirFault {
     GrantUnfenced,
     GrantAmbiguous,
     PersistFolder,
+    PersistAndRevoke,
     StatMissing,
 }
 
@@ -86,6 +87,22 @@ impl DirectoryApprovalPorts for World {
         }
     }
 
+    fn revoke_fence_directories(
+        &self,
+        directories: &[CanonicalDirectory],
+        _fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        let directories: Vec<&str> = directories.iter().map(CanonicalDirectory::as_str).collect();
+        self.log(format!("revoke:{}", directories.join(",")));
+        if *self.fault.lock().unwrap() == DirFault::PersistAndRevoke {
+            return Err(MutationFailure::Ambiguous {
+                correlation_id: String::from("fence-revoke"),
+                cause: AmbiguousCause::Timeout,
+            });
+        }
+        Ok(())
+    }
+
     fn persist_folder_rules(
         &self,
         _scope: &ApprovalScope,
@@ -93,7 +110,7 @@ impl DirectoryApprovalPorts for World {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let selectors: Vec<_> = rules.iter().map(|rule| &rule.selector).collect();
         self.log(format!("folder-rule:{selectors:?}"));
-        if *self.fault.lock().unwrap() == DirFault::PersistFolder {
+        if matches!(*self.fault.lock().unwrap(), DirFault::PersistFolder | DirFault::PersistAndRevoke) {
             return Err(MutationFailure::definite(StorageFailure::StorageFull));
         }
         Ok(())
@@ -535,4 +552,71 @@ fn directory_write_records_decision_state_before_fence_grant_and_folder_rule() {
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
     assert_eq!(world.calls(), ["restat", "awaiting"], "journal failure must stop before fence grant or folder rule");
     assert!(service.snapshot().pending.contains_key(&request("per_1")));
+}
+
+#[test]
+fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecting() {
+    let facts = write_facts(shown_target());
+
+    // 1) Save fails, immediate revoke succeeds: fence is closed BEFORE `cleared`, then Deny rejects cleanly.
+    let world = World::new(&shown_target());
+    world.fail(DirFault::PersistFolder);
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke", "cleared"]);
+    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert_eq!(&world.calls()[6..], ["rejecting", "reject", "cleared"]);
+
+    // 2) Save fails AND immediate revoke is unconfirmed: record is NOT cleared until Deny confirms fence closed.
+    let world = World::new(&shown_target());
+    world.fail(DirFault::PersistAndRevoke);
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke"]);
+    assert!(service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert_eq!(
+        service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
+        Err(DomainError::FenceGrantUnconfirmed),
+        "Deny must not reply or clear record while fence close remains unconfirmed"
+    );
+    world.fail(DirFault::None);
+    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert_eq!(&world.calls()[6..], ["revoke", "rejecting", "reject", "cleared"]);
+    assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+}
+
+#[test]
+fn literal_directory_coverage_matches_whole_path_components_and_collapses_subfolders() {
+    use crate::partitions::partition_of;
+
+    for (opened, candidate, expected) in [
+        ("/outside/one", "/outside/one", true),
+        ("/outside/one", "/outside/one/within", true),
+        ("/outside/one", "/outside/one/within/deep.txt", true),
+        ("/outside/one", "/outside/one-more", false),
+        ("/outside/one", "/outside", false),
+        ("/outside/QA?", "/outside/QA?", true),
+        ("/outside/QA?", "/outside/QA?/within", true),
+        ("/outside/QA?", "/outside/QA1", false),
+        ("/outside/QA?", "/outside/QA1/within", false),
+        ("/outside/*", "/outside/*", true),
+        ("/outside/*", "/outside/*/within", true),
+        ("/outside/*", "/outside/other", false),
+        ("C:\\outside\\one", "C:/outside/one/within", true),
+        ("/", "/outside/one", false),
+    ] {
+        assert_eq!(directory_path_covers(opened, candidate), expected, "opened={opened} candidate={candidate}");
+    }
+
+    let at = SavedAt::from_utc(UtcTimestamp::from_epoch_millis(1_700_000_000_000));
+    let part = partition_of(&ApprovalScope::User, None).unwrap();
+    let mut doc = CapabilityRulesDocument::default();
+    for path in ["/outside/one/within", "/outside/one", "/outside/QA?", "/outside/QA?/within", "/outside/QA1"] {
+        doc.save(std::slice::from_ref(&part), &[folder_rule(&dir(path), at.clone())]).unwrap();
+    }
+    let expected = vec![dir("/outside/one"), dir("/outside/QA?"), dir("/outside/QA1")];
+    assert_eq!(doc.folders_of(&AccountPartition::Anonymous), expected);
+    assert_eq!(doc.folders_in(std::slice::from_ref(&part)), expected);
+    assert!(doc.remembers(&part, &write_facts(target("/outside/one/within", "/outside/one/within", 1, 9))));
+    assert!(!doc.remembers(&part, &write_facts(target("/outside/one-more", "/outside/one-more", 1, 9))));
 }

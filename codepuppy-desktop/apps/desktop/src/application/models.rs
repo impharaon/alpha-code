@@ -851,7 +851,7 @@ impl HostCore {
 
     fn pick_model(&mut self, window: WindowId, pick: ModelPick) {
         if let Some(key) = self.draft_key(window) {
-            self.pick_for_chat(key, pick);
+            self.conversation.pick_for_chat(key, pick);
         } else if let Some(part) = self.own::<ModelsScope>().window(window) {
             part.early_pick = Some(pick);
         }
@@ -862,7 +862,7 @@ impl HostCore {
         let Some(chat) = self.windows.get(&window).and_then(|state| state.chat.as_ref()) else { return };
         let key = DraftKey { window, workspace: chat.workspace.clone(), session: None };
         if let Some(pick) = self.own::<ModelsScope>().window(window).and_then(|part| part.early_pick.take()) {
-            self.pick_for_chat(key, pick);
+            self.conversation.pick_for_chat(key, pick);
         }
     }
 
@@ -1860,12 +1860,12 @@ impl DesktopHost {
             | ModelsAction::Picker(_)
             | ModelsAction::Providers(_) => return Ok(()),
             ModelsAction::AppendDraft(typed) => {
-                core.append_draft(&key, &typed)?;
+                core.conversation.append_draft(&key, &typed)?;
                 core.composer_typed(window);
                 return Ok(());
             }
             ModelsAction::DeleteBackward => {
-                core.delete_backward(&key)?;
+                core.conversation.delete_backward(&key)?;
                 core.composer_typed(window);
                 return Ok(());
             }

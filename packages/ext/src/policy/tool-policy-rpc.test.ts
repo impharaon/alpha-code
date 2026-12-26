@@ -210,4 +210,52 @@ describe("tool policy RPC with main's writer (I-13 E6)", () => {
       expect(written.records).toEqual(expect.arrayContaining([first, second]))
     }),
   )
+
+  it.live("connector and cloud tool Always Allow persists via real store, allows matching bindingDigest, and re-asks on rebind", () =>
+    Effect.gen(function* () {
+      const { receiveToolPolicyWrite } = yield* Effect.promise(() => import("./store"))
+      const { resolveToolPolicy } = yield* Effect.promise(() => import("./resolver"))
+      const main = mainOverPort(mainBaseDir(), receiveToolPolicyWrite)
+      const { store } = yield* setupWith(createHubBridge(main.port, { log: () => {} }).toolPolicy)
+      const digestA = `sha256:${"a".repeat(64)}`
+      const digestB = `sha256:${"b".repeat(64)}`
+
+      for (const canonical of ["mcp:github:create_issue", "plugin:codepuppy-cloud:cloud_dispatch"] as const) {
+        const record = {
+          selector: { level: "tool" as const, canonical },
+          state: "enabled" as const,
+          bindingDigest: digestA,
+        }
+        expect(Exit.isSuccess(yield* call("setRecord", { record }))).toBe(true)
+      }
+
+      const snap = yield* Effect.promise(() => store.snapshot())
+      expect(snap.user.status).toBe("ok")
+
+      const mcpSubject = (digest: string) => ({
+        identity: { source: "mcp" as const, origin: "github", name: "create_issue" },
+        authority: { kind: "third-party" as const },
+        bindingDigest: digest,
+      })
+      const cloudSubject = (digest: string) => ({
+        identity: { source: "plugin" as const, origin: "codepuppy-cloud", name: "cloud_dispatch" },
+        authority: { kind: "codepuppy-cloud" as const, evidenceDigest: digest },
+      })
+      const caps = { managed: { status: "ok" as const, ruleset: [], sources: [] }, entitlement: "allow" as const }
+
+      // Matching binding digest => allowed without asking.
+      expect(resolveToolPolicy({ subject: mcpSubject(digestA), caps, user: snap.user }).action).toBe("allow")
+      expect(resolveToolPolicy({ subject: cloudSubject(digestA), caps, user: snap.user }).action).toBe("allow")
+
+      // Changed binding digest => asks again with reason binding-changed.
+      expect(resolveToolPolicy({ subject: mcpSubject(digestB), caps, user: snap.user })).toMatchObject({
+        action: "ask",
+        reason: { kind: "binding-changed", level: "tool" },
+      })
+      expect(resolveToolPolicy({ subject: cloudSubject(digestB), caps, user: snap.user })).toMatchObject({
+        action: "ask",
+        reason: { kind: "binding-changed", level: "tool" },
+      })
+    }),
+  )
 })

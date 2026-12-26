@@ -330,7 +330,8 @@ function traceImplMethod(
             else if (last === "Ok") result.guards.push({ outcome: "no-write", at: locateOffset(index.model, fn.node.file, expr.offset), detail: "guard returns Ok without writing" })
           }
         }
-        if (expr.condition.kind === "test" && expr.condition.pattern.kind === "variant" && expr.condition.pattern.segments.at(-1) === "Some" && !expr.otherwise) {
+        const elseIsNoopOk = !expr.otherwise || (expr.otherwise.kind === "block" && expr.otherwise.statements.length === 0 && expr.otherwise.tail?.kind === "call" && expr.otherwise.tail.callee.kind === "path" && expr.otherwise.tail.callee.segments.at(-1) === "Ok")
+        if (expr.condition.kind === "test" && expr.condition.pattern.kind === "variant" && expr.condition.pattern.segments.at(-1) === "Some" && elseIsNoopOk) {
           const testedType = inferExprType(index, fn.node, selfPath, expr.condition.value, scope, sig.generics)
           if (testedType?.kind === "maybe" && testedType.of.kind === "named" && /Store|Journal/.test(shortName(testedType.of.path))) {
             result.guards.push({

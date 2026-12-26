@@ -170,14 +170,41 @@ test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (accou
     at: placeOf("crates/codepuppy-platform/src/credentials.rs", "std::fs::hard_link(&staging, &target)"),
   }))
 
-  // Registry mismatch stays proven-wrong; observed calls never widen allowed registration.
-  expect(impact.allowed.registeredConsumer).toBe("codepuppy-account")
-  expect(impact.verdict.status).toBe("proven-wrong")
-  expect(impact.verdict.provenWrong.map(w => w.kind).sort()).toEqual([
+  // With ddb958e1d445, CredentialSealer declares definedBy=account, consumers=[storage, platform], consumerUses=[account_store, packages_db, web_surface/partitioned].
+  expect(impact.allowed.registeredDefiner).toBe("codepuppy-account")
+  expect(impact.allowed.registeredConsumers).toEqual(["codepuppy-storage", "codepuppy-platform"])
+  expect(impact.verdict.provenWrong).toEqual([])
+  expect(impact.verdict.status).toBe("unknown")
+  // Corrupting consumers/consumerUses (e.g. legacy consumer=codepuppy-account or dropping packages_db) immediately turns proven-wrong.
+  const staleRegInputs: ImpactInputs = {
+    ...baseInputs,
+    moduleStandards: {
+      ...baseInputs.moduleStandards,
+      portTargets: baseInputs.moduleStandards.portTargets.map(item =>
+        item.symbol === "CredentialSealer" ? { symbol: "CredentialSealer", consumer: "codepuppy-account", provider: "codepuppy-platform" } : item,
+      ) as typeof baseInputs.moduleStandards.portTargets,
+    },
+  }
+  const staleReg = analyzePort(withInputs(staleRegInputs), "codepuppy-account::CredentialSealer")
+  expect(staleReg.verdict.status).toBe("proven-wrong")
+  expect(staleReg.verdict.provenWrong.map(w => w.kind).sort()).toEqual([
     "consumer-not-observed",
     "consumer-not-targeted",
     "consumer-not-targeted",
   ])
+  const missingUseInputs: ImpactInputs = {
+    ...baseInputs,
+    moduleStandards: {
+      ...baseInputs.moduleStandards,
+      portTargets: baseInputs.moduleStandards.portTargets.map(item =>
+        item.symbol === "CredentialSealer"
+          ? { ...item, consumerUses: { "codepuppy-storage": ["account_store"], "codepuppy-platform": ["web_surface/partitioned"] } }
+          : item,
+      ) as typeof baseInputs.moduleStandards.portTargets,
+    },
+  }
+  const missingUse = analyzePort(withInputs(missingUseInputs), "codepuppy-account::CredentialSealer")
+  expect(missingUse.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "consumer-use-not-targeted" }))
   // Unknowns are not doubled into `difference`.
   expect(impact.difference.some(d => d.kind === "path-unknown")).toBe(false)
 
@@ -223,8 +250,9 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
   expect(impact.delegation.find(d => d.type === "NoPorts")?.forMethod).toBe("refuses")
   expect(impact.delegation.find(d => d.type === "JournalOnly")?.forMethod).toBe("refuses")
 
-  // Two distinct persisted documents, actually read through DocumentFile::commit -> write_durable (domain_stores.rs:43).
-  expect(impact.finalWriters.kind).toBe("writes")
+  // Two persisted documents read through DocumentFile::commit -> write_durable, plus EngineToolPolicySave::save_tool_policy
+  // (engine RPC via closure at approvals.rs:54) honestly flagged as opaque-delegation unknown.
+  expect(impact.finalWriters.kind).toBe("unknown")
   expect(impact.finalWriters.compared).toEqual({ file: true, sqlite: "not-compared" })
   expect(impact.finalWriters.conflicts).toEqual([])
   expect(impact.finalWriters.targets.map(w => ({
@@ -240,8 +268,11 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
     { package: "codepuppy-storage", type: "DocumentFile", method: "commit", binding: "direct", path: "state/policy/capability-rules.json", owner: "codepuppy-permissions", at: placeOf("crates/codepuppy-storage/src/domain_stores.rs", "write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())") },
   ])
   expect(impact.provider.delegated.map(p => `${p.package}::${p.type}`)).toContain("codepuppy-storage::PolicyJsonStores")
-  expect(impact.verdict.status).toBe("known")
-  expect(impact.verdict.unknown).toEqual([])
+  expect(impact.verdict.status).toBe("unknown")
+  expect(impact.verdict.unknown).toEqual([expect.objectContaining({
+    kind: "opaque-delegation",
+    at: placeOf("apps/desktop/src/application/approvals.rs", ".map(|engine| engine.save_tool_rule(demand, directory, of, record))"),
+  })])
   expect(impact.verdict.provenWrong).toEqual([])
   const compact = compactReport(impact)
   expect(compact.lines.length).toBeLessThanOrEqual(40)
@@ -254,10 +285,16 @@ test.if(hasRealWorkspace)("impact --port sample 3: Ports::record_decision_state 
   const impact = analyzePort(baseRealModel(), "codepuppy-permissions::Ports::record_decision_state")
 
   expect(impact.usage).toBe("real")
+  expect(impact.allowed.registeredImplementedBy).toBe("codepuppy-desktop")
   expect(impact.consumer.observed.map(c => c.package)).toEqual(["codepuppy-permissions"])
-  const calls = linesOf("crates/codepuppy-permissions/src/lib.rs", ".record_decision_state(")
-  expect(calls).toHaveLength(7)
-  expect(impact.consumer.observed[0]!.at.map(a => a.line)).toEqual(calls)
+  const libCalls = linesOf("crates/codepuppy-permissions/src/lib.rs", ".record_decision_state(")
+  const fenceCalls = linesOf("crates/codepuppy-permissions/src/directory_fence.rs", ".record_decision_state(")
+  expect(libCalls).toHaveLength(7)
+  expect(fenceCalls.length).toBeGreaterThan(0)
+  expect(impact.consumer.observed[0]!.at).toEqual([
+    ...fenceCalls.map(line => ({ file: "crates/codepuppy-permissions/src/directory_fence.rs", line })),
+    ...libCalls.map(line => ({ file: "crates/codepuppy-permissions/src/lib.rs", line })),
+  ])
 
   // Real, journal-only, no-op, and test-only wiring are all told apart.
   const wiringModes = new Set(impact.wiring.map(w => w.mode))
@@ -457,13 +494,13 @@ test.if(hasRealWorkspace)("impact --port counterexample 4: wrong registration is
     moduleStandards: {
       ...baseInputs.moduleStandards,
       portTargets: baseInputs.moduleStandards.portTargets.map(item =>
-        item.symbol === "Ports::persist_policy" && item.consumer === "codepuppy-permissions"
+        item.symbol === "Ports::record_decision_state" && item.consumer === "codepuppy-permissions"
           ? { ...item, provider: "codepuppy-platform" }
           : item,
-      ),
+      ) as typeof baseInputs.moduleStandards.portTargets,
     },
   }
-  const wrongProvider = analyzePort(withInputs(wrongProviderInputs), "codepuppy-permissions::Ports::persist_policy")
+  const wrongProvider = analyzePort(withInputs(wrongProviderInputs), "codepuppy-permissions::Ports::record_decision_state")
   expect(wrongProvider.verdict.status).toBe("proven-wrong")
   expect(wrongProvider.verdict.provenWrong.map(w => w.kind).sort()).toEqual([
     "provider-not-observed",
@@ -673,7 +710,8 @@ test.if(hasRealWorkspace)("impact --port counterexample 6c: final writer follows
     editFile(realTree(), "crates/codepuppy-storage/src/domain_stores.rs", "write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())", "Ok(())"),
     baseInputs,
   ), "codepuppy-permissions::Ports::persist_policy")
-  expect(noopCommit.finalWriters.kind).toBe("none")
+  expect(noopCommit.finalWriters.targets).toEqual([])
+  expect(noopCommit.finalWriters.kind).toBe("unknown")
   expect(noopCommit.finalWriters.targets).toEqual([])
 
   const wrongDoc = analyzePort(buildWorkspaceModel(

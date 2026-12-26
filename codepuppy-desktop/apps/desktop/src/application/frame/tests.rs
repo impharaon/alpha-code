@@ -310,7 +310,7 @@ fn a_chat_that_gets_its_name_is_named_in_every_window_that_lists_it() {
         project: None,
     };
     let listing = ChatListing { chats: vec![kept(chat, "ses_1"), kept(beside, "ses_2")], ..ChatListing::default() };
-    host.core.borrow_mut().chats_heard(listing);
+    host.core.borrow_mut().conversation.chats_heard(listing);
     host.session_history(session("ses_2"), history(1, (0..2).map(message).collect())).unwrap();
     host.session_history(session("ses_1"), history(1, Vec::new())).unwrap();
     settle(&host, &[chat, beside]);

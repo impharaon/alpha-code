@@ -1023,8 +1023,8 @@ fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
     assert!(!record_file.exists(), "mountpoint root record removed once volume returns and folder opens");
 }
 
-/// End-to-end I-45 matrix through the real `WorkspaceFileStore` + `PlatformWorkspaceFs` + `PlatformFolderGit`
-/// + `WindowWork`: deleted-and-recreated, another-object-in-place, and Git revert/stage at files 256, 257
+/// End-to-end I-45 matrix through the real `WorkspaceFileStore`, `PlatformWorkspaceFs`, `PlatformFolderGit`
+/// and `WindowWork`: deleted-and-recreated, another-object-in-place, and Git revert/stage at files 256, 257
 /// (untouched across real `renamex_swap` ctime bump), and 259 (same-length overwrite with restored mtime).
 #[cfg(unix)]
 #[test]

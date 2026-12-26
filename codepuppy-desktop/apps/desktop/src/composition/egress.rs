@@ -106,10 +106,22 @@ impl EngineEgress {
         (order(fence) >= order(self.engine.current_fence())).then(|| self.engine.advance_fence(fence).len())
     }
 
-    /// Ends every lease and tunnel of the earlier account. Returns how many tunnels that revoked.
+    /// Ends every lease and tunnel of the earlier account, including terminal egress and "for this run"
+    /// passes. Returns how many engine tunnels that revoked.
     pub fn account_changed(&self, account_epoch: AccountEpoch) -> usize {
         let _moving = self.moving.lock().unwrap_or_else(PoisonError::into_inner);
-        self.engine.advance_fence(ProxyFence { account_epoch, ..self.engine.current_fence() }).len()
+        let revoked = self.engine.advance_fence(ProxyFence { account_epoch, ..self.engine.current_fence() }).len();
+        {
+            let mut opened = self.terminals_out.lock().unwrap_or_else(PoisonError::into_inner);
+            let fence = self.terminals.current_fence();
+            self.terminals
+                .advance_fence(ProxyFence { account_epoch, engine_generation: fence.engine_generation.next() });
+            *opened = None;
+        }
+        if let Some(desk) = self.desk() {
+            desk.account_changed(account_epoch);
+        }
+        revoked
     }
 
     /// What asks the user about the connections of the engine.
@@ -150,10 +162,9 @@ impl EngineEgress {
         Ok(Some(WayOut { port, credential: minted.token }))
     }
 
-    /// Forgets everything the user allowed: the remembered sites, and what the terminals were let
-    /// through for once, whose connections end. What the engines were let through for once is their
-    /// account's and ends as that one changes. The document of the sites is written here, so this runs
-    /// before the data root is emptied. Not from a frame.
+    /// Forgets everything the user allowed: the remembered sites, every "for this run" egress pass,
+    /// and what the terminals were let through for once, whose connections end. The document of the
+    /// sites is written here, so this runs before the data root is emptied. Not from a frame.
     pub fn reset(&self) {
         if let Some(desk) = self.desk() {
             desk.set_pass_basis(self.engine.current_fence().engine_generation, None);
@@ -161,6 +172,7 @@ impl EngineEgress {
             for record in desk.sites().unwrap_or_default() {
                 desk.forget_site(&record.site).ok();
             }
+            desk.clear_this_run();
         }
         let mut opened = self.terminals_out.lock().unwrap_or_else(PoisonError::into_inner);
         let fence = self.terminals.current_fence();

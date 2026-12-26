@@ -419,6 +419,13 @@ impl HostCore {
         self.follow_warm_up(&engine);
         self.take_over_engine();
         self.follow_events(&engine);
+        if self.may_begin().is_ok()
+            && self.conversation.snapshot().has_untracked_queued()
+            && let Some(generation) = engine.running_generation()
+            && engine.keeps_out_of_the_fence_of(generation)
+        {
+            self.advance_retiring_fence(codepuppy_session::QueuedMoveEvent::FenceRetiring { generation });
+        }
         self.follow_loss(&engine);
         self.report_viewed_folders(&engine);
         (self.kernel.generation, self.windows.changes()) != before
@@ -458,6 +465,8 @@ impl HostCore {
             let news = &mut self.server.news;
             news.left_open.extend(news.histories.forget_all());
             news.left_open.extend(news.opened.keys().cloned());
+        }
+        if is_lost || is_gone {
             self.end_unanswered();
             for request in self.approvals.view().asked_by_engine(None) {
                 self.approval_over(request);
@@ -802,7 +811,7 @@ impl HostCore {
         match listed {
             Some(Ok(listing)) => {
                 self.server.news.chats_failed = false;
-                self.chats_heard(listing);
+                self.conversation.chats_heard(listing);
             }
             Some(Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) | None => self.chats_unlisted(None),
             Some(Err(_)) => {
@@ -1289,6 +1298,7 @@ impl ServerScope {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
@@ -1374,6 +1384,8 @@ mod tests {
         is_opening: AtomicBool,
         /// Its connection, with what keeps that open; `None` while it is reached another way.
         connection: Option<(EngineConnections, EngineConnectionHandle)>,
+        /// Where its tool-policy documents are persisted on disk (`TOOL_POLICY_FOLDER`).
+        tool_policy_dir: Mutex<Option<PathBuf>>,
     }
 
     /// A connection to an engine that says nothing any more.
@@ -1552,6 +1564,49 @@ mod tests {
             self.0.opened.lock().unwrap().push(opened);
             DirectoryOpened::Opened
         }
+
+        fn set_tool_rule(
+            &self,
+            directory: Option<&CanonicalDirectory>,
+            of: codepuppy_engine::ToolRulesOf,
+            rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
+        ) -> Result<(), codepuppy_engine::ToolRulesError> {
+            use codepuppy_contracts::primitives::UtcTimestamp;
+            use codepuppy_contracts::storage::RawReadOutcome;
+            use codepuppy_engine::managed::write_tool_policy;
+            use codepuppy_engine::sidecar_wire::{ToolPolicyWriteReply, ToolPolicyWriteRequest};
+            use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord};
+
+            let Some(folder) = self.0.tool_policy_dir.lock().unwrap().clone() else {
+                return Err(codepuppy_engine::ToolRulesError::Starting);
+            };
+            let workspace = match (of, directory) {
+                (codepuppy_engine::ToolRulesOf::Everywhere, _) | (_, None) => EVERYWHERE.to_owned(),
+                (codepuppy_engine::ToolRulesOf::Folder, Some(dir)) => dir.as_str().to_owned(),
+            };
+            let partition = ToolPolicyPartition::new("anonymous", workspace)
+                .map_err(|_| codepuppy_engine::ToolRulesError::InvalidRule)?;
+            let path = folder.join(partition.file_name());
+            let mut records: Vec<ToolPolicyRecord> = match codepuppy_storage::read_raw(&path) {
+                Ok(RawReadOutcome::Bytes(bytes)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|doc| serde_json::from_value(doc.get("records")?.clone()).ok())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            records.retain(|existing| existing.selector() != rule.selector());
+            records.push(rule.clone());
+            let reply = write_tool_policy(
+                &folder,
+                &ToolPolicyWriteRequest::Save { partition, records },
+                UtcTimestamp::from_epoch_millis(1_765_000_000_000),
+                &crate::composition::PlatformWriteHardening,
+            );
+            match reply {
+                ToolPolicyWriteReply::Written { .. } => Ok(()),
+                ToolPolicyWriteReply::Failed { .. } => Err(codepuppy_engine::ToolRulesError::NotWritten),
+            }
+        }
     }
 
     fn model() -> EngineModelRef {
@@ -1589,6 +1644,13 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("cp-engine-events-{started}-{name}"));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
         let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        *engine.tool_policy_dir.lock().unwrap() = Some(
+            composition
+                .layout
+                .path(codepuppy_contracts::layout::LayoutKey::Opencode)
+                .join("data/opencode")
+                .join(codepuppy_permissions::protected::TOOL_POLICY_FOLDER),
+        );
         let mut environment = crate::HostEnvironment::system(|_| None);
         let site = EngineSite {
             channel: BuildChannel::Dev,
@@ -2528,6 +2590,22 @@ mod tests {
         let (host, engine, window) = chat("subagent-found");
         let other = host.open_window(Surface::Conversation).window();
         let directory = host.chat(window).unwrap().directory;
+        // Third window in another project: must never see cards from `directory`.
+        let make_other = "cd \"$(mktemp -d ./cp-subagent-other.XXXXXX)\" && pwd -P";
+        let other_dir_str = run_tool("/bin/sh", &["-c", make_other, "sh"], &std::env::temp_dir()).trim_end().to_owned();
+        struct CleanupDir(String);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                run_tool("/bin/rm", &["-rf", &self.0], &std::env::temp_dir());
+            }
+        }
+        let _cleanup = CleanupDir(other_dir_str.clone());
+        let elsewhere = host.open_window(Surface::Conversation).window();
+        host.workspace_action(elsewhere, feature_workspace::FeatureAction::OpenDirectory { path: other_dir_str })
+            .unwrap();
+        settle(&host);
+        assert_ne!(host.chat(elsewhere).unwrap().directory, directory);
+
         let asked = |from: &str, request: &str| {
             let about = ("shell", ["cargo test"].as_slice(), serde_json::Value::Null);
             ask_from(&host, &engine, (from, &directory), request, about, None);
@@ -2537,13 +2615,17 @@ mod tests {
             }
         };
         let named = |helper: &str| Some(Some(format!("子会话 · task of {helper}")));
+        let in_project = |helper: &str| Some(Some(format!("hello · 子会话 · task of {helper}")));
 
         // It asks, and only the engine knows whom it works for.
         engine.lines.lock().unwrap().push(line("ses_child", "ses_1", false));
         let of_the_child = asked("ses_child", "per_1");
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(of_the_child));
         settle(&host);
-        assert_eq!((whose_card(&host, window), whose_card(&host, other)), (named("ses_child"), None));
+        assert_eq!(
+            (whose_card(&host, window), whose_card(&host, other), whose_card(&host, elsewhere)),
+            (named("ses_child"), in_project("ses_child"), None)
+        );
         host.run_command(window, Command::ApprovalAllowOnce).unwrap();
         settle(&host);
         assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_1"), true)], Vec::new()));
@@ -2576,7 +2658,10 @@ mod tests {
             engine.says.lock().unwrap().push_back(said);
         }
         settle(&host);
-        assert_eq!((whose_card(&host, window), whose_card(&host, other)), (named("ses_late"), None));
+        assert_eq!(
+            (whose_card(&host, window), whose_card(&host, other), whose_card(&host, elsewhere)),
+            (named("ses_late"), in_project("ses_late"), None)
+        );
     }
 
     /// EB-4: nobody attends the run of an automation, nor what works for one. Neither gets a card, and no chat says
@@ -2848,8 +2933,29 @@ mod tests {
                 Some(digest.clone()),
                 "{canonical} carries binding digest in fingerprint facts"
             );
-            host.run_command(window, Command::ApprovalDeny).unwrap();
+            host.run_command(window, Command::ApprovalAllowAlways).unwrap();
             settle(&host);
+            assert_eq!(host.job_error(window), None, "{canonical} always allow must persist through real store");
+        }
+        {
+            let folder = engine.tool_policy_dir.lock().unwrap().clone().expect("tool policy dir");
+            let partition =
+                codepuppy_permissions::tool_policy::ToolPolicyPartition::new("anonymous", directory.as_str()).unwrap();
+            let codepuppy_contracts::storage::RawReadOutcome::Bytes(bytes) =
+                codepuppy_storage::read_raw(&folder.join(partition.file_name())).unwrap()
+            else {
+                panic!("identity-axis Always Allow must write tool-policy JSON document on disk");
+            };
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let records = doc["records"].as_array().expect("records array");
+            for expected_tool in ["mcp:github:create_issue", "plugin:codepuppy-cloud:cloud_dispatch"] {
+                let matched = records.iter().any(|rec| {
+                    rec["selector"]["canonical"].as_str() == Some(expected_tool)
+                        && rec["state"].as_str() == Some("enabled")
+                        && rec["bindingDigest"].as_str() == Some(digest.as_str())
+                });
+                assert!(matched, "expected persisted record for {expected_tool} with digest in {doc}");
+            }
         }
 
         // Negative kinds: ruleset ask, install ask, missing bindingDigest, empty save.
@@ -2945,6 +3051,21 @@ mod tests {
             );
             settle(&host);
             assert!(allow_always(), "{action} must offer always allow");
+            if action == "edit" {
+                let edit_scope = match host
+                    .page(window)
+                    .unwrap()
+                    .component::<codepuppy_ui::components::Text>("conversation/approval:scope")
+                    .map(|t| &t.words)
+                {
+                    Some(codepuppy_ui::ChoiceLabel::Text(words)) => words.clone(),
+                    other => panic!("edit card with save: ['*'] must describe its project-wide scope, got {other:?}"),
+                };
+                assert!(
+                    edit_scope.contains("当前项目") && edit_scope.contains("项目文件"),
+                    "edit card must explain that always covers project files: {edit_scope}"
+                );
+            }
             host.run_command(window, Command::ApprovalAllowAlways).unwrap();
             settle(&host);
             assert_eq!(host.job_error(window), None, "{action} always allow must succeed");
@@ -2999,7 +3120,7 @@ mod tests {
             .collect();
         for expected in [
             (String::from("edit"), String::from("*"), false),
-            (String::from("external_directory_read"), String::from("/outside/sub/*"), false),
+            (String::from("external_directory_read"), String::from("/outside/sub"), true),
             (String::from("webfetch"), String::from("https://example.com/*"), false),
             (String::from("task"), String::from("reviewer"), false),
         ] {

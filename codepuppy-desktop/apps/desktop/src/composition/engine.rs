@@ -52,7 +52,8 @@ use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, Helper,
-    PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
+    PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, SentCommand, SlashCall,
+    send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_workspace::{ToolWrite, TurnPatches};
@@ -181,6 +182,20 @@ pub trait EngineLivePort: Send + Sync {
     /// started with. Never on the UI thread.
     fn open_directories(&self, _directories: &[CanonicalDirectory], _limit: Duration) -> DirectoryOpened {
         DirectoryOpened::NoFence
+    }
+    /// Closes `directories` again in the fence of the running engine when an unsaved persistent grant or
+    /// unconfirmed open is rolled back before settling or refusing the request. Never on the UI thread.
+    fn close_directories(&self, _directories: &[CanonicalDirectory], _limit: Duration) -> DirectoryOpened {
+        DirectoryOpened::NoFence
+    }
+    /// Saves `rule` in the engine's tool policy store (`setRecord` RPC). Never on the UI thread.
+    fn set_tool_rule(
+        &self,
+        directory: Option<&CanonicalDirectory>,
+        of: codepuppy_engine::ToolRulesOf,
+        rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
+    ) -> Result<(), codepuppy_engine::ToolRulesError> {
+        self.connection().ok_or(codepuppy_engine::ToolRulesError::Starting)?.set_tool_rule(directory, of, rule)
     }
     /// [`Self::open_directories`] for one directory.
     fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
@@ -1539,6 +1554,35 @@ impl LazyEngine {
         self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
+    /// Runs `request` on the engine of `generation` without starting another engine.
+    pub(crate) fn control_on(
+        &self,
+        generation: EngineGeneration,
+        request: &EngineControl,
+    ) -> Result<(), ControlFailure> {
+        let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.control"))
+        else {
+            return Err(ControlFailure::EngineOffline);
+        };
+        self.try_using(held, |engine| engine.control.control(request)).unwrap_or(Err(ControlFailure::EngineOffline))
+    }
+
+    /// Probes `message` in `session` read-only on the engine of `generation` without starting another engine,
+    /// distinguishing an item still in the inbox from one already delivered.
+    pub(crate) fn probe_on(
+        &self,
+        generation: EngineGeneration,
+        session: &SessionId,
+        message: &MessageId,
+    ) -> QueuedProbe {
+        let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.probe"))
+        else {
+            return QueuedProbe::StillUnknown;
+        };
+        self.try_using(held, |engine| engine.prompts.probe_queued(session, message))
+            .unwrap_or(QueuedProbe::StillUnknown)
+    }
+
     /// Runs `call` on the connection to the engine of `generation`, for what a page only shows: that is no use of
     /// the engine, which may be reclaimed meanwhile. `None` once it is gone.
     pub fn glance<T>(
@@ -1845,7 +1889,7 @@ impl LazyEngine {
         for _ in 0..TAKE_BACK_ATTEMPTS {
             match engine.control.settle_elicitation(&reply) {
                 // One that was refused would be again.
-                Ok(()) | Err(ControlFailure::Refused) => return,
+                Ok(()) | Err(ControlFailure::Refused | ControlFailure::Busy) => return,
                 Err(ControlFailure::EngineOffline) => break,
                 Err(ControlFailure::Unconfirmed) => {}
             }
@@ -1880,6 +1924,30 @@ impl LazyEngine {
     ) -> DirectoryOpened {
         self.on_live_of(generation, "permissions.directory", |live| live.open_directories(directories, limit))
             .unwrap_or(DirectoryOpened::Unconfirmed)
+    }
+
+    /// Closes `directories` again in the fence of the engine of `generation`.
+    pub fn close_directories(
+        &self,
+        generation: EngineGeneration,
+        directories: &[CanonicalDirectory],
+        limit: Duration,
+    ) -> DirectoryOpened {
+        // An engine generation that is already gone no longer holds any live fence.
+        self.on_live_of(generation, "permissions.directory", |live| live.close_directories(directories, limit))
+            .unwrap_or(DirectoryOpened::Opened)
+    }
+
+    /// Saves `rule` in the engine's tool policy store.
+    pub fn save_tool_rule(
+        &self,
+        demand: EngineDemand,
+        directory: Option<&CanonicalDirectory>,
+        of: codepuppy_engine::ToolRulesOf,
+        rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
+    ) -> Result<(), codepuppy_engine::ToolRulesError> {
+        self.with_engine_at_work(demand, |engine| engine.live.set_tool_rule(directory, of, rule))
+            .unwrap_or(Err(codepuppy_engine::ToolRulesError::Starting))
     }
 
     /// [`Self::open_directories`] for one directory.
@@ -2104,6 +2172,12 @@ impl PromptReconcilePort for LazyEngine {
             .unwrap_or(ReconcileOutcome::StillUnknown);
         self.prompt_found(session, message, found);
         found
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        let demand = EngineDemand::user("conversation.send");
+        self.with_engine_at_work(demand, |engine| engine.prompts.probe_queued(session, message))
+            .unwrap_or(QueuedProbe::StillUnknown)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

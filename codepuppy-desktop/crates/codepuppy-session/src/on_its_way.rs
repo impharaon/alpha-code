@@ -11,16 +11,16 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId};
+use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId, MessageId, SessionId, WindowId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
-use crate::comments::{Claim, is_comments};
+use crate::comments::{Claim, ReviewComment, is_comments};
 use crate::composer::{SentCommand, mention_parts};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
 use crate::{
-    Draft, DraftKey, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
-    SubmissionState, slash_call,
+    Draft, DraftKey, PromptReconcilePort, QueuedMovePhase, ReconcileOutcome, SessionTimeline, Snapshot,
+    SubmissionRecord, SubmissionState, slash_call,
 };
 
 /// What stands between a text that comes back and what was written since.
@@ -39,7 +39,7 @@ pub(crate) struct WaitingMessage {
 }
 
 impl WaitingMessage {
-    fn of(PreparedPrompt { key, submission, confirmed, comments, .. }: &PreparedPrompt) -> Self {
+    pub(crate) fn of(PreparedPrompt { key, submission, confirmed, comments, .. }: &PreparedPrompt) -> Self {
         let (session, directory) = (submission.session_id.clone(), submission.directory.clone());
         Self {
             key: key.clone(),
@@ -51,6 +51,16 @@ impl WaitingMessage {
             comments: comments.len(),
         }
     }
+}
+
+/// A returned draft parked for a chat that had no open window when its send did not go out; restored
+/// with everything it was sent with when any window opens that chat again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClosedChatDraft {
+    pub(crate) draft: Draft,
+    pub(crate) comments: Vec<ReviewComment>,
+    pub(crate) back: Vec<Repeated>,
+    pub(crate) tier: Option<PermissionTier>,
 }
 
 /// A message that came back, with its words as they are at the beginning of a text, behind those of the one before.
@@ -239,10 +249,19 @@ impl Snapshot {
         let is_the_turn = |sent: &SubmissionRecord| runs && slash_call(&sent.submission.text).is_some();
         let is_unknown = |sent: &&SubmissionRecord| matches!(sent.state, SubmissionState::Unconfirmed { .. });
         let before = |message| self.submissions.get(message).filter(is_unknown).and_then(SubmissionRecord::went_out_in);
+        let is_relocating_out = |id: &MessageId| {
+            InboxItemId::new(id.as_str()).ok().is_some_and(|item| {
+                self.queued_moves
+                    .iter()
+                    .any(|((_, queued), moving)| queued == &item && moving.phase != QueuedMovePhase::Settled)
+            })
+        };
         let waiting = self
             .waiting
             .iter()
-            .filter(|(id, sent)| is_here(&sent.key, sent.session.as_ref()) && !self.is_admitted(id))
+            .filter(|(id, sent)| {
+                is_here(&sent.key, sent.session.as_ref()) && (!self.is_admitted(id) || is_relocating_out(id))
+            })
             .map(|(message, sent)| OnItsWay {
                 message,
                 said: &sent.draft,
@@ -371,9 +390,38 @@ impl SessionService {
         self.snapshot.keep_unsent(&key, &mut self.typed);
     }
 
+    /// Keeps a message added to `self.snapshot.waiting` (e.g. a queued message leaving a retiring fence)
+    /// inside `self.snapshot.unsent`, whether an open window has typed in that chat or no window shows it.
+    pub(crate) fn keep_waiting_in_unsent(&mut self, key: &DraftKey, draft: &Draft) {
+        if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
+            self.snapshot.keep_unsent(&owner, &mut self.typed);
+        } else if !draft.text.is_empty() && !key.session.as_ref().is_some_and(|session| self.snapshot.is_gone(session))
+        {
+            self.snapshot.unsent.prepend(key.session.clone(), draft);
+        }
+    }
+
+    /// Updates `self.snapshot.unsent` after `removed` left `self.snapshot.waiting`.
+    pub(crate) fn drop_waiting_from_unsent(&mut self, removed: &WaitingMessage) {
+        let key = &removed.key;
+        if self.typed.of(key).is_some() {
+            if self.typed.is_current(key) {
+                self.snapshot.keep_unsent(key, &mut self.typed);
+            } else if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
+                self.snapshot.keep_unsent(&owner, &mut self.typed);
+            }
+        } else if let Some(owner) = self.typed.last_typed(|k| k.session == key.session).cloned() {
+            self.snapshot.keep_unsent(&owner, &mut self.typed);
+        } else {
+            self.snapshot.unsent.strip_front(key.session.as_ref(), &removed.draft.text);
+        }
+    }
+
     /// `prepared` is not sent.
     pub fn give_back(&mut self, prepared: PreparedPrompt) {
-        self.snapshot.waiting.remove(&prepared.submission.message_id);
+        if let Some(removed) = self.snapshot.waiting.remove(&prepared.submission.message_id) {
+            self.drop_waiting_from_unsent(&removed);
+        }
         self.put_back(prepared);
     }
 
@@ -386,9 +434,51 @@ impl SessionService {
         }
     }
 
+    /// Restores a parked draft of a chat that had no open window when its message returned into `key`.
+    pub(crate) fn restore_closed_chat_draft(&mut self, key: &DraftKey) {
+        let Some(session) = &key.session else { return };
+        let Some(parked) = self.snapshot.closed_chat_drafts.remove(session) else { return };
+        let ClosedChatDraft { draft: parked_draft, comments, back: parked_back, tier } = parked;
+        let Draft { text, attachments, agent, model, variant, mentions, revisions } = parked_draft;
+        let mut draft = self.snapshot.drafts.remove(key).unwrap_or_default();
+        draft.put_before(&text, attachments, mentions, revisions);
+        draft.agent = draft.agent.or(agent);
+        if draft.model.is_none() {
+            (draft.model, draft.variant) = (model, variant);
+        }
+        if draft != Draft::default() {
+            self.snapshot.drafts.insert(key.clone(), draft);
+        }
+        if !parked_back.is_empty() {
+            let mut back = parked_back;
+            if let Some(existing) = self.back.remove(key) {
+                back.extend(existing);
+            }
+            self.back.insert(key.clone(), back);
+        }
+        if !comments.is_empty() {
+            self.snapshot.change_comments(key, |now| {
+                let is_there = |old: &&ReviewComment| now.iter().any(|comment| comment.id == old.id);
+                let back: Vec<_> = comments.iter().filter(|old| !is_there(old)).cloned().collect();
+                now.splice(..0, back);
+            });
+        }
+        if let Some(tier) = tier
+            && !self.snapshot.chosen_tiers.contains_key(key)
+            && self.snapshot.tier(key) != Some(tier)
+        {
+            self.snapshot.chosen_tiers.insert(key.clone(), tier);
+        }
+        if self.typed.of(key).is_none() {
+            self.typed.given(key.clone());
+        }
+        self.snapshot.keep_unsent(key, &mut self.typed);
+    }
+
     /// What `prepared` said is in its draft again, before what was written since and behind what came back of messages
     /// before it, but for what the engine said meanwhile that it has. That stays as new as it was: what another window
-    /// typed later still counts. Of a closed window it is where its chat still is open. Returns where it is now.
+    /// typed later still counts. Of a closed window it is where its chat still is open, or parked for when the chat
+    /// is opened again. Returns where it is now.
     fn put_back(&mut self, prepared: PreparedPrompt) -> DraftKey {
         let is_admitted = |earlier: &&Unclear| self.snapshot.is_admitted(&earlier.submission.message_id);
         let admitted: Vec<_> = prepared.unclear.iter().filter(is_admitted).collect();
@@ -397,6 +487,42 @@ impl SessionService {
         let (sent, comments, repeats) =
             left.map(|left| (left.confirmed, left.comments, left.repeats)).unwrap_or_default();
         let to = self.open_draft(key).unwrap_or_else(|| key.clone());
+        if &to == key
+            && self.closed.contains(&to.window)
+            && let Some(session) = to.session.clone()
+        {
+            let Draft { text, attachments, agent, model, variant, mentions, revisions } = sent.clone();
+            let parked = self.snapshot.closed_chat_drafts.entry(session.clone()).or_default();
+            let later = parked.back.split_off(parked.back.partition_point(|repeated| repeated.message < *message));
+            let behind = parked.back.iter().try_fold(parked.draft.text.as_str(), |rest, rep| since(rest, &rep.text));
+            let behind = behind.unwrap_or(&parked.draft.text).to_owned();
+            let before = parked.back.iter().fold(String::new(), |acc, rep| joined(&acc, &rep.text));
+            let own = repeats.iter().try_fold(text.as_str(), |rest, rep| since(rest, &rep.text));
+            let own = Repeated { message: message.clone(), text: own.unwrap_or(&text).to_owned() };
+            parked.draft.text = joined(&before, &joined(&text, &behind));
+            parked.draft.put_before("", attachments, mentions, revisions);
+            parked.draft.agent = parked.draft.agent.take().or(agent);
+            if parked.draft.model.is_none() {
+                (parked.draft.model, parked.draft.variant) = (model, variant);
+            }
+            parked.back.extend(repeats.into_iter().chain([own]));
+            parked.back.extend(later);
+            if comments.is_sure {
+                let back: Vec<_> = comments
+                    .taken()
+                    .iter()
+                    .filter(|taken| !parked.comments.iter().any(|c| c.id == taken.id))
+                    .cloned()
+                    .collect();
+                parked.comments.splice(..0, back);
+            }
+            parked.tier = parked.tier.or(prepared.submission.tier);
+            if !sent.text.is_empty() && !self.snapshot.is_gone(&session) {
+                self.snapshot.unsent.prepend(Some(session), &sent);
+            }
+            self.let_go(key);
+            return to;
+        }
         if &to != key {
             self.snapshot.media.rebind(key, &to);
             if self.typed.of(&to).is_none() {
@@ -426,6 +552,12 @@ impl SessionService {
         self.back.insert(to.clone(), back);
         if comments.is_sure {
             self.snapshot.comments_back(&to, &comments);
+        }
+        if let Some(tier) = prepared.submission.tier
+            && !self.snapshot.chosen_tiers.contains_key(&to)
+            && self.snapshot.tier(&to) != Some(tier)
+        {
+            self.snapshot.chosen_tiers.insert(to.clone(), tier);
         }
         self.snapshot.keep_unsent(&to, &mut self.typed);
         self.let_go(key);

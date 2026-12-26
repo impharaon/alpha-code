@@ -45,9 +45,15 @@ export async function packageArchive(packageId: string) {
 /** Owned renderer DTOs derived from real V2 manifests, never a second wire catalog. */
 export async function rendererCatalogFixture() {
   // `#1889`: the app's own first-party packages are the preinstall seed it ships (no bundled-packages bypass any more).
+  const { resolve } = await import("node:path")
   const { readPreinstallSeed } = await import("../../src/main/first-party-seed")
+  const { resolveDesktopResources } = await import("../../src/shared/desktop-resources")
   const catalog = catalogFixture()
-  const seed = readPreinstallSeed(new URL("../../resources", import.meta.url).pathname).packages.map(item => item.manifest)
+  const { resourcesRoot } = resolveDesktopResources({
+    source: { kind: "source-only", packageDir: resolve(import.meta.dir, "../..") },
+    target: { platform: "darwin", arch: "arm64" },
+  })
+  const seed = readPreinstallSeed(resourcesRoot).packages.map(item => item.manifest)
   const manifests = [...catalog.usable.map(item => item.manifest), ...seed.filter(manifest => !catalog.usable.some(item => item.manifest.id === manifest.id))]
   const { catalogEntryViews } = await import("../../src/renderer/extensions/catalog-entry-views")
   const entries = catalogEntryViews(manifests)

@@ -250,6 +250,10 @@ impl Lanes {
             update: LaneName::Update.start(diagnostics, writes, waker),
         }
     }
+
+    pub(super) fn free_command(&self) -> Option<LaneName> {
+        LaneName::COMMANDS.into_iter().zip(&self.command).find(|(_, lane)| lane.pending() == 0).map(|(name, _)| name)
+    }
 }
 
 /// What the host has for every use case and none of them owns.

@@ -15,6 +15,11 @@ impl KeptTexts {
     pub(super) fn is_uncertain(&mut self) {
         self.texts.is_uncertain();
     }
+
+    /// Whether `texts` is confirmed on disk.
+    pub(super) fn has_stored(&self, texts: &UnsentTexts) -> bool {
+        self.texts.has_stored(texts)
+    }
 }
 
 impl ConversationScope {
@@ -29,6 +34,7 @@ impl ConversationScope {
             offers: BTreeMap::new(),
             usages: ChatUsages::default(),
             unsent: BTreeMap::new(),
+            unsent_by_session: BTreeMap::new(),
             became: Vec::new(),
         };
         if !is_staged {
@@ -71,6 +77,9 @@ impl HostCore {
         for window in self.windows.ids() {
             self.show_unsent(window);
         }
+        if let Some(generation) = self.conversation.snapshot().saving_unsent_generation() {
+            self.advance_retiring_fence(QueuedMoveEvent::FenceRetiring { generation });
+        }
         self.kernel.redraw();
     }
 
@@ -93,8 +102,18 @@ impl HostCore {
         let (store, texts) = (kept.store.clone(), texts.clone());
         let write = move || -> Settle<ConversationScope> {
             let is_written = store.commit(&texts).is_ok();
-            Box::new(move |own, _, _| {
+            Box::new(move |own, _, effects| {
                 own.kept.texts.ended(now, is_written.then_some(texts));
+                if let Some(generation) = own.session.snapshot().saving_unsent_generation() {
+                    let event = if is_written && own.kept.has_stored(&own.session.snapshot().unsent) {
+                        QueuedMoveEvent::UnsentPersisted { generation, saved: true }
+                    } else if !is_written {
+                        QueuedMoveEvent::UnsentPersisted { generation, saved: false }
+                    } else {
+                        QueuedMoveEvent::FenceRetiring { generation }
+                    };
+                    effects.raise(ConversationEffect::QueuedHandover(event));
+                }
                 None
             })
         };

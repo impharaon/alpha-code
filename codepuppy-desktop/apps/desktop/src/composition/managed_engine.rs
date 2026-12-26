@@ -64,6 +64,7 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
+use codepuppy_permissions::directory_fence::{directory_covers, push_uncovered_directory};
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
@@ -507,7 +508,14 @@ impl KnownEngine {
     /// Runs the package managers of a command of its shells, or notes how that command goes.
     fn package_manager(&self, request: &PackageManagerControl) -> PackageManagerReply {
         let writes = lock(&self.fence).clone();
-        let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref()));
+        let chat_workspace = |session_id: &str| {
+            let session = SessionId::new(session_id).ok()?;
+            let (_, connection) = self.running.get()?;
+            let directory = connection.session_directory(&session)?;
+            let project = codepuppy_engine::project_opened_by(connection, &directory).flatten();
+            Some(super::package_commands::workspace_of_chat(project.as_ref(), &directory))
+        };
+        let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref(), chat_workspace));
         answer.unwrap_or(PackageManagerReply::UNAVAILABLE)
     }
 
@@ -854,7 +862,9 @@ impl Question {
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
             (asked, Some((answers, admitted)), Some(engine)) => {
-                answers.answer_admitted_request(admitted, &engine.asking(), self.reply.request(), asked)
+                let (known, handover) =
+                    answers.answer_admitted_pipe(admitted, &engine.asking(), self.reply.request(), asked);
+                return self.send_cloud(known, handover);
             }
             _ => None,
         };
@@ -863,9 +873,21 @@ impl Question {
 
     /// Tells the engine what is known, or that nobody can answer.
     fn send(self, known: Option<HostReply>) {
+        self.send_cloud(known, None);
+    }
+
+    fn send_cloud(self, known: Option<HostReply>, handover: Option<codepuppy_contracts::entities::RequestId>) {
         if let Some(answer) = known.or_else(|| not_served(&self.message)) {
-            // An engine that ended meanwhile needs no answer.
-            self.reply.send(&answer).ok();
+            let engine_alive = self.engine.as_ref().is_some_and(|engine| !engine.is_gone());
+            let answers = self.answers;
+            // An engine that ended meanwhile needs no answer, and a paid cloud answer stays in the ledger.
+            if engine_alive
+                && self.reply.send(&answer).is_ok()
+                && self.engine.as_ref().is_some_and(|engine| !engine.is_gone())
+                && let (Some((answers, admitted)), Some(id)) = (answers, handover)
+            {
+                answers.note_cloud_handed_over(&admitted, &id);
+            }
         }
     }
 }
@@ -1358,32 +1380,139 @@ impl LiveFence {
         if !self.listed().is_some_and(|listed| wanted.iter().all(|directory| is_made(directory, &listed))) {
             return DirectoryOpened::Refused;
         }
-        let mut directories = opened.directories.clone();
+        let mut check = opened.directories.clone();
         for directory in wanted {
-            if !directories.contains(directory) {
-                directories.push(directory.clone());
+            if !check.contains(directory) {
+                check.push(directory.clone());
             }
         }
-        let Some((profile, writes)) = self.inputs.compile(&directories) else { return DirectoryOpened::Refused };
-        if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
+        let Some((_, check_writes)) = self.inputs.compile(&check) else { return DirectoryOpened::Refused };
+        if !wanted.iter().all(|directory| check_writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
-        if is_open(wanted, in_force) {
+        let mut unique = Vec::new();
+        for directory in wanted {
+            if !unique.contains(directory) {
+                unique.push(directory.clone());
+            }
+        }
+        if is_open(&unique, in_force) {
+            for directory in unique {
+                if let Some(count) = opened.counts.get_mut(&directory) {
+                    *count += 1;
+                }
+            }
             return DirectoryOpened::Opened;
+        }
+        let mut directories = opened.directories.clone();
+        let mut tracked = Vec::new();
+        for directory in &unique {
+            if is_open(std::slice::from_ref(directory), in_force) {
+                if opened.counts.contains_key(directory) {
+                    tracked.push(directory.clone());
+                }
+                continue;
+            }
+            if directories
+                .iter()
+                .any(|existing| check_writes.writable.contains(existing) && directory_covers(existing, directory))
+            {
+                continue;
+            }
+            directories
+                .retain(|existing| opened.counts.contains_key(existing) || !directory_covers(directory, existing));
+            directories.push(directory.clone());
+            tracked.push(directory.clone());
+        }
+        let mut minimal = Vec::new();
+        for directory in &directories {
+            if check_writes.writable.contains(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        let Some((profile, writes)) = self.inputs.compile(&minimal) else { return DirectoryOpened::Refused };
+        if !wanted.iter().all(|directory| writes.writable.iter().any(|root| directory_covers(root, directory))) {
+            return DirectoryOpened::Refused;
         }
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
         opened.revision = opened.revision.saturating_add(1);
         let revision = opened.revision;
         // One that is not there now is kept, and open again in the next fence that finds it.
-        let granted = directories.iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
+        let granted = minimal.into_iter().filter(|directory| writes.writable.contains(directory)).collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
+                for directory in tracked {
+                    *opened.counts.entry(directory).or_insert(0) += 1;
+                }
                 opened.directories = directories;
+                opened.unconfirmed = false;
                 *lock(in_force) = Some(WriteFence { revision, ..writes });
                 DirectoryOpened::Opened
             }
             RevisionDelivery::Refused => DirectoryOpened::Refused,
-            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
+            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => {
+                opened.unconfirmed = true;
+                DirectoryOpened::Unconfirmed
+            }
+        }
+    }
+
+    /// Closes `unwanted` again by pushing a revised fence without them when rolling back an unsaved
+    /// persistent grant or unconfirmed open. Directories still held by an earlier grant or startup
+    /// rule remain open.
+    fn close(
+        &self,
+        unwanted: &[CanonicalDirectory],
+        in_force: &Mutex<Option<WriteFence>>,
+        revise: impl FnOnce(FenceRevision) -> RevisionDelivery,
+    ) -> DirectoryOpened {
+        let mut opened = lock(&self.opened);
+        let mut unique = Vec::new();
+        for directory in unwanted {
+            if !unique.contains(directory) {
+                unique.push(directory.clone());
+            }
+        }
+        let mut changed = false;
+        for directory in &unique {
+            if let Some(count) = opened.counts.get_mut(directory) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    opened.counts.remove(directory);
+                    opened.directories.retain(|kept| kept != directory);
+                    changed = true;
+                }
+            }
+        }
+        if !changed && !opened.unconfirmed {
+            return DirectoryOpened::Opened;
+        }
+        let Some((_, check_writes)) = self.inputs.compile(&opened.directories) else {
+            return DirectoryOpened::Refused;
+        };
+        let mut minimal = Vec::new();
+        for directory in &opened.directories {
+            if check_writes.writable.contains(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        let Some((profile, writes)) = self.inputs.compile(&minimal) else {
+            return DirectoryOpened::Refused;
+        };
+        opened.revision = opened.revision.saturating_add(1);
+        let revision = opened.revision;
+        let granted = minimal.into_iter().filter(|directory| writes.writable.contains(directory)).collect();
+        match revise(FenceRevision { revision, profile, granted }) {
+            RevisionDelivery::Applied => {
+                opened.unconfirmed = false;
+                *lock(in_force) = Some(WriteFence { revision, ..writes });
+                DirectoryOpened::Opened
+            }
+            RevisionDelivery::Refused => DirectoryOpened::Refused,
+            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => {
+                opened.unconfirmed = true;
+                DirectoryOpened::Unconfirmed
+            }
         }
     }
 
@@ -1406,11 +1535,9 @@ impl LiveFence {
 
 /// Whether the fence `in_force` has every one of `wanted` open.
 fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) -> bool {
-    let within = |directory: &CanonicalDirectory, root: &CanonicalDirectory| {
-        Path::new(directory.as_str()).starts_with(root.as_str())
+    let is_open = |fence: &WriteFence| {
+        wanted.iter().all(|directory| fence.writable.iter().any(|root| directory_covers(root, directory)))
     };
-    let is_open =
-        |fence: &WriteFence| wanted.iter().all(|directory| fence.writable.iter().any(|root| within(directory, root)));
     lock(in_force).as_ref().is_some_and(is_open)
 }
 
@@ -1419,6 +1546,8 @@ struct Opened {
     /// The last number a revision was sent under, whatever became of it.
     revision: u64,
     directories: Vec<CanonicalDirectory>,
+    counts: BTreeMap<CanonicalDirectory, usize>,
+    unconfirmed: bool,
 }
 
 /// The models an engine is started with (`codepuppy-applied-catalog.json`). Without a list of the direct
@@ -1978,6 +2107,9 @@ impl ManagedEngineActivator {
             let starting = scope.spawn(|| self.supervisor.start(spec));
             while !starting.is_finished() {
                 if start.cancel.is_cancelled() {
+                    if let Some(answers) = self.desk.answers.get() {
+                        answers.cancel_engine_cloud_calls(start.generation);
+                    }
                     self.supervisor.stop_generation(start.purpose, start.generation, self.config.limits.drain);
                 }
                 thread::sleep(CANCEL_POLL);
@@ -2107,6 +2239,13 @@ impl EngineLivePort for LiveConnection {
         self.open_directories(std::slice::from_ref(directory), limit)
     }
 
+    fn close_directories(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
+        let Some(fence) = &self.fence else { return DirectoryOpened::NoFence };
+        fence.close(directories, &self.known.fence, |revision| {
+            self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
+        })
+    }
+
     fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
         // The extension is what changes the fence of an engine that runs.
         if self.extension_active() && !is_open(std::slice::from_ref(project), &self.known.fence) {
@@ -2153,11 +2292,12 @@ impl WatchedPrompts {
         send: impl FnOnce() -> T,
         is_refused: impl FnOnce(&T) -> bool,
     ) -> T {
-        let is_first = lock(&self.known.sessions).prompted(session, tier, agent, message);
+        let (_, checkpoint) = lock(&self.known.sessions).prompted_with_checkpoint(session, tier, agent, message);
         self.known.vouch();
         let sent = send();
-        if is_first && is_refused(&sent) {
-            self.known.turn_ended(session);
+        if is_refused(&sent) {
+            lock(&self.known.sessions).rollback_prompt(checkpoint);
+            self.known.vouch();
         }
         sent
     }
@@ -2189,7 +2329,7 @@ impl EngineControlPort for WatchedPrompts {
             _ => return control(),
         };
         self.watch(session, Some(*tier), tier.agent_name(), message.as_ref(), control, |sent| {
-            matches!(sent, Err(ControlFailure::Refused | ControlFailure::EngineOffline))
+            matches!(sent, Err(ControlFailure::Refused | ControlFailure::Busy | ControlFailure::EngineOffline))
         })
     }
 
@@ -2222,6 +2362,10 @@ impl PromptTransportPort for WatchedPrompts {
 impl PromptReconcilePort for WatchedPrompts {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         self.connection.probe_admitted(session, message)
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> codepuppy_session::QueuedProbe {
+        self.connection.probe_queued(session, message)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
@@ -2343,7 +2487,22 @@ impl ManagedEngineActivator {
                 registration.with_models_file(&self.layout, Arc::new(move || account.registers_for(&layout)));
         }
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
-        lock(&self.running).insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
+        let superseded: Vec<EngineGeneration> = {
+            let mut running = lock(&self.running);
+            let old: Vec<(EngineInstanceId, EngineGeneration)> = running
+                .iter()
+                .filter(|(_, r)| r.purpose == start.purpose && r.known.generation != start.generation)
+                .map(|(&id, r)| (id, r.known.generation))
+                .collect();
+            for (old_id, _) in &old {
+                running.remove(old_id);
+            }
+            running.insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
+            old.into_iter().map(|(_, g)| g).collect()
+        };
+        for old_gen in superseded {
+            self.desk.forget(old_gen);
+        }
         let watched = Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known });
         Ok(EngineRuntimePorts {
             instance,
@@ -2373,6 +2532,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
         let known = lock(&self.running).get(&instance).map(|engine| (engine.purpose, Arc::clone(&engine.known)));
         let Some((purpose, known)) = known else { return StopReport::Released };
+        if let Some(answers) = self.desk.answers.get() {
+            answers.cancel_engine_cloud_calls(known.generation);
+        }
         let within = Duration::from_millis(u64::from(within_ms));
         let deadline = Instant::now() + within;
         // They have the same time to end.
@@ -2395,7 +2557,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     /// Never asked of a managed engine; there is no connection to someone else's here.
     fn disconnect_engine(&self, instance: EngineInstanceId) {
-        lock(&self.running).remove(&instance);
+        if let Some(removed) = lock(&self.running).remove(&instance) {
+            self.desk.forget(removed.known.generation);
+        }
     }
 
     fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
@@ -2405,8 +2569,13 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn end_hung(&self, instance: EngineInstanceId) {
-        if let Some((process, _)) = self.known(instance).as_ref().and_then(|known| known.running.get()) {
-            process.give_up();
+        if let Some(known) = self.known(instance) {
+            if let Some(answers) = self.desk.answers.get() {
+                answers.cancel_engine_cloud_calls(known.generation);
+            }
+            if let Some((process, _)) = known.running.get() {
+                process.give_up();
+            }
         }
     }
 
@@ -2785,9 +2954,20 @@ pub(crate) mod tests {
             vec![two.clone(), four.clone()],
             vec![two.clone(), four.clone(), five.clone()],
             vec![one.clone(), two.clone(), four.clone(), five.clone(), six.clone()],
-            vec![one, two, four, five, six, three],
+            vec![one.clone(), two.clone(), four.clone(), five.clone(), six.clone(), three.clone()],
         ];
         assert_eq!(revisions[3..], [4, 5, 6, 7].into_iter().zip(after).collect::<Vec<_>>());
+
+        // Opening a sub-folder of an already-open folder neither sends a revision nor adds a duplicate grant.
+        let within_two = folder(&root, "work/two/within");
+        let seven = folder(&root, "work/seven");
+        assert_eq!(open(&[&within_two], RevisionDelivery::Refused), DirectoryOpened::Opened);
+        assert_eq!(open(&[&seven], RevisionDelivery::Applied), DirectoryOpened::Opened);
+        assert_eq!(
+            sent_so_far().last().unwrap(),
+            &(8, vec![one, two, four, five, six, three, seven]),
+            "sub-folder of open parent must not add a grant of its own"
+        );
     }
 
     /// A late word of an engine that was let go, or of one that never was, measures nothing.

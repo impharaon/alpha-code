@@ -379,6 +379,11 @@ impl EgressPolicy {
         std::mem::take(&mut self.passes).into_keys().collect()
     }
 
+    /// Ends every active pass under the current identity (used on an explicit data clear); returns their leases.
+    pub fn clear_passes(&mut self) -> Vec<LeaseId> {
+        std::mem::take(&mut self.passes).into_keys().collect()
+    }
+
     /// Ends every pass whose expiry has passed; returns their leases.
     pub fn expire(&mut self, clock: &dyn ClockPort) -> Vec<LeaseId> {
         let now = clock.now_utc();

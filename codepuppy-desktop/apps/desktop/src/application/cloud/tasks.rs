@@ -6,9 +6,7 @@
 
 use std::path::PathBuf;
 
-use codepuppy_cloud::{
-    EnvelopeRefusal, PreparedTask, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm,
-};
+use codepuppy_cloud::{EnvelopeRefusal, PreparedTask, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::directory_identity;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message};

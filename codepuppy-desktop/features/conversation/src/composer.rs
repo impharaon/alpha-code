@@ -248,6 +248,9 @@ fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
         if let Some(tier) = queued.tier {
             notes.push(catalog.filled(Message::ConversationQueuedTier, catalog.text(name(tier))));
         }
+        if queued.stays_in_old_engine {
+            notes.push(catalog.text(Message::ConversationQueuedStays).to_owned());
+        }
         let text = if queued.text.trim().is_empty() && queued.comments > 0 {
             catalog.filled(Message::ConversationComments, &queued.comments.to_string())
         } else {

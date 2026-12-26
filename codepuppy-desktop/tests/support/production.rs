@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 
 use codepuppy_account::{KeyMark, PlatformPurposeScope, ProcessEndpointOverrides, ServiceAt, base64url};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, EngineGeneration, ServerOwner, SessionId, WindowId,
+    ApprovalRequestId, CanonicalDirectory, EngineGeneration, MessageId, ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::CompositionError;
 use codepuppy_desktop::composition::account_link::AccountLink;
@@ -37,7 +38,10 @@ use codepuppy_platform::{
     BrowserError, BrowserOpener, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, InMemoryMasterKeyStore,
     KeyStoreLabel, MASTER_KEY_BYTES, MasterKey, MasterKeyStore, OsSecretSource, SecretSource, TransportFailure,
 };
-use codepuppy_session::{ChatListing, HistorySnapshot};
+use codepuppy_session::{
+    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
+    HistorySnapshot, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, SentCommand, SlashCall,
+};
 use codepuppy_storage::SealError;
 use codepuppy_ui::host::Env;
 use codepuppy_ui::host::Runtime;
@@ -164,12 +168,20 @@ pub struct CountingEngine {
     pub models: Arc<Mutex<Vec<(String, String)>>>,
     pub prompts: Arc<ScriptedTransport>,
     pub controls: Arc<RecordingControls>,
+    /// Prompts submitted to each engine generation, in order.
+    pub submitted_by_generation: Arc<Mutex<Vec<(EngineGeneration, PromptSubmissionSnapshot)>>>,
+    /// Probes made on each engine generation, in order.
+    pub probed_by_generation: Arc<Mutex<Vec<(EngineGeneration, SessionId, MessageId)>>>,
+    /// Controls sent to each engine generation, in order.
+    pub controls_by_generation: Arc<Mutex<Vec<(EngineGeneration, EngineControl)>>>,
     pub approvals: Arc<RecordedReplies>,
     pub inbox: Arc<ModelInbox>,
     pub live: Arc<ScriptedLive>,
     account: OnceLock<Arc<AccountLink>>,
     /// How often what models are called with changed in a way only a new engine takes.
     access: AtomicUsize,
+    /// How often a folder was taken back from the fence.
+    taken_back: AtomicUsize,
     /// Whether the user's own configuration was written since an engine was started.
     pub is_configured_anew: AtomicBool,
     /// What each engine was started with.
@@ -188,8 +200,74 @@ type KeyMarks = (BTreeMap<ProviderId, KeyMark>, BTreeMap<ServiceAt, KeyMark>);
 /// started.
 struct StartedWith {
     access: usize,
+    taken_back: usize,
     keys: KeyMarks,
     endpoints: Option<Vec<u8>>,
+}
+
+struct TaggedTransport {
+    generation: EngineGeneration,
+    inner: Arc<ScriptedTransport>,
+    submitted: Arc<Mutex<Vec<(EngineGeneration, PromptSubmissionSnapshot)>>>,
+    probed: Arc<Mutex<Vec<(EngineGeneration, SessionId, MessageId)>>>,
+}
+
+impl PromptTransportPort for TaggedTransport {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        self.submitted.lock().unwrap().push((self.generation, submission.clone()));
+        self.inner.submit(submission)
+    }
+
+    fn called(
+        &self,
+        directory: &CanonicalDirectory,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
+        self.inner.called(directory, name, picked)
+    }
+
+    fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
+        self.submitted.lock().unwrap().push((self.generation, submission.clone()));
+        self.inner.call(submission, call)
+    }
+}
+
+impl PromptReconcilePort for TaggedTransport {
+    fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
+        self.probed.lock().unwrap().push((self.generation, session.clone(), message.clone()));
+        self.inner.probe_admitted(session, message)
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        self.probed.lock().unwrap().push((self.generation, session.clone(), message.clone()));
+        self.inner.probe_queued(session, message)
+    }
+
+    fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        self.inner.before_command(submission, name)
+    }
+
+    fn probe_command(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> ReconcileOutcome {
+        self.inner.probe_command(submission, sent)
+    }
+}
+
+struct TaggedControls {
+    generation: EngineGeneration,
+    inner: Arc<RecordingControls>,
+    sent: Arc<Mutex<Vec<(EngineGeneration, EngineControl)>>>,
+}
+
+impl EngineControlPort for TaggedControls {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+        self.sent.lock().unwrap().push((self.generation, request.clone()));
+        self.inner.control(request)
+    }
+
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        self.inner.settle_elicitation(reply)
+    }
 }
 
 impl CountingEngine {
@@ -214,11 +292,15 @@ impl CountingEngine {
             models: Arc::default(),
             prompts: ScriptedTransport::new(Vec::new(), Vec::new()),
             controls: Arc::default(),
+            submitted_by_generation: Arc::default(),
+            probed_by_generation: Arc::default(),
+            controls_by_generation: Arc::default(),
             approvals: Arc::default(),
             inbox: Arc::default(),
             live: Arc::default(),
             account: OnceLock::new(),
             access: AtomicUsize::new(0),
+            taken_back: AtomicUsize::new(0),
             is_configured_anew: AtomicBool::new(false),
             started_with: Mutex::default(),
             endpoints: Mutex::default(),
@@ -240,6 +322,11 @@ impl CountingEngine {
     /// From now on models are called in a way that no engine started before knows.
     pub fn change_access(&self) {
         self.access.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A folder was taken back from the fence: any engine started before is outdated for new work.
+    pub fn take_folder_back(&self) {
+        self.taken_back.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The account the composition told it to call models as.
@@ -299,22 +386,34 @@ impl EngineActivatorPort for CountingEngine {
             EngineInstanceId(starts.len() as u64)
         };
         let access = self.access.load(Ordering::SeqCst);
+        let taken_back = self.taken_back.load(Ordering::SeqCst);
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.pass();
         }
         // It reads them as it gets going.
-        let read = StartedWith { access, keys: self.keys(), endpoints: self.endpoints() };
+        let read = StartedWith { access, taken_back, keys: self.keys(), endpoints: self.endpoints() };
         self.started_with.lock().unwrap().insert(instance, read);
         if let Some(failure) = self.failures.lock().unwrap().pop_front() {
             return Err(failure);
         }
         let models = Arc::clone(&self.models);
+        let prompts = Arc::new(TaggedTransport {
+            generation: start.generation,
+            inner: Arc::clone(&self.prompts),
+            submitted: Arc::clone(&self.submitted_by_generation),
+            probed: Arc::clone(&self.probed_by_generation),
+        });
+        let control = Arc::new(TaggedControls {
+            generation: start.generation,
+            inner: Arc::clone(&self.controls),
+            sent: Arc::clone(&self.controls_by_generation),
+        });
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
-            prompts: self.prompts.clone(),
-            control: self.controls.clone(),
+            prompts,
+            control,
             approvals: self.approvals.clone(),
             registration: Arc::new(Registered { generation: start.generation, models }),
             automation: self.inbox.clone(),
@@ -345,8 +444,15 @@ impl EngineActivatorPort for CountingEngine {
                 self.is_configured_anew.load(Ordering::SeqCst)
                     || self.started_with.lock().unwrap()[&instance].endpoints != self.endpoints()
             }
-            Aspect::Folders | Aspect::Packages | Aspect::Projects => false,
+            Aspect::Folders => {
+                self.started_with.lock().unwrap()[&instance].taken_back != self.taken_back.load(Ordering::SeqCst)
+            }
+            Aspect::Packages | Aspect::Projects => false,
         }
+    }
+
+    fn folder_taken_back(&self) {
+        self.take_folder_back();
     }
 }
 

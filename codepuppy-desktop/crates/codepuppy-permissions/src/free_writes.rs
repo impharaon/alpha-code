@@ -77,7 +77,7 @@ pub struct OpenWrites<'a> {
 impl OpenWrites<'_> {
     /// Whether everything of `place` is open.
     pub fn opens(&self, place: &OpenPlace) -> bool {
-        let lies_in = |folder: &str| Path::new(place.path()).starts_with(folder);
+        let lies_in = |folder: &str| crate::directory_fence::directory_path_covers(folder, place.path());
         let is_open = |free: &OpenPlace| matches!(free, OpenPlace::Folder(folder) if lies_in(folder)) || free == place;
         self.writable.iter().any(|folder| lies_in(folder.as_str())) || self.free.iter().any(is_open)
     }
@@ -85,7 +85,10 @@ impl OpenWrites<'_> {
     /// Whether a program in there may write `real`.
     pub fn may_write(&self, real: &Path) -> bool {
         let is_free = |real: &str| self.free.iter().any(|place| place.holds(real));
-        self.writable.iter().any(|folder| real.starts_with(folder.as_str())) || real.to_str().is_none_or(is_free)
+        real.to_str().is_none_or(|path| {
+            self.writable.iter().any(|folder| crate::directory_fence::directory_path_covers(folder.as_str(), path))
+                || is_free(path)
+        })
     }
 }
 

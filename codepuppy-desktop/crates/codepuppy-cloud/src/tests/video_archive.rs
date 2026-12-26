@@ -209,6 +209,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             caller: None,
             extra_callers: Vec::new(),
             attempts: 0,
+            awaiting_handover: false,
         }],
         ..PendingRunsDocument::default()
     };
@@ -730,7 +731,11 @@ fn a_turn_is_archived_once_and_a_late_or_lost_answer_does_not_move_the_cursor() 
     let enabled = h.clock.now_utc();
     let later = UtcTimestamp::from_epoch_millis(enabled.epoch_millis() + 1);
 
-    assert_eq!(jobs.archive_turn(&account, &turn, enabled, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::NotDue), "history is not backfilled");
+    assert_eq!(
+        jobs.archive_turn(&account, &turn, enabled, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::NotDue),
+        "history is not backfilled"
+    );
     // Ambiguous send + lookup NotReceived keeps original request_id and does not move the cursor.
     h.transport.answer(ambiguous_timeout());
     h.transport.find(ReconcileFinding::NotReceived);
@@ -746,7 +751,10 @@ fn a_turn_is_archived_once_and_a_late_or_lost_answer_does_not_move_the_cursor() 
     // Account 1 returns: read-only reconcile confirms receipt -> cursor advances with 0 extra POSTs.
     h.account.becomes(3, Some(account.clone()));
     h.transport.find(ReconcileFinding::Received { job: None });
-    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived)));
+    assert_eq!(
+        jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived))
+    );
     assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::NotDue));
     assert_eq!(h.transport.send_count(), 2);
     assert_eq!(h.transport.sent(1).auth(), CloudAuthMode::ArchiveAccess);

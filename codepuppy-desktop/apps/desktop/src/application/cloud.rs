@@ -85,8 +85,6 @@ pub(super) struct CloudHeld {
     pending_cancels: std::collections::BTreeSet<(EngineGeneration, u64)>,
     /// Finished frame ids of live engine generations so late cancel frames are ignored instead of leaking.
     completed_calls: BTreeMap<EngineGeneration, std::collections::BTreeSet<u64>>,
-    /// Bounded recent ended engine generations, stopping any call racing with engine shutdown.
-    ended_engines: std::collections::BTreeSet<EngineGeneration>,
 }
 
 /// How long a job that makes a transcript is left alone before it is asked about again.
@@ -851,9 +849,7 @@ impl CloudHost {
         let mut held = self.held();
         if let Some((_, signal)) = held.active_calls.get(&(generation, frame_id)) {
             signal.cancel();
-        } else if !held.ended_engines.contains(&generation)
-            && !held.completed_calls.get(&generation).is_some_and(|done| done.contains(&frame_id))
-        {
+        } else if !held.completed_calls.get(&generation).is_some_and(|done| done.contains(&frame_id)) {
             held.pending_cancels.insert((generation, frame_id));
         }
     }
@@ -862,10 +858,6 @@ impl CloudHost {
     pub(super) fn cancel_engine(&self, generation: EngineGeneration) {
         let mut held = self.held();
         if generation.get() != 0 {
-            held.ended_engines.insert(generation);
-            while held.ended_engines.len() > 16 {
-                held.ended_engines.pop_first();
-            }
             held.pending_cancels.retain(|(call_gen, _)| *call_gen != generation);
             held.completed_calls.remove(&generation);
         }
@@ -928,12 +920,10 @@ impl CloudHost {
                     if held.active_calls.get(&key).is_some_and(|(_, existing)| existing.same_as(&self.signal)) {
                         held.active_calls.remove(&key);
                     }
-                    if !held.ended_engines.contains(&key.0) {
-                        let done = held.completed_calls.entry(key.0).or_default();
-                        done.insert(key.1);
-                        while done.len() > 256 {
-                            done.pop_first();
-                        }
+                    let done = held.completed_calls.entry(key.0).or_default();
+                    done.insert(key.1);
+                    while done.len() > 256 {
+                        done.pop_first();
                     }
                 } else {
                     held.anonymous_calls.retain(|(_, _, existing)| !existing.same_as(&self.signal));
@@ -943,8 +933,7 @@ impl CloudHost {
         let active_guard = {
             let signal = desk.line.cancel.clone();
             let mut held = self.held();
-            let already_stopped = (generation.get() != 0 && held.ended_engines.contains(&generation))
-                || (frame_id != 0 && held.pending_cancels.remove(&(generation, frame_id)));
+            let already_stopped = frame_id != 0 && held.pending_cancels.remove(&(generation, frame_id));
             if already_stopped {
                 signal.cancel();
             }
@@ -978,7 +967,7 @@ impl CloudHost {
             Ok(place) => place,
             Err(refusal) => return refused(no_place(refusal)),
         };
-        let is_engine_frame = generation.get() != 0 || frame_id != 0;
+        let is_engine_frame = frame_id != 0;
         let outcome = if is_engine_frame { desk.send_awaiting_handover(&call) } else { desk.send(&call) }
             .map_err(HostError::Cloud);
         let answered_id = match &outcome {
@@ -989,8 +978,7 @@ impl CloudHost {
             }
             _ => None,
         };
-        let can_hand_over = !active_guard.signal.is_cancelled()
-            && !(generation.get() != 0 && self.held().ended_engines.contains(&generation));
+        let can_hand_over = !active_guard.signal.is_cancelled();
         EngineCloudCall {
             news: outcome.as_ref().ok().and_then(|outcome| JobNews::of(tool, outcome)),
             reply: match (place, outcome) {

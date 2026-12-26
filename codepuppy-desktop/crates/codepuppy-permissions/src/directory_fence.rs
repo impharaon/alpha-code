@@ -23,7 +23,7 @@ use crate::rules::{
     AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION,
     PolicyPartition, SavedAt,
 };
-use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
+use crate::{Admission, DecisionState, DomainError, PermissionsService, Ports, is_persistent};
 
 /// The directory a write targets, as identified when the card was shown. It may have to be made yet: then it is told
 /// by its path and by the folder it will be made in.
@@ -325,13 +325,22 @@ impl PermissionsService {
         shown.iter().try_for_each(|target| verify_identity(target, protected, directory))?;
         let (candidate, replaying) = candidate;
         if !replaying {
+            // Write-ahead: the decision is durable before the fence opens or rules are saved.
+            if ports
+                .record_decision_state(decision.request, &DecisionState::AwaitingReconciliation(candidate.clone()))
+                .is_err()
+            {
+                return Err(DomainError::SaveFailed);
+            }
             let directories = shown.directories();
             match directory.grant_fence_directories(&directories, decision.fence) {
                 Ok(()) => {}
                 Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
+                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                     return Err(DomainError::NoFence);
                 }
                 Err(MutationFailure::Definite { error: FenceGrantFailure::Refused }) => {
+                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                     return Err(DomainError::FenceGrantFailed);
                 }
                 Err(MutationFailure::Ambiguous { .. }) => return Err(DomainError::FenceGrantUnconfirmed),
@@ -345,7 +354,7 @@ impl PermissionsService {
                 }
             }
         }
-        self.reply_and_settle(decision.request, candidate, replaying, ports, clock)
+        self.reply_and_settle(decision.request, candidate, true, ports, clock)
     }
 }
 

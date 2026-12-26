@@ -434,37 +434,37 @@ impl PermissionsService {
         if self.snapshot.awaiting.contains_key(request) {
             return Err(DomainError::DecisionPendingReconciliation);
         }
-        let candidate = match self.snapshot.awaiting_rejections.get(request) {
-            Some(awaiting) => awaiting.clone(),
+        let (candidate, replaying) = match self.snapshot.awaiting_rejections.get(request) {
+            Some(awaiting) => (awaiting.clone(), true),
             None => match self.snapshot.pending.get(request) {
-                Some(fingerprint) => AwaitingRejection { fingerprint: *fingerprint, fence: fence.clone() },
+                Some(fingerprint) => (AwaitingRejection { fingerprint: *fingerprint, fence: fence.clone() }, false),
                 None => return Err(DomainError::UnknownRequest),
             },
         };
+        // Write-ahead: the rejection is durable before the reply can reach the engine.
+        if !replaying
+            && ports
+                .record_decision_state(request, &DecisionState::RejectionAwaitingReconciliation(candidate.clone()))
+                .is_err()
+        {
+            return Err(DomainError::SaveFailed);
+        }
         match ports.reply_reject(request, &candidate.fence) {
             Ok(()) => {}
             Err(MutationFailure::Ambiguous { .. }) => {
-                // The record is what keeps an approval out after a restart; the rejection stays
-                // unconfirmed whether or not it was saved.
-                ports
-                    .record_decision_state(request, &DecisionState::RejectionAwaitingReconciliation(candidate.clone()))
-                    .ok();
                 self.snapshot.awaiting_rejections.insert(request.clone(), candidate);
                 return Err(DomainError::ReplyUnconfirmed);
             }
             Err(MutationFailure::Definite { .. }) => {
-                if self.snapshot.awaiting_rejections.remove(request).is_some() {
-                    ports.record_decision_state(request, &DecisionState::Cleared).ok();
-                }
+                self.snapshot.awaiting_rejections.remove(request);
+                ports.record_decision_state(request, &DecisionState::Cleared).ok();
                 return Err(DomainError::ReplyRefused);
             }
         }
-        let was_awaiting = self.snapshot.awaiting_rejections.remove(request).is_some();
+        self.snapshot.awaiting_rejections.remove(request);
         self.snapshot.pending.remove(request);
         self.snapshot.directory_writes.remove(request);
-        if was_awaiting {
-            ports.record_decision_state(request, &DecisionState::Cleared).ok();
-        }
+        ports.record_decision_state(request, &DecisionState::Cleared).ok();
         Ok(())
     }
 }

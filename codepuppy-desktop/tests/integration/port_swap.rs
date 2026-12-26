@@ -369,6 +369,15 @@ impl FileReplacePort for Late {
     ) -> Vec<codepuppy_workspace::RecoveryVerdict> {
         self.store.recover_pending(files, closes)
     }
+
+    fn recover_pending_for(
+        &self,
+        root: &CanonicalDirectory,
+        files: &dyn FolderFilesPort,
+        closes: codepuppy_workspace::Closes<'_>,
+    ) -> Vec<codepuppy_workspace::RecoveryVerdict> {
+        self.store.recover_pending_for(root, files, closes)
+    }
 }
 
 /// Makes a workspace folder rename durable, unless nobody is to hear of it (does not fault data-root journal writes).
@@ -892,6 +901,7 @@ fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
         aside_name,
         expected: codepuppy_workspace::ExpectedTarget::present_digest(RevisionToken::of_bytes(b"one"), None),
         desired: Some(RevisionToken::of_bytes(b"mine")),
+        was_mountpoint: false,
     }]);
     fs::write(&record_file, journal.encode()).unwrap();
 
@@ -901,4 +911,66 @@ fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
     assert!(!record_file.exists(), "data-root record cleaned up at startup");
     assert!(repo_dir.join(".codepuppy-commit-0-99").exists(), "forged folder file untouched");
     assert!(!vol.dir.path.join("escape").exists(), "nothing touched outside project");
+
+    // Item 1 end-to-end: kill mid-save on real exFAT, detach volume, fresh DesktopHost startup keeps the
+    // record without blocking, re-attach volume, opening the folder (`disk.tree`) restores original whole.
+    let d_staged = String::from(".codepuppy-stage-d00d");
+    let d_aside = String::from(".codepuppy-aside-d00d");
+    fs::write(repo_dir.join("pulled.txt"), "").unwrap();
+    fs::write(repo_dir.join(&d_staged), "mine-pulled").unwrap();
+    fs::write(repo_dir.join(&d_aside), "original-pulled").unwrap();
+    fs::write(
+        &record_file,
+        codepuppy_workspace::CommitJournal::new(vec![codepuppy_workspace::CommitRecord {
+            id: String::from("d00d"),
+            root: root.clone(),
+            path: String::from("pulled.txt"),
+            kind: codepuppy_workspace::CommitKind::Save,
+            staged_name: d_staged,
+            aside_name: d_aside,
+            expected: codepuppy_workspace::ExpectedTarget::present_digest(
+                RevisionToken::of_bytes(b"original-pulled"),
+                None,
+            ),
+            desired: Some(RevisionToken::of_bytes(b"mine-pulled")),
+            was_mountpoint: false,
+        }])
+        .encode(),
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(&vol.mount)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _host_while_detached = file_host(&comp, None, config(Locale::ZhCn));
+    assert!(record_file.exists(), "record stays in data root when exFAT drive is detached at startup");
+    assert!(
+        std::process::Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint"])
+            .arg(&vol.mount)
+            .arg(&vol.dmg)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let open_disk = FolderDisk {
+        files: Arc::clone(&files),
+        store: Arc::clone(&store),
+        git: Arc::new(codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files))),
+    };
+    let limits = TreeLimits { folders: BTreeMap::new(), rows: TREE_ROWS };
+    let tree = open_disk.tree(&root, &BTreeSet::new(), &limits, &|_| false).unwrap();
+    assert!(tree.rows.iter().any(|r| r.path == "pulled.txt"), "restored file appears in opened folder tree");
+    assert_eq!(fs::read_to_string(repo_dir.join("pulled.txt")).unwrap(), "original-pulled");
+    assert!(!record_file.exists(), "record removed after folder-open recovery completes");
+    assert!(
+        !fs::read_dir(&repo_dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .any(|n| n.starts_with(codepuppy_workspace::COMMIT_TEMP_PREFIX) && n != ".codepuppy-commit-0-99")
+    );
 }

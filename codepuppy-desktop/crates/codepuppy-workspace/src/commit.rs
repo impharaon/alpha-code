@@ -227,6 +227,10 @@ pub enum CommitKind {
     GitRestore,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Durable commit record kept in `<data root>/state/file-commits.json` (never in the user's folder).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRecord {
@@ -239,6 +243,10 @@ pub struct CommitRecord {
     pub expected: ExpectedTarget,
     /// `None` while a streaming writer (Git index filter) is still filling `staged_name`.
     pub desired: Option<RevisionToken>,
+    /// True when `root` was itself a separate filesystem mountpoint at commit time, so an empty
+    /// unmounted mountpoint stub is recognized as unreachable rather than an empty folder.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub was_mountpoint: bool,
 }
 
 impl CommitRecord {
@@ -1023,6 +1031,7 @@ mod tests {
             aside_name: String::from(".codepuppy-aside-1-deadbeef"),
             expected: ExpectedTarget::present_digest(rev("one"), None),
             desired: Some(rev("mine")),
+            was_mountpoint: false,
         };
         let journal = CommitJournal::new(vec![rec.clone()]);
         assert_eq!(CommitJournal::decode(&journal.encode()), Some(journal));

@@ -120,6 +120,146 @@ describe("failures stay CloudToolFailureV1", () => {
       expect(cloudToolError(failure).message.split("\n")).toEqual([line, JSON.stringify(failure)])
     }
   })
+
+  test("I-46: paid-unsaved, ran-result-lost, outcome-unknown and account-changed never claim 'did not run', and retryable never invents 'retry once'", async () => {
+    const paidUnsaved: CloudToolFailureV1 = {
+      ok: false,
+      code: "disk",
+      message: "the image was generated and charged, but not saved: disk full; the cloud keeps it as art_1",
+      certainty: "charged-unsaved",
+      retryable: false,
+      request_id: "req_img_1",
+      next: "none",
+    }
+    const paidAccountChanged: CloudToolFailureV1 = {
+      ok: false,
+      code: "account-changed",
+      message: "the image was generated and charged, but not saved here because the account changed; the cloud keeps it as art_2",
+      certainty: "charged-unsaved",
+      retryable: false,
+      request_id: "req_img_2",
+      next: "codepuppy_access",
+    }
+    const resultLost: CloudToolFailureV1 = {
+      ok: false,
+      code: "result-lost",
+      message: "the cloud ran this call, but its answer was lost",
+      certainty: "ran-result-lost",
+      retryable: false,
+      request_id: "req_search_1",
+      next: "none",
+    }
+    const outcomeUnknown: CloudToolFailureV1 = {
+      ok: false,
+      code: "outcome-unknown",
+      message: "the cloud did not answer and may have run and charged this call. Its outcome cannot be looked up and it is not sent again; ask the user to check the account's usage before asking for it anew",
+      certainty: "outcome-unknown",
+      retryable: false,
+      request_id: "req_dec_1",
+      next: "none",
+    }
+    const accountChanged: CloudToolFailureV1 = {
+      ok: false,
+      code: "account-changed",
+      message: "the account changed while the call was on its way",
+      certainty: "outcome-unknown",
+      retryable: false,
+      request_id: "req_acct_1",
+      next: "codepuppy_access",
+    }
+    const bridgeTimeout: CloudToolFailureV1 = {
+      ok: false,
+      code: "cloud-bridge-timeout",
+      message: "timed out waiting for main",
+      certainty: "outcome-unknown",
+      next: "none",
+    }
+
+    for (const failure of [paidUnsaved, paidAccountChanged, resultLost, outcomeUnknown, accountChanged, bridgeTimeout]) {
+      const line = cloudFailureGuidance(failure)
+      expect(line, failure.code).not.toContain("did not run this call")
+      expect(line, failure.code).toContain("Do not retry it unchanged")
+      expect(line, failure.code).not.toContain("{")
+    }
+    expect(cloudFailureGuidance(paidUnsaved)).toContain("already ran and charged")
+    expect(cloudFailureGuidance(paidUnsaved)).toContain("not saved")
+    expect(cloudFailureGuidance(paidAccountChanged)).toContain("already ran and charged")
+    expect(cloudFailureGuidance(paidAccountChanged)).toContain("codepuppy_access")
+    expect(cloudFailureGuidance(resultLost)).toContain("already ran")
+    expect(cloudFailureGuidance(resultLost)).toContain("answer was lost")
+    expect(cloudFailureGuidance(outcomeUnknown)).toContain("unknown")
+    expect(cloudFailureGuidance(bridgeTimeout)).toContain("unknown")
+    expect(cloudFailureGuidance(accountChanged)).toContain("unknown")
+    expect(cloudFailureGuidance(accountChanged)).toContain("codepuppy_access")
+
+    const temporary = cloudFailureGuidance({ ok: false, code: "rate-limited", message: "slow down", retryable: true, next: "none" })
+    expect(temporary).not.toContain("retry once")
+    expect(temporary).toContain("not in a loop")
+    expect(temporary).toContain("tell the user")
+
+    // End-to-end tool call counting requests & effects when paid-unsaved or result-lost returns from main
+    main = installFakeCloudMain("ready")
+    let effects = 0
+    main.answer(() => {
+      effects += 1
+      return { ok: false, failure: paidUnsaved }
+    })
+    const err = await Promise.resolve(byName("cloud_image_generate").execute({ prompt: "a cat" }, ctx())).then(
+      () => undefined,
+      (cause: unknown) => cause as { message: string },
+    )
+    expect([main.calls.length, effects]).toEqual([1, 1])
+    expect(err?.message.split("\n")[0]).not.toContain("did not run this call")
+    expect(err?.message.split("\n")[0]).toContain("already ran and charged")
+  })
+
+  test("I-46: cloudFailureGuidance reads wire certainty directly instead of guessing from message wording", async () => {
+    const opaqueCharged: CloudToolFailureV1 = {
+      ok: false,
+      code: "disk",
+      message: "ENOSPC",
+      certainty: "charged-unsaved",
+      retryable: false,
+      request_id: "req_c1",
+      next: "none",
+    }
+    const unreadable2xx: CloudToolFailureV1 = {
+      ok: false,
+      code: "contract-incompatible",
+      message: "the cloud answer does not match its contract",
+      certainty: "ran-result-lost",
+      retryable: false,
+      request_id: "req_c2",
+      next: "none",
+    }
+    const unknownWithCustomCode: CloudToolFailureV1 = {
+      ok: false,
+      code: "custom-code",
+      message: "no answer",
+      certainty: "outcome-unknown",
+      retryable: false,
+      request_id: "req_c3",
+      next: "none",
+    }
+
+    expect(cloudFailureGuidance(opaqueCharged)).toContain("already ran and charged")
+    expect(cloudFailureGuidance(opaqueCharged)).not.toContain("did not run this call")
+    expect(cloudFailureGuidance(unreadable2xx)).toContain("already ran")
+    expect(cloudFailureGuidance(unreadable2xx)).not.toContain("did not run this call")
+    expect(cloudFailureGuidance(unknownWithCustomCode)).toContain("unknown")
+    expect(cloudFailureGuidance(unknownWithCustomCode)).not.toContain("did not run this call")
+
+    // Also verify `certainty` crosses the real bridge parser (`parseCloudOutbound` / `isCloudToolFailure`) intact.
+    main = installFakeCloudMain("ready")
+    main.answer(() => ({ ok: false, failure: unreadable2xx }))
+    const err = await Promise.resolve(byName("cloud_web_search").execute({ query: "q" }, ctx())).then(
+      () => undefined,
+      (cause: unknown) => cause as { message: string },
+    )
+    expect(err?.message.split("\n")[0]).toContain("already ran")
+    expect(err?.message.split("\n")[0]).not.toContain("did not run this call")
+    expect(failureBody(err!.message)).toEqual(unreadable2xx)
+  })
 })
 
 describe("AC-02 N5 — run return into the originating session", () => {

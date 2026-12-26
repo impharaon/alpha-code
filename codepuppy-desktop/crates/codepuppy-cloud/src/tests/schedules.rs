@@ -5,7 +5,7 @@ use codepuppy_contracts::entities::{AutomationId, CloudScheduleId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use serde_json::{Value, json};
 
-use super::{Harness, epoch, job};
+use super::{Harness, job};
 use crate::DomainError;
 use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
 use crate::limits::CheckedLimits;
@@ -244,24 +244,33 @@ fn an_answer_for_an_account_that_is_gone_is_not_used() {
     assert_eq!(ask(&harness, |jobs, planner, ctx| jobs.schedules(planner, ctx)), Err(DomainError::StaleEpoch));
 }
 
-/// It would go on for the account with nobody here who knows of it.
+/// Under I-46, an account switch in flight freezes the old schedule operation instead of deleting under stale credentials.
 #[test]
-fn a_schedule_made_for_an_account_that_is_gone_ends_again() {
+fn a_schedule_made_for_an_account_that_is_gone_freezes_without_stale_delete() {
     for is_heard in [true, false] {
         let harness = Harness::new(1);
         harness.transport.switch_account_during_next_send();
         has(&harness, json!([]));
         harness.transport.answer(if is_heard { body(&view("sch_1", &key())) } else { lost() });
-        if !is_heard {
-            has(&harness, json!([view("sch_1", &key())]));
-        }
         let made = ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&weekly(), &form(), true, planner, ctx));
         assert_eq!(made, Err(DomainError::StaleEpoch));
-        let ended = harness.transport.sent(harness.transport.send_count() - 1);
+        assert_eq!(harness.transport.sent_on(CloudRoute::ScheduleEnd), 0, "heard: {is_heard}");
+    }
+}
+
+#[test]
+fn i46_schedule_account_change_freezes_without_deleting_under_stale_credentials() {
+    for is_heard in [true, false] {
+        let harness = Harness::new(1);
+        harness.transport.switch_account_during_next_send();
+        has(&harness, json!([]));
+        harness.transport.answer(if is_heard { body(&view("sch_1", &key())) } else { lost() });
+        let made = ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&weekly(), &form(), true, planner, ctx));
+        assert_eq!(made, Err(DomainError::StaleEpoch));
         assert_eq!(
-            (ended.route(), ended.schedule(), ended.epoch()),
-            (CloudRoute::ScheduleEnd, Some(&schedule("sch_1")), epoch(1)),
-            "heard: {is_heard}"
+            harness.transport.sent_on(CloudRoute::ScheduleEnd),
+            0,
+            "account switch freezes old schedule operation with 0 stale-credential DELETEs (heard: {is_heard})"
         );
     }
 }

@@ -26,8 +26,8 @@ use codepuppy_automation::{
     TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
-    AccountEpoch, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId,
-    StagedPromptRef,
+    AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef,
+    SessionId, StagedPromptRef,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -117,6 +117,8 @@ struct UnattendedList<'a> {
     told: &'a ToldLast,
     /// What the desktop itself asks a model, beside the runs of the ledger.
     questions: &'a [UnattendedRun],
+    /// Currently signed-in account, if any (I-46).
+    account: Option<AccountId>,
 }
 
 impl UnattendedList<'_> {
@@ -252,6 +254,10 @@ impl UnattendedRunsPort for UnattendedList<'_> {
             self.publish(running, runs, Duration::ZERO, send);
         }
     }
+
+    fn current_account(&self) -> Option<AccountId> {
+        self.account.clone()
+    }
 }
 
 /// The engine that works by `runs`. Each call holds the engine it reaches and has it confirm them
@@ -343,6 +349,8 @@ struct Watched {
     looked: Option<(AccountEpoch, MonotonicInstant)>,
     /// Nobody is signed in, because what is stored of the sign-in cannot be read.
     is_sign_in_unreadable: bool,
+    /// Currently signed-in account, if any (I-46).
+    account: Option<AccountId>,
 }
 
 impl ScheduleWatch {
@@ -631,13 +639,13 @@ impl AutomationHost {
         };
         let on_demand = self.on_demand.as_ref();
         let (told, questions) = (&self.told, self.questions.as_slice());
-        let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions };
         let zone = LocalZone::read(clock);
-        let is_sign_in_unreadable = {
+        let (is_sign_in_unreadable, account) = {
             let mut watched = self.watch.watched();
             watched.zone_read = Some(clock.monotonic());
-            watched.is_sign_in_unreadable
+            (watched.is_sign_in_unreadable, watched.account.clone())
         };
+        let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions, account };
         let storage = self.storage.as_ref();
         let ctx = AutomationContext {
             engine,
@@ -733,6 +741,7 @@ impl AutomationHost {
             demand: BY_HAND,
             told: &told,
             questions: &questions,
+            account: self.watch.watched().account.clone(),
         };
         self.with(true, ids, clock, |service, ctx| {
             act(service, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
@@ -1006,6 +1015,11 @@ impl AutomationView {
         self.watch.watched().is_sign_in_unreadable = is_unreadable;
     }
 
+    /// Updates the signed-in account observed by automation scheduling and execution (I-46).
+    pub(crate) fn account_is(&self, account: Option<AccountId>) {
+        self.watch.watched().account = account;
+    }
+
     /// Why the system does not start the application when something is due, if it does not.
     pub(crate) fn wakes_refused(&self) -> Option<SystemFailure> {
         self.watch.watched().registered.as_ref().and_then(|(_, said)| said.err())
@@ -1031,7 +1045,7 @@ impl AutomationView {
         if watched.under_way || !rested(now, watched.failed, RETRY_AFTER) {
             return None;
         }
-        let due = service.due_at(clock.now_utc(), &self.zone);
+        let due = service.due_at_for(clock.now_utc(), &self.zone, watched.account.as_ref());
         let looks_again = rested(now, watched.followed, FOLLOW_EVERY);
         let need = match due {
             DueWork::Start => ScheduleNeed::Start,

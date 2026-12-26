@@ -672,7 +672,8 @@ fn what_an_account_asked_for_is_made_for_nobody_else_and_does_not_go_on_without_
     assert_eq!((asked_by(&world, MAKES), tasks(&host).len()), (vec![String::from("acct_a")], 1));
     assert!(reads(&rt, &said(&rt, Message::AccountChanged)), "{:?}", page(&rt));
 
-    // It is made while the account leaves.
+    // It is made while the account leaves: under I-46, account switch freezes the old operation
+    // with ZERO stale-credential DELETEs and does not attach the old schedule to the new account.
     let gate = holds_changes(&world);
     press_only(&mut rt, "automation/new-create");
     gate.wait_entered(1);
@@ -681,8 +682,8 @@ fn what_an_account_asked_for_is_made_for_nobody_else_and_does_not_go_on_without_
     assert_eq!(gate.overstayed(), 0);
     settled(&mut rt);
     assert_eq!(asked_by(&world, MAKES), ["acct_a", "acct_b"]);
-    assert_eq!(asked_by(&world, "DELETE /v1/cloud/schedules/sch_2"), ["acct_b"]);
-    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", changes(&world));
+    assert_eq!(asked_by(&world, "DELETE /v1/cloud/schedules/sch_2"), Vec::<String>::new());
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (2, 1), "{:?}", changes(&world));
     assert!(reads(&rt, &said(&rt, Message::AccountChanged)), "{:?}", page(&rt));
 }
 

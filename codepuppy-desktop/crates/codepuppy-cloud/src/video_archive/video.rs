@@ -355,8 +355,14 @@ impl CloudJobService {
             }
         }
         let outcome = match plan {
-            VideoPlan::UseCached(transcript) => return Ok(VideoAnswer::Transcript(transcript)),
-            VideoPlan::AttachInflight { job } => return Ok(VideoAnswer::Running { job }),
+            VideoPlan::UseCached(transcript) => {
+                self.flush_best_effort(ctx.storage);
+                return Ok(VideoAnswer::Transcript(transcript));
+            }
+            VideoPlan::AttachInflight { job } => {
+                self.flush_best_effort(ctx.storage);
+                return Ok(VideoAnswer::Running { job });
+            }
             VideoPlan::ReconcileByRequestId { request_id, .. } => self.reconcile(&request_id, ctx)?,
             VideoPlan::ResendNotReceived { request_id, .. } => {
                 verified()?;

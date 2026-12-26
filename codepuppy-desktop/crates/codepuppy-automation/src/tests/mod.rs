@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use codepuppy_contracts::entities::{
-    AutomationId, CanonicalDirectory, MessageId, PreviewResourceRef, StagedPromptRef, TurnId,
+    AccountId, AutomationId, CanonicalDirectory, MessageId, PreviewResourceRef, StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
@@ -119,9 +119,14 @@ pub(crate) struct ModelEngine {
     ends_before_steer: Mutex<Option<usize>>,
     /// It has a permission the user took back.
     pub has_taken_back: AtomicBool,
+    /// Who is signed in right now in the test environment.
+    account: Mutex<Option<AccountId>>,
 }
 
 impl ModelEngine {
+    pub fn set_account(&self, account: Option<AccountId>) {
+        *self.account.lock().unwrap() = account;
+    }
     pub fn script_stage(&self, script: StageScript) {
         self.stage_script.lock().unwrap().push_back(script);
     }
@@ -210,6 +215,10 @@ impl UnattendedRunsPort for ModelEngine {
 
     fn tell(&self, runs: &[UnattendedRun]) {
         *self.known.lock().unwrap() = runs.to_vec();
+    }
+
+    fn current_account(&self) -> Option<AccountId> {
+        self.account.lock().unwrap().clone()
     }
 }
 

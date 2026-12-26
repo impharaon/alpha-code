@@ -108,7 +108,7 @@ pub(crate) struct ScriptedTransport {
     /// The pending-runs file as it was at the moment of each send.
     pub ledger_at_send: Mutex<Vec<Option<Vec<u8>>>>,
     pub lookups: Mutex<Vec<(AccountEpoch, RequestId)>>,
-    answers: Mutex<VecDeque<Result<CloudAnswer, MutationFailure<CloudFailure>>>>,
+    answers: Mutex<VecDeque<crate::SendObservation>>,
     findings: Mutex<VecDeque<ReconcileFinding>>,
     storage: Arc<MemoryStorage>,
     account: Arc<FakeAccount>,
@@ -130,7 +130,11 @@ impl ScriptedTransport {
     }
 
     pub fn answer(&self, answer: Result<CloudAnswer, MutationFailure<CloudFailure>>) {
-        self.answers.lock().unwrap().push_back(answer);
+        self.answer_observed(crate::SendObservation { answer, retry_after_s: None, never_sent: false });
+    }
+
+    pub fn answer_observed(&self, observation: crate::SendObservation) {
+        self.answers.lock().unwrap().push_back(observation);
     }
 
     pub fn find(&self, finding: ReconcileFinding) {
@@ -162,13 +166,21 @@ impl ScriptedTransport {
 
 impl CloudTransportPort for ScriptedTransport {
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        self.send_observed(request).answer
+    }
+
+    fn send_observed(&self, request: &DirectCloudHttpRequest) -> crate::SendObservation {
         self.sends.lock().unwrap().push(request.clone());
         self.ledger_at_send.lock().unwrap().push(self.storage.get(CloudStateFile::PendingRuns));
         if self.switch_account_on_send.swap(false, Ordering::SeqCst) {
             let next = self.account.current_epoch().next().get();
             self.account.switch_to(next);
         }
-        self.answers.lock().unwrap().pop_front().unwrap_or(Ok(CloudAnswer::Body(Vec::new())))
+        self.answers.lock().unwrap().pop_front().unwrap_or(crate::SendObservation {
+            answer: Ok(CloudAnswer::Body(Vec::new())),
+            retry_after_s: None,
+            never_sent: false,
+        })
     }
 
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {

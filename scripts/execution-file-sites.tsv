@@ -123,6 +123,7 @@ packages/ext/src/policy/managed.ts	readFileSync	source	engine-fixed	固定的系
 packages/ext/src/policy/store.ts	existsSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/policy/store.ts	mkdirSync	path.dirname(file)	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
 packages/ext/src/policy/store.ts	readFileSync	file	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
+packages/ext/src/policy/store.ts	realpathSync	current	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/policy/store.ts	renameSync	file	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
 packages/ext/src/policy/store.ts	renameSync	tmp	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
 packages/ext/src/policy/store.ts	writeFileSync	tmp	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用

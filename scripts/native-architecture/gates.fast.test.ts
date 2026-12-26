@@ -1774,15 +1774,6 @@ test.if(hasRealWorkspace)("G6: a second assembly of the host fails wherever it i
 const bundledActivator = "ManagedEngineActivator::bundled(layout, roots, process_variable, ownership)?"
 const activatedBy = (activator: string, ...items: string[]) =>
   chain(edit(BOOTSTRAP, "Arc::new(" + bundledActivator + ")", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
-const byLauncher = (launcher: string) => bundledActivator + ".launching_with(Arc::new(" + launcher + "))"
-const launcher = (type: string, connects: string) => `impl crate::composition::managed_engine::EngineLauncher for ${type} {
-    fn connect_engine(
-        &self,
-        spec: &codepuppy_engine::ManagedEngineSpec,
-    ) -> Result<codepuppy_engine::StartedEngine, codepuppy_engine::managed::StartFailure> {
-        ${connects}
-    }
-}`
 const activator = (type: string, activates: string) => `impl EngineActivatorPort for ${type} {
     fn engine_owner(&self) -> ServerOwner {
         ServerOwner::Managed
@@ -1795,19 +1786,15 @@ const refusal = 'Err(StartFailure::clean("engine-client-missing"))'
 
 const g6Mutations: Array<{ name: string; capability: string; file: string; expected: string; apply: Mutation }> = [
   // The ports are lazy, so what may never start an engine has to be found behind them.
-  ...["the required port PromptTransportPort starts its engine through EngineClientMissing, which only refuses", "EngineClientMissing only refuses what codepuppy_desktop::composition::managed_engine::EngineLauncher asks"].map(expected => ({
-    name: "a launcher that only says there is no engine", capability: "conversation.send", file: BOOTSTRAP, expected,
-    apply: activatedBy(byLauncher("EngineClientMissing"), "struct EngineClientMissing;", launcher("EngineClientMissing", refusal)),
-  })),
   {
     name: "an activator that owns engines and never starts one",
     capability: "conversation.send", file: BOOTSTRAP, expected: "starts its engine through NoEngine, which only refuses",
     apply: activatedBy("NoEngine", "struct NoEngine;", activator("NoEngine", refusal)),
   },
   {
-    name: "a refusing launcher that carries the real supervisor along",
+    name: "a refusing activator that carries the real supervisor along",
     capability: "automation.run", file: BOOTSTRAP, expected: "starts its engine through Carrier, which only refuses",
-    apply: activatedBy(byLauncher("Carrier { connections: codepuppy_engine::EngineConnections::new() }"), "struct Carrier {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Carrier", refusal)),
+    apply: activatedBy("Carrier { connections: codepuppy_engine::EngineConnections::new() }", "struct Carrier {\n    connections: codepuppy_engine::EngineConnections,\n}", activator("Carrier", refusal)),
   },
   {
     name: "an activator of processes that are not the engine adapter's",
@@ -1954,9 +1941,6 @@ test.if(hasRealWorkspace)("G6: other profiles, test doubles and an engine that s
     ["another activator on the engine adapter", activatedBy(
       "Engines { connections: codepuppy_engine::EngineConnections::new() }",
       "struct Engines {\n    connections: codepuppy_engine::EngineConnections,\n}", activator("Engines", "self.connections.start(start)"))],
-    ["a launcher on the engine adapter", activatedBy(
-      byLauncher("Launcher { connections: codepuppy_engine::EngineConnections::new() }"),
-      "struct Launcher {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Launcher", "self.connections.start(spec)"))],
   ]
   for (const [name, apply] of cases) expect(g6Of(apply(realSources())).map(item => item.message), name).toEqual([])
 })

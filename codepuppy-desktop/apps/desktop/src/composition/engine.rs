@@ -1257,9 +1257,17 @@ impl LazyEngine {
 
     /// Whether the engine that runs for `demand` is still at work without what the user changed since: it calls
     /// models with a key or at an address they replaced or removed, or has a folder open they took back. Work
-    /// nobody attends does not begin on it. One without work is stopped here.
+    /// nobody attends does not begin on it. Asking changes nothing, however often: one without work is let go where
+    /// work begins ([`Self::outdated_at_work`]).
     pub(crate) fn is_outdated_at_work(&self, demand: EngineDemand) -> bool {
-        self.key(demand.purpose).is_ok_and(|key| self.outdated_at_work(&key, demand))
+        let Ok(key) = self.key(demand.purpose) else { return false };
+        let Some((engine, generation, instance)) = self.generations.of_key(&key) else { return false };
+        let follows = self.follows_for(engine, instance, demand.need());
+        let has_work = |slot: SlotView| {
+            slot.generation == generation && slot.state() == RuntimeState::Ready && !slot.occupancy.is_idle()
+        };
+        matches!(follows, Some(Next::WhenIdle { takes_work: false, .. }))
+            && self.registry.view(&key).is_some_and(has_work)
     }
 
     /// Whether nothing new may run inside the fence of the engine of `generation`: it still has a folder open the user

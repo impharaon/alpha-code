@@ -727,7 +727,7 @@ mod tests {
 
         // Data clear (`clear_this_run`) revokes ThisRun under the same account.
         let (r3, _) = state.begin_hold(0, ACCT2, &api, &[ACCT2], || Some(req("net_3"))).unwrap();
-        assert_eq!(state.allow(&r3, &api, dec("dec_2"), &clock, &[ACCT2]).0, true);
+        assert!(state.allow(&r3, &api, dec("dec_2"), &clock, &[ACCT2]).0);
         assert_eq!(state.judge(0, ACCT2, &api), HeldGateVerdict::Approved);
         state.clear_this_run();
         assert!(matches!(state.judge(0, ACCT2, &api), HeldGateVerdict::NeedsApproval { .. }));

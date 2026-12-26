@@ -1232,54 +1232,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ── the activator ────────────────────────────────────────────────────────────────────────────
 
-/// What starts, looks up and ends the managed engine processes of [`ManagedEngineActivator`].
-pub trait EngineLauncher: Send + Sync {
-    fn process(&self, purpose: EnginePurpose) -> Option<ManagedEngineProcess> {
-        let _ = purpose;
-        None
-    }
-
-    fn connect_engine(
-        &self,
-        spec: &ManagedEngineSpec,
-    ) -> Result<StartedEngine, codepuppy_engine::managed::StartFailure>;
-
-    fn stop_generation(
-        &self,
-        purpose: EnginePurpose,
-        generation: EngineGeneration,
-        drain: Duration,
-    ) -> Option<codepuppy_engine::managed::StopReport> {
-        let _ = (purpose, generation, drain);
-        None
-    }
-}
-
-impl EngineLauncher for ManagedEngineSupervisor {
-    fn process(&self, purpose: EnginePurpose) -> Option<ManagedEngineProcess> {
-        ManagedEngineSupervisor::process(self, purpose)
-    }
-
-    fn connect_engine(
-        &self,
-        spec: &ManagedEngineSpec,
-    ) -> Result<StartedEngine, codepuppy_engine::managed::StartFailure> {
-        ManagedEngineSupervisor::start(self, spec)
-    }
-
-    fn stop_generation(
-        &self,
-        purpose: EnginePurpose,
-        generation: EngineGeneration,
-        drain: Duration,
-    ) -> Option<codepuppy_engine::managed::StopReport> {
-        ManagedEngineSupervisor::stop_generation(self, purpose, generation, drain)
-    }
-}
-
 /// Starts the engines of one data root as processes of their own, on [`ManagedEngineSupervisor`].
 pub struct ManagedEngineActivator {
-    launcher: Arc<dyn EngineLauncher>,
+    supervisor: ManagedEngineSupervisor,
     desk: Arc<EngineDesk>,
     layout: ResolvedDataLayout,
     storage: EngineStoragePaths,
@@ -1685,12 +1640,6 @@ impl ManagedEngineActivator {
         Self { files, ..self }
     }
 
-    /// The same, starting and stopping its managed engine processes through `launcher`.
-    #[must_use]
-    pub fn launching_with(self, launcher: Arc<dyn EngineLauncher>) -> Self {
-        Self { launcher, ..self }
-    }
-
     fn files(
         install: &EngineInstall,
         layout: &ResolvedDataLayout,
@@ -1731,7 +1680,7 @@ impl ManagedEngineActivator {
             Arc::clone(&clock),
         );
         Ok(Self {
-            launcher: Arc::new(supervisor),
+            supervisor,
             desk,
             storage: resolve_engine_storage(&layout, roots, None)?,
             chats: database_of(&layout, roots)?,
@@ -1757,7 +1706,7 @@ impl ManagedEngineActivator {
 
     /// The process of the engine that serves `purpose`, while it is not confirmed gone.
     pub fn process(&self, purpose: EnginePurpose) -> Option<ManagedEngineProcess> {
-        self.launcher.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
+        self.supervisor.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
     }
 
     /// The engine that runs as `instance`.
@@ -2088,13 +2037,13 @@ impl ManagedEngineActivator {
         start: &EngineStart,
     ) -> Result<StartedEngine, StartFailure> {
         let ended = thread::scope(|scope| {
-            let starting = scope.spawn(|| self.launcher.connect_engine(spec));
+            let starting = scope.spawn(|| self.supervisor.start(spec));
             while !starting.is_finished() {
                 if start.cancel.is_cancelled() {
                     if let Some(answers) = self.desk.answers.get() {
                         answers.cancel_engine_cloud_calls(start.generation);
                     }
-                    self.launcher.stop_generation(start.purpose, start.generation, self.config.limits.drain);
+                    self.supervisor.stop_generation(start.purpose, start.generation, self.config.limits.drain);
                 }
                 thread::sleep(CANCEL_POLL);
             }
@@ -2524,7 +2473,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         // They have the same time to end.
         known.close_packages();
         // An engine that is not the supervisor's any more was replaced, and stopped for that.
-        let stopped = self.launcher.stop_generation(purpose, known.generation, within);
+        let stopped = self.supervisor.stop_generation(purpose, known.generation, within);
         let have_ended = known.have_packages_ended(deadline.saturating_duration_since(Instant::now()));
         if have_ended && stopped.is_none_or(|report| report.is_released()) {
             lock(&self.running).remove(&instance);

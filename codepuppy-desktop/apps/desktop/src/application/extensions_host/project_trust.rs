@@ -23,12 +23,12 @@ impl ExtensionsHost {
         mut found: ProjectExtensions,
         language: &str,
     ) -> Option<Asks> {
-        let decided = match (&self.committed.snapshot, &self.ledger) {
+        let decided = match (&self.committed.snapshot, self.store.is_not_created()) {
             (Some(snapshot), _) => &snapshot.project_trust[..],
             // There is no ledger before the first thing that is kept in it.
-            (None, Ledger::NotCreated) => &[],
+            (None, true) => &[],
             // One that cannot be read tells nobody what the user decided.
-            (None, _) => return None,
+            (None, false) => return None,
         };
         let decided = decided.iter().find(|project| project.project_path == directory.as_str());
         let trust = match decided.map(|project| project.decision) {

@@ -13,6 +13,7 @@ use codepuppy_storage::{read_raw, write_durable};
 use serde::{Deserialize, Serialize};
 
 use super::PlatformWriteHardening;
+use super::local::begin_root_write;
 
 /// What a shell said last.
 #[derive(Serialize, Deserialize)]
@@ -46,13 +47,14 @@ pub(super) fn ask(layout: &ResolvedDataLayout, shell: LoginShell, is_waited_for:
     static ASKED: Mutex<bool> = Mutex::new(false);
     let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
     if !*asked {
-        *asked = ask_with(layout.path(LayoutKey::ShellEnv), shell, is_waited_for, ShellExports::count);
+        *asked = ask_with(layout.root(), layout.path(LayoutKey::ShellEnv), shell, is_waited_for, ShellExports::count);
     }
 }
 
-/// [`ask`] with what `shell` said last in the file `at`; `count` is told what it exports. `false` when the caller
-/// gave up before it was known.
+/// [`ask`] with what `shell` said last in the file `at` under `root`; `count` is told what it exports. `false`
+/// when the caller gave up or a data clear cancelled it before it was known.
 fn ask_with(
+    root: &Path,
     at: &Path,
     shell: LoginShell,
     is_waited_for: impl Fn() -> bool,
@@ -61,19 +63,25 @@ fn ask_with(
     if let Some(kept) = Kept::of(&shell, at) {
         count(kept);
         let at = at.to_path_buf();
+        let writer = begin_root_write(root);
         let again = move || {
-            if let Some(exports) = shell.ask(|| true) {
-                Kept::keep(&shell, &exports, &at);
+            if let Some(exports) = shell.ask(|| writer.is_current())
+                && writer.write_if_current(|| Kept::keep(&shell, &exports, &at)).is_some()
+            {
                 count(exports);
             }
+            drop(writer);
         };
         thread::Builder::new().name("login-shell".into()).spawn(again).ok();
         return true;
     }
-    if let Some(exports) = shell.ask(&is_waited_for) {
-        Kept::keep(&shell, &exports, at);
-        count(exports);
-        return true;
+    let writer = begin_root_write(root);
+    if let Some(exports) = shell.ask(|| is_waited_for() && writer.is_current()) {
+        if writer.write_if_current(|| Kept::keep(&shell, &exports, at)).is_some() {
+            count(exports);
+            return true;
+        }
+        return false;
     }
     is_waited_for()
 }
@@ -127,7 +135,7 @@ END"#;
                 let exports: Value = serde_json::to_value(exports).unwrap();
                 counted.lock().unwrap().push(exports["A"].clone());
             };
-            ask_with(&self.at(), self.shell.clone(), || is_waited_for, count)
+            ask_with(&self.home, &self.at(), self.shell.clone(), || is_waited_for, count)
         }
 
         fn counted(&self) -> Vec<Value> {
@@ -183,7 +191,37 @@ END"#;
         sh("printf 1 >\"$1/says\"", &user.home);
         assert!(user.ask(true));
         let another = LoginShell::at("/no/such/shell".into(), &user.home, Vec::new()).unwrap();
-        assert!(ask_with(&user.at(), another, || true, |_| panic!("the other shell said that")));
+        assert!(ask_with(&user.home, &user.at(), another, || true, |_| panic!("the other shell said that")));
         assert!(Kept::of(&user.shell, &user.at()).is_some());
+    }
+
+    #[test]
+    fn a_data_clear_stops_slow_login_shell_from_resurrecting_shell_env() {
+        if host_target() == HostTarget::Windows {
+            return;
+        }
+        use crate::composition::local::{cancel_root_writes, register_root_writes, wait_root_writes};
+        use crate::runtime::WriteGate;
+
+        let user = User::new();
+        let gate = Arc::new(WriteGate::default());
+        let _reg = register_root_writes(&user.home, Arc::clone(&gate));
+        sh("printf 1 >\"$1/says\"", &user.home);
+        assert!(user.ask(true));
+        assert!(user.at().exists());
+
+        // Start a slow background refresh while kept/shell-env.json exists, then run a clear through WriteGate.
+        sh("rm \"$1/says\"", &user.home);
+        assert!(user.ask(true));
+        cancel_root_writes(&user.home);
+        assert!(wait_root_writes(&user.home, Instant::now() + Duration::from_secs(5)), "login-shell must stop");
+        {
+            let _shut = gate.shut(Instant::now() + Duration::from_secs(1)).expect("gate must shut cleanly");
+            std::fs::remove_file(user.at()).unwrap();
+        }
+        // Even if the shell produces output later, it was cancelled and must not resurrect shell-env.json.
+        sh("printf 2 >\"$1/new\" && mv \"$1/new\" \"$1/says\"", &user.home);
+        thread::sleep(Duration::from_millis(100));
+        assert!(!user.at().exists(), "login-shell must not resurrect state/shell-env.json after clear");
     }
 }

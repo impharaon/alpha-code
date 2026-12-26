@@ -325,6 +325,8 @@ struct HostCore {
     sites: SitesScope,
     tool_rules: ToolRulesScope,
     data_clear: ClearScope,
+    /// Keeps this host's [`WriteGate`] bound to its data root for background writers (`pinned-file`, `login-shell`).
+    _root_writes: crate::composition::local::RootWriteRegistration,
     system: SystemScope,
     runtimes: RuntimesScope,
 }
@@ -431,6 +433,7 @@ impl DesktopHost {
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
+        let root_writes = crate::composition::local::register_root_writes(wiper.root(), Arc::clone(&writes));
         let settings =
             SettingsScope::start(settings, app_state.clone(), memory, system_language, &diagnostics, &writes);
         let models = ModelsScope::start(
@@ -509,6 +512,7 @@ impl DesktopHost {
             sites: SitesScope::default(),
             tool_rules: ToolRulesScope::default(),
             data_clear: ClearScope::start(wiper, engine_database),
+            _root_writes: root_writes,
             system,
             runtimes: RuntimesScope::start(runtimes),
         };

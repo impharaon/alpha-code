@@ -273,3 +273,126 @@ fn stop_all_drops_cached_measurements_so_cleared_runtimes_report_current_disk_st
     assert_eq!(refreshed.0, RuntimeState::Ready);
     assert!(refreshed.1 > initial.1, "expected fresh byte count {} > {}", refreshed.1, initial.1);
 }
+
+#[test]
+fn a_data_clear_waits_for_real_pinned_runtime_fetch_mid_write_and_aborts_if_stuck() {
+    use std::sync::mpsc;
+
+    use codepuppy_contracts::layout::EngineStorageRoots;
+    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+
+    struct StuckMidWrite {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl FileFetchPort for StuckMidWrite {
+        fn fetch_file(&self, file: FileFetch<'_>, _goes_on: &mut dyn FnMut(u64) -> bool) -> Answer {
+            fs::write(file.into, "partial-bytes-mid-write").unwrap();
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                tx.send(()).ok();
+            }
+            // Ignores cancellation until the test releases it, proving clear must wait with a limit and abort.
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            Err(FileFetchFailure::Cancelled)
+        }
+    }
+
+    let bench = Bench::new("clear-stuck-real-port", "darwin-arm64");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let stuck: Arc<dyn FileFetchPort> =
+        Arc::new(StuckMidWrite { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx) });
+    let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(stuck)));
+    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
+    let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let mut env = crate::HostEnvironment::system(|_| None);
+    env.runtimes = Some(port);
+    let host = composed.desktop_host(crate::launch_config(None).unwrap(), env);
+    let window = host.open_window(crate::Surface::Settings).window();
+
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    assert!(host.fetch_runtime(window, RuntimeId::Speech));
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("real PinnedFiles fetch entered mid-write");
+
+    let begun = host.begin_clear(ClearLevel::Data, 150);
+    let completed = begun.ok().and_then(|generation| {
+        let _ = host.report_clear(generation, ClearSubsystem::EngineSidecars, true);
+        let _ = host.report_clear(generation, ClearSubsystem::PackageStore, true);
+        host.complete_clear(generation).ok()
+    });
+    let _ = release_tx.send(());
+    assert!(
+        files.stop_and_wait(Instant::now() + Duration::from_secs(5)),
+        "released download thread must exit before test cleanup"
+    );
+    assert!(
+        !matches!(completed, Some(ClearPhase::Completed { .. })),
+        "data clear must not report Completed while real PinnedFiles thread is mid-write: {completed:?}"
+    );
+}
+
+#[test]
+fn a_data_clear_stops_and_drains_real_pinned_runtime_fetch_before_wiping() {
+    use std::sync::mpsc;
+
+    use codepuppy_contracts::layout::EngineStorageRoots;
+    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+
+    struct MidWriteCancellable {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl FileFetchPort for MidWriteCancellable {
+        fn fetch_file(&self, file: FileFetch<'_>, goes_on: &mut dyn FnMut(u64) -> bool) -> Answer {
+            fs::write(file.into, "partial-bytes-mid-write").unwrap();
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                tx.send(()).ok();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if !goes_on(16) {
+                    // Simulate flush/cleanup before releasing WriteGate.
+                    thread::sleep(Duration::from_millis(20));
+                    self.exited.store(true, Ordering::SeqCst);
+                    return Err(FileFetchFailure::Cancelled);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.exited.store(true, Ordering::SeqCst);
+            Ok("github.com".to_owned())
+        }
+    }
+
+    let bench = Bench::new("clear-drain-real-port", "darwin-arm64");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let exited = Arc::new(AtomicBool::new(false));
+    let fetcher: Arc<dyn FileFetchPort> =
+        Arc::new(MidWriteCancellable { entered: Mutex::new(Some(entered_tx)), exited: Arc::clone(&exited) });
+    let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(fetcher)));
+    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
+    let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let mut env = crate::HostEnvironment::system(|_| None);
+    env.runtimes = Some(port);
+    let host = composed.desktop_host(crate::launch_config(None).unwrap(), env);
+    let window = host.open_window(crate::Surface::Settings).window();
+
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    assert!(host.fetch_runtime(window, RuntimeId::Speech));
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("real PinnedFiles fetch entered mid-write");
+
+    let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
+    assert!(exited.load(Ordering::SeqCst), "begin_clear must wait until the real download thread exits");
+    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
+    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
+    let done = host.complete_clear(generation).unwrap();
+    assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
+    assert!(bench.files().is_empty(), "wiped data root must contain no resurrected pinned files: {:?}", bench.files());
+}

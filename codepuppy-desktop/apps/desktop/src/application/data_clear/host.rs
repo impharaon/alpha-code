@@ -84,6 +84,7 @@ impl HostCore {
         self.kernel.lanes.engine.has_room()?;
         if level == ClearLevel::Data {
             self.runtimes.stop();
+            crate::composition::local::cancel_root_writes(self.data_clear.root());
         }
         let answers = (level == ClearLevel::Data).then(|| self.cloud.answering().shut());
         let running = Running { answers, ..self.running(level) };
@@ -103,6 +104,8 @@ impl HostCore {
             ownership: self.kernel.root_ownership(),
             pty: self.workspace.terminals().cloned().filter(|_| level == ClearLevel::Data),
             answers: None,
+            runtimes: (level == ClearLevel::Data).then(|| self.runtimes.handle()).flatten(),
+            root_writes: (level == ClearLevel::Data).then(|| self.data_clear.root().to_path_buf()),
         }
     }
 
@@ -352,10 +355,18 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let generation = core.data_clear.clear.coordinator.begin(level, core.kernel.clock.monotonic(), deadline_ms)?;
+        let shut = (level == ClearLevel::Data).then(|| core.cloud.answering().shut());
         if level == ClearLevel::Data {
             core.runtimes.stop();
+            crate::composition::local::cancel_root_writes(core.data_clear.root());
+            let runtimes_done = core.runtimes.handle().is_none_or(|runtimes| runtimes.stop_and_wait(until));
+            let writers_done = crate::composition::local::wait_root_writes(core.data_clear.root(), until);
+            if !runtimes_done || !writers_done {
+                core.data_clear.clear.coordinator.report_failed(generation, ClearSubsystem::BackgroundWriters)?;
+                core.kernel.redraw();
+                return Err(core.data_clear.clear.failure());
+            }
         }
-        let shut = (level == ClearLevel::Data).then(|| core.cloud.answering().shut());
         if !shut.as_ref().is_none_or(|shut| shut.drained(until)) {
             core.data_clear.clear.coordinator.report_failed(generation, ClearSubsystem::EngineSidecars)?;
             core.kernel.redraw();

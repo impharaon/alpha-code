@@ -1170,9 +1170,8 @@ fn a_data_clear_stops_running_runtime_fetches_and_refreshes_runtime_status() {
 
     host.look_at_runtimes().unwrap();
     poll_until(&host, "initial runtimes look", |host| !host.runtimes().is_empty());
-    let state_of = |id: RuntimeId| {
-        host.runtimes().into_iter().find(|status| status.id == id).map(|status| status.state)
-    };
+    let state_of =
+        |id: RuntimeId| host.runtimes().into_iter().find(|status| status.id == id).map(|status| status.state);
     assert_eq!(state_of(RuntimeId::Speech), Some(FetchedState::Ready));
     assert_eq!(state_of(RuntimeId::Documents), Some(FetchedState::Missing));
 
@@ -1181,12 +1180,11 @@ fn a_data_clear_stops_running_runtime_fetches_and_refreshes_runtime_status() {
 
     let done = clear(&host, window);
     assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
-    let stop_by = Instant::now() + Duration::from_millis(500);
-    while !documents_stopped.load(Ordering::SeqCst) && Instant::now() < stop_by {
-        std::thread::sleep(Duration::from_millis(5));
-    }
     hold_documents.store(false, Ordering::SeqCst);
-    assert!(documents_stopped.load(Ordering::SeqCst), "data clear must stop in-flight runtime fetch");
+    assert!(
+        documents_stopped.load(Ordering::SeqCst),
+        "data clear must wait for in-flight runtime fetch to stop before reporting Completed"
+    );
     host.flush_background();
     let refresh_by = Instant::now() + Duration::from_secs(2);
     while state_of(RuntimeId::Speech) != Some(FetchedState::Missing) && Instant::now() < refresh_by {

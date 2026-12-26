@@ -30,18 +30,25 @@ pub(super) struct Running {
     /// Keeps the questions of engines out until a data clear ended, whichever way. What an engine asked
     /// before that is still answered, and the answer may write.
     pub(super) answers: Option<ShutAnswers>,
+    /// In-flight runtime downloads under the data root; stopped and waited for before wiping.
+    pub(super) runtimes: Option<Arc<codepuppy_settings::runtimes::Runtimes>>,
+    /// Data root path for waiting on background writers (`pinned-file`, `login-shell`).
+    pub(super) root_writes: Option<PathBuf>,
 }
 
 impl Running {
-    /// Ends the engines and terminals and waits for their end, and for the last answer an engine was
-    /// given, until `until`. An engine an earlier process left has the time every engine has to end. Returns
+    /// Ends the engines, terminals, answers, runtime fetches and background data-root writers and waits for
+    /// their end until `until`. An engine an earlier process left has the time every engine has to end. Returns
     /// whether none is left. Off the frame only.
     pub(super) fn end(&self, until: Instant) -> bool {
         let engines = self.engine.as_ref().is_none_or(|engine| engine_ended(engine, until));
         let left_behind = self.ownership.as_ref().is_none_or(end_engines_left_behind);
         let terminals = self.pty.as_ref().is_none_or(|pty| pty.shutdown(until) == 0);
         let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(until));
-        engines && left_behind && terminals && answers
+        let runtimes = self.runtimes.as_ref().is_none_or(|runtimes| runtimes.stop_and_wait(until));
+        let writers =
+            self.root_writes.as_deref().is_none_or(|root| crate::composition::local::wait_root_writes(root, until));
+        engines && left_behind && terminals && answers && runtimes && writers
     }
 
     /// The turns ended with their engines and hold nothing any more, and no answer of theirs may write.
@@ -110,11 +117,8 @@ impl Wipe {
     pub(super) fn run(self, root: &ClearedRoot, writes: &WriteGate) -> ClearReceipt {
         std::thread::sleep(self.pause);
         let is_data = self.level == ClearLevel::Data;
-        let (signed_out, until, alone, quiet) = if is_data {
-            (None, self.until, writes.shut(self.until), true)
-        } else {
-            self.sign_out(root, writes)
-        };
+        let (signed_out, until, alone, quiet) =
+            if is_data { (None, self.until, writes.shut(self.until), true) } else { self.sign_out(root, writes) };
         let runs = if !quiet {
             Some(ClearSubsystem::EngineSidecars)
         } else if alone.is_none() {
@@ -359,6 +363,7 @@ impl ClearedRoot {
     /// was forgotten and the extensions ledger closed before.
     pub(super) fn empty(&self, authorization: &WipeAuthorization) -> Emptied {
         self.diagnostics.frame().note_blocking();
+        crate::composition::local::cancel_root_writes(self.wiper.root());
         if let Some(egress) = &self.egress {
             egress.reset();
         }

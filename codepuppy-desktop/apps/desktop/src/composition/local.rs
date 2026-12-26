@@ -7,11 +7,12 @@
 //! domain what a decision releases and where it counts. The storage writes the documents the engine's
 //! fence and policy read, and the engine adapter says what the engine calls a project.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
     AccountId, ApprovalScope, CanonicalDirectory, PreviewResourceRef, ProjectId, ServerOwner, WorkspaceId,
@@ -51,6 +52,138 @@ use codepuppy_workspace::{
 use super::engine::{DirectoryOpened, EngineDemand, LazyEngine};
 use super::free_places::{HOMEBREW, ToolPlaces, tool_homes};
 use super::{PlatformWriteHardening, SettingsPortsBox};
+use crate::runtime::WriteGate;
+
+/// Per-data-root coordination for background writers outside `SerialLane` (`pinned-file` downloads and
+/// `login-shell` cache refreshes): every write goes through the host's one [`WriteGate`], observes data-root
+/// clears via its epoch, and can be cancelled and waited on with a deadline before the root is wiped.
+struct RootWriteState {
+    writes: Mutex<Option<Arc<WriteGate>>>,
+    epoch: AtomicU64,
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl Default for RootWriteState {
+    fn default() -> Self {
+        Self { writes: Mutex::new(None), epoch: AtomicU64::new(0), active: Mutex::new(0), idle: Condvar::new() }
+    }
+}
+
+fn normalize_root(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn root_states() -> &'static Mutex<HashMap<PathBuf, Arc<RootWriteState>>> {
+    static STATES: OnceLock<Mutex<HashMap<PathBuf, Arc<RootWriteState>>>> = OnceLock::new();
+    STATES.get_or_init(Mutex::default)
+}
+
+fn state_for_root(root: &Path) -> Arc<RootWriteState> {
+    let key = normalize_root(root);
+    let mut table = root_states().lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(table.entry(key).or_default())
+}
+
+/// Keeps the host's [`WriteGate`] bound to its data root for the lifetime of the host.
+pub(crate) struct RootWriteRegistration {
+    root: PathBuf,
+    gate: Arc<WriteGate>,
+}
+
+impl Drop for RootWriteRegistration {
+    fn drop(&mut self) {
+        let mut table = root_states().lock().unwrap_or_else(PoisonError::into_inner);
+        let remove = table.get(&self.root).is_some_and(|state| {
+            let mut slot = state.writes.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.as_ref().is_some_and(|existing| Arc::ptr_eq(existing, &self.gate)) {
+                *slot = None;
+            }
+            slot.is_none() && *state.active.lock().unwrap_or_else(PoisonError::into_inner) == 0
+        });
+        if remove {
+            table.remove(&self.root);
+        }
+    }
+}
+
+/// Binds `writes` to `root` so background writers targeting `root` pass through the same [`WriteGate`].
+pub(crate) fn register_root_writes(root: &Path, writes: Arc<WriteGate>) -> RootWriteRegistration {
+    let key = normalize_root(root);
+    let state = {
+        let mut table = root_states().lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(table.entry(key.clone()).or_default())
+    };
+    *state.writes.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&writes));
+    RootWriteRegistration { root: key, gate: writes }
+}
+
+/// Signals every active background writer under `root` to stop and drop any pending write.
+pub(crate) fn cancel_root_writes(root: &Path) {
+    let key = normalize_root(root);
+    let state = root_states().lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
+    if let Some(state) = state {
+        state.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Signals all background writers under `root` to stop and waits until `deadline` for every one of them to exit.
+pub(crate) fn wait_root_writes(root: &Path, deadline: Instant) -> bool {
+    let key = normalize_root(root);
+    let state = root_states().lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
+    let Some(state) = state else { return true };
+    state.epoch.fetch_add(1, Ordering::SeqCst);
+    let active = state.active.lock().unwrap_or_else(PoisonError::into_inner);
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (active, _) =
+        state.idle.wait_timeout_while(active, left, |count| *count > 0).unwrap_or_else(PoisonError::into_inner);
+    *active == 0
+}
+
+/// Active background writer ticket for one data root. Dropped when the writer thread finishes.
+pub(crate) struct RootWriteTicket {
+    state: Arc<RootWriteState>,
+    epoch: u64,
+}
+
+impl RootWriteTicket {
+    /// Whether no data clear has invalidated this writer since it started.
+    pub(crate) fn is_current(&self) -> bool {
+        self.state.epoch.load(Ordering::Acquire) == self.epoch
+    }
+
+    /// Runs `f` behind the data root's [`WriteGate`] if no clear has invalidated this writer either before or
+    /// while waiting for the gate. Returns `None` when cancelled by a clear.
+    pub(crate) fn write_if_current<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        if !self.is_current() {
+            return None;
+        }
+        let gate = self.state.writes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let _writing = gate.as_deref().map(|gate| gate.enter(|_| {}));
+        if !self.is_current() {
+            return None;
+        }
+        Some(f())
+    }
+}
+
+impl Drop for RootWriteTicket {
+    fn drop(&mut self) {
+        let mut active = self.state.active.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.state.idle.notify_all();
+    }
+}
+
+/// Registers an active background writer targeting `root` before spawning or writing.
+pub(crate) fn begin_root_write(root: &Path) -> RootWriteTicket {
+    let state = state_for_root(root);
+    let mut active = state.active.lock().unwrap_or_else(PoisonError::into_inner);
+    *active += 1;
+    let epoch = state.epoch.load(Ordering::Acquire);
+    drop(active);
+    RootWriteTicket { state, epoch }
+}
 
 /// The directory of every open workspace, as the host attached it. The preview adapter reads it on
 /// whatever thread the preview domain asks from.

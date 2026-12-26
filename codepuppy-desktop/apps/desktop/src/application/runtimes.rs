@@ -32,6 +32,11 @@ impl RuntimesScope {
         self.runtimes.iter().for_each(|runtimes| runtimes.stop_all());
     }
 
+    /// Handle to the runtime manager so data clear can stop and wait for in-flight downloads off the frame.
+    pub(super) fn handle(&self) -> Option<Arc<Runtimes>> {
+        self.runtimes.clone()
+    }
+
     /// The parts as the settings of `window` show them, in the order of the page; `None` until somebody looked.
     pub(super) fn views(&self, window: WindowId, say: &I18nCatalog) -> Option<Vec<ComponentView>> {
         let statuses = match &self.runtimes {

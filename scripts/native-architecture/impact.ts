@@ -1013,7 +1013,20 @@ export function compactPort(result: PortImpact, workspace?: string) {
 }
 
 export function formatCompactJson(obj: Record<string, unknown>) {
-  const entries = Object.entries(obj).map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`)
+  const entries = Object.entries(obj).map(([key, value]) => {
+    if (key === "shared_files" && value && typeof value === "object" && !Array.isArray(value)) {
+      const sf = value as Record<string, unknown>
+      if (Array.isArray(sf.handoffs) && sf.handoffs.length > 0) {
+        const inner = Object.entries(sf).map(([sk, sv]) =>
+          sk === "handoffs"
+            ? `    "handoffs": [\n${(sv as unknown[]).map(h => `      ${JSON.stringify(h)}`).join(",\n")}\n    ]`
+            : `    ${JSON.stringify(sk)}: ${JSON.stringify(sv)}`,
+        )
+        return `  "shared_files": {\n${inner.join(",\n")}\n  }`
+      }
+    }
+    return `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`
+  })
   return "{\n" + entries.join(",\n") + "\n}"
 }
 
@@ -1036,10 +1049,18 @@ if (import.meta.main) {
       if (dispatchPath) {
         const absDispatch = resolve(dispatchPath)
         if (!existsSync(absDispatch)) {
-          throw new TaskQueryError("stale-source", `dispatch file ${dispatchPath}`, absDispatch)
+          throw new TaskQueryError("missing-source", `dispatch file ${dispatchPath}`, absDispatch)
         }
-        const raw = JSON.parse(readFileSync(absDispatch, "utf8")) as ActiveDispatchRecord
-        activeDispatch = { ...raw, source: raw.source ?? dispatchPath }
+        let raw: unknown
+        try {
+          raw = JSON.parse(readFileSync(absDispatch, "utf8"))
+        } catch (parseErr) {
+          throw new TaskQueryError("malformed-dispatch", `valid JSON in ${dispatchPath}: ${String(parseErr)}`, absDispatch)
+        }
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new TaskQueryError("malformed-dispatch", `dispatch object in ${dispatchPath}`, absDispatch)
+        }
+        activeDispatch = { ...(raw as ActiveDispatchRecord), source: (raw as ActiveDispatchRecord).source ?? dispatchPath }
       }
       const result = analyzeTask(ws, task, {
         expectedSnapshotCommit: argument(args, "--expect-snapshot"),

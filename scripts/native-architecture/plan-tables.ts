@@ -66,11 +66,17 @@ export type PlanCohesionRow = {
   line: number
 }
 
+export type ConvergenceRole = "implementation" | "prerequisite" | "joint" | "reuse"
+
 export type PlanConvergenceRow = {
   id: string
   priority: string
   owners: string[]
   tasks: string[]
+  implementation: string[]
+  prerequisite: string[]
+  joint: string[]
+  reuse: string[]
   backticks: string[]
   handoff: string
   line: number
@@ -111,13 +117,20 @@ export type PlanTablesSnapshot = {
   notes: PlanSharedFilesNote
 }
 
+export type TaskQueryErrorCode =
+  | "unknown-task"
+  | "stale-source"
+  | "incomplete-plan-source"
+  | "malformed-dispatch"
+  | "missing-source"
+
 export class TaskQueryError extends Error {
-  readonly code: "unknown-task" | "stale-source" | "incomplete-plan-source"
+  readonly code: TaskQueryErrorCode
   readonly missing: string
   readonly where: string
 
   constructor(
-    code: "unknown-task" | "stale-source" | "incomplete-plan-source",
+    code: TaskQueryErrorCode,
     missing: string,
     where: string,
     detail?: string,
@@ -235,6 +248,85 @@ function stripCrossRepoAdrs(text: string): string {
   return text.replace(/`?[a-z][a-z0-9-]*:ADR-\d+`?/gi, "").replace(/\s{2,}/g, " ").trim()
 }
 
+const TASK_LIST_PAT = "T\\d{2}(?:[、，,\\s]+T\\d{2})*"
+
+/** Derives the four distinct task roles of a convergence row from BOTH its implementation cell (col2)
+ *  and its acceptance/merge cell (col3) by clause semantics, never treating bare mentions as work or deps. */
+export function classifyConvergenceTasks(col2: string, col3: string): {
+  implementation: string[]
+  prerequisite: string[]
+  joint: string[]
+  reuse: string[]
+} {
+  const implementation = new Set<string>()
+  const prerequisite = new Set<string>()
+  const joint = new Set<string>()
+  const reuse = new Set<string>()
+  const addAll = (set: Set<string>, text: string) => {
+    for (const id of expandTaskIds(text)) set.add(id)
+  }
+
+  const splitClauses = (text: string) =>
+    text.split(/[。；]/).map(s => s.trim()).filter(Boolean)
+
+  for (const sentence of splitClauses(col2)) {
+    for (const sub of sentence.split(/[，,]/).map(s => s.trim()).filter(Boolean)) {
+      // Non-work boundary note: e.g. "T05 只验原退出条件"
+      if (/只验原退出条件/.test(sub)) continue
+      // Joint-acceptance clause inside col2: e.g. "T22、T24 联验", "T24 复核查询与实际证据"
+      const jointInCol2 = new RegExp(`^(${TASK_LIST_PAT})\\s*(?:联验|复核)`).exec(sub)
+      if (jointInCol2) {
+        addAll(joint, jointInCol2[1]!)
+        continue
+      }
+      // Joint-test wait clause: e.g. "联调等 T11、T14", "等 T11、T13、T16 联调", "T20 等 T11、T15、T16"
+      if (/(?:联调)?等\s*T\d{2}/.test(sub)) continue
+      // Extract start prerequisites ("在 T05 后", "于 T05 后", "按 T05、T08 开工") and strip them before reading work subjects.
+      let workText = sub
+      for (const re of [
+        new RegExp(`(?:在|于)\\s*(${TASK_LIST_PAT})\\s*后`, "g"),
+        new RegExp(`按\\s*(${TASK_LIST_PAT})\\s*开工`, "g"),
+      ]) {
+        workText = workText.replace(re, (_, ids: string) => {
+          addAll(prerequisite, ids)
+          return ""
+        })
+      }
+      addAll(implementation, workText)
+    }
+  }
+
+  for (const sentence of splitClauses(col3)) {
+    // Reference-only sample citation (e.g. "对照 T04、T05、T15、T24 的双列依赖与适用证据") is neither work nor a dep.
+    if (/^对照\s*T\d{2}/.test(sentence)) continue
+    // Evidence reuse: e.g. "T22 仅复用核心入口已有证据"
+    const reuseMatch = new RegExp(`(${TASK_LIST_PAT})\\s*(?:仅)?复用[^。；]*证据`).exec(sentence)
+    if (reuseMatch) {
+      addAll(reuse, reuseMatch[1]!)
+      continue
+    }
+    // Joint acceptance in col3: "按 T24、T25 分端核对", "随 T24、T25 ... 留证", "T22 核对...", "T24 再汇合..."
+    let matchedJoint = false
+    for (const re of [
+      new RegExp(`(?:按|随)\\s*(${TASK_LIST_PAT})\\s*(?:分端核对|对每端|留证)`, "g"),
+      new RegExp(`(${TASK_LIST_PAT})\\s*(?:核对|再汇合|汇合|联验|复核)`, "g"),
+    ]) {
+      for (const m of sentence.matchAll(re)) {
+        addAll(joint, m[1]!)
+        matchedJoint = true
+      }
+    }
+    if (matchedJoint) continue
+  }
+
+  return {
+    implementation: [...implementation].sort(),
+    prerequisite: [...prerequisite].sort(),
+    joint: [...joint].sort(),
+    reuse: [...reuse].sort(),
+  }
+}
+
 export function extractPlanTables(markdown: string, commit: string, sourceSha256: string): PlanTablesSnapshot {
   const lines = markdown.split(/\r?\n/)
 
@@ -350,13 +442,17 @@ export function extractPlanTables(markdown: string, commit: string, sourceSha256
     .map(r => {
       const parts = (r.cells[0] ?? "").split("·").map(s => s.trim())
       const owners = (parts[2] ?? "").split(/[、,，与]/).map(s => s.trim()).filter(Boolean)
+      const col2 = r.cells[1] ?? ""
+      const col3 = r.cells[2] ?? ""
+      const roles = classifyConvergenceTasks(col2, col3)
       return {
         id: parts[0] ?? "",
         priority: parts[1] ?? "",
         owners,
-        tasks: expandTaskIds(r.cells[1] ?? ""),
-        backticks: extractBackticks((r.cells[1] ?? "") + " " + (r.cells[2] ?? "")),
-        handoff: stripCrossRepoAdrs((r.cells[1] ?? "").split("。").slice(0, 3).join("。")),
+        tasks: roles.implementation,
+        ...roles,
+        backticks: extractBackticks(col2 + " " + col3),
+        handoff: stripCrossRepoAdrs(col2.split("。").slice(0, 3).join("。")),
         line: r.line,
       }
     })
@@ -479,6 +575,19 @@ export function validatePlanTables(
           `batch ${b} referenced by gate ${g.gate}`,
           `${PLAN_SOURCE_REL}:${g.line} (table 运行时与宿主收敛)`,
         )
+      }
+    }
+  }
+  for (const c of snapshot.tables.convergence ?? []) {
+    for (const roleKey of ["implementation", "prerequisite", "joint", "reuse"] as const) {
+      for (const tid of c[roleKey] ?? []) {
+        if (!taskIds.has(tid)) {
+          throw new TaskQueryError(
+            "incomplete-plan-source",
+            `task ${tid} referenced by convergence ${c.id} (${roleKey})`,
+            `${PLAN_SOURCE_REL}:${c.line} (table 六项收敛的派发与验收)`,
+          )
+        }
       }
     }
   }

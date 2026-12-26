@@ -2,7 +2,8 @@
 // disk. What each gate decides is tested in memory, in gates.fast.test.ts.
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import lock from "./baseline/source.lock.json"
 // G11 reads this checkout and asks scripts/adr.py, T08 replays the engine's reader over a folder, a candidate is unpacked and started,
@@ -29,12 +30,24 @@ test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port que
   const short = spawnSync(process.execPath, [join(repoRoot, "scripts/native-architecture/impact.ts"), "--port", SETTINGS_PORT, "--compact", "--workspace", join(repoRoot, "codepuppy-desktop")], { encoding: "utf8" })
   expect(short.status).toBe(0)
   const summary = JSON.parse(short.stdout)
+  const place = (at: { file: string; line: number }) => `${at.file}:${at.line}`
+  const placed = <T extends { at: Array<{ file: string; line: number }> }>(items: T[]) =>
+    items.map(item => {
+      const byFile = new Map<string, number[]>()
+      for (const at of item.at) byFile.set(at.file, [...(byFile.get(at.file) ?? []), at.line])
+      return { ...item, at: [...byFile].map(([file, lines]) => `${file}:${[...new Set(lines)].join(",")}`) }
+    })
   expect(summary.revision).toEqual(output.revision)
-  expect(summary.consumer).toEqual(output.consumer)
-  expect(summary.implementers).toEqual(output.implementers)
-  expect(summary.composition).toEqual(output.composition)
+  expect(summary.consumer).toEqual({
+    ...output.consumer,
+    observed: placed(output.consumer.observed),
+    unresolved: placed(output.consumer.unresolved),
+    testOnly: placed(output.consumer.testOnly),
+  })
+  expect(summary.implementers).toEqual(output.implementers.map((item: { at: { file: string; line: number } }) => ({ ...item, at: place(item.at) })))
+  expect(summary.composition).toEqual(placed(output.composition))
   expect(summary.fullQuery.slice(-2)).toEqual(["--workspace", join(repoRoot, "codepuppy-desktop")])
-  expect(summary.definition.at).toEqual(output.definition.at)
+  expect(summary.definition.at).toEqual(place(output.definition.at))
   expect(summary.contracts).toEqual(output.contracts.map((c: { name: string }) => c.name))
   expect(summary.difference).toEqual(output.difference)
   const directExpected = [...new Set(
@@ -81,4 +94,36 @@ test.if(hasRealWorkspace)("impact: --task T15 --compact runs under 3s within 40 
   const stale = spawnSync(process.execPath, [script, "--task", "T15", "--expect-snapshot", "0".repeat(40), "--compact"], { encoding: "utf8" })
   expect(stale.status).not.toBe(0)
   expect(JSON.parse(stale.stderr).code).toBe("stale-source")
+
+  // CLI audit fixture: both directions conflict on sending.rs; --active-tasks is static-only; malformed & missing fail non-zero.
+  const dir = mkdtempSync(join(tmpdir(), "impact-dispatch-"))
+  try {
+    const fixturePath = join(dir, "fixture.json")
+    writeFileSync(fixturePath, JSON.stringify({
+      active: [
+        { task: "T15", writer: "message-identity", paths: ["codepuppy-desktop/apps/desktop/src/application/conversation/sending.rs"] },
+        { task: "T16", writer: "policy-rest", paths: ["codepuppy-desktop/apps/desktop/src/application/conversation/sending.rs"] },
+      ],
+    }))
+    for (const tid of ["T15", "T16"]) {
+      const res = spawnSync(process.execPath, [script, "--task", tid, "--dispatch", fixturePath, "--compact"], { encoding: "utf8" })
+      expect(res.status).toBe(0)
+      expect(JSON.parse(res.stdout).shared_files.active_writers.status).toBe("conflict")
+    }
+    const staticOnly = spawnSync(process.execPath, [script, "--task", "T15", "--active-tasks", "T16", "--compact"], { encoding: "utf8" })
+    expect(staticOnly.status).toBe(0)
+    expect(JSON.parse(staticOnly.stdout).shared_files.active_writers.status).toBe("static-only")
+
+    const badPath = join(dir, "bad.json")
+    writeFileSync(badPath, "{not-json")
+    const malformed = spawnSync(process.execPath, [script, "--task", "T15", "--dispatch", badPath, "--compact"], { encoding: "utf8" })
+    expect(malformed.status).not.toBe(0)
+    expect(JSON.parse(malformed.stderr).code).toBe("malformed-dispatch")
+
+    const missing = spawnSync(process.execPath, [script, "--task", "T15", "--dispatch", join(dir, "missing.json"), "--compact"], { encoding: "utf8" })
+    expect(missing.status).not.toBe(0)
+    expect(JSON.parse(missing.stderr).code).toBe("missing-source")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -55,14 +55,7 @@ impl PackageCommands {
         fence: Arc<LiveFence>,
         (layout, account): (ResolvedDataLayout, AccountPartition),
     ) -> Self {
-        Self {
-            managers,
-            extensions,
-            fence,
-            locations: locations(&layout),
-            account,
-            shown: Mutex::default(),
-        }
+        Self { managers, extensions, fence, locations: locations(&layout), account, shown: Mutex::default() }
     }
 
     /// Where the installations and changes `asked` is about go when a shell runs them in `cwd`, for its card. The manager
@@ -158,7 +151,8 @@ impl PackageCommands {
         let tried = self.shown().of_the_tries(&before);
         let for_good = asked.allowed_for_good.then(|| self.locations.read().ok()).flatten();
         let writes = writes.map(WriteFence::open);
-        let partition = PolicyPartition { account: self.account.clone(), workspace: workspace_of(Path::new(&asked.cwd)) };
+        let partition =
+            PolicyPartition { account: self.account.clone(), workspace: workspace_of(Path::new(&asked.cwd)) };
         let (mut agreed, mut closed) = (Vec::new(), Vec::new());
         for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
             let Some((needs, also)) = self.places_of(&to) else { continue };
@@ -167,7 +161,8 @@ impl PackageCommands {
             }
             let places = [needs, also].concat();
             let is_their_own = || asked.switched_on && self.managers.is_their_own(&to, profile);
-            if self.install(&partition, &to, places.clone()).needs_no_question(&tried, for_good.as_ref(), is_their_own) {
+            if self.install(&partition, &to, places.clone()).needs_no_question(&tried, for_good.as_ref(), is_their_own)
+            {
                 agreed.extend(places);
             } else {
                 // Where each really is, without what has to be made on the way there.

@@ -467,14 +467,10 @@ fn folder_grants_stay_per_project_for_terminals_and_pre_call_tool_approval() {
 
     let mut document = CapabilityRulesDocument::default();
     let at = SavedAt::parse("2026-12-25").unwrap();
-    let scope_a = ApprovalScope::Project {
-        project_id: ProjectId::new("prj_a").unwrap(),
-        workspace_key: String::from("wsp_a"),
-    };
-    let scope_b = ApprovalScope::Project {
-        project_id: ProjectId::new("prj_b").unwrap(),
-        workspace_key: String::from("wsp_b"),
-    };
+    let scope_a =
+        ApprovalScope::Project { project_id: ProjectId::new("prj_a").unwrap(), workspace_key: String::from("wsp_a") };
+    let scope_b =
+        ApprovalScope::Project { project_id: ProjectId::new("prj_b").unwrap(), workspace_key: String::from("wsp_b") };
     let parts_a = partitions_of(&scope_a, None, Some(ProjectId::new("eng_a").unwrap()));
     let parts_b = partitions_of(&scope_b, None, Some(ProjectId::new("eng_b").unwrap()));
     let user = partition_of(&ApprovalScope::User, None).unwrap();

@@ -2854,9 +2854,24 @@ mod tests {
 
         // Negative kinds: ruleset ask, install ask, missing bindingDigest, empty save.
         for (index, (action, resources, save, metadata)) in [
-            ("mcp:github:create_issue", ["call:1"].as_slice(), ["call:1"].as_slice(), policy("mcp:github:create_issue", "ruleset", true)),
-            ("plugin::hub_install", ["call:1"].as_slice(), [].as_slice(), policy("plugin::hub_install", "install", true)),
-            ("plugin:acme:run", ["call:1"].as_slice(), ["call:1"].as_slice(), policy("plugin:acme:run", "policy", false)),
+            (
+                "mcp:github:create_issue",
+                ["call:1"].as_slice(),
+                ["call:1"].as_slice(),
+                policy("mcp:github:create_issue", "ruleset", true),
+            ),
+            (
+                "plugin::hub_install",
+                ["call:1"].as_slice(),
+                [].as_slice(),
+                policy("plugin::hub_install", "install", true),
+            ),
+            (
+                "plugin:acme:run",
+                ["call:1"].as_slice(),
+                ["call:1"].as_slice(),
+                policy("plugin:acme:run", "policy", false),
+            ),
             ("edit", ["src/a.rs"].as_slice(), [].as_slice(), serde_json::Value::Null),
             ("webfetch", ["https://example.com/"].as_slice(), [].as_slice(), serde_json::Value::Null),
         ]
@@ -2864,7 +2879,14 @@ mod tests {
         .enumerate()
         {
             let request = format!("per_neg_{index}");
-            ask_from_with_save(&host, &engine, ("ses_1", &directory), &request, (action, resources, save, metadata), None);
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &request,
+                (action, resources, save, metadata),
+                None,
+            );
             settle(&host);
             assert!(!allow_always(), "{action} negative case {index} must NOT offer always allow");
             host.run_command(window, Command::ApprovalDeny).unwrap();
@@ -2901,14 +2923,26 @@ mod tests {
         for (index, (action, resources, save, metadata)) in [
             ("edit", ["src/main.rs"].as_slice(), ["*"].as_slice(), serde_json::Value::Null),
             ("external_directory", ["/outside/sub/*"].as_slice(), ["/outside/*"].as_slice(), ext_read),
-            ("webfetch", ["https://example.com/docs"].as_slice(), ["https://example.com/*"].as_slice(), serde_json::Value::Null),
+            (
+                "webfetch",
+                ["https://example.com/docs"].as_slice(),
+                ["https://example.com/*"].as_slice(),
+                serde_json::Value::Null,
+            ),
             ("task", ["reviewer"].as_slice(), ["reviewer"].as_slice(), serde_json::Value::Null),
         ]
         .into_iter()
         .enumerate()
         {
             let first = format!("per_cap_{index}");
-            ask_from_with_save(&host, &engine, ("ses_1", &directory), &first, (action, resources, save, metadata.clone()), None);
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &first,
+                (action, resources, save, metadata.clone()),
+                None,
+            );
             settle(&host);
             assert!(allow_always(), "{action} must offer always allow");
             host.run_command(window, Command::ApprovalAllowAlways).unwrap();
@@ -2917,7 +2951,14 @@ mod tests {
 
             // Exact saved rule remembers the next matching call.
             let second = format!("per_cap_again_{index}");
-            ask_from_with_save(&host, &engine, ("ses_1", &directory), &second, (action, resources, save, metadata), None);
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &second,
+                (action, resources, save, metadata),
+                None,
+            );
             settle(&host);
             let answered: Vec<_> = engine.answers.lock().unwrap().clone();
             assert!(answered.contains(&(first, true)), "{action} first answered");
@@ -2979,10 +3020,7 @@ mod tests {
         let directory = host.core.borrow().workspace.snapshot().open[0].directory.clone();
         let shown_risk = || {
             let core = host.core.borrow();
-            core.conversation_props(window, core.windows.get(&window).unwrap())
-                .approval
-                .expect("approval card")
-                .risk
+            core.conversation_props(window, core.windows.get(&window).unwrap()).approval.expect("approval card").risk
         };
         let with_risk = |level: &str, kind: &str, rule: &str| {
             serde_json::json!({
@@ -3011,7 +3049,11 @@ mod tests {
             None,
         );
         settle(&host);
-        assert_eq!(shown_risk(), RiskClassification::High, "webfetch with secret query must show High from codepuppyRisk");
+        assert_eq!(
+            shown_risk(),
+            RiskClassification::High,
+            "webfetch with secret query must show High from codepuppyRisk"
+        );
         host.run_command(window, Command::ApprovalDeny).unwrap();
         settle(&host);
 
@@ -3033,7 +3075,11 @@ mod tests {
             None,
         );
         settle(&host);
-        assert_eq!(shown_risk(), RiskClassification::High, "MCP tool with secret arg must show High from codepuppyRisk");
+        assert_eq!(
+            shown_risk(),
+            RiskClassification::High,
+            "MCP tool with secret arg must show High from codepuppyRisk"
+        );
         host.run_command(window, Command::ApprovalDeny).unwrap();
         settle(&host);
 
@@ -3118,7 +3164,11 @@ mod tests {
         assert_eq!(engine.submitted_on.lock().unwrap()[0].0, gen1);
         host.session_live_event(
             session("ses_1"),
-            LiveEvent { generation: gen1, seq: EventSeq::new(2), event: TimelineEvent::ExecutionStarted { turn_id: None } },
+            LiveEvent {
+                generation: gen1,
+                seq: EventSeq::new(2),
+                event: TimelineEvent::ExecutionStarted { turn_id: None },
+            },
         );
 
         // Open Settings -> Tools and revoke the last folder rule while Turn 1 still runs on gen1.

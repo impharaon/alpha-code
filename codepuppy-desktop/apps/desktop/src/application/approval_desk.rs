@@ -1617,7 +1617,8 @@ impl EgressDesk {
             let wanted = waiting();
             let mut state = lock(&self.state);
             let question = state.questions.iter().find(|question| question.held.request == request);
-            let expired = self.clock.monotonic().saturating_elapsed_since(started) >= HELD_CONNECTION_MILLIS * 1_000_000;
+            let expired =
+                self.clock.monotonic().saturating_elapsed_since(started) >= HELD_CONNECTION_MILLIS * 1_000_000;
             let answer = question.map_or(Some(false), |question| question.allowed);
             let is_last = question.is_none_or(|question| question.waiting == 1);
             let judged = state.judge(proxy, fence, destination);
@@ -1873,7 +1874,8 @@ mod tests {
         fn new() -> Self {
             let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
             let ids = Arc::new(SequentialIdMint::default());
-            let desk = EgressDesk::new(written("egress"), clock.clone(), ids, Arc::new(DirectDialer::default()), [7; 16]);
+            let desk =
+                EgressDesk::new(written("egress"), clock.clone(), ids, Arc::new(DirectDialer::default()), [7; 16]);
             let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), T1));
             let port = desk.listen(&proxy, T1).unwrap();
             assert_eq!(desk.listen(&proxy, T1), Ok(port), "a served proxy keeps its port");
@@ -1985,7 +1987,11 @@ mod tests {
         assert_eq!(egress.decide(&target), ALLOWED, "the same engine is not asked twice");
         assert!(asks(&egress.decide(&to("api.example.com", 80))), "another port was never shown");
         let next = EgressRequestContext { lease: egress.lease, fence: T2 };
-        assert_eq!(egress.gate().decide(&next, &target), ALLOWED, "the next engine under the same account keeps ThisRun");
+        assert_eq!(
+            egress.gate().decide(&next, &target),
+            ALLOWED,
+            "the next engine under the same account keeps ThisRun"
+        );
         assert_eq!(egress.decide(&target), denied(EgressDenyReason::Unregistered), "and the earlier one is over");
     }
 
@@ -2394,8 +2400,17 @@ mod tests {
         let run_decide = |desk: &mut ApprovalDesk, card: &PresentedApproval| {
             let directory = crate::composition::local::LocalDirectoryApprovals { stores: &policy, account: None };
             let protected = ProtectedRoots::default();
-            let stores = DecisionStores { policy: &policy, replies: Some(&port), directory: &directory, protected: &protected };
-            desk.decide_with_tool_policy(card, always(), &DecisionContext { account: None }, &stores, Some(&saved), &clock, &*IDS)
+            let stores =
+                DecisionStores { policy: &policy, replies: Some(&port), directory: &directory, protected: &protected };
+            desk.decide_with_tool_policy(
+                card,
+                always(),
+                &DecisionContext { account: None },
+                &stores,
+                Some(&saved),
+                &clock,
+                &*IDS,
+            )
         };
 
         for (id, canonical) in
@@ -2441,12 +2456,12 @@ mod tests {
 
     #[test]
     fn failed_folder_save_or_ambiguous_fence_still_accepts_deny_and_once_and_leaves_clean_journal() {
-        use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
         use codepuppy_contracts::primitives::AmbiguousCause;
         use codepuppy_permissions::directory_fence::{
             DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets, FenceGrantFailure,
         };
         use codepuppy_permissions::rules::CapabilityRule;
+        use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
         static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
         let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
@@ -2538,7 +2553,8 @@ mod tests {
             // Case A: failed Always -> restart journal is clean -> Deny still works.
             let card_deny = ask_dir(&mut desk, &format!("per_{label}_deny"));
             dir_ports.mode.store(fault_mode, Ordering::SeqCst);
-            let stores = DecisionStores { policy: &policy, replies: Some(&port), directory: &dir_ports, protected: &protected };
+            let stores =
+                DecisionStores { policy: &policy, replies: Some(&port), directory: &dir_ports, protected: &protected };
             assert_eq!(
                 desk.decide(&card_deny, always(), &DecisionContext { account: None }, &stores, &clock, &*IDS),
                 Err(ApprovalError::Permissions(expected_err.clone())),
@@ -2552,7 +2568,14 @@ mod tests {
             );
             dir_ports.mode.store(0, Ordering::SeqCst);
             assert_eq!(
-                desk.decide(&card_deny, ApprovalChoice::Deny, &DecisionContext { account: None }, &stores, &clock, &*IDS),
+                desk.decide(
+                    &card_deny,
+                    ApprovalChoice::Deny,
+                    &DecisionContext { account: None },
+                    &stores,
+                    &clock,
+                    &*IDS
+                ),
                 Ok(None),
                 "{label}/deny: Deny must still be accepted after pre-reply failure"
             );
@@ -2600,12 +2623,7 @@ mod tests {
         let conn_b = egress.connect(&b);
         egress.held(1);
         assert!(egress.follow(&mut desk));
-        let card_b = desk
-            .pending()
-            .iter()
-            .find(|card| card.title == "b.example.com:443")
-            .expect("card B")
-            .presented();
+        let card_b = desk.pending().iter().find(|card| card.title == "b.example.com:443").expect("card B").presented();
         egress.answer(&mut desk, &card_b, ApprovalChoice::AlwaysEverywhere).unwrap();
         assert_eq!(conn_b.join().unwrap(), ALLOWED);
 

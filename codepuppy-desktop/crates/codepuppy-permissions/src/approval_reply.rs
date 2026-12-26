@@ -64,11 +64,7 @@ pub enum RememberPlan {
 
 /// The one decision of whether and how "always allow" can be remembered for an approval request:
 /// matches the released client (`PermissionDialog.tsx` `permissionApprovalOf` + `persistence`).
-pub fn remember_plan(
-    facts: &ApprovalFacts,
-    basis: Option<&RememberBasis>,
-    saved_at: SavedAt,
-) -> Option<RememberPlan> {
+pub fn remember_plan(facts: &ApprovalFacts, basis: Option<&RememberBasis>, saved_at: SavedAt) -> Option<RememberPlan> {
     if let ApprovalAction::NetworkTunnel { destination } = &facts.action {
         return EgressSite::of(destination.host()).is_ok().then_some(RememberPlan::EgressSite);
     }
@@ -103,20 +99,15 @@ pub fn remember_plan(
             if basis.directory_write || basis.save.is_empty() {
                 return None;
             }
-            let wildcard_only = |resource: &String| {
-                resource.chars().all(|ch| ch == '*' || ch == '?' || ch.is_whitespace())
-            };
+            let wildcard_only =
+                |resource: &String| resource.chars().all(|ch| ch == '*' || ch == '?' || ch.is_whitespace());
             if facts.normalized_resources.iter().any(wildcard_only) {
                 return None;
             }
             // Remember only what the card itself names (`facts.normalized_resources`), never a wider
             // `request.save` root, and under `external_directory_read` so it never enters write fences.
-            return capability_rules_from_save(
-                EXTERNAL_DIRECTORY_READ_ACTION,
-                &facts.normalized_resources,
-                saved_at,
-            )
-            .map(RememberPlan::CapabilityRules);
+            return capability_rules_from_save(EXTERNAL_DIRECTORY_READ_ACTION, &facts.normalized_resources, saved_at)
+                .map(RememberPlan::CapabilityRules);
         }
         return capability_rules_from_save(&basis.action, &basis.save, saved_at).map(RememberPlan::CapabilityRules);
     }
@@ -202,7 +193,10 @@ mod tests {
         }
 
         // Identity-axis refusals: ruleset ask, install ask, missing bindingDigest, computer-use MCP.
-        assert_eq!(remember_plan(&mcp_facts(1), Some(&policy("mcp:github:create_issue", false, Some(digest()))), saved()), None);
+        assert_eq!(
+            remember_plan(&mcp_facts(1), Some(&policy("mcp:github:create_issue", false, Some(digest()))), saved()),
+            None
+        );
         assert_eq!(remember_plan(&mcp_facts(1), Some(&policy("mcp:github:create_issue", true, None)), saved()), None);
         assert_eq!(
             remember_plan(
@@ -282,7 +276,9 @@ mod tests {
             panic!("shell with save is rememberable");
         };
         assert_eq!(rules.len(), 1);
-        assert!(matches!(&rules[0].selector, PolicySelector::Capability(grant) if grant.exact && grant.resource == "ls"));
+        assert!(
+            matches!(&rules[0].selector, PolicySelector::Capability(grant) if grant.exact && grant.resource == "ls")
+        );
     }
 
     #[test]
@@ -321,7 +317,10 @@ mod tests {
         let mut doc = CapabilityRulesDocument::default();
         doc.save(std::slice::from_ref(&project_a), &rules).unwrap();
         assert!(doc.folders_of(&AccountPartition::Anonymous).is_empty(), "read grant must never enter engine fence");
-        assert!(doc.folders_in(std::slice::from_ref(&project_a)).is_empty(), "read grant must never enter terminal fence");
+        assert!(
+            doc.folders_in(std::slice::from_ref(&project_a)).is_empty(),
+            "read grant must never enter terminal fence"
+        );
 
         // Writing to the same folder must still ask, never be allowed by a read-always grant.
         let project_rules = doc.rules_for(&project_a);

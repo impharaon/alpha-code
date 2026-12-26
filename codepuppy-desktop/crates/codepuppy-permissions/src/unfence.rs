@@ -319,7 +319,12 @@ mod tests {
         let (chat, child, stranger) = (session("ses_chat"), session("ses_child"), session("ses_stranger"));
         let mut sessions = at_work_outside(&chat, &child);
         sessions.turn_began(&stranger);
-        sessions.prompted(&chat, Some(PermissionTier::ReadOnly), Some("codepuppy-readonly"), Some(&message("msg_withdrawn")));
+        sessions.prompted(
+            &chat,
+            Some(PermissionTier::ReadOnly),
+            Some("codepuppy-readonly"),
+            Some(&message("msg_withdrawn")),
+        );
         sessions.turn_ended(&chat, false);
         assert_eq!(sessions.may_leave_fence("shell", std::slice::from_ref(&chat)), Err(UnfenceRefusal::Undeclared));
         assert_eq!(sessions.may_leave_fence("shell", &[child, chat]), Ok(()));

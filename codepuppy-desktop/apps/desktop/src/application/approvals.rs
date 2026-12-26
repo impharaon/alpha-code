@@ -50,7 +50,9 @@ impl ToolPolicySavePort for EngineToolPolicySave {
         let saved = self
             .engine
             .as_ref()
-            .and_then(|engine| engine.on_connection(demand, |connection| connection.set_tool_rule(directory, of, record)))
+            .and_then(|engine| {
+                engine.on_connection(demand, |connection| connection.set_tool_rule(directory, of, record))
+            })
             .unwrap_or(Err(ToolRulesError::Starting));
         saved.map_err(|_| MutationFailure::definite(StorageFailure::Other))
     }
@@ -955,10 +957,8 @@ impl HostCore {
             };
             let engine_policy = EngineToolPolicySave { engine: asking.clone() };
             let installs = desk.installs_of(&target.request);
-            let commands = desk
-                .get(&target.request)
-                .map(|pending| pending.facts.normalized_resources.clone())
-                .unwrap_or_default();
+            let commands =
+                desk.get(&target.request).map(|pending| pending.facts.normalized_resources.clone()).unwrap_or_default();
             let result = desk.decide_with_tool_policy(
                 &target,
                 choice,
@@ -1786,10 +1786,7 @@ pub(super) mod tests {
                 core.approvals.view.is_visible_in(core.conversation.snapshot(), state, request),
                 "ApprovalsView::is_visible_in governs card visibility on Settings"
             );
-            assert!(
-                core.shown_approval(state).is_some(),
-                "ApprovalsView::shown_in shows the card on Settings"
-            );
+            assert!(core.shown_approval(state).is_some(), "ApprovalsView::shown_in shows the card on Settings");
         }
 
         // Approving lets the waiting connection through.

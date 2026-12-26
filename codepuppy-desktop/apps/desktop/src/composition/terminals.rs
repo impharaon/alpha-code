@@ -83,16 +83,12 @@ fn terminal_partitions(account: &AccountPartition, folder: &CanonicalDirectory) 
     if let Ok(location) = resolve_location(&LexicalWorkspaces, &request, IdentityOptions::default())
         && let Ok(project_id) = location.project_id()
     {
-        partitions.push(PolicyPartition {
-            account: account.clone(),
-            workspace: WorkspacePartition::Project { project_id },
-        });
+        partitions
+            .push(PolicyPartition { account: account.clone(), workspace: WorkspacePartition::Project { project_id } });
     }
     if let Some(project_id) = codepuppy_engine::project_of(folder) {
-        let engine = PolicyPartition {
-            account: account.clone(),
-            workspace: WorkspacePartition::Project { project_id },
-        };
+        let engine =
+            PolicyPartition { account: account.clone(), workspace: WorkspacePartition::Project { project_id } };
         if !partitions.contains(&engine) {
             partitions.push(engine);
         }
@@ -348,8 +344,7 @@ pub(super) mod tests {
             return;
         }
         let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-        let make =
-            "cd \"$1\" && cd \"$(mktemp -d ./cp-term-scope.XXXXXX)\" && mkdir data project_a project_b granted_a granted_user && pwd -P";
+        let make = "cd \"$1\" && cd \"$(mktemp -d ./cp-term-scope.XXXXXX)\" && mkdir data project_a project_b granted_a granted_user && pwd -P";
         let base = PathBuf::from(sh(make, &beside).trim_end());
         assert!(base.is_absolute() && base != beside);
         struct Cleanup(PathBuf);
@@ -363,7 +358,8 @@ pub(super) mod tests {
             ["data", "project_a", "project_b", "granted_a", "granted_user"].map(|name| base.join(name));
 
         let root = DataRoot::new(data).unwrap();
-        let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root }).unwrap();
+        let layout =
+            codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root }).unwrap();
         let hardening = Arc::new(PlatformWriteHardening);
         let policy = PolicyJsonStores::new(&layout, hardening.clone());
         let projects = ProjectsFileStore::new(&layout, hardening);

@@ -514,10 +514,7 @@ impl CloudDesk {
         loop {
             let turn = {
                 let held = cloud.held();
-                held.due
-                    .iter()
-                    .find(|turn| turn.epoch == self.line.epoch && !blocked.contains(&turn.session))
-                    .cloned()
+                held.due.iter().find(|turn| turn.epoch == self.line.epoch && !blocked.contains(&turn.session)).cloned()
             };
             let Some(turn) = turn else { return };
             let (upload, files) = turn.upload(&self.limits.table().archive);
@@ -526,7 +523,9 @@ impl CloudDesk {
                 self.run(|jobs, planner, ctx| jobs.archive_turn(&account, &upload, turn.completed_at, planner, ctx));
             match archived {
                 Ok(ArchiveTurnOutcome::NotDue)
-                | Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. }))
+                | Ok(ArchiveTurnOutcome::Sent(
+                    ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. },
+                ))
                 | Err(CloudError::Payload(_)) => {
                     let mut held = cloud.held();
                     if let Some(index) = held.due.iter().position(|queued| {
@@ -980,12 +979,8 @@ impl CloudHost {
             Err(refusal) => return refused(no_place(refusal)),
         };
         let is_engine_frame = generation.get() != 0 || frame_id != 0;
-        let outcome = if is_engine_frame {
-            desk.send_awaiting_handover(&call)
-        } else {
-            desk.send(&call)
-        }
-        .map_err(HostError::Cloud);
+        let outcome = if is_engine_frame { desk.send_awaiting_handover(&call) } else { desk.send(&call) }
+            .map_err(HostError::Cloud);
         let answered_id = match &outcome {
             Ok(DispatchOutcome::Answered { request_id, .. } | DispatchOutcome::Accepted { request_id, .. })
                 if is_engine_frame && tool.is_billable() =>
@@ -1926,9 +1921,8 @@ fn cloud_failure_reply(classified: CloudCallFailure) -> CloudCallReply {
 fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]) -> CloudCallReply {
     let unusable = || cloud_failure_reply(CloudCallFailure::unusable_image_answer(id));
     let Ok(GeneratedImage { width, height, artifact }) = GeneratedImage::decode(body) else { return unusable() };
-    let unsaved = |code: &str, why: String| {
-        cloud_failure_reply(CloudCallFailure::unsaved_image(code, &why, artifact.id(), id))
-    };
+    let unsaved =
+        |code: &str, why: String| cloud_failure_reply(CloudCallFailure::unsaved_image(code, &why, artifact.id(), id));
     let misplaced = |refusal: OutputRefusal| unsaved(unsaved_code(refusal), refusal.to_string());
     if let Err(refusal) = artifact.check_size() {
         return unsaved(refusal.code(), refusal.to_string());
@@ -1978,8 +1972,9 @@ fn sidecar_reply(
             )
         }
         Ok(DispatchOutcome::Accepted { job, .. }) => accepted(&job),
-        Ok(other) => CloudCallFailure::from_dispatch(tool, &other, looked_up)
-            .map_or_else(mismatched, cloud_failure_reply),
+        Ok(other) => {
+            CloudCallFailure::from_dispatch(tool, &other, looked_up).map_or_else(mismatched, cloud_failure_reply)
+        }
         Err(HostError::Cloud(error)) => cloud_failure_reply(CloudCallFailure::from_domain_error(&error)),
         Err(HostError::CloudOffline | HostError::CloudNotConnected) => {
             failed("no-cloud-endpoint", "no cloud connection is available", CloudFailureNext::None)
@@ -2044,6 +2039,7 @@ pub(super) mod tests {
     /// The line of a request and what it carried.
     type Sent = (String, Vec<u8>);
     type SiteFull = Arc<dyn Fn(&str) -> Result<(u16, Vec<(String, String)>, Vec<u8>), TransportFailure> + Send + Sync>;
+    type RecordedHeaders = Vec<(String, Vec<(String, String)>)>;
 
     /// A cloud in this process, reached over the port every cloud request leaves by. It answers with
     /// what `site` says to a request line.
@@ -2051,7 +2047,7 @@ pub(super) mod tests {
     struct Cloud {
         asked: Arc<Mutex<Vec<Asked>>>,
         bodies: Arc<Mutex<Vec<Sent>>>,
-        headers: Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>,
+        headers: Arc<Mutex<RecordedHeaders>>,
         /// The credential the next request was given. A request does not say it.
         credential: Arc<Mutex<String>>,
         site: SiteFull,
@@ -2098,9 +2094,7 @@ pub(super) mod tests {
             headers
                 .iter()
                 .filter(|(known, _)| known == line)
-                .filter_map(|(_, list)| {
-                    list.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
-                })
+                .filter_map(|(_, list)| list.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()))
                 .collect()
         }
 
@@ -3746,7 +3740,10 @@ pub(super) mod tests {
             call_id: String::from("auto-vision:1:deadbeef00001111"),
             message_id: String::from("turn-1"),
         };
-        let input = JsonDocument::from_json_text(r#"{"image":"QUJD","mime":"image/jpeg","model":"qwen","fallback_on_refusal":false}"#).unwrap();
+        let input = JsonDocument::from_json_text(
+            r#"{"image":"QUJD","mime":"image/jpeg","model":"qwen","fallback_on_refusal":false}"#,
+        )
+        .unwrap();
         let req = CloudCallRequest { call: call_ctx, tool: CloudCallTool::CloudVision, input };
 
         let first = failure(host.0.call(host.1, &req).reply);
@@ -3774,7 +3771,7 @@ pub(super) mod tests {
                 return (404, Vec::new());
             }
             // Alternate definite 401 (0 effect) and 500/lost answer (1 effect).
-            if step_c.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+            if step_c.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
                 (401, Vec::new())
             } else {
                 effects_c.fetch_add(1, Ordering::SeqCst);
@@ -3864,7 +3861,10 @@ pub(super) mod tests {
             "old account's image must not be written after account switch"
         );
         let reply = failure(raw_reply);
-        assert_eq!((reply.code.as_str(), reply.certainty), ("account-changed", Some(CloudCallCertainty::ChargedUnsaved)));
+        assert_eq!(
+            (reply.code.as_str(), reply.certainty),
+            ("account-changed", Some(CloudCallCertainty::ChargedUnsaved))
+        );
         assert!(
             reply.message.contains(ARTIFACT) && reply.message.contains("not saved here"),
             "paid image switched during download must report paid + artifact id + not saved here; got: {}",
@@ -4110,7 +4110,10 @@ pub(super) mod tests {
             after_cancel < Duration::from_millis(150),
             "cancelling must end the 250ms wait at once, took {after_cancel:?}"
         );
-        assert_eq!((reply.code.as_str(), reply.certainty), ("outcome-unknown", Some(CloudCallCertainty::OutcomeUnknown)));
+        assert_eq!(
+            (reply.code.as_str(), reply.certainty),
+            ("outcome-unknown", Some(CloudCallCertainty::OutcomeUnknown))
+        );
         assert_eq!(host.read().unwrap().runs().len(), 1, "original unconfirmed run stays in ledger");
     }
 
@@ -4182,7 +4185,13 @@ pub(super) mod tests {
         let step2 = Arc::new(AtomicUsize::new(0));
         let step2_c = Arc::clone(&step2);
         let cloud_refused = Cloud::start(move |line| match line {
-            TURNS => if step2_c.fetch_add(1, Ordering::SeqCst) == 0 { (400, Vec::new()) } else { (200, b"{}".to_vec()) },
+            TURNS => {
+                if step2_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (400, Vec::new())
+                } else {
+                    (200, b"{}".to_vec())
+                }
+            }
             KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
             _ => (404, Vec::new()),
         });
@@ -4213,7 +4222,13 @@ pub(super) mod tests {
             let attempts = Arc::new(AtomicUsize::new(0));
             let attempts_c = Arc::clone(&attempts);
             let cloud = Cloud::start(move |line| match line {
-                TURNS => if attempts_c.fetch_add(1, Ordering::SeqCst) == 0 { (500, Vec::new()) } else { (200, b"{}".to_vec()) },
+                TURNS => {
+                    if attempts_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (500, Vec::new())
+                    } else {
+                        (200, b"{}".to_vec())
+                    }
+                }
                 KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
                 _ => (404, Vec::new()),
             });
@@ -4321,7 +4336,8 @@ pub(super) mod tests {
                 }
             });
             let (cloud_host, epoch) = connected(&cloud);
-            let (host, _engine) = application(if let_go { "engine-let-go-i46" } else { "engine-broke-i46" }, (cloud_host, epoch));
+            let (host, _engine) =
+                application(if let_go { "engine-let-go-i46" } else { "engine-broke-i46" }, (cloud_host, epoch));
             let answers = host.sidecar_answers();
             let project = Folder::new("engine-gone-i46");
             let engine = super::super::sidecar_answers::AskingEngine {
@@ -4435,7 +4451,11 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(20));
             let stopped_at = std::time::Instant::now();
             assert_eq!(
-                answers.answer_request(&engine, 10, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 10 }),
+                answers.answer_request(
+                    &engine,
+                    10,
+                    &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 10 }
+                ),
                 None
             );
             let reply = failure(h1.join().unwrap());
@@ -4523,8 +4543,7 @@ pub(super) mod tests {
                 }
                 other => panic!("cancelling frame 11 must not stop waiting frame 12: {other:?}"),
             }
-            let keys: std::collections::BTreeSet<_> =
-                cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+            let keys: std::collections::BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
             assert_eq!(
                 keys.len(),
                 1,
@@ -4860,7 +4879,10 @@ pub(super) mod tests {
                 connected_store(&cloud, store as Arc<dyn codepuppy_cloud::CloudStoragePorts>, clock());
             let pair1 = (host1, epoch1);
             let first = called(&pair1, &project.0, tool, input);
-            assert!(matches!(first, CloudCallReply::Succeeded { .. }), "{name}: paid 2xx answer must not be lost: {first:?}");
+            assert!(
+                matches!(first, CloudCallReply::Succeeded { .. }),
+                "{name}: paid 2xx answer must not be lost: {first:?}"
+            );
             assert_eq!(effects.load(Ordering::SeqCst), 1);
 
             // Independent restart on `unhealed_dir` (disk still has `PreCommitted`, production has NO lookup route!):
@@ -4880,10 +4902,8 @@ pub(super) mod tests {
 
         // 2. Separate folder for live self-heal + restart AFTER heal (accepted video job):
         let healed_dir = Folder::new("prod-healed-video");
-        let store2 = Arc::new(FailAfterAnswerStore {
-            inner: folder_store(&healed_dir.0),
-            fail_next: AtomicBool::new(false),
-        });
+        let store2 =
+            Arc::new(FailAfterAnswerStore { inner: folder_store(&healed_dir.0), fail_next: AtomicBool::new(false) });
         let s2c = Arc::clone(&store2);
         let eff2 = Arc::new(AtomicUsize::new(0));
         let e2c = Arc::clone(&eff2);
@@ -4897,14 +4917,23 @@ pub(super) mod tests {
         });
         let pair2 = connected_store(&cloud2, store2 as Arc<dyn codepuppy_cloud::CloudStoragePorts>, clock());
         let video_in = r#"{"source":{"kind":"path","path":"clip.mp4"},"question":"what?"}"#;
-        assert!(matches!(called(&pair2, &project.0, CloudCallTool::CloudVideoUnderstand, video_in), CloudCallReply::Succeeded { .. }));
+        assert!(matches!(
+            called(&pair2, &project.0, CloudCallTool::CloudVideoUnderstand, video_in),
+            CloudCallReply::Succeeded { .. }
+        ));
         assert!(pair2.0.read().unwrap().snapshot().unsaved);
         // Same call on live instance once write works again -> attaches job_clip AND heals disk!
-        assert!(matches!(called(&pair2, &project.0, CloudCallTool::CloudVideoUnderstand, video_in), CloudCallReply::Succeeded { .. }));
+        assert!(matches!(
+            called(&pair2, &project.0, CloudCallTool::CloudVideoUnderstand, video_in),
+            CloudCallReply::Succeeded { .. }
+        ));
         assert!(!pair2.0.read().unwrap().snapshot().unsaved);
         // Fresh restart on `healed_dir` AFTER heal -> finds `Accepted(job_clip)` on disk with 0 extra POSTs!
         let restarted_healed = connected_store(&cloud2, folder_store(&healed_dir.0), clock());
-        assert!(matches!(called(&restarted_healed, &project.0, CloudCallTool::CloudVideoUnderstand, video_in), CloudCallReply::Succeeded { .. }));
+        assert!(matches!(
+            called(&restarted_healed, &project.0, CloudCallTool::CloudVideoUnderstand, video_in),
+            CloudCallReply::Succeeded { .. }
+        ));
         assert_eq!(eff2.load(Ordering::SeqCst), 1);
     }
 
@@ -4954,9 +4983,8 @@ pub(super) mod tests {
             .unwrap(),
         };
         let (a1, e1, r1) = (answers1.clone(), engine1.clone(), req.clone());
-        let h1 = std::thread::spawn(move || {
-            a1.answer_request(&e1, 51, &codepuppy_engine::SidecarInbound::CloudCall(r1))
-        });
+        let h1 =
+            std::thread::spawn(move || a1.answer_request(&e1, 51, &codepuppy_engine::SidecarInbound::CloudCall(r1)));
         {
             let (lock, cv) = &*gate;
             let st = lock.lock().unwrap();
@@ -5031,11 +5059,8 @@ pub(super) mod tests {
         let (cloud_host1, epoch1) = connected_store(&cloud, live_store.clone(), clock());
         let (host1, _) = application("order4-3-live-app", (cloud_host1, epoch1));
         let answers1 = host1.sidecar_answers();
-        let engine1 = super::super::sidecar_answers::AskingEngine {
-            generation: GENERATION,
-            account_epoch: epoch1,
-            fence: None,
-        };
+        let engine1 =
+            super::super::sidecar_answers::AskingEngine { generation: GENERATION, account_epoch: epoch1, fence: None };
         let req_of = |ses: &str, call: &str| CloudCallRequest {
             call: CloudCallContext {
                 directory: project.0.to_str().unwrap().to_owned(),
@@ -5054,9 +5079,8 @@ pub(super) mod tests {
         let req_b = req_of("ses_B", "auto-vision:1:pic_shared");
 
         let (a1, e1, ra) = (answers1.clone(), engine1.clone(), req_a);
-        let ha = std::thread::spawn(move || {
-            a1.answer_request(&e1, 61, &codepuppy_engine::SidecarInbound::CloudCall(ra))
-        });
+        let ha =
+            std::thread::spawn(move || a1.answer_request(&e1, 61, &codepuppy_engine::SidecarInbound::CloudCall(ra)));
         {
             let (lock, cv) = &*gate;
             let st = lock.lock().unwrap();
@@ -5064,9 +5088,8 @@ pub(super) mod tests {
             assert!(st.0, "A never hit server");
         }
         let (a2, e2, rb) = (answers1.clone(), engine1.clone(), req_b.clone());
-        let hb = std::thread::spawn(move || {
-            a2.answer_request(&e2, 62, &codepuppy_engine::SidecarInbound::CloudCall(rb))
-        });
+        let hb =
+            std::thread::spawn(move || a2.answer_request(&e2, 62, &codepuppy_engine::SidecarInbound::CloudCall(rb)));
         std::thread::sleep(Duration::from_millis(40));
 
         // Host crashes BEFORE cloud answer arrives: copy on-disk pending-runs.json to `crash_dir`,
@@ -5172,10 +5195,8 @@ pub(super) mod tests {
 
         let store_dir = Folder::new("order4-5-budget-store");
         let project = Folder::new("order4-5-proj");
-        let toggle = Arc::new(FailAfterThirdSend {
-            inner: folder_store(&store_dir.0),
-            fail_writes: AtomicBool::new(false),
-        });
+        let toggle =
+            Arc::new(FailAfterThirdSend { inner: folder_store(&store_dir.0), fail_writes: AtomicBool::new(false) });
         let toggle_c = Arc::clone(&toggle);
         let wire = Arc::new(AtomicUsize::new(0));
         let wire_c = Arc::clone(&wire);
@@ -5218,8 +5239,7 @@ pub(super) mod tests {
             4,
             "persisted budget across write-fail + restart must cap explicit re-entry to 1 extra POST (total 4, not 6)"
         );
-        let keys: std::collections::BTreeSet<_> =
-            cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+        let keys: std::collections::BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
         assert_eq!(keys.len(), 1);
     }
 

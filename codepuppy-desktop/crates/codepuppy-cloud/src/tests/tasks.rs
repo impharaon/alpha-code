@@ -130,8 +130,8 @@ fn the_platform_says_what_the_account_has_and_whether_the_task_is_taken() {
 
 #[test]
 fn i46_prepared_task_authorizes_only_exact_originating_account_and_epoch() {
-    use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory};
     use crate::{AccountNow, DomainError};
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory};
 
     let form = TaskForm::of(&described()).unwrap();
     let values = filled(&[("prompt", "summarize")]);

@@ -334,11 +334,7 @@ impl PlatformCloudTransport {
 
     /// Sends `request` once with `bearer`, reporting integer `Retry-After` seconds on HTTP 429 and
     /// whether the transport proved the request never reached the server (`Unreachable`/`NotPermitted`).
-    fn exchange_observed(
-        &self,
-        request: &DirectCloudHttpRequest,
-        bearer: Option<Redacted<String>>,
-    ) -> SendObservation {
+    fn exchange_observed(&self, request: &DirectCloudHttpRequest, bearer: Option<Redacted<String>>) -> SendObservation {
         let correlation = request.request_id().as_str();
         let http = match self.build_http(request, bearer) {
             Ok(http) => http,

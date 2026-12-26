@@ -30,8 +30,8 @@ use codepuppy_workspace::{
 };
 
 use crate::fs_identity::{
-    ContainedFile, ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
-    stat_revision,
+    ContainedFile, ContainmentError, canonical_path, digest_if_stamp_matches, directory_identity, open_contained_file,
+    resolve_contained_file, stat_revision,
 };
 use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
@@ -696,7 +696,7 @@ impl WorkspaceGit {
                 }
                 ExpectedTarget::Absent
             }
-            Some(token) => self.expected_for(&place, token),
+            Some(token) => self.expected_for(&place, token)?,
         };
 
         let staged_ref = format!(":./{path}");
@@ -736,28 +736,36 @@ impl WorkspaceGit {
         }
     }
 
-    fn expected_for(&self, place: &Path, token: &RevisionToken) -> ExpectedTarget {
+    fn expected_for(&self, place: &Path, token: &RevisionToken) -> Result<ExpectedTarget, GitError> {
         let Ok(stat) = std::fs::symlink_metadata(place) else {
-            return ExpectedTarget::present_digest(token.clone(), None);
+            return Ok(ExpectedTarget::present_digest(token.clone(), None));
         };
         if stat.is_dir() {
-            return ExpectedTarget::SeenObject {
+            return Ok(ExpectedTarget::SeenObject {
                 kind: ObjectKind::Directory,
                 version: FileVersion::Digest(token.clone()),
-            };
+            });
         }
         if stat.file_type().is_symlink() {
-            return ExpectedTarget::SeenObject {
+            return Ok(ExpectedTarget::SeenObject {
                 kind: ObjectKind::Symlink,
                 version: FileVersion::Digest(token.clone()),
+            });
+        }
+        if let Ok(expected_stamp) = stat_revision(place, &stat)
+            && RevisionToken::from_digest(expected_stamp) == *token
+        {
+            return match digest_if_stamp_matches(place, &expected_stamp) {
+                Ok(Some(digest)) => Ok(ExpectedTarget::present_digest(RevisionToken::from_digest(digest), None)),
+                Ok(None) => Err(GitError::Changed),
+                Err(error) if error.kind() == ErrorKind::NotFound => Err(GitError::Changed),
+                Err(error) => Err(GitError::NotRun(failure_of(error.kind()))),
             };
         }
-        let stamp = stat_revision(place, &stat).ok().map(RevisionToken::from_digest);
-        if stat.len() > SEEN_BYTES || stamp.as_ref() == Some(token) {
-            ExpectedTarget::Present { version: FileVersion::Stamp(token.clone()), identity: None }
-        } else {
-            ExpectedTarget::present_digest(token.clone(), None)
+        if stat.len() > SEEN_BYTES {
+            return Err(GitError::Changed);
         }
+        Ok(ExpectedTarget::present_digest(token.clone(), None))
     }
 
     /// Has git do `command` to the file that was `seen` at `path`.

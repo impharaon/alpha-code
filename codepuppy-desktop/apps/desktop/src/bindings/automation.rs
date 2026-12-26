@@ -302,10 +302,13 @@ impl Shown<'_> {
         match task.standing() {
             TaskStanding::Open(run) => (standing(run.state).status, self.goes_on(run)),
             TaskStanding::Paused => (Status::Idle, self.said("已暂停", "Paused")),
-            TaskStanding::Failed(at) => {
-                let LocalTime { month, day, .. } = self.view.zone().local(at);
-                (Status::Error, format!("{} · {month:02}-{day:02}", self.said("上次失败", "Last run failed")))
-            }
+            TaskStanding::Failed(at) => match self.view.zone() {
+                Some(zone) => {
+                    let LocalTime { month, day, .. } = zone.local(at);
+                    (Status::Error, format!("{} · {month:02}-{day:02}", self.said("上次失败", "Last run failed")))
+                }
+                None => (Status::Error, self.said("上次失败", "Last run failed")),
+            },
             TaskStanding::Rests(last) => {
                 (last.map_or(Status::Pending, |last| standing(last).status), self.next_run(task))
             }
@@ -320,15 +323,17 @@ impl Shown<'_> {
 
     /// When the automation runs next.
     fn next_run(&self, task: &TaskSummary) -> String {
-        let next = task.next_run(self.now);
-        next.map_or_else(|| String::from("—"), |due| next_label(due, self.now, self.view.zone(), self.locale))
+        task.next_run(self.now)
+            .zip(self.view.zone())
+            .map_or_else(|| String::from("—"), |(due, zone)| next_label(due, self.now, zone, self.locale))
     }
 
     fn new_view(&self) -> NewView {
         let fresh = NewTask::default();
         let new = self.part.new_automation().unwrap_or(&fresh);
         let schedule = new.plan.schedule();
-        let words = schedule.as_ref().map(|schedule| schedule_label(schedule, self.view.zone(), self.locale));
+        let zone = self.view.zone();
+        let words = schedule.as_ref().map(|schedule| schedule_label(schedule, zone, self.locale));
         let templates: Vec<_> = templates(self.locale).collect();
         let settings = Settings {
             plan: new.plan.clone(),
@@ -338,18 +343,20 @@ impl Shown<'_> {
             max_minutes: TaskOptions::default().max_minutes,
             model: self.model.clone(),
         };
-        let upcoming = schedule.as_ref().map(|schedule| match new.in_cloud {
-            true => upcoming_in_cloud(schedule, self.now, self.view.zone(), UPCOMING),
-            false => upcoming(schedule, self.now, self.view.zone(), UPCOMING),
+        let upcoming = schedule.as_ref().zip(zone).map(|(schedule, zone)| {
+            let times = match new.in_cloud {
+                true => upcoming_in_cloud(schedule, self.now, zone, UPCOMING),
+                false => upcoming(schedule, self.now, zone, UPCOMING),
+            };
+            times.into_iter().map(|at| upcoming_label(at, zone, self.locale)).collect()
         });
-        let upcoming = upcoming.unwrap_or_default();
         NewView {
             sentence: new.sentence.clone(),
             reading: self.reading(new, words),
             template: templates.iter().position(|template| template.sentence == new.sentence),
             templates: templates.into_iter().map(|template| (template.name, template.icon)).collect(),
             settings: SettingsView { limit: None, ..settings.view(Vec::new(), self.account.is_some(), self.locale) },
-            upcoming: upcoming.into_iter().map(|at| upcoming_label(at, self.view.zone(), self.locale)).collect(),
+            upcoming: upcoming.unwrap_or_default(),
             asks_clock: schedule.is_none(),
             failure: new.failure.clone(),
             is_busy: self.part.waits_for(&Press::Make),
@@ -509,7 +516,10 @@ impl Shown<'_> {
     }
 
     fn run_view(&self, run: Ran<'_>) -> RunView {
-        let started = past_label(run.at(), self.now, self.view.zone(), self.locale);
+        let started = self
+            .view
+            .zone()
+            .map_or_else(|| String::from("—"), |zone| past_label(run.at(), self.now, zone, self.locale));
         let state = run.state();
         let standing = standing(state);
         match run {
@@ -782,7 +792,7 @@ fn days_label(days: &CronDays, chinese: bool) -> Option<String> {
 }
 
 /// A schedule in words. One that has none is `自定义时间`: nobody has to read cron.
-fn schedule_label(schedule: &ScheduleSpec, zone: &LocalZone, locale: Locale) -> String {
+fn schedule_label(schedule: &ScheduleSpec, zone: Option<&LocalZone>, locale: Locale) -> String {
     let chinese = locale == Locale::ZhCn;
     match schedule {
         ScheduleSpec::Interval { every_minutes } if every_minutes % 60 == 0 => match (every_minutes / 60, chinese) {
@@ -800,9 +810,14 @@ fn schedule_label(schedule: &ScheduleSpec, zone: &LocalZone, locale: Locale) -> 
             )
         }
         ScheduleSpec::OnceAt { at } => {
-            let LocalTime { month, day, hour, minute, .. } = zone.local(*at);
             let once = if chinese { "一次性" } else { "Once" };
-            format!("{once} · {month}/{day} {hour:02}:{minute:02}")
+            match zone {
+                Some(zone) => {
+                    let LocalTime { month, day, hour, minute, .. } = zone.local(*at);
+                    format!("{once} · {month}/{day} {hour:02}:{minute:02}")
+                }
+                None => once.to_owned(),
+            }
         }
     }
 }

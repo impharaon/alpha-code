@@ -107,11 +107,15 @@ fn a_time_of_the_day_follows_the_clock_that_is_put_forward_and_back() {
     assert_eq!(next("0 9 * * *", saturday), Some(at(saturday + 23 * HOUR)));
     assert_eq!(zone.local(at(MARCH_8_0700Z - MINUTE)), wall(2026, 3, 8, 1, 59));
     assert_eq!(zone.local(at(MARCH_8_0700Z)), wall(2026, 3, 8, 3, 0));
-    // Half past two does not come that day.
-    assert_eq!(next("30 2 * * *", MARCH_8_0700Z - HOUR), Some(at(MARCH_8_0700Z + 23 * HOUR + 30 * MINUTE)));
-    // Half past one comes twice when the clock is put back.
+    // Half past two is skipped on spring-forward and runs once at the jump (03:00 EDT = 07:00Z).
+    assert_eq!(next("30 2 * * *", MARCH_8_0700Z - HOUR), Some(at(MARCH_8_0700Z)));
+    assert_eq!(next("30 2 * * *", MARCH_8_0700Z), Some(at(MARCH_8_0700Z + 23 * HOUR + 30 * MINUTE)));
+    // Half past one runs once per calendar day on fall-back (01:30 EDT), not a second time at 01:30 EST.
     assert_eq!(next("30 1 * * *", NOVEMBER_1_0600Z - HOUR), Some(at(NOVEMBER_1_0600Z - 30 * MINUTE)));
-    assert_eq!(next("30 1 * * *", NOVEMBER_1_0600Z - 30 * MINUTE), Some(at(NOVEMBER_1_0600Z + 30 * MINUTE)));
+    assert_eq!(
+        next("30 1 * * *", NOVEMBER_1_0600Z - 30 * MINUTE),
+        Some(at(NOVEMBER_1_0600Z + 24 * HOUR + 30 * MINUTE))
+    );
 }
 
 fn wall(year: i64, month: u8, day: u8, hour: u8, minute: u8) -> LocalTime {
@@ -253,4 +257,100 @@ fn disabled_or_finished_schedules_never_fire() {
     let mut done = state(&id, CatchUpPolicy::RunOnceOnWake);
     done.next_due = None;
     assert_eq!(evaluate(&done, at(MON_0100Z + 10 * HOUR), &SHANGHAI).action, DueAction::Wait);
+}
+
+#[test]
+fn dst_fall_back_runs_once_per_calendar_day_and_spring_forward_missing_hour_runs_once() {
+    let zone = LocalZone::read(&NewYork(MARCH_8_0700Z - 40 * 24 * HOUR));
+    let daily_0130 = cron("30 1 * * *");
+    let daily_0230 = cron("30 2 * * *");
+
+    // Fall-back day (2026-11-01 in New York): 01:30 EDT (05:30Z) runs once; 01:30 EST (06:30Z) is skipped.
+    let first = daily_0130.next_after(at(NOVEMBER_1_0600Z - HOUR), at(0), &zone);
+    assert_eq!(first, Some(at(NOVEMBER_1_0600Z - 30 * MINUTE)));
+    let next_day_0130 = at(NOVEMBER_1_0600Z + 24 * HOUR + 30 * MINUTE);
+    assert_eq!(daily_0130.next_after(first.unwrap(), at(0), &zone), Some(next_day_0130));
+    // Even from inside the repeated hour (01:00 EST = 06:00Z), 2026-11-01 01:30 already happened.
+    assert_eq!(daily_0130.next_after(at(NOVEMBER_1_0600Z), at(0), &zone), Some(next_day_0130));
+    assert_eq!(
+        daily_0130.slots_within(at(NOVEMBER_1_0600Z - 2 * HOUR), at(NOVEMBER_1_0600Z + 2 * HOUR), at(0), &zone),
+        (1, Some(at(NOVEMBER_1_0600Z - 30 * MINUTE)))
+    );
+
+    // Spring-forward day (2026-03-08 in New York): 02:30 is in the missing hour [02:00, 03:00),
+    // so it fires once at the jump (03:00 EDT = 07:00Z), then moves to the next day's 02:30 EDT.
+    assert_eq!(daily_0230.next_after(at(MARCH_8_0700Z - HOUR), at(0), &zone), Some(at(MARCH_8_0700Z)));
+    assert_eq!(daily_0230.next_after(at(MARCH_8_0700Z - MINUTE), at(0), &zone), Some(at(MARCH_8_0700Z)));
+    assert_eq!(
+        daily_0230.next_after(at(MARCH_8_0700Z), at(0), &zone),
+        Some(at(MARCH_8_0700Z + 23 * HOUR + 30 * MINUTE))
+    );
+    assert_eq!(
+        daily_0230.slots_within(at(MARCH_8_0700Z - HOUR), at(MARCH_8_0700Z + HOUR), at(0), &zone),
+        (1, Some(at(MARCH_8_0700Z)))
+    );
+}
+
+#[test]
+fn evaluate_realigns_future_next_due_when_clock_is_set_back() {
+    let id = automation("auto_daily");
+    let daily = cron("0 9 * * *");
+    // Clock was Dec 27 10:00 UTC+8 -> next_due stored as Dec 28 09:00 UTC+8.
+    let dec25_0900 = FRI_0100Z;
+    let dec25_1000 = dec25_0900 + HOUR;
+    let dec26_0900 = dec25_0900 + 24 * HOUR;
+    let dec28_0900 = dec25_0900 + 3 * 24 * HOUR;
+    let schedule_state = ScheduleState {
+        automation: &id,
+        enabled: true,
+        spec: &daily,
+        catch_up: CatchUpPolicy::RunOnceOnWake,
+        anchor: at(dec25_1000 + 2 * 24 * HOUR),
+        next_due: Some(at(dec28_0900)),
+    };
+    let decision = evaluate(&schedule_state, at(dec25_1000), &SHANGHAI);
+    assert_eq!(decision.action, DueAction::Wait);
+    assert_eq!(decision.next_due, Some(at(dec26_0900)));
+
+    // An interval created while the clock was 2 days fast also pulls back when the clock is corrected.
+    let interval_state = ScheduleState {
+        automation: &id,
+        enabled: true,
+        spec: &HOURLY,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: at(dec25_1000 + 2 * 24 * HOUR),
+        next_due: Some(at(dec25_1000 + 2 * 24 * HOUR + HOUR)),
+    };
+    let interval_decision = evaluate(&interval_state, at(dec25_1000), &SHANGHAI);
+    assert_eq!(interval_decision.action, DueAction::Wait);
+    assert_eq!(interval_decision.next_due, Some(at(dec25_1000 + HOUR)));
+}
+
+#[test]
+fn dst_non_fixed_cron_follows_wall_clock_without_skipping_fall_back_or_adding_spring_run() {
+    let zone = LocalZone::read(&NewYork(MARCH_8_0700Z - 30 * 24 * HOUR));
+
+    // Fall-back night (2026-11-01 in New York): `*/15 0-6 * * *` is NOT a single fixed time of day,
+    // so the repeated hour 01:00..02:00 counts twice (4 EDT slots + 4 EST slots + 02:00 EST = 9 slots).
+    let every_15 = cron("*/15 0-6 * * *");
+    let mut slots = Vec::new();
+    let mut cursor = at(NOVEMBER_1_0600Z - 75 * MINUTE); // 00:45 EDT
+    let end = at(NOVEMBER_1_0600Z + HOUR); // 02:00 EST
+    while let Some(next) = every_15.next_after(cursor, at(0), &zone).filter(|slot| *slot <= end) {
+        slots.push(next.epoch_millis());
+        cursor = next;
+    }
+    assert_eq!(slots.len(), 9, "repeated fall-back hour must not be skipped for non-fixed cron: {slots:?}");
+    // 01:00 EST (the repeated hour) MUST fire at NOVEMBER_1_0600Z.
+    assert!(slots.contains(&NOVEMBER_1_0600Z), "01:00 EST missing: {slots:?}");
+    assert!(slots.contains(&(NOVEMBER_1_0600Z + 15 * MINUTE)), "01:15 EST missing: {slots:?}");
+
+    // Spring-forward night (2026-03-08 in New York): `30 * * * *` is NOT a single fixed time of day,
+    // so missing 02:30 is simply left out and the next run after 01:30 EST is 03:30 EDT (no extra 03:00 run).
+    let half_past = cron("30 * * * *");
+    assert_eq!(
+        half_past.next_after(at(MARCH_8_0700Z - 30 * MINUTE), at(0), &zone),
+        Some(at(MARCH_8_0700Z + 30 * MINUTE)),
+        "spring-forward missing hour must not produce an extra 03:00 run for non-fixed cron"
+    );
 }

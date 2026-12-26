@@ -136,9 +136,7 @@ pub enum PendingState {
     },
     /// The cloud answered synchronously with a paid result; kept on disk until handed over to
     /// the caller (`note_handed_over`).
-    Answered {
-        body: Vec<u8>,
-    },
+    Answered { body: Vec<u8> },
     /// The answer was lost and the cloud could not be asked yet.
     Unconfirmed { cause: AmbiguousCause },
     /// The cloud confirmed it never received the request.
@@ -867,22 +865,13 @@ impl CloudJobService {
                     if call.order.is_some() {
                         ledger.document.runs[index].order.clone_from(&call.order);
                     }
-                    let newly_attached =
-                        scope.is_some_and(|s| ledger.document.runs[index].attach_caller(s));
+                    let newly_attached = scope.is_some_and(|s| ledger.document.runs[index].attach_caller(s));
                     let waiter = OperationWaiterGuard::enter(&flight);
                     drop(ledger);
                     if newly_attached {
                         self.persist_best_effort(ctx.storage);
                     }
-                    return self.wait_or_takeover_flight(
-                        flight,
-                        waiter,
-                        call,
-                        planner,
-                        await_handover,
-                        epoch,
-                        ctx,
-                    );
+                    return self.wait_or_takeover_flight(flight, waiter, call, planner, await_handover, epoch, ctx);
                 }
                 if call.order.is_some() {
                     ledger.document.runs[index].order.clone_from(&call.order);
@@ -953,7 +942,8 @@ impl CloudJobService {
             return Err(error);
         }
         let shared_flight = flight_guard.as_ref().map(|guard| Arc::clone(&guard.flight));
-        let budget = self.send_with_budget(&request, 0, call.tool.is_billable(), false, false, shared_flight.as_deref(), ctx);
+        let budget =
+            self.send_with_budget(&request, 0, call.tool.is_billable(), false, false, shared_flight.as_deref(), ctx);
         match budget {
             BudgetOutcome::CancelledBeforeFirstSend => {
                 let _ = self.remove(request.request_id(), ctx.storage);
@@ -980,7 +970,12 @@ impl CloudJobService {
                 if let Some(guard) = flight_guard {
                     guard.handoff();
                 }
-                Ok(heard(DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause }, &request_id, request.epoch(), ctx))
+                Ok(heard(
+                    DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause },
+                    &request_id,
+                    request.epoch(),
+                    ctx,
+                ))
             }
             BudgetOutcome::Attempted(answer) => {
                 let settled = self.settle_answer_raw(&request, answer, shared_flight.as_deref(), await_handover, ctx);
@@ -1026,10 +1021,8 @@ impl CloudJobService {
                         cause: AmbiguousCause::Transport,
                     });
                 }
-                let (next, _) = flight
-                    .done
-                    .wait_timeout(guard, Duration::from_millis(10))
-                    .unwrap_or_else(PoisonError::into_inner);
+                let (next, _) =
+                    flight.done.wait_timeout(guard, Duration::from_millis(10)).unwrap_or_else(PoisonError::into_inner);
                 guard = next;
             }
         };
@@ -1037,9 +1030,7 @@ impl CloudJobService {
         match flight_state {
             FlightState::Settled(res) => {
                 let mapped = res.map(|outcome| heard(outcome, &flight.request_id, epoch, ctx));
-                if !await_handover
-                    && let Ok(DispatchOutcome::Answered { ref request_id, .. }) = mapped
-                {
+                if !await_handover && let Ok(DispatchOutcome::Answered { ref request_id, .. }) = mapped {
                     self.note_handed_over(request_id, ctx.storage);
                 }
                 mapped
@@ -1184,10 +1175,7 @@ impl CloudJobService {
         let prior_attempts = run.attempts;
         if is_handoff && prior_attempts >= DISPATCH_MAX_ATTEMPTS {
             return Ok(heard(
-                DispatchOutcome::Unconfirmed {
-                    request_id: request_id.clone(),
-                    cause: AmbiguousCause::Transport,
-                },
+                DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause: AmbiguousCause::Transport },
                 request_id,
                 epoch,
                 ctx,
@@ -1196,10 +1184,7 @@ impl CloudJobService {
         if ctx.transport.is_cancelled() {
             if is_unknown {
                 return Ok(heard(
-                    DispatchOutcome::Unconfirmed {
-                        request_id: request_id.clone(),
-                        cause: AmbiguousCause::Transport,
-                    },
+                    DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause: AmbiguousCause::Transport },
                     request_id,
                     epoch,
                     ctx,
@@ -1351,11 +1336,7 @@ impl CloudJobService {
     /// Reads the raw bytes of `artifact` for the current account (free read). On a definite 401,
     /// renews once while the epoch is still current. Freezes with [`DomainError::StaleEpoch`] if
     /// the account changed while the download was in flight.
-    pub fn read_artifact_bytes(
-        &self,
-        artifact: &ArtifactRef,
-        ctx: &CloudContext<'_>,
-    ) -> Result<Vec<u8>, DomainError> {
+    pub fn read_artifact_bytes(&self, artifact: &ArtifactRef, ctx: &CloudContext<'_>) -> Result<Vec<u8>, DomainError> {
         let epoch = ctx.account.current_epoch();
         let mut read = ctx.transport.read_artifact(epoch, artifact);
         if read == Err(MutationFailure::definite(CloudFailure::Unauthorized))
@@ -1413,8 +1394,7 @@ impl CloudJobService {
                 return BudgetOutcome::Attempted(Err(ambig_transport()));
             }
         }
-        let is_known_by_key =
-            request.route() == CloudRoute::JobDispatch && !ctx.transport.looks_up_requests();
+        let is_known_by_key = request.route() == CloudRoute::JobDispatch && !ctx.transport.looks_up_requests();
         if !is_known_by_key {
             let obs = ctx.transport.send_observed(request);
             let mut paid = prior_attempts;
@@ -1434,7 +1414,8 @@ impl CloudJobService {
                 && ctx.account.current_epoch() == request.epoch()
             {
                 if is_billable
-                    && let Err(error) = self.persist_attempts_before_send(request_id, paid.saturating_add(1), paid, ctx.storage)
+                    && let Err(error) =
+                        self.persist_attempts_before_send(request_id, paid.saturating_add(1), paid, ctx.storage)
                 {
                     if paid == 0 {
                         return BudgetOutcome::PreSendStorage(error);
@@ -1517,7 +1498,7 @@ impl CloudJobService {
                         continue;
                     }
                     return BudgetOutcome::Attempted(Err(
-                        last_ambiguous.unwrap_or_else(|| MutationFailure::definite(CloudFailure::Unauthorized)),
+                        last_ambiguous.unwrap_or_else(|| MutationFailure::definite(CloudFailure::Unauthorized))
                     ));
                 }
                 Err(MutationFailure::Definite { error }) => {

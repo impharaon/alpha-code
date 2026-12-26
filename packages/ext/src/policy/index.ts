@@ -583,10 +583,16 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // the fence still has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
     const isSaved = () => {
       const saved = loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope))
-      const covers = (resource: string) => capabilityRulesAllow(saved, event.action, [resource])
+      const isExternalRead = event.action === "external_directory" && directoryAccessMetadata(event.metadata)?.access !== "write"
+      const covers = (resource: string) =>
+        capabilityRulesAllow(saved, event.action, [resource])
+        || (isExternalRead && capabilityRulesAllow(saved, "external_directory_read", [resource]))
         || (event.action === "shell" && saved.some((rule) => rule.action === event.action && sameInstall(rule.resource, resource)))
       if (addons.size) return asking.every((resource) => addons.has(resource) ? saved.some((rule) => rule.action === event.action && rule.resource === addons.get(resource)) : covers(resource))
-      return asking.length ? asking.every(covers) : capabilityRulesAllow(saved, event.action, event.resources)
+      return asking.length
+        ? asking.every(covers)
+        : capabilityRulesAllow(saved, event.action, event.resources)
+          || (isExternalRead && capabilityRulesAllow(saved, "external_directory_read", event.resources))
     }
     const isAsked = (event.effect === "ask" || switchedOn) && directoryAsked !== "ask"
     const allowedForGood = isAsked && isSaved()

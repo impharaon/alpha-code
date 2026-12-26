@@ -1141,6 +1141,7 @@ mod tests {
                 directory: Ok(core.workspace.snapshot().open[0].directory.clone()),
                 action: String::from("bash"),
                 resources: vec![String::from("git push")],
+                save: vec![String::from("git push")],
                 source: None,
                 metadata: serde_json::Value::Null,
                 message: None,

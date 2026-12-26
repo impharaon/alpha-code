@@ -27,6 +27,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
 };
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
@@ -102,8 +103,9 @@ use super::containers::{DockerPlan, LinePipe};
 use super::documents::{Asking, DocumentKit, Documents, InUse};
 use super::egress::EngineEgress;
 use super::engine::{
-    Aspect, ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort,
-    EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
+    AllowedInstallGrant, Aspect, ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened,
+    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts,
+    EngineStart,
 };
 use super::free_places::{self, HOMEBREW, places_for, program_folders, tool_variables};
 use super::launches::{AskingLaunch, Launches, Proxied};
@@ -1371,6 +1373,22 @@ impl LiveFence {
             RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(layout: ResolvedDataLayout, home: PathBuf, workspace: CanonicalDirectory) -> Self {
+        let data_root =
+            CanonicalDirectory::new(layout.root().to_string_lossy().into_owned()).unwrap_or_else(|_| workspace.clone());
+        let prepared = Prepared {
+            home,
+            data_root: data_root.clone(),
+            storage: Vec::new(),
+            data: data_root,
+            scratch: workspace.clone(),
+            workspace,
+        };
+        let inputs = FenceInputs { layout, folders: Vec::new(), prepared, proxy_port: None };
+        Self { inputs, opened: Mutex::default() }
+    }
 }
 
 /// Whether the fence `in_force` has every one of `wanted` open.
@@ -2055,9 +2073,9 @@ impl EngineLivePort for LiveConnection {
         self.known.packages.as_ref().map(|packages| packages.destinations(asked, cwd)).unwrap_or_default()
     }
 
-    fn allowed_for_good(&self, installs: &[Destination]) {
+    fn allowed_for_good(&self, grant: &AllowedInstallGrant<'_>) {
         if let Some(packages) = &self.known.packages {
-            packages.allowed_for_good(installs);
+            packages.allowed_for_good(grant);
         }
     }
 
@@ -2079,17 +2097,18 @@ struct WatchedPrompts {
 }
 
 impl WatchedPrompts {
-    /// Has `send` have `message` go out in `session`, for `agent` to work on. No turn comes of it when its answer
-    /// `is_refused`.
+    /// Has `send` have `message` go out in `session`, in `tier` (from the submission, when known) and for
+    /// `agent` to work on. No turn comes of it when its answer `is_refused`.
     fn watch<T>(
         &self,
         session: &SessionId,
+        tier: Option<PermissionTier>,
         agent: Option<&str>,
         message: Option<&MessageId>,
         send: impl FnOnce() -> T,
         is_refused: impl FnOnce(&T) -> bool,
     ) -> T {
-        let is_first = lock(&self.known.sessions).prompted(session, agent, message);
+        let is_first = lock(&self.known.sessions).prompted(session, tier, agent, message);
         self.known.vouch();
         let sent = send();
         if is_first && is_refused(&sent) {
@@ -2106,7 +2125,7 @@ impl WatchedPrompts {
         send: impl FnOnce() -> PromptAdmission,
     ) -> PromptAdmission {
         let Some(session) = &submission.session_id else { return send() };
-        self.watch(session, submission.agent.as_deref(), message, send, |sent| {
+        self.watch(session, submission.tier, submission.agent.as_deref(), message, send, |sent| {
             matches!(sent, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } })
         })
     }
@@ -2124,7 +2143,7 @@ impl EngineControlPort for WatchedPrompts {
             EngineControl::Compact { session, tier: Some(tier), .. } => (session, tier, None),
             _ => return control(),
         };
-        self.watch(session, tier.agent_name(), message.as_ref(), control, |sent| {
+        self.watch(session, Some(*tier), tier.agent_name(), message.as_ref(), control, |sent| {
             matches!(sent, Err(ControlFailure::Refused | ControlFailure::EngineOffline))
         })
     }

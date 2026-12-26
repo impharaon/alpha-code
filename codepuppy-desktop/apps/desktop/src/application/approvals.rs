@@ -7,6 +7,7 @@
 use codepuppy_contracts::entities::{ApprovalScope, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_engine::{ToolRulesError, ToolRulesOf};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
@@ -15,6 +16,7 @@ use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::rules::{
     CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition, SavedAt,
 };
+use codepuppy_permissions::tool_policy::ToolPolicyRecord;
 use codepuppy_platform::plan_directory;
 use codepuppy_session::projects::folder_name;
 use codepuppy_ui::{ApprovalEscapeOutcome, I18nCatalog, handle_approval_escape};
@@ -22,12 +24,37 @@ use feature_conversation::WaitsFor;
 use feature_settings::SavedRuleView;
 use feature_settings::allowed::AllowedView;
 
-use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse};
+use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, ToolPolicySavePort};
 use super::look_ups::LookUpOf;
+use super::tool_rules::ToolRulesEffect;
 use super::*;
 use crate::bindings::{allowed, status};
+use crate::composition::engine::{AllowedInstallGrant, EngineDemand};
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
 use crate::windows::ChatSlot;
+
+/// Persists an identity-axis tool policy record through the running engine's tool-policy RPC.
+struct EngineToolPolicySave {
+    engine: Option<Arc<LazyEngine>>,
+}
+
+impl ToolPolicySavePort for EngineToolPolicySave {
+    fn save_tool_policy(
+        &self,
+        directory: Option<&CanonicalDirectory>,
+        is_everywhere: bool,
+        record: &ToolPolicyRecord,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let of = if is_everywhere { ToolRulesOf::Everywhere } else { ToolRulesOf::Folder };
+        let demand = EngineDemand::user("approvals.tool_policy");
+        let saved = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.on_connection(demand, |connection| connection.set_tool_rule(directory, of, record)))
+            .unwrap_or(Err(ToolRulesError::Starting));
+        saved.map_err(|_| MutationFailure::definite(StorageFailure::Other))
+    }
+}
 
 /// What the approval desk held after its last change.
 #[derive(Clone, Debug, Default)]
@@ -463,7 +490,10 @@ impl Own<'_, ApprovalHost> {
 impl HostCore {
     pub(super) fn approvals_effect(&mut self, effect: ApprovalsEffect) -> Result<(), HostError> {
         match effect {
-            ApprovalsEffect::RulesChanged => self.follow_saved_rules(true),
+            ApprovalsEffect::RulesChanged => {
+                self.follow_saved_rules(true);
+                self.tool_rules_effect(ToolRulesEffect::Changed).ok();
+            }
             ApprovalsEffect::ReadDesk => self.approvals.publish(),
             // The turn that asked was stopped meanwhile: nobody waits for it any more.
             ApprovalsEffect::Decide(answer, _) if self.server.is_settled(&answer.target.request) => {
@@ -632,6 +662,7 @@ impl HostCore {
             rules: rules.filter(|(rule, _)| rule.is_everywhere || !is_everywhere).map(row).collect(),
             is_unread: listed == Some(None),
             failed: part.kept.clone(),
+            has_folder_taken_back: self.folder_taken_back(),
         }
     }
 
@@ -922,10 +953,29 @@ impl HostCore {
                 directory: &directory,
                 protected: &protected,
             };
+            let engine_policy = EngineToolPolicySave { engine: asking.clone() };
             let installs = desk.installs_of(&target.request);
-            let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
+            let commands = desk
+                .get(&target.request)
+                .map(|pending| pending.facts.normalized_resources.clone())
+                .unwrap_or_default();
+            let result = desk.decide_with_tool_policy(
+                &target,
+                choice,
+                &context,
+                &stores,
+                Some(&engine_policy),
+                clock.as_ref(),
+                ids.as_ref(),
+            );
             if let (Ok(Some(_)), Some(engine), true) = (&result, asking, remembers && !installs.is_empty()) {
-                engine.allowed_for_good(target.fence.engine_generation, &installs);
+                let grant = AllowedInstallGrant {
+                    project: target.origin.as_ref().and_then(|origin| origin.engines.as_ref()),
+                    directory: target.origin.as_ref().map(|origin| &origin.directory),
+                    commands: &commands,
+                    installs: &installs,
+                };
+                engine.allowed_for_good(target.fence.engine_generation, &grant);
             }
             if let (Ok(_), Some(project)) = (&result, agreed) {
                 cloud.allow_project(epoch, project);
@@ -1623,5 +1673,132 @@ pub(super) mod tests {
         assert_eq!(said.words, codepuppy_ui::Message::AppRecordUnreadable.into());
         let kept = policy.read(PolicyDocument::CapabilityRules);
         assert_eq!(kept, Ok(RawReadOutcome::Bytes(b"{ \"version\": 99 }".to_vec())));
+    }
+
+    /// Repair Item 5 (SPEC-tool-network-egress BR-11, AC-14 / U-43):
+    /// with no open chat, no card appears and the connection waits its full 45s then fails with timeout;
+    /// opening a chat before 45s shows the card; switching a chat window to Settings keeps the card visible
+    /// via `ApprovalsView::shown_in` and never destroys the waiting connection.
+    #[test]
+    fn egress_connection_waits_45s_without_chat_shows_when_opened_and_survives_switching_to_settings() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+        use codepuppy_contracts::primitives::UtcTimestamp;
+        use codepuppy_platform::OsSecretSource;
+        use codepuppy_platform::proxy::{DirectDialer, EgressDecision, EgressDenyReason, EgressProxyHost, ProxyFence};
+
+        use crate::application::approval_desk::EgressDesk;
+        use crate::composition::egress::EgressListener;
+
+        let folder = repository("egress-br11-ac14");
+        let layout = DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
+        };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
+        let mut environment = HostEnvironment::system(|_| None);
+        environment.clock = clock.clone();
+        let config = crate::bootstrap::launch_config(Some(Path::new(folder.as_str()))).unwrap();
+        let host = composition.desktop_host(config, environment);
+
+        let ids = Arc::new(SequentialIdMint::default());
+        let desk =
+            EgressDesk::new(composition.policy.clone(), clock.clone(), ids, Arc::new(DirectDialer::default()), [9; 16]);
+        let fence = ProxyFence {
+            account_epoch: host.core.borrow().fence().account_epoch,
+            engine_generation: host.core.borrow().fence().engine_generation,
+        };
+        let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
+        desk.listen(&proxy, fence).unwrap();
+        host.serve_egress(Arc::clone(&desk));
+
+        // 1) No window has an open chat: connection must wait 45s (NOT fail fast) with no card, then time out.
+        let settings_only = host.open_window(Surface::Settings).window();
+        host.core.borrow_mut().windows.get_mut(&settings_only).unwrap().chat = None;
+        host.poll_background();
+
+        let (tx1, rx1) = mpsc::channel();
+        let desk1 = Arc::clone(&desk);
+        let t1 = std::thread::spawn(move || {
+            let outcome = desk1.await_for_test(fence, "nobody-watching.example.com", 443, &|| true);
+            tx1.send(outcome).ok();
+        });
+        let started = std::time::Instant::now();
+        while desk.held().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "connection never entered gate");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        clock.advance_millis(44_999);
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "BR-11/AC-14: with no chat open, connection must wait its full 45s, not fail immediately"
+        );
+        host.poll_background();
+        assert!(host.pending_approvals().is_empty(), "BR-11: no card when nobody looks at a chat");
+        clock.advance_millis(1);
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(5)),
+            Ok(EgressDecision::Deny { reason: EgressDenyReason::ApprovalTimeout }),
+            "BR-11: after 45s timeout without viewer, connection fails with ApprovalTimeout"
+        );
+        t1.join().unwrap();
+
+        // 2) Opening a chat before 45s shows the card; switching to Settings keeps it visible and waiting.
+        let (tx2, rx2) = mpsc::channel();
+        let desk2 = Arc::clone(&desk);
+        let t2 = std::thread::spawn(move || {
+            let outcome = desk2.await_for_test(fence, "opens-before-deadline.example.com", 443, &|| true);
+            tx2.send(outcome).ok();
+        });
+        let started = std::time::Instant::now();
+        while desk.held().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "second connection never held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        clock.advance_millis(10_000);
+        host.poll_background();
+        assert!(host.pending_approvals().is_empty(), "still no chat open at 10s");
+
+        let session = SessionId::new("ses_opened_in_time").unwrap();
+        let rt = chat_window(&host, &session);
+        let window = rt.state.window();
+        host.poll_background();
+        assert_eq!(host.pending_approvals().len(), 1, "opening a chat before 45s shows the card");
+
+        // Switching the window to Settings must NOT destroy the card or fail the waiting connection.
+        host.set_surface(window, Surface::Settings);
+        host.poll_background();
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "switching to Settings must not destroy a waiting connection"
+        );
+        assert_eq!(host.pending_approvals().len(), 1, "card stays pending while on Settings");
+        {
+            let core = host.core.borrow();
+            let state = core.windows.get(&window).unwrap();
+            let request = &host.pending_approvals()[0].request;
+            assert!(
+                core.approvals.view.is_visible_in(core.conversation.snapshot(), state, request),
+                "ApprovalsView::is_visible_in governs card visibility on Settings"
+            );
+            assert!(
+                core.shown_approval(state).is_some(),
+                "ApprovalsView::shown_in shows the card on Settings"
+            );
+        }
+
+        // Approving lets the waiting connection through.
+        host.answer_approval(window, ApprovalAnswer::AllowOnce).unwrap();
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(5)),
+            Ok(EgressDecision::Approved),
+            "answering the card lets the waiting connection through"
+        );
+        t2.join().unwrap();
     }
 }

@@ -203,6 +203,8 @@ impl AutomationService {
     ) -> Result<(), DomainError> {
         task.schedule.validate()?;
         let id = task.id.clone();
+        let owner_account = place.owner.account.clone();
+        let before_unheard = self.document.unheard_cloud_makes.clone();
         let task = AutomationTask { next_due: None, ..task };
         self.document.tasks.push(TaskEntry {
             task,
@@ -212,9 +214,11 @@ impl AutomationService {
             cloud: Some(place),
             cloud_passes: Vec::new(),
         });
+        self.document.unheard_cloud_makes.retain(|(acc, auto)| acc != &owner_account || auto != &id);
         let written = self.persist(ctx);
         if written.is_err() {
             self.document.tasks.retain(|entry| entry.task.id != id);
+            self.document.unheard_cloud_makes = before_unheard;
         }
         written
     }
@@ -228,13 +232,64 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
+        let owner_account = place.as_ref().map(|place| place.owner.account.clone());
+        let before_unheard = self.document.unheard_cloud_makes.clone();
         let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
         let before = entry.clone();
         entry.cloud = place.map(|place| place.after(before.cloud.as_ref(), now));
         entry.task.next_due = entry.next_from(now, ctx.zone, paused);
+        if let Some(account) = &owner_account {
+            self.document.unheard_cloud_makes.retain(|(acc, auto)| acc != account || auto != id);
+        }
         let written = self.persist(ctx);
         if let (Err(_), Some(entry)) = (&written, self.entry_mut(id)) {
             *entry = before;
+            self.document.unheard_cloud_makes = before_unheard;
+        }
+        written
+    }
+
+    /// Cloud schedule creations started without a confirmed outcome yet, persisted across restarts.
+    pub fn unheard_cloud_makes(&self) -> &[(AccountId, AutomationId)] {
+        &self.document.unheard_cloud_makes
+    }
+
+    /// Records an in-flight cloud schedule creation before it is sent so an interrupted or stale
+    /// request can be looked up and tidied up when its account returns.
+    pub fn note_unheard_cloud_make(
+        &mut self,
+        account: AccountId,
+        automation: AutomationId,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let entry = (account, automation);
+        if self.document.unheard_cloud_makes.contains(&entry) {
+            return Ok(());
+        }
+        let before = self.document.unheard_cloud_makes.clone();
+        self.document.unheard_cloud_makes.push(entry);
+        let written = self.persist(ctx);
+        if written.is_err() {
+            self.document.unheard_cloud_makes = before;
+        }
+        written
+    }
+
+    /// Removes resolved unheard cloud schedule creations for `account` from the ledger.
+    pub fn clear_unheard_cloud_makes(
+        &mut self,
+        account: &AccountId,
+        automations: &[AutomationId],
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let before = self.document.unheard_cloud_makes.clone();
+        self.document.unheard_cloud_makes.retain(|(acc, auto)| acc != account || !automations.contains(auto));
+        if self.document.unheard_cloud_makes == before {
+            return Ok(());
+        }
+        let written = self.persist(ctx);
+        if written.is_err() {
+            self.document.unheard_cloud_makes = before;
         }
         written
     }

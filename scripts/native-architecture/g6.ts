@@ -10,7 +10,7 @@
 // did not start, provides nothing.
 // Part B, the behaviour behind the wiring, is tests/integration/production_composition_g6.rs.
 import assert from "node:assert/strict"
-import type { CapabilityWiring, ModuleStandards } from "./foundation"
+import { type CapabilityWiring, type ModuleStandards, portDefiner } from "./foundation"
 import { loadCrates, rustIdent } from "./g5"
 import { readGateTests } from "./gate-tests"
 import { type checkPolicy, lexRust } from "./rules"
@@ -186,7 +186,7 @@ export function collectG6Violations(
 
   // (3) Every required port of every capability, along the whole route.
   const domains = new Map([...crates.values()].filter(crate => crate.layer === "domain").map(crate => [rustIdent(crate.name), crate.name]))
-  const consumers = new Map(moduleStandards.portTargets.map(port => [port.symbol, port.consumer]))
+  const consumers = new Map(moduleStandards.portTargets.map(port => [port.symbol, portDefiner(port)]))
   const byType = new Map<string, Implementation[]>()
   for (const found of flow.implementations) byType.set(found.type, [...(byType.get(found.type) ?? []), found])
   const traitOf = (symbol: string) => {

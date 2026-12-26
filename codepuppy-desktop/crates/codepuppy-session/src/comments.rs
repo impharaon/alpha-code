@@ -68,6 +68,10 @@ impl Claim {
         self.taken.len()
     }
 
+    pub(crate) fn taken(&self) -> &[ReviewComment] {
+        &self.taken
+    }
+
     /// It without what went along with `other`.
     pub(crate) fn without(&self, other: &Claim) -> Claim {
         let is_there = |comment: &ReviewComment| other.is_sure && other.taken.iter().any(|sent| sent.id == comment.id);

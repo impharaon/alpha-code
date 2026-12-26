@@ -54,7 +54,8 @@ use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOut
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, Helper,
-    PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
+    PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, SentCommand, SlashCall,
+    send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_workspace::{ToolWrite, TurnPatches};
@@ -1670,6 +1671,35 @@ impl LazyEngine {
         self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
+    /// Runs `request` on the engine of `generation` without starting another engine.
+    pub(crate) fn control_on(
+        &self,
+        generation: EngineGeneration,
+        request: &EngineControl,
+    ) -> Result<(), ControlFailure> {
+        let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.control"))
+        else {
+            return Err(ControlFailure::EngineOffline);
+        };
+        self.try_using(held, |engine| engine.control.control(request)).unwrap_or(Err(ControlFailure::EngineOffline))
+    }
+
+    /// Probes `message` in `session` read-only on the engine of `generation` without starting another engine,
+    /// distinguishing an item still in the inbox from one already delivered.
+    pub(crate) fn probe_on(
+        &self,
+        generation: EngineGeneration,
+        session: &SessionId,
+        message: &MessageId,
+    ) -> QueuedProbe {
+        let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.probe"))
+        else {
+            return QueuedProbe::StillUnknown;
+        };
+        self.try_using(held, |engine| engine.prompts.probe_queued(session, message))
+            .unwrap_or(QueuedProbe::StillUnknown)
+    }
+
     /// Runs `call` on the connection to the engine of `generation`, for what a page only shows: that is no use of
     /// the engine, which may be reclaimed meanwhile. `None` once it is gone.
     pub fn glance<T>(
@@ -1976,7 +2006,7 @@ impl LazyEngine {
         for _ in 0..TAKE_BACK_ATTEMPTS {
             match engine.control.settle_elicitation(&reply) {
                 // One that was refused would be again.
-                Ok(()) | Err(ControlFailure::Refused) => return,
+                Ok(()) | Err(ControlFailure::Refused | ControlFailure::Busy) => return,
                 Err(ControlFailure::EngineOffline) => break,
                 Err(ControlFailure::Unconfirmed) => {}
             }
@@ -2259,6 +2289,12 @@ impl PromptReconcilePort for LazyEngine {
             .unwrap_or(ReconcileOutcome::StillUnknown);
         self.prompt_found(session, message, found);
         found
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        let demand = EngineDemand::user("conversation.send");
+        self.with_engine_at_work(demand, |engine| engine.prompts.probe_queued(session, message))
+            .unwrap_or(QueuedProbe::StillUnknown)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

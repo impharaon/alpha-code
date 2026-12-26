@@ -9,7 +9,7 @@ import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { join, posix, resolve } from "node:path"
 import type capabilityWiringBaseline from "./baseline/capability-wiring.json"
-import type { ModuleStandards, PortTarget } from "./foundation"
+import { type ModuleStandards, portConsumers, portDefiner, type PortTarget } from "./foundation"
 import { rustIdent } from "./g5"
 import { lexRust, type Policy, readWorkspaceSources, type RustToken, stripCfgTestTokens } from "./rules"
 import {
@@ -411,8 +411,9 @@ export function analyzePort(model: WorkspaceModel, query: string) {
   const decl = definer.surface.get(trait)
   const definesMethod = !method || new RegExp("\\bfn " + method + " [(<]").test(decl?.signature ?? "")
   const portTargets = model.inputs.moduleStandards.portTargets as PortTarget[]
-  const target = portTargets.find(item => item.symbol === symbol && item.consumer === definer.name)
+  const target = portTargets.find(item => item.symbol === symbol && portDefiner(item) === definer.name)
   const registeredElsewhere = !target ? portTargets.find(item => item.symbol === symbol) : undefined
+  const registeredConsumers = target ? portConsumers(target) : []
   const namesTrait = (ref: Reference) =>
     ref.chain.length >= 2 && ref.chain[0] === definer.ident && ref.chain.includes(trait) &&
     (ref.chain.at(-1) === trait || (method !== undefined && ref.chain.at(-1) === method && ref.chain.at(-2) === trait))
@@ -553,60 +554,52 @@ export function analyzePort(model: WorkspaceModel, query: string) {
   }
   if (!target) {
     if (registeredElsewhere) {
-      addWrong(
-        "wrong-registration",
-        symbol + " is registered in module-standards.json under consumer " + registeredElsewhere.consumer + ", not " + definer.name,
-      )
+      addWrong("wrong-registration", symbol + " is registered in module-standards.json under consumer " + portDefiner(registeredElsewhere) + ", not " + definer.name)
     } else {
       addWrong("unregistered-port", symbol + " with consumer " + definer.name + " is not a module-standards.json port target")
     }
   }
-
   const directRealProviders = implementers.filter(item => item.role === "provider" && item.mode !== "no-op")
   const hasRealProviderFor = (pkg: string) =>
-    directRealProviders.some(item => item.package === pkg) ||
-    details.delegatedProviders.some(item => item.package === pkg)
-
+    directRealProviders.some(item => item.package === pkg) || details.delegatedProviders.some(item => item.package === pkg)
   if (target && !hasRealProviderFor(target.provider) && details.delegationUnknowns.length === 0) {
     addWrong("provider-not-observed", "target provider " + target.provider + " does not implement or receive delegation for " + symbol)
   }
+  if (target?.implementedBy && !implementers.some(item => item.package === target.implementedBy && item.mode !== "no-op")) {
+    addWrong("implementer-not-observed", "registered implementedBy " + target.implementedBy + " has no production impl for " + symbol)
+  }
   for (const item of implementers) {
-    if (item.role === "layer-violation") {
-      addWrong("implementer-layer", item.package + " (" + item.layer + ") implements " + symbol, item.at)
-    }
+    if (item.role === "layer-violation") addWrong("implementer-layer", item.package + " (" + item.layer + ") implements " + symbol, item.at)
     if (item.role === "provider" && target && item.package !== target.provider) {
       addWrong("provider-not-targeted", item.package + " implements " + symbol + " but module-standards.json names " + target.provider, item.at)
     }
   }
   for (const delegated of details.delegatedProviders) {
     if (target && delegated.package !== target.provider) {
-      addWrong(
-        "provider-not-targeted",
-        delegated.package + " (" + delegated.type + ") receives delegation for " + symbol + " but module-standards.json names " + target.provider,
-        delegated.at,
-      )
+      addWrong("provider-not-targeted", delegated.package + " (" + delegated.type + ") receives delegation for " + symbol + " but module-standards.json names " + target.provider, delegated.at)
     }
   }
-
-  // Never report "no consumer" when an unknown consumer path exists (boxed closure, macro, unresolved receiver).
   if (consumerPackages.size === 0 && details.consumerUnknowns.length === 0) {
-    const testNote = testOnlyConsumers.length
-      ? " (only test code in " + testOnlyConsumers.map(t => t.package).join(", ") + " uses it)"
-      : ""
+    const testNote = testOnlyConsumers.length ? " (only test code in " + testOnlyConsumers.map(t => t.package).join(", ") + " uses it)" : ""
     addWrong("no-production-consumer", "no production consumer calls " + symbol + testNote)
-  } else if (target && consumerPackages.size > 0 && !consumerPackages.has(target.consumer) && !details.consumerUnknowns.some(u => u.package === target.consumer)) {
-    addWrong(
-      "consumer-not-observed",
-      "registered consumer " + target.consumer + " does not call " + symbol + " in production (actual consumers: " + [...consumerPackages].sort().join(", ") + ")",
-    )
+  } else if (target && consumerPackages.size > 0) {
+    for (const regC of registeredConsumers) {
+      if (!consumerPackages.has(regC) && !details.consumerUnknowns.some(u => u.package === regC)) {
+        addWrong("consumer-not-observed", "registered consumer " + regC + " does not call " + symbol + " in production (actual consumers: " + [...consumerPackages].sort().join(", ") + ")")
+      }
+    }
+    if (target.consumerUses) {
+      for (const [pkg, uses] of Object.entries(target.consumerUses)) {
+        const dirPrefix = (model.packages.get(pkg)?.dir ?? "") + "/src/"
+        const obsStems = new Set((consumersObserved.find(c => c.package === pkg)?.at ?? []).map(a => a.file.slice(dirPrefix.length).replace(/\/mod\.rs$|\.rs$/, "")))
+        for (const use of uses) if (!obsStems.has(use)) addWrong("consumer-use-not-observed", `registered consumerUse ${pkg}::${use} does not call ${symbol}`)
+        for (const stem of obsStems) if (!uses.includes(stem)) addWrong("consumer-use-not-targeted", `${pkg}::${stem} calls ${symbol} outside consumerUses`)
+      }
+    }
   }
-
   for (const name of consumerPackages) {
-    if (target && name !== target.consumer) {
-      addWrong(
-        "consumer-not-targeted",
-        name + " consumes " + symbol + " but module-standards.json names only " + target.consumer + "; the registry cannot mask it",
-      )
+    if (target && !registeredConsumers.includes(name)) {
+      addWrong("consumer-not-targeted", name + " consumes " + symbol + " but module-standards.json names only " + registeredConsumers.join(", ") + "; the registry cannot mask it")
     }
     if (name !== definer.name && !allowed.dependents.includes(name)) {
       addWrong("consumer-not-allowed", name + " calls " + symbol + " without an allowed architecture.json edge to " + definer.name)
@@ -699,7 +692,7 @@ export function analyzePort(model: WorkspaceModel, query: string) {
         }
       : null,
     consumer: {
-      target: target?.consumer ?? null,
+      target: target ? (registeredConsumers.length === 1 ? registeredConsumers[0]! : registeredConsumers) : null,
       observed: consumersObserved,
       unresolved: unresolvedObserved,
       testOnly: testOnlyConsumers,
@@ -724,7 +717,10 @@ export function analyzePort(model: WorkspaceModel, query: string) {
       dependencies: allowed.dependencies,
       dependents: allowed.dependents,
       observedDependents,
-      registeredConsumer: target?.consumer ?? null,
+      registeredDefiner: target ? portDefiner(target) : null,
+      registeredConsumer: registeredConsumers.length === 1 ? registeredConsumers[0]! : null,
+      registeredConsumers,
+      registeredImplementedBy: target?.implementedBy ?? null,
       registeredProvider: target?.provider ?? null,
     },
     checks: {
@@ -751,7 +747,7 @@ export function analyzePort(model: WorkspaceModel, query: string) {
       "port-ownership": {
         symbol: definer.name + "::" + symbol,
         definition: decl ? decl.file + ":" + lineOf(model.files.get(decl.file) ?? "", decl.offset) : null,
-        consumer: { target: target?.consumer ?? null, observed: [...consumerPackages] },
+        consumer: { target: target ? (registeredConsumers.length === 1 ? registeredConsumers[0]! : registeredConsumers) : null, observed: [...consumerPackages] },
         provider: {
           target: target?.provider ?? null,
           observed: [...new Set([
@@ -800,7 +796,7 @@ export function analyzeModule(model: WorkspaceModel, query: string) {
       allowedDependents: allowed.dependents,
     },
     ports: {
-      defines: ports.filter(item => item.consumer === pkg.name).map(item => ({ ...item, exported: pkg.surface.get(item.symbol.split("::")[0]!)?.kind === "trait" })),
+      defines: ports.filter(item => portDefiner(item) === pkg.name).map(item => ({ ...item, exported: pkg.surface.get(item.symbol.split("::")[0]!)?.kind === "trait" })),
       provides: ports.filter(item => item.provider === pkg.name),
       exportedTraits: [...pkg.surface.values()].filter(decl => decl.kind === "trait").map(decl => decl.key),
     },
@@ -868,7 +864,7 @@ export function classifyChange(before: Map<string, string>, after: Map<string, s
   for (const change of publicChanges) {
     const head = change.key.split("::")[0]!
     for (const port of ports) {
-      if (port.consumer !== change.crate || port.symbol.split("::")[0] !== head) continue
+      if (portDefiner(port) !== change.crate || port.symbol.split("::")[0] !== head) continue
       if (change.change === "removed") {
         registryUpdates.add("module-standards.json portTargets " + port.symbol)
         decisions.add("port target removed: " + change.crate + "::" + port.symbol)
@@ -1013,7 +1009,20 @@ export function compactPort(result: PortImpact, workspace?: string) {
 }
 
 export function formatCompactJson(obj: Record<string, unknown>) {
-  const entries = Object.entries(obj).map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`)
+  const entries = Object.entries(obj).map(([key, value]) => {
+    if (key === "shared_files" && value && typeof value === "object" && !Array.isArray(value)) {
+      const sf = value as Record<string, unknown>
+      if (Array.isArray(sf.handoffs) && sf.handoffs.length > 0) {
+        const inner = Object.entries(sf).map(([sk, sv]) =>
+          sk === "handoffs"
+            ? `    "handoffs": [\n${(sv as unknown[]).map(h => `      ${JSON.stringify(h)}`).join(",\n")}\n    ]`
+            : `    ${JSON.stringify(sk)}: ${JSON.stringify(sv)}`,
+        )
+        return `  "shared_files": {\n${inner.join(",\n")}\n  }`
+      }
+    }
+    return `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`
+  })
   return "{\n" + entries.join(",\n") + "\n}"
 }
 
@@ -1036,10 +1045,18 @@ if (import.meta.main) {
       if (dispatchPath) {
         const absDispatch = resolve(dispatchPath)
         if (!existsSync(absDispatch)) {
-          throw new TaskQueryError("stale-source", `dispatch file ${dispatchPath}`, absDispatch)
+          throw new TaskQueryError("missing-source", `dispatch file ${dispatchPath}`, absDispatch)
         }
-        const raw = JSON.parse(readFileSync(absDispatch, "utf8")) as ActiveDispatchRecord
-        activeDispatch = { ...raw, source: raw.source ?? dispatchPath }
+        let raw: unknown
+        try {
+          raw = JSON.parse(readFileSync(absDispatch, "utf8"))
+        } catch (parseErr) {
+          throw new TaskQueryError("malformed-dispatch", `valid JSON in ${dispatchPath}: ${String(parseErr)}`, absDispatch)
+        }
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new TaskQueryError("malformed-dispatch", `dispatch object in ${dispatchPath}`, absDispatch)
+        }
+        activeDispatch = { ...(raw as ActiveDispatchRecord), source: (raw as ActiveDispatchRecord).source ?? dispatchPath }
       }
       const result = analyzeTask(ws, task, {
         expectedSnapshotCommit: argument(args, "--expect-snapshot"),

@@ -104,10 +104,29 @@ struct Runs {
     fails: bool,
     /// By folder and name: its definition and state.
     held: BTreeMap<(String, String), (Value, &'static str)>,
+    /// Optional error message per `(folder, name)` when its state is `"failed"`.
+    held_errors: BTreeMap<(String, String), &'static str>,
+    /// State assigned on `PUT` instead of `"connected"` when set.
+    put_starts_as: Option<&'static str>,
+    /// Drops the TCP response without replying on the next `GET /api/mcp` after a `PUT`.
+    drop_get_after_put: bool,
+    /// Drops the TCP response without replying on the next `PUT` (after applying it when `apply` is true).
+    drop_put_answer: Option<bool>,
+    /// Drops the TCP response without replying on the next `POST .../connect`, transitioning the entry
+    /// to `(state, error)` on the engine.
+    drop_connect_answer_as: Option<(&'static str, &'static str)>,
+    /// Number of upcoming `DELETE` calls that leave the entry still listed in `held`.
+    keep_on_delete: usize,
+    /// Active local processes currently running per `(folder, name)`, and highest observed concurrency.
+    live_local: BTreeMap<(String, String), usize>,
+    max_concurrent_local: usize,
+    /// Set by `answer` when the TCP connection should be closed without writing an HTTP response.
+    drop_response: bool,
 }
 
 impl Runs {
     fn answer(&mut self, line: &str, body: &Value, done: &mut Vec<String>) -> Option<Value> {
+        self.drop_response = false;
         let (path, folder) = line.split_once("?location%5Bdirectory%5D=").unwrap_or((line, ""));
         let folder = folder.replace("%2F", "/");
         // How a client finds out whether it speaks to the engine it means.
@@ -138,9 +157,21 @@ impl Runs {
             return Some(json!({ "data": [] }));
         }
         if path == "GET /api/mcp" {
+            if self.drop_get_after_put && !self.held.is_empty() {
+                self.drop_get_after_put = false;
+                self.drop_response = true;
+                return None;
+            }
             let here = self.held.iter().filter(|((of, _), _)| *of == folder);
-            let listed: Vec<_> =
-                here.map(|((_, name), (_, state))| json!({ "name": name, "status": { "status": state } })).collect();
+            let listed: Vec<_> = here
+                .map(|(key @ (_, name), (_, state))| {
+                    let mut status = json!({ "status": state });
+                    if let Some(error) = self.held_errors.get(key) {
+                        status["error"] = json!(error);
+                    }
+                    json!({ "name": name, "status": status })
+                })
+                .collect();
             return Some(json!({ "data": listed }));
         }
         let (verb, rest) = path.split_once(" /api/experimental/mcp/")?;
@@ -149,15 +180,55 @@ impl Runs {
         done.push(format!("{} {name} in {folder}", if act.is_empty() { verb } else { act }));
         match (verb, act) {
             ("PUT", "") => {
-                let config = body["config"].clone();
-                if self.held.get(&key).is_none_or(|(held, _)| *held != config) {
-                    self.held.insert(key, (config, "connected"));
+                let drop_put = self.drop_put_answer.take();
+                let should_apply = drop_put.unwrap_or(true);
+                if should_apply {
+                    let config = body["config"].clone();
+                    let initial = self.put_starts_as.unwrap_or("connected");
+                    let is_local = config.get("type").and_then(Value::as_str) != Some("remote");
+                    if self.held.get(&key).is_none_or(|(held, _)| *held != config) {
+                        if is_local && initial == "connected" {
+                            let count = self.live_local.entry(key.clone()).or_insert(0);
+                            *count += 1;
+                            self.max_concurrent_local = self.max_concurrent_local.max(*count);
+                        }
+                        self.held_errors.remove(&key);
+                        self.held.insert(key, (config, initial));
+                    }
+                }
+                if drop_put.is_some() {
+                    self.drop_response = true;
+                    return None;
                 }
             }
-            ("DELETE", "") => drop(self.held.remove(&key)?),
-            ("POST", "connect") => self.held.get_mut(&key)?.1 = "connected",
+            ("DELETE", "") => {
+                if self.keep_on_delete > 0 {
+                    self.keep_on_delete -= 1;
+                } else {
+                    self.live_local.remove(&key);
+                    self.held_errors.remove(&key);
+                    drop(self.held.remove(&key)?);
+                }
+            }
+            ("POST", "connect") => {
+                if let Some((state, error)) = self.drop_connect_answer_as.take() {
+                    self.held.get_mut(&key)?.1 = state;
+                    if !error.is_empty() {
+                        self.held_errors.insert(key, error);
+                    }
+                    self.drop_response = true;
+                    return None;
+                }
+                self.held_errors.remove(&key);
+                self.held.get_mut(&key)?.1 = "connected";
+            }
             ("POST", "disconnect") if self.keeps.contains(&folder.as_str()) => return None,
-            ("POST", "disconnect") => self.held.get_mut(&key)?.1 = "disabled",
+            ("POST", "disconnect") => {
+                if self.keep_on_delete == 0 {
+                    self.live_local.remove(&key);
+                }
+                self.held.get_mut(&key)?.1 = "disabled";
+            }
             _ => return None,
         }
         Some(Value::Null)
@@ -292,7 +363,15 @@ impl Engine {
                 let Some(engine) = served.upgrade() else { return };
                 let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let answer = engine.said.lock().unwrap().answer(&line, &body);
+                let (answer, drop_response) = {
+                    let mut said = engine.said.lock().unwrap();
+                    let answer = said.answer(&line, &body);
+                    let drop_response = said.runs.as_ref().is_some_and(|runs| runs.drop_response);
+                    (answer, drop_response)
+                };
+                if drop_response {
+                    continue;
+                }
                 let status = if answer.is_some() { "200 OK" } else { "404 Not Found" };
                 let body =
                     answer.filter(|answer| !answer.is_null()).map_or_else(String::new, |answer| answer.to_string());
@@ -1017,9 +1096,14 @@ fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
     assert_eq!(prompt("/work/site"), told("/work/site"));
     assert_eq!(prompt("/work/site"), ["prompt"], "it has it");
     assert_eq!(prompt("/other"), told("/other"), "another project");
-    // Set to something else, and forgotten because the engine opened the folder anew.
+    // Set to something else: the old live process is taken off and verified gone before the new setup is PUT once
+    // (I-46 / AC-14: a prior live listing must never be confused with the new setup).
     *on.lock().unwrap() = vec![notes("/packages/two")];
-    assert_eq!(prompt("/work/site"), told("/work/site"));
+    assert_eq!(
+        prompt("/work/site"),
+        ["disconnect notes in /work/site", "DELETE notes in /work/site", "PUT notes in /work/site", "prompt"]
+    );
+    // Forgotten because the engine opened the folder anew.
     engine.said.lock().unwrap().runs.as_mut().unwrap().held.clear();
     assert_eq!(prompt("/work/site"), told("/work/site"));
     // One of the user's own under that name stays, and so does one that broke: nobody asked for it.
@@ -1422,4 +1506,429 @@ fn an_engine_that_nothing_needs_ends_as_a_folder_is_taken_back() {
     desk.engine.give_back(chat);
     desk.engine.folder_taken_back();
     assert!(!runs(), "it still has the folder open");
+}
+
+/// I-46 / AC-14 / AC-19: a local connector whose follow-up lookup after PUT was lost is already registered;
+/// the next round looks first and neither PUTs nor starts it a second time.
+#[test]
+fn a_local_connector_whose_lookup_after_put_was_lost_is_not_registered_or_started_again() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs { folders: vec!["/work/site"], drop_get_after_put: true, ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("lost-get-after-put", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+    let turn = turn_of(&notes, true);
+    let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+    assert_eq!(left, vec![turn.clone()], "follow-up lookup was lost so it is checked once more");
+    assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+    // Now the engine answers GET /api/mcp with `notes` connected: look first, settle without a second PUT.
+    let left = launcher.follow(&left, std::slice::from_ref(&notes));
+    assert_eq!(left, [], "confirmed running by lookup");
+    assert_eq!(engine.done(), Vec::<String>::new(), "registered once, never PUT or started a second time");
+    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+    // Preparing the folder before a prompt does not PUT it again either.
+    launcher.prepare(&site, std::slice::from_ref(&notes));
+    assert_eq!(engine.done(), Vec::<String>::new());
+}
+
+/// I-46 / AC-14 / AC-19: a local connector whose PUT answer itself was lost looks first on the next turn;
+/// if the engine lists it running it confirms without a second PUT (and can still turn it off later), and if
+/// the engine does not confirm it, it stops as unclear without blindly sending a second PUT.
+#[test]
+fn a_local_connector_whose_put_answer_was_lost_looks_first_and_never_registers_twice() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let turn = turn_of(&notes, true);
+
+    // Case 1: PUT took effect on the engine, but the HTTP answer was lost.
+    {
+        let runs = Runs { folders: vec!["/work/site"], drop_put_answer: Some(true), ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("lost-put-applied", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+        assert_eq!(left, vec![turn.clone()]);
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+        // Next turn looks first: sees `notes` connected, confirms it without a second PUT.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes));
+        assert_eq!(left, []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "never PUT a second time");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+
+        // Because the domain retained ownership of the unconfirmed registration, turning it off still ends it.
+        let off = turn_of(&notes, false);
+        assert_eq!(launcher.follow(&[off], &[]), []);
+        assert_eq!(engine.done(), ["disconnect notes in /work/site", "DELETE notes in /work/site"]);
+    }
+
+    // Case 2: PUT answer was lost and the engine does not list it yet (effect unclear -> no automatic second PUT).
+    {
+        let runs = Runs { folders: vec!["/work/site"], drop_put_answer: Some(false), ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("lost-put-unclear", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+        assert_eq!(left, vec![turn.clone()]);
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+        // Look first finds nothing: effect of the lost PUT stays unclear -> stops retrying, never PUTs twice.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes));
+        assert_eq!(left, [], "stays unclear without automatic second PUT");
+        assert_eq!(engine.done(), Vec::<String>::new(), "zero automatic second PUT when effect is unknown");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        // Preparing a folder before a prompt does not blindly re-PUT an unclear registration either.
+        launcher.prepare(&site, std::slice::from_ref(&notes));
+        assert_eq!(engine.done(), Vec::<String>::new());
+    }
+}
+
+/// Review #1 (I-46 / AC-14): when a live connector (`FAKE-1`) has its key replaced (`FAKE-2`), the old live
+/// listing never confirms the new registration; the old one is taken off first, looked up as gone, then
+/// registered once so the old key is never left running and the page never says ready while unclear.
+#[test]
+fn a_changed_local_key_whose_put_answer_is_lost_never_confirms_the_old_key_as_ready() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let notes_1 = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let notes_2 = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-2"));
+    let turn_1 = turn_of(&notes_1, true);
+    let turn_2 = turn_of(&notes_2, true);
+    let key_in = |engine: &Arc<Engine>, expected: &str| {
+        engine
+            .said
+            .lock()
+            .unwrap()
+            .runs
+            .as_ref()
+            .unwrap()
+            .config("/work/site", "notes")
+            .is_some_and(|cfg| cfg.pointer("/environment/KEY").and_then(Value::as_str) == Some(expected))
+    };
+
+    // Sub-case A: FAKE-1 runs, FAKE-2 is saved, PUT is lost BEFORE it arrived.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("key-replace-lost-before", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_1)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert!(key_in(&engine, "FAKE-1"));
+        engine.done();
+
+        // Replace with FAKE-2; next PUT drops before reaching the engine.
+        engine.said.lock().unwrap().runs.as_mut().unwrap().drop_put_answer = Some(false);
+        let left = launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2));
+        assert_eq!(left, vec![turn_2.clone()]);
+        assert_eq!(
+            engine.done(),
+            ["disconnect notes in /work/site", "DELETE notes in /work/site", "PUT notes in /work/site"],
+            "old FAKE-1 must be taken off before PUTting FAKE-2"
+        );
+        assert!(!key_in(&engine, "FAKE-1"), "old key must no longer be running after user replaced it");
+        assert_eq!(
+            launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w),
+            Some(vec![Works::Unseen]),
+            "page must not say ready while new key is unconfirmed"
+        );
+
+        // Next look sees nothing -> settles as unclear with zero automatic second PUT and zero old key.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes_2));
+        assert_eq!(left, []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "no automatic second PUT");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert!(!key_in(&engine, "FAKE-1"));
+        launcher.prepare(&site, std::slice::from_ref(&notes_2));
+        assert_eq!(engine.done(), Vec::<String>::new());
+    }
+
+    // Sub-case B: FAKE-1 runs, FAKE-2 is saved, PUT is lost AFTER it arrived.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("key-replace-lost-after", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
+        assert!(key_in(&engine, "FAKE-1"));
+        engine.done();
+
+        // Replace with FAKE-2; next PUT is applied by engine and then its HTTP answer drops.
+        engine.said.lock().unwrap().runs.as_mut().unwrap().drop_put_answer = Some(true);
+        let left = launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2));
+        assert_eq!(left, vec![turn_2.clone()]);
+        assert_eq!(
+            engine.done(),
+            ["disconnect notes in /work/site", "DELETE notes in /work/site", "PUT notes in /work/site"],
+            "old FAKE-1 taken off first so live listing after PUT proves FAKE-2"
+        );
+        assert!(key_in(&engine, "FAKE-2") && !key_in(&engine, "FAKE-1"));
+
+        // Next look sees FAKE-2 live: confirms without a second PUT.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes_2));
+        assert_eq!(left, []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "never PUT FAKE-2 a second time");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+    }
+}
+
+/// Review #2 (AC-18): after an automatic turn ended as unclear, the user's explicit press on the connection
+/// test is a new request: it looks first, sees the slot is free, and registers once for that press.
+#[test]
+fn after_an_unclear_registration_a_user_connection_test_registers_once_and_connects() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs { folders: vec!["/work/site"], drop_put_answer: Some(false), ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("unclear-then-user-test", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let turn = turn_of(&notes, true);
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+    // Automatic turn loses PUT before arriving, then looks and settles as Unclear.
+    let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+    assert_eq!(launcher.follow(&left, std::slice::from_ref(&notes)), []);
+    assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+
+    // Explicit user press on the connection test looks first, sees nothing, registers once and connects.
+    let used = ConnectorLaunch { directory: Some(site), ..notes.clone() };
+    let (_, context) = launch_of(&desk);
+    let instance = launcher.launch(&used, &context).expect("explicit user test must register once when absent");
+    assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
+    assert_eq!(
+        engine.done(),
+        ["PUT notes in /work/site", "connect notes in /work/site"],
+        "registered once and connected for the user's press"
+    );
+    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+}
+
+/// Review #6: a failure the engine itself lists is shown as that failure even while the registration is
+/// unconfirmed/unclear, and triggers no automatic retry.
+#[test]
+fn an_engine_failure_listed_while_registration_is_unclear_is_shown_without_retrying() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs {
+        folders: vec!["/work/site"],
+        put_starts_as: Some("disabled"),
+        drop_connect_answer_as: Some(("failed", "missing runtime binary")),
+        ..Runs::default()
+    };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("unclear-listed-failed", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let turn = turn_of(&notes, true);
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+    // PUT succeeds (disabled), then connect's HTTP answer is lost while the engine records a failure.
+    let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+    assert_eq!(left, vec![turn.clone()]);
+    assert_eq!(engine.done(), ["PUT notes in /work/site", "connect notes in /work/site"]);
+
+    // Page listing shows the engine's reported failure (not Unseen) even before/after follow settles unclear.
+    assert!(
+        matches!(
+            launcher.listed(std::slice::from_ref(&notes)).as_ref().map(|(_, w)| w.as_slice()),
+            Some([Works::Failed(_)])
+        ),
+        "listed failure must be shown while unconfirmed"
+    );
+    assert_eq!(launcher.follow(&left, std::slice::from_ref(&notes)), []);
+    assert_eq!(engine.done(), Vec::<String>::new(), "no automatic retry on listed failure");
+    assert!(
+        matches!(
+            launcher.listed(std::slice::from_ref(&notes)).as_ref().map(|(_, w)| w.as_slice()),
+            Some([Works::Failed(_)])
+        ),
+        "listed failure must still be shown while unclear"
+    );
+    launcher.prepare(&site, std::slice::from_ref(&notes));
+    assert_eq!(engine.done(), Vec::<String>::new(), "prepare does not retry unclear failure");
+}
+
+/// Review #1a (I-46 / AC-14): when the old local connector stays listed after the first DELETE, it becomes
+/// unclear without PUTting beside it and without looping; on the next turn that needs it AND on an explicit
+/// user press it takes off again, verifies absent, and registers once — never two local processes at once.
+#[test]
+fn a_local_connector_that_stayed_after_first_delete_recovers_on_next_turn_and_user_press_with_one_process() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let notes_1 = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let notes_2 = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-2"));
+    let turn_1 = turn_of(&notes_1, true);
+    let turn_2 = turn_of(&notes_2, true);
+    let key_in = |engine: &Arc<Engine>, expected: &str| {
+        engine
+            .said
+            .lock()
+            .unwrap()
+            .runs
+            .as_ref()
+            .unwrap()
+            .config("/work/site", "notes")
+            .is_some_and(|cfg| cfg.pointer("/environment/KEY").and_then(Value::as_str) == Some(expected))
+    };
+    let max_procs = |engine: &Arc<Engine>| engine.said.lock().unwrap().runs.as_ref().unwrap().max_concurrent_local;
+
+    // Sub-case A: automatic turn (prepare before next prompt) recovers when 2nd DELETE clears the old one.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("sticky-delete-auto", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
+        assert!(key_in(&engine, "FAKE-1") && max_procs(&engine) == 1);
+        engine.done();
+
+        // First DELETE leaves old FAKE-1 still listed -> unclear, no PUT, no loop, never ready.
+        engine.said.lock().unwrap().runs.as_mut().unwrap().keep_on_delete = 1;
+        let left = launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2));
+        assert_eq!(left, [], "stops as unclear without looping by itself");
+        assert_eq!(engine.done(), ["disconnect notes in /work/site", "DELETE notes in /work/site"]);
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
+
+        // Next turn that needs it (prepare) takes off again (now cleared), looks absent, registers FAKE-2 once.
+        launcher.prepare(&site, std::slice::from_ref(&notes_2));
+        assert_eq!(engine.done(), ["DELETE notes in /work/site", "PUT notes in /work/site"]);
+        assert!(key_in(&engine, "FAKE-2") && !key_in(&engine, "FAKE-1"));
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
+    }
+
+    // Sub-case B: explicit user press recovers when 2nd DELETE clears old one; stays out-of-reach if still stuck.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("sticky-delete-press", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
+        engine.done();
+
+        // First DELETE and second DELETE both leave it listed; third DELETE finally removes it.
+        engine.said.lock().unwrap().runs.as_mut().unwrap().keep_on_delete = 2;
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2)), []);
+        engine.done();
+
+        // First user press: tries DELETE #2, old one is STILL listed -> reports out-of-reach (never connects old!).
+        let used_2 = ConnectorLaunch { directory: Some(site.clone()), ..notes_2.clone() };
+        let (_, context) = launch_of(&desk);
+        let err = launcher.launch(&used_2, &context).err().expect("still-present old connector must stay unclear");
+        assert_eq!(err.code.as_str(), "connector-out-of-reach");
+        assert_eq!(engine.done(), ["DELETE notes in /work/site"]);
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+
+        // Second user press: tries DELETE #3, old one is now gone -> PUTs FAKE-2 once and connects cleanly.
+        let instance = launcher.launch(&used_2, &context).expect("recovers once old connector is gone");
+        assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
+        assert_eq!(
+            engine.done(),
+            ["DELETE notes in /work/site", "PUT notes in /work/site", "connect notes in /work/site"]
+        );
+        assert!(key_in(&engine, "FAKE-2"));
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
+    }
+}
+
+/// Review #1b (I-46 / AC-14): a remote connector whose changed address PUT lost its answer (before or after
+/// arriving) stops without looping, never says ready while unclear, and is made clear by one replacement PUT
+/// on the next turn that needs it or on a user press, starting zero local processes.
+#[test]
+fn a_remote_connector_whose_changed_address_put_was_lost_recovers_once_per_turn_or_press_without_looping() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let remote = |desk: &Desk, url: &str| {
+        let (mut launch, ctx) = launch_of(desk);
+        launch.connector.endpoint = codepuppy_extensions::definition::ConnectorEndpoint::Http {
+            url: Some(url.to_owned()),
+            event_stream: false,
+        };
+        launch.package.entries[0].entry["url"] = json!([url]);
+        launch.package.manifest_digest = Sha256Digest::hash_bytes(url.as_bytes());
+        (launch, ctx)
+    };
+    let url_in = |engine: &Arc<Engine>, expected: &str| {
+        engine
+            .said
+            .lock()
+            .unwrap()
+            .runs
+            .as_ref()
+            .unwrap()
+            .config("/work/site", "notes")
+            .is_some_and(|cfg| cfg.get("url").and_then(Value::as_str) == Some(expected))
+    };
+
+    // Sub-case A: remote PUT lost BEFORE arriving -> stops without looping, next turn (prepare) makes it clear once.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("remote-change-lost-before", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let (r1, _) = remote(&desk, "https://notes-v1.example/mcp");
+        let (r2, _) = remote(&desk, "https://notes-v2.example/mcp");
+        assert_eq!(launcher.follow(&[turn_of(&r1, true)], std::slice::from_ref(&r1)), []);
+        assert!(url_in(&engine, "https://notes-v1.example/mcp"));
+        engine.done();
+
+        engine.said.lock().unwrap().runs.as_mut().unwrap().drop_put_answer = Some(false);
+        let left = launcher.follow(&[turn_of(&r2, true)], std::slice::from_ref(&r2));
+        assert_eq!(left, [], "unclear remote replacement must not loop automatically");
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+
+        // Next turn that needs it sends replacement PUT once -> confirmed with v2, 0 local processes.
+        launcher.prepare(&site, std::slice::from_ref(&r2));
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+        assert!(url_in(&engine, "https://notes-v2.example/mcp"));
+        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(engine.said.lock().unwrap().runs.as_ref().unwrap().max_concurrent_local, 0);
+    }
+
+    // Sub-case B: remote PUT lost AFTER arriving -> stops without looping, user press confirms with one PUT.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("remote-change-lost-after", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let (r1, _) = remote(&desk, "https://notes-v1.example/mcp");
+        let (r2, ctx) = remote(&desk, "https://notes-v2.example/mcp");
+        assert_eq!(launcher.follow(&[turn_of(&r1, true)], std::slice::from_ref(&r1)), []);
+        engine.done();
+
+        engine.said.lock().unwrap().runs.as_mut().unwrap().drop_put_answer = Some(true);
+        let left = launcher.follow(&[turn_of(&r2, true)], std::slice::from_ref(&r2));
+        assert_eq!(left, [], "unclear remote replacement must not loop automatically");
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+
+        // User press sends the same replacement PUT once (idempotent on engine) and tests the connection.
+        let used_2 = ConnectorLaunch { directory: Some(site), ..r2.clone() };
+        let instance = launcher.launch(&used_2, &ctx).expect("user press must clear and test remote connector");
+        assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
+        assert_eq!(engine.done(), ["PUT notes in /work/site", "connect notes in /work/site"]);
+        assert!(url_in(&engine, "https://notes-v2.example/mcp"));
+        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(engine.said.lock().unwrap().runs.as_ref().unwrap().max_concurrent_local, 0);
+    }
 }

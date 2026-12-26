@@ -39,7 +39,7 @@ impl ExtensionsHost {
         let Some(folder) = self.services.preinstalled.clone() else { return };
         let Ok(RawReadOutcome::Bytes(seed)) = read_raw(&folder.join(MANIFEST)) else { return };
         let Ok(Seed { schema, packages }) = serde_json::from_slice(&seed) else { return };
-        if schema != SCHEMA || matches!(self.ledger, Ledger::Unavailable(_)) {
+        if schema != SCHEMA || self.store.is_unreadable() {
             return;
         }
         self.not_preinstalled.clear();
@@ -90,6 +90,7 @@ impl ExtensionsHost {
             scope: LedgerScope::Global,
             consent: InstallConsent::Package,
             removals: self.removals.get(&key).copied().unwrap_or_default(),
+            account: None,
             answer: InstallAnswer::default(),
         };
         self.install_files(PackageFiles { definition: Arc::new(definition), files, code: None, set: None, order }, at)

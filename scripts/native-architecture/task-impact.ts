@@ -6,12 +6,13 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, posix } from "node:path"
 import type capabilityWiringBaseline from "./baseline/capability-wiring.json"
 import type rustWorkspacesBaseline from "./baseline/rust-workspaces.json"
-import type { ModuleStandards, PortTarget } from "./foundation"
+import { type ModuleStandards, portConsumers, portDefiner, type PortTarget } from "./foundation"
 import { rustIdent } from "./g5"
 import { fieldOf, isNative, isReplaced, RECORDS } from "./records"
 import { lexRust, type Policy, stripCfgTestTokens } from "./rules"
 import { lineOf } from "./rust-items"
 import {
+  type ConvergenceRole,
   PLAN_SOURCE_REL,
   type PlanTaskRow,
   type PlanTablesSnapshot,
@@ -57,13 +58,25 @@ export type TaskWorkspace = {
 export type ActiveWriterEntry = {
   task: string
   writer?: string
-  paths: string[]
+  branch?: string
+  revision?: string
+  paths?: string[]
+  where?: string
+}
+
+export type ActiveHandoffRecord = {
+  path: string
+  from: string
+  to: string
+  revision: string
   where?: string
 }
 
 export type ActiveDispatchRecord = {
   source?: string
+  revision?: string
   active: ActiveWriterEntry[]
+  handoffs?: ActiveHandoffRecord[]
 }
 
 export type TaskQueryOptions = {
@@ -73,10 +86,25 @@ export type TaskQueryOptions = {
   activeDispatch?: ActiveDispatchRecord
 }
 
+export type ActiveConflictRecord = {
+  task: string
+  writer?: string
+  branch?: string
+  revision?: string
+  against_writer?: string
+  against_branch?: string
+  against_revision?: string
+  paths: string[]
+  path_source?: "dispatch-record" | "derived-fallback"
+  where: string
+}
+
 export type ActiveWritersCheck = {
-  status: "not-checked" | "conflict" | "disjoint"
+  status: "not-checked" | "static-only" | "conflict" | "disjoint"
   checked: string[]
-  conflicts: Array<{ task: string; writer?: string; paths: string[]; where: string }>
+  conflicts: ActiveConflictRecord[]
+  handoffs_applied?: Array<{ path: string; from: string; to: string; revision: string; where: string }>
+  derived_fallbacks?: string[]
   missing?: string
   where: string
 }
@@ -136,7 +164,7 @@ export type TaskImpact = {
     title: string
     ac: string[]
     ep: string[]
-    convergence: string[]
+    convergence: Array<{ id: string; role: ConvergenceRole; where: string }>
     where: string
   }
   phase: {
@@ -153,7 +181,7 @@ export type TaskImpact = {
   }
   owner: {
     primary: string[]
-    convergence_owners: Array<{ id: string; owners: string[]; where: string }>
+    convergence_owners: Array<{ id: string; role: ConvergenceRole; owners: string[]; where: string }>
     crates: string[]
     where: string
   }
@@ -162,7 +190,7 @@ export type TaskImpact = {
     where: string
   }
   shared_files: {
-    handoffs: Array<{ path: string; writer: string; consumer: string; note: string; where: string }>
+    handoffs: Array<{ path: string; writer_now: string; writer_next: string; writer: string; consumer: string; role: "giver" | "taker" | "consumer"; revision?: string; note: string; where: string }>
     cross_bindings: Array<{ path: string; imports: string[]; where: string }>
     host_shared: string[]
     static_overlaps: Array<{ task: string; paths: string[]; where: string }>
@@ -435,12 +463,13 @@ function scanBindingImports(workspace: TaskWorkspace, targetCrates: string[]): A
 
 function checkPortConsumersFast(workspace: TaskWorkspace, domainCrates: string[]): PortConsumerCheck[] {
   const domainSet = new Set(domainCrates)
-  const targets = (workspace.inputs.moduleStandards.portTargets as PortTarget[]).filter(t => domainSet.has(t.consumer))
+  const targets = (workspace.inputs.moduleStandards.portTargets as PortTarget[]).filter(t => domainSet.has(portDefiner(t)))
   const checks: PortConsumerCheck[] = []
   for (const target of targets) {
     const [traitName, methodName] = target.symbol.split("::")
-    const defPkg = workspace.packages.get(target.consumer)
-    const provPkg = workspace.packages.get(target.provider)
+    const defName = portDefiner(target)
+    const defPkg = workspace.packages.get(defName)
+    const provPkg = workspace.packages.get(target.implementedBy ?? target.provider)
     let defined = false
     let definedAt: string | undefined
     const consumerAt: string[] = []
@@ -485,14 +514,11 @@ function checkPortConsumersFast(workspace: TaskWorkspace, domainCrates: string[]
       }
       scanConsumerFiles(defPkg.sourceFiles)
     }
-    // Check host application & adapter consumers (excluding composition wiring files) when domain crate only defines the port.
     if (!consumerAt.length) {
       const desktop = workspace.packages.get("codepuppy-desktop")
-      if (desktop) {
-        scanConsumerFiles(desktop.sourceFiles.filter(f => f.startsWith("apps/desktop/src/application/")))
-      }
-      for (const extraName of ["codepuppy-storage", "codepuppy-platform"]) {
-        if (extraName === target.provider) continue
+      if (desktop) scanConsumerFiles(desktop.sourceFiles.filter(f => f.startsWith("apps/desktop/src/application/")))
+      for (const extraName of [...new Set([...portConsumers(target), "codepuppy-storage", "codepuppy-platform"])]) {
+        if (extraName === defName) continue
         const extraPkg = workspace.packages.get(extraName)
         if (extraPkg) scanConsumerFiles(extraPkg.sourceFiles)
       }
@@ -526,11 +552,10 @@ function checkPortConsumersFast(workspace: TaskWorkspace, domainCrates: string[]
         }
       }
     }
-    // Verify consumer regex sanity when methodName is absent.
     void callRe
     checks.push({
-      symbol: `${target.consumer}::${target.symbol}`,
-      domain: target.consumer,
+      symbol: `${defName}::${target.symbol}`,
+      domain: defName,
       provider: target.provider,
       defined,
       definedAt,
@@ -662,6 +687,94 @@ function collectTaskTests(workspace: TaskWorkspace, crates: string[], capability
   return [...commands].sort()
 }
 
+function normDispatchPath(raw: string, where: string): string {
+  const cleaned = posix.normalize(raw.trim().replace(/\\/g, "/")).replace(/^\.\//, "").replace(/\/+$/, "")
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned.startsWith("../") || cleaned.startsWith("/")) {
+    throw new TaskQueryError("malformed-dispatch", `invalid relative path "${raw}"`, where)
+  }
+  return cleaned
+}
+
+function revisionsMatch(workspaceRevision: string, recordRevision: string): boolean {
+  const ws = workspaceRevision.replace(/\+worktree$/, "").trim()
+  const rev = recordRevision.trim()
+  if (!ws || !rev) return false
+  if (ws === rev) return true
+  if (rev.length >= 7 && (ws.startsWith(rev) || rev.startsWith(ws))) return true
+  return false
+}
+
+function validateDispatchRecord(
+  record: ActiveDispatchRecord,
+  validTaskIds: Set<string>,
+  workspaceRevision: string,
+): void {
+  const where = record?.source ?? "active-dispatch"
+  if (!record || typeof record !== "object" || Array.isArray(record) || !Array.isArray(record.active)) {
+    throw new TaskQueryError("malformed-dispatch", "dispatch record with active[] array", where)
+  }
+  if (record.revision !== undefined) {
+    if (typeof record.revision !== "string" || !record.revision.trim()) {
+      throw new TaskQueryError("malformed-dispatch", "non-empty dispatch revision", where)
+    }
+    if (!revisionsMatch(workspaceRevision, record.revision)) {
+      throw new TaskQueryError(
+        "stale-source",
+        `dispatch revision ${record.revision} != workspace ${workspaceRevision}`,
+        where,
+      )
+    }
+  }
+  for (let i = 0; i < record.active.length; i += 1) {
+    const entry = record.active[i] as unknown
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new TaskQueryError("malformed-dispatch", `active[${i}] object`, where)
+    }
+    const rec = entry as Record<string, unknown>
+    if (typeof rec.task !== "string" || !rec.task.trim()) {
+      throw new TaskQueryError("malformed-dispatch", `active[${i}].task string`, where)
+    }
+    const tid = rec.task.trim().toUpperCase()
+    if (!validTaskIds.has(tid)) {
+      throw new TaskQueryError("unknown-task", `active[${i}].task ${rec.task}`, `${where} (vs ${PLAN_SOURCE_REL})`)
+    }
+    for (const opt of ["writer", "branch", "revision", "where"] as const) {
+      if (rec[opt] !== undefined && (typeof rec[opt] !== "string" || !(rec[opt] as string).trim())) {
+        throw new TaskQueryError("malformed-dispatch", `active[${i}].${opt} non-empty string`, where)
+      }
+    }
+    if (rec.paths !== undefined) {
+      if (!Array.isArray(rec.paths) || rec.paths.some(p => typeof p !== "string" || !p.trim())) {
+        throw new TaskQueryError("malformed-dispatch", `active[${i}].paths string[]`, where)
+      }
+    }
+    if (typeof rec.revision === "string" && !revisionsMatch(workspaceRevision, rec.revision)) {
+      throw new TaskQueryError(
+        "stale-source",
+        `active[${i}] (${tid}${rec.writer ? `/${rec.writer}` : ""}) revision ${rec.revision} != workspace ${workspaceRevision}`,
+        typeof rec.where === "string" ? rec.where : where,
+      )
+    }
+  }
+  if (record.handoffs !== undefined) {
+    if (!Array.isArray(record.handoffs)) {
+      throw new TaskQueryError("malformed-dispatch", "handoffs[] array", where)
+    }
+    for (let i = 0; i < record.handoffs.length; i += 1) {
+      const h = record.handoffs[i] as unknown
+      if (!h || typeof h !== "object" || Array.isArray(h)) {
+        throw new TaskQueryError("malformed-dispatch", `handoffs[${i}] object`, where)
+      }
+      const hr = h as Record<string, unknown>
+      for (const req of ["path", "from", "to", "revision"] as const) {
+        if (typeof hr[req] !== "string" || !(hr[req] as string).trim()) {
+          throw new TaskQueryError("malformed-dispatch", `handoffs[${i}].${req} non-empty string`, where)
+        }
+      }
+    }
+  }
+}
+
 /** Main entry for `--task <T..>` dispatch query (I-42, I-43). */
 export function analyzeTask(workspace: TaskWorkspace, query: string, options: TaskQueryOptions = {}): TaskImpact {
   const plan = options.planTables ?? workspace.inputs.planTables
@@ -691,28 +804,54 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
   const batchIds = new Set(batches.map(b => b.id))
   const batchPrereqs = [...new Set(batches.flatMap(b => b.prerequisites))].sort()
 
-  // EP & convergence rows matching this task.
+  // EP & convergence rows matching this task across the 4 distinct roles (implementation, prerequisite, joint, reuse).
   const epRows = plan.tables.epMapping.filter(e => e.tasks.includes(taskRow.id))
   const epIds = [...new Set(epRows.flatMap(e => e.eps))].sort()
   const epOrder = epRows.filter(e => e.order && e.order !== "无").map(e => `${e.order} (plan.md:${e.line})`)
-  const convRows = plan.tables.convergence.filter(c => c.tasks.includes(taskRow.id))
+  const convMatches: Array<{ row: (typeof plan.tables.convergence)[number]; role: ConvergenceRole }> = []
+  for (const row of plan.tables.convergence) {
+    const roleLists: Array<[ConvergenceRole, string[]]> = [
+      ["implementation", row.implementation ?? row.tasks],
+      ["prerequisite", row.prerequisite ?? []],
+      ["joint", row.joint ?? []],
+      ["reuse", row.reuse ?? []],
+    ]
+    for (const [role, list] of roleLists) {
+      if (list.includes(taskRow.id)) convMatches.push({ row, role })
+    }
+  }
 
-  // Cross-bindings & handoffs (I-42 + module-index).
+  // Cross-bindings & handoffs (I-42 + module-index + dispatch handoffs).
   const ownPathSet = new Set(paths.map(p => p.path))
+  const ownPathList = paths.map(p => p.path)
   const crossBindings = scanBindingImports(workspace, crates).filter(b => !ownPathSet.has(b.path))
   const handoffs: TaskImpact["shared_files"]["handoffs"] = []
-  for (const row of convRows) {
+  const seenHandoffs = new Set<string>()
+  for (const { row, role: convRole } of convMatches) {
+    if (convRole === "prerequisite") continue
     for (const bt of row.backticks) {
       if (!bt.endsWith(".rs") || bt.startsWith("tests/")) continue
       const fullPath = bt.startsWith("bindings/") || bt.startsWith("application/") || bt.startsWith("composition/")
         ? `${wsPrefix}/apps/desktop/src/${bt}`
         : bt
       const writerMatch = new RegExp(`([A-H])\\s*独写\\s*\`${bt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\``).exec(row.handoff)
-      const writer = writerMatch ? writerMatch[1]! : row.owners[0] ?? "see-plan"
+      const writerNow = writerMatch ? writerMatch[1]! : row.owners[0] ?? "see-plan"
+      const otherOwners = row.owners.filter(o => o !== writerNow && o !== "A")
+      const writerNext = otherOwners.length ? otherOwners.join("、") : row.owners.filter(o => o !== writerNow).join("、") || taskRow.owners.join("、")
+      const writesFile = ownPathList.some(p => pathsOverlap(p, fullPath))
+      const isGiver = writesFile || taskRow.owners.includes(writerNow)
+      const isConsumer = taskRow.owners.some(o => otherOwners.includes(o))
+      if (!isGiver && !isConsumer) continue
+      const key = `${fullPath}|${writerNow}|${writerNext}|plan.md:${row.line}`
+      if (seenHandoffs.has(key)) continue
+      seenHandoffs.add(key)
       handoffs.push({
         path: fullPath,
-        writer,
-        consumer: taskRow.owners.join("、"),
+        writer_now: writerNow,
+        writer_next: writerNext,
+        writer: writerNow,
+        consumer: writerNext,
+        role: isGiver ? "giver" : "consumer",
         note: row.handoff,
         where: `plan.md:${row.line}`,
       })
@@ -723,51 +862,155 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
   // Static overlap against all other tasks in plan.md.
   const staticOverlaps: Array<{ task: string; paths: string[]; where: string }> = []
   const taskWriteCache = new Map<string, string[]>()
-  taskWriteCache.set(taskRow.id, paths.map(p => p.path))
+  taskWriteCache.set(taskRow.id, ownPathList)
   for (const other of plan.tables.tasks) {
     if (other.id === taskRow.id) continue
     const otherPaths = deriveTaskWriteScope(workspace, plan, other).paths.map(p => p.path)
     taskWriteCache.set(other.id, otherPaths)
-    const overlapping = paths
-      .map(p => p.path)
-      .filter(mine => otherPaths.some(theirs => pathsOverlap(mine, theirs)))
+    const overlapping = ownPathList.filter(mine => otherPaths.some(theirs => pathsOverlap(mine, theirs)))
     if (overlapping.length) {
       staticOverlaps.push({ task: other.id, paths: [...new Set(overlapping)].sort(), where: `plan.md:${other.line}` })
     }
   }
 
-  // Active writers / dispatch conflict check — NEVER report "no conflict" when not checked!
+  // Active writers / dispatch conflict check — NEVER report "disjoint" without a real dispatch record!
   let activeWriters: ActiveWritersCheck
   if (options.activeDispatch) {
-    const conflicts: ActiveWritersCheck["conflicts"] = []
-    const checked: string[] = []
-    for (const entry of options.activeDispatch.active) {
-      if (entry.task.toUpperCase() === taskRow.id) continue
-      checked.push(entry.task)
-      const entryPaths = entry.paths.length ? entry.paths : (taskWriteCache.get(entry.task.toUpperCase()) ?? [])
-      const hits = new Set<string>()
-      for (const mine of paths.map(p => p.path)) {
-        for (const theirs of entryPaths) {
-          if (pathsOverlap(mine, theirs)) hits.add(mine.length >= theirs.length ? mine : theirs)
+    const dispatch = options.activeDispatch
+    const validTaskIds = new Set(plan.tables.tasks.map(t => t.id))
+    validateDispatchRecord(dispatch, validTaskIds, workspace.revision)
+    const dispatchWhere = dispatch.source ?? "active-dispatch"
+    const derivedFallbacks: string[] = []
+    type NormRec = {
+      index: number
+      task: string
+      writer?: string
+      branch?: string
+      revision?: string
+      paths: string[]
+      pathSource: "dispatch-record" | "derived-fallback"
+      where: string
+    }
+    const seenRecs = new Set<string>()
+    const records: NormRec[] = []
+    for (const [idx, entry] of dispatch.active.entries()) {
+      const tid = entry.task.trim().toUpperCase()
+      const hasPaths = Array.isArray(entry.paths) && entry.paths.length > 0
+      const recPaths = hasPaths
+        ? [...new Set(entry.paths!.map(p => normDispatchPath(p, entry.where ?? dispatchWhere)))].sort()
+        : (taskWriteCache.get(tid) ?? []).map(p => normDispatchPath(p, dispatchWhere))
+      const rev = entry.revision ?? dispatch.revision
+      const sig = `${tid}|${entry.writer?.trim() ?? ""}|${entry.branch?.trim() ?? ""}|${rev?.trim() ?? ""}|${recPaths.join(",")}`
+      if (seenRecs.has(sig)) continue
+      seenRecs.add(sig)
+      if (!hasPaths) derivedFallbacks.push(`${tid}${entry.writer ? `(${entry.writer})` : ""}: paths absent in dispatch record; filled from plan-derived scope`)
+      records.push({ index: idx, task: tid, writer: entry.writer?.trim(), branch: entry.branch?.trim(), revision: rev?.trim(), paths: recPaths, pathSource: hasPaths ? "dispatch-record" : "derived-fallback", where: entry.where ?? dispatchWhere })
+    }
+    const normHandoffs = (dispatch.handoffs ?? []).map(h => ({
+      ...h,
+      path: normDispatchPath(h.path, h.where ?? dispatchWhere),
+      from: h.from.trim(),
+      to: h.to.trim(),
+      revision: h.revision.trim(),
+    }))
+    const mineRecords = records.filter(r => r.task === taskRow.id)
+    const resolveParty = (party: string): NormRec | undefined => {
+      const byWriter = records.filter(r => r.writer === party)
+      if (byWriter.length === 1) return byWriter[0]
+      if (byWriter.length > 1) return undefined
+      const byTask = records.filter(r => r.task === party.toUpperCase())
+      return byTask.length === 1 ? byTask[0] : undefined
+    }
+    const handoffCovers = (h: ActiveHandoffRecord, ov: string, a: NormRec, b: NormRec) => {
+      if (ov !== h.path && !ov.startsWith(h.path + "/")) return false
+      if (!revisionsMatch(workspace.revision, h.revision)) return false
+      if (a.revision && !revisionsMatch(a.revision, h.revision)) return false
+      if (b.revision && !revisionsMatch(b.revision, h.revision)) return false
+      const fromRec = resolveParty(h.from)
+      const toRec = resolveParty(h.to)
+      return !!fromRec && !!toRec && ((fromRec === a && toRec === b) || (fromRec === b && toRec === a))
+    }
+
+    for (const h of normHandoffs) {
+      const fromRec = resolveParty(h.from)
+      const toRec = resolveParty(h.to)
+      const isGiver = !!fromRec && mineRecords.includes(fromRec)
+      const isTaker = !!toRec && mineRecords.includes(toRec)
+      const touchesPath = mineRecords.some(m => m.paths.some(p => pathsOverlap(p, h.path)))
+      if (!isGiver && !isTaker && !touchesPath) continue
+      const key = `${h.path}|${h.from}|${h.to}|${h.revision}`
+      if (seenHandoffs.has(key)) continue
+      seenHandoffs.add(key)
+      handoffs.push({ path: h.path, writer_now: h.from, writer_next: h.to, writer: h.from, consumer: h.to, role: isGiver ? "giver" : isTaker ? "taker" : "consumer", revision: h.revision, note: `dispatch handoff ${h.from} -> ${h.to} @ ${h.revision}`, where: h.where ?? dispatchWhere })
+    }
+
+    if (mineRecords.length === 0) {
+      activeWriters = {
+        status: "not-checked",
+        checked: [],
+        conflicts: [],
+        missing: `task ${taskRow.id} has no record in ${dispatchWhere}; active writers not checked`,
+        where: dispatchWhere,
+      }
+    } else {
+      const conflicts: ActiveConflictRecord[] = []
+      const handoffsApplied: NonNullable<ActiveWritersCheck["handoffs_applied"]> = []
+      const appliedKeys = new Set<string>()
+      const checkedSet = new Set<string>()
+      const seenPairs = new Set<string>()
+      for (const mine of mineRecords) {
+        for (const peer of records) {
+          if (peer.index === mine.index) continue
+          const pairKey = peer.task === taskRow.id
+            ? `${Math.min(mine.index, peer.index)}:${Math.max(mine.index, peer.index)}`
+            : `${mine.index}:${peer.index}`
+          if (seenPairs.has(pairKey)) continue
+          seenPairs.add(pairKey)
+          checkedSet.add(peer.writer ? `${peer.task}(${peer.writer})` : peer.task)
+          const unhandedHits = new Set<string>()
+          for (const mp of mine.paths) {
+            for (const pp of peer.paths) {
+              if (!pathsOverlap(mp, pp)) continue
+              const hit = mp.length >= pp.length ? mp : pp
+              const matchedHandoff = normHandoffs.find(h => handoffCovers(h, hit, mine, peer))
+              if (matchedHandoff) {
+                const hk = `${matchedHandoff.path}|${matchedHandoff.from}|${matchedHandoff.to}|${matchedHandoff.revision}`
+                if (!appliedKeys.has(hk)) {
+                  appliedKeys.add(hk)
+                  handoffsApplied.push({ path: matchedHandoff.path, from: matchedHandoff.from, to: matchedHandoff.to, revision: matchedHandoff.revision, where: matchedHandoff.where ?? dispatchWhere })
+                }
+              } else {
+                unhandedHits.add(hit)
+              }
+            }
+          }
+          if (unhandedHits.size) {
+            conflicts.push({
+              task: peer.task,
+              ...(peer.writer ? { writer: peer.writer } : {}),
+              ...(peer.branch ? { branch: peer.branch } : {}),
+              ...(peer.revision ? { revision: peer.revision } : {}),
+              ...(mine.writer ? { against_writer: mine.writer } : {}),
+              ...(mine.branch ? { against_branch: mine.branch } : {}),
+              ...(mine.revision ? { against_revision: mine.revision } : {}),
+              paths: [...unhandedHits].sort(),
+              path_source: mine.pathSource === "derived-fallback" || peer.pathSource === "derived-fallback" ? "derived-fallback" : "dispatch-record",
+              where: peer.where,
+            })
+          }
         }
       }
-      if (hits.size) {
-        conflicts.push({
-          task: entry.task,
-          writer: entry.writer,
-          paths: [...hits].sort(),
-          where: entry.where ?? options.activeDispatch.source ?? "active-dispatch",
-        })
+      activeWriters = {
+        status: conflicts.length ? "conflict" : "disjoint",
+        checked: [...checkedSet].sort(),
+        conflicts,
+        ...(handoffsApplied.length ? { handoffs_applied: handoffsApplied } : {}),
+        ...(derivedFallbacks.length ? { derived_fallbacks: derivedFallbacks } : {}),
+        where: dispatchWhere,
       }
     }
-    activeWriters = {
-      status: conflicts.length ? "conflict" : "disjoint",
-      checked: checked.sort(),
-      conflicts,
-      where: options.activeDispatch.source ?? "active-dispatch",
-    }
   } else if (options.activeTasks && options.activeTasks.length > 0) {
-    const conflicts: ActiveWritersCheck["conflicts"] = []
+    const conflicts: ActiveConflictRecord[] = []
     const checked: string[] = []
     for (const rawId of options.activeTasks) {
       const peerId = rawId.trim().toUpperCase()
@@ -783,7 +1026,7 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
       checked.push(peerId)
       const peerPaths = taskWriteCache.get(peerId) ?? deriveTaskWriteScope(workspace, plan, peerRow).paths.map(p => p.path)
       const hits = new Set<string>()
-      for (const mine of paths.map(p => p.path)) {
+      for (const mine of ownPathList) {
         for (const theirs of peerPaths) {
           if (pathsOverlap(mine, theirs)) hits.add(mine.length >= theirs.length ? mine : theirs)
         }
@@ -793,22 +1036,25 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
           task: peerId,
           writer: peerRow.owners.join("、"),
           paths: [...hits].sort(),
+          path_source: "derived-fallback",
           where: `plan.md:${peerRow.line}`,
         })
       }
     }
+    // Without a live dispatch record, active writers were NOT checked: report `static-only`, never `disjoint`.
     activeWriters = {
-      status: conflicts.length ? "conflict" : "disjoint",
+      status: "static-only",
       checked: checked.sort(),
       conflicts,
-      where: `plan.md:${plan.notes.disciplineLine} (checked against --active-tasks)`,
+      missing: "in-flight dispatch record (--dispatch <json>); --active-tasks only compares plan-derived static scopes",
+      where: `plan.md:${plan.notes.disciplineLine} (static-only via --active-tasks)`,
     }
   } else {
     activeWriters = {
       status: "not-checked",
       checked: [],
       conflicts: [],
-      missing: "in-flight dispatch/writers record (pass --dispatch <json> or --active-tasks <T..>)",
+      missing: "in-flight dispatch/writers record (pass --dispatch <json>)",
       where: `plan.md:${plan.notes.disciplineLine}, design.md §4.12`,
     }
   }
@@ -872,20 +1118,23 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
 
   // Gaps — missing evidence is ALWAYS a gap, NEVER a pass!
   const gaps: TaskGap[] = []
-  if (activeWriters.status === "not-checked") {
+  if (activeWriters.status === "not-checked" || activeWriters.status === "static-only") {
     gaps.push({
       kind: "active-writers-not-checked",
       missing: activeWriters.missing!,
       where: activeWriters.where,
-      detail: "in-flight write conflicts were not checked because no active dispatch record was provided",
+      detail: activeWriters.status === "static-only"
+        ? "active writers were NOT checked (--active-tasks only compares static plan scopes; pass --dispatch <json>)"
+        : "in-flight write conflicts were not checked because no active dispatch record was provided",
     })
-  } else if (activeWriters.status === "conflict") {
+  }
+  if (activeWriters.conflicts.length > 0) {
     for (const c of activeWriters.conflicts) {
       gaps.push({
         kind: "write-conflict",
         missing: `exclusive writer for ${c.paths.join(", ")}`,
         where: c.where,
-        detail: `${taskRow.id} overlaps active ${c.task}${c.writer ? ` (${c.writer})` : ""} on ${c.paths.join(", ")}`,
+        detail: `${taskRow.id}${c.against_writer ? ` (${c.against_writer})` : ""} overlaps ${activeWriters.status === "static-only" ? "static " : "active "}${c.task}${c.writer ? ` (${c.writer})` : ""} on ${c.paths.join(", ")}`,
       })
     }
   }
@@ -986,7 +1235,7 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
       title: taskRow.title,
       ac: taskRow.ac,
       ep: epIds,
-      convergence: convRows.map(c => c.id),
+      convergence: convMatches.map(({ row, role }) => ({ id: row.id, role, where: `plan.md:${row.line}` })),
       where: `plan.md:${taskRow.line}`,
     },
     phase: {
@@ -1003,9 +1252,9 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
     },
     owner: {
       primary: taskRow.owners,
-      convergence_owners: convRows.map(c => ({ id: c.id, owners: c.owners, where: `plan.md:${c.line}` })),
+      convergence_owners: convMatches.map(({ row, role }) => ({ id: row.id, role, owners: row.owners, where: `plan.md:${row.line}` })),
       crates,
-      where: `plan.md:${taskRow.line}` + (convRows.length ? `, ${convRows.map(c => `plan.md:${c.line}`).join(", ")}` : ""),
+      where: `plan.md:${taskRow.line}` + (convMatches.length ? `, ${[...new Set(convMatches.map(m => `plan.md:${m.row.line}`))].join(", ")}` : ""),
     },
     write_paths: {
       paths,
@@ -1063,27 +1312,24 @@ export function compactTask(result: TaskImpact, workspace?: string) {
   const fullQuery = ["bun", "scripts/native-architecture/impact.ts", "--task", result.task.id, ...(workspace ? ["--workspace", workspace] : [])]
   const writePaths = result.write_paths.paths.map(p => p.path)
   const touchesOwn = (p: string) => writePaths.some(w => pathsOverlap(w, p))
-  const ownHandoffs = result.shared_files.handoffs.filter(h => touchesOwn(h.path))
   const ownCrossBindings = result.shared_files.cross_bindings.filter(b => touchesOwn(b.path))
   const ownHostShared = result.shared_files.host_shared.filter(touchesOwn)
-  const ownGapKinds = new Set<TaskGap["kind"]>([
-    "active-writers-not-checked", "write-conflict", "consumer-not-found", "provider-not-found",
-    "port-definition-missing", "crate-missing", "contract-test-missing", "evidence-missing",
-  ])
+  const ownGapKinds = new Set<TaskGap["kind"]>(["active-writers-not-checked", "write-conflict", "consumer-not-found", "provider-not-found", "port-definition-missing", "crate-missing", "contract-test-missing", "evidence-missing"])
   const ownGaps = result.gaps.filter(g => ownGapKinds.has(g.kind))
-  return {
+  const { handoffs_applied: applied, ...awRest } = result.shared_files.active_writers
+  const out = {
     revision: { snapshot: result.revision.snapshot.slice(0, 12), plan: `${PLAN_SOURCE_REL}@${result.revision.planSha256.slice(0, 10)}`, workspace: result.revision.workspace, where: result.revision.where },
-    task: { id: result.task.id, title: result.task.title, ac: result.task.ac, ep: result.task.ep, convergence: result.task.convergence, where: result.task.where },
+    task: { id: result.task.id, title: result.task.title, ac: result.task.ac, ep: result.task.ep, convergence: result.task.convergence.map(c => `${c.id}[${c.role}]@${c.where}`), where: result.task.where },
     phase: { batches: result.phase.batches.map(b => `${b.id}@${b.where}`), stages: result.phase.stages.map(s => `${s.phase}@${s.where}`) },
     prerequisites: { start: result.prerequisites.start, joint_test: result.prerequisites.joint_test, batch: result.prerequisites.batch_prerequisites, where: result.prerequisites.where },
-    owner: { primary: result.owner.primary, crates: result.owner.crates, convergence: result.owner.convergence_owners.map(c => `${c.id}:${c.owners.join(",")}`), where: result.owner.where },
+    owner: { primary: result.owner.primary, crates: result.owner.crates, convergence: result.owner.convergence_owners.map(c => `${c.id}[${c.role}]:${c.owners.join(",")}`), where: result.owner.where },
     write_paths: { paths: result.write_paths.paths.map(p => `${p.path}[${p.kind}]`), where: result.write_paths.where },
     shared_files: {
-      handoffs: { in_scope: ownHandoffs.map(h => `${h.path}(writer:${h.writer}->${h.consumer}@${h.where})`), outside_scope: result.shared_files.handoffs.length - ownHandoffs.length },
+      handoffs: result.shared_files.handoffs.map(h => ({ path: h.path, writer_now: h.writer_now, writer_next: h.writer_next, ...(h.revision ? { revision: h.revision } : {}), where: h.where })),
       cross_bindings: { in_scope: ownCrossBindings.map(b => b.path), outside_scope: result.shared_files.cross_bindings.length - ownCrossBindings.length },
       host_shared: { in_scope: ownHostShared, outside_scope: result.shared_files.host_shared.length - ownHostShared.length },
       static_overlaps: result.shared_files.static_overlaps.map(o => `${o.task}:${o.paths.join(",")}`),
-      active_writers: result.shared_files.active_writers,
+      active_writers: { ...awRest, ...(applied?.length ? { handoffs_applied_count: applied.length } : {}) },
       where: result.shared_files.where,
     },
     integrator: result.integrator,
@@ -1095,14 +1341,30 @@ export function compactTask(result: TaskImpact, workspace?: string) {
       always_hold: result.applicable_gates.always_hold,
     },
     evidence: {
-      contracts: result.evidence.contracts.map(c => `${c.name}(${c.ownerCrate},test:${c.testExists ? "ok" : "MISSING"})`),
-      ports: result.evidence.ports.map(p => `${p.symbol}[def:${p.defined},cons:${p.consumerFound ? p.consumerAt.length : 0},prov:${p.providerFound ? p.providerAt.length : 0}]`),
+      contracts: result.evidence.contracts.map(c => `${c.name}(${c.ownerCrate},test:${c.testExists ? "ok" : "MISSING"})`) as string[] | number,
+      ports: result.evidence.ports.map(p => `${p.symbol}[def:${p.defined},cons:${p.consumerFound ? p.consumerAt.length : 0},prov:${p.providerFound ? p.providerAt.length : 0}]`) as string[] | number,
       capabilities: result.evidence.capabilities.map(c => c.id),
-      receipts: result.evidence.verification_records.map(r => `${r.path}(${r.commitMentioned ?? "no-sha"})`),
-      adrs: result.evidence.effective_adrs,
+      receipts: result.evidence.verification_records.map(r => `${r.path}(${r.commitMentioned ?? "no-sha"})`) as string[] | number,
+      adrs: result.evidence.effective_adrs as string[] | number,
       where: result.evidence.where,
     },
-    gaps: { in_scope: ownGaps.map(g => `${g.kind}: ${g.missing} @ ${g.where}`), other: result.gaps.length - ownGaps.length },
+    gaps: { in_scope: ownGaps.map(g => `${g.kind}: ${g.missing} @ ${g.where}`) as string[] | number, other: result.gaps.length - ownGaps.length },
     fullQuery,
   }
+  const realLen = () => {
+    const sf = out.shared_files
+    const inner = Object.entries(sf).map(([k, v]) => k === "handoffs" && sf.handoffs.length ? `    "handoffs": [\n${sf.handoffs.map(h => `      ${JSON.stringify(h)}`).join(",\n")}\n    ]` : `    ${JSON.stringify(k)}: ${JSON.stringify(v)}`)
+    return ("{\n" + Object.entries(out).map(([k, v]) => k === "shared_files" && sf.handoffs.length ? `  "shared_files": {\n${inner.join(",\n")}\n  }` : `  ${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(",\n") + "\n}").length
+  }
+  const trims: Array<() => void> = [
+    () => { out.evidence.adrs = result.evidence.effective_adrs.length },
+    () => { out.evidence.receipts = result.evidence.verification_records.length },
+    () => { out.evidence.contracts = result.evidence.contracts.length },
+    () => { out.evidence.ports = result.evidence.ports.length },
+    () => { out.applicable_gates.now.commands = [`(${result.applicable_gates.now_checks.commands.length} commands; see fullQuery)`] },
+    () => { out.shared_files.static_overlaps = [`(${result.shared_files.static_overlaps.length} overlaps; see fullQuery)`] },
+    () => { out.gaps.in_scope = ownGaps.length },
+  ]
+  for (const trim of trims) { if (realLen() <= 5900) break; trim() }
+  return out
 }

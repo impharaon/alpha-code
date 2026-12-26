@@ -195,11 +195,27 @@ function literal(node, ui) {
 }
 const { authority, configuration, writers } = load("architecture.json")
 const paths = literal(initializer(configuration.paths, "LAYER_LAYOUT"))
+const sharedLayoutKeys = Object.entries(configuration.layoutOwners)
+  .filter(([, spec]) => !spec.nativeOnly)
+  .map(([key]) => key)
+  .sort()
 assert.deepEqual(
-  Object.keys(configuration.layoutOwners).sort(),
+  sharedLayoutKeys,
   Object.keys(paths).sort(),
   "LAYER_LAYOUT keys drifted from architecture.json layoutOwners",
 )
+const nativePaths = new Set()
+for (const [key, spec] of Object.entries(configuration.layoutOwners)) {
+  if (spec.writer) assert(Object.hasOwn(writers, spec.writer), "unknown layout writer: " + key)
+  if (!spec.nativeOnly) continue
+  assert(
+    typeof spec.path === "string" && spec.path && !spec.path.startsWith("/") && !spec.path.split("/").includes(".."),
+    "invalid native layout path: " + key,
+  )
+  assert(!nativePaths.has(spec.path), "duplicate native layout path: " + spec.path)
+  nativePaths.add(spec.path)
+  if (spec.kind !== "directory") assert(spec.writer, "native layout entry missing writer: " + key)
+}
 const names = Object.keys(configuration.resources).map(key => paths[key])
 assert(names.every(Boolean) && new Set(names).size === names.length, "missing or aliased layout role")
 assert.equal(paths.settings, "settings.json", "unexpected preference path")

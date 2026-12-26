@@ -123,6 +123,39 @@ impl UnsentTexts {
         self.0.remove(&Some(chat));
     }
 
+    /// Prepends `draft`'s text and mentions ahead of any kept text for `chat`.
+    pub(crate) fn prepend(&mut self, chat: Option<SessionId>, draft: &Draft) {
+        if draft.text.is_empty() {
+            return;
+        }
+        let added = UnsentText::of(draft);
+        let kept = self.0.entry(chat).or_default();
+        kept.unsent.text = crate::on_its_way::joined(&added.text, &kept.unsent.text);
+        let mut mentions = added.mentions;
+        for mention in std::mem::take(&mut kept.unsent.mentions) {
+            if !mentions.contains(&mention) {
+                mentions.push(mention);
+            }
+        }
+        kept.unsent.mentions = mentions;
+    }
+
+    /// Strips `text` from the front of the kept text for `chat`, pruning mentions no longer present.
+    pub(crate) fn strip_front(&mut self, chat: Option<&SessionId>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let key = chat.cloned();
+        let Some(kept) = self.0.get_mut(&key) else { return };
+        let Some(rest) = since(&kept.unsent.text, text) else { return };
+        kept.unsent.text = rest.to_owned();
+        kept.unsent.mentions =
+            mentioned_in(&kept.unsent.text, &kept.unsent.mentions).into_iter().map(|(_, m)| m.clone()).collect();
+        if kept.is_empty() {
+            self.0.remove(&key);
+        }
+    }
+
     fn keep(&mut self, chat: Option<SessionId>, draft: &Draft, aside: Option<&Aside>) {
         let before_edit = aside
             .filter(|aside| !aside.draft.text.is_empty())
@@ -197,6 +230,11 @@ impl TypedTexts {
     pub(crate) fn of(&self, key: &DraftKey) -> Option<u64> {
         self.drafts.get(key).copied()
     }
+
+    /// Whether `key`'s typed text is at least as new as what is kept for its chat.
+    pub(crate) fn is_current(&self, key: &DraftKey) -> bool {
+        self.of(key).is_some_and(|number| self.chats.get(&key.session).is_none_or(|kept| *kept <= number))
+    }
 }
 
 impl Snapshot {
@@ -204,7 +242,10 @@ impl Snapshot {
     /// to be handed to the engine, and what an old message that is edited took the place of.
     pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
         let mut draft = self.drafts.get(key).cloned().unwrap_or_default();
-        for sent in self.waiting.values().rev().filter(|sent| &sent.key == key) {
+        let is_same_chat = |sent: &&crate::on_its_way::WaitingMessage| {
+            &sent.key == key || key.session.is_some() && sent.session == key.session
+        };
+        for sent in self.waiting.values().rev().filter(is_same_chat) {
             draft.put_before(&sent.draft.text, Vec::new(), sent.draft.mentions.clone(), BTreeMap::new());
         }
         // Unless a newer one is kept there.
@@ -243,6 +284,11 @@ impl Snapshot {
         let KeptChat { mut unsent, before_edit } = self.unsent.0.get(&key.session).cloned()?;
         for sent in self.waiting.values().filter(|sent| sent.key.session == key.session) {
             unsent.text = since(&unsent.text, &sent.draft.text)?.to_owned();
+        }
+        if let Some(parked) = key.session.as_ref().and_then(|session| self.closed_chat_drafts.get(session))
+            && let Some(rest) = since(&unsent.text, &parked.draft.text)
+        {
+            unsent.text = rest.to_owned();
         }
         let aside = before_edit.map(|BeforeEdit { unsent: UnsentText { text, mentions }, edited }| Aside {
             draft: Draft { text, mentions, ..Draft::default() },

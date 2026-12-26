@@ -172,7 +172,7 @@ impl DesktopHost {
         // The window's native view and reads go with it.
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
         core.leave_workspaces(window);
-        core.discard_drafts(window);
+        core.conversation.discard_drafts(window);
         core.kernel.redraw();
     }
 

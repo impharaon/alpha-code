@@ -8,6 +8,9 @@
 //! ever sees a half-installed package. A committed entry stays `committed` until the projections it owes
 //! (the runtime snapshot) are published and [`PackagesDb::finish`] marks it `done`.
 
+mod files;
+mod ledger;
+mod ports;
 mod records;
 mod schema;
 mod skills;
@@ -16,8 +19,8 @@ mod snapshot;
 mod tests;
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,16 +35,23 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::key::package_folder;
+use codepuppy_extensions::recovery::{IncompleteTxState, LeftOverAction, decide_left_over_tx};
+use codepuppy_extensions::secrets::{MAX_SECRET_BYTES, PackageCredential, SecretNeed, SecretOutcome};
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
+pub use files::{PackageCommitError, PackageTree, project_skills, write_tree};
+pub use ledger::{
+    CommittedLedgerRead, LedgerRecovery, LedgerStoreError, PackagesLedgerStore, PublishError, RecoveredLedger,
+};
+pub use ports::{LedgerConsents, LedgerMarks};
 pub use records::{
     ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
     GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponent,
     LedgerComponentKind, LedgerPackage, LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey,
-    ProjectTrustRecord, QuarantinedPackage, SkillConsentKey, TrustDecision,
+    ProjectTrustRecord, QuarantinedPackage, SkillConsentKey, TrustDecision, content_of,
 };
 pub use schema::PACKAGES_TABLES;
 pub use snapshot::{EntryKey, RuntimeSnapshotInputs};
@@ -63,7 +73,10 @@ const SECRET_ENVELOPE_VERSION: u64 = 1;
 /// Purpose tag binding sealed package credentials to the package-secret store.
 const SECRET_ENVELOPE_PURPOSE: &str = "package-secret";
 /// Largest raw package credential value accepted (64 KiB, counted before sealing).
-pub const MAX_PACKAGE_SECRET_BYTES: usize = 64 * 1024;
+pub const MAX_PACKAGE_SECRET_BYTES: usize = MAX_SECRET_BYTES;
+/// Largest sealed credential file read from disk: accommodates a 64 KiB raw secret even under
+/// worst-case JSON escaping plus authenticated envelope and base64 overhead.
+const CREDENTIAL_CAP: u64 = 576 * 1024;
 
 /// Why a ledger operation did not happen. No variant carries a path, an SQL text or a stored value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -302,6 +315,10 @@ impl RecoveryReport {
     pub const fn proof(&self) -> &LedgerCommit {
         &self.proof
     }
+
+    pub(super) fn into_parts(self) -> (Vec<CommittedTx>, LedgerCommit) {
+        (self.pending, self.proof)
+    }
 }
 
 /// The open extensions ledger of one data root. The main process owns the only connection.
@@ -450,6 +467,36 @@ fn sweep_package_files(transaction: &Transaction<'_>) -> Result<(), PackagesDbEr
            UNION SELECT runtime_digest FROM components WHERE runtime_digest IS NOT NULL)",
         [],
     )?;
+    Ok(())
+}
+
+fn validate_config(config: &PackageConfig) -> Result<(), PackagesDbError> {
+    config.options.values().try_for_each(|value| require_json(value))?;
+    config.options.keys().chain(config.secrets.keys()).try_for_each(|name| require_text(name))?;
+    Ok(())
+}
+
+fn write_config(
+    transaction: &Transaction<'_>,
+    pkg: i64,
+    config: &PackageConfig,
+    written: &[(String, String)],
+    tx: &str,
+) -> Result<(), PackagesDbError> {
+    for (key, value) in &config.options {
+        transaction.execute(
+            "INSERT INTO package_options (pkg, key, value_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT (pkg, key) DO UPDATE SET value_json = excluded.value_json",
+            params![pkg, key, value],
+        )?;
+    }
+    for (id, path) in written {
+        transaction.execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
+        transaction.execute(
+            "INSERT INTO package_secrets (pkg, secret_id, credential_path, tx_id) VALUES (?1, ?2, ?3, ?4)",
+            params![pkg, id, path, tx],
+        )?;
+    }
     Ok(())
 }
 
@@ -701,15 +748,44 @@ impl PackagesDb {
         install: &PackageInstall,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
+        self.install_package_with_config_tx(prepared, install, None, at)
+    }
+
+    /// Commits one install or update together with optional initial/updated options and sealed
+    /// secrets in a single atomic transaction.
+    ///
+    /// Every secret is sealed and written durably into a journaled secret directory before SQLite is
+    /// modified, then the package row, components, grants, options, secret references and `tx_log`
+    /// commit together in one `BEGIN IMMEDIATE` transaction. A failure or process kill at any step
+    /// leaves either both the package and its secrets committed, or neither (and an existing package
+    /// untouched with its previous secrets).
+    pub fn install_package_with_config_tx(
+        &self,
+        prepared: &PreparedTx,
+        install: &PackageInstall,
+        config: Option<&PackageConfig>,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
         self.require_recovered()?;
         validate_install(install)?;
+        if let Some(cfg) = config {
+            validate_config(cfg)?;
+        }
+        if install.preinstalled && tombstoned(&self.lock(), &install.package_id)? {
+            return Err(PackagesDbError::Tombstoned);
+        }
+        let package_key = PackageKey { id: install.package_id.clone(), scope: install.scope.install_scope() };
+        let written = match config {
+            Some(cfg) => self.stage_secrets(prepared, &package_key, cfg)?,
+            None => Vec::new(),
+        };
         let after = AfterCommit::PACKAGE_CHANGE;
         let after_json = after.encode()?;
+        let tx = prepared.tx_id.as_str();
+        let now = iso_utc(at);
         self.immediate(|transaction| {
             let state: Option<String> = transaction
-                .query_row("SELECT state FROM tx_log WHERE tx_id = ?1", params![prepared.tx_id.as_str()], |row| {
-                    row.get(0)
-                })
+                .query_row("SELECT state FROM tx_log WHERE tx_id = ?1", params![tx], |row| row.get(0))
                 .optional()?;
             if state.as_deref() != Some("prepared") {
                 return Err(PackagesDbError::TransactionState);
@@ -717,13 +793,16 @@ impl PackagesDb {
             if install.preinstalled && tombstoned(transaction, &install.package_id)? {
                 return Err(PackagesDbError::Tombstoned);
             }
-            let pkg = write_package(transaction, install, &iso_utc(at))?;
-            write_components(transaction, pkg, install, &iso_utc(at))?;
+            let pkg = write_package(transaction, install, &now)?;
+            write_components(transaction, pkg, install, &now)?;
             check_component_conflicts(transaction)?;
             sweep_package_files(transaction)?;
+            if let Some(cfg) = config {
+                write_config(transaction, pkg, cfg, &written, tx)?;
+            }
             transaction.execute(
                 "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
-                params![prepared.tx_id.as_str(), after_json],
+                params![tx, after_json],
             )?;
             Ok(())
         })?;
@@ -778,8 +857,7 @@ impl PackagesDb {
         config: &PackageConfig,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
-        config.options.values().try_for_each(|value| require_json(value))?;
-        config.options.keys().chain(config.secrets.keys()).try_for_each(|name| require_text(name))?;
+        validate_config(config)?;
         let prepared = self.begin(TxOp::SaveConfig, at)?;
         let saved = self.save_prepared_config(&prepared, package, config, at);
         if saved.is_err() {
@@ -788,9 +866,10 @@ impl PackagesDb {
         saved
     }
 
-    /// The sealer protecting this ledger's package credentials.
-    pub fn sealer(&self) -> Arc<dyn CredentialSealer> {
-        Arc::clone(&self.sealer)
+    /// Prepares a lock-free batch that reads and opens `items` from this ledger's package-secret
+    /// store under its sealer without holding the extensions host lock.
+    pub fn secret_open_plan(&self, items: Vec<SecretNeed>) -> SecretOpenPlan {
+        SecretOpenPlan { sealer: Arc::clone(&self.sealer), store: self.package_secrets.clone(), items }
     }
 
     /// Seals a package credential with its purpose, package, scope and entry authenticated inside
@@ -842,19 +921,15 @@ impl PackagesDb {
             .unwrap_or(Err(SealError::Unreadable))
     }
 
-    /// Stages the sealed secret files of a prepared config save before the SQLite commit: checks
-    /// that the package is installed, seals every secret, journals the secret folder in `tx_log`,
-    /// and writes every sealed file durably. A crash after this step leaves only sealed bytes on
-    /// disk, which recovery cleans up without disturbing the earlier committed config.
-    fn stage_prepared_config(
+    /// Seals every secret in `config`, journals the prepared secret folder in `tx_log`, and writes
+    /// every sealed file durably before SQLite commits. A crash after this step leaves only sealed
+    /// bytes on disk, which recovery cleans up without disturbing any earlier committed state.
+    fn stage_secrets(
         &self,
         prepared: &PreparedTx,
         package: &PackageKey,
         config: &PackageConfig,
     ) -> Result<Vec<(String, String)>, PackagesDbError> {
-        if package_row(&self.lock(), package)?.is_none() {
-            return Err(PackagesDbError::NotInstalled);
-        }
         let tx = prepared.tx_id.as_str();
         let own = self.package_secrets.join(package_folder(package.project(), package.id.as_str())).join(tx);
         // Seal every secret before creating any directory or writing any file: a missing or
@@ -887,6 +962,19 @@ impl PackagesDb {
         Ok(written)
     }
 
+    /// Stages the sealed secret files of a prepared config save for an already-installed package.
+    fn stage_prepared_config(
+        &self,
+        prepared: &PreparedTx,
+        package: &PackageKey,
+        config: &PackageConfig,
+    ) -> Result<Vec<(String, String)>, PackagesDbError> {
+        if package_row(&self.lock(), package)?.is_none() {
+            return Err(PackagesDbError::NotInstalled);
+        }
+        self.stage_secrets(prepared, package, config)
+    }
+
     fn save_prepared_config(
         &self,
         prepared: &PreparedTx,
@@ -900,21 +988,7 @@ impl PackagesDb {
         let after_json = after.encode()?;
         self.immediate(|transaction| {
             let pkg = require_package(transaction, package)?;
-            for (key, value) in &config.options {
-                transaction.execute(
-                    "INSERT INTO package_options (pkg, key, value_json) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (pkg, key) DO UPDATE SET value_json = excluded.value_json",
-                    params![pkg, key, value],
-                )?;
-            }
-            for (id, path) in &written {
-                transaction
-                    .execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
-                transaction.execute(
-                    "INSERT INTO package_secrets (pkg, secret_id, credential_path, tx_id) VALUES (?1, ?2, ?3, ?4)",
-                    params![pkg, id, path, tx],
-                )?;
-            }
+            write_config(transaction, pkg, config, &written, tx)?;
             transaction.execute("UPDATE packages SET updated_at = ?2 WHERE pkg = ?1", params![pkg, iso_utc(at)])?;
             let changed = transaction.execute(
                 "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
@@ -969,19 +1043,31 @@ impl PackagesDb {
         for (id, state, staging_dir, after_json) in rows {
             let tx_id = TxId::parse(id)?;
             let expected = self.staging.join(tx_id.as_str());
-            if state == "prepared" {
-                if staging_dir.as_deref().is_some_and(|dir| Path::new(dir) != expected) {
-                    return Err(PackagesDbError::Integrity);
-                }
-                cleanup.absorb(self.abort(&PreparedTx { tx_id: tx_id.clone(), staging: expected }, at)?);
-                aborted.push(tx_id);
+            let tx_state = if state == "prepared" {
+                IncompleteTxState::Prepared
             } else {
-                let staging = staging_dir.map(PathBuf::from);
-                if staging.as_ref().is_some_and(|dir| *dir != expected) {
-                    return Err(PackagesDbError::Integrity);
-                }
                 let after = AfterCommit::decode(&after_json)?;
-                pending.push(CommittedTx { tx_id, staging, after, proof: LedgerCommit(()) });
+                IncompleteTxState::Committed {
+                    runtime_snapshot: after.runtime_snapshot,
+                    collect_garbage: after.collect_garbage,
+                }
+            };
+            match decide_left_over_tx(tx_state) {
+                LeftOverAction::Undo => {
+                    if staging_dir.as_deref().is_some_and(|dir| Path::new(dir) != expected) {
+                        return Err(PackagesDbError::Integrity);
+                    }
+                    cleanup.absorb(self.abort(&PreparedTx { tx_id: tx_id.clone(), staging: expected }, at)?);
+                    aborted.push(tx_id);
+                }
+                LeftOverAction::Finish { republish, sweep } => {
+                    let staging = staging_dir.map(PathBuf::from);
+                    if staging.as_ref().is_some_and(|dir| *dir != expected) {
+                        return Err(PackagesDbError::Integrity);
+                    }
+                    let after = AfterCommit { runtime_snapshot: republish, collect_garbage: sweep };
+                    pending.push(CommittedTx { tx_id, staging, after, proof: LedgerCommit(()) });
+                }
             }
         }
         cleanup.absorb(self.collect_garbage()?);
@@ -1970,6 +2056,103 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Reads the raw sealed bytes `reference` names for the package `key`, whose credentials live
+/// below `store`.
+///
+/// Only the package's own file counts, spelled as it is there: a path that leaves the folder and
+/// comes back, one that is relative or has something to expand, one through a link and one in
+/// other letters name nothing here, and what they lead to is not opened.
+pub(crate) fn own_credential_bytes(
+    store: &Path,
+    key: &PackageKey,
+    reference: &str,
+) -> Option<(String, String, Vec<u8>)> {
+    let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
+    let package = package_folder(key.project(), key.id.as_str());
+    let own = store.join(&package);
+    let below = Path::new(path).strip_prefix(&own).ok()?;
+    let plain = |part: Component<'_>| matches!(part, Component::Normal(_));
+    let spelled: PathBuf = own.components().chain(below.components()).collect();
+    if below.as_os_str().is_empty() || !below.components().all(plain) || spelled.to_str() != Some(path) {
+        return None;
+    }
+    let inside = Path::new(&package).join(below);
+    // The store itself may be reached through a link of the system; nothing in it may.
+    let root = fs::canonicalize(store).ok()?;
+    let target = root.join(&inside);
+    let file = fs::canonicalize(&target).ok()?;
+    if file == root || !file.starts_with(&root) || file != target {
+        return None;
+    }
+    if !fs::symlink_metadata(&file).ok()?.is_file() {
+        return None;
+    }
+    let handle = fs::File::open(&file).ok()?;
+    if !handle.metadata().ok()?.is_file() || fs::canonicalize(&target).ok().as_deref() != Some(file.as_path()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    handle.take(CREDENTIAL_CAP.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    u64::try_from(bytes.len()).is_ok_and(|size| size <= CREDENTIAL_CAP).then_some((path.to_owned(), package, bytes))
+}
+
+/// A lock-free batch of package secret opens prepared from [`PackagesDb`] and executed without
+/// holding the extensions host lock.
+pub struct SecretOpenPlan {
+    sealer: Arc<dyn CredentialSealer>,
+    store: PathBuf,
+    items: Vec<SecretNeed>,
+}
+
+impl SecretOpenPlan {
+    /// Reads files and opens every valid sealed envelope in one pass against the key store.
+    pub fn run(self) -> SecretOutcome {
+        open_package_secrets(&self.store, self.sealer.as_ref(), &self.items)
+    }
+}
+
+/// Reads and opens a batch of enabled package credentials from `store` using at most one
+/// `sealer.open_many` pass.
+///
+/// Entries failing path, link, case or size checks are marked unreadable without touching the key
+/// store. If any well-formed sealed envelope requires an unavailable key store, those candidates
+/// return in [`SecretOutcome::KeyStoreUnavailable`] so already-opened entries stay in use.
+pub fn open_package_secrets(store: &Path, sealer: &dyn CredentialSealer, items: &[SecretNeed]) -> SecretOutcome {
+    let mut unreadable = Vec::new();
+    let mut candidates = Vec::new();
+    for item in items {
+        match own_credential_bytes(store, &item.key, &item.reference) {
+            Some((path, package, bytes)) => candidates.push((item, path, package, bytes)),
+            None => unreadable.push(item.clone()),
+        }
+    }
+    if candidates.is_empty() {
+        return SecretOutcome::Completed { opened: Vec::new(), unreadable };
+    }
+    let inputs: Vec<(&PackageKey, &str, &[u8])> =
+        candidates.iter().map(|(item, _, _, bytes)| (&item.key, item.entry.as_str(), bytes.as_slice())).collect();
+    match open_secrets_with(sealer, &inputs) {
+        Ok(results) => {
+            let mut opened = Vec::new();
+            for ((item, path, package, _), outcome) in candidates.into_iter().zip(results) {
+                match outcome {
+                    Ok(value) => opened.push((item.clone(), PackageCredential { path, package, value })),
+                    Err(_) => unreadable.push(item.clone()),
+                }
+            }
+            SecretOutcome::Completed { opened, unreadable }
+        }
+        Err(SealError::Unavailable) => {
+            let waiting = candidates.into_iter().map(|(item, ..)| item.clone()).collect();
+            SecretOutcome::KeyStoreUnavailable { waiting, unreadable }
+        }
+        Err(SealError::Unreadable) => {
+            unreadable.extend(candidates.into_iter().map(|(item, ..)| item.clone()));
+            SecretOutcome::Completed { opened: Vec::new(), unreadable }
+        }
+    }
+}
 
 /// Opens a batch of sealed package credential files with a single `sealer.open_many` pass,
 /// checking envelope shape before touching the key store and authenticating `(purpose, package,

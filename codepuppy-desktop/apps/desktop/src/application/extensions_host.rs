@@ -31,9 +31,8 @@
 //! - A connector's authorization is a committed ledger row. Whether an instance of it runs is the
 //!   resource registry's business: reclaiming an idle one never touches the row (ADR-059#runtime).
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -69,8 +68,8 @@ use codepuppy_extensions::archive::{ArchiveRefusal, read_package_archive};
 use codepuppy_extensions::builtin::{BuiltinEdit, BuiltinPolicy};
 use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
 use codepuppy_extensions::catalog_trust::{
-    BUILTIN_CATALOG_KEY, CatalogAdvisoriesV1, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState,
-    CatalogTrustV1, CoherentCatalogSet, SignatureVerifierPort, SignedDocument, TrustRoot, version_less,
+    BUILTIN_CATALOG_KEY, CatalogAdvisoriesV1, CatalogCandidate, CatalogTrustError, CatalogTrustState,
+    CoherentCatalogSet, SignatureVerifierPort, SignedDocument, TrustRoot, version_less,
 };
 pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
@@ -87,19 +86,21 @@ use codepuppy_extensions::definition::{
     connector_definitions,
 };
 use codepuppy_extensions::governance::{
-    HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
-    ProjectTrustState, decide_install,
+    AccountStanding, HeldPackage, InstallAccount, InstallConsent, InstallDecision, InstallInputs, InstallRelation,
+    InstallSubject, McpSkillConsentState, ProjectTrustState, decide_install,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
 use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
-use codepuppy_extensions::key::{counts_in, package_folder};
+use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
+use codepuppy_extensions::recovery::{StoredQuarantine, plan_startup_recovery, settle_left_over_attempts};
+pub use codepuppy_extensions::secrets::PackageCredential;
+use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, PackageSecrets, SecretOutcome};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
 pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
-    AnswerRefused, SeenSkill, SkillConsent, SkillConsentLedger, SkillConsents, SkillContent, SkillFile, SkillKey,
-    SkillScope,
+    AnswerRefused, SeenSkill, SkillConsent, SkillConsents, SkillContent, SkillFile, SkillKey, SkillScope,
 };
 use codepuppy_extensions::standing::{
     ConnectorWait, Held, PackageRuntimeState, Seen, Standing, Unagreed, Works, allowed,
@@ -109,22 +110,23 @@ use codepuppy_extensions::supervisor::{
     TripReason,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
-use codepuppy_platform::network::cloud::clip::project_clip;
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
-    make_executable, resolve_contained_file,
+    make_executable,
 };
 use codepuppy_preview::PreviewReadError;
+pub use codepuppy_storage::packages_db::LedgerRecovery;
 use codepuppy_storage::packages_db::{
-    ChannelStateRecord, ChannelTarget, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState, GrantRecord,
-    HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerPackage,
-    LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey, ProjectTrustRecord, SkillConsentKey,
-    TrustDecision,
+    CommittedLedgerRead, ComponentRecord, ConnectionRecord, DesiredState, GrantRecord, HostCodeAttemptRecord,
+    HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerConsents, LedgerMarks,
+    LedgerPackage, LedgerScope, LedgerStoreError, Materialization, PackageCommitError, PackageConfig, PackageInstall,
+    PackageKey, PackageTree, PackagesLedgerStore, ProjectTrustRecord, PublishError, RecoveredLedger, SecretOpenPlan,
+    TrustDecision, content_of, write_tree,
 };
 use codepuppy_storage::{
     CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding,
-    LedgerCommit, PackagesDb, PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, RuntimeSnapshotInputs, TxOp,
-    classify, read_raw, relative_path, resolve_data_layout, resolve_engine_storage_paths, write_durable,
+    LedgerCommit, PackagesDb, PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, read_raw, relative_path,
+    resolve_data_layout, resolve_engine_storage_paths, write_durable,
 };
 use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionValue};
 use serde_json::{Map, Value, json};
@@ -167,12 +169,6 @@ const START_WAIT_MS: u32 = 30_000;
 /// Where the media service of the app keeps the parts it cuts out of videos, below the folder the
 /// connectors run from (`packages/ui-mac/src/main/connector-launchers.ts`).
 const VIDEO_CUTS: &str = "first-party-cache/video";
-
-/// Largest raw package credential value accepted (64 KiB, counted before sealing).
-const MAX_SECRET_BYTES: usize = codepuppy_storage::packages_db::MAX_PACKAGE_SECRET_BYTES;
-/// Largest sealed credential file read from disk: accommodates a 64 KiB raw secret even under
-/// worst-case JSON escaping plus authenticated envelope and base64 overhead.
-const CREDENTIAL_CAP: u64 = 576 * 1024;
 
 /// Why a Customization Center action did not take effect. Every case leaves the ledger as it was.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -246,13 +242,22 @@ pub enum CustomizationError {
     PluginGone,
 }
 
-/// What startup recovery found.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LedgerRecovery {
-    /// Interrupted transactions rolled back; none of their rows ever became visible.
-    pub aborted: usize,
-    /// Committed transactions whose runtime snapshot was republished and then finished.
-    pub republished: usize,
+impl From<LedgerStoreError> for CustomizationError {
+    fn from(error: LedgerStoreError) -> Self {
+        match error {
+            LedgerStoreError::Unavailable(error) => Self::LedgerUnavailable(error),
+            LedgerStoreError::Ledger(error) => Self::Ledger(error),
+        }
+    }
+}
+
+impl From<PublishError> for CustomizationError {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::FilesUnwritten(failure) => Self::FilesUnwritten(failure),
+            PublishError::SnapshotUnpublished => Self::SnapshotUnpublished,
+        }
+    }
 }
 
 /// One installed package as pages and readers see it.
@@ -331,6 +336,8 @@ pub struct ExtensionsView {
     pub key_store_unavailable: bool,
     /// The engine that ran as this was read: what it said of the packages is what counts here.
     pub engine: Option<EngineGeneration>,
+    /// The active account had a waiting install card ended by an earlier account change and has not been told yet.
+    pub install_ended_by_account_change: bool,
 }
 
 impl ExtensionsView {
@@ -743,14 +750,6 @@ impl CatalogFetch {
 
 type Files = BTreeMap<String, Vec<u8>>;
 
-/// Files of a package, with the folder they are unpacked into.
-struct Tree<'a> {
-    root: PathBuf,
-    files: &'a Files,
-    /// Those of them that can be run.
-    programs: BTreeSet<&'a str>,
-}
-
 /// A package a verified catalog offers, with the publication that vouches for it.
 #[derive(Clone)]
 struct Offer {
@@ -771,6 +770,8 @@ struct InstallOrder {
     consent: InstallConsent,
     /// How often the user had removed the package when they agreed.
     removals: u32,
+    /// The account epoch this install belongs to; `None` for the app's own preinstalled seed.
+    account: Option<AccountEpoch>,
     answer: InstallAnswer,
 }
 
@@ -868,21 +869,25 @@ impl PackageFetch {
         };
         let package = PackageFiles { definition, files, code, set, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
-        package.trees(&packages, &runtime).iter().try_for_each(write_tree).ok();
+        package
+            .trees(&packages, &runtime)
+            .iter()
+            .try_for_each(|tree| write_tree(tree, &PlatformWriteHardening, make_executable))
+            .ok();
         Ok(package)
     }
 }
 
 impl PackageFiles {
     /// The trees of the package, each with the folder it is unpacked into.
-    fn trees(&self, packages: &Path, runtime: &Path) -> Vec<Tree<'_>> {
+    fn trees(&self, packages: &Path, runtime: &Path) -> Vec<PackageTree<'_>> {
         let can_run = |node: &ArchiveNode| matches!(node, ArchiveNode::File { mode, .. } if mode & 0o111 != 0);
-        let own = Tree {
+        let own = PackageTree {
             root: packages.join(self.definition.content.digest().to_hex()),
             files: &self.files,
             programs: self.definition.tree.iter().filter(|e| can_run(&e.node)).map(|e| e.path.as_str()).collect(),
         };
-        let code = self.code.iter().map(|(code, _)| Tree {
+        let code = self.code.iter().map(|(code, _)| PackageTree {
             root: runtime.join(code.digest.digest().to_hex()),
             files: &code.files,
             // The engine loads it; nothing of it is run.
@@ -999,19 +1004,11 @@ struct RequestedInstall {
     request: String,
     offer: Offer,
     subject: InstallSubject,
+    account: AccountEpoch,
     answer: InstallAnswer,
 }
 
 // ── the credentials of the packages ──────────────────────────────────────────────────────────
-
-/// One credential of an installed package, under the path that package names it by.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageCredential {
-    pub path: String,
-    /// The package that is given it, by the name of the folder its credentials are in.
-    pub package: String,
-    pub value: Redacted<String>,
-}
 
 type Moved = Box<dyn Fn() + Send + Sync>;
 
@@ -1042,111 +1039,6 @@ impl PackageCredentials {
     }
 }
 
-/// Reads the raw sealed bytes `reference` names for the package `key`, whose credentials live
-/// below `store`.
-///
-/// Only the package's own file counts, spelled as it is there: a path that leaves the folder and
-/// comes back, one that is relative or has something to expand, one through a link and one in
-/// other letters name nothing here, and what they lead to is not opened.
-fn own_credential_bytes(store: &Path, key: &PackageKey, reference: &str) -> Option<(String, String, Vec<u8>)> {
-    let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
-    let package = package_folder(key.project(), key.id.as_str());
-    let own = store.join(&package);
-    let below = Path::new(path).strip_prefix(&own).ok()?;
-    let plain = |part: Component<'_>| matches!(part, Component::Normal(_));
-    let spelled: PathBuf = own.components().chain(below.components()).collect();
-    if !below.components().all(plain) || spelled.to_str() != Some(path) {
-        return None;
-    }
-    let inside = Path::new(&package).join(below);
-    // The store itself may be reached through a link of the system; nothing in it may.
-    let found = resolve_contained_file(store, &inside).ok()?;
-    if found.file != found.root.join(&inside) {
-        return None;
-    }
-    let bytes = project_clip(store, inside.to_str()?, CREDENTIAL_CAP).ok()??;
-    Some((path.to_owned(), package, bytes))
-}
-
-/// One enabled package's secret reference waiting to be opened from disk outside the host lock.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingSecret {
-    key: PackageKey,
-    secret_id: String,
-    reference: String,
-}
-
-/// A batch of pending secret opens prepared under the host lock and executed without holding it.
-pub(super) struct SecretOpenPlan {
-    sealer: Arc<dyn codepuppy_storage::CredentialSealer>,
-    store: PathBuf,
-    items: Vec<PendingSecret>,
-}
-
-/// Outcome of running a [`SecretOpenPlan`] outside the host lock.
-pub(super) enum SecretOpenOutcome {
-    /// Key store answered (or no well-formed sealed files needed it): each item is either opened
-    /// and authenticated, or missing/unreadable/unsealed.
-    Completed {
-        opened: Vec<(PackageKey, String, String, PackageCredential)>,
-        unreadable: Vec<(PackageKey, String, String)>,
-    },
-    /// Key store returned [`codepuppy_storage::SealError::Unavailable`]: previously opened keys
-    /// for unchanged references stay in use while `waiting` entries wait for the next look; items
-    /// whose files failed path checks before touching the key store are in `unreadable`.
-    Unavailable { waiting: Vec<(PackageKey, String, String)>, unreadable: Vec<(PackageKey, String, String)> },
-}
-
-impl SecretOpenPlan {
-    /// Reads files and opens every valid sealed envelope in one `open_secrets_with` call (at most
-    /// one master-key read per reload), with no lock on [`ExtensionsHost`] held.
-    pub(super) fn run(self) -> SecretOpenOutcome {
-        let mut unreadable = Vec::new();
-        let mut candidates = Vec::new();
-        for item in self.items {
-            match own_credential_bytes(&self.store, &item.key, &item.reference) {
-                Some((path, package, bytes)) => candidates.push((item, path, package, bytes)),
-                None => unreadable.push((item.key, item.secret_id, item.reference)),
-            }
-        }
-        if candidates.is_empty() {
-            return SecretOpenOutcome::Completed { opened: Vec::new(), unreadable };
-        }
-        let inputs: Vec<(&PackageKey, &str, &[u8])> = candidates
-            .iter()
-            .map(|(item, _, _, bytes)| (&item.key, item.secret_id.as_str(), bytes.as_slice()))
-            .collect();
-        match codepuppy_storage::packages_db::open_secrets_with(self.sealer.as_ref(), &inputs) {
-            Ok(results) => {
-                let mut opened = Vec::new();
-                for ((item, path, package, _), outcome) in candidates.into_iter().zip(results) {
-                    match outcome {
-                        Ok(value) => opened.push((
-                            item.key,
-                            item.secret_id,
-                            item.reference,
-                            PackageCredential { path, package, value },
-                        )),
-                        Err(_) => unreadable.push((item.key, item.secret_id, item.reference)),
-                    }
-                }
-                SecretOpenOutcome::Completed { opened, unreadable }
-            }
-            Err(codepuppy_storage::SealError::Unavailable) => {
-                let waiting =
-                    candidates.into_iter().map(|(item, _, _, _)| (item.key, item.secret_id, item.reference)).collect();
-                SecretOpenOutcome::Unavailable { waiting, unreadable }
-            }
-            Err(codepuppy_storage::SealError::Unreadable) => {
-                for (item, _, _, _) in candidates {
-                    unreadable.push((item.key, item.secret_id, item.reference));
-                }
-                SecretOpenOutcome::Completed { opened: Vec::new(), unreadable }
-            }
-        }
-    }
-}
-
 // ── the host ─────────────────────────────────────────────────────────────────────────────────
 
 /// What waits for one window's consent.
@@ -1155,6 +1047,7 @@ struct PendingConsent {
     notices: Vec<ConversionNotice>,
     scope: LedgerScope,
     source: PackageSource,
+    account: AccountEpoch,
     answer: InstallAnswer,
 }
 
@@ -1194,33 +1087,17 @@ fn subject_of(definition: &PackageDefinition, project: Option<&CanonicalDirector
 
 /// Where the packages of the data root live.
 struct PackageRoots {
-    /// The engine data home the snapshot names as every package's plugin data root.
-    plugin_data: PathBuf,
     packages: PathBuf,
     runtime: PathBuf,
-    /// What the packages keep of the user's keys.
-    credentials: PathBuf,
     video_cuts: PathBuf,
     /// The publication of the last refresh.
     catalog: PathBuf,
     data_root: PathBuf,
 }
 
-/// Where the extensions ledger of the data root stands.
-enum Ledger {
-    /// Nobody has installed into this data root yet: no rows, nothing to recover.
-    NotCreated,
-    Open(Box<PackagesDb>),
-    /// The ledger exists but could not be opened, recovered or first read; it is reported, never
-    /// treated as empty or recreated over.
-    Unavailable(PackagesDbError),
-}
-
 /// The extensions ledger of one data root and what gates each package.
 pub struct ExtensionsHost {
-    ledger: Ledger,
-    create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError> + Send>,
-    snapshot: ExtensionRuntimeSnapshotStore,
+    store: PackagesLedgerStore,
     /// `None` when the snapshot store lies outside a data root layout, and then nothing is published.
     roots: Option<PackageRoots>,
     /// Whether the engines that run work by the user's own configuration, which they load with the packages.
@@ -1238,6 +1115,7 @@ pub struct ExtensionsHost {
     services: CustomizationServices,
     runtime: Option<ConnectorRuntime>,
     shelf: CatalogShelf,
+    install_account: InstallAccount,
     consents: BTreeMap<WindowId, PendingConsent>,
     /// What engines asked to install, the oldest first. One subject is in here, in [`Self::consents`] or in
     /// [`Self::running`], and only once.
@@ -1262,11 +1140,8 @@ pub struct ExtensionsHost {
     /// The committed rows and their runtime snapshot as last read after a recovery or a commit.
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
     committed: Committed,
-    recovery: LedgerRecovery,
     /// The packages of this app that could not be installed, each with the reason.
     not_preinstalled: Vec<(String, CustomizationError)>,
-    /// How many manifests [`Self::read_committed`] read so far.
-    manifest_scans: Cell<u64>,
     /// How often [`Self::look`] was asked.
     looks: u64,
 }
@@ -1283,29 +1158,12 @@ struct Committed {
     /// package was removed.
     connections: Vec<(Option<PackageKey>, ConnectionRecordV1)>,
     snapshot: Option<ExtensionRuntimeSnapshotV1>,
-    /// Sealed package credentials that opened and authenticated cleanly for their package, scope and
-    /// secret id. Unsealed or unreadable files are omitted so they are neither handed to the engine
-    /// nor treated as present on the page.
-    readable_secrets: HashMap<PackageKey, BTreeMap<String, PackageCredential>>,
-    /// Enabled package secret references whose key store returned `Unavailable`; kept separate from
-    /// missing/unsealed entries so the page reports the key-store outage and retries on the next look.
-    unavailable_secrets: HashMap<PackageKey, BTreeMap<String, String>>,
-    /// Enabled package secret references that still need opening from disk/key store.
-    pending_secrets: Vec<PendingSecret>,
+    /// Custody state of every committed enabled package's secret references.
+    secrets: PackageSecrets,
     builtin: BuiltinPolicy,
 }
 
 impl Committed {
-    /// The credentials of `key` that opened cleanly under this data root's package sealer.
-    pub(super) fn readable_secrets_of(&self, key: &PackageKey) -> Option<&BTreeMap<String, PackageCredential>> {
-        self.readable_secrets.get(key)
-    }
-
-    /// The secret references of `key` currently waiting on an unavailable key store.
-    fn unavailable_secrets_of(&self, key: &PackageKey) -> Option<&BTreeMap<String, String>> {
-        self.unavailable_secrets.get(key)
-    }
-
     /// The package of `key` as the engine sees it.
     fn runtime(&self, key: &PackageKey) -> Option<&RuntimePackage> {
         let mut packages = self.snapshot.as_ref()?.packages.iter();
@@ -1414,23 +1272,13 @@ fn turned_on(package: &RuntimePackage, connector: &ConnectorDefinition) -> Optio
 /// package's default. The value of a sensitive one stays where it is; an unsealed or unreadable
 /// credential file counts as unset so the page shows which key is missing, while a key waiting on an
 /// unavailable key store (or on a package that is switched off and unopened) stays marked hidden.
-fn options_of(
-    package: &RuntimePackage,
-    is_enabled: bool,
-    readable: Option<&BTreeMap<String, PackageCredential>>,
-    unavailable: Option<&BTreeMap<String, String>>,
-) -> Vec<OptionRow> {
+fn options_of(package: &RuntimePackage, is_enabled: bool, held: PackageSecretView<'_>) -> Vec<OptionRow> {
     let default = |key: &str| package.option_defs.as_ref()?.get(key)?.get("default");
     let row = |setting: Setting| {
         let value = if setting.is_sensitive() {
-            let is_set = setting.secret().is_some_and(|id| {
-                if !is_enabled {
-                    package.secret_refs.contains_key(id)
-                } else {
-                    readable.is_some_and(|held| held.contains_key(id))
-                        || unavailable.is_some_and(|held| held.contains_key(id))
-                }
-            });
+            let is_set = setting
+                .secret()
+                .is_some_and(|id| if is_enabled { held.is_hidden(id) } else { package.secret_refs.contains_key(id) });
             if is_set { OptionValue::Hidden } else { OptionValue::Unset }
         } else {
             match setting.option().and_then(|key| package.options.get(key).or_else(|| default(key))) {
@@ -1487,53 +1335,13 @@ const fn transport_of(endpoint: &ConnectorEndpoint) -> ConnectorTransport {
     }
 }
 
-/// Writes the files of a tree, whose folder is named by the digest of what it holds: one that is already there with
-/// the same content is left alone. Admission proved every path relative and contained.
-fn write_tree(Tree { root, files, programs }: &Tree<'_>) -> Result<(), CustomizationError> {
-    for (path, content) in *files {
-        let target = root.join(path);
-        if !matches!(read_raw(&target), Ok(RawReadOutcome::Bytes(held)) if held == *content) {
-            write_durable(&target, content, Confidentiality::Ordinary, &PlatformWriteHardening)
-                .map_err(CustomizationError::FilesUnwritten)?;
-        }
-        if programs.contains(path.as_str()) {
-            make_executable(&target).map_err(|error| unwritten(classify(&error)))?;
-        }
-    }
-    Ok(())
-}
-
-const fn unwritten(failure: StorageFailure) -> CustomizationError {
-    CustomizationError::FilesUnwritten(MutationFailure::definite(failure))
-}
-
-/// Puts the text of every live skill where `snapshot` tells the engine to find it, before the engine
-/// is told. The files beside it stay in the package, where the extension has the model read them. A package
-/// whose files are not there contributes nothing to read and is left as it is.
-fn project_skills(snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), CustomizationError> {
-    let text = |entry: &RuntimeEntry, field: &str| entry.entry.get(field).and_then(Value::as_str).map(str::to_owned);
-    let sources = snapshot.packages.iter().flat_map(|package| {
-        let live = package.entries.iter().filter(|entry| entry.live());
-        let skills = live.filter(|entry| text(entry, "kind").as_deref() == Some("skill"));
-        skills.map(|entry| text(entry, "sourcePath").map(|path| Path::new(&package.package_root).join(path)))
-    });
-    // The snapshot lists one directory for each live skill, in this same order.
-    for (source, projected) in sources.zip(&snapshot.enabled_skill_dirs) {
-        let Some(source) = source else { continue };
-        let Ok(RawReadOutcome::Bytes(content)) = read_raw(&source) else { continue };
-        let files = BTreeMap::from([(String::from("SKILL.md"), content)]);
-        write_tree(&Tree { root: PathBuf::from(&projected.dir), files: &files, programs: BTreeSet::new() })?;
-    }
-    Ok(())
-}
-
-fn content_of(package: &LedgerPackage) -> ContentDigest {
-    package.content.unwrap_or_else(|| ContentDigest::new(package.manifest_digest))
+fn is_package_on(package: &LedgerPackage) -> bool {
+    package.enabled && (package.components.is_empty() || package.components.iter().any(|c| c.enabled))
 }
 
 /// The places of the data root `snapshot` belongs to, in the storage the desktop composes (isolated
 /// under the data root).
-fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoots> {
+fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<(PackageRoots, PathBuf)> {
     let relative = Path::new(relative_path(LayoutKey::RuntimeSnapshot));
     let path = snapshot.path();
     if !path.ends_with(relative) {
@@ -1548,15 +1356,16 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoot
         database_override: None,
     };
     let paths = resolve_engine_storage_paths(&input).ok()?;
-    Some(PackageRoots {
-        plugin_data: paths.data_home,
-        packages: layout.path(LayoutKey::Packages).to_path_buf(),
-        runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
-        credentials: layout.path(LayoutKey::PackageSecrets).to_path_buf(),
-        video_cuts: layout.path(LayoutKey::ConnectorRuntime).join(VIDEO_CUTS),
-        catalog: layout.path(LayoutKey::CatalogChannels).to_path_buf(),
-        data_root: root.to_path_buf(),
-    })
+    Some((
+        PackageRoots {
+            packages: layout.path(LayoutKey::Packages).to_path_buf(),
+            runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
+            video_cuts: layout.path(LayoutKey::ConnectorRuntime).join(VIDEO_CUTS),
+            catalog: layout.path(LayoutKey::CatalogChannels).to_path_buf(),
+            data_root: root.to_path_buf(),
+        },
+        paths.data_home,
+    ))
 }
 
 impl ExtensionsHost {
@@ -1573,23 +1382,16 @@ impl ExtensionsHost {
     ) -> Self {
         let mut supervisor = HostCodeSupervisor::new(SupervisorPolicy::default());
         supervisor.engine_started(generation);
+        let (roots, plugin_data) = package_roots(&snapshot).unzip();
         let crate::composition::PackagesLedger { existing, create } = ledger;
-        let ledger = match existing {
-            Ok(Some(db)) => Ledger::Open(Box::new(db)),
-            Ok(None) => Ledger::NotCreated,
-            Err(error) => Ledger::Unavailable(error),
-        };
-        let roots = package_roots(&snapshot);
+        let store = PackagesLedgerStore::open(existing, create, snapshot, plugin_data);
         let now = clock.now_utc();
         let mut host = Self {
-            ledger,
-            create,
-            snapshot,
+            store,
             roots,
             configuration: ConfigurationUse::default(),
             supervisor,
             unsaved: Vec::new(),
-            manifest_scans: Cell::new(0),
             looks: 0,
             last_seen: now,
             loads: Loads::default(),
@@ -1597,6 +1399,7 @@ impl ExtensionsHost {
             services: CustomizationServices::default(),
             runtime: None,
             shelf: CatalogShelf::default(),
+            install_account: InstallAccount::default(),
             consents: BTreeMap::new(),
             requested: Vec::new(),
             running: Vec::new(),
@@ -1610,10 +1413,11 @@ impl ExtensionsHost {
             credentials: Arc::default(),
             attempts: HashMap::new(),
             committed: Committed::default(),
-            recovery: LedgerRecovery::default(),
             not_preinstalled: Vec::new(),
         };
-        host.recover(now, true);
+        if let Some(recovered) = host.store.recover(now, true, TRUST_PROMPT_VERSION) {
+            host.apply_recovered(recovered, now, true);
+        }
         host
     }
 
@@ -1623,28 +1427,9 @@ impl ExtensionsHost {
         }
     }
 
-    /// Reads the committed rows and the runtime snapshot they derive.
-    fn read_committed(&self, db: &PackagesDb) -> Result<Committed, PackagesDbError> {
-        let packages = db.installed_packages()?;
-        self.manifest_scans.set(self.manifest_scans.get() + packages.len() as u64);
-        let mut trust = BTreeMap::new();
-        for package in &packages {
-            if let InstallScope::Project { project_id } = &package.key.scope
-                && let Some(record) = db.project_trust(project_id)?
-            {
-                trust.insert(project_id.clone(), record.decision);
-            }
-        }
-        // A store outside any data root layout has no engine data home to name.
-        let plugin_data = &self.roots.as_ref().ok_or(PackagesDbError::InvalidInput)?.plugin_data;
-        let unavailable = HashSet::new();
-        let snapshot = db.runtime_snapshot(&RuntimeSnapshotInputs {
-            plugin_data,
-            // Only per-platform trees depend on the host, and admission refuses them.
-            platform: None,
-            trust_prompt_version: TRUST_PROMPT_VERSION,
-            unavailable_entries: &unavailable,
-        })?;
+    /// Projects raw rows read by storage into the committed domain view.
+    fn project_committed(&self, read: CommittedLedgerRead) -> Result<Committed, PackagesDbError> {
+        let CommittedLedgerRead { packages, trust, snapshot, connections, builtin_json } = read;
         let mut host_code_granted = HashSet::new();
         for package in
             snapshot.packages.iter().filter(|package| package.grants.iter().any(|grant| grant == HOST_CODE_CAPABILITY))
@@ -1652,148 +1437,40 @@ impl ExtensionsHost {
             host_code_granted.insert(key_of(package).ok_or(PackagesDbError::Integrity)?);
         }
         // A record this build cannot read authorizes nothing; it stays in the ledger as it is.
-        let connections = db
-            .connections()?
+        let connections = connections
             .into_iter()
             .filter_map(|row| Some((row.package, ConnectionRecordV1::read(&row.record_json).ok()?)))
             .collect();
-        let builtin = db.builtin_policy()?.and_then(|document| serde_json::from_str(&document).ok());
-        let builtin = builtin.unwrap_or_default();
-        let mut readable_secrets = HashMap::new();
-        let mut unavailable_secrets = HashMap::new();
-        let mut pending_secrets = Vec::new();
-        let enabled_keys: HashSet<PackageKey> = packages
-            .iter()
-            .filter(|pkg| pkg.enabled && (pkg.components.is_empty() || pkg.components.iter().any(|c| c.enabled)))
-            .map(|pkg| pkg.key.clone())
-            .collect();
-        if self.roots.is_some() {
-            for package in &snapshot.packages {
-                let Some(key) = key_of(package) else { continue };
-                // Packages that are switched off are never opened on reload.
-                if !enabled_keys.contains(&key) {
-                    continue;
-                }
-                let mut opened = BTreeMap::new();
-                let mut waiting = BTreeMap::new();
-                for (id, reference) in &package.secret_refs {
-                    let ref_path = reference.strip_prefix("{file:").and_then(|s| s.strip_suffix('}'));
-                    let reused = ref_path.and_then(|path| {
-                        self.committed.readable_secrets.get(&key)?.get(id).filter(|held| held.path == path).cloned()
-                    });
-                    if let Some(held) = reused {
-                        opened.insert(id.clone(), held);
-                    } else {
-                        if self
-                            .committed
-                            .unavailable_secrets
-                            .get(&key)
-                            .and_then(|held| held.get(id))
-                            .is_some_and(|prev| prev == reference)
-                        {
-                            waiting.insert(id.clone(), reference.clone());
-                        }
-                        pending_secrets.push(PendingSecret {
-                            key: key.clone(),
-                            secret_id: id.clone(),
-                            reference: reference.clone(),
-                        });
-                    }
-                }
-                if !opened.is_empty() {
-                    readable_secrets.insert(key.clone(), opened);
-                }
-                if !waiting.is_empty() {
-                    unavailable_secrets.insert(key, waiting);
-                }
-            }
-        }
-        Ok(Committed {
-            packages,
-            trust,
-            host_code_granted,
-            connections,
-            snapshot: Some(snapshot),
-            readable_secrets,
-            unavailable_secrets,
-            pending_secrets,
-            builtin,
-        })
+        let builtin = builtin_json.and_then(|document| serde_json::from_str(&document).ok()).unwrap_or_default();
+        let enabled: HashSet<&PackageKey> =
+            packages.iter().filter(|pkg| is_package_on(pkg)).map(|pkg| &pkg.key).collect();
+        let mut secrets = self.committed.secrets.clone();
+        secrets.follow(snapshot.packages.iter().filter_map(|pkg| {
+            let key = key_of(pkg)?;
+            let is_on = enabled.contains(&key);
+            Some(CommittedSecrets { key, is_on, refs: &pkg.secret_refs })
+        }));
+        Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot), secrets, builtin })
     }
 
-    /// Prepares a lock-free batch for any enabled package credentials that have not been opened yet
-    /// (including entries that previously hit an unavailable key store). Returns `None` when every
-    /// enabled package's current references are already opened.
+    /// Prepares a lock-free batch for any enabled package credentials that still need opening.
     pub(super) fn plan_secret_opens(&self) -> Option<SecretOpenPlan> {
-        if self.committed.pending_secrets.is_empty() {
-            return None;
-        }
-        let Ledger::Open(db) = &self.ledger else { return None };
-        let roots = self.roots.as_ref()?;
-        Some(SecretOpenPlan {
-            sealer: db.sealer(),
-            store: roots.credentials.clone(),
-            items: self.committed.pending_secrets.clone(),
-        })
+        let Ok(Some(db)) = self.store.existing() else { return None };
+        let items = self.committed.secrets.plan();
+        (!items.is_empty()).then(|| db.secret_open_plan(items))
     }
 
-    /// Applies the results of a [`SecretOpenPlan`] run outside the host lock, updating only entries
-    /// whose committed reference has not changed meanwhile.
-    pub(super) fn apply_secret_opens(&mut self, outcome: SecretOpenOutcome) {
-        let is_current = |committed: &Committed, key: &PackageKey, secret_id: &str, reference: &str| {
-            committed
-                .runtime(key)
-                .and_then(|pkg| pkg.secret_refs.get(secret_id))
-                .is_some_and(|current| current == reference)
-        };
-        let drop_pending = |pending: &mut Vec<PendingSecret>, key: &PackageKey, secret_id: &str, reference: &str| {
-            pending.retain(|item| !(item.key == *key && item.secret_id == secret_id && item.reference == reference));
-        };
-        let drop_unavailable =
-            |unavailable: &mut HashMap<PackageKey, BTreeMap<String, String>>, key: &PackageKey, secret_id: &str| {
-                if let Some(entries) = unavailable.get_mut(key) {
-                    entries.remove(secret_id);
-                    if entries.is_empty() {
-                        unavailable.remove(key);
-                    }
-                }
-            };
-        match outcome {
-            SecretOpenOutcome::Completed { opened, unreadable } => {
-                for (key, secret_id, reference, credential) in opened {
-                    drop_pending(&mut self.committed.pending_secrets, &key, &secret_id, &reference);
-                    drop_unavailable(&mut self.committed.unavailable_secrets, &key, &secret_id);
-                    if is_current(&self.committed, &key, &secret_id, &reference) {
-                        self.committed.readable_secrets.entry(key).or_default().insert(secret_id, credential);
-                    }
-                }
-                for (key, secret_id, reference) in unreadable {
-                    drop_pending(&mut self.committed.pending_secrets, &key, &secret_id, &reference);
-                    drop_unavailable(&mut self.committed.unavailable_secrets, &key, &secret_id);
-                }
-            }
-            SecretOpenOutcome::Unavailable { waiting, unreadable } => {
-                for (key, secret_id, reference) in unreadable {
-                    drop_pending(&mut self.committed.pending_secrets, &key, &secret_id, &reference);
-                    drop_unavailable(&mut self.committed.unavailable_secrets, &key, &secret_id);
-                }
-                for (key, secret_id, reference) in waiting {
-                    if is_current(&self.committed, &key, &secret_id, &reference) {
-                        self.committed.unavailable_secrets.entry(key).or_default().insert(secret_id, reference);
-                    } else {
-                        drop_pending(&mut self.committed.pending_secrets, &key, &secret_id, &reference);
-                    }
-                }
-            }
-        }
+    /// Applies the results of a [`SecretOpenPlan`] run outside the host lock.
+    pub(super) fn apply_secret_opens(&mut self, outcome: SecretOutcome) {
+        self.committed.secrets.settle(outcome);
         self.note_turned();
     }
 
     /// Reads the committed rows again. A ledger that cannot be read is reported and the rows read
     /// before stay: a read failure is never shown, or published, as an empty ledger.
     fn reload(&mut self) -> Result<(), CustomizationError> {
-        let Ledger::Open(db) = &self.ledger else { return Ok(()) };
-        let committed = self.read_committed(db)?;
+        let Some(read) = self.store.read_committed(TRUST_PROMPT_VERSION)? else { return Ok(()) };
+        let committed = self.project_committed(read)?;
         let before = std::mem::replace(&mut self.committed, committed);
         let is_decided = before.trusted_projects() != self.committed.trusted_projects();
         let list = self.committed.snapshot.as_ref().map_or(0, |list| list.revision);
@@ -2036,13 +1713,9 @@ impl ExtensionsHost {
     /// Hands out the credentials of the packages that may run, as they are now.
     fn keep_credentials(&self) {
         let live = self.in_use().filter(|package| package.entries.iter().any(RuntimeEntry::live));
-        let held = live.filter_map(key_of).flat_map(|key| {
-            self.committed
-                .readable_secrets_of(&key)
-                .into_iter()
-                .flat_map(|secrets| secrets.values().cloned())
-                .collect::<Vec<_>>()
-        });
+        let held = live
+            .filter_map(key_of)
+            .flat_map(|key| self.committed.secrets.of(&key).open_credentials().cloned().collect::<Vec<_>>());
         // One file may serve two needs of its package; the table an engine gets names it once.
         let by_path: BTreeMap<String, PackageCredential> = held.map(|held| (held.path.clone(), held)).collect();
         self.credentials.keep(by_path.into_values().collect());
@@ -2054,132 +1727,87 @@ impl ExtensionsHost {
         Arc::clone(&self.credentials)
     }
 
-    /// Rolls back interrupted transactions and republishes-then-finishes committed ones. The
-    /// startup pass also restores recorded quarantines and republishes the snapshot from the
-    /// recovered ledger first, and then settles the loads that were left behind.
-    fn recover(&mut self, now: UtcTimestamp, startup: bool) {
-        let report = match &self.ledger {
-            Ledger::Open(db) => db.recover_incomplete_transactions(now),
-            Ledger::NotCreated | Ledger::Unavailable(_) => return,
-        };
-        let report = match report {
-            Ok(report) => report,
+    /// Applies what storage recovered according to the extensions domain's recovery rules.
+    fn apply_recovered(&mut self, recovered: RecoveredLedger, now: UtcTimestamp, startup: bool) {
+        let RecoveredLedger { read, proof, pending, quarantined, left_attempts } = recovered;
+        let committed = match self.project_committed(read) {
+            Ok(committed) => committed,
             Err(error) => {
-                self.ledger = Ledger::Unavailable(error);
-                return;
-            }
-        };
-        self.recovery.aborted += report.aborted.len();
-        let first_read = match &self.ledger {
-            Ledger::Open(db) => self.read_committed(db).and_then(|committed| {
-                let (quarantined, left) = if startup {
-                    (db.load_quarantined_packages()?, db.host_code_attempts_under_way()?)
-                } else {
-                    Default::default()
-                };
-                Ok((committed, quarantined, left))
-            }),
-            Ledger::NotCreated | Ledger::Unavailable(_) => return,
-        };
-        let (committed, quarantined, left) = match first_read {
-            Ok(read) => read,
-            Err(error) => {
-                // Nothing was read before to keep: the ledger is reported, never shown as empty.
-                self.ledger = Ledger::Unavailable(error);
+                self.store.mark_unavailable(error);
                 return;
             }
         };
         self.committed = committed;
-        if startup {
-            // Startup runs before this host enters the shared mutex, so opening pending sealed
-            // package secrets here takes the master key once without holding the host lock.
+        let stored_quarantines = quarantined
+            .into_iter()
+            .map(|q| StoredQuarantine {
+                package_id: q.package.id,
+                reason: plugin_code::supervisor_reason(q.reason),
+                tripped_at: q.tripped_at,
+                crash_count: q.crash_count,
+            })
+            .collect();
+        let begun = left_attempts
+            .iter()
+            .map(|load| BeginAttempt {
+                attempt_id: load.attempt.clone(),
+                package_id: load.package.id.clone(),
+                generation: load.generation,
+                started_at: load.started_at,
+            })
+            .collect();
+        let disposition = plan_startup_recovery(startup, stored_quarantines, begun);
+        if disposition.publish_snapshot {
             if let Some(plan) = self.plan_secret_opens() {
-                let opened = plan.run();
-                self.apply_secret_opens(opened);
+                self.apply_secret_opens(plan.run());
             }
-            let restored = quarantined.into_iter().map(|quarantined| {
-                let state = QuarantineState::Tripped {
-                    reason: plugin_code::supervisor_reason(quarantined.reason),
-                    tripped_at: quarantined.tripped_at,
-                    attempts: quarantined.crash_count,
-                };
-                (quarantined.package.id, state)
-            });
-            self.supervisor = std::mem::take(&mut self.supervisor).with_quarantines(restored);
-            self.publish(report.proof()).ok();
+            self.supervisor = std::mem::take(&mut self.supervisor).with_quarantines(disposition.restore_quarantines);
+            self.publish(&proof).ok();
         }
-        // An engine that starts later is told of all of them.
         let on = self.decide_usable();
         self.turns.starts_with(on);
-        for committed in report.pending {
-            if self.publish(committed.proof()).is_ok()
-                && let Ledger::Open(db) = &self.ledger
-                && db.finish(committed, now).is_ok()
-            {
-                self.recovery.republished += 1;
-            }
+        if let Some(snapshot) = &self.committed.snapshot {
+            self.store.finish_pending(pending, snapshot, now);
         }
-        if !left.is_empty() {
-            self.settle_left(left, now);
+        if !disposition.tell_left_under_way.is_empty() {
+            let events = settle_left_over_attempts(&mut self.supervisor, disposition.tell_left_under_way, now);
+            self.attempts.extend(left_attempts.into_iter().map(|load| (load.attempt.clone(), load)));
+            self.record(&events, now, None);
         }
-    }
-
-    /// The loads the last run of the application `left` under way. Of an engine it has end it records that this was
-    /// planned ([`Self::host_code_let_go`]), so it went without a word.
-    fn settle_left(&mut self, left: Vec<HostCodeAttemptRecord>, now: UtcTimestamp) {
-        let begun = left.iter().map(|load| BeginAttempt {
-            attempt_id: load.attempt.clone(),
-            package_id: load.package.id.clone(),
-            generation: load.generation,
-            started_at: load.started_at,
-        });
-        let events = self.supervisor.left_under_way(begun, now);
-        self.attempts.extend(left.into_iter().map(|load| (load.attempt.clone(), load)));
-        self.record(&events, now, None);
     }
 
     pub const fn recovery(&self) -> LedgerRecovery {
-        self.recovery
+        self.store.recovery()
     }
 
     /// How many package manifests were read from the ledger so far.
     pub const fn manifest_scans(&self) -> u64 {
-        self.manifest_scans.get()
+        self.store.manifest_scans()
     }
 
     /// The open ledger, or `None` when this data root has none yet.
     fn existing(&self) -> Result<Option<&PackagesDb>, CustomizationError> {
-        match &self.ledger {
-            Ledger::Open(db) => Ok(Some(db)),
-            Ledger::NotCreated => Ok(None),
-            Ledger::Unavailable(error) => Err(CustomizationError::LedgerUnavailable(*error)),
-        }
+        self.store.existing().map_err(CustomizationError::LedgerUnavailable)
     }
 
     /// The ledger a change writes to, created (and recovered) on the first change.
     fn db(&mut self, at: UtcTimestamp) -> Result<&PackagesDb, CustomizationError> {
-        if matches!(self.ledger, Ledger::NotCreated) {
-            self.ledger = match (self.create)() {
-                Ok(db) => Ledger::Open(Box::new(db)),
-                Err(error) => return Err(CustomizationError::LedgerUnavailable(error)),
-            };
-            self.recover(at, false);
+        if let Some(recovered) =
+            self.store.ensure_open(at, TRUST_PROMPT_VERSION).map_err(CustomizationError::LedgerUnavailable)?
+        {
+            self.apply_recovered(recovered, at, false);
         }
-        match &self.ledger {
-            Ledger::Open(db) => Ok(db),
-            Ledger::NotCreated => Err(CustomizationError::SnapshotUnpublished),
-            Ledger::Unavailable(error) => Err(CustomizationError::LedgerUnavailable(*error)),
-        }
+        self.existing()?.ok_or(CustomizationError::SnapshotUnpublished)
     }
 
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, CustomizationError> {
-        Ok(self.existing()?.map(|db| db.is_tombstoned(id)).transpose()?.unwrap_or(false))
+        Ok(self.store.is_tombstoned(id)?)
     }
 
     /// Writes a consistent copy of the open ledger into the backups folder of its data root and says
     /// where it is, or `None` when this data root has no ledger yet.
     pub fn back_up(&self, at: UtcTimestamp) -> Result<Option<PathBuf>, CustomizationError> {
-        Ok(self.existing()?.map(|db| db.backup(at)).transpose()?)
+        Ok(self.store.back_up(at)?)
     }
 
     /// [`Self::view`] with its place among all of them: looks reach the pages over lanes and may arrive in
@@ -2200,16 +1828,7 @@ impl ExtensionsHost {
                 cloud: runtime.map(cloud_of).unwrap_or_default(),
                 awaits_code_consent: self.awaits_code_consent(package),
                 options: runtime
-                    .map(|runtime| {
-                        let is_enabled = package.enabled
-                            && (package.components.is_empty() || package.components.iter().any(|c| c.enabled));
-                        options_of(
-                            runtime,
-                            is_enabled,
-                            self.committed.readable_secrets_of(&package.key),
-                            self.committed.unavailable_secrets_of(&package.key),
-                        )
-                    })
+                    .map(|runtime| options_of(runtime, is_package_on(package), self.committed.secrets.of(&package.key)))
                     .unwrap_or_default(),
                 update: self.update_of(package),
                 is_withdrawn: self.is_withdrawn(package),
@@ -2241,9 +1860,10 @@ impl ExtensionsHost {
             turned: self.turns.turned().to_vec(),
             builtin: self.committed.builtin.clone(),
             is_not_loaded: self.loads.is_behind(),
-            is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
-            key_store_unavailable: !self.committed.unavailable_secrets.is_empty(),
+            is_unreadable: self.store.is_unreadable(),
+            key_store_unavailable: self.committed.secrets.has_waiting(),
             engine: self.present(),
+            install_ended_by_account_change: self.install_account.has_ended_notice(),
         }
     }
 
@@ -2251,22 +1871,13 @@ impl ExtensionsHost {
     /// are committed.
     fn publish(&self, proof: &LedgerCommit) -> Result<(), CustomizationError> {
         let snapshot = self.committed.snapshot.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
-        let Ledger::Open(db) = &self.ledger else { return Err(CustomizationError::SnapshotUnpublished) };
-        project_skills(snapshot)?;
-        self.snapshot.publish_typed(proof, snapshot).map_err(|_| CustomizationError::SnapshotUnpublished)?;
-        // What cannot be removed now is with the next change.
-        db.sweep_skills(snapshot);
-        Ok(())
+        Ok(self.store.publish(proof, snapshot)?)
     }
 
     /// Says to the engine that starts that nothing is installed, where there is no ledger: nothing was published
     /// then, and without any snapshot it runs none of the connectors of the user's own configuration either.
     pub fn tell_nothing_installed(&self) {
-        if matches!(self.ledger, Ledger::NotCreated) {
-            // A folder it cannot be written to takes the configuration of the engine no more either, which ends
-            // that start.
-            self.snapshot.publish_nothing_installed().ok();
-        }
+        self.store.tell_nothing_installed();
     }
 
     /// Republishes from `committed` and finishes it. A read or publication that fails leaves the
@@ -2293,7 +1904,7 @@ impl ExtensionsHost {
     fn install_with(
         &mut self,
         install: &PackageInstall,
-        trees: &[Tree<'_>],
+        trees: &[PackageTree<'_>],
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
@@ -2308,17 +1919,12 @@ impl ExtensionsHost {
                 }
             }
         }
-        let db = self.db(at)?;
-        let prepared = db.begin(TxOp::Install, at)?;
-        let written = trees.iter().try_for_each(write_tree);
-        let committed = match written.and_then(|()| Ok(db.install_package_tx(&prepared, &record, at)?)) {
-            Ok(committed) => committed,
-            Err(error) => {
-                // The prepared entry is rolled back; nothing it would have written is visible.
-                db.abort(&prepared, at).ok();
-                return Err(error);
-            }
-        };
+        let committed = self.db(at)?.commit_package_files(&record, trees, None, make_executable, at).map_err(
+            |error| match error {
+                PackageCommitError::FilesUnwritten(failure) => CustomizationError::FilesUnwritten(failure),
+                PackageCommitError::Ledger(error) => CustomizationError::Ledger(error),
+            },
+        )?;
         // The new rows carry no trip: the replaced version's quarantine no longer applies.
         self.supervisor.package_upgraded(&record.package_id);
         self.forget_connectors(|key, _| key.id == record.package_id);
@@ -2384,16 +1990,6 @@ impl ExtensionsHost {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
-        for (id, value) in &entered.secrets {
-            if value.expose_secret().len() > MAX_SECRET_BYTES {
-                let title = offered
-                    .iter()
-                    .find(|setting| setting.secret() == Some(id.as_str()))
-                    .map(|setting| setting.title.clone())
-                    .unwrap_or_else(|| id.clone());
-                return Err(CustomizationError::Setting(SettingRefusal::Invalid(title)));
-            }
-        }
         let options = entered.options.into_iter().map(|(option, value)| (option, value.to_string())).collect();
         let config = PackageConfig { options, secrets: entered.secrets };
         let committed = self.db(at)?.save_package_config(key, &config, at)?;
@@ -2505,7 +2101,7 @@ impl ExtensionsHost {
 
     /// Whether the ledger saw a later one of the documents of `set` than are in it.
     fn is_behind(&self, trust: &CatalogTrustState, set: &CoherentCatalogSet) -> bool {
-        let Ledger::Open(db) = &self.ledger else { return false };
+        let Ok(Some(db)) = self.store.existing() else { return false };
         let documents = [
             ("trust", trust.committed_trust().map(|held| held.document.sequence)),
             ("advisories", trust.committed_advisories().map(|held| held.document.sequence)),
@@ -2532,6 +2128,7 @@ impl ExtensionsHost {
         self.looks = previous.looks;
         self.services = previous.services.clone();
         self.shelf = std::mem::take(&mut previous.shelf);
+        self.install_account = std::mem::take(&mut previous.install_account);
         self.runtime = previous.runtime.take();
         if let Some(runtime) = &self.runtime {
             runtime.retire(|_| true);
@@ -2566,9 +2163,9 @@ impl ExtensionsHost {
         let (Some(source), Some(mut trust)) = (self.services.catalog.clone(), self.shelf.trust.clone()) else {
             return Err(CustomizationError::NotConnected("plugin catalog"));
         };
-        let marks = LedgerMarks { db: self.db(at)?, at, refused: Mutex::new(None) };
+        let marks = LedgerMarks::new(self.db(at)?, at);
         let set = trust.advance(candidate, clock, source.verifier.as_ref(), &marks);
-        let refused = *lock(&marks.refused);
+        let refused = marks.refused();
         let anchor = trust.anchor().cloned();
         self.shelf.trust = Some(trust);
         if self.shelf.set.as_ref().is_some_and(|set| self.is_taken_back(set, at)) {
@@ -2647,10 +2244,39 @@ impl ExtensionsHost {
 
     // ── installing ───────────────────────────────────────────────────────────────────────────
 
+    /// The active account changed to `epoch` (from `previous` to `current`). Waiting install cards
+    /// and in-flight installs of earlier accounts end immediately so no other account takes them over
+    /// or shares their result, and the departed account is remembered to be told once when it returns.
+    pub fn account_changed(
+        &mut self,
+        epoch: AccountEpoch,
+        previous: Option<codepuppy_contracts::entities::AccountId>,
+        current: Option<codepuppy_contracts::entities::AccountId>,
+    ) {
+        let had_waiting = self.requested.iter().any(|asked| asked.account != epoch)
+            || self.consents.values().any(|waiting| waiting.account != epoch);
+        if !self.install_account.changed(epoch, previous, current, had_waiting) {
+            return;
+        }
+        let accounts = &self.install_account;
+        self.requested.retain(|asked| accounts.standing(asked.account) == AccountStanding::Current);
+        self.consents.retain(|_, waiting| accounts.standing(waiting.account) == AccountStanding::Current);
+        self.running.retain(|run| accounts.standing(run.account) == AccountStanding::Current);
+    }
+
+    /// Consumes the ended-by-account-change notice for the active account so the page shows it once.
+    pub fn take_ended_notice(&mut self) -> bool {
+        self.install_account.take_ended_notice()
+    }
+
     /// The install of `subject` that `account` waits for already, while it has not ended.
     fn on_its_way(&mut self, subject: &InstallSubject, account: AccountEpoch) -> Option<AwaitedInstall> {
-        self.running.retain(|run| run.install.end().is_none());
-        let same = |run: &&RunningInstall| run.subject == *subject && run.account == account;
+        let accounts = &self.install_account;
+        self.running
+            .retain(|run| run.install.end().is_none() && accounts.standing(run.account) == AccountStanding::Current);
+        let same = |run: &&RunningInstall| {
+            accounts.relation(account, subject, run.account, &run.subject) == InstallRelation::SameInstall
+        };
         self.running.iter().find(same).map(|run| run.install.clone())
     }
 
@@ -2663,13 +2289,17 @@ impl ExtensionsHost {
         install.map_or(0, |run| Arc::strong_count(&run.install.0))
     }
 
-    /// Takes back the question the user was asked about `subject`, in a window or for a chat: who asks for it
-    /// now goes on with the answer whoever asked first waits for.
-    fn take_question(&mut self, subject: &InstallSubject) -> InstallAnswer {
-        if let Some(at) = self.requested.iter().position(|asked| asked.subject == *subject) {
+    /// Takes back the question the user of `account` was asked about `subject`, in a window or for a chat:
+    /// who asks for it now under the same account goes on with the answer whoever asked first waits for.
+    fn take_question(&mut self, subject: &InstallSubject, account: AccountEpoch) -> InstallAnswer {
+        let accounts = &self.install_account;
+        let same = |owner, held: &InstallSubject| {
+            accounts.relation(account, subject, owner, held) == InstallRelation::SameInstall
+        };
+        if let Some(at) = self.requested.iter().position(|asked| same(asked.account, &asked.subject)) {
             return self.requested.remove(at).answer;
         }
-        let asked = self.consents.iter().find(|(_, waiting)| waiting.subject() == *subject);
+        let asked = self.consents.iter().find(|(_, waiting)| same(waiting.account, &waiting.subject()));
         let asked = asked.map(|(window, _)| *window).and_then(|window| self.consents.remove(&window));
         asked.map(|waiting| waiting.answer).unwrap_or_default()
     }
@@ -2684,6 +2314,9 @@ impl ExtensionsHost {
         id: &PackageId,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
+        if self.install_account.standing(account) == AccountStanding::Gone {
+            return Err(CustomizationError::ConsentChanged);
+        }
         let offer = self.shelf.offer(id.as_str()).ok_or(CustomizationError::NotOffered)?;
         offer.package.definition.check_names().map_err(CustomizationError::Refused)?;
         let definition = Arc::new(offer.package.definition.clone());
@@ -2691,10 +2324,10 @@ impl ExtensionsHost {
         if let Some(install) = self.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let (consent, answer) = (InstallConsent::Package, self.take_question(&subject));
+        let (consent, answer) = (InstallConsent::Package, self.take_question(&subject, account));
         let asks = self.decide(&definition, project_in(&scope), consent, false) == InstallDecision::AsksUser;
         let source = PackageSource::Catalog(offer);
-        let install = PendingConsent { definition, notices: Vec::new(), scope, source, answer };
+        let install = PendingConsent { definition, notices: Vec::new(), scope, source, account, answer };
         if !asks {
             return self.go_on(install, consent, account);
         }
@@ -2711,6 +2344,9 @@ impl ExtensionsHost {
         plugin: ConvertedPlugin,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
+        if self.install_account.standing(account) == AccountStanding::Gone {
+            return Err(CustomizationError::ConsentChanged);
+        }
         let accepted = plugin.accept().map_err(CustomizationError::Import)?;
         let source = PackageSource::Import(accepted.files);
         let definition = Arc::new(accepted.definition);
@@ -2718,8 +2354,12 @@ impl ExtensionsHost {
         if let Some(install) = self.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let answer = self.take_question(&subject);
-        self.ask(window, open, PendingConsent { definition, notices: accepted.notices, scope, source, answer });
+        let answer = self.take_question(&subject, account);
+        self.ask(
+            window,
+            open,
+            PendingConsent { definition, notices: accepted.notices, scope, source, account, answer },
+        );
         Ok(InstallStep::AwaitsConsent)
     }
 
@@ -2735,6 +2375,9 @@ impl ExtensionsHost {
         consent: InstallConsent,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
+        if self.install_account.may_confirm(account, agreed.account) == AccountStanding::Gone {
+            return Err(CustomizationError::ConsentChanged);
+        }
         let subject = agreed.subject();
         let PendingConsent { definition, scope, source, answer, .. } = agreed;
         match self.decide(&definition, project_in(&scope), consent, false) {
@@ -2758,18 +2401,22 @@ impl ExtensionsHost {
             source,
             packages: roots.packages.clone(),
             runtime: roots.runtime.clone(),
-            order: InstallOrder { scope, consent, removals, answer },
+            order: InstallOrder { scope, consent, removals, account: Some(account), answer },
         })))
     }
 
     /// Takes on the install an engine of `account` asks for in a chat. The card the engine showed is no
     /// agreement this app knows of: nothing is fetched or written before the user confirms it on the page.
-    /// One that is on its way or that the user is asked about already is waited for, and not asked about twice.
+    /// One that is on its way or that the user of the same account is asked about already is waited for,
+    /// and not asked about twice.
     pub fn request_from_chat(
         &mut self,
         request: &HubInstallRequest,
         account: AccountEpoch,
     ) -> Result<AwaitedInstall, HubInstallRefusal> {
+        if self.install_account.standing(account) == AccountStanding::Gone {
+            return Err(HubInstallRefusal::Unavailable);
+        }
         // A plugin made in a chat has to be packaged first, which only the kernel can.
         let HubInstallRef::Id { id } = &request.subject else { return Err(HubInstallRefusal::Unavailable) };
         if request.connector.is_some() || self.shelf.packages.is_empty() {
@@ -2798,30 +2445,40 @@ impl ExtensionsHost {
         if let Some(install) = self.on_its_way(&subject, account) {
             return Ok(install);
         }
-        let in_chat = self.requested.iter().find(|asked| asked.subject == subject).map(|asked| &asked.answer);
-        let on_page = || self.consents.values().find(|asked| asked.subject() == subject).map(|asked| &asked.answer);
+        let accounts = &self.install_account;
+        let same = |owner, held: &InstallSubject| {
+            accounts.relation(account, &subject, owner, held) == InstallRelation::SameInstall
+        };
+        let in_chat =
+            self.requested.iter().find(|asked| same(asked.account, &asked.subject)).map(|asked| &asked.answer);
+        let on_page =
+            || self.consents.values().find(|asked| same(asked.account, &asked.subject())).map(|asked| &asked.answer);
         if let Some(answer) = in_chat.or_else(on_page) {
             return Ok(answer.awaited());
         }
         let answer = InstallAnswer::default();
         let awaited = answer.awaited();
-        self.requested.push(RequestedInstall { request: request.request_id.clone(), offer, subject, answer });
+        self.requested.push(RequestedInstall { request: request.request_id.clone(), offer, subject, account, answer });
         Ok(awaited)
     }
 
     /// The user confirmed what the engine asked for under `request`: for all projects or for the one that
-    /// is open as `scope`. That covers the very definition they were shown, with the code it runs.
+    /// is open as `scope`. That covers the very definition they were shown, with the code it runs, only
+    /// while the same account is active.
     pub fn confirm_request(
         &mut self,
         request: &str,
         scope: LedgerScope,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
-        let at = self.requested.iter().position(|asked| asked.request == request);
+        let accounts = &self.install_account;
+        let at = self.requested.iter().position(|asked| {
+            asked.request == request && accounts.may_confirm(account, asked.account) == AccountStanding::Current
+        });
         let RequestedInstall { offer, answer, .. } = self.requested.remove(at.ok_or(CustomizationError::RequestGone)?);
         let definition = Arc::new(offer.package.definition.clone());
         let source = PackageSource::Catalog(offer);
-        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source, answer };
+        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source, account, answer };
         self.go_on(agreed, InstallConsent::Definition, account)
     }
 
@@ -2832,13 +2489,17 @@ impl ExtensionsHost {
     }
 
     /// The user of `window` agreed to the definition `digest` names. Anything else that waits there
-    /// by now is not what they agreed to.
+    /// by now, or belonged to an earlier account, is not what they agreed to.
     pub fn allow_consent(
         &mut self,
         (window, account): (WindowId, AccountEpoch),
         digest: &Sha256Digest,
     ) -> Result<InstallStep, CustomizationError> {
-        if self.consents.get(&window).is_none_or(|waiting| waiting.definition.digest != *digest) {
+        let matches = self.consents.get(&window).is_some_and(|waiting| {
+            waiting.definition.digest == *digest
+                && self.install_account.may_confirm(account, waiting.account) == AccountStanding::Current
+        });
+        if !matches {
             return Err(CustomizationError::ConsentChanged);
         }
         let agreed = self.consents.remove(&window).ok_or(CustomizationError::ConsentChanged)?;
@@ -2862,9 +2523,7 @@ impl ExtensionsHost {
             return Ok(());
         }
         // What was unpacked is no package's. Not to have cleared it now is made up for by the next change.
-        if let Ledger::Open(db) = &self.ledger {
-            db.recover_incomplete_transactions(at).ok();
-        }
+        self.store.sweep_uncommitted(at);
         if let Err(error) = &installed {
             answer.failed(error);
         }
@@ -2874,7 +2533,10 @@ impl ExtensionsHost {
     /// Returns whether the package is installed now.
     fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
         let PackageFiles { definition, code, set, order, .. } = package;
-        let InstallOrder { scope, consent, removals, .. } = order;
+        let InstallOrder { scope, consent, removals, account, .. } = order;
+        if account.is_some_and(|owner| self.install_account.standing(owner) == AccountStanding::Gone) {
+            return Ok(false);
+        }
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         // It may have been published again since, by a catalog that still holds.
         let is_offered = self.shelf.packages.iter().any(|offer| offer.definition.digest == definition.digest);
@@ -3021,7 +2683,7 @@ impl ExtensionsHost {
         work: impl FnOnce(&mut SkillConsents, &LedgerConsents<'_>) -> T,
     ) -> Result<T, CustomizationError> {
         let mut skills = std::mem::take(&mut self.skills);
-        let done = self.existing().map(|db| work(&mut skills, &LedgerConsents { db, at }));
+        let done = self.existing().map(|db| work(&mut skills, &LedgerConsents::new(db, at)));
         self.skills = skills;
         done
     }
@@ -3064,104 +2726,6 @@ fn seen_skill(key: &SkillKey, server_name: &str, entry: &RemoteSkill, root: Opti
         name: entry.frontmatter.name.clone(),
         description: entry.frontmatter.description.clone(),
         content,
-    }
-}
-
-/// The consents to skills in the ledger; `None` while there is no ledger, and then nothing was agreed to.
-struct LedgerConsents<'a> {
-    db: Option<&'a PackagesDb>,
-    at: UtcTimestamp,
-}
-
-impl LedgerConsents<'_> {
-    /// Stands for a consent that was withdrawn: the ledger only replaces a consent, and no skill has this
-    /// for its digest, which is always one of a JSON array.
-    fn withdrawn() -> Sha256Digest {
-        Sha256Digest::hash_bytes(b"codepuppy.skill-consent.withdrawn")
-    }
-
-    fn row(key: &SkillKey) -> SkillConsentKey {
-        let scope = match &key.scope {
-            SkillScope::Global => ConsentScope::Global,
-            SkillScope::Project(project) => ConsentScope::Project(project.clone()),
-        };
-        SkillConsentKey { scope, server_key: key.server.clone(), skill_id: key.uri.clone() }
-    }
-}
-
-impl SkillConsentLedger for LedgerConsents<'_> {
-    type Error = PackagesDbError;
-
-    fn consented(&self, key: &SkillKey) -> Result<Option<Sha256Digest>, PackagesDbError> {
-        let held = self.db.map(|db| db.mcp_skill_consent(&Self::row(key))).transpose()?.flatten();
-        Ok(held.filter(|content| *content != Self::withdrawn()))
-    }
-
-    fn record(&self, key: &SkillKey, content: &Sha256Digest) -> Result<(), PackagesDbError> {
-        let db = self.db.ok_or(PackagesDbError::InvalidInput)?;
-        db.record_mcp_skill_consent_tx(&Self::row(key), content, self.at)
-    }
-
-    fn withdraw(&self, key: &SkillKey) -> Result<(), PackagesDbError> {
-        match (self.db, self.consented(key)?) {
-            (Some(db), Some(_)) => db.record_mcp_skill_consent_tx(&Self::row(key), &Self::withdrawn(), self.at),
-            _ => Ok(()),
-        }
-    }
-}
-
-/// Keeps the durable high-water marks of verified catalog documents in the ledger, so an older
-/// publication is refused after a restart too.
-struct LedgerMarks<'a> {
-    db: &'a PackagesDb,
-    at: UtcTimestamp,
-    /// Why the ledger took no mark, in its own words.
-    refused: Mutex<Option<PackagesDbError>>,
-}
-
-impl LedgerMarks<'_> {
-    fn mark(
-        &self,
-        document: &str,
-        signed: &SignedDocument,
-        (sequence, expires): (u64, UtcTimestamp),
-        target: Option<ChannelTarget>,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        let record = ChannelStateRecord {
-            document: document.to_owned(),
-            sequence,
-            sha256: signed.digest(),
-            expires,
-            verified_at: self.at,
-            target,
-        };
-        self.db.update_channel_state_tx(&record).map(|_| ()).map_err(|error| {
-            *lock(&self.refused) = Some(error);
-            MutationFailure::definite(StorageFailure::Other)
-        })
-    }
-}
-
-impl CatalogStorePort for LedgerMarks<'_> {
-    fn persist_trust(&self, trust: &SignedDocument) -> Result<(), MutationFailure<StorageFailure>> {
-        let document: CatalogTrustV1 =
-            serde_json::from_slice(&trust.body).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        self.mark("trust", trust, (document.sequence, document.expires_at), None)
-    }
-
-    fn persist_advisories(&self, advisories: &SignedDocument) -> Result<(), MutationFailure<StorageFailure>> {
-        let document: CatalogAdvisoriesV1 =
-            serde_json::from_slice(&advisories.body).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        self.mark("advisories", advisories, (document.sequence, document.expires_at), None)
-    }
-
-    fn persist_coherent_set(&self, set: &CoherentCatalogSet) -> Result<(), MutationFailure<StorageFailure>> {
-        let (snapshot, metadata) = (&set.snapshot, &set.metadata);
-        self.mark("snapshot", &set.snapshot_signed, (snapshot.sequence, snapshot.expires_at), None)?;
-        let target =
-            ChannelTarget { catalog_version: metadata.target.catalog_version.clone(), sha256: metadata.target.sha256 };
-        // Only the stable channel is ever asked for.
-        self.mark("channel:stable", &set.metadata_signed, (metadata.sequence, metadata.expires_at), Some(target))
     }
 }
 

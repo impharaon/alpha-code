@@ -11,7 +11,22 @@ import type { RustWorkspaces } from "./upstream-inventory"
 
 export type ModuleStandards = typeof moduleStandardsBaseline
 export type CapabilityWiring = typeof capabilityWiring
-export type PortTarget = ModuleStandards["portTargets"][number] & { proposed?: boolean }
+export type PortTarget = {
+  symbol: string
+  consumer?: string
+  definedBy?: string
+  consumers?: string[]
+  consumerUses?: Record<string, string[]>
+  implementedBy?: string
+  provider: string
+  proposed?: boolean
+}
+export function portDefiner(port: PortTarget): string {
+  return port.definedBy ?? port.consumer ?? ""
+}
+export function portConsumers(port: PortTarget): string[] {
+  return port.consumers ?? (port.consumer ? [port.consumer] : [])
+}
 export type FoundationInputs = {
   moduleStandards: ModuleStandards
   capabilityWiring: CapabilityWiring
@@ -54,14 +69,32 @@ export function checkFoundation(policy: Policy, inputs: FoundationInputs) {
   assert.deepEqual(modules.publicSurface.feature.entry, ["ViewProps", "FeatureAction", "view"], "G5 feature entry drifted")
 
   const ports = new Map<string, PortTarget>()
+  const domains: Record<string, string[]> = policy.adapter_domains
   for (const item of modules.portTargets as PortTarget[]) {
     assert(!ports.has(item.symbol), "G5 duplicate port target " + item.symbol)
-    assert(layers.domain!.includes(item.consumer), "G5 port " + item.symbol + " consumer is not a domain: " + item.consumer)
+    const definer = portDefiner(item)
+    assert(layers.domain!.includes(definer), "G5 port " + item.symbol + " consumer is not a domain: " + definer)
     assert(layers.adapter!.includes(item.provider), "G5 port " + item.symbol + " provider is not an adapter: " + item.provider)
-    const domain = item.consumer.replace(/^codepuppy-/, "")
-    const domains: Record<string, string[]> = policy.adapter_domains
+    const domain = definer.replace(/^codepuppy-/, "")
     assert(domains[item.provider]?.includes(domain),
-      "G5 port " + item.symbol + " provider " + item.provider + " may not serve " + item.consumer)
+      "G5 port " + item.symbol + " provider " + item.provider + " may not serve " + definer)
+    const consumers = portConsumers(item)
+    assert(consumers.length > 0, "G5 port " + item.symbol + " has no consumers")
+    for (const c of consumers) {
+      assert(c === definer || (layers.adapter!.includes(c) && domains[c]?.includes(domain)),
+        "G5 port " + item.symbol + " consumer " + c + " may not consume " + definer)
+    }
+    if (item.consumerUses) {
+      assert.deepEqual(sorted(Object.keys(item.consumerUses)), sorted(consumers), "G5 port " + item.symbol + " consumerUses keys mismatch")
+      for (const [c, uses] of Object.entries(item.consumerUses)) {
+        assert(Array.isArray(uses) && uses.length > 0 && uses.every(u => typeof u === "string" && u.length > 0),
+          "G5 port " + item.symbol + " empty consumerUses for " + c)
+      }
+    }
+    if (item.implementedBy) {
+      assert(layers.application!.includes(item.implementedBy) || item.implementedBy === item.provider,
+        "G5 port " + item.symbol + " invalid implementedBy: " + item.implementedBy)
+    }
     assert.match(item.symbol, /^[A-Z][A-Za-z0-9]*(?:::[a-z_][a-z0-9_]*)?$/, "G5 malformed port symbol " + item.symbol)
     ports.set(item.symbol, item)
   }
@@ -87,7 +120,7 @@ export function checkFoundation(policy: Policy, inputs: FoundationInputs) {
     }
     for (const name of item.ports) {
       const port = ports.get(name)
-      assert(port && port.consumer === item.domain && item.adapters.includes(port.provider),
+      assert(port && portDefiner(port) === item.domain && item.adapters.includes(port.provider),
         "G5 invalid port " + item.id + "/" + name)
       used.add(name)
     }

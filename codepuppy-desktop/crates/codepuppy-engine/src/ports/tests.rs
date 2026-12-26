@@ -399,6 +399,29 @@ fn an_unanswered_prompt_is_ambiguous_and_only_ever_looked_up() {
 }
 
 #[test]
+fn probe_queued_distinguishes_inbox_item_from_delivered_message_and_absent() {
+    use codepuppy_session::QueuedProbe;
+
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/session/ses_1/message/msg_delivered" => {
+            ok(json!({ "id": "msg_delivered", "sessionID": "ses_1", "role": "user" }))
+        }
+        "GET /api/session/ses_1/message/msg_queued" | "GET /api/session/ses_1/message/msg_absent" => {
+            error(404, "MessageNotFoundError")
+        }
+        "GET /api/session/ses_1/inbox" => ok(json!([
+            { "id": "msg_queued", "sessionID": "ses_1", "payload": { "text": "waiting" } }
+        ])),
+        _ => error(404, "NotFound"),
+    });
+    let engine = external(&server);
+    let ses = SessionId::new("ses_1").unwrap();
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_delivered").unwrap()), QueuedProbe::Delivered);
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_queued").unwrap()), QueuedProbe::StillQueued);
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_absent").unwrap()), QueuedProbe::Absent);
+}
+
+#[test]
 fn nothing_is_sent_once_the_connection_is_closed_or_when_no_engine_listens() {
     let server = prompting(admitted);
     let engine = external(&server);
@@ -675,6 +698,92 @@ fn a_waiting_message_goes_out_in_the_tier_that_shows() {
     assert_eq!(asked(PermissionTier::ReadOnly, build.clone(), false), (false, vec![readonly, build], agent));
 }
 
+/// Engine half for I-41 tier enforcement: when an earlier unanswered prompt may have left the session in
+/// `codepuppy-unsandboxed`, SendNow, Compact and Submit each switch the session agent to the user's choice
+/// BEFORE starting the turn (and Compact rolls the agent back if compaction fails).
+#[test]
+fn send_now_compact_and_submit_switch_off_unsandboxed_before_running() {
+    const AGENT: &str = "POST /api/session/ses_1/agent";
+    const GO_ON: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    const COMPACT: &str = "POST /api/session/ses_1/compact";
+    const PROMPT: &str = "POST /api/session/ses_1/prompt";
+
+    // 1) SendNow: session is in FullUnsandboxed, user picked Ask -> switches to Ask BEFORE interrupt/steer.
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": UNSANDBOXED_AGENT })),
+            GO_ON => ok(json!({ "interrupted": true })),
+            _ => no_content(),
+        });
+        assert_eq!(external(&server).control(&send_now(Some(PermissionTier::Ask), true)), Ok(()));
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, GO_ON].contains(&&**line));
+        assert_eq!((agents, first), (vec![json!(ASK_AGENT)], Some(AGENT.to_owned())));
+    }
+
+    // 2) Compact: session is in FullUnsandboxed, user picked Ask -> switches to Ask BEFORE POST /compact,
+    // and rolls back to FullUnsandboxed if POST /compact fails.
+    for (compact_ok, expected_agents) in
+        [(true, vec![json!(ASK_AGENT)]), (false, vec![json!(ASK_AGENT), json!(UNSANDBOXED_AGENT)])]
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": UNSANDBOXED_AGENT })),
+            "GET /api/session/ses_1/inbox" => ok(json!([])),
+            COMPACT if compact_ok => no_content(),
+            COMPACT => error(500, "UnknownError"),
+            _ => no_content(),
+        });
+        let control = EngineControl::Compact {
+            session: SessionId::new("ses_1").unwrap(),
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+            tier: Some(PermissionTier::Ask),
+        };
+        assert_eq!(external(&server).control(&control).is_ok(), compact_ok);
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, COMPACT].contains(&&**line));
+        assert_eq!(
+            (agents, first),
+            (expected_agents, Some(AGENT.to_owned())),
+            "compact_ok={compact_ok}: must switch to Ask before compacting"
+        );
+    }
+
+    // 3) Submit: session is in FullUnsandboxed, user picked Auto -> switches to build BEFORE POST /prompt.
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({
+                "id": "ses_1",
+                "agent": UNSANDBOXED_AGENT,
+                "location": { "directory": "/work/repo" }
+            })),
+            PROMPT => admitted(request),
+            _ => no_content(),
+        });
+        let submission = PromptSubmissionSnapshot {
+            message_id: MessageId::new("msg_3").unwrap(),
+            session_id: Some(SessionId::new("ses_1").unwrap()),
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+            delivery: PromptDelivery::Queue,
+            text: String::from("next"),
+            parts: Vec::new(),
+            agent: Some(String::from("build")),
+            tier: Some(PermissionTier::Auto),
+            model: None,
+            variant: None,
+        };
+        assert_eq!(external(&server).submit(&submission), PromptAdmission::Admitted);
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, PROMPT].contains(&&**line));
+        assert_eq!((agents, first), (vec![json!("build")], Some(AGENT.to_owned())));
+    }
+}
+
 /// The turn is ended before the message goes out: one that had taken it in would be ended with it. Whoever let it
 /// steer, and once it is in the chat, it needs no more. The statuses are those of
 /// `packages/server/src/handlers/session.ts`.
@@ -739,7 +848,8 @@ fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
     );
     assert_eq!(server.requests()[2].json(), json!({ "messageID": "msg_1" }));
 
-    // It works, and goes on for a while after it was told to stop.
+    // I-46 (T15): when a turn is still ending, revert sends POST /revert/stage ONCE, interrupts once,
+    // and reports ControlFailure::Busy instead of repeating the write on a timer inside the engine port.
     let busy = Mutex::new(3);
     let server = alone(move |request| {
         let mut busy = busy.lock().unwrap();
@@ -752,8 +862,12 @@ fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
             _ => staged(),
         }
     });
-    assert_eq!(external(&server).control(&revert), Ok(()));
-    assert_eq!(server.lines(), [HELPERS, ACTIVE, stage, interrupt, stage, stage, stage], "stopped once");
+    assert_eq!(external(&server).control(&revert), Err(ControlFailure::Busy));
+    assert_eq!(
+        server.lines(),
+        [HELPERS, ACTIVE, stage, interrupt],
+        "revert writes once, interrupts once, and answers Busy without looping on a timer"
+    );
 
     let outcome = |reply: fn() -> Reply| {
         let server = alone(move |_| reply());
@@ -1212,8 +1326,12 @@ fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
         _ => admitted(request),
     });
     let project = CanonicalDirectory::new("/work/project-b").unwrap();
-    let question =
-        Question { staged: staged(), workspace_directory: Some(project), text: String::from("when is that?") };
+    let question = Question {
+        staged: staged(),
+        workspace_directory: Some(project.clone()),
+        model: None,
+        text: String::from("when is that?"),
+    };
     let engine = external(&server);
     assert_eq!(engine.ask(&question), Ok(()));
     assert!(engine.remove(&question.staged));
@@ -1228,6 +1346,22 @@ fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
             "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
         })
     );
+    // When a model is named for the question, the session carries it so the engine cannot fall back to another payer.
+    let keyed_server = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session" => ok(json!({ "id": "ses_1" })),
+        _ => admitted(request),
+    });
+    let keyed = Question {
+        staged: staged(),
+        workspace_directory: Some(project),
+        model: Some(codepuppy_contracts::models::EngineModelRef {
+            provider_id: codepuppy_contracts::models::ProviderId::new("lab").unwrap(),
+            model_id: codepuppy_contracts::models::ModelId::new("lab-1").unwrap(),
+        }),
+        text: String::from("when is that?"),
+    };
+    assert_eq!(external(&keyed_server).ask(&keyed), Ok(()));
+    assert_eq!(keyed_server.requests()[0].json()["model"], json!({ "providerID": "lab", "id": "lab-1" }));
     // It starts at once, as what a person sends does.
     assert_eq!(
         requests[1].json(),

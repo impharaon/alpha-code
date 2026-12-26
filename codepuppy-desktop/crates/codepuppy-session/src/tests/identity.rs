@@ -1416,3 +1416,250 @@ fn a_late_arriving_attachment_digest_is_not_treated_as_a_change() {
     };
     assert_ne!(changed_id, second_first, "a genuinely changed revision still mints a new id");
 }
+
+/// A message waits. One with full access goes out after it and its answer is lost, so the engine may have switched the
+/// chat to that. The user picks Ask and has the waiting one sent at once: the engine is asked to switch, and Ask is what
+/// the next message goes out in, whatever became of the lost one.
+#[test]
+fn what_the_user_chose_since_an_unclear_attempt_counts_for_send_now_and_stays() {
+    use codepuppy_contracts::entities::InboxItemId;
+
+    use super::timeline::live;
+    use crate::SessionEffect;
+    use crate::dock::{DockEffect, InboxEvent, QueuedPrompt};
+    use crate::timeline::TimelineEvent;
+
+    let mut seen = Vec::new();
+    for first in [PermissionTier::Auto, PermissionTier::Ask] {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let (chat, ses) = (key(1, Some("ses_1")), session("ses_1"));
+        let answers = [PromptAdmission::Admitted, ambiguous(AmbiguousCause::Timeout)];
+        let engine = ScriptedEngine::new(answers, ReconcileOutcome::StillUnknown);
+        sessions.apply_live_event(ses.clone(), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: None }));
+        let send = |sessions: &mut SessionService, text: &str, tier| {
+            sessions.apply(Command::SelectTier { key: chat.clone(), tier }).unwrap();
+            sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap()
+        };
+        let SubmitOutcome::Admitted { message_id: waits, .. } = send(&mut sessions, "waits", first) else { panic!() };
+        let item = InboxItemId::new(waits.as_str()).unwrap();
+        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        sessions.apply_live_event(ses, live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
+        let lost = send(&mut sessions, "lost", PermissionTier::FullUnsandboxed);
+        assert!(matches!(lost, SubmitOutcome::Unconfirmed { .. }), "{lost:?}");
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+        sessions.take_effects();
+        sessions.apply(Command::SendNow { key: chat.clone(), directory: dir(), item }).unwrap();
+        let effects = sessions.take_effects();
+        let [SessionEffect::Dock(DockEffect::SendNow(request))] = effects.as_slice() else { panic!("{effects:?}") };
+        let told = (request.tier, request.is_chosen);
+        sessions.apply(Command::SendNowAnswered { request: request.clone(), result: Ok(()) }).unwrap();
+        seen.push((first, told, sessions.snapshot().tier(&chat)));
+    }
+    let ask = Some(PermissionTier::Ask);
+    assert_eq!(seen, [PermissionTier::Auto, PermissionTier::Ask].map(|first| (first, (ask, true), ask)));
+}
+
+/// One function answers which tier the engine may be in (wider tier assumed across unanswered sends),
+/// governing send, go back (revert + re-send), and a queued message that starts by itself.
+#[test]
+fn wider_tier_is_assumed_for_unanswered_sends_across_send_revert_and_queued_auto_start() {
+    use codepuppy_contracts::entities::InboxItemId;
+
+    use super::timeline::{generation, live, pid};
+    use crate::dock::{InboxEvent, QueuedPrompt};
+    use crate::timeline::{
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageFacts, MessageRole,
+        PartPayload, TextPart, TimelineEvent,
+    };
+
+    // 1) Queued message that may start by itself: admitted FullUnsandboxed + lost Ask -> engine may still
+    // be in FullUnsandboxed (wider), so `submitted_tier` stays FullUnsandboxed while `tier` shows Ask.
+    {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let (chat, ses) = (key(1, Some("ses_1")), session("ses_1"));
+        let engine = ScriptedEngine::new(
+            [PromptAdmission::Admitted, ambiguous(AmbiguousCause::Timeout)],
+            ReconcileOutcome::StillUnknown,
+        );
+        sessions.apply_live_event(ses.clone(), live(1, 1, TimelineEvent::ExecutionStarted { turn_id: None }));
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("waits") }).unwrap();
+        let SubmitOutcome::Admitted { message_id: waits, .. } =
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap()
+        else {
+            panic!()
+        };
+        let item = InboxItemId::new(waits.as_str()).unwrap();
+        let queued = QueuedPrompt { id: item.clone(), text: String::from("waits"), delivery: PromptDelivery::Queue };
+        sessions.apply_live_event(ses.clone(), live(1, 2, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued })));
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("lost ask") }).unwrap();
+        assert!(matches!(
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap(),
+            SubmitOutcome::Unconfirmed { .. }
+        ));
+        assert_eq!(
+            sessions.snapshot().submitted_tier(&chat),
+            Some(PermissionTier::FullUnsandboxed),
+            "lost narrower Ask must not hide that engine may still be in FullUnsandboxed"
+        );
+        assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+        // If `waits` starts by itself without Ask ever being confirmed, `submitted_tier` stays FullUnsandboxed
+        // and `tier` keeps Ask for the next send.
+        sessions.apply_live_event(ses.clone(), live(1, 3, TimelineEvent::Inbox(InboxEvent::Delivered { id: item })));
+        sessions.apply_live_event(
+            ses,
+            live(1, 4, TimelineEvent::MessageStarted { message_id: waits, role: MessageRole::User, turn_id: None }),
+        );
+        assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::FullUnsandboxed));
+        assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+    }
+
+    // 2) Cross-window unanswered FullUnsandboxed -> Send in Auto from another window must still switch engine.
+    {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let (w1, w2) = (key(1, Some("ses_2")), key(2, Some("ses_2")));
+        let engine = ScriptedEngine::new(
+            [PromptAdmission::Admitted, ambiguous(AmbiguousCause::Timeout), PromptAdmission::Admitted],
+            ReconcileOutcome::StillUnknown,
+        );
+        sessions.apply(Command::SelectTier { key: w1.clone(), tier: PermissionTier::Auto }).unwrap();
+        sessions.apply(Command::EditDraft { key: w1.clone(), text: String::from("first") }).unwrap();
+        sessions.submit_prompt(&w1, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+
+        sessions.apply(Command::SelectTier { key: w2.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+        sessions.apply(Command::EditDraft { key: w2.clone(), text: String::from("lost full") }).unwrap();
+        let SubmitOutcome::Unconfirmed { message_id: lost_full, .. } =
+            sessions.submit_prompt(&w2, dir(), PromptOrigin::Composer, &engine, &ids).unwrap()
+        else {
+            panic!()
+        };
+
+        assert_eq!(
+            sessions.snapshot().submitted_tier(&w1),
+            Some(PermissionTier::FullUnsandboxed),
+            "unanswered FullUnsandboxed from another window counts for this session"
+        );
+        sessions.apply(Command::SelectTier { key: w1.clone(), tier: PermissionTier::Auto }).unwrap();
+        sessions.apply(Command::EditDraft { key: w1.clone(), text: String::from("next auto") }).unwrap();
+        sessions.submit_prompt(&w1, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        assert_eq!(
+            engine.sent.lock().unwrap().last().unwrap().agent.as_deref(),
+            Some(ENGINE_AGENT),
+            "must explicitly name build to switch away from possibly-taken FullUnsandboxed"
+        );
+        assert_eq!(sessions.snapshot().submitted_tier(&w1), Some(PermissionTier::Auto));
+        // Late admission of the earlier lost FullUnsandboxed attempt must not roll back Auto.
+        sessions.settle_reconcile_probe(&lost_full, ReconcileOutcome::Accepted).unwrap();
+        assert_eq!(sessions.snapshot().submitted_tier(&w1), Some(PermissionTier::Auto));
+        assert_eq!(sessions.snapshot().tier(&w1), Some(PermissionTier::Auto));
+    }
+
+    // 3) Go back (edit_message / Revert) then re-send after an unanswered FullUnsandboxed send.
+    {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let (chat, ses) = (key(1, Some("ses_3")), session("ses_3"));
+        let msg_1 = MessageId::new("msg_000000000001").unwrap();
+        let history = HistorySnapshot {
+            generation: generation(1),
+            seq: EventSeq::new(5),
+            messages: vec![HistoryMessage {
+                id: msg_1.clone(),
+                role: MessageRole::User,
+                turn_id: None,
+                facts: MessageFacts::default(),
+                parts: vec![HistoryPart {
+                    id: pid("msg_1:text"),
+                    payload: PartPayload::Text(TextPart { text: String::from("orig") }),
+                }],
+            }],
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+            checkpoint: None,
+            last_agent: Some(crate::LastAgent { message_id: msg_1.clone(), agent: None }),
+            last_model: None,
+        };
+        sessions.apply_history(ses.clone(), history).unwrap();
+        let engine = ScriptedEngine::new(
+            [ambiguous(AmbiguousCause::Timeout), PromptAdmission::Admitted],
+            ReconcileOutcome::StillUnknown,
+        );
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("lost full") }).unwrap();
+        assert!(matches!(
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap(),
+            SubmitOutcome::Unconfirmed { .. }
+        ));
+        assert!(sessions.edit_message(&chat, &msg_1, |p| format!("file:///{p}")).is_some());
+        sessions.apply(Command::CheckpointAnswered { session: ses, result: Ok(()) }).unwrap();
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Auto }).unwrap();
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        assert_eq!(
+            engine.sent.lock().unwrap().last().unwrap().agent.as_deref(),
+            Some(ENGINE_AGENT),
+            "re-sending an edited message after a lost FullUnsandboxed must still switch engine to Auto"
+        );
+        assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::Auto));
+    }
+
+    // 4) Compact after an unanswered FullUnsandboxed send: requests user's choice (`Ask`), does NOT confirm
+    // on failure, confirms on Ok(()), and late admission of the earlier lost send cannot roll Ask back.
+    {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let (chat, ses) = (key(1, Some("ses_4")), session("ses_4"));
+        let engine = ScriptedEngine::new(
+            [PromptAdmission::Admitted, ambiguous(AmbiguousCause::Timeout)],
+            ReconcileOutcome::StillUnknown,
+        );
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Auto }).unwrap();
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("one") }).unwrap();
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("lost full") }).unwrap();
+        let SubmitOutcome::Unconfirmed { message_id: lost_full, .. } =
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap()
+        else {
+            panic!()
+        };
+        sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+        assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::FullUnsandboxed));
+
+        let control = sessions.compact_chat(&chat, dir()).unwrap();
+        assert_eq!(
+            control,
+            crate::EngineControl::Compact { session: ses.clone(), directory: dir(), tier: Some(PermissionTier::Ask) }
+        );
+        // Failed compact keeps the wider possible tier and does not drop the user's choice.
+        sessions
+            .apply(Command::CompactAnswered {
+                session: ses.clone(),
+                tier: Some(PermissionTier::Ask),
+                result: Err(crate::ControlFailure::Refused),
+            })
+            .unwrap();
+        assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::FullUnsandboxed));
+        assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+
+        // Succeeded compact confirms Ask; late admission of the earlier lost FullUnsandboxed cannot roll it back.
+        let control = sessions.compact_chat(&chat, dir()).unwrap();
+        assert_eq!(
+            control,
+            crate::EngineControl::Compact { session: ses.clone(), directory: dir(), tier: Some(PermissionTier::Ask) }
+        );
+        sessions
+            .apply(Command::CompactAnswered { session: ses, tier: Some(PermissionTier::Ask), result: Ok(()) })
+            .unwrap();
+        assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::Ask));
+        assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+        sessions.settle_reconcile_probe(&lost_full, ReconcileOutcome::Accepted).unwrap();
+        assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::Ask));
+        assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+    }
+}

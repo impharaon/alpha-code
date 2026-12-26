@@ -13,7 +13,7 @@ import runtimeTransitions from "./baseline/runtime-transitions.json"
 import rustWorkspaces from "./baseline/rust-workspaces.json"
 import lock from "./baseline/source.lock.json"
 import { readNativeModule, type NativeModule } from "./engine-native"
-import { checkFoundation, type FoundationInputs } from "./foundation"
+import { checkFoundation, type FoundationInputs, portDefiner } from "./foundation"
 import { checkG6, collectG6Violations } from "./g6"
 import { checkG7, collectEngineChanges, collectG7Violations, type RuntimeInputs } from "./g7"
 import { checkG8, collectG8Violations, G8_GATE } from "./g8"
@@ -47,6 +47,7 @@ import {
 import {
   checkG5,
   checkManifests,
+  checkNativeLayoutOwners,
   checkPolicy,
   checkRepoManifestLocations,
   collectG5Violations,
@@ -663,7 +664,7 @@ const foundation: FoundationInputs = {
 test("§6.8: all 15 architecture, runtime, permission and plan-table inputs are locked to one merged documentation commit", () => {
   expect(snapshotNames.length).toBe(15)
   expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
-  expect(lock.commit).toBe("4a69bd12547f29b9958857a0ab2fd7f280cf0015")
+  expect(lock.commit).toBe("ddb958e1d445ff5fa6970068170b8aa5dc2a4173")
   expect(verifySnapshot()).toBe(lock.commit)
   for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json", "permission-acceptance.json", "permission-evidence.schema.json", "plan-tables.json"]) {
     const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))
@@ -690,6 +691,13 @@ test("§6.8: module standards, capability wiring, Rust workspace classes and run
     ["G5 port AccountGateway consumer is not a domain: feature-account", inputs => {
       inputs.moduleStandards.portTargets[0]!.consumer = "feature-account"
     }],
+    ["G5 port CredentialSealer consumerUses keys mismatch", inputs => {
+      const cs = inputs.moduleStandards.portTargets.find(item => item.symbol === "CredentialSealer") as { consumerUses?: Record<string, string[]> }
+      delete cs.consumerUses!["codepuppy-platform"]
+    }],
+    ["G5 port Ports::persist_policy invalid implementedBy: codepuppy-account", inputs => {
+      (inputs.moduleStandards.portTargets.find(item => item.symbol === "Ports::persist_policy") as { implementedBy?: string }).implementedBy = "codepuppy-account"
+    }],
     ["G5 duplicate port target AccountGateway", inputs => {
       inputs.moduleStandards.portTargets.push({ ...inputs.moduleStandards.portTargets[0]! })
     }],
@@ -707,6 +715,27 @@ test("§6.8: module standards, capability wiring, Rust workspace classes and run
     mutate(copy)
     expect(() => checkFoundation(architecture, copy), expected).toThrow(expected)
   }
+})
+
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: eight nativeOnly paths match layout.rs and each has one storage writer; drift or non-storage literal fails", () => {
+  const real = readWorkspaceSources(realWorkspaceRoot)
+  expect(() => checkNativeLayoutOwners(real, architecture)).not.toThrow()
+  const missingDir = new Map(real).set("crates/codepuppy-storage/src/layout.rs", real.get("crates/codepuppy-storage/src/layout.rs")!.replace('"state/cloud"', '"state/other"'))
+  expect(() => checkNativeLayoutOwners(missingDir, architecture)).toThrow(/nativeOnly directory cloudState/)
+  const missingWriter = new Map(real).set("crates/codepuppy-storage/src/workspace_files.rs", real.get("crates/codepuppy-storage/src/workspace_files.rs")!.replace('"file-commits.json"', '"other.json"'))
+  expect(() => checkNativeLayoutOwners(missingWriter, architecture)).toThrow(/nativeOnly fileCommits.*found 0/)
+  const dupWriter = new Map(real).set("crates/codepuppy-storage/src/extra_writer.rs", 'use codepuppy_contracts::layout::LayoutKey;\npub fn extra(layout: &ResolvedDataLayout) { let p = layout.path(LayoutKey::State).join("drafts.json"); write_durable(&p); }\n')
+  expect(() => checkNativeLayoutOwners(dupWriter, architecture)).toThrow(/nativeOnly drafts.*found 2/)
+  const nonStorageLiteral = new Map(real).set("crates/codepuppy-workspace/src/lib.rs", real.get("crates/codepuppy-workspace/src/lib.rs")! + '\nconst LEAK: &str = "state/file-commits.json";\n')
+  expect(() => checkManifests(nonStorageLiteral, rules)).toThrow(/hardcoded path "state\/file-commits\.json"/)
+
+  // G5 verifies definedBy, consumers, consumerUses, and implementedBy against real code.
+  const noImplBy = new Map(real).set("apps/desktop/src/application/approval_desk.rs", real.get("apps/desktop/src/application/approval_desk.rs")!.replaceAll("impl codepuppy_permissions::Ports for", "impl OtherPorts for"))
+  expect(collectG5Violations(noImplBy, rules, moduleStandards).map(v => v.message)).toContainEqual(expect.stringContaining("implementedBy codepuppy-desktop without a production impl"))
+  const noConsumerUse = new Map(real).set("crates/codepuppy-storage/src/packages_db.rs", real.get("crates/codepuppy-storage/src/packages_db.rs")!.replaceAll("CredentialSealer", "OtherSealer"))
+  expect(collectG5Violations(noConsumerUse, rules, moduleStandards).map(v => v.message)).toContainEqual(expect.stringContaining("consumerUse codepuppy-storage::packages_db"))
+  const extraConsumer = new Map(real).set("crates/codepuppy-storage/src/extra_seal.rs", "use codepuppy_account::CredentialSealer;\npub fn extra(s: &dyn CredentialSealer) { let _ = s.seal(b\"x\"); }\n")
+  expect(collectG5Violations(extraConsumer, rules, moduleStandards).map(v => v.message)).toContainEqual(expect.stringContaining("unregistered consumer codepuppy-storage::extra_seal"))
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -865,9 +894,13 @@ test("HC-03: every rust-workspaces.json negative case has a failing fixture", ()
 function g5Workspace() {
   const files = completeWorkspace()
   for (const name of architecture.layers.domain) {
-    const own = moduleStandards.portTargets.filter(item => item.consumer === name)
+    const own = moduleStandards.portTargets.filter(item => portDefiner(item) === name)
     const methods = own.filter(item => item.symbol.startsWith("Ports::")).map(item => `    fn ${item.symbol.slice(7)}(&self);`)
-    const traits = own.filter(item => !item.symbol.includes("::")).map(item => `pub trait ${item.symbol}: Send + Sync {}`)
+    const traits = own.filter(item => !item.symbol.includes("::")).map(item =>
+      item.symbol === "CredentialSealer"
+        ? "pub trait CredentialSealer: Send + Sync { fn seal(&self); fn open(&self); }"
+        : `pub trait ${item.symbol}: Send + Sync {}`,
+    )
     files.set(crateDir(name) + "/src/lib.rs",
       ["pub struct Snapshot;", "pub enum Command {}", "pub enum DomainError {}", "pub trait Ports: Send + Sync {", ...methods, "}", ...traits, ""].join("\n"))
   }
@@ -877,16 +910,30 @@ function g5Workspace() {
   files.set("crates/codepuppy-ui/src/lib.rs", "pub struct Node;\n")
   // One store handle (private state), the plain records it returns and a free write function.
   files.set("crates/codepuppy-storage/src/lib.rs", [
+    "pub mod account_store;",
     "pub mod packages_db;",
     "pub use packages_db::PackagesDb;",
     "pub fn write_durable(_bytes: &[u8]) {}",
     "",
   ].join("\n"))
+  files.set("crates/codepuppy-storage/src/account_store.rs", [
+    "use codepuppy_account::CredentialSealer;",
+    "pub fn seal_account(s: &dyn CredentialSealer) { s.seal(); }",
+    "",
+  ].join("\n"))
   files.set("crates/codepuppy-storage/src/packages_db.rs", [
+    "use codepuppy_account::CredentialSealer;",
     "pub struct PackagesDb {\n    rows: u8,\n}",
-    "impl PackagesDb {\n    pub fn open() -> Self {\n        Self { rows: 0 }\n    }\n}",
+    "impl PackagesDb {\n    pub fn open() -> Self {\n        Self { rows: 0 }\n    }\n    pub fn seal_pkg(s: &dyn CredentialSealer) { s.seal(); }\n}",
     "pub enum LedgerComponentKind {\n    Skill,\n}",
     "pub struct LedgerPackage {\n    pub name: String,\n    pub kinds: std::collections::BTreeMap<String, LedgerComponentKind>,\n}",
+    "",
+  ].join("\n"))
+  files.set("crates/codepuppy-platform/src/lib.rs", "pub mod web_surface;\n")
+  files.set("crates/codepuppy-platform/src/web_surface/mod.rs", "pub mod partitioned;\n")
+  files.set("crates/codepuppy-platform/src/web_surface/partitioned.rs", [
+    "use codepuppy_account::CredentialSealer;",
+    "pub fn seal_wallet(s: &dyn CredentialSealer) { s.seal(); }",
     "",
   ].join("\n"))
   files.set("apps/desktop/src/lib.rs", "pub mod application;\npub mod bindings;\npub mod composition;\n")
@@ -964,7 +1011,13 @@ function g5Workspace() {
   files.set("features/conversation/src/lib.rs", files.get("features/conversation/src/lib.rs")!
     .replace("pub struct ViewProps;", "pub struct ViewProps {\n    pub show_reasoning_summaries: bool,\n}"))
   for (const [file, code] of Object.entries(HOST_SOURCES)) files.set("apps/desktop/src/application/" + file, code)
-  files.set("apps/desktop/src/application/mod.rs", "pub mod conversation;\n\npub fn run() {}\n" + HOST_SOURCES["mod.rs"])
+  files.set("apps/desktop/src/application/mod.rs", "pub mod approval_desk;\npub mod conversation;\n\npub fn run() {}\n" + HOST_SOURCES["mod.rs"])
+  files.set("apps/desktop/src/application/approval_desk.rs", [
+    "use codepuppy_permissions::Ports;",
+    "struct DeskPorts;",
+    "impl Ports for DeskPorts {\n    fn persist_policy(&self) {}\n    fn record_decision_state(&self) {}\n}",
+    "",
+  ].join("\n"))
   files.set("apps/desktop/src/application/conversation.rs", [
     "use codepuppy_contracts::models::PreflightBlockReason;\nuse codepuppy_contracts::settings::{CodePuppySettings, SettingsWriteError};",
     "use crate::bindings::conversation as conversation_binding;",

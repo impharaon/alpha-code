@@ -458,9 +458,18 @@ impl FileReplacePort for TestGitStore {
             }
             Ok(meta) => {
                 let stamp = files.git_stamp(&target, &target);
-                let digest = (meta.len() <= SEEN_BYTES)
-                    .then(|| std::fs::read(&target).ok().map(|b| RevisionToken::of_bytes(&b)))
-                    .flatten();
+                let digest = std::fs::File::open(&target).ok().and_then(|mut f| {
+                    let mut hasher = codepuppy_contracts::primitives::Sha256Hasher::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        match std::io::Read::read(&mut f, &mut buf) {
+                            Ok(0) => return Some(RevisionToken::from_digest(hasher.finalize())),
+                            Ok(n) => hasher.update(&buf[..n]),
+                            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return None,
+                        }
+                    }
+                });
                 codepuppy_workspace::TargetState::RegularFile {
                     identity: files.object_facts(&target).and_then(|f| f.identity),
                     bytes: meta.len(),
@@ -867,14 +876,20 @@ fn what_was_saved_since_a_long_list_was_drawn_stays_whatever_its_place_in_the_li
     let listed = git.changes().unwrap();
     assert_eq!(listed.len(), names.len());
     let read = |path: &str| std::fs::read_to_string(scratch.path().join(path)).unwrap();
-    let [first, untouched, last] = [0, listed.len() - 2, listed.len() - 1].map(|at| &listed[at]);
-    let after = [first, last].map(|change| {
+    let staged = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+    // Check 1-based files 1, 256 (last inside open budget), 257 (first past budget), 258 (untouched), and 259 (last).
+    let [first, f256, f257, untouched, f259] =
+        [0, SEEN_FILES - 1, SEEN_FILES, SEEN_FILES + 1, SEEN_FILES + 2].map(|at| &listed[at]);
+    let after = [first, f256, f257, f259].map(|change| {
         put(&scratch, &change.path, "theirs\n");
         (git_revert(&git, &change.path, change.seen.as_ref()), read(&change.path))
     });
     let stays = || (Err(GitError::Changed), String::from("theirs\n"));
-    assert_eq!(after, [stays(), stays()], "the first and the last of {} changes", listed.len());
-    assert_eq!(git.stage(&last.path, last.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(after, [stays(), stays(), stays(), stays()], "files 1, 256, 257, and 259 of {}", listed.len());
+    for change in [f256, f257, f259] {
+        assert_eq!(git.stage(&change.path, change.seen.as_ref()), Err(GitError::Changed));
+        assert_eq!(&*staged(&change.path), b"staged\n", "git index retains staged version of {}", change.path);
+    }
     git_revert(&git, &untouched.path, untouched.seen.as_ref()).unwrap();
     assert_eq!(read(&untouched.path), "staged\n");
 }
@@ -919,8 +934,157 @@ fn what_was_saved_after_byte_budget_exhausted_stays_on_revert_and_stage() {
         Err(GitError::Changed),
         "stage of untracked file after byte budget must reject external write"
     );
+    assert_eq!(
+        std::fs::read_to_string(scratch.path().join("u-changed.txt")).unwrap(),
+        "theirs-untracked-after-bytes\n"
+    );
+    assert_eq!(git.run(&["show", ":z-changed.txt"], GIT_READ_TIMEOUT).unwrap().1, b"staged\n");
+    assert!(git.run(&["ls-files", "--", "u-changed.txt"], GIT_READ_TIMEOUT).unwrap().1.is_empty());
 
     git_revert(&git, &z_untouched.path, z_untouched.seen.as_ref()).unwrap();
     assert_eq!(std::fs::read_to_string(scratch.path().join("z-untouched.txt")).unwrap(), "staged\n");
     git.stage(&u_untouched.path, u_untouched.seen.as_ref()).unwrap();
+}
+
+/// On files beyond the 256-file open budget (file 257 and 259), a same-length in-place overwrite —
+/// including one that restores the previous `mtime` (`cp -p`, `rsync -t`, `touch -r`) — is detected
+/// via `ctime` so neither `revert` nor `stage` loses the external bytes.
+#[cfg(unix)]
+#[test]
+fn stamped_same_length_and_mtime_restored_edits_stay_on_revert_and_stage() {
+    use std::io::Write;
+
+    let names: Vec<String> = (0..SEEN_FILES + 3).map(|at| format!("f{at:03}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "staged\n")).collect();
+    let (scratch, git) = repository("same-len-ctime", &files);
+    for name in &names {
+        put(&scratch, name, "mine01\n");
+    }
+    let listed = git.changes().unwrap();
+    assert_eq!(listed.len(), SEEN_FILES + 3);
+    let read = |path: &str| std::fs::read_to_string(scratch.path().join(path)).unwrap();
+    let staged = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+
+    // 1-based file 257 (index 256, first beyond open budget): same length (7 B), normal mtime advance.
+    let f257 = &listed[SEEN_FILES];
+    let p257 = scratch.path().join(&f257.path);
+    std::thread::sleep(Duration::from_millis(5));
+    let mut file257 = std::fs::OpenOptions::new().write(true).open(&p257).unwrap();
+    file257.write_all(b"same02\n").unwrap();
+    drop(file257);
+    assert_eq!(git_revert(&git, &f257.path, f257.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(git.stage(&f257.path, f257.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(read(&f257.path), "same02\n");
+    assert_eq!(&*staged(&f257.path), b"staged\n");
+
+    // 1-based file 259 (index 258, last): same length (7 B) AND mtime explicitly restored to original.
+    let f259 = &listed[SEEN_FILES + 2];
+    let p259 = scratch.path().join(&f259.path);
+    let orig_mtime = std::fs::symlink_metadata(&p259).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let mut file259 = std::fs::OpenOptions::new().write(true).open(&p259).unwrap();
+    file259.write_all(b"back03\n").unwrap();
+    file259.sync_all().unwrap();
+    file259.set_modified(orig_mtime).unwrap();
+    drop(file259);
+    assert_eq!(std::fs::symlink_metadata(&p259).unwrap().modified().unwrap(), orig_mtime);
+    assert_eq!(
+        git_revert(&git, &f259.path, f259.seen.as_ref()),
+        Err(GitError::Changed),
+        "revert must reject same-length overwrite with restored mtime via ctime"
+    );
+    assert_eq!(
+        git.stage(&f259.path, f259.seen.as_ref()),
+        Err(GitError::Changed),
+        "stage must reject same-length overwrite with restored mtime via ctime"
+    );
+    assert_eq!(read(&f259.path), "back03\n");
+    assert_eq!(&*staged(&f259.path), b"staged\n");
+}
+
+/// Codex Finding 4: when another writer modifies the file between `stage`'s check and git reading it,
+/// `stage` returns `Err(GitError::Changed)` AND the unseen content must NEVER enter `.git/index`
+/// (`git show :file` stays as before), while another process's index changes to other paths stay intact.
+#[test]
+fn repro_codex_4_stage_conflict_never_puts_unseen_content_into_git_index() {
+    let files = [("a.txt", "staged-a\n"), ("other.txt", "staged-other\n"), (".gitattributes", "a.txt filter=race\n")];
+    let (scratch, git) = repository("codex-4-stage-index", &files);
+    put(&scratch, "a.txt", "seen-a\n");
+    put(&scratch, "other.txt", "next-other\n");
+    let listed = git.changes().unwrap();
+    let seen_a = listed.iter().find(|c| c.path == "a.txt").unwrap().seen.clone();
+    let seen_other = listed.iter().find(|c| c.path == "other.txt").unwrap().seen.clone();
+
+    // Another caller stages `other.txt` into the index first; that index update must survive.
+    git.stage("other.txt", seen_other.as_ref()).unwrap();
+    let index_bytes = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+    assert_eq!(index_bytes("other.txt"), b"next-other\n");
+
+    // Editor overwrites `a.txt` with `unseen-b\n` while git's clean filter runs on `a.txt`.
+    let filter = "printf 'unseen-b\\n' > a.txt.tmp && mv a.txt.tmp a.txt && cat a.txt";
+    assert!(git.run(&["config", "filter.race.clean", filter], GIT_READ_TIMEOUT).unwrap().0.success());
+
+    assert_eq!(git.stage("a.txt", seen_a.as_ref()), Err(GitError::Changed));
+    assert_eq!(std::fs::read_to_string(scratch.path().join("a.txt")).unwrap(), "unseen-b\n");
+    assert_eq!(
+        index_bytes("a.txt"),
+        b"staged-a\n",
+        "unseen content must never enter .git/index when stage reports Changed"
+    );
+    assert_eq!(index_bytes("other.txt"), b"next-other\n", "other index changes must stay");
+
+    // Once the user refreshes and sees `unseen-b\n` (with normal clean filter), staging stages `unseen-b\n`
+    // for that path only while `other.txt` stays as staged.
+    assert!(git.run(&["config", "filter.race.clean", "cat"], GIT_READ_TIMEOUT).unwrap().0.success());
+    let seen_b = git.changes().unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
+    git.stage("a.txt", seen_b.as_ref()).unwrap();
+    assert_eq!(index_bytes("a.txt"), b"unseen-b\n");
+    assert_eq!(index_bytes("other.txt"), b"next-other\n");
+
+    // Also verify staging inside a subdirectory workspace (`prefix == "sub/"`) updates `:sub/sub.txt`.
+    put(&scratch, "sub/sub.txt", "sub-seen\n");
+    let sub_root = CanonicalDirectory::new(scratch.path().join("sub").to_str().unwrap()).unwrap();
+    let sub_git = WorkspaceGit::new(sub_root).unwrap();
+    let sub_seen = sub_git.changes().unwrap().into_iter().find(|c| c.path == "sub.txt").unwrap().seen;
+    sub_git.stage("sub.txt", sub_seen.as_ref()).unwrap();
+    assert_eq!(index_bytes("sub/sub.txt"), b"sub-seen\n");
+}
+
+/// With `core.fileMode=false`, Git ignores the working-tree executable bit and keeps the existing index mode;
+/// `stage` must do the same so `git diff --cached --summary` stays empty.
+#[cfg(unix)]
+#[test]
+fn repro_gap_2_stage_respects_core_filemode_false() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (scratch, git) = repository("core-filemode-false", &[("plain.sh", "one\n"), ("exec.sh", "exec1\n")]);
+    let set_mode = |path: &str, mode: u32| {
+        std::fs::set_permissions(scratch.path().join(path), PermissionsExt::from_mode(mode)).unwrap();
+    };
+    // Commit `exec.sh` as 100755 while fileMode is still enabled, then turn `core.fileMode` off.
+    set_mode("exec.sh", 0o755);
+    assert!(git.run(&["add", "exec.sh"], GIT_READ_TIMEOUT).unwrap().0.success());
+    assert!(
+        git.run(&["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "exec"], GIT_READ_TIMEOUT)
+            .unwrap()
+            .0
+            .success()
+    );
+    assert!(git.run(&["config", "core.fileMode", "false"], GIT_READ_TIMEOUT).unwrap().0.success());
+
+    // Flip executable bits on disk AND edit content so both files are staged with `core.fileMode=false`.
+    set_mode("plain.sh", 0o755);
+    put(&scratch, "plain.sh", "two\n");
+    set_mode("exec.sh", 0o644);
+    put(&scratch, "exec.sh", "exec2\n");
+
+    let listed = git.changes().unwrap();
+    let seen = |path: &str| listed.iter().find(|c| c.path == path).unwrap().seen.clone();
+    git.stage("plain.sh", seen("plain.sh").as_ref()).unwrap();
+    git.stage("exec.sh", seen("exec.sh").as_ref()).unwrap();
+
+    let summary = git.run(&["diff", "--cached", "--summary"], GIT_READ_TIMEOUT).unwrap().1;
+    assert_eq!(String::from_utf8_lossy(&summary), "", "with core.fileMode=false, stage must keep existing index modes");
+    assert_eq!(git.run(&["show", ":plain.sh"], GIT_READ_TIMEOUT).unwrap().1, b"two\n");
+    assert_eq!(git.run(&["show", ":exec.sh"], GIT_READ_TIMEOUT).unwrap().1, b"exec2\n");
 }

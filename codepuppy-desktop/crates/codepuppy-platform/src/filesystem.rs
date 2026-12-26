@@ -10,15 +10,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ffi::OsStr;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{ChildStdout, ExitStatus};
+use std::process::{ChildStdin, ChildStdout, ExitStatus};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::primitives::RevisionToken;
+use codepuppy_contracts::primitives::{RevisionToken, Sha256Hasher};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure};
 use codepuppy_preview::PreviewReadError;
@@ -30,8 +30,8 @@ use codepuppy_workspace::{
 };
 
 use crate::fs_identity::{
-    ContainedFile, ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
-    stat_revision,
+    ContainedFile, ContainmentError, canonical_path, digest_if_stamp_matches, directory_identity, open_contained_file,
+    resolve_contained_file, stat_revision,
 };
 use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
@@ -633,13 +633,171 @@ impl WorkspaceGit {
         }
     }
 
-    /// Stages the file that was `seen` at `relative`, a deletion included.
+    /// Stages ONLY the content that was `seen` at `relative` (a deletion included): builds the blob
+    /// from the verified seen content first and updates `.git/index` for that single path only after
+    /// confirming the working-tree entry still matches `seen`, so unseen edits never enter the index
+    /// and index updates by other processes to other paths stay intact.
     pub fn stage(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
-        self.change(&path, seen, "add")?;
-        // Nothing is written over, but git may have read what another program saved meanwhile.
-        if self.is_as_seen(&path, seen) { Ok(()) } else { Err(GitError::Changed) }
+        let Some(expected) = seen else {
+            if !self.is_as_seen(&path, None) {
+                return Err(GitError::Changed);
+            }
+            let (status, _) = self.run(&["update-index", "--force-remove", "--", &path], GIT_WRITE_TIMEOUT)?;
+            return if status.success() { Ok(()) } else { Err(GitError::Refused) };
+        };
+
+        let place = self.place(&path);
+        let stat = match place.symlink_metadata() {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(GitError::Changed),
+            Err(err) => return Err(GitError::NotRun(failure_of(err.kind()))),
+        };
+        let prefix = self.prefix()?;
+        let repo_path = format!("{prefix}{path}");
+
+        if stat.is_dir() {
+            if *expected != RevisionToken::of_bytes(b"a folder") {
+                return Err(GitError::Changed);
+            }
+            let real_sub = canonical_path(&place).map_err(|_| GitError::Changed)?;
+            let sub_dir = canonical_directory(&real_sub).ok_or(GitError::Refused)?;
+            let sub_head = WorkspaceGit::new(sub_dir)?.read(&["rev-parse", "HEAD"])?;
+            let oid = parse_git_oid(&sub_head)?;
+            if !self.is_as_seen(&path, Some(expected)) {
+                return Err(GitError::Changed);
+            }
+            return self.update_index_entry("160000", &oid, &repo_path, &path);
+        }
+
+        if stat.file_type().is_symlink() {
+            let target = place.read_link().map_err(|_| GitError::Changed)?;
+            let says = target.into_os_string().into_encoded_bytes();
+            if RevisionToken::of_bytes(&[b"a link to ", &*says].concat()) != *expected {
+                return Err(GitError::Changed);
+            }
+            let (oid, _) = self.hash_blob_reader(std::io::Cursor::new(says), None)?;
+            if !self.is_as_seen(&path, Some(expected)) {
+                return Err(GitError::Changed);
+            }
+            return self.update_index_entry("120000", &oid, &repo_path, &path);
+        }
+
+        if !stat.is_file() {
+            return Err(GitError::Changed);
+        }
+
+        let contained =
+            resolve_contained_file(Path::new(self.root.as_str()), Path::new(&path)).map_err(|err| match err {
+                ContainmentError::Missing | ContainmentError::NotAFile => GitError::Changed,
+                ContainmentError::Outside => GitError::Outside,
+                ContainmentError::Io(kind) => GitError::NotRun(failure_of(kind)),
+            })?;
+        let (file, fstat_before) = open_contained_file(&contained).map_err(|err| match err {
+            ContainmentError::Missing | ContainmentError::NotAFile => GitError::Changed,
+            ContainmentError::Outside => GitError::Outside,
+            ContainmentError::Io(kind) => GitError::NotRun(failure_of(kind)),
+        })?;
+        if place.symlink_metadata().map_err(|_| GitError::Changed)?.file_type().is_symlink() {
+            return Err(GitError::Changed);
+        }
+        let stamp_before = stat_revision(&place, &fstat_before).map_err(|_| GitError::Changed)?;
+        let mode = if self.respects_file_mode() {
+            if is_executable(&fstat_before) { "100755" } else { "100644" }
+        } else if self.read(&["ls-files", "-s", "-z", "--", &path]).is_ok_and(|s| s.starts_with(b"100755 ")) {
+            "100755"
+        } else {
+            "100644"
+        };
+        let file_check = file.try_clone().map_err(|err| GitError::NotRun(failure_of(err.kind())))?;
+        let (oid, streamed_digest) = self.hash_blob_reader(file, Some(&repo_path))?;
+
+        let fstat_after = file_check.metadata().map_err(|_| GitError::Changed)?;
+        let link_after = place.symlink_metadata().map_err(|_| GitError::Changed)?;
+        if link_after.file_type().is_symlink() || !link_after.is_file() {
+            return Err(GitError::Changed);
+        }
+        let stamp_after = stat_revision(&place, &fstat_after).map_err(|_| GitError::Changed)?;
+        let link_stamp_after = stat_revision(&place, &link_after).map_err(|_| GitError::Changed)?;
+        let matches_seen = streamed_digest == *expected || RevisionToken::from_digest(stamp_before) == *expected;
+        if !matches_seen || stamp_after != stamp_before || link_stamp_after != stamp_before {
+            return Err(GitError::Changed);
+        }
+
+        self.update_index_entry(mode, &oid, &repo_path, &path)
+    }
+
+    fn respects_file_mode(&self) -> bool {
+        cfg!(unix)
+            && self
+                .run(&["config", "--type=bool", "--get", "core.fileMode"], GIT_READ_TIMEOUT)
+                .ok()
+                .filter(|(status, _)| status.success())
+                .is_none_or(|(_, out)| out.starts_with(b"true"))
+    }
+
+    fn update_index_entry(&self, mode: &str, oid: &str, repo_path: &str, relative_path: &str) -> Result<(), GitError> {
+        let (status, _) =
+            self.run(&["update-index", "--add", "--cacheinfo", mode, oid, repo_path], GIT_WRITE_TIMEOUT)?;
+        if !status.success() {
+            return Err(GitError::Refused);
+        }
+        let _ = self.run(&["update-index", "-q", "--refresh", "--", relative_path], GIT_WRITE_TIMEOUT);
+        Ok(())
+    }
+
+    fn hash_blob_reader<R: Read + Send + 'static>(
+        &self,
+        mut reader: R,
+        filter_repo_path: Option<&str>,
+    ) -> Result<(String, RevisionToken), GitError> {
+        let mut args = vec!["hash-object", "-w", "--stdin"];
+        if let Some(repo_path) = filter_repo_path {
+            args.extend(["--path", repo_path]);
+        }
+        let feed = move |mut stdin: ChildStdin| -> Result<RevisionToken, ErrorKind> {
+            let mut hasher = Sha256Hasher::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut write_err = None;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        if write_err.is_none()
+                            && let Err(err) = stdin.write_all(&buf[..n])
+                        {
+                            write_err = Some(err.kind());
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err.kind()),
+                }
+            }
+            drop(stdin);
+            if let Some(kind) = write_err
+                && kind != ErrorKind::BrokenPipe
+            {
+                return Err(kind);
+            }
+            Ok(RevisionToken::from_digest(hasher.finalize()))
+        };
+        let (status, fed, printed) =
+            self.run_io(&args, GIT_WRITE_TIMEOUT, Some(feed), |pipe| read_at_most(pipe, GIT_OUTPUT_BYTES))?;
+        let digest = match fed {
+            Some(Ok(digest)) => digest,
+            Some(Err(kind)) => return Err(GitError::NotRun(failure_of(kind))),
+            None => return Err(GitError::Refused),
+        };
+        let (printed, whole) = printed.unwrap_or_default();
+        if !whole {
+            return Err(GitError::TooLarge);
+        }
+        if !status.success() {
+            return Err(GitError::Refused);
+        }
+        Ok((parse_git_oid(&printed)?, digest))
     }
 
     /// Puts back what is staged at `relative` in place of the file that was `seen` there, handing
@@ -696,7 +854,7 @@ impl WorkspaceGit {
                 }
                 ExpectedTarget::Absent
             }
-            Some(token) => self.expected_for(&place, token),
+            Some(token) => self.expected_for(&place, token)?,
         };
 
         let staged_ref = format!(":./{path}");
@@ -736,28 +894,36 @@ impl WorkspaceGit {
         }
     }
 
-    fn expected_for(&self, place: &Path, token: &RevisionToken) -> ExpectedTarget {
+    fn expected_for(&self, place: &Path, token: &RevisionToken) -> Result<ExpectedTarget, GitError> {
         let Ok(stat) = std::fs::symlink_metadata(place) else {
-            return ExpectedTarget::present_digest(token.clone(), None);
+            return Ok(ExpectedTarget::present_digest(token.clone(), None));
         };
         if stat.is_dir() {
-            return ExpectedTarget::SeenObject {
+            return Ok(ExpectedTarget::SeenObject {
                 kind: ObjectKind::Directory,
                 version: FileVersion::Digest(token.clone()),
-            };
+            });
         }
         if stat.file_type().is_symlink() {
-            return ExpectedTarget::SeenObject {
+            return Ok(ExpectedTarget::SeenObject {
                 kind: ObjectKind::Symlink,
                 version: FileVersion::Digest(token.clone()),
+            });
+        }
+        if let Ok(expected_stamp) = stat_revision(place, &stat)
+            && RevisionToken::from_digest(expected_stamp) == *token
+        {
+            return match digest_if_stamp_matches(place, &expected_stamp) {
+                Ok(Some(digest)) => Ok(ExpectedTarget::present_digest(RevisionToken::from_digest(digest), None)),
+                Ok(None) => Err(GitError::Changed),
+                Err(error) if error.kind() == ErrorKind::NotFound => Err(GitError::Changed),
+                Err(error) => Err(GitError::NotRun(failure_of(error.kind()))),
             };
         }
-        let stamp = stat_revision(place, &stat).ok().map(RevisionToken::from_digest);
-        if stat.len() > SEEN_BYTES || stamp.as_ref() == Some(token) {
-            ExpectedTarget::Present { version: FileVersion::Stamp(token.clone()), identity: None }
-        } else {
-            ExpectedTarget::present_digest(token.clone(), None)
+        if stat.len() > SEEN_BYTES {
+            return Err(GitError::Changed);
         }
+        Ok(ExpectedTarget::present_digest(token.clone(), None))
     }
 
     /// Has git do `command` to the file that was `seen` at `path`.
@@ -872,6 +1038,23 @@ impl WorkspaceGit {
         timeout: Duration,
         take: impl FnOnce(ChildStdout) -> T + Send + 'static,
     ) -> Result<(ExitStatus, Option<T>), GitError> {
+        let no_stdin: Option<fn(ChildStdin)> = None;
+        let (status, _, out) = self.run_io(args, timeout, no_stdin, take)?;
+        Ok((status, out))
+    }
+
+    /// Runs git with optional `feed` writing to `stdin` and `take` reading `stdout` on dedicated threads.
+    fn run_io<I, T>(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        feed: Option<impl FnOnce(ChildStdin) -> I + Send + 'static>,
+        take: impl FnOnce(ChildStdout) -> T + Send + 'static,
+    ) -> Result<(ExitStatus, Option<I>, Option<T>), GitError>
+    where
+        I: Send + 'static,
+        T: Send + 'static,
+    {
         const PASSED: &[&str] = &[
             "HOME",
             "PATH",
@@ -901,7 +1084,13 @@ impl WorkspaceGit {
         let spec = options.iter().chain(args).fold(base, |spec, arg| spec.arg(*arg));
         let failed = |error: std::io::Error| GitError::NotRun(failure_of(error.kind()));
         let mut child = ManagedChild::spawn(&spec).map_err(failed)?;
-        drop(child.take_stdin());
+        let writer = match (feed, child.take_stdin()) {
+            (Some(feed), Some(stdin)) => Some(thread::spawn(move || feed(stdin))),
+            (_, stdin) => {
+                drop(stdin);
+                None
+            }
+        };
         let answer = child.take_stdout().map(|pipe| thread::spawn(move || take(pipe)));
         // Read so that git never waits for it, and shown nowhere.
         let complaint = child.take_stderr().map(|pipe| thread::spawn(move || read_at_most(pipe, 0)));
@@ -919,8 +1108,18 @@ impl WorkspaceGit {
         if let Some(complaint) = complaint {
             complaint.join().ok();
         }
-        Ok((status, answer.and_then(|answer| answer.join().ok())))
+        let fed = writer.and_then(|w| w.join().ok());
+        Ok((status, fed, answer.and_then(|answer| answer.join().ok())))
     }
+}
+
+fn parse_git_oid(printed: &[u8]) -> Result<String, GitError> {
+    let trimmed = printed.strip_suffix(b"\n").unwrap_or(printed);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    if !matches!(trimmed.len(), 40 | 64) || !trimmed.iter().all(u8::is_ascii_hexdigit) {
+        return Err(GitError::Refused);
+    }
+    String::from_utf8(trimmed.to_vec()).map_err(|_| GitError::Refused)
 }
 
 /// The git the user installed, run in the folder it is asked about; hands file restores to the

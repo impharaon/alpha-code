@@ -1870,6 +1870,40 @@ mod launch_inputs {
             std::fs::write(path, text).unwrap();
         }
 
+        /// Wires all five host ports onto `self.activator` from an auxiliary composed host without
+        /// touching `self.root` or prewarming an engine on `self.activator`.
+        fn wire_ports(&self) -> DesktopHost {
+            use codepuppy_desktop::composition::account_link::AccountLink;
+            use codepuppy_desktop::composition::engine::EngineLossWatcher;
+            use codepuppy_desktop::runtime::RuntimeDiagnostics;
+
+            struct NoopLossWatcher;
+            impl EngineLossWatcher for NoopLossWatcher {
+                fn engine_lost(&self, _: EngineGeneration) {}
+            }
+
+            let aux_root = TempRoot::new("s3a1-aux-ports", BuildChannel::Dev);
+            let outside = Outside::new(CountingEngine::managed());
+            let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+            let instance = aux_root.claim();
+            let composed = compose_for_profile(
+                CompositionProfile::Production,
+                &aux_root.layout(),
+                &roots,
+                outside.seams(),
+                instance,
+            )
+            .unwrap();
+            let egress = composed.environment.egress.clone().unwrap();
+            let aux_host = composed.desktop_host(outside.config());
+            self.activator.watch_losses(Arc::new(NoopLossWatcher));
+            self.activator.report_to(Arc::new(RuntimeDiagnostics::default()));
+            self.activator.answer_with(aux_host.sidecar_answers());
+            self.activator.leave_through(egress);
+            self.activator.call_models_as(Arc::new(AccountLink::default()));
+            aux_host
+        }
+
         /// The Production host on this activator.
         fn host(&self, outside: &Outside) -> DesktopHost {
             self.host_with(outside.seams(), outside.config()).0
@@ -1945,6 +1979,7 @@ mod launch_inputs {
     #[test]
     fn a_first_start_finds_its_instructions_and_a_valid_configuration_already_written() {
         let bench = Bench::new("c3-first");
+        let _aux = bench.wire_ports();
         assert!(!bench.layout().path(LayoutKey::Config).exists(), "nobody configured anything");
         let engine = bench.run(EPOCH);
         let (identity, behavior) = (bench.found(IDENTITY), bench.found(BEHAVIOR));
@@ -2028,6 +2063,7 @@ mod launch_inputs {
     #[test]
     fn factory_skills_and_live_packages_reach_the_engine_and_disabled_ones_do_not() {
         let bench = Bench::new("c3-skills");
+        let _aux = bench.wire_ports();
         assert_eq!(bench.told(EPOCH).factory_skill_dirs, [""; 0], "this installation has none");
         let factory = bench.app.join("skills");
         std::fs::create_dir_all(factory.join("review")).unwrap();
@@ -2163,6 +2199,7 @@ mod launch_inputs {
             ManagedEngineActivator::new(&layout, &roots, config, ownership).unwrap()
         };
         bench.activator = Arc::new(activator);
+        let _aux = bench.wire_ports();
 
         let engine = bench.run(EPOCH);
         let process = bench.activator.process(EnginePurpose::Interactive).unwrap();
@@ -2190,6 +2227,7 @@ mod launch_inputs {
             bench.write(LayoutKey::Settings, &document.to_string());
         };
         let bench = Bench::new("c3-memory");
+        let _aux = bench.wire_ports();
         assert!(!bench.told(EPOCH).memory_inject_disabled, "nothing is saved yet");
         for inject in [false, true] {
             saved(&bench, inject);
@@ -2197,6 +2235,7 @@ mod launch_inputs {
         }
         for name in NAMES {
             let bench = Bench::operated("c3-memory-operator", false, |asked| (asked == name).then(|| "1".to_owned()));
+            let _aux = bench.wire_ports();
             saved(&bench, true);
             assert!(bench.told(EPOCH).memory_inject_disabled, "{name}");
         }
@@ -2225,6 +2264,7 @@ mod launch_inputs {
         use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, SavedAt, WorkspacePartition};
 
         let bench = Bench::new("s3a1-home");
+        let _aux = bench.wire_ports();
         let home = bench.app.join("home");
         let own = [".config", ".zsh_sessions", "dotfiles/opencode", "projects"];
         for folder in own {
@@ -2506,6 +2546,7 @@ mod launch_inputs {
         for extension in [true, false] {
             let bench = Bench::installed(if extension { "c3-ext" } else { "c3-bare" }, extension);
             let (engine, diagnostics) = lazy(bench.activator.clone(), Arc::new(SystemClock::new()));
+            let _aux = bench.wire_ports();
             let publish = |sessions| engine.publish_unattended(EnginePurpose::Interactive, sessions, SOON);
             assert_eq!(publish(vec![unattended("ses_a")]), UnattendedDelivery::NotDelivered);
             assert!(!engine.is_running(EnginePurpose::Interactive), "a list starts no engine");
@@ -3095,7 +3136,14 @@ mod launch_inputs {
         fn no_engine_without_its_host_leaves_the_fence() {
             let bench = Bench::new("s3a1-hostless");
             let extension = Extension::of(&bench);
+            assert_eq!(
+                bench.activator.activate_engine(&bench.start(EPOCH)).unwrap_err().code.as_str(),
+                "engine-not-wired",
+                "without its host wired an engine cannot even start"
+            );
+            let host = bench.wire_ports();
             let engine = bench.activator.activate_engine(&bench.start(EPOCH)).unwrap();
+            drop(host);
             let declared = prompt("ses_open", Some(UNSANDBOXED_AGENT));
             assert_eq!(engine.prompts.submit(&declared), PromptAdmission::Admitted);
             let refused = extension.unfence(engine.generation.get(), "ses_open", "/work/repo", "shell");
@@ -3146,6 +3194,15 @@ mod launch_inputs {
             host.customization_action(window, Press::OpenOptions(item.clone())).unwrap();
             assert!(host.handle_ime(window, &Ime::Commit(value.to_owned()), Some(option_input(0))));
             host.customization_action(window, Press::SaveOptions(item)).unwrap();
+            host.flush_background();
+        }
+
+        fn toggle_package_enabled(host: &DesktopHost, window: WindowId, enabled: bool) {
+            use codepuppy_contracts::entities::InstallScope;
+            use feature_customization::{FeatureAction as Press, ItemRef};
+
+            let item = ItemRef { id: crate::packages::pid("acme:notes"), scope: InstallScope::Global };
+            host.customization_action(window, Press::ToggleEnabled { item, enabled }).unwrap();
             host.flush_background();
         }
 
@@ -3200,6 +3257,45 @@ mod launch_inputs {
                 told["revision"] == 2 && values(&told["credentials"]).contains(&platform_four)
             });
             assert!(has_both(&values(&four["credentials"]), "FAKE-one", &platform_four));
+
+            // While the key store cannot open an enabled package's secret, the engine is given none
+            // (never a table lacking the connector), `push_credentials` reports `NotDelivered`, no
+            // reload is asked early, and unlocking the key store recovers without a change notice.
+            let credential_reloads = || {
+                extension
+                    .heard("codepuppy.reload.request")
+                    .into_iter()
+                    .filter(|told| told["origin"] == "credential-recovery")
+                    .count()
+            };
+            toggle_package_enabled(&host, window, false);
+            let _without_pkg = extension.hears("credentials", |told| {
+                told.get("revision").is_some() && values(&told["credentials"]) == std::slice::from_ref(&platform_four)
+            });
+            let off_reload =
+                extension.hears("codepuppy.reload.request", |told| told["origin"] == "credential-recovery");
+            let off_generation = off_reload["generation"].as_u64().unwrap();
+            let reloads_before_outage = credential_reloads();
+            outside.keys.locked.store(true, Ordering::SeqCst);
+            toggle_package_enabled(&host, window, true);
+            assert_eq!(
+                (extension.pull(), extension.pull()),
+                (None, None),
+                "unreadable package secret must withhold the whole table"
+            );
+            assert_eq!(engine.live.push_credentials(SOON), RevisionDelivery::NotDelivered);
+            assert_eq!(
+                credential_reloads(),
+                reloads_before_outage,
+                "no early reload while connector credentials cannot be read"
+            );
+            outside.keys.locked.store(false, Ordering::SeqCst);
+            let recovered_reload = extension.hears("codepuppy.reload.request", |told| {
+                told["origin"] == "credential-recovery"
+                    && told["generation"].as_u64().is_some_and(|g| g > off_generation)
+            });
+            let recovered = extension.hears("credentials", |told| told["revision"] == recovered_reload["generation"]);
+            assert!(has_both(&values(&recovered["credentials"]), "FAKE-one", &platform_four));
 
             // Updating the package secret pushes the new table through PackagedCredentials and triggers reload.
             save_package_secret(&host, window, "FAKE-five", false);
@@ -3328,23 +3424,80 @@ mod launch_inputs {
 
         #[test]
         fn an_engine_that_starts_while_the_connectors_cannot_tell_gets_their_credentials_later() {
-            let (bench, outside) = (Bench::new("s3a1-late"), Outside::new(CountingEngine::managed()));
+            use crate::production::CountingKeys;
+
+            let root = TempRoot::new("s3a1-late", BuildChannel::Dev);
+            std::fs::create_dir_all(&root.path).unwrap();
+            let key_holder = TempRoot::new("s3a1-late-key", BuildChannel::Dev);
+            std::fs::create_dir_all(&key_holder.path).unwrap();
+            let key_file = key_holder.path.join("master.key");
+
+            // First session signs in, commits an enabled package secret sealed under `key_file`,
+            // signs out so L2 account restore needs no key at Session 2 boot, and closes.
+            {
+                let bench = Bench::over(TempRoot::borrowed(root.path.clone(), root.channel), true, |_| None);
+                let mut outside = Outside::new(CountingEngine::managed());
+                outside.keys = Arc::new(CountingKeys::kept_in(key_file.clone()));
+                let host = bench.host(&outside);
+                let (window, _rt) = open_drawn(&host, Surface::Customization);
+                poll_until(&host, "first restore", |h| h.schedule_l2_restore() && h.pending_background_jobs() == 0);
+                sign_in(&host, &outside, window, "user-7");
+                save_package_secret(&host, window, "FAKE-late", true);
+                sign_out(&host, window);
+                host.shutdown(SOON);
+            }
+
+            // Second session opens on the same data root while the key store is locked (`WaitingForKeyStore`):
+            // the engine starts with `{}` and `pull() == None`, and unlocking the key store without
+            // any change notice recovers `"FAKE-late"` and reloads once.
+            let bench = Bench::over(TempRoot::borrowed(root.path.clone(), root.channel), true, |_| None);
             let extension = Extension::of(&bench);
+            let mut outside = Outside::new(CountingEngine::managed());
+            let keys = Arc::new(CountingKeys::kept_in(key_file));
+            keys.locked.store(true, Ordering::SeqCst);
+            outside.keys = Arc::clone(&keys);
             let host = bench.host(&outside);
             let (window, _rt) = open_drawn(&host, Surface::Customization);
-            poll_until(&host, "the restore", |h| h.schedule_l2_restore() && h.pending_background_jobs() == 0);
+            poll_until(&host, "locked restore", |h| h.schedule_l2_restore() && h.pending_background_jobs() == 0);
+
             let engine = bench.run(host.account_snapshot().unwrap().epoch);
             assert_eq!(extension.heard("start").last().unwrap()["credentials"], json!({}));
+            assert_eq!(extension.pull(), None, "still unreadable before key store unlocks");
 
-            // Saving a package secret later pushes it via PackagedCredentials (`answer_with`) and reloads.
-            save_package_secret(&host, window, "FAKE-late", true);
-            let late = extension.hears("credentials", |told| {
-                told.get("revision").is_some() && values(&told["credentials"]).contains(&String::from("FAKE-late"))
-            });
-            let _reload = extension.hears("codepuppy.reload.request", |told| {
-                told["origin"] == "credential-recovery" && told["generation"] == late["revision"]
-            });
+            // Unlock key store WITHOUT any package change notice: startup recovery delivers `"FAKE-late"`.
+            keys.locked.store(false, Ordering::SeqCst);
+            let reload = extension.hears("codepuppy.reload.request", |told| told["origin"] == "credential-recovery");
+            let late = extension.hears("credentials", |told| told["revision"] == reload["generation"]);
             assert_eq!(values(&late["credentials"]), ["FAKE-late"]);
+
+            // Beside recovery: saving a new package secret value while running also pushes and reloads.
+            bench.stop(&engine);
+            sign_in(&host, &outside, window, "user-7");
+            poll_until(&host, "prewarmed engine gone", |_| {
+                bench.activator.process(EnginePurpose::Interactive).is_none()
+            });
+            let platform_token = crate::fixtures::token(&host);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            let reloads_before_save = extension.heard("codepuppy.reload.request").len();
+            save_package_secret(&host, window, "FAKE-added", false);
+            let added = extension.hears("credentials", |told| {
+                told.get("revision").is_some() && values(&told["credentials"]).contains(&String::from("FAKE-added"))
+            });
+            let deadline = Instant::now() + SOON;
+            while extension.heard("codepuppy.reload.request").len() <= reloads_before_save {
+                assert!(Instant::now() < deadline, "reload after saving package secret did not arrive");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let added_reload = extension.heard("codepuppy.reload.request").pop().unwrap();
+            assert_eq!(added_reload["origin"], "credential-recovery");
+            assert_eq!(added_reload["generation"], added["revision"]);
+            let added_vals = values(&added["credentials"]);
+            assert!(
+                added_vals.len() == 2
+                    && added_vals.contains(&String::from("FAKE-added"))
+                    && added_vals.contains(&platform_token),
+                "{added_vals:?}"
+            );
 
             let open = PackageLanguageOpen::new("/work/repo", "file:///work/repo/a.rs").unwrap();
             assert!(engine.live.package_file_opened(open));
@@ -3458,6 +3611,7 @@ mod launch_inputs {
         #[test]
         fn an_engine_writes_what_the_tools_of_the_user_write() {
             let bench = Bench::new("s3a1-tools");
+            let _aux = bench.wire_ports();
             let spec = bench.activator.spec(&bench.start(EPOCH)).unwrap();
             let told = serde_json::to_value(&spec.package_manager_environment).unwrap();
             let caches = std::fs::canonicalize(bench.root.path.join("package-managers")).unwrap();
@@ -3483,10 +3637,11 @@ mod launch_inputs {
         fn a_folder_the_user_opens_reaches_the_engine_that_runs_and_is_written_nowhere_by_that() {
             let bench = Bench::new("s3a1-live");
             let extension = Extension::of(&bench);
-            let first_profile = bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
             let (engine, _) = lazy(bench.activator.clone(), Arc::new(SystemClock::new()));
+            let _aux = bench.wire_ports();
             let engine = Arc::new(engine);
             let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+            let first_profile = extension.hears("start", |_| true)["profile"].as_str().unwrap().to_owned();
             let generation = engine.running_generation().unwrap();
             let stores = bench.root.compose().policy;
             let approvals = ProjectDirectoryApprovals {
@@ -3550,6 +3705,7 @@ mod launch_inputs {
         #[test]
         fn a_folder_no_engine_was_told_of_is_not_granted() {
             let bench = Bench::new("s3a1-untold");
+            let _aux = bench.wire_ports();
             let extension = Extension::of(&bench);
             let folders = Folders::of("s3a1-untold");
             let folder = folders.make("one");
@@ -3570,6 +3726,7 @@ mod launch_inputs {
             assert!(extension.heard("fence-revision").is_empty());
 
             let bench = Bench::new("s3a1-stopped");
+            let _aux = bench.wire_ports();
             let stopped = bench.run(EPOCH);
             bench.stop(&stopped);
             assert_eq!(stopped.live.open_directory(&folder, SOON), DirectoryOpened::Unconfirmed);
@@ -4312,16 +4469,58 @@ mod launch_inputs {
             assert!(!chat.writes_in(&opened) && chat.extension.heard("start").len() == 1 + 2);
         }
 
-        /// A host-wired managed engine activator must refuse to start with `engine-not-wired`
-        /// instead of falling back to empty defaults when any host port is missing.
+        /// An ordinary managed engine start must refuse with `engine-not-wired` when no host ports
+        /// are wired at all, and when any single one of the five host ports is omitted alone.
         #[test]
         fn a_host_wired_engine_refuses_to_start_when_a_host_port_is_missing() {
             use codepuppy_desktop::composition::account_link::AccountLink;
+            use codepuppy_desktop::composition::engine::EngineLossWatcher;
+            use codepuppy_desktop::runtime::RuntimeDiagnostics;
 
-            let bench = Bench::new("s3a1-unwired");
-            bench.activator.call_models_as(Arc::new(AccountLink::default()));
-            let failure = bench.activator.activate_engine(&bench.start(EPOCH)).unwrap_err();
-            assert_eq!((failure.code.as_str(), failure.cleaned_up), ("engine-not-wired", true));
+            struct NoopWatcher;
+            impl EngineLossWatcher for NoopWatcher {
+                fn engine_lost(&self, _: EngineGeneration) {}
+            }
+
+            // 0 ports wired: completely unwired ordinary start must not fall back to empty defaults.
+            let unwired = Bench::new("s3a1-unwired-all");
+            let failure = unwired.activator.activate_engine(&unwired.start(EPOCH)).unwrap_err();
+            assert_eq!(
+                (failure.code.as_str(), failure.cleaned_up),
+                ("engine-not-wired", true),
+                "completely unwired ordinary start must refuse"
+            );
+
+            // Auxiliary composed host supplies real `SidecarAnswers` and `EngineEgress` values.
+            let aux = Bench::new("s3a1-unwired-aux");
+            let outside = Outside::new(CountingEngine::managed());
+            let (aux_host, egress) = aux.host_with(outside.seams(), outside.config());
+            let answers = aux_host.sidecar_answers();
+
+            for missing in ["watch_losses", "report_to", "answer_with", "leave_through", "call_models_as"] {
+                let bench = Bench::new(&format!("s3a1-missing-{missing}"));
+                if missing != "watch_losses" {
+                    bench.activator.watch_losses(Arc::new(NoopWatcher));
+                }
+                if missing != "report_to" {
+                    bench.activator.report_to(Arc::new(RuntimeDiagnostics::default()));
+                }
+                if missing != "answer_with" {
+                    bench.activator.answer_with(answers.clone());
+                }
+                if missing != "leave_through" {
+                    bench.activator.leave_through(Arc::clone(&egress));
+                }
+                if missing != "call_models_as" {
+                    bench.activator.call_models_as(Arc::new(AccountLink::default()));
+                }
+                let failure = bench.activator.activate_engine(&bench.start(EPOCH)).unwrap_err();
+                assert_eq!(
+                    (failure.code.as_str(), failure.cleaned_up),
+                    ("engine-not-wired", true),
+                    "missing single port {missing} must refuse ordinary start"
+                );
+            }
         }
     }
 }

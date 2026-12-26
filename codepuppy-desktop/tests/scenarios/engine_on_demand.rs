@@ -865,6 +865,35 @@ fn managed(root: &TempRoot, folder: &TempRoot, script: &str) -> (Arc<ManagedEngi
     (Arc::new(activator), instance)
 }
 
+fn wire_managed_ports(activator: &ManagedEngineActivator, standalone: bool) -> DesktopHost {
+    use codepuppy_desktop::composition::account_link::AccountLink;
+    use codepuppy_desktop::composition::engine::EngineLossWatcher;
+    use codepuppy_desktop::{CompositionProfile, compose_for_profile};
+
+    struct NoopWatcher;
+    impl EngineLossWatcher for NoopWatcher {
+        fn engine_lost(&self, _: EngineGeneration) {}
+    }
+
+    let aux_root = TempRoot::new("c4-aux-ports", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = aux_root.claim();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &aux_root.layout(), &roots, outside.seams(), instance)
+            .unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let host = composed.desktop_host(outside.config());
+    if standalone {
+        activator.watch_losses(Arc::new(NoopWatcher));
+        activator.report_to(Arc::new(RuntimeDiagnostics::default()));
+    }
+    activator.answer_with(host.sidecar_answers());
+    activator.leave_through(egress);
+    activator.call_models_as(Arc::new(AccountLink::default()));
+    host
+}
+
 fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
@@ -1152,6 +1181,7 @@ fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_befor
     let (root, folder) = (TempRoot::new("c4-lost", BuildChannel::Dev), TempRoot::new("c4-lost-app", BuildChannel::Dev));
     let (activator, _instance) = managed(&root, &folder, &protocol_engine());
     let (engine, _clock) = lazy(activator.clone());
+    let _aux = wire_managed_ports(&activator, false);
     let demand = EngineDemand::user("conversation.send");
     let first = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
     let session = SessionId::new("ses_1").unwrap();
@@ -1186,6 +1216,7 @@ fn an_engine_the_user_starts_anew_ends_with_its_turn_and_leaves_what_it_printed_
     let script = protocol_engine() + "\nconsole.error('a word of the engine, token=abcdef')\n";
     let (activator, _instance) = managed(&root, &folder, &script);
     let (engine, clock) = lazy(activator.clone());
+    let _aux = wire_managed_ports(&activator, false);
     let logs = folder.path.join("logs");
     engine.registry().diagnostics().write_to(Arc::new(LogFiles::start(&logs, clock).unwrap()));
     let own_logs = root.path.join("opencode/data/opencode/log");
@@ -1224,6 +1255,7 @@ fn a_real_start_nobody_waits_for_any_more_ends_at_once_and_leaves_no_process() {
     // Takes its start message and never says that it is ready.
     let (activator, _instance) = managed(&root, &folder, "process.parentPort.on('message', () => {})");
     let (engine, _clock) = lazy(activator.clone());
+    let _aux = wire_managed_ports(&activator, false);
     let answer = engine.request(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
     let EngineAnswer::Starting(starting) = answer else { panic!("the engine cannot be ready") };
     until("the launch", || activator.process(EnginePurpose::Interactive).is_some());
@@ -1256,6 +1288,7 @@ fn the_installation_of_the_data_root_is_looked_for_by_every_start_and_a_missing_
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let instance = root.claim();
     let activator = ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap();
+    let _aux = wire_managed_ports(&activator, true);
     for generation in 1..=2 {
         let failure = activator.activate_engine(&start_of(generation)).unwrap_err();
         assert_eq!((failure.code.as_str(), failure.cleaned_up), ("engine-not-installed", true));
@@ -1300,7 +1333,8 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
                     renameSync('told', 'told.json')\n\
                   })";
     let (activator, _instance) = managed(&root, &folder, script);
-    let (engine, _clock) = lazy(activator);
+    let (engine, _clock) = lazy(activator.clone());
+    let _aux = wire_managed_ports(&activator, false);
     let answer = engine.request(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
     let EngineAnswer::Starting(starting) = answer else { panic!("the engine cannot be ready") };
     let told = layout.path(LayoutKey::EngineScratchCwd).join("told.json");

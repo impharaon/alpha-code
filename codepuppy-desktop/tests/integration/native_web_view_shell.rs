@@ -476,6 +476,10 @@ fn is_closed_to_commands(world: &World, home: &Path, ownership: &RootOwnership) 
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = ManagedEngineActivator::new(&world.root.layout(), &roots, config, ownership).unwrap();
+    codepuppy_desktop::EngineActivatorPort::call_models_as(
+        &activator,
+        std::sync::Arc::new(codepuppy_desktop::composition::account_link::AccountLink::default()),
+    );
     let start = EngineStart {
         purpose: EnginePurpose::Interactive,
         account_epoch: AccountEpoch::new(1),

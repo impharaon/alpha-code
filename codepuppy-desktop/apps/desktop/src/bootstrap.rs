@@ -637,13 +637,12 @@ pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchErro
         generation: EngineGeneration::new(1),
         cancel: CancelFlag::default(),
     };
-    let entry = activator.spec(&start).map_err(LaunchError::Engine)?.entry;
-    let ports = activator.activate_engine(&start).map_err(LaunchError::Engine)?;
+    let (instance, entry) = activator.activate_for_smoke(&start).map_err(LaunchError::Engine)?;
     let answered = activator.process(EnginePurpose::Interactive).and_then(|process| {
         let info = process.connection()?.handshake().ok()?;
         Some((info.version, process.runtime()?, process.pid()))
     });
-    if activator.deactivate_engine(ports.instance, ENGINE_SMOKE_DRAIN_MS) != StopReport::Released {
+    if activator.deactivate_engine(instance, ENGINE_SMOKE_DRAIN_MS) != StopReport::Released {
         return Err(LaunchError::EngineLeft);
     }
     let (version, runtime, pid) = answered.ok_or(LaunchError::EngineSilent)?;

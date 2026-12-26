@@ -377,18 +377,21 @@ struct CredentialSources {
 struct NoTable;
 
 impl CredentialSources {
-    /// What the engine of `epoch` calls models with; `None` once another account is the current one.
-    fn models(&self, epoch: AccountEpoch) -> Option<ModelAccess> {
-        self.account.get().map_or_else(|| Some(ModelAccess::default()), |account| account.model_access(epoch))
+    /// What the engine of `epoch` calls models with; `Err` when no account port was wired, and
+    /// `Ok(None)` once another account is the current one.
+    fn models(&self, epoch: AccountEpoch) -> Result<Option<ModelAccess>, StartFailure> {
+        let account = self.account.get().ok_or_else(|| StartFailure::clean("engine-not-wired"))?;
+        Ok(account.model_access(epoch))
     }
 
     fn connectors(&self, epoch: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
-        self.connectors.get().map_or(Ok(Vec::new()), |connectors| connectors.entries(epoch))
+        self.connectors.get().ok_or(ConnectorCredentialsUnavailable)?.entries(epoch)
     }
 
     /// Whose rules an engine of `epoch` goes by.
-    fn policy_account(&self, epoch: AccountEpoch) -> AccountPartition {
-        account_partition(self.account.get().and_then(|account| account.account_id(epoch)).as_ref())
+    fn policy_account(&self, epoch: AccountEpoch) -> Result<AccountPartition, StartFailure> {
+        let account = self.account.get().ok_or_else(|| StartFailure::clean("engine-not-wired"))?;
+        Ok(account_partition(account.account_id(epoch).as_ref()))
     }
 
     /// Where the engine names the credential `name`.
@@ -527,7 +530,7 @@ impl KnownEngine {
     /// Whether it was started for somebody else, or for another endpoint of the platform, than `models` is for. One
     /// whose credential ended is still for the same.
     fn is_of_another(&self, models: &ModelAccess, sources: &CredentialSources) -> bool {
-        sources.policy_account(self.account_epoch) != self.policy_account
+        sources.policy_account(self.account_epoch).ok() != Some(self.policy_account.clone())
             || !self.has_expired(models) && usable_endpoint(models) != self.endpoint.as_ref()
     }
 
@@ -569,7 +572,7 @@ impl KnownEngine {
     /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
     /// calls another, and one whose account is gone has an empty table until it has ended.
     fn table(&self, sources: &CredentialSources) -> Result<(CredentialsTable, Given), NoTable> {
-        let Some(mut models) = sources.models(self.account_epoch) else {
+        let Some(mut models) = sources.models(self.account_epoch).map_err(|_| NoTable)? else {
             return sources.table(ModelAccess::default(), Vec::new()).ok_or(NoTable);
         };
         models.platform.take_if(|platform| Some(&platform.base_url) != self.endpoint.as_ref());
@@ -1233,9 +1236,6 @@ pub struct ManagedEngineActivator {
     documents: Arc<InUse>,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
-    /// True once any host-level port (`leave_through`, `call_models_as`, `answer_with`) has been wired;
-    /// starting with partial host wiring then fails loudly with `engine-not-wired` instead of empty defaults.
-    host_wired: AtomicBool,
     /// The one its supervisor tells the time by.
     clock: Arc<dyn ClockPort>,
     next: AtomicU64,
@@ -1635,7 +1635,6 @@ impl ManagedEngineActivator {
             homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
             asks_login_shell: false,
             egress: OnceLock::new(),
-            host_wired: AtomicBool::new(false),
             clock,
             next: AtomicU64::new(0),
             taken_back: AtomicU64::new(0),
@@ -1822,9 +1821,9 @@ impl ManagedEngineActivator {
     }
 
     /// What the engine of `epoch` calls models with. An engine is never started for an account that
-    /// is no longer the current one.
+    /// is no longer the current one, or without an account port wired.
     fn models_of(&self, epoch: AccountEpoch) -> Result<ModelAccess, StartFailure> {
-        self.desk.credentials.models(epoch).ok_or_else(|| StartFailure::clean("engine-account-changed"))
+        self.desk.credentials.models(epoch)?.ok_or_else(|| StartFailure::clean("engine-account-changed"))
     }
 
     fn plan(&self, start: &EngineStart) -> Result<Plan, StartFailure> {
@@ -1839,7 +1838,7 @@ impl ManagedEngineActivator {
         // Before the folders: one that is taken back from here on ends this engine too.
         let taken_back = self.taken_back.load(Ordering::SeqCst);
         // The fence and the rules are one account's, also when a sign-in is restored meanwhile.
-        let account = sources.policy_account(start.account_epoch);
+        let account = sources.policy_account(start.account_epoch)?;
         let fence = (host_target() == HostTarget::MacOs).then(|| {
             let folders = [self.policy.folders_of(&account), self.projects.folders()].concat();
             let inputs = FenceInputs { layout: self.layout.clone(), folders, prepared: prepared.clone(), proxy_port };
@@ -2251,17 +2250,17 @@ impl ManagedEngineActivator {
             && self.desk.diagnostics.get().is_some()
             && lock(&self.desk.watcher).is_some()
     }
-}
 
-impl EngineActivatorPort for ManagedEngineActivator {
-    fn engine_owner(&self) -> ServerOwner {
-        ServerOwner::Managed
+    /// Standalone signed-out start used exclusively by `--engine-smoke` (`bootstrap::engine_smoke`),
+    /// which exercises the bundled installation, bootstrap and fence without composing a desktop host.
+    pub fn activate_for_smoke(&self, start: &EngineStart) -> Result<(EngineInstanceId, PathBuf), StartFailure> {
+        let _ = self.desk.credentials.account.set(Arc::new(AccountLink::default()));
+        let entry = self.spec(start)?.entry;
+        let ports = self.start_configured_engine(start)?;
+        Ok((ports.instance, entry))
     }
 
-    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
-        if self.host_wired.load(Ordering::SeqCst) && !self.is_host_wiring_complete() {
-            return Err(StartFailure::clean("engine-not-wired"));
-        }
+    fn start_configured_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
         let changes = self.desk.changes.load(Ordering::SeqCst);
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
@@ -2357,6 +2356,19 @@ impl EngineActivatorPort for ManagedEngineActivator {
             live: Arc::new(live),
         })
     }
+}
+
+impl EngineActivatorPort for ManagedEngineActivator {
+    fn engine_owner(&self) -> ServerOwner {
+        ServerOwner::Managed
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        if !self.is_host_wiring_complete() {
+            return Err(StartFailure::clean("engine-not-wired"));
+        }
+        self.start_configured_engine(start)
+    }
 
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
         let known = lock(&self.running).get(&instance).map(|engine| (engine.purpose, Arc::clone(&engine.known)));
@@ -2407,7 +2419,6 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn answer_with(&self, answers: SidecarAnswers) {
-        self.host_wired.store(true, Ordering::SeqCst);
         let packaged = Arc::new(PackagedCredentials(answers.clone()));
         if self.desk.credentials.connectors.set(packaged).is_ok() {
             let desk = Arc::downgrade(&self.desk);
@@ -2422,12 +2433,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn leave_through(&self, egress: Arc<EngineEgress>) {
         // The composition hands them over once.
-        self.host_wired.store(true, Ordering::SeqCst);
         self.egress.set(egress).ok();
     }
 
     fn call_models_as(&self, account: Arc<AccountLink>) {
-        self.host_wired.store(true, Ordering::SeqCst);
         self.desk.credentials.account.set(account).ok();
     }
 
@@ -2448,10 +2457,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         match aspect {
             Aspect::Account => {
                 let sources = &self.desk.credentials;
-                let models = sources.models(engine.account_epoch);
-                models.is_none_or(|models| {
-                    engine.is_of_another(&models, sources) || told_apart(&models) != engine.provider_keys
-                })
+                let Ok(Some(models)) = sources.models(engine.account_epoch) else {
+                    return true;
+                };
+                engine.is_of_another(&models, sources) || told_apart(&models) != engine.provider_keys
             }
             Aspect::Folders => self.keeps_a_folder(&engine),
             Aspect::Packages => self.desk.missed_by(&engine).is_some() || engine.failed_to_load.load(Ordering::SeqCst),
@@ -2468,7 +2477,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn refresh_models(&self, instance: EngineInstanceId) {
         let Some(engine) = self.known(instance) else { return };
         let sources = &self.desk.credentials;
-        let Some(models) = sources.models(engine.account_epoch) else {
+        let Ok(models) = sources.models(engine.account_epoch) else {
+            return;
+        };
+        let Some(models) = models else {
             // It ends for that, and until then carries nothing of whoever is gone.
             engine.keep_current(sources).ok();
             return;
@@ -2827,8 +2839,11 @@ pub(crate) mod tests {
             account: OnceLock::new(),
             connectors: OnceLock::new(),
         };
-        sources.connectors.set(toggle.clone()).ok().unwrap();
         let known = engine(EngineGeneration::new(1));
+        assert!(known.table(&sources).is_err(), "unwired sources must never produce a default table");
+        sources.account.set(Arc::new(AccountLink::default())).ok().unwrap();
+        assert!(known.table(&sources).is_err(), "unwired connectors must never produce an empty table");
+        sources.connectors.set(toggle.clone()).ok().unwrap();
         assert!(known.table(&sources).is_err(), "partial table must not be returned while connectors cannot tell");
         *lock(&toggle.0) = Some("ready");
         let (table, given) = known.table(&sources).unwrap();

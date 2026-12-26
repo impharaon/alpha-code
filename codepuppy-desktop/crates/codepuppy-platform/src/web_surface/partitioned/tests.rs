@@ -753,3 +753,52 @@ fn a_process_in_another_home_names_no_storage_of_the_account() {
         "{named}"
     );
 }
+
+#[test]
+fn another_account_and_another_page_get_their_own_wallet_keys_in_the_same_process() {
+    const TICKET_A: &str = "FAKE-wallet-ticket-account-a";
+    let root = DataRoot::new();
+    let carrier = root.run(1);
+
+    // Account A signs in to its wallet page.
+    let epoch_a = AccountEpoch::new(2);
+    carrier.begin_account_epoch(epoch_a, WalletOwner::SignedIn(account("a")));
+    let page_a = carrier.open_wallet(epoch_a, WALLET_URL, session("a", TICKET_A)).unwrap();
+    let storage_a = carrier.backend().surface(page_a).unwrap().storage.unwrap();
+    let sealed_a = fs::read(storage_a.join(SESSION_FILE)).unwrap();
+    assert!(carrier.backend().session_cookie(page_a).is_some());
+
+    // The key never reaches the disk, nor does the plaintext ticket.
+    for rel in root.holds() {
+        let path = root.0.join(&rel);
+        if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(!bytes.windows(TICKET_A.len()).any(|w| w == TICKET_A.as_bytes()), "plaintext in {rel}");
+        }
+    }
+
+    // Another page of the same account in the SAME process gets another key: closing the first page
+    // and opening a new handle in the same partition cannot open the closed page's sealed cookie.
+    carrier.close(page_a).unwrap();
+    let page_a2 = carrier.open_surface(&SurfaceSpec::WalletSession, epoch_a).unwrap();
+    assert_ne!(page_a2, page_a);
+    assert_eq!(carrier.backend().surface(page_a2).unwrap().storage.as_deref(), Some(storage_a.as_path()));
+    assert_eq!(
+        carrier.backend().session_cookie(page_a2),
+        None,
+        "another page in the same process must not open the first page's sealed cookie"
+    );
+
+    // Another account in the SAME process gets another key: copying account A's sealed cookie into
+    // account B's partition must not open under account B.
+    let epoch_b = AccountEpoch::new(3);
+    carrier.begin_account_epoch(epoch_b, WalletOwner::SignedIn(account("b")));
+    let page_b = carrier.open_surface(&SurfaceSpec::WalletSession, epoch_b).unwrap();
+    let storage_b = carrier.backend().surface(page_b).unwrap().storage.unwrap();
+    fs::write(storage_b.join(SESSION_FILE), &sealed_a).unwrap();
+    assert_eq!(
+        carrier.backend().session_cookie(page_b),
+        None,
+        "another account in the same process must not open account A's sealed cookie"
+    );
+}

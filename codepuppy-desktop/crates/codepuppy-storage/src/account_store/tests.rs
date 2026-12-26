@@ -160,13 +160,12 @@ fn byok_keys_pkce_env_and_discovery_round_trip() {
     let mut secrets = AllowedEnvSecrets::default();
     secrets.set(EnvSecretName::parse("EXA_API_KEY").unwrap(), Redacted::new(String::from("exa_123")));
     secrets.set(EnvSecretName::parse("PADDED").unwrap(), Redacted::new(String::from(" spaced ")));
-    store.store(CredentialRecord::EnvAllowlist(&secrets)).unwrap();
+    let env_path = root.0.join("credentials").join("codepuppy.env");
+    fs::write(&env_path, "EXA_API_KEY=exa_123\nPADDED=\" spaced \"\n").unwrap();
     let discovery =
         DiscoveredEndpoints::new("https://w.test", "https://p.test", "https://a.test", "https://c.test", None).unwrap();
     store.store_discovery(&discovery).unwrap();
 
-    let env = fs::read_to_string(root.0.join("credentials").join("codepuppy.env")).unwrap();
-    assert_eq!(env, "EXA_API_KEY=exa_123\nPADDED=\" spaced \"\n");
     let cached: Value =
         serde_json::from_slice(&fs::read(root.0.join("cache").join("endpoints-discovered.json")).unwrap()).unwrap();
     assert_eq!(cached["schema_version"], 1);
@@ -177,6 +176,10 @@ fn byok_keys_pkce_env_and_discovery_round_trip() {
     assert_eq!(restored.pending_sign_in, Some(pending));
     assert_eq!(restored.env_secrets, secrets);
     assert_eq!(restored.discovery, Some(discovery));
+
+    // Clearing the env slot removes a user-placed `codepuppy.env`.
+    store.clear(CredentialSlot::EnvAllowlist).unwrap();
+    assert!(!env_path.exists());
 }
 
 #[test]

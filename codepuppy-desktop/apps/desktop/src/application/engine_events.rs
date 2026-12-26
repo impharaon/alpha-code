@@ -1019,7 +1019,12 @@ impl HostCore {
                 opens.and_then(|opens| DirectoryTargets::identify(&opens, &protected, |path| look_at(path)));
             if let Some(targets) = &target_identity {
                 // The card names what it opens, also where the engine asks for the whole home.
-                asked.resources = targets.iter().map(|target| whole(&target.requested_path)).collect();
+                asked.resources = targets.card_resources();
+            } else if asked.action == EXTERNAL_DIRECTORY_ACTION {
+                asked.resources = codepuppy_permissions::directory_fence::canonical_folder_resources(
+                    &asked.resources,
+                    |path| look_at(path).ok().map(|found| found.canonical_dir),
+                );
             }
             Box::new(move |own, _, effects| {
                 own.news.looking_up.remove(&asked.request);
@@ -3864,6 +3869,57 @@ mod tests {
         let policy = host.core.borrow().approvals.policy().clone();
         let kept = policy.folders_of(&AccountPartition::Anonymous);
         assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [folder.as_str()]);
+    }
+
+    #[test]
+    fn a_linked_folder_shows_its_real_target_on_the_card_and_is_remembered_across_a_restart() {
+        use codepuppy_ui::components::ApprovalTarget;
+
+        let (host, engine, window) = chat("folder-symlink");
+        let root_path = engine
+            .tool_policy_dir
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .to_path_buf();
+        let project = host.core.borrow().workspace.snapshot().open[0].directory.clone();
+        let real_folder = folder_beside(&host, "linked-real");
+        let link_folder = format!("{}-linked-way", project.as_str());
+        run_tool("/bin/ln", &["-s", &real_folder, &link_folder], &std::env::temp_dir());
+        let (file, whole) = (format!("{link_folder}/notes.md"), format!("{link_folder}/*"));
+
+        ask_to_write(&host, &engine, "per_link_1", "write", (&[&whole], &[(&file, &link_folder)]));
+        let page = host.page(window).expect("conversation page");
+        let shown_on_card = page
+            .component::<ApprovalTarget>("conversation/approval:target")
+            .and_then(|asked| asked.target.clone());
+        assert_eq!(
+            shown_on_card.as_deref(),
+            Some(real_folder.as_str()),
+            "folder-write card must show the canonical target directory, never the symlink path"
+        );
+        assert_eq!(
+            host.pending_approvals()[0].facts.normalized_resources,
+            [format!("{real_folder}/*")],
+            "normalized resources must carry the canonical folder"
+        );
+
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        assert_eq!(host.job_error(window), None);
+        assert_eq!(*engine.opened.lock().unwrap(), [std::slice::from_ref(&real_folder)]);
+
+        // Across a restart on the same data root, the saved rule lists the real folder and stays in force.
+        drop(host);
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root_path).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let restarted = crate::desktop_host(&composition, Some(std::path::Path::new(project.as_str()))).unwrap();
+        let kept = restarted.core.borrow().approvals.policy().folders_of(&AccountPartition::Anonymous);
+        assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [real_folder.as_str()]);
     }
 
     #[test]

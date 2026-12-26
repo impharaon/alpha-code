@@ -91,6 +91,12 @@ impl DirectoryTargets {
         }
         directories
     }
+
+    /// The canonical `<canonical_dir>/*` resources shown on the card, matching what the fence opens
+    /// and what [`folder_rule`] persists.
+    pub fn card_resources(&self) -> Vec<String> {
+        self.0.iter().map(|target| folder_card_resource(&target.canonical_dir)).collect()
+    }
 }
 
 impl From<DirectoryTargetIdentity> for DirectoryTargets {
@@ -225,13 +231,34 @@ pub fn push_uncovered_directory(folders: &mut Vec<CanonicalDirectory>, candidate
     folders.push(candidate);
 }
 
+fn folder_card_resource(directory: &CanonicalDirectory) -> String {
+    format!("{}{BELOW}", directory.as_str().trim_end_matches(['/', '\\']))
+}
+
+/// Resolves `<folder>/*` resources of an external-directory request to their canonical target
+/// `<canonical_dir>/*` so the card, the saved rule and later lookups name one real folder.
+pub fn canonical_folder_resources(
+    resources: &[String],
+    resolve: impl Fn(&str) -> Option<CanonicalDirectory>,
+) -> Vec<String> {
+    resources
+        .iter()
+        .map(|resource| {
+            resource
+                .strip_suffix(BELOW)
+                .and_then(&resolve)
+                .map_or_else(|| resource.clone(), |canonical| folder_card_resource(&canonical))
+        })
+        .collect()
+}
+
 /// The rule that remembers a folder grant, as V1 saves it: the engine's `external_directory`
 /// action for the directory and everything below it (`<directory>/*`). It is the one record of the grant:
 /// the fences to come are made from it too ([`CapabilityRulesDocument::folders_of`]).
 pub fn folder_rule(directory: &CanonicalDirectory, saved_at: SavedAt) -> CapabilityRule {
     CapabilityRule::from(CapabilityGrant {
         action: EXTERNAL_DIRECTORY_ACTION.to_owned(),
-        resource: format!("{}{BELOW}", directory.as_str().trim_end_matches('/')),
+        resource: folder_card_resource(directory),
         exact: false,
         saved_at,
     })

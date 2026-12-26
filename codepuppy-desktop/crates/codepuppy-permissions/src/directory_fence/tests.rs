@@ -619,4 +619,13 @@ fn literal_directory_coverage_matches_whole_path_components_and_collapses_subfol
     assert_eq!(doc.folders_in(std::slice::from_ref(&part)), expected);
     assert!(doc.remembers(&part, &write_facts(target("/outside/one/within", "/outside/one/within", 1, 9))));
     assert!(!doc.remembers(&part, &write_facts(target("/outside/one-more", "/outside/one-more", 1, 9))));
+
+    // Card resources of symlinked directory targets always name `canonical_dir`, never `requested_path`.
+    let linked = DirectoryTargets::from(target("/Users/me/work/out", "/Volumes/Data/private", 7, 11));
+    assert_eq!(linked.card_resources(), ["/Volumes/Data/private/*"]);
+    let resolved_reads = canonical_folder_resources(
+        &[String::from("/Users/me/work/out/*"), String::from("*")],
+        |path| (path == "/Users/me/work/out").then(|| dir("/Volumes/Data/private")),
+    );
+    assert_eq!(resolved_reads, ["/Volumes/Data/private/*", "*"]);
 }

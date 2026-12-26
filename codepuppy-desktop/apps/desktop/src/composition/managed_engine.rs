@@ -27,6 +27,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
 };
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
@@ -2079,17 +2080,18 @@ struct WatchedPrompts {
 }
 
 impl WatchedPrompts {
-    /// Has `send` have `message` go out in `session`, for `agent` to work on. No turn comes of it when its answer
-    /// `is_refused`.
+    /// Has `send` have `message` go out in `session`, in `tier` (from the submission, when known) and for
+    /// `agent` to work on. No turn comes of it when its answer `is_refused`.
     fn watch<T>(
         &self,
         session: &SessionId,
+        tier: Option<PermissionTier>,
         agent: Option<&str>,
         message: Option<&MessageId>,
         send: impl FnOnce() -> T,
         is_refused: impl FnOnce(&T) -> bool,
     ) -> T {
-        let is_first = lock(&self.known.sessions).prompted(session, agent, message);
+        let is_first = lock(&self.known.sessions).prompted(session, tier, agent, message);
         self.known.vouch();
         let sent = send();
         if is_first && is_refused(&sent) {
@@ -2106,7 +2108,7 @@ impl WatchedPrompts {
         send: impl FnOnce() -> PromptAdmission,
     ) -> PromptAdmission {
         let Some(session) = &submission.session_id else { return send() };
-        self.watch(session, submission.agent.as_deref(), message, send, |sent| {
+        self.watch(session, submission.tier, submission.agent.as_deref(), message, send, |sent| {
             matches!(sent, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } })
         })
     }
@@ -2124,7 +2126,7 @@ impl EngineControlPort for WatchedPrompts {
             EngineControl::Compact { session, tier: Some(tier), .. } => (session, tier, None),
             _ => return control(),
         };
-        self.watch(session, tier.agent_name(), message.as_ref(), control, |sent| {
+        self.watch(session, Some(*tier), tier.agent_name(), message.as_ref(), control, |sent| {
             matches!(sent, Err(ControlFailure::Refused | ControlFailure::EngineOffline))
         })
     }

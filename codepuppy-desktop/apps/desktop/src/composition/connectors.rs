@@ -472,7 +472,8 @@ impl EngineConnectors {
         };
         let action = self.registrations().decide_enable(&place, &spec, listed_of(listed.as_ref()), reason);
         let clean_before = match action {
-            EnableAction::Done | EnableAction::Unclear => return Ok(FollowUp::Done),
+            EnableAction::Done => return Ok(FollowUp::Done),
+            EnableAction::Unclear => return Ok(FollowUp::Unclear),
             EnableAction::Connect => {
                 let Some(connector) = listed else { return Ok(FollowUp::Done) };
                 let sent = engine.connect_connector(&connector);
@@ -493,7 +494,7 @@ impl EngineConnectors {
                     }
                     Ok(Some(_)) => {
                         self.registrations().record_unclear(place, spec);
-                        return Ok(FollowUp::Done);
+                        return Ok(FollowUp::Unclear);
                     }
                     Err(EngineReadError::Opening | EngineReadError::Unavailable(_)) => {
                         return Ok(FollowUp::AskAgain);
@@ -517,6 +518,7 @@ impl EngineConnectors {
         let next = self.registrations().record_put(place.clone(), spec, outcome, clean_before);
         match next {
             PutNext::Done => Ok(FollowUp::Done),
+            PutNext::Unclear => Ok(FollowUp::Unclear),
             PutNext::AskAgain => Ok(FollowUp::AskAgain),
             PutNext::ReadAfterPut => match engine.connector(name, Some(folder)) {
                 Ok(found) => {
@@ -597,7 +599,7 @@ impl EngineConnectors {
                     self.add(engine, launch, folder, EnableReason::Automatic)
                 };
                 match step {
-                    Ok(FollowUp::Done) => {}
+                    Ok(FollowUp::Done | FollowUp::Unclear) => {}
                     Ok(FollowUp::AskAgain) => ask_again.push(launch),
                     Err(EngineReadError::Opening) => {
                         is_opening = true;
@@ -930,8 +932,16 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         let ended = self.0.on_engine_for(launch, |engine| {
             let listed = engine.connector(&listing.name, listing.project.as_ref())?;
             let folder = listing.project.as_ref().or(engine.default_directory());
-            if let Some(folder) = folder.filter(|_| listed_of(listed.as_ref()).is_free()) {
-                self.0.add(engine, launch, folder, EnableReason::UserRequest)?;
+            if let Some(folder) = folder {
+                let place = place_of(engine, &listing.name, folder);
+                let target = self.0.resolve_target(engine, launch, &listing.name, folder);
+                let needs_enable = EngineConnectors::spec_of(launch, &target).map_or_else(
+                    || listed_of(listed.as_ref()).is_free(),
+                    |spec| self.0.registrations().launch_needs_enable(&place, &spec, listed_of(listed.as_ref())),
+                );
+                if needs_enable && self.0.add(engine, launch, folder, EnableReason::UserRequest)? == FollowUp::Unclear {
+                    return Ok(None);
+                }
             }
             let is_made = || {
                 let folder = listing.project.as_ref().or(engine.default_directory());

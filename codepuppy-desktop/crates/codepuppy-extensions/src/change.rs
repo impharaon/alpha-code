@@ -394,10 +394,13 @@ pub enum SendOutcome {
 pub enum PutNext {
     /// `PUT` succeeded (2xx): read back once (`GET`) to see whether `connect` is needed.
     ReadAfterPut,
-    /// Keep the turn for a later check (`NotSent` may try again; `Unconfirmed` looks first without re-PUTting).
+    /// Keep the turn for a later check (`NotSent` may try again; clean `Unconfirmed` looks first without re-PUTting).
     AskAgain,
     /// Definite refusal: settle without retrying.
     Done,
+    /// Unconfirmed replacement while an older entry was already present: stop without looping until the next turn
+    /// that needs it or an explicit user press.
+    Unclear,
 }
 
 /// What the adapter does after the follow-up `GET` following a confirmed `PUT`.
@@ -411,11 +414,12 @@ pub enum AfterPut {
     AskAgain,
 }
 
-/// Whether a connector turn needs another pass or is settled for this turn.
+/// Whether a connector turn needs another pass, settled cleanly, or stayed unclear without looping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FollowUp {
     Done,
     AskAgain,
+    Unclear,
 }
 
 /// What `prepare` should do before a prompt runs in a folder.
@@ -508,6 +512,24 @@ impl ConnectorRegistrations {
                 if listed.is_confirmed_live() && existing.clean_before_put {
                     existing.phase = RegistrationPhase::Confirmed;
                     EnableAction::Done
+                } else if !existing.clean_before_put {
+                    if existing.spec.is_remote {
+                        // Remote PUT replaces in place and starts no local process
+                        // (`packages/core/src/mcp/index.ts:1812-1827, 2184-2190`): once per turn that needs it
+                        // and once per user press, never in a loop of its own.
+                        EnableAction::Put { clean_before: listed == ListedConnector::Absent }
+                    } else if listed == ListedConnector::Absent {
+                        if existing.phase == RegistrationPhase::Unclear || reason == EnableReason::UserRequest {
+                            EnableAction::Put { clean_before: true }
+                        } else {
+                            existing.phase = RegistrationPhase::Unclear;
+                            EnableAction::Unclear
+                        }
+                    } else {
+                        // Local old connector stayed listed: taking off by name is safe to repeat, and PUT leaves
+                        // only after confirming `Absent` so two processes of one name never run beside each other.
+                        EnableAction::TakeOffAndPut
+                    }
                 } else if reason == EnableReason::UserRequest && listed.is_free() {
                     if listed == ListedConnector::Absent {
                         EnableAction::Put { clean_before: true }
@@ -542,11 +564,20 @@ impl ConnectorRegistrations {
                 PutNext::ReadAfterPut
             }
             SendOutcome::Unconfirmed => {
-                self.record(
-                    place,
-                    HeldRegistration { spec, phase: RegistrationPhase::PutUnconfirmed, clean_before_put },
-                );
-                PutNext::AskAgain
+                let is_remote = spec.is_remote;
+                if is_remote && !clean_before_put {
+                    self.record(
+                        place,
+                        HeldRegistration { spec, phase: RegistrationPhase::Unclear, clean_before_put: false },
+                    );
+                    PutNext::Unclear
+                } else {
+                    self.record(
+                        place,
+                        HeldRegistration { spec, phase: RegistrationPhase::PutUnconfirmed, clean_before_put },
+                    );
+                    PutNext::AskAgain
+                }
             }
             SendOutcome::NotSent => PutNext::AskAgain,
             SendOutcome::Refused => PutNext::Done,
@@ -768,10 +799,32 @@ impl ConnectorRegistrations {
             RegistrationPhase::PutUnconfirmed | RegistrationPhase::ConnectUnconfirmed | RegistrationPhase::Unclear => {
                 if listed.is_confirmed_live() && existing.clean_before_put {
                     existing.phase = RegistrationPhase::Confirmed;
+                    PrepareAction::Skip
+                } else if !existing.clean_before_put {
+                    PrepareAction::Enable
                 } else {
                     existing.phase = RegistrationPhase::Unclear;
+                    PrepareAction::Skip
                 }
-                PrepareAction::Skip
+            }
+        }
+    }
+
+    /// Whether an explicit user connection test (`launch`) must run `add(..., UserRequest)` before
+    /// connecting: true whenever the slot is free, the spec changed, or an earlier write stayed unclear.
+    pub fn launch_needs_enable(&self, place: &ConnectorPlace, spec: &ConnectorSpec, listed: ListedConnector) -> bool {
+        let Some(existing) = self.held.get(place) else {
+            return listed.is_free();
+        };
+        if existing.spec != *spec {
+            return true;
+        }
+        match existing.phase {
+            RegistrationPhase::Confirmed => listed.is_free(),
+            RegistrationPhase::Off => true,
+            RegistrationPhase::PutConfirmed => !listed.is_confirmed_live(),
+            RegistrationPhase::PutUnconfirmed | RegistrationPhase::ConnectUnconfirmed | RegistrationPhase::Unclear => {
+                !(listed.is_confirmed_live() && existing.clean_before_put)
             }
         }
     }
@@ -998,14 +1051,15 @@ mod tests {
             "listed engine failure stays shown while unclear"
         );
 
-        // 5. PUT sent with clean_before_put == false (prior live connector): a live listing NEVER confirms it!
+        // 5. PUT sent with clean_before_put == false (prior live local connector): a live listing NEVER confirms it,
+        // and the next turn that needs it clears the old one first rather than dead-ending!
         assert_eq!(regs.record_put(place.clone(), spec("v2b"), SendOutcome::Unconfirmed, false), PutNext::AskAgain);
         assert!(!regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Connected));
         assert_eq!(
             regs.decide_enable(&place, &spec("v2b"), ListedConnector::Connected, EnableReason::Automatic),
-            EnableAction::Unclear
+            EnableAction::TakeOffAndPut
         );
-        assert_eq!(regs.decide_prepare(&place, &spec("v2b"), ListedConnector::Connected), PrepareAction::Skip);
+        assert_eq!(regs.decide_prepare(&place, &spec("v2b"), ListedConnector::Connected), PrepareAction::Enable);
         assert!(!regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Connected));
 
         // 6. PUT answer itself lost when clean before PUT: Absent stays Unclear automatically,
@@ -1029,6 +1083,85 @@ mod tests {
         assert_eq!(
             regs.decide_enable(&place, &spec("v3"), ListedConnector::Connected, EnableReason::Automatic),
             EnableAction::Done
+        );
+    }
+
+    #[test]
+    fn unclear_old_local_and_changed_remote_recover_without_dead_end_or_loop() {
+        let place = ConnectorPlace {
+            generation: EngineGeneration::new(1),
+            name: "notes".into(),
+            folder: CanonicalDirectory::new("/work/site").unwrap(),
+        };
+        let local = |config: &str| ConnectorSpec {
+            project: None,
+            setup: Some(digest(config)),
+            config: digest(config),
+            is_remote: false,
+        };
+        let remote =
+            |url: &str| ConnectorSpec { project: None, setup: Some(digest(url)), config: digest(url), is_remote: true };
+
+        // 1a (local): old connector stayed listed after first DELETE (`record_unclear`).
+        let mut regs = ConnectorRegistrations::default();
+        regs.record_unclear(place.clone(), local("v2"));
+        assert!(!regs.observe_listed(&place, None, Some(digest("v2")), ListedConnector::Connected));
+        assert_eq!(
+            regs.decide_prepare(&place, &local("v2"), ListedConnector::Connected),
+            PrepareAction::Enable,
+            "next turn that needs it must retry taking off the old local connector"
+        );
+        assert_eq!(
+            regs.decide_enable(&place, &local("v2"), ListedConnector::Connected, EnableReason::Automatic),
+            EnableAction::TakeOffAndPut,
+            "automatic turn retries taking off old local connector, never dead-ends"
+        );
+        assert_eq!(
+            regs.decide_enable(&place, &local("v2"), ListedConnector::Connected, EnableReason::UserRequest),
+            EnableAction::TakeOffAndPut,
+            "user press retries taking off old local connector, never dead-ends"
+        );
+
+        // 1b (remote): changed URL whose PUT answer was lost does not loop, never says ready, and
+        // is made clear by one replacement PUT on the next turn that needs it or on user press.
+        let mut regs = ConnectorRegistrations::default();
+        regs.record_confirmed(place.clone(), remote("https://a.example/mcp"));
+        assert_eq!(
+            regs.decide_enable(
+                &place,
+                &remote("https://b.example/mcp"),
+                ListedConnector::Connected,
+                EnableReason::Automatic
+            ),
+            EnableAction::Put { clean_before: false }
+        );
+        assert_ne!(
+            regs.record_put(place.clone(), remote("https://b.example/mcp"), SendOutcome::Unconfirmed, false),
+            PutNext::AskAgain,
+            "unclear remote replacement must not spin in an automatic loop of its own"
+        );
+        assert!(!regs.observe_listed(&place, None, Some(digest("https://b.example/mcp")), ListedConnector::Connected));
+        assert_eq!(
+            regs.decide_prepare(&place, &remote("https://b.example/mcp"), ListedConnector::Connected),
+            PrepareAction::Enable
+        );
+        assert_eq!(
+            regs.decide_enable(
+                &place,
+                &remote("https://b.example/mcp"),
+                ListedConnector::Connected,
+                EnableReason::Automatic
+            ),
+            EnableAction::Put { clean_before: false }
+        );
+        assert_eq!(
+            regs.decide_enable(
+                &place,
+                &remote("https://b.example/mcp"),
+                ListedConnector::Connected,
+                EnableReason::UserRequest
+            ),
+            EnableAction::Put { clean_before: false }
         );
     }
 }

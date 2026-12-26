@@ -19,9 +19,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId, SessionId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
@@ -29,17 +31,31 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
+use crate::artifact::ArtifactRef;
 use crate::delivery::{Delivery, DueRun, Tries};
 use crate::tasks::TaskOrder;
-use crate::tools::{CloudRequestPlanner, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, IdempotencyKey};
+use crate::tools::{
+    CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, IdempotencyKey,
+};
 use crate::video_archive::request::{Question, failure_code};
 use crate::video_archive::{
     EndedVideo, ModerationKeywordStore, VideoAsk, VideoCloudRecovery, VideoSource, decode_video_result,
 };
-use crate::{AccountEpochPort, AccountNow, CloudStoragePorts, CloudTransportPort, Command, DomainError, Snapshot};
+use crate::{
+    AccountEpochPort, AccountNow, CloudStoragePorts, CloudTransportPort, Command, DomainError, RenewTarget,
+    SendObservation, Snapshot,
+};
 
 /// Version of the pending-runs document this build writes and reads.
 pub const PENDING_RUNS_SCHEMA_VERSION: u32 = 1;
+/// Total HTTP send attempts allowed under ONE budget for a same-key `JobDispatch` without lookup.
+pub const DISPATCH_MAX_ATTEMPTS: u32 = 3;
+/// Base pause between allowed same-key `JobDispatch` attempts (multiplied by retry step).
+pub const DISPATCH_RETRY_PAUSE_MS: u64 = 250;
+
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 
 /// A definite refusal by the cloud: the call had no effect and was not charged.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
@@ -164,6 +180,15 @@ pub struct PendingRun {
     /// ([`Self::asked_by`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_wanted: bool,
+    /// Stable digest identifying the caller's operation scope (e.g. automatic vision picture + turn).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Sha256Digest>,
+    /// Additional caller scopes that shared this run while it was in flight (I-46).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_callers: Vec<Sha256Digest>,
+    /// Total HTTP send attempts already made under this run's single budget (I-46).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub attempts: u32,
 }
 
 impl PendingRun {
@@ -176,6 +201,30 @@ impl PendingRun {
     pub fn is_unwanted(&self) -> bool {
         self.stop_wanted || (!self.asked_by.is_empty() && self.asked_by.iter().all(|ask| ask.gave_up))
     }
+
+    fn has_caller(&self, scope: Sha256Digest) -> bool {
+        self.caller == Some(scope) || self.extra_callers.contains(&scope)
+    }
+
+    fn attach_caller(&mut self, scope: Sha256Digest) {
+        if self.caller.is_none() {
+            self.caller = Some(scope);
+        } else if self.caller != Some(scope) && !self.extra_callers.contains(&scope) {
+            self.extra_callers.push(scope);
+        }
+    }
+}
+
+/// A scoped synchronous billable call the cloud confirmed it ran whose answer was lost, so the same
+/// caller scope never starts a second paid call (I-46).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LostResult {
+    pub request_id: RequestId,
+    pub account: AccountId,
+    pub tool: FirstPartyCloudTool,
+    pub body_digest: Sha256Digest,
+    pub caller: Sha256Digest,
 }
 
 /// The pending-runs file.
@@ -192,11 +241,20 @@ pub struct PendingRunsDocument {
     /// The jobs that ended and whose files are not saved yet, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub due: Vec<DueRun>,
+    /// Scoped synchronous calls the cloud confirmed it ran whose answer was lost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_results: Vec<LostResult>,
 }
 
 impl Default for PendingRunsDocument {
     fn default() -> Self {
-        Self { schema_version: PENDING_RUNS_SCHEMA_VERSION, runs: Vec::new(), ended: Vec::new(), due: Vec::new() }
+        Self {
+            schema_version: PENDING_RUNS_SCHEMA_VERSION,
+            runs: Vec::new(),
+            ended: Vec::new(),
+            due: Vec::new(),
+            lost_results: Vec::new(),
+        }
     }
 }
 
@@ -254,6 +312,42 @@ const RECENT_RUNS: usize = 20;
 /// Finished video transcripts kept in memory. The answer to an older question is read from its job.
 const TRANSCRIPTS: usize = 64;
 
+/// An in-flight vision reading shared by every concurrent caller of the same `(account, body_digest)`.
+#[derive(Debug)]
+pub(crate) struct VisionFlight {
+    request_id: RequestId,
+    outcome: Mutex<Option<Result<DispatchOutcome, DomainError>>>,
+    done: Condvar,
+    /// Number of non-leader turns currently still waiting for this shared reading.
+    waiters: AtomicUsize,
+}
+
+impl VisionFlight {
+    fn new(request_id: RequestId) -> Self {
+        Self { request_id, outcome: Mutex::new(None), done: Condvar::new(), waiters: AtomicUsize::new(0) }
+    }
+
+    fn has_waiters(&self) -> bool {
+        self.waiters.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// Counts one waiting follower on a shared [`VisionFlight`] until it stops waiting or finishes.
+struct VisionWaiterGuard<'a>(&'a VisionFlight);
+
+impl<'a> VisionWaiterGuard<'a> {
+    fn enter(flight: &'a VisionFlight) -> Self {
+        flight.waiters.fetch_add(1, Ordering::SeqCst);
+        Self(flight)
+    }
+}
+
+impl Drop for VisionWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The pending-runs file as it is in memory, and what the cloud said about its runs since.
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
@@ -273,6 +367,10 @@ pub(crate) struct Ledger {
     recent: VecDeque<RunActivity>,
     /// The jobs whose end was on record when the ledger was read.
     ended_earlier: BTreeSet<CloudJobId>,
+    /// Earliest monotonic instant each chat session's archive may retry after a 429 `Retry-After`.
+    pub(crate) archive_wait_until: BTreeMap<SessionId, (AccountEpoch, MonotonicInstant)>,
+    /// Concurrent vision readings currently in flight, shared by `(account, body_digest)` across turns.
+    pub(crate) inflight_vision: BTreeMap<(AccountId, Sha256Digest), Arc<VisionFlight>>,
 }
 
 impl Ledger {
@@ -313,6 +411,36 @@ impl Ledger {
                 && run.state.is_unheard()
                 && session(&run.order) == session(&call.order)
                 && !self.busy.contains(&run.request_id)
+        })
+    }
+
+    /// An unresolved or lost scoped synchronous billable call (same account, tool, caller scope,
+    /// body digest) so repeating it never mints a second paid request (I-46).
+    fn scoped_pending(
+        &self,
+        account: &AccountId,
+        tool: FirstPartyCloudTool,
+        scope: Sha256Digest,
+        body: Sha256Digest,
+    ) -> Option<(RequestId, PendingState, bool)> {
+        self.document.runs.iter().find_map(|run| {
+            let matches = (run.tool, &run.account, run.body_digest) == (tool, account, body)
+                && run.has_caller(scope)
+                && run.state.is_unheard();
+            matches.then(|| (run.request_id.clone(), run.state.clone(), self.busy.contains(&run.request_id)))
+        })
+    }
+
+    fn scoped_lost_result(
+        &self,
+        account: &AccountId,
+        tool: FirstPartyCloudTool,
+        scope: Sha256Digest,
+        body: Sha256Digest,
+    ) -> Option<RequestId> {
+        self.document.lost_results.iter().find_map(|lost| {
+            ((lost.tool, &lost.account, lost.caller, lost.body_digest) == (tool, account, scope, body))
+                .then(|| lost.request_id.clone())
         })
     }
 
@@ -402,6 +530,37 @@ struct Claim<'a> {
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         self.service.ledger().busy.remove(&self.request_id);
+    }
+}
+
+/// Releases an in-flight shared vision entry and wakes all waiting turns even on early return.
+struct VisionFlightGuard<'a> {
+    service: &'a CloudJobService,
+    key: (AccountId, Sha256Digest),
+    flight: Arc<VisionFlight>,
+    finished: bool,
+}
+
+impl VisionFlightGuard<'_> {
+    fn finish(mut self, outcome: &Result<DispatchOutcome, DomainError>) {
+        self.finished = true;
+        self.service.ledger().inflight_vision.remove(&self.key);
+        *held(&self.flight.outcome) = Some(outcome.clone());
+        self.flight.done.notify_all();
+    }
+}
+
+impl Drop for VisionFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.service.ledger().inflight_vision.remove(&self.key);
+            let fallback = Ok(DispatchOutcome::Unconfirmed {
+                request_id: self.flight.request_id.clone(),
+                cause: AmbiguousCause::Transport,
+            });
+            *held(&self.flight.outcome) = Some(fallback);
+            self.flight.done.notify_all();
+        }
     }
 }
 
@@ -549,7 +708,9 @@ impl CloudJobService {
     ) -> Result<DispatchOutcome, DomainError> {
         let AccountNow { epoch, id: account } = ctx.account.current();
         let question = account.as_ref().and_then(|account| Question::of(account, call));
-        let (request, _claim) = {
+        let scope = caller.or(call.caller);
+        let body_digest = Sha256Digest::hash_bytes(&call.body);
+        let (request, claim, flight_guard) = {
             // The id, the plan and the ledger entry are one step: no other call can take the id, and
             // two that ask the same about the same footage do not both pay for it, also when the
             // other one got its answer since this one looked.
@@ -557,12 +718,55 @@ impl CloudJobService {
             if question.as_ref().is_some_and(|question| question.is_on_record(&ledger.document)) {
                 return Err(DomainError::InvalidState);
             }
+            // A picture reading already on its way for `(account, body_digest)` is shared by every
+            // concurrent caller regardless of turn; each joining turn's record points to that one run.
+            if call.tool == FirstPartyCloudTool::Vision
+                && let Some(acct) = account.as_ref()
+                && let Some(flight) = ledger.inflight_vision.get(&(acct.clone(), body_digest)).cloned()
+            {
+                if let Some(s) = scope
+                    && let Some(index) = ledger.position(&flight.request_id)
+                {
+                    ledger.document.runs[index].attach_caller(s);
+                }
+                // Enter waiter count BEFORE releasing ledger lock so leader sees us even if it cancels right now.
+                let waiter = VisionWaiterGuard::enter(&flight);
+                drop(ledger);
+                let result = Self::wait_vision_flight(&flight, epoch, ctx);
+                drop(waiter);
+                return result;
+            }
             if let Some(index) = account.as_ref().and_then(|account| ledger.unheard(account, call)) {
                 let run = &mut ledger.document.runs[index];
                 run.order.clone_from(&call.order);
                 let request_id = run.request_id.clone();
                 drop(ledger);
                 return self.send_again(&request_id, call, planner, ctx);
+            }
+            // Scoped billable synchronous calls (e.g. automatic vision per picture & turn) never
+            // mint a second paid request when an earlier attempt is still unresolved or its answer was lost.
+            // A recorded `NotReceived` never arrived at the server and IS sent again under its original key.
+            if let (Some(account), Some(scope)) = (account.as_ref(), scope)
+                && call.tool.is_billable()
+                && !matches!(call.tool, FirstPartyCloudTool::Dispatch | FirstPartyCloudTool::VideoUnderstand)
+            {
+                if let Some(request_id) = ledger.scoped_lost_result(account, call.tool, scope, body_digest) {
+                    drop(ledger);
+                    self.flush_best_effort(ctx.storage);
+                    return Ok(DispatchOutcome::ReceivedWithoutResult { request_id });
+                }
+                if let Some((request_id, state, is_busy)) =
+                    ledger.scoped_pending(account, call.tool, scope, body_digest)
+                {
+                    drop(ledger);
+                    if is_busy {
+                        return Ok(DispatchOutcome::Unconfirmed { request_id, cause: AmbiguousCause::Transport });
+                    }
+                    if state == PendingState::NotReceived {
+                        return self.send_again(&request_id, call, planner, ctx);
+                    }
+                    return self.reconcile(&request_id, ctx);
+                }
             }
             let request_id = ledger.mint_free_request_id(ctx.ids)?;
             let request = planner.plan_tool_call(epoch, request_id.clone(), call)?;
@@ -574,7 +778,14 @@ impl CloudJobService {
             };
             ledger.busy.insert(request_id.clone());
             let claim = Claim { service: self, request_id: request_id.clone() };
+            let mut flight_guard = None;
             if let Some(account) = payer {
+                if call.tool == FirstPartyCloudTool::Vision {
+                    let flight = Arc::new(VisionFlight::new(request_id.clone()));
+                    let key = (account.clone(), body_digest);
+                    ledger.inflight_vision.insert(key.clone(), Arc::clone(&flight));
+                    flight_guard = Some(VisionFlightGuard { service: self, key, flight, finished: false });
+                }
                 let idempotency_key = IdempotencyKey::for_request(&request_id);
                 ledger.document.runs.push(PendingRun {
                     request_id,
@@ -582,15 +793,18 @@ impl CloudJobService {
                     tool: call.tool,
                     idempotency_key,
                     created_at: ctx.clock.now_utc(),
-                    body_digest: Sha256Digest::hash_bytes(&call.body),
+                    body_digest,
                     state: PendingState::PreCommitted,
                     video: call.video,
                     asked_by: call.video.iter().map(|_| VideoAsk::of(caller)).collect(),
                     order: call.order.clone(),
                     stop_wanted: false,
+                    caller: scope,
+                    extra_callers: Vec::new(),
+                    attempts: 0,
                 });
             }
-            (request, claim)
+            (request, claim, flight_guard)
         };
         if call.tool.is_billable()
             && let Err(error) = self.persist(ctx.storage)
@@ -599,21 +813,63 @@ impl CloudJobService {
             if let Some(index) = ledger.position(request.request_id()) {
                 ledger.document.runs.remove(index);
             }
+            drop(ledger);
+            drop(claim);
+            if let Some(guard) = flight_guard {
+                guard.finish(&Err(error.clone()));
+            }
             return Err(error);
         }
-        let answer = ctx.transport.send(&request);
-        self.settle_answer(&request, answer, ctx)
+        let shared_flight = flight_guard.as_ref().map(|guard| Arc::clone(&guard.flight));
+        let answer = self.send_with_budget(&request, false, shared_flight.as_deref(), ctx);
+        let settled = self.settle_answer_raw(&request, answer, shared_flight.as_deref(), ctx);
+        if !call.tool.is_billable() {
+            self.flush_best_effort(ctx.storage);
+        }
+        drop(claim);
+        if let Some(guard) = flight_guard {
+            guard.finish(&settled);
+        }
+        settled.map(|outcome| heard(outcome, request.request_id(), request.epoch(), ctx))
+    }
+
+    fn wait_vision_flight(
+        flight: &VisionFlight,
+        epoch: AccountEpoch,
+        ctx: &CloudContext<'_>,
+    ) -> Result<DispatchOutcome, DomainError> {
+        let mut guard = held(&flight.outcome);
+        loop {
+            if let Some(outcome) = guard.as_ref() {
+                return outcome.clone().map(|outcome| heard(outcome, &flight.request_id, epoch, ctx));
+            }
+            if ctx.account.current_epoch() != epoch {
+                return Ok(DispatchOutcome::DiscardedStaleEpoch { request_id: flight.request_id.clone() });
+            }
+            if ctx.transport.is_cancelled() {
+                // Only this waiting turn stops; the shared reading itself keeps going for the other turns.
+                return Ok(DispatchOutcome::Unconfirmed {
+                    request_id: flight.request_id.clone(),
+                    cause: AmbiguousCause::Transport,
+                });
+            }
+            let (next, _) = flight
+                .done
+                .wait_timeout(guard, Duration::from_millis(10))
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
     }
 
     /// Looks up a kept run read-only. Never sends the request. Where the cloud answers no such lookup
-    /// the run stays as it is.
+    /// or the caller cancelled, the run stays as it is.
     pub fn reconcile(&self, request_id: &RequestId, ctx: &CloudContext<'_>) -> Result<DispatchOutcome, DomainError> {
         let _claim = self.claim(request_id)?;
         let (epoch, run) = self.current_run(request_id, ctx)?;
         if !run.state.is_unheard() {
             return Err(DomainError::InvalidState);
         }
-        if !ctx.transport.looks_up_requests() {
+        if !ctx.transport.looks_up_requests() || ctx.transport.is_cancelled() {
             let request_id = request_id.clone();
             return Ok(match run.state {
                 PendingState::NotReceived => DispatchOutcome::NotReceived { request_id },
@@ -635,7 +891,7 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
-        let _claim = self.claim(request_id)?;
+        let claim = self.claim(request_id)?;
         let (epoch, run) = self.current_run(request_id, ctx)?;
         let is_unknown = run.state != PendingState::NotReceived;
         if !run.state.is_unheard() || (is_unknown && run.tool != FirstPartyCloudTool::Dispatch) {
@@ -645,21 +901,215 @@ impl CloudJobService {
             return Err(DomainError::InvalidCall);
         }
         let request = planner.plan_tool_call(epoch, request_id.clone(), call)?;
+        let flight_guard = if call.tool == FirstPartyCloudTool::Vision {
+            let flight = Arc::new(VisionFlight::new(request_id.clone()));
+            let key = (run.account.clone(), run.body_digest);
+            self.ledger().inflight_vision.insert(key.clone(), Arc::clone(&flight));
+            Some(VisionFlightGuard { service: self, key, flight, finished: false })
+        } else {
+            None
+        };
         self.replace_state(request_id, PendingState::PreCommitted);
         if let Err(error) = self.persist(ctx.storage) {
             self.replace_state(request_id, run.state);
+            drop(claim);
+            if let Some(guard) = flight_guard {
+                guard.finish(&Err(error.clone()));
+            }
             return Err(error);
         }
-        let answer = ctx.transport.send(&request);
-        if let Err(MutationFailure::Definite { error }) = &answer
+        let shared_flight = flight_guard.as_ref().map(|guard| Arc::clone(&guard.flight));
+        let answer = self.send_with_budget(&request, is_unknown, shared_flight.as_deref(), ctx);
+        let settled = if let Err(MutationFailure::Definite { error }) = &answer
             && is_unknown
             && error.leaves_open()
         {
-            self.set_state(request_id, run.state, ctx.storage)?;
-            let refused = DispatchOutcome::Refused { request_id: request_id.clone(), failure: error.clone() };
-            return Ok(heard(refused, request_id, epoch, ctx));
+            self.set_state_post_answer(request_id, run.state, ctx.storage);
+            Ok(DispatchOutcome::Refused { request_id: request_id.clone(), failure: error.clone() })
+        } else {
+            self.settle_answer_raw(&request, answer, shared_flight.as_deref(), ctx)
+        };
+        drop(claim);
+        if let Some(guard) = flight_guard {
+            guard.finish(&settled);
         }
-        self.settle_answer(&request, answer, ctx)
+        settled.map(|outcome| heard(outcome, request_id, epoch, ctx))
+    }
+
+    /// Sends one non-dispatch request and reports raw transport facts (`Retry-After` and whether
+    /// the request never left this machine); on a definite 401 (zero server effect), asks for
+    /// credential renewal once and, only if renewed for the same epoch, resends the exact same
+    /// request once. Never retries on ambiguous outcomes.
+    pub(crate) fn send_once_or_renew_observed(
+        &self,
+        request: &DirectCloudHttpRequest,
+        ctx: &CloudContext<'_>,
+    ) -> SendObservation {
+        let obs = ctx.transport.send_observed(request);
+        if obs.answer == Err(MutationFailure::definite(CloudFailure::Unauthorized))
+            && ctx.account.current_epoch() == request.epoch()
+            && ctx.transport.renew(request.epoch(), RenewTarget::Route(request.route()))
+            && ctx.account.current_epoch() == request.epoch()
+        {
+            return ctx.transport.send_observed(request);
+        }
+        obs
+    }
+
+    /// Sends one non-dispatch request; on a definite 401 (zero server effect), asks for credential
+    /// renewal once and, only if renewed for the same epoch, resends the exact same request once.
+    /// Never retries on ambiguous outcomes.
+    pub(crate) fn send_once_or_renew(
+        &self,
+        request: &DirectCloudHttpRequest,
+        ctx: &CloudContext<'_>,
+    ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
+        let obs = self.send_once_or_renew_observed(request, ctx);
+        (obs.answer, obs.retry_after_s)
+    }
+
+    /// Reads the raw bytes of `artifact` for the current account (free read). On a definite 401,
+    /// renews once while the epoch is still current. Freezes with [`DomainError::StaleEpoch`] if
+    /// the account changed while the download was in flight.
+    pub fn read_artifact_bytes(
+        &self,
+        artifact: &ArtifactRef,
+        ctx: &CloudContext<'_>,
+    ) -> Result<Vec<u8>, DomainError> {
+        let epoch = ctx.account.current_epoch();
+        let mut read = ctx.transport.read_artifact(epoch, artifact);
+        if read == Err(MutationFailure::definite(CloudFailure::Unauthorized))
+            && ctx.account.current_epoch() == epoch
+            && ctx.transport.renew(epoch, RenewTarget::Artifact)
+            && ctx.account.current_epoch() == epoch
+        {
+            read = ctx.transport.read_artifact(epoch, artifact);
+        }
+        if ctx.account.current_epoch() != epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        match read {
+            Ok(bytes) => Ok(bytes),
+            Err(MutationFailure::Definite { error }) => Err(DomainError::Refused(error)),
+            Err(MutationFailure::Ambiguous { .. }) => Err(DomainError::Unreachable),
+        }
+    }
+
+    /// Sends a tool request under ONE budget owned by `codepuppy-cloud` (I-46):
+    /// - Only `JobDispatch` without request-id lookup may repeat an ambiguous send under the same
+    ///   key, within ONE budget of [`DISPATCH_MAX_ATTEMPTS`] total HTTP sends (including any 401
+    ///   renewal). After the budget is exhausted, an explicit user re-entry sends at most ONE
+    ///   single same-key attempt.
+    /// - Renewal never permits exceeding the budget and never sends across an account switch.
+    /// - Every other route sends once (plus at most one definite-401 renewed resend while the same
+    ///   epoch is active; zero retries on ambiguous outcomes).
+    fn send_with_budget(
+        &self,
+        request: &DirectCloudHttpRequest,
+        is_unknown_reentry: bool,
+        shared_flight: Option<&VisionFlight>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        let abandoned = || ctx.transport.is_cancelled() && !shared_flight.is_some_and(VisionFlight::has_waiters);
+        let request_id = request.request_id();
+        let is_known_by_key =
+            request.route() == CloudRoute::JobDispatch && !ctx.transport.looks_up_requests();
+        let prior_attempts = self.run(request_id).map_or(0, |run| run.attempts);
+        if !is_known_by_key {
+            let obs = ctx.transport.send_observed(request);
+            let mut paid = prior_attempts;
+            if !obs.never_sent {
+                paid = paid.saturating_add(1);
+                self.set_attempts(request_id, paid);
+            }
+            if obs.answer == Err(MutationFailure::definite(CloudFailure::Unauthorized))
+                && !is_unknown_reentry
+                && !abandoned()
+                && ctx.account.current_epoch() == request.epoch()
+                && ctx.transport.renew(request.epoch(), RenewTarget::Route(request.route()))
+                && !abandoned()
+                && ctx.account.current_epoch() == request.epoch()
+            {
+                let obs2 = ctx.transport.send_observed(request);
+                if !obs2.never_sent {
+                    self.set_attempts(request_id, paid.saturating_add(1));
+                }
+                return obs2.answer;
+            }
+            return obs.answer;
+        }
+        let local_limit = if prior_attempts >= DISPATCH_MAX_ATTEMPTS {
+            1
+        } else {
+            DISPATCH_MAX_ATTEMPTS - prior_attempts
+        };
+        let mut local_tries: u32 = 0;
+        let mut paid_attempts = prior_attempts;
+        let mut renewed_once = false;
+        let mut pause_step: u32 = 0;
+        let mut last_ambiguous: Option<MutationFailure<CloudFailure>> = None;
+        loop {
+            local_tries = local_tries.saturating_add(1);
+            let obs = ctx.transport.send_observed(request);
+            if !obs.never_sent {
+                paid_attempts = paid_attempts.saturating_add(1);
+                self.set_attempts(request_id, paid_attempts);
+            }
+            match obs.answer {
+                Ok(ok) => return Ok(ok),
+                Err(MutationFailure::Definite { error: CloudFailure::Unauthorized }) => {
+                    if !renewed_once
+                        && local_tries < local_limit
+                        && !abandoned()
+                        && ctx.account.current_epoch() == request.epoch()
+                        && ctx.transport.renew(request.epoch(), RenewTarget::Route(request.route()))
+                        && !abandoned()
+                        && ctx.account.current_epoch() == request.epoch()
+                    {
+                        renewed_once = true;
+                        continue;
+                    }
+                    return Err(
+                        last_ambiguous.unwrap_or_else(|| MutationFailure::definite(CloudFailure::Unauthorized))
+                    );
+                }
+                Err(MutationFailure::Definite { error }) => {
+                    if let Some(ambiguous) = last_ambiguous
+                        && error.leaves_open()
+                    {
+                        return Err(ambiguous);
+                    }
+                    return Err(MutationFailure::Definite { error });
+                }
+                Err(failure @ MutationFailure::Ambiguous { .. }) => {
+                    last_ambiguous = Some(failure);
+                    if local_tries >= local_limit || abandoned() || ctx.account.current_epoch() != request.epoch() {
+                        return Err(last_ambiguous.unwrap_or(MutationFailure::Ambiguous {
+                            correlation_id: request_id.as_str().to_owned(),
+                            cause: AmbiguousCause::Transport,
+                        }));
+                    }
+                    pause_step = pause_step.saturating_add(1);
+                    let pause = Duration::from_millis(DISPATCH_RETRY_PAUSE_MS.saturating_mul(u64::from(pause_step)));
+                    if !ctx.transport.wait(request.epoch(), pause)
+                        || abandoned()
+                        || ctx.account.current_epoch() != request.epoch()
+                    {
+                        return Err(last_ambiguous.unwrap_or(MutationFailure::Ambiguous {
+                            correlation_id: request_id.as_str().to_owned(),
+                            cause: AmbiguousCause::Transport,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_attempts(&self, request_id: &RequestId, attempts: u32) {
+        let mut ledger = self.ledger();
+        if let Some(index) = ledger.position(request_id) {
+            ledger.document.runs[index].attempts = attempts;
+        }
     }
 
     /// Startup pass: looks up, read-only, every run of the current account whose outcome is unknown.
@@ -966,10 +1416,18 @@ impl CloudJobService {
         if unsaved { self.persist(storage) } else { Ok(()) }
     }
 
+    /// Opportunistically heals an unsaved ledger on disk without failing the current read/hit.
+    pub(crate) fn flush_best_effort(&self, storage: &dyn CloudStoragePorts) {
+        if self.ledger().unsaved {
+            self.persist_best_effort(storage);
+        }
+    }
+
     /// The sign-in is `current` now. What an earlier one runs, ran or was answered stays on record for its
-    /// account; the keywords read for it are dropped.
+    /// account; the keywords read for it and its archive backoff timer are dropped.
     pub fn account_changed(&self, current: AccountEpoch) {
         self.keywords().account_changed(current);
+        self.ledger().archive_wait_until.clear();
     }
 
     /// Takes `request_id` for one caller. Refused while another caller sends or looks it up: that
@@ -992,26 +1450,33 @@ impl CloudJobService {
         if now.is(&run.account) { Ok((now.epoch, run)) } else { Err(DomainError::StaleEpoch) }
     }
 
-    /// Takes in what became of `request`, whoever is signed in by now: it is about the account that sent it.
-    fn settle_answer(
+    /// Takes in what became of `request`, whoever is signed in by now, returning the raw outcome
+    /// before per-caller epoch filtering so concurrent waiters can filter against their own epoch.
+    ///
+    /// An answer that has arrived (`Accepted`, `Body`) or a definite refusal is NEVER thrown away
+    /// when local ledger persistence fails: memory is settled first and persisted best-effort so
+    /// the next write heals disk, and after a crash the pre-committed request id on disk leads only
+    /// to a read-only look-up (I-46).
+    fn settle_answer_raw(
         &self,
         request: &DirectCloudHttpRequest,
         answer: Result<CloudAnswer, MutationFailure<CloudFailure>>,
+        shared_flight: Option<&VisionFlight>,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
         let request_id = request.request_id().clone();
-        let settled = match answer {
+        match answer {
             Ok(CloudAnswer::Accepted { job }) => {
                 let accepted_at = ctx.clock.now_utc();
-                self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage)?;
+                self.set_state_post_answer(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage);
                 Ok(DispatchOutcome::Accepted { request_id, job })
             }
             Ok(CloudAnswer::Body(body)) => {
-                self.remove(&request_id, ctx.storage)?;
+                self.remove_post_answer(&request_id, ctx.storage);
                 Ok(DispatchOutcome::Answered { request_id, body })
             }
             Err(MutationFailure::Definite { error }) => {
-                self.remove(&request_id, ctx.storage)?;
+                self.remove_post_answer(&request_id, ctx.storage);
                 Ok(DispatchOutcome::Refused { request_id, failure: error })
             }
             Err(MutationFailure::Ambiguous { cause, .. }) => {
@@ -1020,15 +1485,16 @@ impl CloudJobService {
                     return Ok(DispatchOutcome::Unconfirmed { request_id, cause });
                 }
                 let is_here = ctx.account.current_epoch() == request.epoch();
-                let finding = if is_here && ctx.transport.looks_up_requests() {
+                let abandoned =
+                    ctx.transport.is_cancelled() && !shared_flight.is_some_and(VisionFlight::has_waiters);
+                let finding = if is_here && !abandoned && ctx.transport.looks_up_requests() {
                     ctx.transport.reconcile_by_request_id(request.epoch(), &request_id)
                 } else {
                     ReconcileFinding::Unreachable { cause }
                 };
-                self.apply_finding(&request_id, request.epoch(), finding, ctx)
+                self.apply_finding_raw(&request_id, finding, ctx)
             }
-        };
-        Ok(heard(settled?, request.request_id(), request.epoch(), ctx))
+        }
     }
 
     /// Takes in what a lookup under `epoch` found, whoever is signed in by now.
@@ -1039,19 +1505,31 @@ impl CloudJobService {
         finding: ReconcileFinding,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
-        let about = request_id;
+        let settled = self.apply_finding_raw(request_id, finding, ctx)?;
+        Ok(heard(settled, request_id, epoch, ctx))
+    }
+
+    fn apply_finding_raw(
+        &self,
+        request_id: &RequestId,
+        finding: ReconcileFinding,
+        ctx: &CloudContext<'_>,
+    ) -> Result<DispatchOutcome, DomainError> {
         let request_id = request_id.clone();
-        let settled: Result<_, DomainError> = match finding {
+        match finding {
             ReconcileFinding::Received { job: Some(job) } => {
                 let accepted_at = ctx.clock.now_utc();
                 self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage)?;
                 Ok(DispatchOutcome::Accepted { request_id, job })
             }
             ReconcileFinding::Received { job: None } => {
+                self.record_lost_result(&request_id);
                 self.remove(&request_id, ctx.storage)?;
                 Ok(DispatchOutcome::ReceivedWithoutResult { request_id })
             }
             ReconcileFinding::NotReceived => {
+                // Proven never received by the server: does not count as a paid attempt (I-46).
+                self.set_attempts(&request_id, 0);
                 self.set_state(&request_id, PendingState::NotReceived, ctx.storage)?;
                 Ok(DispatchOutcome::NotReceived { request_id })
             }
@@ -1059,8 +1537,7 @@ impl CloudJobService {
                 self.set_state(&request_id, PendingState::Unconfirmed { cause }, ctx.storage)?;
                 Ok(DispatchOutcome::Unconfirmed { request_id, cause })
             }
-        };
-        Ok(heard(settled?, about, epoch, ctx))
+        }
     }
 
     fn replace_state(&self, request_id: &RequestId, state: PendingState) {
@@ -1068,6 +1545,28 @@ impl CloudJobService {
         if let Some(index) = ledger.position(request_id) {
             ledger.document.runs[index].state = state;
         }
+    }
+
+    /// Updates a freshly answered run's state in memory and persists best-effort; never throws away
+    /// a cloud answer on a local storage error (I-46).
+    fn set_state_post_answer(&self, request_id: &RequestId, state: PendingState, storage: &dyn CloudStoragePorts) {
+        {
+            let mut ledger = self.ledger();
+            let Some(index) = ledger.position(request_id) else { return };
+            ledger.document.runs[index].state = state;
+        }
+        self.persist_best_effort(storage);
+    }
+
+    /// Removes a freshly answered or refused run from memory and persists best-effort; never throws
+    /// away a cloud answer on a local storage error (I-46).
+    fn remove_post_answer(&self, request_id: &RequestId, storage: &dyn CloudStoragePorts) {
+        {
+            let mut ledger = self.ledger();
+            let Some(index) = ledger.position(request_id) else { return };
+            ledger.document.runs.remove(index);
+        }
+        self.persist_best_effort(storage);
     }
 
     fn set_state(
@@ -1084,6 +1583,24 @@ impl CloudJobService {
         }
         self.persist_best_effort(storage);
         Ok(())
+    }
+
+    fn record_lost_result(&self, request_id: &RequestId) {
+        let mut ledger = self.ledger();
+        let Some(index) = ledger.position(request_id) else { return };
+        let run = ledger.document.runs[index].clone();
+        for caller in run.caller.into_iter().chain(run.extra_callers) {
+            let lost = LostResult {
+                request_id: run.request_id.clone(),
+                account: run.account.clone(),
+                tool: run.tool,
+                body_digest: run.body_digest,
+                caller,
+            };
+            if !ledger.document.lost_results.contains(&lost) {
+                ledger.document.lost_results.push(lost);
+            }
+        }
     }
 
     fn remove(&self, request_id: &RequestId, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {

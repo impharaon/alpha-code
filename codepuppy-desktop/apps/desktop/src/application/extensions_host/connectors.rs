@@ -90,12 +90,15 @@ impl ExtensionsHost {
     pub(super) fn unmet(&self, key: &PackageKey) -> Vec<(ConnectorDefinition, ConnectorNeeds)> {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
         let connections = self.connections_of(key);
-        let connectors = connectors_of(package).into_iter().filter_map(|connector| {
-            let held = package.secret_refs.keys();
-            let needs = outstanding(&connector.entry_id, &connector.needs, held, &connections, self.last_seen);
-            (!needs.is_empty()).then_some((connector, needs))
-        });
-        connectors.collect()
+        let held = self.committed.secrets.of(key).open_ids();
+        connectors_of(package)
+            .into_iter()
+            .filter_map(|connector| {
+                let needs =
+                    outstanding(&connector.entry_id, &connector.needs, held.clone(), &connections, self.last_seen);
+                (!needs.is_empty()).then_some((connector, needs))
+            })
+            .collect()
     }
 
     /// The connectors of the package `key` in its order, those that are switched off among them.

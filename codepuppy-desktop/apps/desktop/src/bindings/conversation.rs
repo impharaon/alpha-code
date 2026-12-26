@@ -15,9 +15,9 @@ use codepuppy_contracts::session::{
     ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat,
 };
 use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
-use codepuppy_permissions::can_remember;
+use codepuppy_permissions::can_remember_request;
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
-use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
     AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
@@ -670,9 +670,9 @@ pub fn approval_view(
         title: asked.title.clone(),
         scope_detail: String::new(),
         source,
-        risk: classify_risk(&asked.facts),
+        risk: effective_risk(&asked.facts, asked.declared_risk),
         // "Always" is offered only where it can be remembered without widening it.
-        allow_always: can_remember(&asked.facts),
+        allow_always: can_remember_request(&asked.facts, asked.remember.as_ref()),
     };
     let owner = session.timeline(&asked.session);
     let subject = approval_subject(&asked.facts, owner.and_then(|chat| own_part(chat, &asked.facts.canonical_tool_id)));

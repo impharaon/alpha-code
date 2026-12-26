@@ -41,21 +41,38 @@ export const NOT_AUTHENTICATED: CloudToolFailureV1 = {
   ok: false,
   code: "not-authenticated",
   message: "Code Puppy is not signed in, or the sign-in is still recovering.",
+  certainty: "not-run",
   next: "codepuppy_access",
 }
 
 /**
- * 第 3 层(ADR-005,`#1897`):模型读到的那一句 —— 点名边界(云端没有执行这次调用,以及为什么)、不要原样重试、下一步调什么。
+ * 第 3 层(ADR-005,`#1897`,I-46):模型读到的那一句 —— 直接读取线缆上传来的 `CloudCallCertainty`
+ * (`not-run` / `charged-unsaved` / `ran-result-lost` / `outcome-unknown`),不再从失败文本猜确定性,
+ * 也不由适配器私造重试次数。
  * 不含「{」:时间线与生图卡从失败正文的第一个「{」读 JSON(timeline-model.ts `cloudErrorBodyOf`)。
  */
 export function cloudFailureGuidance(failure: CloudToolFailureV1): string {
+  const certainty = failure.certainty ?? "not-run"
+  if (certainty === "charged-unsaved") {
+    if (failure.next === "codepuppy_access")
+      return `The Code Puppy cloud already ran and charged this call (${failure.code}), but its result was not saved locally. Do not retry it unchanged: call codepuppy_access, tell the user what happened, and share the failure details.`
+    return `The Code Puppy cloud already ran and charged this call (${failure.code}), but its result was not saved locally. Do not retry it unchanged: tell the user what happened and share the failure details.`
+  }
+  if (certainty === "ran-result-lost") {
+    return `The Code Puppy cloud already ran and charged this call (${failure.code}), but its answer was lost. Do not retry it unchanged: tell the user what happened before asking for it again.`
+  }
+  if (certainty === "outcome-unknown") {
+    if (failure.next === "codepuppy_access")
+      return `The outcome of this Code Puppy cloud call is unknown (${failure.code}); it may already have run or been charged under the previous account. Do not retry it unchanged: call codepuppy_access, then check with the user before sending it again.`
+    return `The outcome of this Code Puppy cloud call is unknown (${failure.code}); it may already have run or been charged. Do not retry it unchanged: follow the failure message and check with the user before sending it again.`
+  }
   const boundary = `The Code Puppy cloud did not run this call (${failure.code}).`
   if (failure.next === "codepuppy_access")
     return `${boundary} Cloud tools need a signed-in Code Puppy account. Do not retry it unchanged: call codepuppy_access, then ask the user to sign in to Code Puppy if it says so.`
   if (failure.next === "cloud_account_status")
     return `${boundary} The signed-in account cannot pay for it now; this is not a fault in your request. Do not retry it unchanged: call cloud_account_status for the allowance and wallet, then tell the user.`
   return failure.retryable === true
-    ? `${boundary} This failure is temporary: you may retry once after a short wait, not in a loop. If it fails again, tell the user.`
+    ? `${boundary} The cloud marked this failure temporary; follow the cloud's message, not in a loop, and tell the user if it persists.`
     : `${boundary} Do not retry it unchanged: correct the input if the message points at it, otherwise tell the user what failed.`
 }
 
@@ -94,6 +111,7 @@ export async function callCloud(
     ok: false,
     code: reply.reason === "timeout" ? "cloud-bridge-timeout" : "cloud-bridge-unavailable",
     message: reply.detail,
+    certainty: "outcome-unknown",
     next: "none",
   })
 }

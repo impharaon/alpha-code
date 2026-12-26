@@ -33,7 +33,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -87,14 +87,16 @@ use codepuppy_extensions::definition::{
     connector_definitions,
 };
 use codepuppy_extensions::governance::{
-    HeldPackage, InstallConsent, InstallDecision, InstallInputs, InstallSubject, McpSkillConsentState,
-    ProjectTrustState, decide_install,
+    AccountStanding, HeldPackage, InstallAccount, InstallConsent, InstallDecision, InstallInputs, InstallRelation,
+    InstallSubject, McpSkillConsentState, ProjectTrustState, decide_install,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
 use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
-use codepuppy_extensions::key::{counts_in, package_folder};
+use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
+pub use codepuppy_extensions::secrets::PackageCredential;
+use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, PackageSecrets, SecretOutcome};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
 pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
@@ -109,17 +111,16 @@ use codepuppy_extensions::supervisor::{
     TripReason,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
-use codepuppy_platform::network::cloud::clip::project_clip;
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
-    make_executable, resolve_contained_file,
+    make_executable,
 };
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{
     ChannelStateRecord, ChannelTarget, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState, GrantRecord,
     HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerPackage,
-    LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey, ProjectTrustRecord, SkillConsentKey,
-    TrustDecision,
+    LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey, ProjectTrustRecord, SecretOpenPlan,
+    SkillConsentKey, TrustDecision,
 };
 use codepuppy_storage::{
     CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding,
@@ -167,9 +168,6 @@ const START_WAIT_MS: u32 = 30_000;
 /// Where the media service of the app keeps the parts it cuts out of videos, below the folder the
 /// connectors run from (`packages/ui-mac/src/main/connector-launchers.ts`).
 const VIDEO_CUTS: &str = "first-party-cache/video";
-
-/// The largest file read as the credential of a package.
-const CREDENTIAL_CAP: u64 = 64 * 1024;
 
 /// Why a Customization Center action did not take effect. Every case leaves the ledger as it was.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -324,8 +322,12 @@ pub struct ExtensionsView {
     pub is_not_loaded: bool,
     /// The ledger cannot be read: the packages are those read last, or none.
     pub is_unreadable: bool,
+    /// The operating-system key store did not answer when reading one or more sealed package keys.
+    pub key_store_unavailable: bool,
     /// The engine that ran as this was read: what it said of the packages is what counts here.
     pub engine: Option<EngineGeneration>,
+    /// The active account had a waiting install card ended by an earlier account change and has not been told yet.
+    pub install_ended_by_account_change: bool,
 }
 
 impl ExtensionsView {
@@ -766,6 +768,8 @@ struct InstallOrder {
     consent: InstallConsent,
     /// How often the user had removed the package when they agreed.
     removals: u32,
+    /// The account epoch this install belongs to; `None` for the app's own preinstalled seed.
+    account: Option<AccountEpoch>,
     answer: InstallAnswer,
 }
 
@@ -994,19 +998,11 @@ struct RequestedInstall {
     request: String,
     offer: Offer,
     subject: InstallSubject,
+    account: AccountEpoch,
     answer: InstallAnswer,
 }
 
 // ── the credentials of the packages ──────────────────────────────────────────────────────────
-
-/// One credential of an installed package, under the path that package names it by.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageCredential {
-    pub path: String,
-    /// The package that is given it, by the name of the folder its credentials are in.
-    pub package: String,
-    pub value: Redacted<String>,
-}
 
 type Moved = Box<dyn Fn() + Send + Sync>;
 
@@ -1037,32 +1033,6 @@ impl PackageCredentials {
     }
 }
 
-/// Reads the credential `reference` names for the package of `key`, whose credentials are below `store`.
-///
-/// Only the package's own file counts, spelled as it is there: a path that leaves the folder and comes
-/// back, one that is relative or has something to expand, one through a link and one in other letters
-/// name nothing here, and what they lead to is not opened.
-fn own_credential(store: &Path, key: &PackageKey, reference: &str) -> Option<PackageCredential> {
-    let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
-    let package = package_folder(key.project(), key.id.as_str());
-    let own = store.join(&package);
-    let below = Path::new(path).strip_prefix(&own).ok()?;
-    let plain = |part: Component<'_>| matches!(part, Component::Normal(_));
-    let spelled: PathBuf = own.components().chain(below.components()).collect();
-    if !below.components().all(plain) || spelled.to_str() != Some(path) {
-        return None;
-    }
-    let inside = Path::new(&package).join(below);
-    // The store itself may be reached through a link of the system; nothing in it may.
-    let found = resolve_contained_file(store, &inside).ok()?;
-    if found.file != found.root.join(&inside) {
-        return None;
-    }
-    let bytes = project_clip(store, inside.to_str()?, CREDENTIAL_CAP).ok()??;
-    let value = Redacted::new(String::from_utf8(bytes).ok()?);
-    Some(PackageCredential { path: path.to_owned(), package, value })
-}
-
 // ── the host ─────────────────────────────────────────────────────────────────────────────────
 
 /// What waits for one window's consent.
@@ -1071,6 +1041,7 @@ struct PendingConsent {
     notices: Vec<ConversionNotice>,
     scope: LedgerScope,
     source: PackageSource,
+    account: AccountEpoch,
     answer: InstallAnswer,
 }
 
@@ -1114,8 +1085,6 @@ struct PackageRoots {
     plugin_data: PathBuf,
     packages: PathBuf,
     runtime: PathBuf,
-    /// What the packages keep of the user's keys.
-    credentials: PathBuf,
     video_cuts: PathBuf,
     /// The publication of the last refresh.
     catalog: PathBuf,
@@ -1154,6 +1123,7 @@ pub struct ExtensionsHost {
     services: CustomizationServices,
     runtime: Option<ConnectorRuntime>,
     shelf: CatalogShelf,
+    install_account: InstallAccount,
     consents: BTreeMap<WindowId, PendingConsent>,
     /// What engines asked to install, the oldest first. One subject is in here, in [`Self::consents`] or in
     /// [`Self::running`], and only once.
@@ -1199,6 +1169,8 @@ struct Committed {
     /// package was removed.
     connections: Vec<(Option<PackageKey>, ConnectionRecordV1)>,
     snapshot: Option<ExtensionRuntimeSnapshotV1>,
+    /// Custody state of every committed enabled package's secret references.
+    secrets: PackageSecrets,
     builtin: BuiltinPolicy,
 }
 
@@ -1308,12 +1280,16 @@ fn turned_on(package: &RuntimePackage, connector: &ConnectorDefinition) -> Optio
 }
 
 /// What the user can set for `package`, each as the engine reads it: what the user set, or else the
-/// package's default. The value of a sensitive one stays where it is.
-fn options_of(package: &RuntimePackage) -> Vec<OptionRow> {
+/// package's default. The value of a sensitive one stays where it is; an unsealed or unreadable
+/// credential file counts as unset so the page shows which key is missing, while a key waiting on an
+/// unavailable key store (or on a package that is switched off and unopened) stays marked hidden.
+fn options_of(package: &RuntimePackage, is_enabled: bool, held: PackageSecretView<'_>) -> Vec<OptionRow> {
     let default = |key: &str| package.option_defs.as_ref()?.get(key)?.get("default");
     let row = |setting: Setting| {
         let value = if setting.is_sensitive() {
-            let is_set = setting.secret().is_some_and(|id| package.secret_refs.contains_key(id));
+            let is_set = setting
+                .secret()
+                .is_some_and(|id| if is_enabled { held.is_hidden(id) } else { package.secret_refs.contains_key(id) });
             if is_set { OptionValue::Hidden } else { OptionValue::Unset }
         } else {
             match setting.option().and_then(|key| package.options.get(key).or_else(|| default(key))) {
@@ -1414,6 +1390,10 @@ fn content_of(package: &LedgerPackage) -> ContentDigest {
     package.content.unwrap_or_else(|| ContentDigest::new(package.manifest_digest))
 }
 
+fn is_package_on(package: &LedgerPackage) -> bool {
+    package.enabled && (package.components.is_empty() || package.components.iter().any(|c| c.enabled))
+}
+
 /// The places of the data root `snapshot` belongs to, in the storage the desktop composes (isolated
 /// under the data root).
 fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoots> {
@@ -1435,7 +1415,6 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoot
         plugin_data: paths.data_home,
         packages: layout.path(LayoutKey::Packages).to_path_buf(),
         runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
-        credentials: layout.path(LayoutKey::PackageSecrets).to_path_buf(),
         video_cuts: layout.path(LayoutKey::ConnectorRuntime).join(VIDEO_CUTS),
         catalog: layout.path(LayoutKey::CatalogChannels).to_path_buf(),
         data_root: root.to_path_buf(),
@@ -1480,6 +1459,7 @@ impl ExtensionsHost {
             services: CustomizationServices::default(),
             runtime: None,
             shelf: CatalogShelf::default(),
+            install_account: InstallAccount::default(),
             consents: BTreeMap::new(),
             requested: Vec::new(),
             running: Vec::new(),
@@ -1542,7 +1522,28 @@ impl ExtensionsHost {
             .collect();
         let builtin = db.builtin_policy()?.and_then(|document| serde_json::from_str(&document).ok());
         let builtin = builtin.unwrap_or_default();
-        Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot), builtin })
+        let enabled: HashSet<&PackageKey> =
+            packages.iter().filter(|pkg| is_package_on(pkg)).map(|pkg| &pkg.key).collect();
+        let mut secrets = self.committed.secrets.clone();
+        secrets.follow(snapshot.packages.iter().filter_map(|pkg| {
+            let key = key_of(pkg)?;
+            let is_on = enabled.contains(&key);
+            Some(CommittedSecrets { key, is_on, refs: &pkg.secret_refs })
+        }));
+        Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot), secrets, builtin })
+    }
+
+    /// Prepares a lock-free batch for any enabled package credentials that still need opening.
+    pub(super) fn plan_secret_opens(&self) -> Option<SecretOpenPlan> {
+        let Ledger::Open(db) = &self.ledger else { return None };
+        let items = self.committed.secrets.plan();
+        (!items.is_empty()).then(|| db.secret_open_plan(items))
+    }
+
+    /// Applies the results of a [`SecretOpenPlan`] run outside the host lock.
+    pub(super) fn apply_secret_opens(&mut self, outcome: SecretOutcome) {
+        self.committed.secrets.settle(outcome);
+        self.note_turned();
     }
 
     /// Reads the committed rows again. A ledger that cannot be read is reported and the rows read
@@ -1791,12 +1792,10 @@ impl ExtensionsHost {
 
     /// Hands out the credentials of the packages that may run, as they are now.
     fn keep_credentials(&self) {
-        let Some(roots) = &self.roots else { return };
         let live = self.in_use().filter(|package| package.entries.iter().any(RuntimeEntry::live));
-        let held = live.filter_map(|package| Some((key_of(package)?, package))).flat_map(|(key, package)| {
-            let own = package.secret_refs.values();
-            own.filter_map(|reference| own_credential(&roots.credentials, &key, reference)).collect::<Vec<_>>()
-        });
+        let held = live
+            .filter_map(key_of)
+            .flat_map(|key| self.committed.secrets.of(&key).open_credentials().cloned().collect::<Vec<_>>());
         // One file may serve two needs of its package; the table an engine gets names it once.
         let by_path: BTreeMap<String, PackageCredential> = held.map(|held| (held.path.clone(), held)).collect();
         self.credentials.keep(by_path.into_values().collect());
@@ -1845,6 +1844,11 @@ impl ExtensionsHost {
         };
         self.committed = committed;
         if startup {
+            // Startup runs before this host enters the shared mutex, so opening pending sealed
+            // package secrets here takes the master key once without holding the host lock.
+            if let Some(plan) = self.plan_secret_opens() {
+                self.apply_secret_opens(plan.run());
+            }
             let restored = quarantined.into_iter().map(|quarantined| {
                 let state = QuarantineState::Tripped {
                     reason: plugin_code::supervisor_reason(quarantined.reason),
@@ -1947,7 +1951,9 @@ impl ExtensionsHost {
                 connectors: self.held_connectors(&package.key, standing),
                 cloud: runtime.map(cloud_of).unwrap_or_default(),
                 awaits_code_consent: self.awaits_code_consent(package),
-                options: runtime.map(options_of).unwrap_or_default(),
+                options: runtime
+                    .map(|runtime| options_of(runtime, is_package_on(package), self.committed.secrets.of(&package.key)))
+                    .unwrap_or_default(),
                 update: self.update_of(package),
                 is_withdrawn: self.is_withdrawn(package),
                 package: package.clone(),
@@ -1979,7 +1985,9 @@ impl ExtensionsHost {
             builtin: self.committed.builtin.clone(),
             is_not_loaded: self.loads.is_behind(),
             is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
+            key_store_unavailable: self.committed.secrets.has_waiting(),
             engine: self.present(),
+            install_ended_by_account_change: self.install_account.has_ended_notice(),
         }
     }
 
@@ -2258,6 +2266,7 @@ impl ExtensionsHost {
         self.looks = previous.looks;
         self.services = previous.services.clone();
         self.shelf = std::mem::take(&mut previous.shelf);
+        self.install_account = std::mem::take(&mut previous.install_account);
         self.runtime = previous.runtime.take();
         if let Some(runtime) = &self.runtime {
             runtime.retire(|_| true);
@@ -2373,10 +2382,39 @@ impl ExtensionsHost {
 
     // ── installing ───────────────────────────────────────────────────────────────────────────
 
+    /// The active account changed to `epoch` (from `previous` to `current`). Waiting install cards
+    /// and in-flight installs of earlier accounts end immediately so no other account takes them over
+    /// or shares their result, and the departed account is remembered to be told once when it returns.
+    pub fn account_changed(
+        &mut self,
+        epoch: AccountEpoch,
+        previous: Option<codepuppy_contracts::entities::AccountId>,
+        current: Option<codepuppy_contracts::entities::AccountId>,
+    ) {
+        let had_waiting = self.requested.iter().any(|asked| asked.account != epoch)
+            || self.consents.values().any(|waiting| waiting.account != epoch);
+        if !self.install_account.changed(epoch, previous, current, had_waiting) {
+            return;
+        }
+        let accounts = &self.install_account;
+        self.requested.retain(|asked| accounts.standing(asked.account) == AccountStanding::Current);
+        self.consents.retain(|_, waiting| accounts.standing(waiting.account) == AccountStanding::Current);
+        self.running.retain(|run| accounts.standing(run.account) == AccountStanding::Current);
+    }
+
+    /// Consumes the ended-by-account-change notice for the active account so the page shows it once.
+    pub fn take_ended_notice(&mut self) -> bool {
+        self.install_account.take_ended_notice()
+    }
+
     /// The install of `subject` that `account` waits for already, while it has not ended.
     fn on_its_way(&mut self, subject: &InstallSubject, account: AccountEpoch) -> Option<AwaitedInstall> {
-        self.running.retain(|run| run.install.end().is_none());
-        let same = |run: &&RunningInstall| run.subject == *subject && run.account == account;
+        let accounts = &self.install_account;
+        self.running
+            .retain(|run| run.install.end().is_none() && accounts.standing(run.account) == AccountStanding::Current);
+        let same = |run: &&RunningInstall| {
+            accounts.relation(account, subject, run.account, &run.subject) == InstallRelation::SameInstall
+        };
         self.running.iter().find(same).map(|run| run.install.clone())
     }
 
@@ -2389,13 +2427,17 @@ impl ExtensionsHost {
         install.map_or(0, |run| Arc::strong_count(&run.install.0))
     }
 
-    /// Takes back the question the user was asked about `subject`, in a window or for a chat: who asks for it
-    /// now goes on with the answer whoever asked first waits for.
-    fn take_question(&mut self, subject: &InstallSubject) -> InstallAnswer {
-        if let Some(at) = self.requested.iter().position(|asked| asked.subject == *subject) {
+    /// Takes back the question the user of `account` was asked about `subject`, in a window or for a chat:
+    /// who asks for it now under the same account goes on with the answer whoever asked first waits for.
+    fn take_question(&mut self, subject: &InstallSubject, account: AccountEpoch) -> InstallAnswer {
+        let accounts = &self.install_account;
+        let same = |owner, held: &InstallSubject| {
+            accounts.relation(account, subject, owner, held) == InstallRelation::SameInstall
+        };
+        if let Some(at) = self.requested.iter().position(|asked| same(asked.account, &asked.subject)) {
             return self.requested.remove(at).answer;
         }
-        let asked = self.consents.iter().find(|(_, waiting)| waiting.subject() == *subject);
+        let asked = self.consents.iter().find(|(_, waiting)| same(waiting.account, &waiting.subject()));
         let asked = asked.map(|(window, _)| *window).and_then(|window| self.consents.remove(&window));
         asked.map(|waiting| waiting.answer).unwrap_or_default()
     }
@@ -2410,6 +2452,9 @@ impl ExtensionsHost {
         id: &PackageId,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
+        if self.install_account.standing(account) == AccountStanding::Gone {
+            return Err(CustomizationError::ConsentChanged);
+        }
         let offer = self.shelf.offer(id.as_str()).ok_or(CustomizationError::NotOffered)?;
         offer.package.definition.check_names().map_err(CustomizationError::Refused)?;
         let definition = Arc::new(offer.package.definition.clone());
@@ -2417,10 +2462,10 @@ impl ExtensionsHost {
         if let Some(install) = self.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let (consent, answer) = (InstallConsent::Package, self.take_question(&subject));
+        let (consent, answer) = (InstallConsent::Package, self.take_question(&subject, account));
         let asks = self.decide(&definition, project_in(&scope), consent, false) == InstallDecision::AsksUser;
         let source = PackageSource::Catalog(offer);
-        let install = PendingConsent { definition, notices: Vec::new(), scope, source, answer };
+        let install = PendingConsent { definition, notices: Vec::new(), scope, source, account, answer };
         if !asks {
             return self.go_on(install, consent, account);
         }
@@ -2437,6 +2482,9 @@ impl ExtensionsHost {
         plugin: ConvertedPlugin,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
+        if self.install_account.standing(account) == AccountStanding::Gone {
+            return Err(CustomizationError::ConsentChanged);
+        }
         let accepted = plugin.accept().map_err(CustomizationError::Import)?;
         let source = PackageSource::Import(accepted.files);
         let definition = Arc::new(accepted.definition);
@@ -2444,8 +2492,12 @@ impl ExtensionsHost {
         if let Some(install) = self.on_its_way(&subject, account) {
             return Ok(InstallStep::OnItsWay(install));
         }
-        let answer = self.take_question(&subject);
-        self.ask(window, open, PendingConsent { definition, notices: accepted.notices, scope, source, answer });
+        let answer = self.take_question(&subject, account);
+        self.ask(
+            window,
+            open,
+            PendingConsent { definition, notices: accepted.notices, scope, source, account, answer },
+        );
         Ok(InstallStep::AwaitsConsent)
     }
 
@@ -2461,6 +2513,9 @@ impl ExtensionsHost {
         consent: InstallConsent,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
+        if self.install_account.may_confirm(account, agreed.account) == AccountStanding::Gone {
+            return Err(CustomizationError::ConsentChanged);
+        }
         let subject = agreed.subject();
         let PendingConsent { definition, scope, source, answer, .. } = agreed;
         match self.decide(&definition, project_in(&scope), consent, false) {
@@ -2484,18 +2539,22 @@ impl ExtensionsHost {
             source,
             packages: roots.packages.clone(),
             runtime: roots.runtime.clone(),
-            order: InstallOrder { scope, consent, removals, answer },
+            order: InstallOrder { scope, consent, removals, account: Some(account), answer },
         })))
     }
 
     /// Takes on the install an engine of `account` asks for in a chat. The card the engine showed is no
     /// agreement this app knows of: nothing is fetched or written before the user confirms it on the page.
-    /// One that is on its way or that the user is asked about already is waited for, and not asked about twice.
+    /// One that is on its way or that the user of the same account is asked about already is waited for,
+    /// and not asked about twice.
     pub fn request_from_chat(
         &mut self,
         request: &HubInstallRequest,
         account: AccountEpoch,
     ) -> Result<AwaitedInstall, HubInstallRefusal> {
+        if self.install_account.standing(account) == AccountStanding::Gone {
+            return Err(HubInstallRefusal::Unavailable);
+        }
         // A plugin made in a chat has to be packaged first, which only the kernel can.
         let HubInstallRef::Id { id } = &request.subject else { return Err(HubInstallRefusal::Unavailable) };
         if request.connector.is_some() || self.shelf.packages.is_empty() {
@@ -2524,30 +2583,40 @@ impl ExtensionsHost {
         if let Some(install) = self.on_its_way(&subject, account) {
             return Ok(install);
         }
-        let in_chat = self.requested.iter().find(|asked| asked.subject == subject).map(|asked| &asked.answer);
-        let on_page = || self.consents.values().find(|asked| asked.subject() == subject).map(|asked| &asked.answer);
+        let accounts = &self.install_account;
+        let same = |owner, held: &InstallSubject| {
+            accounts.relation(account, &subject, owner, held) == InstallRelation::SameInstall
+        };
+        let in_chat =
+            self.requested.iter().find(|asked| same(asked.account, &asked.subject)).map(|asked| &asked.answer);
+        let on_page =
+            || self.consents.values().find(|asked| same(asked.account, &asked.subject())).map(|asked| &asked.answer);
         if let Some(answer) = in_chat.or_else(on_page) {
             return Ok(answer.awaited());
         }
         let answer = InstallAnswer::default();
         let awaited = answer.awaited();
-        self.requested.push(RequestedInstall { request: request.request_id.clone(), offer, subject, answer });
+        self.requested.push(RequestedInstall { request: request.request_id.clone(), offer, subject, account, answer });
         Ok(awaited)
     }
 
     /// The user confirmed what the engine asked for under `request`: for all projects or for the one that
-    /// is open as `scope`. That covers the very definition they were shown, with the code it runs.
+    /// is open as `scope`. That covers the very definition they were shown, with the code it runs, only
+    /// while the same account is active.
     pub fn confirm_request(
         &mut self,
         request: &str,
         scope: LedgerScope,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
-        let at = self.requested.iter().position(|asked| asked.request == request);
+        let accounts = &self.install_account;
+        let at = self.requested.iter().position(|asked| {
+            asked.request == request && accounts.may_confirm(account, asked.account) == AccountStanding::Current
+        });
         let RequestedInstall { offer, answer, .. } = self.requested.remove(at.ok_or(CustomizationError::RequestGone)?);
         let definition = Arc::new(offer.package.definition.clone());
         let source = PackageSource::Catalog(offer);
-        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source, answer };
+        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source, account, answer };
         self.go_on(agreed, InstallConsent::Definition, account)
     }
 
@@ -2558,13 +2627,17 @@ impl ExtensionsHost {
     }
 
     /// The user of `window` agreed to the definition `digest` names. Anything else that waits there
-    /// by now is not what they agreed to.
+    /// by now, or belonged to an earlier account, is not what they agreed to.
     pub fn allow_consent(
         &mut self,
         (window, account): (WindowId, AccountEpoch),
         digest: &Sha256Digest,
     ) -> Result<InstallStep, CustomizationError> {
-        if self.consents.get(&window).is_none_or(|waiting| waiting.definition.digest != *digest) {
+        let matches = self.consents.get(&window).is_some_and(|waiting| {
+            waiting.definition.digest == *digest
+                && self.install_account.may_confirm(account, waiting.account) == AccountStanding::Current
+        });
+        if !matches {
             return Err(CustomizationError::ConsentChanged);
         }
         let agreed = self.consents.remove(&window).ok_or(CustomizationError::ConsentChanged)?;
@@ -2600,7 +2673,10 @@ impl ExtensionsHost {
     /// Returns whether the package is installed now.
     fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
         let PackageFiles { definition, code, set, order, .. } = package;
-        let InstallOrder { scope, consent, removals, .. } = order;
+        let InstallOrder { scope, consent, removals, account, .. } = order;
+        if account.is_some_and(|owner| self.install_account.standing(owner) == AccountStanding::Gone) {
+            return Ok(false);
+        }
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         // It may have been published again since, by a catalog that still holds.
         let is_offered = self.shelf.packages.iter().any(|offer| offer.definition.digest == definition.digest);

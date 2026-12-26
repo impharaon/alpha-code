@@ -1172,7 +1172,7 @@
       "unservedChannels": ["workspace-file-stat", "check-app-exists", "resolve-app-path"],
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-platform/src/filesystem.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/preview_read.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/network/browser.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/system/files.rs",
         "codepuppy-desktop/crates/codepuppy-workspace/src/links.rs",

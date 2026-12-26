@@ -9,7 +9,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
@@ -19,8 +20,8 @@ use codepuppy_workspace::{
     COMMIT_ASIDE_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_WINBAK_PREFIX, Closes, CommitJournal, CommitKind, CommitOps,
     CommitOutcome, CommitRecord, CommitSlot, CommitSource, ExchangeResult, ExpectedTarget, FileCommitRequest,
     FileFailure, FileReplacePort, FileVersion, FolderFilesPort, HardLinkResult, MoveAsideResult, ObjectIdentity,
-    ObjectKind, PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState, TreeLimits, TreeRow, commit_target,
-    is_protected_path, recover_commit,
+    ObjectKind, PlaceholderResult, RecoveryVerdict, TargetMatch, TargetState, TreeLimits, TreeRow, UnknownCommit,
+    commit_target, is_protected_path, recover_commit,
 };
 
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
@@ -29,7 +30,7 @@ use crate::io::{WriteHardening, classify, read_raw, write_durable};
 const FILE_COMMITS_FILE: &str = "file-commits.json";
 const MAX_SYMLINK_HOPS: usize = 40;
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
-/// Above 64 MiB Git uses a metadata stamp until `CommitMachine` explicitly requests a streaming digest.
+/// Above 64 MiB Git uses a metadata stamp until [`commit_target`] explicitly requests a streaming digest.
 const GIT_FAST_STAMP_THRESHOLD: u64 = 64 * 1024 * 1024;
 const UNCERTAIN_EXCHANGE_MARKER: &str = "file-commit-uncertain";
 
@@ -40,13 +41,15 @@ pub type KeepPermissions = fn(&Path, &Path) -> io::Result<()>;
 struct RecordBook {
     next_id: u64,
     in_flight: HashSet<String>,
+    active_targets: HashSet<(CanonicalDirectory, String)>,
 }
 
-/// Sole executor for [`CommitMachine`] and [`RecoveryMachine`]. Clones share the single data-root journal lock.
+/// Sole executor for [`commit_target`] and [`recover_commit`]. Clones share the single data-root journal lock.
 #[derive(Clone)]
 pub struct WorkspaceFileStore {
     record_file: PathBuf,
     book: Arc<Mutex<RecordBook>>,
+    book_ready: Arc<Condvar>,
     hardening: Arc<dyn WriteHardening>,
     keep_permissions: KeepPermissions,
 }
@@ -57,15 +60,38 @@ impl std::fmt::Debug for WorkspaceFileStore {
     }
 }
 
-struct ActiveRecordGuard {
+struct ActiveTargetGuard {
     book: Arc<Mutex<RecordBook>>,
-    id: String,
+    book_ready: Arc<Condvar>,
+    target: (CanonicalDirectory, String),
+    record_id: Option<String>,
 }
 
-impl Drop for ActiveRecordGuard {
+impl Drop for ActiveTargetGuard {
     fn drop(&mut self) {
-        self.book.lock().unwrap_or_else(PoisonError::into_inner).in_flight.remove(&self.id);
+        let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+        book.active_targets.remove(&self.target);
+        if let Some(id) = self.record_id.take() {
+            book.in_flight.remove(&id);
+        }
+        drop(book);
+        self.book_ready.notify_all();
     }
+}
+
+enum RecoverAttempt {
+    Done(RecoveryVerdict),
+    Unreachable,
+    Invalid,
+}
+
+/// Whether `path` is a separate filesystem mountpoint according to `files.object_facts` (`volume != parent.volume`).
+/// Returns `None` when the platform adapter does not supply volume identities.
+fn is_mountpoint(path: &Path, files: &dyn FolderFilesPort) -> Option<bool> {
+    let parent = path.parent()?;
+    let a = files.object_facts(path)?.identity?;
+    let b = files.object_facts(parent)?.identity?;
+    Some(a.volume != b.volume)
 }
 
 impl WorkspaceFileStore {
@@ -84,7 +110,44 @@ impl WorkspaceFileStore {
         hardening: Arc<dyn WriteHardening>,
         keep_permissions: KeepPermissions,
     ) -> Self {
-        Self { record_file, book: Arc::new(Mutex::new(RecordBook::default())), hardening, keep_permissions }
+        Self {
+            record_file,
+            book: Arc::new(Mutex::new(RecordBook::default())),
+            book_ready: Arc::new(Condvar::new()),
+            hardening,
+            keep_permissions,
+        }
+    }
+
+    fn acquire_target(
+        &self,
+        root: &CanonicalDirectory,
+        place: &str,
+        record_id: Option<String>,
+        wait: bool,
+    ) -> Option<ActiveTargetGuard> {
+        let key = (root.clone(), place.to_owned());
+        let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let busy =
+                book.active_targets.contains(&key) || record_id.as_ref().is_some_and(|id| book.in_flight.contains(id));
+            if !busy {
+                book.active_targets.insert(key.clone());
+                if let Some(id) = &record_id {
+                    book.in_flight.insert(id.clone());
+                }
+                return Some(ActiveTargetGuard {
+                    book: Arc::clone(&self.book),
+                    book_ready: Arc::clone(&self.book_ready),
+                    target: key,
+                    record_id,
+                });
+            }
+            if !wait {
+                return None;
+            }
+            book = self.book_ready.wait(book).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     pub fn record_file(&self) -> &Path {
@@ -121,16 +184,19 @@ impl WorkspaceFileStore {
     }
 
     /// Allocates unique bare `.codepuppy-stage-*` / `.codepuppy-aside-*` names not present in `parent`,
-    /// writes the durable record into the data root FIRST, and marks the id in-flight for this process.
+    /// writes the durable record into the data root FIRST, and registers the id on `guard`.
+    #[allow(clippy::too_many_arguments)]
     fn begin_record(
         &self,
+        guard: &mut ActiveTargetGuard,
         parent: &Path,
         root: &CanonicalDirectory,
         place: &str,
         kind: CommitKind,
         expected: &ExpectedTarget,
         desired: Option<RevisionToken>,
-    ) -> Result<(CommitRecord, ActiveRecordGuard), FileFailure> {
+        files: &dyn FolderFilesPort,
+    ) -> Result<CommitRecord, FileFailure> {
         let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
         let mut records = self.read_journal();
         let existing_ids: HashSet<String> = records.iter().map(|r| r.id.clone()).collect();
@@ -163,11 +229,13 @@ impl WorkspaceFileStore {
             aside_name,
             expected: expected.clone(),
             desired,
+            was_mountpoint: is_mountpoint(Path::new(root.as_str()), files) == Some(true),
         };
         records.push(record.clone());
         self.persist_journal(records)?;
         book.in_flight.insert(id.clone());
-        Ok((record, ActiveRecordGuard { book: Arc::clone(&self.book), id }))
+        guard.record_id = Some(id);
+        Ok(record)
     }
 
     fn set_record_desired(&self, id: &str, desired: RevisionToken) -> Result<(), FileFailure> {
@@ -190,15 +258,35 @@ impl WorkspaceFileStore {
         }
     }
 
-    /// Executes one commit through [`CommitMachine`] (used by plain save, overwrite, and Git restore).
+    /// Executes one commit through [`commit_target`] (used by plain save, overwrite, and Git restore).
     fn commit_internal(&self, request: &mut FileCommitRequest<'_>, files: &dyn FolderFilesPort) -> CommitOutcome {
-        let target = match resolve_commit_target(request.root, request.place, request.kind) {
-            Ok((target, _)) => target,
+        let (target, resolved_rel) = match resolve_commit_target(request.root, request.place, request.kind) {
+            Ok(resolved) => resolved,
             Err(failure) => return CommitOutcome::Failed(failure),
         };
         let Some(parent) = target.parent().map(Path::to_path_buf) else {
             return CommitOutcome::Failed(FileFailure::NotAFile);
         };
+
+        // Serialize per-file commits and recovery: a save to the same file waits for in-flight recovery,
+        // while pending records for unrelated or unreachable folders never block this file.
+        let Some(mut target_guard) = self.acquire_target(request.root, &resolved_rel, None, true) else {
+            return CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed);
+        };
+
+        let pending_for_file: Vec<CommitRecord> = self
+            .read_journal()
+            .into_iter()
+            .filter(|rec| rec.root == *request.root && (rec.path == request.place || rec.path == resolved_rel))
+            .collect();
+        for rec in pending_for_file {
+            match self.recover_one(&rec, files, &|_| false) {
+                RecoverAttempt::Unreachable | RecoverAttempt::Done(RecoveryVerdict::LeftUncertain) => {
+                    return CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed);
+                }
+                RecoverAttempt::Invalid | RecoverAttempt::Done(_) => self.remove_record(&rec.id),
+            }
+        }
 
         if !parent.exists() {
             if !matches!(request.expected, ExpectedTarget::Absent) {
@@ -214,13 +302,15 @@ impl WorkspaceFileStore {
             CommitSource::WriteToPath(_) => None,
         };
         // Durable record in data root BEFORE any temporary file appears in the user's folder (B).
-        let (record, _guard) = match self.begin_record(
+        let record = match self.begin_record(
+            &mut target_guard,
             &parent,
             request.root,
-            request.place,
+            &resolved_rel,
             request.kind,
             &request.expected,
             initial_desired.clone(),
+            files,
         ) {
             Ok(started) => started,
             Err(failure) => return CommitOutcome::Failed(failure),
@@ -279,7 +369,7 @@ impl WorkspaceFileStore {
             .then(|| files.object_facts(&paths.staged).and_then(|facts| facts.identity))
             .flatten();
 
-        let ops = SlotIo { store: self, paths: &paths, kind: request.kind, files };
+        let ops = SlotIo { hardening: self.hardening.as_ref(), paths: &paths, kind: request.kind, files };
         let outcome = commit_target(&ops, &request.expected, &desired, staged_id);
         if !matches!(outcome, CommitOutcome::Unknown(_)) {
             self.remove_record(&record.id);
@@ -287,54 +377,174 @@ impl WorkspaceFileStore {
         outcome
     }
 
-    fn run_exchange(&self, staged: &Path, target: &Path) -> ExchangeResult {
-        match self.hardening.exchange(staged, target) {
-            Ok(()) => ExchangeResult::Swapped,
-            Err(error) if error.kind() == ErrorKind::NotFound => ExchangeResult::TargetMissing,
-            Err(error) if error.kind() == ErrorKind::Unsupported => ExchangeResult::Unsupported,
-            Err(error) if error.to_string().contains(UNCERTAIN_EXCHANGE_MARKER) => ExchangeResult::Unknown,
-            Err(error) => ExchangeResult::Failed(FileFailure::from(classify(&error))),
-        }
-    }
-
-    fn recover_one(
-        &self,
-        record: &CommitRecord,
-        files: &dyn FolderFilesPort,
-        closes: Closes<'_>,
-    ) -> Option<RecoveryVerdict> {
+    fn recover_one(&self, record: &CommitRecord, files: &dyn FolderFilesPort, closes: Closes<'_>) -> RecoverAttempt {
         if !record.is_well_formed() || is_protected_path(&record.root, &record.path, closes) {
-            return None;
+            return RecoverAttempt::Invalid;
         }
-        let (target, resolved_rel) = resolve_commit_target(&record.root, &record.path, record.kind).ok()?;
+        if record.was_mountpoint && is_mountpoint(Path::new(record.root.as_str()), files) == Some(false) {
+            return RecoverAttempt::Unreachable;
+        }
+        let (target, resolved_rel) = match resolve_commit_target(&record.root, &record.path, record.kind) {
+            Ok(resolved) => resolved,
+            Err(FileFailure::Outside) => return RecoverAttempt::Invalid,
+            Err(_) => return RecoverAttempt::Unreachable,
+        };
         if is_protected_path(&record.root, &resolved_rel, closes) {
-            return None;
+            return RecoverAttempt::Invalid;
         }
-        let parent = target.parent()?.to_path_buf();
+        let Some(parent) = target.parent().map(Path::to_path_buf) else {
+            return RecoverAttempt::Invalid;
+        };
+        match fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.is_dir() => {}
+            _ => return RecoverAttempt::Unreachable,
+        }
         let paths = CommitPaths {
             parent: parent.clone(),
             target,
             staged: parent.join(&record.staged_name),
             aside: parent.join(&record.aside_name),
         };
-        if is_symlink(&paths.staged) || is_symlink(&paths.aside) {
-            return None;
+        for temp in [&paths.staged, &paths.aside] {
+            match fs::symlink_metadata(temp) {
+                Ok(meta) if meta.file_type().is_symlink() => return RecoverAttempt::Invalid,
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => return RecoverAttempt::Unreachable,
+            }
         }
         let winbak = parent.join(format!("{COMMIT_WINBAK_PREFIX}{}", record.staged_name));
         if fs::symlink_metadata(&paths.staged).is_err() && fs::symlink_metadata(&winbak).is_ok_and(|m| m.is_file()) {
             let _ = fs::rename(&winbak, &paths.staged);
         }
-        let ops = SlotIo { store: self, paths: &paths, kind: record.kind, files };
-        let verdict = recover_commit(&ops, record)?;
+        let ops = SlotIo { hardening: self.hardening.as_ref(), paths: &paths, kind: record.kind, files };
+        let Some(verdict) = recover_commit(&ops, record) else {
+            return RecoverAttempt::Invalid;
+        };
         if fs::symlink_metadata(&winbak).is_ok_and(|m| m.is_file()) {
             let _ = fs::remove_file(&winbak);
         }
-        Some(verdict)
+        RecoverAttempt::Done(verdict)
+    }
+
+    fn recover_matching(
+        &self,
+        only_root: Option<&CanonicalDirectory>,
+        files: &dyn FolderFilesPort,
+        closes: Closes<'_>,
+        wait: bool,
+    ) -> Vec<RecoveryVerdict> {
+        let candidates: Vec<CommitRecord> =
+            self.read_journal().into_iter().filter(|rec| only_root.is_none_or(|root| rec.root == *root)).collect();
+        let mut verdicts = Vec::new();
+        for record in candidates {
+            let Some(_guard) = self.acquire_target(&record.root, &record.path, Some(record.id.clone()), wait) else {
+                continue;
+            };
+            // Another thread we waited on may have already completed and removed this record.
+            if !self.read_journal().iter().any(|r| r.id == record.id) {
+                continue;
+            }
+            match self.recover_one(&record, files, closes) {
+                RecoverAttempt::Invalid => self.remove_record(&record.id),
+                RecoverAttempt::Unreachable | RecoverAttempt::Done(RecoveryVerdict::LeftUncertain) => {
+                    verdicts.push(RecoveryVerdict::LeftUncertain);
+                }
+                RecoverAttempt::Done(verdict) => {
+                    self.remove_record(&record.id);
+                    verdicts.push(verdict);
+                }
+            }
+        }
+        verdicts
     }
 }
 
+/// Maps platform exchange errors that mean "volume/OS does not support atomic swap" (including raw
+/// POSIX errnos `EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS` across macOS and Linux) to fallback.
+fn is_exchange_unsupported(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput)
+        || matches!(error.raw_os_error(), Some(22 | 38 | 45 | 78 | 95 | 102))
+}
+
+fn run_exchange(hardening: &dyn WriteHardening, staged: &Path, target: &Path) -> ExchangeResult {
+    match hardening.exchange(staged, target) {
+        Ok(()) => ExchangeResult::Swapped,
+        Err(error) if error.kind() == ErrorKind::NotFound => ExchangeResult::TargetMissing,
+        Err(error) if is_exchange_unsupported(&error) => ExchangeResult::Unsupported,
+        Err(error) if error.to_string().contains(UNCERTAIN_EXCHANGE_MARKER) => ExchangeResult::Unknown,
+        Err(error) => ExchangeResult::Failed(FileFailure::from(classify(&error))),
+    }
+}
+
+/// Runs the ONE commit rule ([`commit_target`]) for an internal data-root document (such as `app.json`)
+/// without creating a second journal file beside it. Returns `(outcome, staged_path)` so on an uncertain
+/// rollback the displaced original stays intact at `staged_path` and its location can be reported.
+pub(crate) fn commit_document_bytes(
+    target: &Path,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+    confidentiality: Confidentiality,
+    hardening: &dyn WriteHardening,
+) -> (CommitOutcome, Option<PathBuf>) {
+    static NEXT_SLOT: AtomicU64 = AtomicU64::new(1);
+    let Some(parent) = target.parent().map(Path::to_path_buf) else {
+        return (CommitOutcome::Failed(FileFailure::NotAFile), None);
+    };
+    if let Ok(meta) = fs::metadata(target)
+        && !meta.is_file()
+    {
+        return (CommitOutcome::Failed(FileFailure::NotAFile), None);
+    }
+    if let Err(error) = fs::create_dir_all(&parent) {
+        return (CommitOutcome::Failed(FileFailure::from(classify(&error))), None);
+    }
+    let mut created = None;
+    for _ in 0..64 {
+        let seq = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{:x}-{:x}", std::process::id(), seq);
+        let staged = parent.join(format!("{COMMIT_STAGE_PREFIX}{id}"));
+        let aside = parent.join(format!("{COMMIT_ASIDE_PREFIX}{id}"));
+        if fs::symlink_metadata(&aside).is_ok() {
+            continue;
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&staged) {
+            Ok(file) => {
+                created = Some((file, staged, aside));
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return (CommitOutcome::Failed(FileFailure::from(classify(&err))), None),
+        }
+    }
+    let Some((mut staged_file, staged, aside)) = created else {
+        return (CommitOutcome::Failed(FileFailure::Device), None);
+    };
+    let written = (|| -> io::Result<()> {
+        if confidentiality == Confidentiality::OwnerOnly {
+            hardening.restrict_to_owner(&staged)?;
+        }
+        staged_file.write_all(bytes)?;
+        staged_file.sync_all()
+    })();
+    drop(staged_file);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&staged);
+        return (CommitOutcome::Failed(FileFailure::from(classify(&err))), None);
+    }
+    let paths = CommitPaths { parent, target: target.to_path_buf(), staged: staged.clone(), aside };
+    let expected_target = match expected {
+        Some(exp) => ExpectedTarget::present_digest(RevisionToken::of_bytes(exp), None),
+        None => ExpectedTarget::Absent,
+    };
+    let desired = RevisionToken::of_bytes(bytes);
+    let ops = SlotIo { hardening, paths: &paths, kind: CommitKind::Save, files: &NoPlatformFacts };
+    let outcome = commit_target(&ops, &expected_target, &desired, None);
+    (outcome, Some(staged))
+}
+
 struct SlotIo<'a> {
-    store: &'a WorkspaceFileStore,
+    hardening: &'a dyn WriteHardening,
     paths: &'a CommitPaths,
     kind: CommitKind,
     files: &'a dyn FolderFilesPort,
@@ -345,7 +555,7 @@ impl CommitOps for SlotIo<'_> {
         inspect_slot(self.paths.slot(slot), &self.paths.target, self.kind, force_digest, self.files)
     }
     fn exchange(&self) -> ExchangeResult {
-        self.store.run_exchange(&self.paths.staged, &self.paths.target)
+        run_exchange(self.hardening, &self.paths.staged, &self.paths.target)
     }
     fn move_target_to_aside(&self) -> MoveAsideResult {
         move_target_to_aside(&self.paths.target, &self.paths.aside)
@@ -363,7 +573,7 @@ impl CommitOps for SlotIo<'_> {
         let _ = fs::remove_file(self.paths.slot(slot));
     }
     fn sync_directory(&self) -> Result<(), FileFailure> {
-        self.store.hardening.sync_directory(&self.paths.parent).map_err(|err| FileFailure::from(classify(&err)))
+        self.hardening.sync_directory(&self.paths.parent).map_err(|err| FileFailure::from(classify(&err)))
     }
 }
 
@@ -382,10 +592,6 @@ impl CommitPaths {
             CommitSlot::Aside => &self.aside,
         }
     }
-}
-
-fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 fn move_target_to_aside(target: &Path, aside: &Path) -> MoveAsideResult {
@@ -646,22 +852,16 @@ impl FileReplacePort for WorkspaceFileStore {
     }
 
     fn recover_pending(&self, files: &dyn FolderFilesPort, closes: Closes<'_>) -> Vec<RecoveryVerdict> {
-        let candidates: Vec<CommitRecord> = {
-            let book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
-            self.read_journal().into_iter().filter(|rec| !book.in_flight.contains(&rec.id)).collect()
-        };
-        let mut verdicts = Vec::new();
-        for record in candidates {
-            match self.recover_one(&record, files, closes) {
-                Some(RecoveryVerdict::LeftUncertain) => verdicts.push(RecoveryVerdict::LeftUncertain),
-                Some(verdict) => {
-                    self.remove_record(&record.id);
-                    verdicts.push(verdict);
-                }
-                None => self.remove_record(&record.id),
-            }
-        }
-        verdicts
+        self.recover_matching(None, files, closes, false)
+    }
+
+    fn recover_pending_for(
+        &self,
+        root: &CanonicalDirectory,
+        files: &dyn FolderFilesPort,
+        closes: Closes<'_>,
+    ) -> Vec<RecoveryVerdict> {
+        self.recover_matching(Some(root), files, closes, true)
     }
 }
 
@@ -670,7 +870,6 @@ impl FileReplacePort for WorkspaceFileStore {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
 
     use codepuppy_workspace::UnprovenWindow;
 
@@ -876,6 +1075,31 @@ mod tests {
                 .unwrap();
             assert!(attached.success(), "hdiutil attach exfat failed");
             Some(Self { dir, dmg, mount })
+        }
+        fn attach(&self) {
+            let hdiutil = Path::new("/usr/bin/hdiutil");
+            let attached = std::process::Command::new(hdiutil)
+                .args(["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint"])
+                .arg(&self.mount)
+                .arg(&self.dmg)
+                .status()
+                .unwrap();
+            assert!(attached.success(), "hdiutil attach exfat failed");
+        }
+
+        fn detach(&self) {
+            let hdiutil = Path::new("/usr/bin/hdiutil");
+            for force in [false, true] {
+                let mut cmd = std::process::Command::new(hdiutil);
+                cmd.args(["detach", "-quiet"]);
+                if force {
+                    cmd.arg("-force");
+                }
+                if cmd.arg(&self.mount).status().is_ok_and(|s| s.success()) {
+                    return;
+                }
+            }
+            panic!("hdiutil detach failed for {}", self.mount.display());
         }
     }
 
@@ -1131,6 +1355,7 @@ mod tests {
                 aside_name,
                 expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"one"), None),
                 desired: Some(RevisionToken::of_bytes(b"mine")),
+                was_mountpoint: true,
             };
             let clean = store_in(&layout2, Arc::new(Counting::default()), |_, _| Ok(()));
             clean.persist_journal(vec![record]).unwrap();
@@ -1185,6 +1410,7 @@ mod tests {
                 aside_name: String::from("payload1"),
                 expected: ExpectedTarget::Absent,
                 desired: Some(RevisionToken::of_bytes(b"other")),
+                was_mountpoint: false,
             },
             CommitRecord {
                 id: String::from("2"),
@@ -1195,6 +1421,7 @@ mod tests {
                 aside_name: String::from(".codepuppy-aside-2"),
                 expected: ExpectedTarget::Absent,
                 desired: Some(RevisionToken::of_bytes(b"other")),
+                was_mountpoint: false,
             },
             CommitRecord {
                 id: String::from("3"),
@@ -1205,6 +1432,7 @@ mod tests {
                 aside_name: String::from(".codepuppy-aside-3"),
                 expected: ExpectedTarget::Absent,
                 desired: Some(RevisionToken::of_bytes(b"other")),
+                was_mountpoint: false,
             },
         ];
         store.persist_journal(forged_records).unwrap();
@@ -1257,5 +1485,430 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&small).unwrap(), "locked");
         assert_eq!(fs::read_dir(&work).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn repro_unreachable_exfat_detach_renamed_folder_and_dead_folder() {
+        let Some(exfat) = ExfatMount::create("detach-repro") else { return };
+        let (scratch, layout, _) = root("workspace-files-detach-data");
+
+        // 1a) Real exFAT subfolder: kill mid-save, detach, start (record must stay), attach, recover.
+        let repo = exfat.mount.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo_real = fs::canonicalize(&repo).unwrap();
+        let ex_root = CanonicalDirectory::new(repo_real.to_str().unwrap()).unwrap();
+        fs::write(repo_real.join("a.txt"), "").unwrap();
+        fs::write(repo_real.join(".codepuppy-stage-d1"), "mine").unwrap();
+        fs::write(repo_real.join(".codepuppy-aside-d1"), "original-on-exfat").unwrap();
+        let ex_record = CommitRecord {
+            id: String::from("d1"),
+            root: ex_root.clone(),
+            path: String::from("a.txt"),
+            kind: CommitKind::Save,
+            staged_name: String::from(".codepuppy-stage-d1"),
+            aside_name: String::from(".codepuppy-aside-d1"),
+            expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"original-on-exfat"), None),
+            desired: Some(RevisionToken::of_bytes(b"mine")),
+            was_mountpoint: false,
+        };
+        let store = store_in(&layout, Arc::new(Counting::default()), |_, _| Ok(()));
+        store.persist_journal(vec![ex_record]).unwrap();
+
+        exfat.detach();
+        let next_start = store_in(&layout, Arc::new(Counting::default()), |_, _| Ok(()));
+        assert_eq!(next_start.recover_pending(&NoPlatformFacts, &open_all), vec![RecoveryVerdict::LeftUncertain]);
+        assert!(
+            next_start.record_file().exists(),
+            "record must stay when detached exFAT volume is unreachable at startup"
+        );
+        exfat.attach();
+        assert_eq!(
+            next_start.recover_pending_for(&ex_root, &NoPlatformFacts, &open_all),
+            vec![RecoveryVerdict::NotAppliedCleaned]
+        );
+        assert_eq!(fs::read_to_string(repo_real.join("a.txt")).unwrap(), "original-on-exfat");
+        assert!(
+            !fs::read_dir(&repo_real)
+                .unwrap()
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .any(|n| n.starts_with(codepuppy_workspace::COMMIT_TEMP_PREFIX))
+        );
+        assert!(!next_start.record_file().exists());
+
+        // 1b) Direct mountpoint root (empty stub dir remains on host FS after detach).
+        struct MountFacts {
+            mount: PathBuf,
+            attached: std::sync::atomic::AtomicBool,
+        }
+        impl FolderFilesPort for MountFacts {
+            fn list(
+                &self,
+                _: &CanonicalDirectory,
+                _: &BTreeSet<String>,
+                _: &TreeLimits,
+            ) -> Result<Vec<TreeRow>, FileFailure> {
+                Err(FileFailure::Device)
+            }
+            fn place(&self, _: &CanonicalDirectory, path: &str) -> Result<String, FileFailure> {
+                Ok(path.to_owned())
+            }
+            fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure> {
+                Ok(Path::new(root.as_str()).join(path))
+            }
+            fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
+                fs::read(Path::new(root.as_str()).join(path)).map_err(|error| FileFailure::from(classify(&error)))
+            }
+            fn object_facts(&self, path: &Path) -> Option<codepuppy_workspace::ObjectFacts> {
+                let volume = if path == self.mount && self.attached.load(Ordering::SeqCst) { 2 } else { 1 };
+                Some(codepuppy_workspace::ObjectFacts {
+                    kind: ObjectKind::Directory,
+                    identity: Some(ObjectIdentity { volume, object: 1 }),
+                    bytes: 0,
+                })
+            }
+        }
+        let mount_real = fs::canonicalize(&exfat.mount).unwrap();
+        let mount_root = CanonicalDirectory::new(mount_real.to_str().unwrap()).unwrap();
+        let mount_facts = MountFacts { mount: mount_real.clone(), attached: std::sync::atomic::AtomicBool::new(true) };
+        fs::write(mount_real.join("root.txt"), "").unwrap();
+        fs::write(mount_real.join(".codepuppy-stage-d1b"), "mine-root").unwrap();
+        fs::write(mount_real.join(".codepuppy-aside-d1b"), "original-at-mount").unwrap();
+        next_start
+            .persist_journal(vec![CommitRecord {
+                id: String::from("d1b"),
+                root: mount_root.clone(),
+                path: String::from("root.txt"),
+                kind: CommitKind::Save,
+                staged_name: String::from(".codepuppy-stage-d1b"),
+                aside_name: String::from(".codepuppy-aside-d1b"),
+                expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"original-at-mount"), None),
+                desired: Some(RevisionToken::of_bytes(b"mine-root")),
+                was_mountpoint: true,
+            }])
+            .unwrap();
+        exfat.detach();
+        mount_facts.attached.store(false, Ordering::SeqCst);
+        assert_eq!(next_start.recover_pending(&mount_facts, &open_all), vec![RecoveryVerdict::LeftUncertain]);
+        assert!(next_start.record_file().exists(), "record must stay when mountpoint is detached leaving empty stub");
+        exfat.attach();
+        mount_facts.attached.store(true, Ordering::SeqCst);
+        assert_eq!(
+            next_start.recover_pending_for(&mount_root, &mount_facts, &open_all),
+            vec![RecoveryVerdict::NotAppliedCleaned]
+        );
+        assert_eq!(fs::read_to_string(mount_real.join("root.txt")).unwrap(), "original-at-mount");
+        assert!(!next_start.record_file().exists());
+
+        // 2) Folder renamed away, start keeps record, renamed back, folder open recovers whole original.
+        let renamed = scratch.0.join("project-a");
+        let away = scratch.0.join("project-away");
+        fs::create_dir_all(&renamed).unwrap();
+        let renamed_real = fs::canonicalize(&renamed).unwrap();
+        let renamed_root = CanonicalDirectory::new(renamed_real.to_str().unwrap()).unwrap();
+        fs::write(renamed_real.join("b.txt"), "").unwrap();
+        fs::write(renamed_real.join(".codepuppy-stage-d2"), "mine2").unwrap();
+        fs::write(renamed_real.join(".codepuppy-aside-d2"), "original-renamed").unwrap();
+        let ren_record = CommitRecord {
+            id: String::from("d2"),
+            root: renamed_root.clone(),
+            path: String::from("b.txt"),
+            kind: CommitKind::Save,
+            staged_name: String::from(".codepuppy-stage-d2"),
+            aside_name: String::from(".codepuppy-aside-d2"),
+            expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"original-renamed"), None),
+            desired: Some(RevisionToken::of_bytes(b"mine2")),
+            was_mountpoint: false,
+        };
+        next_start.persist_journal(vec![ren_record]).unwrap();
+        fs::rename(&renamed_real, &away).unwrap();
+        let _ = next_start.recover_pending(&NoPlatformFacts, &open_all);
+        assert!(next_start.record_file().exists(), "record must stay while folder is renamed away");
+        fs::rename(&away, &renamed_real).unwrap();
+        assert_eq!(
+            next_start.recover_pending_for(&renamed_root, &NoPlatformFacts, &open_all),
+            vec![RecoveryVerdict::NotAppliedCleaned]
+        );
+        assert_eq!(fs::read_to_string(renamed_real.join("b.txt")).unwrap(), "original-renamed");
+        assert!(!next_start.record_file().exists());
+
+        // 3) A record whose folder never comes back does not hold up saving any other file.
+        let never = CanonicalDirectory::new(scratch.0.join("never-returns").to_str().unwrap()).unwrap();
+        let dead_record = CommitRecord {
+            id: String::from("d3"),
+            root: never,
+            path: String::from("dead.txt"),
+            kind: CommitKind::Save,
+            staged_name: String::from(".codepuppy-stage-d3"),
+            aside_name: String::from(".codepuppy-aside-d3"),
+            expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"old"), None),
+            desired: Some(RevisionToken::of_bytes(b"new")),
+            was_mountpoint: false,
+        };
+        next_start.persist_journal(vec![dead_record]).unwrap();
+        let other = scratch.0.join("other-project");
+        fs::create_dir_all(&other).unwrap();
+        let other_root = CanonicalDirectory::new(fs::canonicalize(&other).unwrap().to_str().unwrap()).unwrap();
+        fs::write(Path::new(other_root.as_str()).join("ok.txt"), "v1").unwrap();
+        next_start.replace(&other_root, "ok.txt", Some(b"v1"), b"v2").unwrap();
+        assert_eq!(fs::read_to_string(Path::new(other_root.as_str()).join("ok.txt")).unwrap(), "v2");
+        assert!(next_start.record_file().exists(), "dead folder record stays without blocking other files");
+
+        // 4) A save to a file whose recovery stays unclear never writes blindly; another file in the same folder saves.
+        struct FailDirSync(PathBuf);
+        impl WriteHardening for FailDirSync {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, dir: &Path) -> io::Result<()> {
+                if dir == self.0 { Err(io::Error::other("sync failed")) } else { Ok(()) }
+            }
+        }
+        let unclear_dir = scratch.0.join("unclear");
+        fs::create_dir_all(&unclear_dir).unwrap();
+        let unclear_real = fs::canonicalize(&unclear_dir).unwrap();
+        let unclear_root = CanonicalDirectory::new(unclear_real.to_str().unwrap()).unwrap();
+        fs::write(unclear_real.join("stuck.txt"), "").unwrap();
+        fs::write(unclear_real.join(".codepuppy-stage-d4"), "mine").unwrap();
+        fs::write(unclear_real.join(".codepuppy-aside-d4"), "orig").unwrap();
+        let (_, layout_u, _) = root("workspace-files-unclear-data");
+        let stuck_store = store_in(&layout_u, Arc::new(FailDirSync(unclear_real.clone())), |_, _| Ok(()));
+        stuck_store
+            .persist_journal(vec![CommitRecord {
+                id: String::from("d4"),
+                root: unclear_root.clone(),
+                path: String::from("stuck.txt"),
+                kind: CommitKind::Save,
+                staged_name: String::from(".codepuppy-stage-d4"),
+                aside_name: String::from(".codepuppy-aside-d4"),
+                expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"orig"), None),
+                desired: Some(RevisionToken::of_bytes(b"mine")),
+                was_mountpoint: false,
+            }])
+            .unwrap();
+        let mut req = FileCommitRequest {
+            root: &unclear_root,
+            place: "stuck.txt",
+            kind: CommitKind::Save,
+            expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"orig"), None),
+            source: CommitSource::Bytes { bytes: b"blind", expected_bytes: Some(b"orig") },
+        };
+        assert_eq!(
+            stuck_store.commit_file(&mut req, &NoPlatformFacts),
+            CommitOutcome::Unknown(codepuppy_workspace::UnknownCommit::RollbackUnconfirmed)
+        );
+        assert!(stuck_store.record_file().exists(), "unclear record is kept");
+        assert_eq!(fs::read_to_string(unclear_real.join("stuck.txt")).unwrap(), "orig");
+
+        // 5) Same-file save waits while in-flight recovery finishes before inspecting/writing.
+        struct HoldSyncOnce {
+            target_dir: PathBuf,
+            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            held: std::sync::atomic::AtomicBool,
+        }
+        impl WriteHardening for HoldSyncOnce {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, dir: &Path) -> io::Result<()> {
+                if dir == self.target_dir && !self.held.swap(true, Ordering::SeqCst) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("release signal timed out");
+                    }
+                }
+                Ok(())
+            }
+        }
+        let wait_dir = scratch.0.join("wait-same");
+        fs::create_dir_all(&wait_dir).unwrap();
+        let wait_real = fs::canonicalize(&wait_dir).unwrap();
+        let wait_root = CanonicalDirectory::new(wait_real.to_str().unwrap()).unwrap();
+        fs::write(wait_real.join("shared.txt"), "").unwrap();
+        fs::write(wait_real.join(".codepuppy-stage-d5"), "old-mine").unwrap();
+        fs::write(wait_real.join(".codepuppy-aside-d5"), "recovered-orig").unwrap();
+        let (_, layout_w, _) = root("workspace-files-wait-data");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(HoldSyncOnce {
+            target_dir: wait_real.clone(),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+            held: std::sync::atomic::AtomicBool::new(false),
+        });
+        let wait_store = store_in(&layout_w, Arc::clone(&gate) as Arc<dyn WriteHardening>, |_, _| Ok(()));
+        wait_store
+            .persist_journal(vec![CommitRecord {
+                id: String::from("d5"),
+                root: wait_root.clone(),
+                path: String::from("shared.txt"),
+                kind: CommitKind::Save,
+                staged_name: String::from(".codepuppy-stage-d5"),
+                aside_name: String::from(".codepuppy-aside-d5"),
+                expected: ExpectedTarget::present_digest(RevisionToken::of_bytes(b"recovered-orig"), None),
+                desired: Some(RevisionToken::of_bytes(b"old-mine")),
+                was_mountpoint: false,
+            }])
+            .unwrap();
+        let rec_store = wait_store.clone();
+        let rec_root = wait_root.clone();
+        let rec_thread =
+            std::thread::spawn(move || rec_store.recover_pending_for(&rec_root, &NoPlatformFacts, &open_all));
+        entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("recovery sync did not start");
+        let save_store = wait_store.clone();
+        let save_root = wait_root.clone();
+        let save_thread =
+            std::thread::spawn(move || save_store.replace(&save_root, "shared.txt", Some(b"recovered-orig"), b"after"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!save_thread.is_finished(), "save to the same file must wait for in-flight recovery");
+        release_tx.send(()).unwrap();
+        assert_eq!(rec_thread.join().unwrap(), vec![RecoveryVerdict::NotAppliedCleaned]);
+        save_thread.join().unwrap().unwrap();
+        assert_eq!(fs::read_to_string(wait_real.join("shared.txt")).unwrap(), "after");
+    }
+
+    #[test]
+    fn rule_counterexamples_1_to_4_for_document_and_file_commits() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (scratch, _, _) = root("rule-counterexamples-1-4");
+        let dir = scratch.0.join("doc");
+        fs::create_dir_all(&dir).unwrap();
+
+        // CE 1: after an exchange conflict, a third writer's update before rollback must not be erased.
+        let ce1 = dir.join("ce1.json");
+        fs::write(&ce1, "v0").unwrap();
+        struct Ce1Hook(AtomicUsize);
+        impl WriteHardening for Ce1Hook {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    fs::write(other, "v1-lang")?;
+                    SwapHardening.exchange(one, other)?;
+                    fs::write(other, "v2-lang-sidebar")?;
+                    return Ok(());
+                }
+                SwapHardening.exchange(one, other)
+            }
+        }
+        let (out1, _) = commit_document_bytes(
+            &ce1,
+            Some(b"v0"),
+            b"v0-model",
+            Confidentiality::Ordinary,
+            &Ce1Hook(AtomicUsize::new(0)),
+        );
+        assert_eq!(
+            out1,
+            CommitOutcome::Changed {
+                match_kind: TargetMatch::OtherContent,
+                unproven: vec![UnprovenWindow::DisplacedVersionSuperseded],
+            }
+        );
+        assert_eq!(fs::read_to_string(&ce1).unwrap(), "v2-lang-sidebar");
+
+        // CE 2: Windows ReplaceFileW-style port (sibling backup reclaimed into staged) protects concurrent writers;
+        // Unsupported fallback also refuses overwriting an external write via move-aside + inspect.
+        let ce2 = dir.join("ce2.json");
+        fs::write(&ce2, "v0").unwrap();
+        struct WindowsReplacePortMock {
+            lock: Mutex<()>,
+            inject_once: std::sync::atomic::AtomicBool,
+        }
+        impl WriteHardening for WindowsReplacePortMock {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+                let _g = self.lock.lock().unwrap();
+                if !self.inject_once.swap(true, Ordering::SeqCst) {
+                    fs::write(other, "v1-other-proc")?;
+                }
+                let backup =
+                    one.with_file_name(format!("{COMMIT_WINBAK_PREFIX}{}", one.file_name().unwrap().to_str().unwrap()));
+                fs::rename(other, &backup)?;
+                fs::rename(one, other)?;
+                fs::rename(&backup, one)
+            }
+        }
+        let win_port =
+            WindowsReplacePortMock { lock: Mutex::new(()), inject_once: std::sync::atomic::AtomicBool::new(false) };
+        let (out2_win, _) = commit_document_bytes(&ce2, Some(b"v0"), b"v0-mine", Confidentiality::Ordinary, &win_port);
+        assert_eq!(out2_win, CommitOutcome::Changed { match_kind: TargetMatch::OtherContent, unproven: Vec::new() });
+        assert_eq!(fs::read_to_string(&ce2).unwrap(), "v1-other-proc");
+
+        // CE 3: failed rollback keeps displaced original in staged even when parent is writable and reports Unknown + path.
+        let ce3 = dir.join("ce3.json");
+        fs::write(&ce3, "v0").unwrap();
+        struct FailRollbackWritableDir(AtomicUsize);
+        impl WriteHardening for FailRollbackWritableDir {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    fs::write(other, "{corrupt-orig")?;
+                    return SwapHardening.exchange(one, other);
+                }
+                Err(io::Error::from(ErrorKind::PermissionDenied))
+            }
+        }
+        let (out3, staged3) = commit_document_bytes(
+            &ce3,
+            Some(b"v0"),
+            b"v0-mine",
+            Confidentiality::Ordinary,
+            &FailRollbackWritableDir(AtomicUsize::new(0)),
+        );
+        assert_eq!(out3, CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed));
+        let staged3 = staged3.unwrap();
+        assert_eq!(
+            fs::read(&staged3).unwrap(),
+            b"{corrupt-orig",
+            "displaced original kept in staged on failed rollback"
+        );
+        let _ = fs::remove_file(&staged3);
+
+        // CE 4: EINVAL, ENOSYS, ENOTSUP, EOPNOTSUPP all fall back cleanly to non-exchange placement.
+        let ce4 = dir.join("ce4.json");
+        fs::write(&ce4, "start").unwrap();
+        struct RawErrno(i32);
+        impl WriteHardening for RawErrno {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn exchange(&self, _: &Path, _: &Path) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(self.0))
+            }
+        }
+        let mut prev = b"start".to_vec();
+        for errno in [22, 38, 45, 78, 95, 102] {
+            let next = format!("after-{errno}").into_bytes();
+            let (out4, _) =
+                commit_document_bytes(&ce4, Some(&prev), &next, Confidentiality::Ordinary, &RawErrno(errno));
+            assert_eq!(
+                out4,
+                CommitOutcome::Saved { new_identity: None, unproven: vec![UnprovenWindow::NonExchangePlaceholderGap] },
+                "errno {errno} must fall back"
+            );
+            assert_eq!(fs::read(&ce4).unwrap(), next);
+            prev = next;
+        }
     }
 }

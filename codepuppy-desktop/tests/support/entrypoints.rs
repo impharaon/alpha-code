@@ -434,6 +434,20 @@ impl Schedules {
 /// A page the website ends the connection for instead of sending it.
 pub const LOST_PAGE: &str = "(lost)";
 
+/// The page of `ledger` that `query` asks for, as `ledgerFactsPage` of alpha-platform cuts it: the newest lines
+/// first, those before `before`, and no more than `limit`.
+fn ledger_page(ledger: &Value, query: &str) -> Value {
+    let named = |name: &str| -> Option<u64> {
+        query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='))?.parse().ok()
+    };
+    let (before, limit) = (named("before").unwrap_or(u64::MAX), named("limit").unwrap_or(100).min(500));
+    let mut page = ledger.clone();
+    let lines = page["transactions"].as_array_mut().unwrap();
+    lines.retain(|line| line["seq"].as_u64().unwrap() < before);
+    lines.truncate(usize::try_from(limit).unwrap());
+    page
+}
+
 /// How the website refuses a sign-in that is used again, if it does: as [`PlatformState::account_errors`] has
 /// it, or a session because its token is [not taken any more](PlatformState::expired).
 fn refused_sign_in(state: &PlatformState, asked: &Asked) -> Option<u16> {
@@ -627,7 +641,16 @@ impl Platform {
             if let Some(gate) = held {
                 gate.pass();
             }
-            let status = state.lock().unwrap().account_errors.get(&asked.line).copied();
+            // A later page of the ledger is refused by its `before=` cursor or by `?before` for any later page.
+            let before = asked.query.split('&').find(|part| part.starts_with("before="));
+            let status = {
+                let errors = &state.lock().unwrap().account_errors;
+                errors
+                    .get(&asked.line)
+                    .or_else(|| before.and_then(|part| errors.get(&format!("{}?{part}", asked.line))))
+                    .or_else(|| before.and_then(|_| errors.get(&format!("{}?before", asked.line))))
+                    .copied()
+            };
             match status {
                 None => {}
                 Some(0) => return Reply::Lost,
@@ -673,7 +696,7 @@ impl Platform {
                 }
                 Reply::Json(200, summary)
             }
-            "GET /v1/billing/transactions" => Reply::Json(200, state.ledger.clone()),
+            "GET /v1/billing/transactions" => Reply::Json(200, ledger_page(&state.ledger, &asked.query)),
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
             "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
             "GET /wallet" if !state.wallet_page.is_empty() => {

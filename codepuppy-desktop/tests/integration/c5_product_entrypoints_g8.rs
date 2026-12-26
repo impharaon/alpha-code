@@ -820,12 +820,17 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     open_installed(&mut rt, &signed);
     press(&mut rt, "customization/detail:authorize");
     assert_eq!((host.job_error(id_of(&rt)), waits(&host)), (None, [false, false]));
-    // Every file below the data root, with what is in it.
-    let holds = |what: &str| files(&world.root.path).into_values().any(|bytes| contains(&bytes, what.as_bytes()));
+    // The key is stored sealed: a file of its own says that it is there, and none has it as it was typed.
+    let sealed = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::PackageSecrets));
+    let holds_key = || {
+        let stored = files(&world.root.path);
+        assert!(!stored.values().any(|bytes| contains(bytes, KEY.as_bytes())), "it can be read as it was typed");
+        stored.keys().any(|path| path.starts_with(&sealed))
+    };
     let sign_ins = || world.engine.state().sign_ins.len();
     // The ledger has a note of every sign-in, behind the packages.
     let is_noted = || !world.agreed().ends_with(" []");
-    assert!(holds(KEY) && sign_ins() == 1 && is_noted(), "{}", world.agreed());
+    assert!(holds_key() && sign_ins() == 1 && is_noted(), "{}", world.agreed());
 
     let clear = |rt: &mut Runtime<WindowShell>| {
         ask_to_clear(rt, ClearLevel::Credentials);
@@ -842,13 +847,13 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     for refuses in refusals {
         refuses(&mut world.engine.state());
         clear(&mut rt);
-        assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY)), (stays.clone(), 1, false));
+        assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds_key()), (stays.clone(), 1, false));
         assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }));
         let mut engine = world.engine.state();
         (engine.clings, engine.broken) = (false, false);
     }
     clear(&mut rt);
-    assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY), is_noted()), (None, 0, false, false));
+    assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds_key(), is_noted()), (None, 0, false, false));
     assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     assert_eq!(waits(&host), [true, true], "and the page says so");
     assert!(world.engine.state().chats.contains_key("ses_kept"));
@@ -857,7 +862,7 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
 
     let host = world.start();
     let _rt = window(&host, Surface::Customization);
-    assert_eq!((waits(&host), sign_ins(), holds(KEY)), ([true, true], 0, false), "nor after the next start");
+    assert_eq!((waits(&host), sign_ins(), holds_key()), ([true, true], 0, false), "nor after the next start");
     world.nothing_left_this_computer();
 }
 

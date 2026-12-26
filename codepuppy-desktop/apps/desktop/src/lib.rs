@@ -73,7 +73,7 @@ pub use composition::production::{HostSeams, ProductionPorts};
 pub use composition::profiles::{ComposedHost, CompositionProfile, compose_for_profile};
 pub use composition::{
     AccountEpochSink, Composition, CompositionError, HostConfig, HostEnvironment, PlatformWriteHardening,
-    SettingsPortsBox, StartOrder, WalletPagePort, compose, compose_with_sealer,
+    SealedAccountComposition, SettingsPortsBox, StartOrder, WalletPagePort, compose, compose_with_sealer,
 };
 pub use navigation::Surface;
 pub use recovery::{RecoveryAction, RecoveryWindow, Trouble};

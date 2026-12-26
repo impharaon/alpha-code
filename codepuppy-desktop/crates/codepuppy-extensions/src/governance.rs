@@ -1,8 +1,11 @@
 //! What becomes of an install that is asked for (writers `mcp-governance`, `packages-ledger`): [`decide_install`] gives
-//! the page and a chat that ask for the same package the same answer. How a package stands once it is installed is in
-//! [`crate::standing`].
+//! the page and a chat that ask for the same package the same answer, and [`InstallAccount`] binds waiting cards and
+//! in-flight installs to the account that asked so another account never takes them over or shares their result. How a
+//! package stands once it is installed is in [`crate::standing`].
 
-use codepuppy_contracts::entities::{CanonicalDirectory, PackageId};
+use std::collections::BTreeSet;
+
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
 /// Project trust for project-scoped packages; global packages need none.
@@ -24,12 +27,111 @@ pub enum McpSkillConsentState {
 }
 
 /// What an install is about: the package as the very definition `digest` names, for `project` or, without
-/// one, for all of them. Two that are about the same are one install, whoever asks for it and wherever.
+/// one, for all of them. Within one account ([`InstallAccount`]), two requests for the same subject are one install.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InstallSubject {
     pub id: PackageId,
     pub digest: Sha256Digest,
     pub project: Option<CanonicalDirectory>,
+}
+
+/// Whether a waiting card or running install still belongs to the active account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccountStanding {
+    /// Still owned by the active account and may go on.
+    Current,
+    /// The account changed or another account asked: this waiting card or install is gone.
+    Gone,
+}
+
+/// How a new install request relates to one that is already waiting or running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallRelation {
+    /// Owned by another account (or already ended by an account change): never join, take over,
+    /// or share its result.
+    OtherAccount,
+    /// The same active account asks for the exact same package definition and project.
+    SameInstall,
+    /// A different package, definition, or project for the same active account.
+    Different,
+}
+
+/// Binds waiting install cards and running installs to the account epoch that asked for them,
+/// and remembers which account had waiting requests ended by an account change so it is told once
+/// when that account comes back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstallAccount {
+    current: Option<AccountEpoch>,
+    current_identity: Option<AccountId>,
+    /// Accounts whose waiting install request(s) ended when the account changed, until told once
+    /// after that account comes back.
+    ended_for: BTreeSet<Option<AccountId>>,
+}
+
+impl InstallAccount {
+    /// The active account changed to `epoch` (from `previous` to `current`). `had_waiting` is true
+    /// when at least one waiting install card belonged to an earlier account and was ended by this
+    /// change. Returns `true` when earlier accounts' waiting cards and running installs must be dropped.
+    pub fn changed(
+        &mut self,
+        epoch: AccountEpoch,
+        previous: Option<AccountId>,
+        current: Option<AccountId>,
+        had_waiting: bool,
+    ) -> bool {
+        if self.current == Some(epoch) {
+            return false;
+        }
+        let departed = self.current_identity.clone().or(previous);
+        self.current = Some(epoch);
+        self.current_identity = current;
+        if had_waiting && departed != self.current_identity {
+            self.ended_for.insert(departed);
+        }
+        true
+    }
+
+    /// Whether the active account should be told that its earlier waiting install request ended.
+    pub fn has_ended_notice(&self) -> bool {
+        self.ended_for.contains(&self.current_identity)
+    }
+
+    /// Consumes the ended-by-account-change notice for the active account so it is shown once.
+    pub fn take_ended_notice(&mut self) -> bool {
+        self.ended_for.remove(&self.current_identity)
+    }
+
+    /// Whether an operation started under `owner` still counts for the active account.
+    pub const fn standing(&self, owner: AccountEpoch) -> AccountStanding {
+        match self.current {
+            Some(current) if current.get() != owner.get() => AccountStanding::Gone,
+            _ => AccountStanding::Current,
+        }
+    }
+
+    /// Whether `caller` asking for `subject` shares one install with a waiting card or running
+    /// install owned by `(owner, held)`.
+    pub fn relation(
+        &self,
+        caller: AccountEpoch,
+        subject: &InstallSubject,
+        owner: AccountEpoch,
+        held: &InstallSubject,
+    ) -> InstallRelation {
+        if self.standing(owner) == AccountStanding::Gone || caller != owner {
+            return InstallRelation::OtherAccount;
+        }
+        if subject == held { InstallRelation::SameInstall } else { InstallRelation::Different }
+    }
+
+    /// Whether `caller` may confirm or continue a waiting card owned by `owner`.
+    pub const fn may_confirm(&self, caller: AccountEpoch, owner: AccountEpoch) -> AccountStanding {
+        if matches!(self.standing(owner), AccountStanding::Gone) || caller.get() != owner.get() {
+            AccountStanding::Gone
+        } else {
+            AccountStanding::Current
+        }
+    }
 }
 
 /// What the user of this app agreed to of an install.

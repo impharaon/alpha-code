@@ -84,7 +84,7 @@ fn compose_development(
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
     diagnostics.enter_phase(StartupPhase::L0);
     let sealer = Arc::new(UnavailableSealer);
-    let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?;
+    let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?.with_package_sealer(sealer.clone());
     let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
     let ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);
     let environment = HostEnvironment::connected(ports)?;

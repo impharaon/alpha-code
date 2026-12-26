@@ -804,8 +804,9 @@ fn write_scope_and_cloud_call_round_trip_through_typed_bodies() {
         matches!(&video.message, SidecarInbound::CloudCall(request) if request.input.to_json_text().contains("a.mp4"))
     );
     let ticket = ledger.admit(&call).unwrap();
-    let failure =
+    let mut failure =
         CloudToolFailure::new("account_allowance_exhausted", "no allowance", CloudFailureNext::CloudAccountStatus);
+    failure.certainty = Some(CloudCallCertainty::NotRun);
     let sent = body(
         &send_reply(&mut mux, &mut ledger, ticket, &HostReply::CloudCall(CloudCallReply::failed(failure, Some(402))))
             .unwrap(),
@@ -813,6 +814,28 @@ fn write_scope_and_cloud_call_round_trip_through_typed_bodies() {
     assert_eq!((sent["ok"].as_bool(), sent["status"].as_u64()), (Some(false), Some(402)));
     assert_eq!(sent["failure"]["code"], "account_allowance_exhausted");
     assert_eq!(sent["failure"]["next"], "cloud_account_status");
+    assert_eq!(sent["failure"]["certainty"], "not-run");
+
+    // `codepuppy.cloud.call.cancel` decodes with the call's frame id and expects no reply.
+    let cancel = decode_inbound(&inbound(
+        1,
+        22,
+        "codepuppy.cloud.call.cancel",
+        json!({ "type": "codepuppy.cloud.call.cancel", "id": 22 }),
+    ))
+    .unwrap();
+    assert_eq!(cancel.request_id, 22);
+    assert_eq!(cancel.message, SidecarInbound::CloudCallCancelled { request: 22 });
+    assert_eq!(cancel.message.method(), None);
+    assert_eq!(
+        decode_inbound(&inbound(
+            1,
+            22,
+            "codepuppy.cloud.call.cancel",
+            json!({ "type": "codepuppy.cloud.call.cancel", "id": 99 }),
+        )),
+        Err(WireError::IdMismatch { envelope: 22, body: 99 }),
+    );
 }
 
 #[test]

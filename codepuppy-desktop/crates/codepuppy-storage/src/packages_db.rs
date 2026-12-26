@@ -16,21 +16,23 @@ mod snapshot;
 mod tests;
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use codepuppy_account::{CredentialSealer, SealError, UnavailableSealer};
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ProjectId,
 };
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::primitives::{MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::key::package_folder;
+use codepuppy_extensions::secrets::{MAX_SECRET_BYTES, PackageCredential, SecretNeed, SecretOutcome};
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -57,6 +59,15 @@ const BACKUP_PREFIX: &str = "packages-";
 const BACKUP_SUFFIX: &str = ".sqlite";
 /// Longest transaction id accepted back from the ledger.
 const MAX_TX_ID: usize = 64;
+/// Version of the sealed package-secret envelope on disk.
+const SECRET_ENVELOPE_VERSION: u64 = 1;
+/// Purpose tag binding sealed package credentials to the package-secret store.
+const SECRET_ENVELOPE_PURPOSE: &str = "package-secret";
+/// Largest raw package credential value accepted (64 KiB, counted before sealing).
+pub const MAX_PACKAGE_SECRET_BYTES: usize = MAX_SECRET_BYTES;
+/// Largest sealed credential file read from disk: accommodates a 64 KiB raw secret even under
+/// worst-case JSON escaping plus authenticated envelope and base64 overhead.
+const CREDENTIAL_CAP: u64 = 576 * 1024;
 
 /// Why a ledger operation did not happen. No variant carries a path, an SQL text or a stored value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -310,6 +321,8 @@ pub struct PackagesDb {
     /// Credentials of package secrets; a reference under it is preferred in the runtime snapshot.
     package_secrets: PathBuf,
     hardening: Arc<dyn WriteHardening>,
+    /// Seals package credentials before they reach the disk and authenticates them on read.
+    sealer: Arc<dyn CredentialSealer>,
     recovered: AtomicBool,
 }
 
@@ -494,13 +507,26 @@ fn credential_file(id: &str) -> String {
 }
 
 impl PackagesDb {
-    /// Opens (creating owner-only when absent) the ledger of `layout`, checks an existing database's
-    /// version and integrity before changing it, switches it to WAL with full synchronous commits and
-    /// enforced foreign keys, and brings it to the published schema.
+    /// Opens (creating owner-only when absent) the ledger of `layout` without a key store:
+    /// saving or opening package credentials fails closed with [`StorageFailure::KeyStoreUnavailable`]
+    /// / [`SealError::Unavailable`]. Prefer [`open_with_sealer`](Self::open_with_sealer) wherever
+    /// package credentials are saved or read.
+    pub fn open(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Result<Self, PackagesDbError> {
+        Self::open_with_sealer(layout, hardening, Arc::new(UnavailableSealer))
+    }
+
+    /// Opens (creating owner-only when absent) the ledger of `layout` with `sealer` for package
+    /// credentials, checks an existing database's version and integrity before changing it, switches
+    /// it to WAL with full synchronous commits and enforced foreign keys, and brings it to the
+    /// published schema.
     ///
     /// The ledger must then [`recover_incomplete_transactions`](Self::recover_incomplete_transactions)
     /// before any change.
-    pub fn open(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Result<Self, PackagesDbError> {
+    pub fn open_with_sealer(
+        layout: &ResolvedDataLayout,
+        hardening: Arc<dyn WriteHardening>,
+        sealer: Arc<dyn CredentialSealer>,
+    ) -> Result<Self, PackagesDbError> {
         let path = layout.path(LayoutKey::PackagesDb).to_path_buf();
         let parent = path.parent().ok_or(PackagesDbError::Storage(StorageFailure::NotAFile))?;
         fs::create_dir_all(parent).map_err(|error| io_error(&error))?;
@@ -539,21 +565,32 @@ impl PackagesDb {
             engine_skills: layout.path(LayoutKey::EngineSkills).to_path_buf(),
             package_secrets: layout.path(LayoutKey::PackageSecrets).to_path_buf(),
             hardening,
+            sealer,
             recovered: AtomicBool::new(false),
         };
         db.secure_files()?;
         Ok(db)
     }
 
-    /// Opens the ledger of `layout` only when it already exists. A data root nobody has installed
-    /// into yet has no ledger and nothing to recover; it is created by the first change
-    /// ([`open`](Self::open)), so reading a fresh data root writes nothing.
+    /// Opens the ledger of `layout` only when it already exists, without a key store.
     pub fn open_existing(
         layout: &ResolvedDataLayout,
         hardening: Arc<dyn WriteHardening>,
     ) -> Result<Option<Self>, PackagesDbError> {
+        Self::open_existing_with_sealer(layout, hardening, Arc::new(UnavailableSealer))
+    }
+
+    /// Opens the ledger of `layout` with `sealer` only when it already exists. A data root nobody
+    /// has installed into yet has no ledger and nothing to recover; it is created by the first
+    /// change ([`open_with_sealer`](Self::open_with_sealer)), so reading a fresh data root writes
+    /// nothing.
+    pub fn open_existing_with_sealer(
+        layout: &ResolvedDataLayout,
+        hardening: Arc<dyn WriteHardening>,
+        sealer: Arc<dyn CredentialSealer>,
+    ) -> Result<Option<Self>, PackagesDbError> {
         match fs::symlink_metadata(layout.path(LayoutKey::PackagesDb)) {
-            Ok(_) => Self::open(layout, hardening).map(Some),
+            Ok(_) => Self::open_with_sealer(layout, hardening, sealer).map(Some),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(io_error(&error)),
         }
@@ -755,6 +792,106 @@ impl PackagesDb {
         saved
     }
 
+    /// Prepares a lock-free batch that reads and opens `items` from this ledger's package-secret
+    /// store under its sealer without holding the extensions host lock.
+    pub fn secret_open_plan(&self, items: Vec<SecretNeed>) -> SecretOpenPlan {
+        SecretOpenPlan { sealer: Arc::clone(&self.sealer), store: self.package_secrets.clone(), items }
+    }
+
+    /// Seals a package credential with its purpose, package, scope and entry authenticated inside
+    /// the envelope. Refuses values over [`MAX_PACKAGE_SECRET_BYTES`] or when no key store is
+    /// available; never falls back to plaintext.
+    fn seal_secret(
+        &self,
+        package: &PackageKey,
+        secret_id: &str,
+        value: &Redacted<String>,
+    ) -> Result<Vec<u8>, PackagesDbError> {
+        if value.expose_secret().len() > MAX_PACKAGE_SECRET_BYTES {
+            return Err(PackagesDbError::InvalidInput);
+        }
+        let (scope, scope_key) = scope_columns(&package.scope);
+        let payload = serde_json::json!({
+            "v": SECRET_ENVELOPE_VERSION,
+            "purpose": SECRET_ENVELOPE_PURPOSE,
+            "package": package.id.as_str(),
+            "scope": scope,
+            "scope_key": scope_key,
+            "entry": secret_id,
+            "value": value.expose_secret(),
+        });
+        let bytes = serde_json::to_vec(&payload).map_err(|_| PackagesDbError::InvalidInput)?;
+        let sealed =
+            self.sealer.seal(&bytes).map_err(|_| PackagesDbError::Storage(StorageFailure::KeyStoreUnavailable))?;
+        let envelope = serde_json::json!({
+            "v": SECRET_ENVELOPE_VERSION,
+            "purpose": SECRET_ENVELOPE_PURPOSE,
+            "enc": encode_base64(&sealed),
+        });
+        serde_json::to_vec(&envelope).map_err(|_| PackagesDbError::Storage(StorageFailure::Other))
+    }
+
+    /// Opens a sealed package credential file, checking that the authenticated payload belongs to
+    /// `package` (id and scope) and `secret_id` under the package-secret purpose. Unsealed bytes,
+    /// foreign envelopes (account, wallet, another package, scope or entry), and tampered envelopes
+    /// fail closed with [`SealError::Unreadable`].
+    pub fn open_secret(
+        &self,
+        package: &PackageKey,
+        secret_id: &str,
+        bytes: &[u8],
+    ) -> Result<Redacted<String>, SealError> {
+        open_secrets_with(self.sealer.as_ref(), &[(package, secret_id, bytes)])?
+            .into_iter()
+            .next()
+            .unwrap_or(Err(SealError::Unreadable))
+    }
+
+    /// Stages the sealed secret files of a prepared config save before the SQLite commit: checks
+    /// that the package is installed, seals every secret, journals the secret folder in `tx_log`,
+    /// and writes every sealed file durably. A crash after this step leaves only sealed bytes on
+    /// disk, which recovery cleans up without disturbing the earlier committed config.
+    fn stage_prepared_config(
+        &self,
+        prepared: &PreparedTx,
+        package: &PackageKey,
+        config: &PackageConfig,
+    ) -> Result<Vec<(String, String)>, PackagesDbError> {
+        if package_row(&self.lock(), package)?.is_none() {
+            return Err(PackagesDbError::NotInstalled);
+        }
+        let tx = prepared.tx_id.as_str();
+        let own = self.package_secrets.join(package_folder(package.project(), package.id.as_str())).join(tx);
+        // Seal every secret before creating any directory or writing any file: a missing or
+        // failing key store writes nothing unsealed and leaves the earlier setting intact.
+        let mut sealed_entries = Vec::with_capacity(config.secrets.len());
+        for (id, value) in &config.secrets {
+            let file = own.join(credential_file(id));
+            let content = self.seal_secret(package, id, value)?;
+            sealed_entries.push((id, file, content));
+        }
+        if !sealed_entries.is_empty() {
+            let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
+            self.immediate(|transaction| {
+                transaction
+                    .execute("UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1", params![tx, dirs])?;
+                Ok(())
+            })?;
+        }
+        let mut written = Vec::with_capacity(sealed_entries.len());
+        for (id, file, content) in &sealed_entries {
+            write_durable(file, content, Confidentiality::OwnerOnly, self.hardening.as_ref()).map_err(|failure| {
+                PackagesDbError::Storage(match failure {
+                    MutationFailure::Definite { error } => error,
+                    // Nothing names the file yet, so it is written anew under the next save.
+                    MutationFailure::Ambiguous { .. } => StorageFailure::Other,
+                })
+            })?;
+            written.push(((*id).clone(), path_text(file)?.to_owned()));
+        }
+        Ok(written)
+    }
+
     fn save_prepared_config(
         &self,
         prepared: &PreparedTx,
@@ -763,28 +900,7 @@ impl PackagesDb {
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
         let tx = prepared.tx_id.as_str();
-        let own = self.package_secrets.join(package_folder(package.project(), package.id.as_str())).join(tx);
-        if !config.secrets.is_empty() {
-            let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
-            self.immediate(|transaction| {
-                transaction
-                    .execute("UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1", params![tx, dirs])?;
-                Ok(())
-            })?;
-        }
-        let mut written = Vec::new();
-        for (id, value) in &config.secrets {
-            let file = own.join(credential_file(id));
-            let content = value.expose_secret().as_bytes();
-            write_durable(&file, content, Confidentiality::OwnerOnly, self.hardening.as_ref()).map_err(|failure| {
-                PackagesDbError::Storage(match failure {
-                    MutationFailure::Definite { error } => error,
-                    // Nothing names the file yet, so it is written anew under the next save.
-                    MutationFailure::Ambiguous { .. } => StorageFailure::Other,
-                })
-            })?;
-            written.push((id, path_text(&file)?.to_owned()));
-        }
+        let written = self.stage_prepared_config(prepared, package, config)?;
         let after = AfterCommit::PACKAGE_CHANGE;
         let after_json = after.encode()?;
         self.immediate(|transaction| {
@@ -1856,4 +1972,188 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * month_index + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Reads the raw sealed bytes `reference` names for the package `key`, whose credentials live
+/// below `store`.
+///
+/// Only the package's own file counts, spelled as it is there: a path that leaves the folder and
+/// comes back, one that is relative or has something to expand, one through a link and one in
+/// other letters name nothing here, and what they lead to is not opened.
+pub(crate) fn own_credential_bytes(
+    store: &Path,
+    key: &PackageKey,
+    reference: &str,
+) -> Option<(String, String, Vec<u8>)> {
+    let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
+    let package = package_folder(key.project(), key.id.as_str());
+    let own = store.join(&package);
+    let below = Path::new(path).strip_prefix(&own).ok()?;
+    let plain = |part: Component<'_>| matches!(part, Component::Normal(_));
+    let spelled: PathBuf = own.components().chain(below.components()).collect();
+    if below.as_os_str().is_empty() || !below.components().all(plain) || spelled.to_str() != Some(path) {
+        return None;
+    }
+    let inside = Path::new(&package).join(below);
+    // The store itself may be reached through a link of the system; nothing in it may.
+    let root = fs::canonicalize(store).ok()?;
+    let target = root.join(&inside);
+    let file = fs::canonicalize(&target).ok()?;
+    if file == root || !file.starts_with(&root) || file != target {
+        return None;
+    }
+    if !fs::symlink_metadata(&file).ok()?.is_file() {
+        return None;
+    }
+    let handle = fs::File::open(&file).ok()?;
+    if !handle.metadata().ok()?.is_file() || fs::canonicalize(&target).ok().as_deref() != Some(file.as_path()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    handle.take(CREDENTIAL_CAP.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    u64::try_from(bytes.len()).is_ok_and(|size| size <= CREDENTIAL_CAP).then_some((path.to_owned(), package, bytes))
+}
+
+/// A lock-free batch of package secret opens prepared from [`PackagesDb`] and executed without
+/// holding the extensions host lock.
+pub struct SecretOpenPlan {
+    sealer: Arc<dyn CredentialSealer>,
+    store: PathBuf,
+    items: Vec<SecretNeed>,
+}
+
+impl SecretOpenPlan {
+    /// Reads files and opens every valid sealed envelope in one pass against the key store.
+    pub fn run(self) -> SecretOutcome {
+        open_package_secrets(&self.store, self.sealer.as_ref(), &self.items)
+    }
+}
+
+/// Reads and opens a batch of enabled package credentials from `store` using at most one
+/// `sealer.open_many` pass.
+///
+/// Entries failing path, link, case or size checks are marked unreadable without touching the key
+/// store. If any well-formed sealed envelope requires an unavailable key store, those candidates
+/// return in [`SecretOutcome::KeyStoreUnavailable`] so already-opened entries stay in use.
+pub fn open_package_secrets(store: &Path, sealer: &dyn CredentialSealer, items: &[SecretNeed]) -> SecretOutcome {
+    let mut unreadable = Vec::new();
+    let mut candidates = Vec::new();
+    for item in items {
+        match own_credential_bytes(store, &item.key, &item.reference) {
+            Some((path, package, bytes)) => candidates.push((item, path, package, bytes)),
+            None => unreadable.push(item.clone()),
+        }
+    }
+    if candidates.is_empty() {
+        return SecretOutcome::Completed { opened: Vec::new(), unreadable };
+    }
+    let inputs: Vec<(&PackageKey, &str, &[u8])> =
+        candidates.iter().map(|(item, _, _, bytes)| (&item.key, item.entry.as_str(), bytes.as_slice())).collect();
+    match open_secrets_with(sealer, &inputs) {
+        Ok(results) => {
+            let mut opened = Vec::new();
+            for ((item, path, package, _), outcome) in candidates.into_iter().zip(results) {
+                match outcome {
+                    Ok(value) => opened.push((item.clone(), PackageCredential { path, package, value })),
+                    Err(_) => unreadable.push(item.clone()),
+                }
+            }
+            SecretOutcome::Completed { opened, unreadable }
+        }
+        Err(SealError::Unavailable) => {
+            let waiting = candidates.into_iter().map(|(item, ..)| item.clone()).collect();
+            SecretOutcome::KeyStoreUnavailable { waiting, unreadable }
+        }
+        Err(SealError::Unreadable) => {
+            unreadable.extend(candidates.into_iter().map(|(item, ..)| item.clone()));
+            SecretOutcome::Completed { opened: Vec::new(), unreadable }
+        }
+    }
+}
+
+/// Opens a batch of sealed package credential files with a single `sealer.open_many` pass,
+/// checking envelope shape before touching the key store and authenticating `(purpose, package,
+/// scope, scope_key, entry)` on each opened payload. Returns `Err(SealError::Unavailable)` when
+/// at least one well-formed sealed envelope requires a key store that is currently unavailable.
+pub fn open_secrets_with(
+    sealer: &dyn CredentialSealer,
+    entries: &[(&PackageKey, &str, &[u8])],
+) -> Result<Vec<Result<Redacted<String>, SealError>>, SealError> {
+    let mut results: Vec<Result<Redacted<String>, SealError>> = vec![Err(SealError::Unreadable); entries.len()];
+    let mut valid_indices = Vec::new();
+    let mut sealed_payloads = Vec::new();
+    for (index, (_, _, bytes)) in entries.iter().enumerate() {
+        let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(bytes) else { continue };
+        let is_ours = envelope.get("v").and_then(serde_json::Value::as_u64) == Some(SECRET_ENVELOPE_VERSION)
+            && envelope.get("purpose").and_then(serde_json::Value::as_str) == Some(SECRET_ENVELOPE_PURPOSE);
+        let Some(sealed) =
+            envelope.get("enc").filter(|_| is_ours).and_then(serde_json::Value::as_str).and_then(decode_base64)
+        else {
+            continue;
+        };
+        valid_indices.push(index);
+        sealed_payloads.push(sealed);
+    }
+    if sealed_payloads.is_empty() {
+        return Ok(results);
+    }
+    let opened = sealer.open_many(&sealed_payloads)?;
+    for (index, decrypted) in valid_indices.into_iter().zip(opened) {
+        let Ok(plaintext) = decrypted else { continue };
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&plaintext) else { continue };
+        let (package, secret_id, _) = entries[index];
+        let (expected_scope, expected_scope_key) = scope_columns(&package.scope);
+        let matches_binding = payload.get("v").and_then(serde_json::Value::as_u64) == Some(SECRET_ENVELOPE_VERSION)
+            && payload.get("purpose").and_then(serde_json::Value::as_str) == Some(SECRET_ENVELOPE_PURPOSE)
+            && payload.get("package").and_then(serde_json::Value::as_str) == Some(package.id.as_str())
+            && payload.get("scope").and_then(serde_json::Value::as_str) == Some(expected_scope)
+            && payload.get("scope_key").and_then(serde_json::Value::as_str) == Some(expected_scope_key)
+            && payload.get("entry").and_then(serde_json::Value::as_str) == Some(secret_id);
+        if !matches_binding {
+            continue;
+        }
+        let Some(value) = payload.get("value").and_then(serde_json::Value::as_str) else { continue };
+        if value.len() <= MAX_PACKAGE_SECRET_BYTES {
+            results[index] = Ok(Redacted::new(value.to_owned()));
+        }
+    }
+    Ok(results)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (index, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if index <= chunk.len() {
+                out.push(char::from(BASE64[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let trimmed = text.trim_end_matches('=');
+    if !text.len().is_multiple_of(4) || text.len() - trimmed.len() > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in trimmed.bytes() {
+        let value = BASE64.iter().position(|candidate| *candidate == byte)?;
+        buffer = (buffer << 6) | u32::try_from(value).ok()?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buffer >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
 }

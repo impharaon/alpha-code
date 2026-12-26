@@ -141,7 +141,7 @@ impl CapabilityRulesDocument {
     }
 
     /// `partitions` with every project that shares a name with theirs, under all the names of each.
-    fn sharing_a_name(&self, partitions: &[PolicyPartition]) -> Vec<PolicyPartition> {
+    pub fn sharing_a_name(&self, partitions: &[PolicyPartition]) -> Vec<PolicyPartition> {
         let mut every = partitions.to_vec();
         let mut looked_at = 0;
         while let Some(partition) = every.get(looked_at).cloned() {
@@ -159,6 +159,11 @@ impl CapabilityRulesDocument {
     /// every name of it, or it was taken back under one of them.
     pub fn remembers_in(&self, partitions: &[PolicyPartition], facts: &ApprovalFacts) -> bool {
         !partitions.is_empty() && partitions.iter().all(|partition| self.remembers(partition, facts))
+    }
+
+    /// Whether every partition in `partitions` covers all `resources` of capability `action`.
+    pub fn remembers_action_in(&self, partitions: &[PolicyPartition], action: &str, resources: &[String]) -> bool {
+        !partitions.is_empty() && partitions.iter().all(|partition| self.remembers_action(partition, action, resources))
     }
 
     /// What is allowed in any of `partitions`, whatever else their projects were called, each action and

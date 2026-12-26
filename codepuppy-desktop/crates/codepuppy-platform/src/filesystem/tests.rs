@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResourceRef, WorkspaceId};
 use codepuppy_contracts::primitives::EpochFence;
-use codepuppy_preview::ResolvedLocation;
+use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadPort, ReadGrant, ResolvedLocation};
 
 use super::*;
+use crate::preview_read::PlatformPreviewReader;
 
 /// A fresh directory under the system temp directory, removed on drop.
 struct Scratch(PathBuf);
@@ -117,12 +118,12 @@ fn a_symlink_swapped_in_after_authorisation_reads_nothing() {
     std::os::unix::fs::symlink(&secret, &file).unwrap();
     assert_eq!(reader.read_chunks(&authorised), Err(PreviewReadError::NotContained));
 
-    // To another file inside the root.
+    // To another file inside the root: stays readable (decided 12-25).
     let other = scratch.path().join("other.txt");
     std::fs::write(&other, b"other").unwrap();
     std::fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(&other, &file).unwrap();
-    assert_eq!(reader.read_chunks(&authorised), Err(PreviewReadError::NotContained));
+    assert_eq!(reader.read_chunks(&authorised).unwrap().concat(), b"other");
 
     // A FIFO is never opened.
     std::fs::remove_file(&file).unwrap();
@@ -457,9 +458,18 @@ impl FileReplacePort for TestGitStore {
             }
             Ok(meta) => {
                 let stamp = files.git_stamp(&target, &target);
-                let digest = (meta.len() <= SEEN_BYTES)
-                    .then(|| std::fs::read(&target).ok().map(|b| RevisionToken::of_bytes(&b)))
-                    .flatten();
+                let digest = std::fs::File::open(&target).ok().and_then(|mut f| {
+                    let mut hasher = codepuppy_contracts::primitives::Sha256Hasher::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        match std::io::Read::read(&mut f, &mut buf) {
+                            Ok(0) => return Some(RevisionToken::from_digest(hasher.finalize())),
+                            Ok(n) => hasher.update(&buf[..n]),
+                            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return None,
+                        }
+                    }
+                });
                 codepuppy_workspace::TargetState::RegularFile {
                     identity: files.object_facts(&target).and_then(|f| f.identity),
                     bytes: meta.len(),
@@ -784,4 +794,210 @@ fn copy_attributes_preserves_xattr_and_resource_fork_without_touching_data() {
     assert!(xval.status.success());
     assert_eq!(String::from_utf8_lossy(&xval.stdout).trim(), "kept");
     assert_eq!(std::fs::read(format!("{}/..namedfork/rsrc", copy.display())).unwrap(), b"rsrc-payload");
+}
+
+#[test]
+fn repro_20000_untracked_files_budget_caps_opens_and_does_not_block_other_actions() {
+    let (scratch, git) = repository("many-untracked", &[("kept.txt", "kept\n")]);
+    let dir = scratch.path().join("u");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..20_000usize {
+        std::fs::write(dir.join(format!("f{i:05}.txt")), "x\n").unwrap();
+    }
+    let root_dir = root(&scratch);
+    let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    let worker = std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            job();
+        }
+    });
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let git_lane = git.clone();
+    tx.send(Box::new(move || {
+        started_tx.send(()).unwrap();
+        TEST_SEEN_OPENS.with(|c| c.set(0));
+        let listed = git_lane.changes().unwrap();
+        let opens = TEST_SEEN_OPENS.with(std::cell::Cell::get);
+        res_tx.send((listed, opens)).unwrap();
+    }))
+    .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).expect("changes worker did not start");
+    let queued_at = Instant::now();
+    let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+    tx.send(Box::new(move || {
+        let bytes = PlatformWorkspaceFs.read(&root_dir, "kept.txt").unwrap();
+        wait_tx.send((bytes, queued_at.elapsed())).unwrap();
+    }))
+    .unwrap();
+    drop(tx);
+    let (listed, opens) = res_rx.recv_timeout(Duration::from_secs(30)).expect("changes timed out");
+    let (kept_bytes, waited) = wait_rx.recv_timeout(Duration::from_secs(10)).expect("queued read timed out");
+    worker.join().unwrap();
+    assert_eq!(kept_bytes, b"kept\n");
+    assert_eq!(listed.len(), 20_000, "no file may be missing from the changes list");
+    assert!(
+        opens <= SEEN_FILES,
+        "20,000 untracked files must not open every file past budget: opens={opens}, other_file_action_waited_ms={}",
+        waited.as_millis()
+    );
+    // An unread file beyond the budget keeps its name, unread page mark (+0 -0), and drawn-list
+    // stat_revision stamp: untouched can be staged, externally modified after listing is rejected.
+    let beyond = listed.iter().find(|c| c.path == "u/f19999.txt").unwrap();
+    assert_eq!((beyond.kind, beyond.additions, beyond.deletions), (GitChangeKind::Added, 0, 0));
+    git.stage(&beyond.path, beyond.seen.as_ref()).unwrap();
+    let changed_beyond = listed.iter().find(|c| c.path == "u/f19998.txt").unwrap();
+    put(&scratch, &changed_beyond.path, "written-later\n");
+    assert_eq!(git.stage(&changed_beyond.path, changed_beyond.seen.as_ref()), Err(GitError::Changed));
+
+    // Once the byte budget (64 MiB) is exhausted, even 0-byte untracked files are never opened.
+    let (scratch_b, git_b) = repository("byte-budget", &[("k.txt", "k\n")]);
+    std::fs::write(scratch_b.path().join("00-fill.bin"), vec![b'B'; SEEN_BYTES as usize]).unwrap();
+    for i in 0..50usize {
+        std::fs::write(scratch_b.path().join(format!("z{i:02}.txt")), b"").unwrap();
+    }
+    TEST_SEEN_OPENS.with(|c| c.set(0));
+    let listed_b = git_b.changes().unwrap();
+    let opens_b = TEST_SEEN_OPENS.with(std::cell::Cell::get);
+    assert_eq!(listed_b.len(), 51, "all 51 untracked files stay listed");
+    assert_eq!(opens_b, 1, "nothing is opened once SEEN_BYTES is exhausted (not even 0-byte files)");
+}
+
+/// The same for every change of a long list: whatever its place is, what another program saved since the list was drawn
+/// stays, and what nobody touched can be put back.
+#[test]
+fn what_was_saved_since_a_long_list_was_drawn_stays_whatever_its_place_in_the_list_is() {
+    let names: Vec<String> = (0..SEEN_FILES + 3).map(|at| format!("f{at:03}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "staged\n")).collect();
+    let (scratch, git) = repository("long-list", &files);
+    for name in &names {
+        put(&scratch, name, "mine\n");
+    }
+    let listed = git.changes().unwrap();
+    assert_eq!(listed.len(), names.len());
+    let read = |path: &str| std::fs::read_to_string(scratch.path().join(path)).unwrap();
+    let staged = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+    // Check 1-based files 1, 256 (last inside open budget), 257 (first past budget), 258 (untouched), and 259 (last).
+    let [first, f256, f257, untouched, f259] =
+        [0, SEEN_FILES - 1, SEEN_FILES, SEEN_FILES + 1, SEEN_FILES + 2].map(|at| &listed[at]);
+    let after = [first, f256, f257, f259].map(|change| {
+        put(&scratch, &change.path, "theirs\n");
+        (git_revert(&git, &change.path, change.seen.as_ref()), read(&change.path))
+    });
+    let stays = || (Err(GitError::Changed), String::from("theirs\n"));
+    assert_eq!(after, [stays(), stays(), stays(), stays()], "files 1, 256, 257, and 259 of {}", listed.len());
+    for change in [f256, f257, f259] {
+        assert_eq!(git.stage(&change.path, change.seen.as_ref()), Err(GitError::Changed));
+        assert_eq!(&*staged(&change.path), b"staged\n", "git index retains staged version of {}", change.path);
+    }
+    git_revert(&git, &untouched.path, untouched.seen.as_ref()).unwrap();
+    assert_eq!(read(&untouched.path), "staged\n");
+}
+
+/// A file beyond the byte budget (`SEEN_BYTES`) is never opened during listing yet still carries its drawn-list
+/// `stat_revision` stamp, so neither `revert` nor `stage` silently overwrites/stages what another program wrote since.
+#[test]
+fn what_was_saved_after_byte_budget_exhausted_stays_on_revert_and_stage() {
+    let (scratch, git) = repository(
+        "byte-budget-conflict",
+        &[("00-fill.bin", "init\n"), ("z-changed.txt", "staged\n"), ("z-untouched.txt", "staged\n")],
+    );
+    std::fs::write(scratch.path().join("00-fill.bin"), vec![b'F'; SEEN_BYTES as usize]).unwrap();
+    put(&scratch, "z-changed.txt", "mine\n");
+    put(&scratch, "z-untouched.txt", "mine\n");
+    put(&scratch, "u-changed.txt", "new-mine\n");
+    put(&scratch, "u-untouched.txt", "new-ok\n");
+
+    TEST_SEEN_OPENS.with(|c| c.set(0));
+    let listed = git.changes().unwrap();
+    let opens = TEST_SEEN_OPENS.with(std::cell::Cell::get);
+    assert_eq!(opens, 1, "only the first file exhausting SEEN_BYTES may be opened");
+    let find = |path: &str| listed.iter().find(|c| c.path == path).unwrap().clone();
+    let (z_changed, z_untouched) = (find("z-changed.txt"), find("z-untouched.txt"));
+    let (u_changed, u_untouched) = (find("u-changed.txt"), find("u-untouched.txt"));
+
+    put(&scratch, "z-changed.txt", "theirs-after-bytes\n");
+    put(&scratch, "u-changed.txt", "theirs-untracked-after-bytes\n");
+    assert_eq!(
+        git_revert(&git, &z_changed.path, z_changed.seen.as_ref()),
+        Err(GitError::Changed),
+        "revert after byte budget must reject external write"
+    );
+    assert_eq!(std::fs::read_to_string(scratch.path().join("z-changed.txt")).unwrap(), "theirs-after-bytes\n");
+    assert_eq!(
+        git.stage(&z_changed.path, z_changed.seen.as_ref()),
+        Err(GitError::Changed),
+        "stage of tracked file after byte budget must reject external write"
+    );
+    assert_eq!(
+        git.stage(&u_changed.path, u_changed.seen.as_ref()),
+        Err(GitError::Changed),
+        "stage of untracked file after byte budget must reject external write"
+    );
+    assert_eq!(
+        std::fs::read_to_string(scratch.path().join("u-changed.txt")).unwrap(),
+        "theirs-untracked-after-bytes\n"
+    );
+    assert_eq!(git.run(&["show", ":z-changed.txt"], GIT_READ_TIMEOUT).unwrap().1, b"staged\n");
+    assert!(git.run(&["ls-files", "--", "u-changed.txt"], GIT_READ_TIMEOUT).unwrap().1.is_empty());
+
+    git_revert(&git, &z_untouched.path, z_untouched.seen.as_ref()).unwrap();
+    assert_eq!(std::fs::read_to_string(scratch.path().join("z-untouched.txt")).unwrap(), "staged\n");
+    git.stage(&u_untouched.path, u_untouched.seen.as_ref()).unwrap();
+}
+
+/// On files beyond the 256-file open budget (file 257 and 259), a same-length in-place overwrite —
+/// including one that restores the previous `mtime` (`cp -p`, `rsync -t`, `touch -r`) — is detected
+/// via `ctime` so neither `revert` nor `stage` loses the external bytes.
+#[cfg(unix)]
+#[test]
+fn stamped_same_length_and_mtime_restored_edits_stay_on_revert_and_stage() {
+    use std::io::Write;
+
+    let names: Vec<String> = (0..SEEN_FILES + 3).map(|at| format!("f{at:03}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "staged\n")).collect();
+    let (scratch, git) = repository("same-len-ctime", &files);
+    for name in &names {
+        put(&scratch, name, "mine01\n");
+    }
+    let listed = git.changes().unwrap();
+    assert_eq!(listed.len(), SEEN_FILES + 3);
+    let read = |path: &str| std::fs::read_to_string(scratch.path().join(path)).unwrap();
+    let staged = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+
+    // 1-based file 257 (index 256, first beyond open budget): same length (7 B), normal mtime advance.
+    let f257 = &listed[SEEN_FILES];
+    let p257 = scratch.path().join(&f257.path);
+    std::thread::sleep(Duration::from_millis(5));
+    let mut file257 = std::fs::OpenOptions::new().write(true).open(&p257).unwrap();
+    file257.write_all(b"same02\n").unwrap();
+    drop(file257);
+    assert_eq!(git_revert(&git, &f257.path, f257.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(git.stage(&f257.path, f257.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(read(&f257.path), "same02\n");
+    assert_eq!(&*staged(&f257.path), b"staged\n");
+
+    // 1-based file 259 (index 258, last): same length (7 B) AND mtime explicitly restored to original.
+    let f259 = &listed[SEEN_FILES + 2];
+    let p259 = scratch.path().join(&f259.path);
+    let orig_mtime = std::fs::symlink_metadata(&p259).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let mut file259 = std::fs::OpenOptions::new().write(true).open(&p259).unwrap();
+    file259.write_all(b"back03\n").unwrap();
+    file259.sync_all().unwrap();
+    file259.set_modified(orig_mtime).unwrap();
+    drop(file259);
+    assert_eq!(std::fs::symlink_metadata(&p259).unwrap().modified().unwrap(), orig_mtime);
+    assert_eq!(
+        git_revert(&git, &f259.path, f259.seen.as_ref()),
+        Err(GitError::Changed),
+        "revert must reject same-length overwrite with restored mtime via ctime"
+    );
+    assert_eq!(
+        git.stage(&f259.path, f259.seen.as_ref()),
+        Err(GitError::Changed),
+        "stage must reject same-length overwrite with restored mtime via ctime"
+    );
+    assert_eq!(read(&f259.path), "back03\n");
+    assert_eq!(&*staged(&f259.path), b"staged\n");
 }

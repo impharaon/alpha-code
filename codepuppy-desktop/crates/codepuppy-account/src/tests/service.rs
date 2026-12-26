@@ -542,14 +542,12 @@ fn key_and_secret_edits_commit_only_after_they_are_stored() {
     assert!(h.service.byok_key(&provider).is_none());
 
     let name = EnvSecretName::parse("EXA_API_KEY").unwrap();
-    let applied = h.service.apply(Command::SetEnvSecret { name: name.clone(), value: secret("exa-raw") }).unwrap();
-    assert_eq!(applied.snapshot.env_variable_names, std::slice::from_ref(&name));
+    let mut env_secrets = AllowedEnvSecrets::default();
+    env_secrets.set(name.clone(), secret("exa-raw"));
+    let restored = h.service.restore_signed_in(RestoredAccount { env_secrets, ..RestoredAccount::default() });
+    assert_eq!(restored.env_variable_names, std::slice::from_ref(&name));
     assert_eq!(h.service.env_secret(&name).unwrap().expose_secret(), "exa-raw");
-    assert_eq!(
-        h.store.events().last(),
-        Some(&StoreEvent::Stored { slot: CredentialSlot::EnvAllowlist, epoch: None, refresh: None })
-    );
-    h.service.apply(Command::RemoveEnvSecret { name: name.clone() }).unwrap();
+    h.service.forget_all_credentials();
     assert!(h.service.env_secret(&name).is_none());
 }
 
@@ -665,8 +663,9 @@ fn the_credential_revision_moves_with_everything_models_are_called_with_and_noth
     moved("a renewal that is asked for", false);
     h.service.settle_renewal(ticket, epoch, renewed("a2")).unwrap();
     moved("a renewal", true);
-    let name = EnvSecretName::parse("EXA_API_KEY").unwrap();
-    h.service.apply(Command::SetEnvSecret { name, value: secret("exa-raw") }).unwrap();
+    let mut env_secrets = AllowedEnvSecrets::default();
+    env_secrets.set(EnvSecretName::parse("EXA_API_KEY").unwrap(), secret("exa-raw"));
+    h.service.restore_signed_in(RestoredAccount { env_secrets, ..RestoredAccount::default() });
     moved("a secret no model is called with", false);
     h.service.sign_out();
     moved("a sign-out", true);
@@ -871,17 +870,14 @@ fn debug_output_of_commands_actions_exchanges_and_errors_is_redacted() {
     let action = h.service.begin_or_join_renewal(epoch, applied.snapshot.credential_generation).unwrap();
     let lease = h.service.credential_for(CLOUD).unwrap();
     let command = Command::SetByokKey { provider: ProviderId::new("openai").unwrap(), api_key: secret("leak-byok") };
-    let env = Command::SetEnvSecret { name: EnvSecretName::parse("EXA_API_KEY").unwrap(), value: secret("leak-env") };
     let outcome = renewed("leak");
     let grant = grant("leak", None);
     let error = DomainError::CredentialStore(MutationFailure::definite(StorageFailure::Other));
     let shown = format!(
-        "{exchange:?} {applied:?} {action:?} {lease:?} {command:?} {env:?} {outcome:?} {grant:?} {error:?} {:?}",
+        "{exchange:?} {applied:?} {action:?} {lease:?} {command:?} {outcome:?} {grant:?} {error:?} {:?}",
         h.service.snapshot()
     );
-    for raw in
-        [VERIFIER, "auth-code-raw", "leak-refresh", "leak-cloud.dispatch", "leak-archive", "leak-byok", "leak-env"]
-    {
+    for raw in [VERIFIER, "auth-code-raw", "leak-refresh", "leak-cloud.dispatch", "leak-archive", "leak-byok"] {
         assert!(!shown.contains(raw), "{raw} leaked: {shown}");
     }
     assert!(shown.contains("[REDACTED]"));

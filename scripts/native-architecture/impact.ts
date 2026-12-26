@@ -966,6 +966,10 @@ export function compactPort(result: PortImpact, workspace?: string) {
     for (const { key, line } of items) map.set(key, [...(map.get(key) ?? []), line])
     return [...map].map(([k, ls]) => `${k}:${[...new Set(ls)].join(",")}`)
   }
+  // Every place is told, its file once: `<path>:<line>,<line>`.
+  const place = (at: { file: string; line: number }) => `${at.file}:${at.line}`
+  const placed = <T extends { at: Array<{ file: string; line: number }> }>(items: T[]) =>
+    items.map(item => ({ ...item, at: groupLines(item.at.map(at => ({ key: at.file, line: at.line }))) }))
   const directTests = tests.filter(t => t.kind === "unit" || t.reasons.some(r => !r.includes("(via ")))
   const byPkg = new Map<string, { lib: boolean; targets: string[] }>()
   for (const t of directTests) {
@@ -986,12 +990,12 @@ export function compactPort(result: PortImpact, workspace?: string) {
       provenWrong: [...new Set(verdict.provenWrong.map(w => w.kind))],
     },
     usage,
-    definition: definition && { package: definition.package, at: definition.at, definesMember: definition.definesMember, methods: definition.methods },
+    definition: definition && { package: definition.package, at: place(definition.at), definesMember: definition.definesMember, methods: definition.methods },
     allowed: { dependents: allowed.dependents, registeredConsumer: allowed.registeredConsumer, registeredProvider: allowed.registeredProvider },
-    consumer,
+    consumer: { ...consumer, observed: placed(consumer.observed), unresolved: placed(consumer.unresolved), testOnly: placed(consumer.testOnly) },
     wiring: groupLines(wiring.map(w => ({ key: `${w.mode}:${w.implType}@${base(w.at.file)}`, line: w.at.line }))),
-    implementers,
-    composition,
+    implementers: implementers.map(item => ({ ...item, at: place(item.at) })),
+    composition: placed(composition),
     contracts: contracts.map(c => c.name),
     delegation: delegation.map(d => `${d.type}[${d.mode}].${d.method}:${d.forMethod}${d.hops.length ? `(${d.hops.length}h)` : ""}${d.guards.length ? `[${d.guards.map(g => `${g.outcome}@${g.at.line}`).join(",")}]` : ""}`),
     finalWriters: {

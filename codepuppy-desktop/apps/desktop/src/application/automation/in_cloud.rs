@@ -2,7 +2,7 @@
 //! follows what it said; what the ledger then cannot hold is taken back in the cloud. What ran there is read
 //! while the application is open, and the files it made are saved in the project.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -118,52 +118,115 @@ struct Kept {
 struct OnRecord {
     owner: CloudOwner,
     tasks: BTreeMap<CloudScheduleId, Kept>,
+    /// All tasks in the local ledger (including local-only tasks) so runs fired by an unheard or
+    /// moved-home schedule can still be shown on their automation rather than dropped.
+    local_tasks: Vec<(AutomationId, Option<CanonicalDirectory>)>,
     runs: BTreeMap<CloudJobId, CloudRun>,
     /// Automations the cloud may have made a schedule for without anybody hearing of it.
     unheard: Vec<AutomationId>,
 }
 
 /// Reads the schedules and what ran since `since`, and saves the files of the runs that ended. A run on record goes
-/// on as it is there, also when its task has left the cloud. A schedule that was made for one of the unheard ends.
+/// on as it is there, also when its task has left the cloud. Runs of schedules not in `tasks` are never silently
+/// dropped: runs matching a local automation are recorded and shown on it (and stopped if still active on an
+/// unwanted schedule), while active jobs of orphaned schedules are stopped. Every unheard schedule not kept in the
+/// ledger is ended with the account's current sign-in.
 fn look(desk: &CloudDesk, since: UtcTimestamp, on_record: &OnRecord) -> Said<News> {
-    let OnRecord { owner, tasks, runs: known, unheard } = on_record;
+    let OnRecord { owner, tasks, local_tasks, runs: known, unheard } = on_record;
     let kept = desk.run(|jobs, plan, ctx| jobs.schedules(plan, ctx))?;
-    let is_left = |kept: &&KeptSchedule| !tasks.contains_key(&kept.id) && unheard.iter().any(|id| kept.is_of(id));
-    let ends = |kept: &KeptSchedule| desk.run(|jobs, plan, ctx| jobs.end_schedule(&kept.id, plan, ctx)).is_ok();
-    let is_tidy = kept.iter().filter(is_left).map(ends).filter(|ended| !ended).count() == 0;
     let fired = desk.run(|jobs, plan, ctx| jobs.fired_jobs(since, plan, ctx))?;
-    let first_heard = |FiredJob { schedule, job, at }: FiredJob| {
-        let task = tasks.get(&schedule).filter(|_| !known.contains_key(&job))?;
-        Some(CloudRun {
-            job,
-            automation: task.automation.clone(),
-            owner: owner.clone(),
-            at,
-            state: CloudJobState::Queued,
-            project: task.project.clone(),
-            answer: None,
-            files: Vec::new(),
-            missing: 0,
-            awaits_files: false,
-        })
-    };
-    let open = known.values().filter(|run| !run.is_settled()).cloned();
+    let is_left = |kept: &&KeptSchedule| !tasks.contains_key(&kept.id) && unheard.iter().any(|id| kept.is_of(id));
+    let left_ids: BTreeSet<CloudScheduleId> = kept.iter().filter(is_left).map(|kept| kept.id.clone()).collect();
+    let mut is_tidy = true;
+
+    let mut open_runs: Vec<CloudRun> = known.values().filter(|run| !run.is_settled()).cloned().collect();
+    let mut stop_jobs: Vec<CloudJobId> = Vec::new();
+    let mut orphan_jobs: Vec<CloudJobId> = Vec::new();
+
+    for FiredJob { schedule, job, at } in fired {
+        if known.contains_key(&job) {
+            continue;
+        }
+        if let Some(task) = tasks.get(&schedule) {
+            open_runs.push(CloudRun {
+                job,
+                automation: task.automation.clone(),
+                owner: owner.clone(),
+                at,
+                state: CloudJobState::Queued,
+                project: task.project.clone(),
+                answer: None,
+                files: Vec::new(),
+                missing: 0,
+                awaits_files: false,
+            });
+        } else if let Some((local_id, project)) = kept
+            .iter()
+            .find(|kept| kept.id == schedule)
+            .and_then(|kept| local_tasks.iter().find(|(id, _)| kept.is_of(id)))
+        {
+            if left_ids.contains(&schedule) {
+                stop_jobs.push(job.clone());
+            }
+            open_runs.push(CloudRun {
+                job,
+                automation: local_id.clone(),
+                owner: owner.clone(),
+                at,
+                state: CloudJobState::Queued,
+                project: project.clone(),
+                answer: None,
+                files: Vec::new(),
+                missing: 0,
+                awaits_files: false,
+            });
+        } else {
+            orphan_jobs.push(job);
+        }
+    }
+
     let mut runs = Vec::new();
-    for run in open.chain(fired.into_iter().filter_map(first_heard)) {
+    for run in open_runs {
         let said = desk.run(|jobs, plan, ctx| jobs.query(&run.job, plan, ctx));
-        let state = match &said {
+        let mut state = match &said {
             _ if run.state.is_terminal() => run.state,
             Ok(status) => linked(status).state,
             // The cloud keeps no job for ever, and what it made is gone with it.
             Err(CloudError::Refused(CloudFailure::NotFound)) => CloudJobState::Failed,
             Err(_) => run.state,
         };
+        if stop_jobs.contains(&run.job) && !state.is_terminal() {
+            if desk.run(|jobs, plan, ctx| jobs.stop(&run.job, plan, ctx)).is_ok() {
+                state = CloudJobState::Cancelling;
+            } else {
+                is_tidy = false;
+            }
+        }
         runs.push(if state == CloudJobState::Completed {
             save_made(desk, run, said.ok().and_then(|status| status.document()))
         } else {
             CloudRun { state, ..run }
         });
     }
+
+    for job in orphan_jobs {
+        match desk.run(|jobs, plan, ctx| jobs.query(&job, plan, ctx)) {
+            Ok(status) if !linked(&status).state.is_terminal() => {
+                if desk.run(|jobs, plan, ctx| jobs.stop(&job, plan, ctx)).is_err() {
+                    is_tidy = false;
+                }
+            }
+            Ok(_) | Err(CloudError::Refused(CloudFailure::NotFound)) => {}
+            Err(_) => is_tidy = false,
+        }
+    }
+
+    for schedule_id in &left_ids {
+        if desk.run(|jobs, plan, ctx| jobs.end_schedule(schedule_id, plan, ctx)).is_err() {
+            is_tidy = false;
+        }
+    }
+
     // One that does not answer now is asked again.
     let passed = |id: &CloudScheduleId| desk.run(|jobs, plan, ctx| jobs.passed_over(id, plan, ctx)).ok();
     let pass = |PassedOver { at, outcome: reason }| CloudPass { at, reason };
@@ -217,9 +280,11 @@ const fn stays<T>(_: &T) -> Option<CloudScheduleId> {
     None
 }
 
-/// Has the schedule that was `made` at a desk ended there again.
+/// Has the schedule that was `made` at `desk` ended there again, ONLY while `desk`'s account is still current.
 fn end_again(effects: &mut Effects, made: Option<(Arc<CloudDesk>, CloudScheduleId)>) {
-    if let Some((desk, schedule)) = made {
+    if let Some((desk, schedule)) = made
+        && desk.is_current()
+    {
         effects.look_again(AutomationEffect::EndSchedule(desk, schedule));
     }
 }
@@ -242,7 +307,9 @@ impl HostCore {
     }
 
     /// Asks the cloud what `asked` says, and has the ledger follow. Neither depends on an engine or a window.
-    /// What is made in the cloud is for the account that asked, and only what is on its record stays there.
+    /// What is made in the cloud is recorded with its account BEFORE it is sent so any unclear end
+    /// (`Unreachable`, `StaleEpoch`, account switch, or failed ledger write) is looked up and tidied up
+    /// when that account returns, never with old credentials.
     fn ask_cloud<T: Send + 'static>(&mut self, asked: Asked<T>) -> Result<(), HostError> {
         let Asked { window, press, makes, work, record, undo, settled } = asked;
         let epoch = self.automation.changes.asked_under(window, &press).unwrap_or(self.account.epoch());
@@ -250,8 +317,16 @@ impl HostCore {
         // Under an earlier account nothing is sent any more.
         let owner = self.cloud_owner();
         let makes = owner.as_ref().map(|owner| owner.account.clone()).zip(makes);
-        self.automation.unheard.retain(|made| Some(made) != makes.as_ref());
-        let (lost, unheard) = (press.clone(), makes.clone());
+        if let Some(entry) = makes.clone() {
+            self.automation.note_unheard(entry.clone());
+            self.automation.in_flight_cloud_makes.push(entry.clone());
+            let (acc, id) = entry;
+            self.automation_job(AutomationJob::unasked(move |host, ids, clock| {
+                host.in_ledger(ids, clock, |service, ctx| service.note_unheard_cloud_make(acc, id, ctx))
+            }))
+            .ok();
+        }
+        let (lost, unheard, submitted_makes) = (press.clone(), makes.clone(), makes.clone());
         let work = move || -> Settle<AutomationScope> {
             let said = work(&desk);
             Box::new(move |own, _, effects| {
@@ -260,8 +335,13 @@ impl HostCore {
                 let (said, owner) = match (said, owner) {
                     (Ok(said), Some(owner)) if made.is_none() || desk.is_current() => (said, owner),
                     (said, _) => {
+                        own.finish_cloud_make(makes.as_ref());
+                        let definite_refusal = desk.is_current()
+                            && matches!(&said, Err(error) if !matches!(error, CloudError::Unreachable | CloudError::StaleEpoch));
+                        if definite_refusal && let Some(entry) = &makes {
+                            own.forget_unheard(entry, effects);
+                        }
                         end_again(effects, made);
-                        own.unheard.extend(makes.filter(|_| said.as_ref().err() == Some(&CloudError::Unreachable)));
                         let failure = settled(own, Err(refusal(said.err().unwrap_or(CloudError::StaleEpoch))));
                         own.end_press(Some(window), Some(&press));
                         return failure;
@@ -269,23 +349,33 @@ impl HostCore {
                 };
                 let within: &[Scope] = if made.is_some() { &[Scope::Account] } else { &[] };
                 let (unwritten, unheard, ended) = (made.clone(), made, press.clone());
+                let (recorded_makes, lost_makes) = (makes.clone(), makes);
                 let says = Arc::clone(&settled);
                 let job = AutomationJob {
                     window: Some(window),
                     press: Some(press),
                     change: record(said, owner),
                     settled: Box::new(move |own, effects, result| {
-                        end_again(effects, unwritten.filter(|_| result.is_err()));
+                        own.finish_cloud_make(recorded_makes.as_ref());
+                        if result.is_ok() {
+                            if let Some(entry) = &recorded_makes {
+                                own.unheard.retain(|kept| kept != entry);
+                            }
+                        } else {
+                            end_again(effects, unwritten);
+                        }
                         settled(own, result.map_err(HostError::from))
                     }),
                 };
                 let job = own.job(job, None).within(within).if_lost(move |own, standing, effects| {
+                    own.finish_cloud_make(lost_makes.as_ref());
                     if !standing.is_current() {
                         says(own, Err(CloudError::StaleEpoch.into()));
+                    } else {
+                        end_again(effects, unheard);
                     }
                     own.end_press(Some(window), Some(&ended));
                     effects.look_again(AutomationEffect::ReadBack);
-                    end_again(effects, unheard);
                 });
                 effects.go_on(job);
                 None
@@ -293,10 +383,17 @@ impl HostCore {
         };
         let job = Job::on(LaneName::Cloud, work).asked_in(window).within(&[]);
         let job = job.if_lost(move |own, _, _| {
-            own.unheard.extend(unheard);
+            own.finish_cloud_make(unheard.as_ref());
+            if let Some(entry) = unheard {
+                own.note_unheard(entry);
+            }
             own.end_press(Some(window), Some(&lost));
         });
-        Ok(self.submit(job)?)
+        let submitted = self.submit(job);
+        if submitted.is_err() {
+            self.automation.finish_cloud_make(submitted_makes.as_ref());
+        }
+        Ok(submitted?)
     }
 
     /// The automation `id` as the cloud is told of it once `edit` is made.
@@ -550,10 +647,16 @@ impl HostCore {
         })
     }
 
-    /// Ends a schedule that no automation has.
+    /// Ends a schedule that no automation has, ONLY while the desk's account is still current.
+    /// The matching `unheard` entry stays until `look()` confirms the schedule is gone from the cloud.
     pub(super) fn end_schedule(&mut self, desk: Arc<CloudDesk>, schedule: CloudScheduleId) {
+        if !desk.is_current() {
+            return;
+        }
         let end = move || -> Settle<AutomationScope> {
-            desk.take_back(&schedule);
+            if desk.is_current() {
+                desk.take_back(&schedule);
+            }
             Box::new(move |_, _, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
                 None
@@ -575,8 +678,25 @@ impl HostCore {
                 (place.schedule.clone(), Kept { automation: id.clone(), project, was_due: place.was_due_by(now) })
             })
             .collect();
-        let unheard = self.automation.unheard.iter().filter(|(asker, _)| *asker == owner.account);
-        let unheard: Vec<_> = unheard.map(|(_, id)| id.clone()).collect();
+        let local_tasks: Vec<_> =
+            service.tasks().map(|task| (task.id.clone(), service.workspace_directory(&task.id).cloned())).collect();
+        let mut unheard: Vec<AutomationId> = Vec::new();
+        for (asker, id) in self
+            .automation
+            .unheard
+            .iter()
+            .chain(service.unheard_cloud_makes().iter())
+            .filter(|(asker, _)| *asker == owner.account)
+        {
+            let in_flight = self
+                .automation
+                .in_flight_cloud_makes
+                .iter()
+                .any(|(flight_acc, flight_id)| flight_acc == asker && flight_id == id);
+            if !in_flight && !unheard.contains(id) {
+                unheard.push(id.clone());
+            }
+        }
         let is_any = !tasks.is_empty() || !unheard.is_empty() || runs.values().any(|run| !run.is_settled());
         if !is_any || self.windows.ids().is_empty() || !self.start.account_known() {
             return false;
@@ -588,18 +708,24 @@ impl HostCore {
             return false;
         };
         let Ok(desk) = self.free_cloud_desk() else { return false };
-        let on_record = OnRecord { owner, tasks, runs, unheard };
+        let on_record = OnRecord { owner, tasks, local_tasks, runs, unheard };
         let work = move || -> Settle<AutomationScope> {
             let news = look(&desk, since, &on_record);
             let OnRecord { owner, unheard, .. } = on_record;
             Box::new(move |own, standing, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
                 let News { kept, runs, passes, is_tidy } = news.ok().filter(|_| standing.is_current())?;
-                own.unheard.retain(|(asker, id)| !is_tidy || *asker != owner.account || !unheard.contains(id));
+                if is_tidy {
+                    own.unheard.retain(|(asker, id)| *asker != owner.account || !unheard.contains(id));
+                }
+                let clear_unheard = if is_tidy { unheard } else { Vec::new() };
                 let places: Vec<_> = kept.iter().map(|kept| place_of(kept, &owner)).collect();
                 let mut job = AutomationJob::unasked(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| {
                         service.cloud_has(&owner.account, &places, ctx);
+                        if !clear_unheard.is_empty() {
+                            service.clear_unheard_cloud_makes(&owner.account, &clear_unheard, ctx).ok();
+                        }
                         service.record_cloud_passes(passes, ctx)?;
                         service.record_cloud_runs(runs, ctx)
                     })
@@ -632,10 +758,13 @@ impl HostCore {
         let service = self.automations().service().ok_or_else(no_report)?;
         let run = service.cloud_run(job).ok_or_else(no_report)?;
         if let Some(text) = run.answer.as_ref().and_then(|answer| answer.text.clone()) {
+            let automation = run.automation.clone();
             let artifact_id = ArtifactId::new("answer").map_err(|_| no_report())?;
             let report = PreviewResourceRef::RunArtifact { job_id: job.clone(), artifact_id };
             if self.automation.report(&report).is_none() {
-                self.automation.reports.push((report.clone(), text));
+                self.own::<AutomationScope>().keep_report(window, automation, report.clone(), text);
+            } else {
+                self.own::<AutomationScope>().attach_report(window, &report);
             }
             return self.show_report(window, report);
         }

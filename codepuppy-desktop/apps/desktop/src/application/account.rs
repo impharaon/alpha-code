@@ -55,6 +55,7 @@ struct AccountHost {
 pub(super) struct AccountScope {
     host: Option<AccountHost>,
     published_epoch: AccountEpoch,
+    published_account: Option<AccountId>,
     epoch_log: Vec<EpochPropagation>,
     /// The epoch the stored sign-in was restored under. Any later one is of a sign-in of this run.
     restored_epoch: Option<AccountEpoch>,
@@ -129,12 +130,14 @@ impl AccountScope {
         let AccountStart { restored, unreadable, settings, process, tier, link, gateway, secrets, .. } = parts;
         let pending_nonce = restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
         let mut published_epoch = parts.epoch;
+        let mut published_account = None;
         let (credentials, clock) = (parts.credentials, parts.clock);
         let host = HostEnvironment::registry().map(|registry| {
             let clock = Box::new(SharedClock(clock));
             let service = Arc::new(AccountService::new(credentials, clock, registry.clone(), tier, parts.epoch));
             let snapshot = service.restore_signed_in(restored);
             published_epoch = snapshot.epoch;
+            published_account = snapshot.account.clone();
             if let Some(link) = link {
                 let service = Arc::clone(&service);
                 link.bind(AccountFactsSource { service, settings, registry, tier, process: process.clone() });
@@ -152,6 +155,7 @@ impl AccountScope {
         Self {
             host,
             published_epoch,
+            published_account,
             epoch_log: Vec::new(),
             restored_epoch: None,
             status_due: None,
@@ -566,6 +570,7 @@ impl HostCore {
             let revoked_tunnels =
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
+            let previous_account = std::mem::replace(&mut self.account.published_account, snapshot.account.clone());
             self.account.reads = AccountReads::default();
             let models_epoch = self.models.snapshot().account_epoch;
             let fence = self.fence();
@@ -585,7 +590,11 @@ impl HostCore {
                 self.models.ask_again();
             }
             self.cloud_follows(snapshot.epoch);
-            let _ = self.extensions_effect(ExtensionsEffect::AccountChanged(snapshot.epoch));
+            let _ = self.extensions_effect(ExtensionsEffect::AccountChanged {
+                epoch: snapshot.epoch,
+                previous: previous_account,
+                current: snapshot.account.clone(),
+            });
             let changed = codepuppy_preview::Command::FenceChanged {
                 account_epoch: snapshot.epoch,
                 engine_generation: self.server.generation(),

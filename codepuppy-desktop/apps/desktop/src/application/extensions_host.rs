@@ -326,6 +326,8 @@ pub struct ExtensionsView {
     pub is_unreadable: bool,
     /// The engine that ran as this was read: what it said of the packages is what counts here.
     pub engine: Option<EngineGeneration>,
+    /// The active account had a waiting install card ended by an earlier account change and has not been told yet.
+    pub install_ended_by_account_change: bool,
 }
 
 impl ExtensionsView {
@@ -1986,6 +1988,7 @@ impl ExtensionsHost {
             is_not_loaded: self.loads.is_behind(),
             is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
             engine: self.present(),
+            install_ended_by_account_change: self.install_account.has_ended_notice(),
         }
     }
 
@@ -2264,7 +2267,7 @@ impl ExtensionsHost {
         self.looks = previous.looks;
         self.services = previous.services.clone();
         self.shelf = std::mem::take(&mut previous.shelf);
-        self.install_account = previous.install_account;
+        self.install_account = std::mem::take(&mut previous.install_account);
         self.runtime = previous.runtime.take();
         if let Some(runtime) = &self.runtime {
             runtime.retire(|_| true);
@@ -2380,23 +2383,34 @@ impl ExtensionsHost {
 
     // ── installing ───────────────────────────────────────────────────────────────────────────
 
-    /// The active account changed to `epoch`. Waiting install cards and in-flight installs of
-    /// earlier accounts end immediately so no other account takes them over or shares their result,
-    /// and they stay gone if the earlier account comes back later.
-    pub fn account_changed(&mut self, epoch: AccountEpoch) {
-        if !self.install_account.changed(epoch) {
+    /// The active account changed to `epoch` (from `previous` to `current`). Waiting install cards
+    /// and in-flight installs of earlier accounts end immediately so no other account takes them over
+    /// or shares their result, and the departed account is remembered to be told once when it returns.
+    pub fn account_changed(
+        &mut self,
+        epoch: AccountEpoch,
+        previous: Option<codepuppy_contracts::entities::AccountId>,
+        current: Option<codepuppy_contracts::entities::AccountId>,
+    ) {
+        let had_waiting = self.requested.iter().any(|asked| asked.account != epoch)
+            || self.consents.values().any(|waiting| waiting.account != epoch);
+        if !self.install_account.changed(epoch, previous, current, had_waiting) {
             return;
         }
-        let accounts = self.install_account;
-        let is_current = |owner| accounts.standing(owner) == AccountStanding::Current;
-        self.requested.retain(|asked| is_current(asked.account));
-        self.consents.retain(|_, waiting| is_current(waiting.account));
-        self.running.retain(|run| is_current(run.account));
+        let accounts = &self.install_account;
+        self.requested.retain(|asked| accounts.standing(asked.account) == AccountStanding::Current);
+        self.consents.retain(|_, waiting| accounts.standing(waiting.account) == AccountStanding::Current);
+        self.running.retain(|run| accounts.standing(run.account) == AccountStanding::Current);
+    }
+
+    /// Consumes the ended-by-account-change notice for the active account so the page shows it once.
+    pub fn take_ended_notice(&mut self) -> bool {
+        self.install_account.take_ended_notice()
     }
 
     /// The install of `subject` that `account` waits for already, while it has not ended.
     fn on_its_way(&mut self, subject: &InstallSubject, account: AccountEpoch) -> Option<AwaitedInstall> {
-        let accounts = self.install_account;
+        let accounts = &self.install_account;
         self.running
             .retain(|run| run.install.end().is_none() && accounts.standing(run.account) == AccountStanding::Current);
         let same = |run: &&RunningInstall| {
@@ -2417,7 +2431,7 @@ impl ExtensionsHost {
     /// Takes back the question the user of `account` was asked about `subject`, in a window or for a chat:
     /// who asks for it now under the same account goes on with the answer whoever asked first waits for.
     fn take_question(&mut self, subject: &InstallSubject, account: AccountEpoch) -> InstallAnswer {
-        let accounts = self.install_account;
+        let accounts = &self.install_account;
         let same = |owner, held: &InstallSubject| {
             accounts.relation(account, subject, owner, held) == InstallRelation::SameInstall
         };
@@ -2570,7 +2584,7 @@ impl ExtensionsHost {
         if let Some(install) = self.on_its_way(&subject, account) {
             return Ok(install);
         }
-        let accounts = self.install_account;
+        let accounts = &self.install_account;
         let same = |owner, held: &InstallSubject| {
             accounts.relation(account, &subject, owner, held) == InstallRelation::SameInstall
         };
@@ -2596,7 +2610,7 @@ impl ExtensionsHost {
         scope: LedgerScope,
         account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
-        let accounts = self.install_account;
+        let accounts = &self.install_account;
         let at = self.requested.iter().position(|asked| {
             asked.request == request && accounts.may_confirm(account, asked.account) == AccountStanding::Current
         });

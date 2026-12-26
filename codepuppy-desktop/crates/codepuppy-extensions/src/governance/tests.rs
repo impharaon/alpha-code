@@ -73,6 +73,8 @@ fn waiting_installs_belong_to_the_account_that_asked_and_end_when_it_changes() {
         project: None,
     };
     let (a, b, a_back) = (AccountEpoch::new(1), AccountEpoch::new(2), AccountEpoch::new(3));
+    let id_a = Some(AccountId::new("acct_alice").unwrap());
+    let id_b = Some(AccountId::new("acct_bob").unwrap());
     let (one, two) = (subject("1"), subject("2"));
     let mut accounts = InstallAccount::default();
 
@@ -82,21 +84,28 @@ fn waiting_installs_belong_to_the_account_that_asked_and_end_when_it_changes() {
     assert_eq!(accounts.may_confirm(a, a), AccountStanding::Current);
     assert_eq!(accounts.may_confirm(b, a), AccountStanding::Gone);
 
-    assert!(accounts.changed(a));
-    assert!(!accounts.changed(a));
+    assert!(accounts.changed(a, None, id_a.clone(), false));
+    assert!(!accounts.changed(a, None, id_a.clone(), false));
     assert_eq!(accounts.standing(a), AccountStanding::Current);
+    assert!(!accounts.has_ended_notice());
 
-    // Account changes to B: everything owned by A is gone.
-    assert!(accounts.changed(b));
+    // Account changes to B while A had a waiting card: everything owned by A is gone, B sees no notice.
+    assert!(accounts.changed(b, id_a.clone(), id_b.clone(), true));
     assert_eq!(accounts.standing(a), AccountStanding::Gone);
     assert_eq!(accounts.may_confirm(a, a), AccountStanding::Gone);
     assert_eq!(accounts.may_confirm(b, a), AccountStanding::Gone);
     assert_eq!(accounts.relation(a, &one, a, &one), InstallRelation::OtherAccount);
     assert_eq!(accounts.standing(b), AccountStanding::Current);
+    assert!(!accounts.has_ended_notice());
+    assert!(!accounts.take_ended_notice());
 
-    // Account A signs back in under a new epoch: its old card from epoch 1 stays gone.
-    assert!(accounts.changed(a_back));
+    // Account A signs back in under a new epoch: its old card from epoch 1 stays gone, and it is told ONCE.
+    assert!(accounts.changed(a_back, id_b, id_a, false));
     assert_eq!(accounts.standing(a), AccountStanding::Gone);
     assert_eq!(accounts.may_confirm(a_back, a), AccountStanding::Gone);
+    assert!(accounts.has_ended_notice());
+    assert!(accounts.take_ended_notice());
+    assert!(!accounts.has_ended_notice());
+    assert!(!accounts.take_ended_notice());
     assert_eq!(accounts.standing(a_back), AccountStanding::Current);
 }

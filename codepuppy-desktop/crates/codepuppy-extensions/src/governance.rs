@@ -3,7 +3,9 @@
 //! in-flight installs to the account that asked so another account never takes them over or shares their result. How a
 //! package stands once it is installed is in [`crate::standing`].
 
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, PackageId};
+use std::collections::BTreeSet;
+
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
 /// Project trust for project-scoped packages; global packages need none.
@@ -54,19 +56,49 @@ pub enum InstallRelation {
     Different,
 }
 
-/// Binds waiting install cards and running installs to the account epoch that asked for them.
-/// When the account changes, everything belonging to an earlier account is gone and stays gone even
-/// if that account comes back later.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Binds waiting install cards and running installs to the account epoch that asked for them,
+/// and remembers which account had waiting requests ended by an account change so it is told once
+/// when that account comes back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallAccount {
     current: Option<AccountEpoch>,
+    current_identity: Option<AccountId>,
+    /// Accounts whose waiting install request(s) ended when the account changed, until told once
+    /// after that account comes back.
+    ended_for: BTreeSet<Option<AccountId>>,
 }
 
 impl InstallAccount {
-    /// The active account changed to `epoch`. Returns `true` when earlier accounts' waiting cards
-    /// and running installs must be dropped.
-    pub fn changed(&mut self, epoch: AccountEpoch) -> bool {
-        self.current.replace(epoch) != Some(epoch)
+    /// The active account changed to `epoch` (from `previous` to `current`). `had_waiting` is true
+    /// when at least one waiting install card belonged to an earlier account and was ended by this
+    /// change. Returns `true` when earlier accounts' waiting cards and running installs must be dropped.
+    pub fn changed(
+        &mut self,
+        epoch: AccountEpoch,
+        previous: Option<AccountId>,
+        current: Option<AccountId>,
+        had_waiting: bool,
+    ) -> bool {
+        if self.current == Some(epoch) {
+            return false;
+        }
+        let departed = self.current_identity.clone().or(previous);
+        self.current = Some(epoch);
+        self.current_identity = current;
+        if had_waiting && departed != self.current_identity {
+            self.ended_for.insert(departed);
+        }
+        true
+    }
+
+    /// Whether the active account should be told that its earlier waiting install request ended.
+    pub fn has_ended_notice(&self) -> bool {
+        self.ended_for.contains(&self.current_identity)
+    }
+
+    /// Consumes the ended-by-account-change notice for the active account so it is shown once.
+    pub fn take_ended_notice(&mut self) -> bool {
+        self.ended_for.remove(&self.current_identity)
     }
 
     /// Whether an operation started under `owner` still counts for the active account.

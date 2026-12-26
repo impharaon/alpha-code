@@ -514,6 +514,35 @@ fn write_config(
     Ok(())
 }
 
+fn declared_secret_ids(manifest_json: &str) -> Result<Option<HashSet<String>>, PackagesDbError> {
+    let manifest: serde_json::Value = serde_json::from_str(manifest_json).map_err(|_| PackagesDbError::InvalidInput)?;
+    let Some(secrets) = manifest.get("secrets") else { return Ok(None) };
+    let serde_json::Value::Array(items) = secrets else { return Err(PackagesDbError::InvalidInput) };
+    let mut ids = HashSet::with_capacity(items.len());
+    for item in items {
+        let id = item.get("id").and_then(serde_json::Value::as_str).ok_or(PackagesDbError::InvalidInput)?;
+        require_text(id)?;
+        ids.insert(id.to_owned());
+    }
+    Ok(Some(ids))
+}
+
+fn prune_undeclared_secrets(
+    transaction: &Transaction<'_>,
+    pkg: i64,
+    declared: &HashSet<String>,
+) -> Result<(), PackagesDbError> {
+    let mut statement = transaction.prepare("SELECT DISTINCT secret_id FROM package_secrets WHERE pkg = ?1")?;
+    let stored: Vec<String> = statement.query_map(params![pkg], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    drop(statement);
+    for id in stored {
+        if !declared.contains(&id) {
+            transaction.execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_install(install: &PackageInstall) -> Result<(), PackagesDbError> {
     require_json(&install.manifest_json)?;
     install.install_metadata_json.as_deref().map_or(Ok(()), require_json)?;
@@ -810,8 +839,14 @@ impl PackagesDb {
         self.require_recovered()?;
         let _claim = self.claim_prepared(prepared)?;
         validate_install(install)?;
+        let declared_secrets = declared_secret_ids(&install.manifest_json)?;
         if let Some(cfg) = config {
             validate_config(cfg)?;
+            if let Some(declared) = &declared_secrets
+                && cfg.secrets.keys().any(|id| !declared.contains(id))
+            {
+                return Err(PackagesDbError::InvalidInput);
+            }
         }
         if install.preinstalled && tombstoned(&self.lock(), &install.package_id)? {
             return Err(PackagesDbError::Tombstoned);
@@ -841,6 +876,9 @@ impl PackagesDb {
             sweep_package_files(transaction)?;
             if let Some(cfg) = config {
                 write_config(transaction, pkg, cfg, &written, tx)?;
+            }
+            if let Some(declared) = &declared_secrets {
+                prune_undeclared_secrets(transaction, pkg, declared)?;
             }
             let changed = transaction.execute(
                 "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
@@ -1172,13 +1210,20 @@ impl PackagesDb {
             .prepare("SELECT credential_path FROM package_secrets")?
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
+        let live_secret_paths: HashSet<&Path> = live_secrets.iter().map(Path::new).collect();
         for package in entries(&self.package_secrets)? {
             if !fs::symlink_metadata(&package).is_ok_and(|found| found.is_dir()) {
                 continue;
             }
             for entry in entries(&package)? {
-                if !live_secrets.iter().any(|path| Path::new(path).starts_with(&entry)) {
+                if !live_secret_paths.iter().any(|path| path.starts_with(&entry)) {
                     remove_tree(&entry, &mut cleanup);
+                } else if fs::symlink_metadata(&entry).is_ok_and(|found| found.is_dir()) {
+                    for file in entries(&entry)? {
+                        if !live_secret_paths.contains(file.as_path()) {
+                            remove_tree(&file, &mut cleanup);
+                        }
+                    }
                 }
             }
         }

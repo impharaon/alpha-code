@@ -611,6 +611,7 @@ fn a_saved_configuration_replaces_what_it_names_and_leaves_no_old_credential_beh
     let committed = db.save_package_config(&alpha, &config(&[("limit", "4")], &[("need_a", "new")]), AT).unwrap();
     assert_eq!(credential_files(&layout), 3, "until then it is there");
     db.finish(committed, AT).unwrap();
+    assert_eq!(credential_files(&layout), 2, "the replaced credential file is swept on finish");
     let options = vec![pair("limit", "4"), pair("region", r#""eu""#)];
     assert_eq!(saved(&db), (options, vec![pair("need.b/c", "two"), pair("need_a", "new")]));
 
@@ -1365,8 +1366,9 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
     let alpha = key("pkg.alpha", &LedgerScope::Global);
     let snapshot_manifest = |manifest: u8, rt: u8| {
         let mut pkg = install("pkg.alpha", LedgerScope::Global, manifest);
-        pkg.manifest_json =
-            String::from(r#"{"id":"pkg.alpha","provider":"acme","name":"Alpha","entries":[],"secrets":[]}"#);
+        pkg.manifest_json = String::from(
+            r#"{"id":"pkg.alpha","provider":"acme","name":"Alpha","entries":[],"secrets":[{"id":"token","componentId":"$package","label":"Token","targets":[]}]}"#,
+        );
         pkg.components = Vec::new();
         let mut plugin = component(LedgerComponentKind::HostPlugin, "plug", rt);
         plugin.policy_resources_json = Some(String::from("{}"));
@@ -1678,6 +1680,77 @@ fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_
     assert!(matches!(err, PackageCommitError::FilesUnwritten(_)));
     assert_eq!(db.installed_packages().unwrap()[0].generation, 1);
     assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-files-secret"))]);
+}
+
+#[test]
+fn an_update_prunes_undeclared_secrets_and_sweeps_old_files_while_config_save_stays_partial() {
+    let (_root, layout, _hardening, db) = open("db-update-prune-secrets");
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let manifest_with = |manifest: u8, secret_ids: &[&str]| {
+        let mut pkg = install("pkg.alpha", LedgerScope::Global, manifest);
+        let declared: Vec<serde_json::Value> = secret_ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "componentId": "$package", "label": id, "targets": [] }))
+            .collect();
+        pkg.manifest_json = serde_json::json!({
+            "id": "pkg.alpha",
+            "provider": "acme",
+            "name": "Alpha",
+            "entries": [],
+            "secrets": declared,
+        })
+        .to_string();
+        pkg.components = Vec::new();
+        pkg
+    };
+
+    // v1 declares A and B and saves both.
+    let v1 = manifest_with(10, &["a", "b"]);
+    let p1 = db.begin(TxOp::Install, AT).unwrap();
+    let cfg1 = config(&[], &[("a", "FAKE-a1"), ("b", "FAKE-b1")]);
+    db.finish(db.install_package_with_config_tx(&p1, &v1, Some(&cfg1), AT).unwrap(), AT).unwrap();
+    assert_eq!(
+        saved(&db).1,
+        vec![(String::from("a"), String::from("FAKE-a1")), (String::from("b"), String::from("FAKE-b1"))]
+    );
+
+    // Ordinary settings save stays partial: updating B alone keeps A.
+    let c_partial = db.save_package_config(&alpha, &config(&[], &[("b", "FAKE-b2")]), AT).unwrap();
+    db.finish(c_partial, AT).unwrap();
+    assert_eq!(
+        saved(&db).1,
+        vec![(String::from("a"), String::from("FAKE-a1")), (String::from("b"), String::from("FAKE-b2"))]
+    );
+    assert_eq!(credential_files(&layout), 2);
+
+    // Passing a secret undeclared by v2 is refused without touching disk or existing secrets.
+    let v2 = manifest_with(20, &["b"]);
+    let p_bad = db.begin(TxOp::Update, AT).unwrap();
+    assert_eq!(
+        db.install_package_with_config_tx(&p_bad, &v2, Some(&config(&[], &[("a", "FAKE-undeclared")])), AT),
+        Err(PackagesDbError::InvalidInput)
+    );
+    db.abort(&p_bad, AT).unwrap();
+    assert_eq!(credential_files(&layout), 2);
+
+    // v2 drops A and updates B: A's ledger row goes in the same tx and old files go on finish.
+    let p2 = db.begin(TxOp::Update, AT).unwrap();
+    let cfg2 = config(&[], &[("b", "FAKE-b3")]);
+    db.finish(db.install_package_with_config_tx(&p2, &v2, Some(&cfg2), AT).unwrap(), AT).unwrap();
+    assert_eq!(saved(&db).1, vec![(String::from("b"), String::from("FAKE-b3"))]);
+    assert_eq!(credential_files(&layout), 1, "dropped secret A and old B files must be swept");
+
+    // v3 writes A and B in one tx dir; v4 drops A without rewriting B: dead sibling file A goes too.
+    let v3 = manifest_with(30, &["a", "b"]);
+    let p3 = db.begin(TxOp::Update, AT).unwrap();
+    let cfg3 = config(&[], &[("a", "FAKE-a3"), ("b", "FAKE-b4")]);
+    db.finish(db.install_package_with_config_tx(&p3, &v3, Some(&cfg3), AT).unwrap(), AT).unwrap();
+    assert_eq!(credential_files(&layout), 2);
+    let v4 = manifest_with(40, &["b"]);
+    let p4 = db.begin(TxOp::Update, AT).unwrap();
+    db.finish(db.install_package_tx(&p4, &v4, AT).unwrap(), AT).unwrap();
+    assert_eq!(saved(&db).1, vec![(String::from("b"), String::from("FAKE-b4"))]);
+    assert_eq!(credential_files(&layout), 1, "dead sibling secret A inside live tx dir must be swept");
 }
 
 #[test]

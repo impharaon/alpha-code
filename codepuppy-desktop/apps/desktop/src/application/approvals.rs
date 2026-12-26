@@ -29,7 +29,7 @@ use super::look_ups::LookUpOf;
 use super::tool_rules::ToolRulesEffect;
 use super::*;
 use crate::bindings::{allowed, status};
-use crate::composition::engine::EngineDemand;
+use crate::composition::engine::{AllowedInstallGrant, EngineDemand};
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
 use crate::windows::ChatSlot;
 
@@ -959,6 +959,10 @@ impl HostCore {
             };
             let engine_policy = EngineToolPolicySave { engine: asking.clone() };
             let installs = desk.installs_of(&target.request);
+            let commands = desk
+                .get(&target.request)
+                .map(|pending| pending.facts.normalized_resources.clone())
+                .unwrap_or_default();
             let result = desk.decide_with_tool_policy(
                 &target,
                 choice,
@@ -969,7 +973,13 @@ impl HostCore {
                 ids.as_ref(),
             );
             if let (Ok(Some(_)), Some(engine), true) = (&result, asking, remembers && !installs.is_empty()) {
-                engine.allowed_for_good(target.fence.engine_generation, &installs);
+                let grant = AllowedInstallGrant {
+                    project: target.origin.as_ref().and_then(|origin| origin.engines.as_ref()),
+                    directory: target.origin.as_ref().map(|origin| &origin.directory),
+                    commands: &commands,
+                    installs: &installs,
+                };
+                engine.allowed_for_good(target.fence.engine_generation, &grant);
             }
             if let (Ok(_), Some(project)) = (&result, agreed) {
                 cloud.allow_project(epoch, project);

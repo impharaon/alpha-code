@@ -103,8 +103,9 @@ use super::containers::{DockerPlan, LinePipe};
 use super::documents::{Asking, DocumentKit, Documents, InUse};
 use super::egress::EngineEgress;
 use super::engine::{
-    Aspect, ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort,
-    EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
+    AllowedInstallGrant, Aspect, ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened,
+    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts,
+    EngineStart,
 };
 use super::free_places::{self, HOMEBREW, places_for, program_folders, tool_variables};
 use super::launches::{AskingLaunch, Launches, Proxied};
@@ -1372,6 +1373,22 @@ impl LiveFence {
             RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(layout: ResolvedDataLayout, home: PathBuf, workspace: CanonicalDirectory) -> Self {
+        let data_root =
+            CanonicalDirectory::new(layout.root().to_string_lossy().into_owned()).unwrap_or_else(|_| workspace.clone());
+        let prepared = Prepared {
+            home,
+            data_root: data_root.clone(),
+            storage: Vec::new(),
+            data: data_root,
+            scratch: workspace.clone(),
+            workspace,
+        };
+        let inputs = FenceInputs { layout, folders: Vec::new(), prepared, proxy_port: None };
+        Self { inputs, opened: Mutex::default() }
+    }
 }
 
 /// Whether the fence `in_force` has every one of `wanted` open.
@@ -2056,9 +2073,9 @@ impl EngineLivePort for LiveConnection {
         self.known.packages.as_ref().map(|packages| packages.destinations(asked, cwd)).unwrap_or_default()
     }
 
-    fn allowed_for_good(&self, installs: &[Destination]) {
+    fn allowed_for_good(&self, grant: &AllowedInstallGrant<'_>) {
         if let Some(packages) = &self.known.packages {
-            packages.allowed_for_good(installs);
+            packages.allowed_for_good(grant);
         }
     }
 

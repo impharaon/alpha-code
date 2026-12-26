@@ -50,9 +50,7 @@ impl ToolPolicySavePort for EngineToolPolicySave {
         let saved = self
             .engine
             .as_ref()
-            .and_then(|engine| {
-                engine.on_connection(demand, |connection| connection.set_tool_rule(directory, of, record))
-            })
+            .map(|engine| engine.save_tool_rule(demand, directory, of, record))
             .unwrap_or(Err(ToolRulesError::Starting));
         saved.map_err(|_| MutationFailure::definite(StorageFailure::Other))
     }
@@ -468,6 +466,14 @@ impl DirectoryApprovalPorts for LookedAt<'_> {
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         self.project.grant_fence_directories(directories, fence)
+    }
+
+    fn revoke_fence_directories(
+        &self,
+        directories: &[CanonicalDirectory],
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        self.project.revoke_fence_directories(directories, fence)
     }
 
     fn persist_folder_rules(
@@ -1783,10 +1789,26 @@ pub(super) mod tests {
         assert!(host.pending_approvals().is_empty(), "still no chat open at 10s");
 
         let session = SessionId::new("ses_opened_in_time").unwrap();
-        let rt = chat_window(&host, &session);
+        let mut rt = chat_window(&host, &session);
         let window = rt.state.window();
         host.poll_background();
         assert_eq!(host.pending_approvals().len(), 1, "opening a chat before 45s shows the card");
+        rt.frame(0.0);
+        let idle_scope = match host
+            .page(window)
+            .unwrap()
+            .component::<codepuppy_ui::components::Text>("conversation/approval:scope")
+            .map(|t| &t.words)
+        {
+            Some(codepuppy_ui::ChoiceLabel::Text(words)) => words.clone(),
+            other => panic!("expected rendered scope detail on idle egress card, got {other:?}"),
+        };
+        assert!(
+            idle_scope.contains("此时没有对话在运行工具")
+                && idle_scope.contains("连接器或语言服务")
+                && idle_scope.contains("到应用退出为止"),
+            "AC-14 idle egress card must explain idle state, background origin and until-quit duration: {idle_scope}"
+        );
 
         // Switching the window to Settings must NOT destroy the card or fail the waiting connection.
         host.set_surface(window, Surface::Settings);

@@ -1055,7 +1055,8 @@ impl EngineState {
     }
 
     pub fn ask(&mut self, session: &str, request: &str, action: &str, resources: &[&str]) {
-        let asked = json!({ "id": request, "sessionID": session, "action": action, "resources": resources });
+        let asked =
+            json!({ "id": request, "sessionID": session, "action": action, "resources": resources, "save": resources });
         self.asking.push(asked.clone());
         self.publish("permission.asked", &asked, session);
     }

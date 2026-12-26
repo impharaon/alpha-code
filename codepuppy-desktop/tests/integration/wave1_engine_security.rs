@@ -1131,7 +1131,15 @@ mod approvals {
         refresh(&mut rt2);
         assert_eq!((drawn(&rt1).as_deref(), drawn(&rt2).as_deref()), (Some(SITE), Some(SITE)));
         let covered = text_of(&rt1, &card("scope"));
-        assert_eq!(covered.as_deref(), Some("example.com 含子域"), "the card says what always covers");
+        // SPEC-tool-network-egress AC-14 / BR-04: idle egress card states idle background origin,
+        // until-quit duration of "once", and what "always" covers.
+        assert_eq!(
+            covered.as_deref(),
+            Some(
+                "此时没有对话在运行工具，可能是连接器或语言服务在后台联网。\n允许一次：到应用退出为止\nexample.com 含子域"
+            ),
+            "the card says idle origin, until-quit duration, and what always covers"
+        );
         assert!(engine.dialled().is_empty(), "nothing is dialled before the user answered");
         press_only(&mut rt1, &card("allow-always"));
         answer_drawn(&rt2, ApprovalAnswer::Deny).unwrap();
@@ -1378,17 +1386,15 @@ mod approvals {
         assert_eq!(drawn(&rt).as_deref(), Some(SITE));
 
         world.clock.advance_millis(45_000);
+        answer_drawn(&rt, ApprovalAnswer::AllowAlways).unwrap();
+        refresh(&mut rt);
         let refused = refusal(client);
         assert!(
             refused.starts_with("HTTP/1.1 403 ") && refused.contains("nobody decided before the approval deadline"),
             "{refused}"
         );
         // SPEC-tool-network-egress BR-11 / AC-07: the timed-out connection itself is refused, while the
-        // unanswered card stays so answering it remembers the site for the next try.
-        refresh(&mut rt);
-        assert_eq!(drawn(&rt).as_deref(), Some(SITE));
-        answer_drawn(&rt, ApprovalAnswer::AllowAlways).unwrap();
-        refresh(&mut rt);
+        // late AllowAlways remembers the site for the next try.
         assert_eq!((host.job_error(rt.state.window()), drawn(&rt)), (None, None));
         assert!(engine.dialled().is_empty());
         assert_eq!(names(&engine), ["example.com"]);

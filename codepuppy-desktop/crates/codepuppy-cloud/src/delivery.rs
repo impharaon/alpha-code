@@ -51,18 +51,22 @@ pub struct TrackedFile {
 }
 
 /// Why a local run folder operation could not read or write (distinct from conflicting content).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DiskFailure {
     /// Disk full or quota exhausted (`ENOSPC` / `EDQUOT`).
     NoSpace,
     /// Missing read or write permission (`EACCES` / `EPERM` / read-only filesystem).
     PermissionDenied,
+    /// A file or symlink blocks a required parent directory of the run folder.
+    ParentBlocked,
     /// Another local filesystem I/O failure.
     Other,
 }
 
 /// Whether a local filesystem failure happened while reading or while writing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum LocalIoFailure {
     Read(DiskFailure),
     Write(DiskFailure),
@@ -236,10 +240,17 @@ pub enum CloseResult {
 /// The adapter reports disk/manifest facts and commits through `codepuppy-storage`; `codepuppy-cloud`
 /// owns the delivery order and every decision (I-45/I-46).
 pub trait RunFolderPort {
-    /// Natural run-relative path for `(id, name)` when no persisted `TrackedFile` plan exists.
-    fn natural_path(&self, id: &str, name: &str) -> String;
     fn full_path(&self, saved_path: &str) -> String;
     fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile;
+    /// Existing unrecorded candidate files in `artifacts/` that an unplanned delivery of `(id, name)`
+    /// could have placed (`{named}`, `{id}-{named}`, `{id}-{k}-{named}`), excluding paths owned by
+    /// other manifest entries or already in `reserved`, ordered by candidate rank.
+    fn unplanned_candidates(
+        &self,
+        id: &str,
+        name: &str,
+        reserved: &[String],
+    ) -> Result<Vec<(String, Sha256Digest, u64)>, DiskFailure>;
     fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, DiskFailure>;
     fn place_new(
         &mut self,
@@ -385,8 +396,6 @@ struct Landed {
     size: Option<u64>,
 }
 
-const MAX_PLACE_ATTEMPTS: usize = 8;
-
 fn load_bytes<'a>(source: &'a FileBytes<'a>, owned: &'a mut Option<Vec<u8>>) -> Result<&'a [u8], FileStep> {
     match source {
         FileBytes::Inline(bytes) => Ok(bytes),
@@ -398,8 +407,8 @@ fn load_bytes<'a>(source: &'a FileBytes<'a>, owned: &'a mut Option<Vec<u8>>) -> 
 }
 
 /// Persists a free target path, re-checks account authorization, and places `bytes` without ever
-/// overwriting an existing file. If a concurrent writer claims the chosen path first, picks another
-/// free name beside it.
+/// overwriting an existing file. Occupied names are reserved so progress continues without an
+/// arbitrary attempt cap, ending only on placement, a real disk/parent failure, or authorization stop.
 fn place_bytes(
     order: &DeliveryOrder<'_>,
     folder: &mut dyn RunFolderPort,
@@ -410,7 +419,8 @@ fn place_bytes(
 ) -> Result<Landed, FileStep> {
     let digest = Sha256Digest::hash_bytes(bytes);
     let size = bytes.len() as u64;
-    for _ in 0..MAX_PLACE_ATTEMPTS {
+    loop {
+        order.authorize().map_err(|error| FileStep::of_error(&error))?;
         let saved_path = match preferred.take() {
             Some(path) => path,
             None => folder
@@ -441,37 +451,119 @@ fn place_bytes(
             }
         }
     }
-    Err(FileStep::IoFailed(LocalIoFailure::Write(DiskFailure::Other)))
 }
 
-/// Executes the complete, crash-safe, account-authorized delivery order for one file of a run:
-/// 1. Check account & read persisted plan (when tracked), or fall back to the natural filename.
-/// 2. Inspect disk & manifest via [`RunFolderPort`] and decide via [`decide_file_delivery`].
-/// 3. Carry out the decided step (skip / keep modified / adopt landed / fetch -> persist plan ->
-///    re-verify account -> place via `put_where_free`, saving beside any unrelated existing file).
-/// 4. Mark the file delivered in one place.
+/// Executes the complete, crash-safe, account-authorized delivery order for one file of a run.
 pub fn deliver_file(
     order: &DeliveryOrder<'_>,
     folder: &mut dyn RunFolderPort,
     spec: FileSpec<'_>,
     source: FileBytes<'_>,
 ) -> FileStep {
+    deliver_file_in_run(order, folder, spec, source, &mut Vec::new())
+}
+
+fn deliver_file_in_run(
+    order: &DeliveryOrder<'_>,
+    folder: &mut dyn RunFolderPort,
+    spec: FileSpec<'_>,
+    source: FileBytes<'_>,
+    claimed_in_run: &mut Vec<String>,
+) -> FileStep {
     let (tracked, mut reserved) = match order.plan(spec.id) {
         Ok(plan) => plan,
         Err(error) => return FileStep::of_error(&error),
     };
-    let natural;
-    let inspect_path = match tracked.as_ref() {
-        Some(file) => Some(file.saved_path.as_str()),
-        None => {
-            natural = folder.natural_path(spec.id, spec.name);
-            let is_reserved = reserved.iter().any(|path| path.eq_ignore_ascii_case(&natural));
-            (!is_reserved).then_some(natural.as_str())
+    for claimed in claimed_in_run.iter() {
+        if !reserved.iter().any(|r| r.eq_ignore_ascii_case(claimed)) {
+            reserved.push(claimed.clone());
         }
-    };
-    let observed = folder.inspect(spec.id, inspect_path);
+    }
+    let observed = folder.inspect(spec.id, tracked.as_ref().map(|file| file.saved_path.as_str()));
     let announced = source.announced_sha256();
     let mut owned = None;
+
+    if tracked.is_none() && observed == ObservedFile::Absent {
+        let candidates = match folder.unplanned_candidates(spec.id, spec.name, &reserved) {
+            Ok(candidates) => candidates,
+            Err(failure) => return FileStep::IoFailed(LocalIoFailure::Read(failure)),
+        };
+        let landed = if let Some(exp_sha) = announced
+            && let Some((matched_path, sha, len)) =
+                candidates.iter().find(|(_, sha, _)| *sha == exp_sha).cloned()
+        {
+            if let Err(error) = order.authorize() {
+                return FileStep::of_error(&error);
+            }
+            match folder.adopt_existing(&matched_path, spec, sha, len, &|| order.authorize().is_ok()) {
+                AdoptResult::Adopted(full_path) => {
+                    Ok(Landed { full_path, saved_path: matched_path, sha256: Some(sha), size: Some(len) })
+                }
+                AdoptResult::OtherContent => {
+                    reserved.extend(candidates.into_iter().map(|(p, _, _)| p));
+                    load_bytes(&source, &mut owned)
+                        .and_then(|bytes| place_bytes(order, folder, spec, bytes, None, &mut reserved))
+                }
+                AdoptResult::ReadFailed(failure) => Err(FileStep::IoFailed(LocalIoFailure::Read(failure))),
+                AdoptResult::WriteFailed(failure) => Err(FileStep::IoFailed(LocalIoFailure::Write(failure))),
+                AdoptResult::Frozen => Err(FileStep::Frozen),
+            }
+        } else if announced.is_none() && !candidates.is_empty() {
+            load_bytes(&source, &mut owned).and_then(|bytes| {
+                let digest = Sha256Digest::hash_bytes(bytes);
+                let size = bytes.len() as u64;
+                if let Some((matched_path, _, _)) =
+                    candidates.iter().find(|(_, sha, len)| *sha == digest && *len == size).cloned()
+                {
+                    order.authorize().map_err(|error| FileStep::of_error(&error))?;
+                    match folder.adopt_existing(&matched_path, spec, digest, size, &|| order.authorize().is_ok()) {
+                        AdoptResult::Adopted(full_path) => {
+                            return Ok(Landed {
+                                full_path,
+                                saved_path: matched_path,
+                                sha256: Some(digest),
+                                size: Some(size),
+                            });
+                        }
+                        AdoptResult::OtherContent => {}
+                        AdoptResult::ReadFailed(failure) => {
+                            return Err(FileStep::IoFailed(LocalIoFailure::Read(failure)));
+                        }
+                        AdoptResult::WriteFailed(failure) => {
+                            return Err(FileStep::IoFailed(LocalIoFailure::Write(failure)));
+                        }
+                        AdoptResult::Frozen => {
+                            return Err(FileStep::Frozen);
+                        }
+                    }
+                }
+                reserved.extend(candidates.into_iter().map(|(p, _, _)| p));
+                place_bytes(order, folder, spec, bytes, None, &mut reserved)
+            })
+        } else {
+            reserved.extend(candidates.into_iter().map(|(p, _, _)| p));
+            load_bytes(&source, &mut owned)
+                .and_then(|bytes| place_bytes(order, folder, spec, bytes, None, &mut reserved))
+        };
+        return match landed {
+            Ok(landed) => {
+                claimed_in_run.push(landed.saved_path.clone());
+                let done = TrackedFile {
+                    id: spec.id.to_owned(),
+                    saved_path: landed.saved_path,
+                    sha256: landed.sha256,
+                    size: landed.size,
+                    state: FileDeliveryState::Delivered,
+                };
+                match order.mark_delivered(done) {
+                    Ok(()) => FileStep::Done(landed.full_path),
+                    Err(error) => FileStep::of_error(&error),
+                }
+            }
+            Err(step) => step,
+        };
+    }
+
     let landed = match decide_file_delivery(tracked.as_ref(), announced, &observed) {
         FileDeliveryAction::AlreadyDelivered { saved_path, sha256, bytes } => {
             Ok(Landed { full_path: folder.full_path(&saved_path), saved_path, sha256, size: bytes })
@@ -549,6 +641,7 @@ pub fn deliver_file(
         Ok(landed) => landed,
         Err(step) => return step,
     };
+    claimed_in_run.push(landed.saved_path.clone());
     let done = TrackedFile {
         id: spec.id.to_owned(),
         saved_path: landed.saved_path,
@@ -621,14 +714,16 @@ pub fn deliver_run_files(
     listed: &[MadeFile],
     read_artifact: &dyn Fn(&ArtifactRef) -> Result<Vec<u8>, DomainError>,
 ) -> RunDelivery {
-    let (mut paths, mut missing) = (Vec::new(), 0u32);
+    let (mut paths, mut missing, mut claimed_in_run) = (Vec::new(), 0u32, Vec::new());
     if let Some(says) = answer {
         let bytes = says.as_bytes();
         let descriptor = answer_descriptor(bytes);
         let spec = FileSpec { id: ANSWER_FILE_ID, name: "answer.md", descriptor: &descriptor };
-        if let Some(stop) =
-            absorb_step(deliver_file(order, folder, spec, FileBytes::Inline(bytes)), &mut paths, &mut missing)
-        {
+        if let Some(stop) = absorb_step(
+            deliver_file_in_run(order, folder, spec, FileBytes::Inline(bytes), &mut claimed_in_run),
+            &mut paths,
+            &mut missing,
+        ) {
             return RunDelivery { paths, missing, attempt: stop };
         }
     }
@@ -640,7 +735,11 @@ pub fn deliver_run_files(
         let read = || read_artifact(artifact);
         let spec = FileSpec { id: artifact.id(), name, descriptor };
         let bytes = FileBytes::Fetch { announced_sha256: artifact.sha256(), read: &read };
-        if let Some(stop) = absorb_step(deliver_file(order, folder, spec, bytes), &mut paths, &mut missing) {
+        if let Some(stop) = absorb_step(
+            deliver_file_in_run(order, folder, spec, bytes, &mut claimed_in_run),
+            &mut paths,
+            &mut missing,
+        ) {
             return RunDelivery { paths, missing, attempt: stop };
         }
     }
@@ -904,15 +1003,10 @@ impl CloudJobService {
             }
             if let Some(existing) = due.files.iter_mut().find(|entry| entry.id == file.id) {
                 let previous = Some(existing.clone());
-                if existing.state == FileDeliveryState::Planned {
-                    existing.saved_path = file.saved_path;
-                }
-                if existing.sha256.is_none() {
-                    existing.sha256 = file.sha256;
-                }
-                if existing.size.is_none() {
-                    existing.size = file.size;
-                }
+                existing.saved_path = file.saved_path;
+                existing.sha256 = file.sha256.or(existing.sha256);
+                existing.size = file.size.or(existing.size);
+                existing.state = FileDeliveryState::Planned;
                 (previous, existing.clone())
             } else {
                 let planned = TrackedFile { state: FileDeliveryState::Planned, ..file };

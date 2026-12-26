@@ -172,6 +172,7 @@ fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
             let words = match failure.disk() {
                 DiskFailure::NoSpace => Message::WorkspaceDiskFull,
                 DiskFailure::PermissionDenied => Message::WorkspaceFileNoPermission,
+                DiskFailure::ParentBlocked => Message::AppDataBlocked,
                 DiskFailure::Other => Message::WorkspaceDiskFailed,
             };
             (

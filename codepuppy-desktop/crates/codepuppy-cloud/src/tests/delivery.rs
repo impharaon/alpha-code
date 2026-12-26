@@ -428,10 +428,6 @@ impl FakeFolder {
 }
 
 impl RunFolderPort for FakeFolder {
-    fn natural_path(&self, _id: &str, name: &str) -> String {
-        format!("artifacts/{name}")
-    }
-
     fn full_path(&self, saved_path: &str) -> String {
         Self::full(saved_path)
     }
@@ -468,6 +464,39 @@ impl RunFolderPort for FakeFolder {
             };
         }
         ObservedFile::Absent
+    }
+
+    fn unplanned_candidates(
+        &self,
+        id: &str,
+        name: &str,
+        reserved: &[String],
+    ) -> Result<Vec<(String, Sha256Digest, u64)>, DiskFailure> {
+        let mut out = Vec::new();
+        for (path, bytes) in &self.disk {
+            let Some(entry) = path.strip_prefix("artifacts/") else { continue };
+            let rank = if entry.eq_ignore_ascii_case(name) {
+                Some(0usize)
+            } else if let Some(rest) = entry.to_lowercase().strip_prefix(&format!("{}-", id.to_lowercase())) {
+                if rest == name.to_lowercase() {
+                    Some(1)
+                } else {
+                    rest.strip_suffix(&format!("-{}", name.to_lowercase()))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .filter(|&k| k >= 2)
+                }
+            } else {
+                None
+            };
+            let Some(rank) = rank else { continue };
+            let owned_other = self.manifest.iter().any(|(oid, (p, _, _))| oid != id && p == path);
+            if owned_other || reserved.iter().any(|r| r.eq_ignore_ascii_case(path)) {
+                continue;
+            }
+            out.push((rank, path.clone(), Sha256Digest::hash_bytes(bytes), bytes.len() as u64));
+        }
+        out.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        Ok(out.into_iter().map(|(_, p, sha, len)| (p, sha, len)).collect())
     }
 
     fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, DiskFailure> {
@@ -880,5 +909,160 @@ fn user_changed_planned_file_before_restart_keeps_user_file_and_saves_cloud_vers
     assert_eq!(
         done.paths,
         [".codepuppy/runs/job_1/artifacts/answer.md", ".codepuppy/runs/job_1/artifacts/art_report-report.md"]
+    );
+}
+
+#[test]
+fn automation_two_same_named_products_killed_after_second_claims_aside_name_without_third_copy() {
+    let h = Harness::new(1);
+    let order = DeliveryOrder::Account { origin_epoch: epoch(1), account: h.account.as_ref() };
+    let b1 = b"first report";
+    let b2 = b"second report";
+    let s1 = Sha256Digest::hash_bytes(b1);
+    let s2 = Sha256Digest::hash_bytes(b2);
+
+    let mut folder = FakeFolder::default();
+    // art_1 committed to manifest at report.md; art_2 landed at art_2-report.md right before kill.
+    folder.disk.insert(String::from("artifacts/report.md"), b1.to_vec());
+    folder.manifest.insert(String::from("art_1"), (String::from("artifacts/report.md"), s1, b1.len() as u64));
+    folder.disk.insert(String::from("artifacts/art_2-report.md"), b2.to_vec());
+
+    let d1 = json!({
+        "schemaVersion": 1, "id": "art_1", "source": "cloud", "name": "report.md", "size": b1.len(),
+        "sha256": s1.to_hex(),
+        "contentRef": { "kind": "http-stream", "auth": "bearer", "url": "/v1/cloud/artifacts/art_1/content" }
+    });
+    let d2 = json!({
+        "schemaVersion": 1, "id": "art_2", "source": "cloud", "name": "report.md", "size": b2.len(),
+        "sha256": s2.to_hex(),
+        "contentRef": { "kind": "http-stream", "auth": "bearer", "url": "/v1/cloud/artifacts/art_2/content" }
+    });
+    let listed = vec![
+        crate::delivery::MadeFile {
+            name: String::from("report.md"),
+            descriptor: d1.clone(),
+            artifact: crate::ArtifactRef::decode(&d1),
+        },
+        crate::delivery::MadeFile {
+            name: String::from("report.md"),
+            descriptor: d2.clone(),
+            artifact: crate::ArtifactRef::decode(&d2),
+        },
+    ];
+    let done = crate::delivery::deliver_run_files(&order, &mut folder, None, &listed, &|art| match art.id() {
+        "art_1" => Ok(b1.to_vec()),
+        _ => Ok(b2.to_vec()),
+    });
+    assert_eq!(done.attempt, Attempt::Saved);
+    assert_eq!(
+        folder.disk.keys().cloned().collect::<Vec<_>>(),
+        ["artifacts/art_2-report.md", "artifacts/report.md"],
+        "second same-named automation file must be claimed at art_2-report.md, not written again as art_2-2-report.md"
+    );
+}
+
+#[test]
+fn delivered_path_replaced_by_directory_gets_new_plan_and_more_than_eight_collisions_still_succeed() {
+    let h = Harness::new(1);
+    let service = ended(&h, "completed", &Value::Null);
+    let job_id = job("job_1");
+    let bytes = b"cloud report";
+    let sha = Sha256Digest::hash_bytes(bytes);
+
+    // Attempt 1 delivered art_report at artifacts/report.md.
+    service
+        .mark_file_delivered(
+            &job_id,
+            epoch(1),
+            TrackedFile {
+                id: String::from("art_report"),
+                saved_path: String::from("artifacts/report.md"),
+                sha256: Some(sha),
+                size: Some(bytes.len() as u64),
+                state: FileDeliveryState::Delivered,
+            },
+            h.account.as_ref(),
+            h.storage.as_ref(),
+        )
+        .unwrap();
+
+    // User replaced artifacts/report.md with a directory (reported as Occupied), AND 10 sequential names
+    // are already occupied on disk (proving no arbitrary 8-try cap turns collisions into DiskFailure).
+    struct DirectoryAtDeliveredAndTenTaken {
+        inner: FakeFolder,
+        races_left: usize,
+    }
+    impl RunFolderPort for DirectoryAtDeliveredAndTenTaken {
+        fn full_path(&self, saved_path: &str) -> String {
+            self.inner.full_path(saved_path)
+        }
+        fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile {
+            if id == "art_report" && planned_path == Some("artifacts/report.md") {
+                return ObservedFile::Occupied { saved_path: String::from("artifacts/report.md") };
+            }
+            self.inner.inspect(id, planned_path)
+        }
+        fn unplanned_candidates(
+            &self,
+            id: &str,
+            name: &str,
+            reserved: &[String],
+        ) -> Result<Vec<(String, Sha256Digest, u64)>, DiskFailure> {
+            self.inner.unplanned_candidates(id, name, reserved)
+        }
+        fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, DiskFailure> {
+            let mut all_reserved = reserved.to_vec();
+            all_reserved.push(String::from("artifacts/report.md"));
+            self.inner.choose_free_path(id, name, &all_reserved)
+        }
+        fn place_new(
+            &mut self,
+            saved_path: &str,
+            spec: FileSpec<'_>,
+            bytes: &[u8],
+            may_publish: &dyn Fn() -> bool,
+        ) -> PlaceResult {
+            if saved_path == "artifacts/report.md" {
+                return PlaceResult::Occupied;
+            }
+            if self.races_left > 0 {
+                self.races_left -= 1;
+                return PlaceResult::Occupied;
+            }
+            self.inner.place_new(saved_path, spec, bytes, may_publish)
+        }
+        fn adopt_existing(
+            &mut self,
+            saved_path: &str,
+            spec: FileSpec<'_>,
+            expected_sha256: Sha256Digest,
+            expected_bytes: u64,
+            may_publish: &dyn Fn() -> bool,
+        ) -> AdoptResult {
+            self.inner.adopt_existing(saved_path, spec, expected_sha256, expected_bytes, may_publish)
+        }
+        fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> MarkResult {
+            self.inner.mark_modified(id, may_publish)
+        }
+        fn close(&mut self, may_publish: &dyn Fn() -> bool) -> CloseResult {
+            self.inner.close(may_publish)
+        }
+    }
+
+    let order = DeliveryOrder::Tracked {
+        jobs: &service,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h.account.as_ref(),
+        storage: h.storage.as_ref(),
+    };
+    let desc = json!({ "id": "art_report", "name": "report.md", "sha256": sha.to_hex() });
+    let spec = FileSpec { id: "art_report", name: "report.md", descriptor: &desc };
+    let mut folder = DirectoryAtDeliveredAndTenTaken { inner: FakeFolder::default(), races_left: 10 };
+    let step = deliver_file(&order, &mut folder, spec, FileBytes::Inline(bytes));
+    assert_eq!(
+        step,
+        FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/art_report-11-report.md")),
+        "delivered path turned into directory must accept new plan and progress past >8 collisions"
     );
 }

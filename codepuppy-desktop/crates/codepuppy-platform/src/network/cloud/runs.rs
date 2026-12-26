@@ -126,6 +126,21 @@ fn folded(name: &str) -> String {
     name.to_lowercase()
 }
 
+/// Candidate rank (`0` = `{named}`, `1` = `{id}-{named}`, `k >= 2` = `{id}-{k}-{named}`) if
+/// `entry_name` is one of the names `choose_free_path` could have chosen for `(id, named)`.
+fn candidate_rank(entry_name: &str, id: &str, named: &str) -> Option<usize> {
+    let entry_f = folded(entry_name);
+    let named_f = folded(named);
+    if entry_f == named_f {
+        return Some(0);
+    }
+    let rest = entry_f.strip_prefix(&format!("{}-", folded(id)))?;
+    if rest == named_f {
+        return Some(1);
+    }
+    rest.strip_suffix(&format!("-{named_f}"))?.parse::<usize>().ok().filter(|&k| k >= 2)
+}
+
 /// A file to be saved.
 #[derive(Clone, Copy, Debug)]
 pub struct NewFile<'a> {
@@ -142,6 +157,7 @@ fn disk_failure_of_kind(kind: ErrorKind) -> DiskFailure {
     match kind {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => DiskFailure::NoSpace,
         ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => DiskFailure::PermissionDenied,
+        ErrorKind::NotADirectory => DiskFailure::ParentBlocked,
         _ => DiskFailure::Other,
     }
 }
@@ -262,18 +278,20 @@ impl RunFolder {
         let frozen = Cell::new(false);
         let mut refusal: Option<OutputRefusal> = None;
         let mut write_staged = |staged: &Path| -> Result<(), FileFailure> {
-            let mut file = OpenOptions::new().write(true).truncate(true).open(staged).map_err(|err| {
-                match disk_failure_of_io(&err) {
+                let mut file = OpenOptions::new().write(true).truncate(true).open(staged).map_err(|err| {
+                    match disk_failure_of_io(&err) {
+                        DiskFailure::NoSpace => FileFailure::Full,
+                        DiskFailure::PermissionDenied => FileFailure::NoPermission,
+                        DiskFailure::ParentBlocked => FileFailure::NotAFile,
+                        DiskFailure::Other => FileFailure::Device,
+                    }
+                })?;
+                file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|err| match disk_failure_of_io(&err) {
                     DiskFailure::NoSpace => FileFailure::Full,
                     DiskFailure::PermissionDenied => FileFailure::NoPermission,
+                    DiskFailure::ParentBlocked => FileFailure::NotAFile,
                     DiskFailure::Other => FileFailure::Device,
-                }
-            })?;
-            file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|err| match disk_failure_of_io(&err) {
-                DiskFailure::NoSpace => FileFailure::Full,
-                DiskFailure::PermissionDenied => FileFailure::NoPermission,
-                DiskFailure::Other => FileFailure::Device,
-            })?;
+                })?;
             drop(file);
             if let Err(err) = self.project.output(rel_path) {
                 refusal = Some(err);
@@ -322,12 +340,6 @@ impl RunFolder {
         self.record.origin.get_or_insert(origin);
     }
 
-    /// Natural run-relative path for `(id, name)` before disambiguation.
-    pub fn natural_path(&self, id: &str, name: &str) -> String {
-        let named = file_name(name).unwrap_or_else(|| format!("artifact-{id}"));
-        format!("{FILES}/{named}")
-    }
-
     /// Project-relative path for a run-relative `saved_path`.
     pub fn full_path(&self, saved_path: &str) -> String {
         format!("{}/{saved_path}", self.below)
@@ -374,12 +386,35 @@ impl RunFolder {
         })
     }
 
+    /// Verifies that every existing parent component up to `.codepuppy/runs/<job>/artifacts` is a
+    /// real directory (never a regular file or symlink), returning the resolved `artifacts` path.
+    fn check_artifacts_parent(&self) -> Result<std::path::PathBuf, DiskFailure> {
+        let root_dir = self.project.canonical_directory().map_err(|_| DiskFailure::ParentBlocked)?;
+        let root = Path::new(root_dir.as_str());
+        let artifacts_rel = format!("{}/{FILES}", self.below);
+        for rel in [".codepuppy", RUNS, self.below.as_str(), artifacts_rel.as_str()] {
+            let candidate = root.join(rel);
+            match fs::symlink_metadata(&candidate) {
+                Err(err) if err.kind() == ErrorKind::NotFound => break,
+                Err(err) => return Err(disk_failure_of_io(&err)),
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(DiskFailure::ParentBlocked);
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(root.join(artifacts_rel))
+    }
+
     /// Read-only inspection of `id` comparing what `artifacts.json` recorded and what is actually on
     /// disk (by content digest and byte length), plus an optional planned/natural path from `codepuppy-cloud`.
     /// Distinguishes "other content" (`Occupied`) from local read failures (`ReadFailed`).
     pub fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile {
         if let Some(entry) = self.record.artifacts.iter().find(|entry| entry.id() == Some(id)) {
             let saved_path = entry.local.saved_path.clone();
+            if let Err(failure) = self.check_artifacts_parent() {
+                return ObservedFile::ReadFailed { saved_path, failure };
+            }
             let full = self.full_path(&saved_path);
             let output = match self.project.output(&full) {
                 Ok(output) => output,
@@ -410,6 +445,9 @@ impl RunFolder {
             };
         }
         if let Some(saved_path) = planned_path {
+            if let Err(failure) = self.check_artifacts_parent() {
+                return ObservedFile::ReadFailed { saved_path: saved_path.to_owned(), failure };
+            }
             if !is_saved_path(saved_path) || self.owned_by_other(id, saved_path) {
                 return ObservedFile::Occupied { saved_path: saved_path.to_owned() };
             }
@@ -459,9 +497,61 @@ impl RunFolder {
         }
     }
 
+    pub fn unplanned_candidates(
+        &self,
+        id: &str,
+        name: &str,
+        reserved: &[String],
+    ) -> Result<Vec<(String, Sha256Digest, u64)>, DiskFailure> {
+        let artifacts_dir = self.check_artifacts_parent()?;
+        let entries = match fs::read_dir(&artifacts_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(disk_failure_of_io(&err)),
+        };
+        let named = file_name(name).unwrap_or_else(|| format!("artifact-{id}"));
+        let mut excluded: BTreeSet<String> = reserved.iter().map(|p| folded(p)).collect();
+        for entry in &self.record.artifacts {
+            if entry.id() != Some(id) {
+                excluded.insert(folded(&entry.local.saved_path));
+            }
+        }
+        let mut found = Vec::new();
+        for item in entries {
+            let item = item.map_err(|err| disk_failure_of_io(&err))?;
+            let Ok(entry_name) = item.file_name().into_string() else { continue };
+            let Some(rank) = candidate_rank(&entry_name, id, &named) else { continue };
+            let saved_path = format!("{FILES}/{entry_name}");
+            if !is_saved_path(&saved_path) || excluded.contains(&folded(&saved_path)) {
+                continue;
+            }
+            let output = match self.project.output(&self.full_path(&saved_path)) {
+                Ok(output) => output,
+                Err(OutputRefusal::Outside | OutputRefusal::NotAFile) => continue,
+                Err(OutputRefusal::Io(kind)) => return Err(disk_failure_of_kind(kind)),
+            };
+            match fs::read(output.path()) {
+                Ok(bytes) => {
+                    let len = bytes.len() as u64;
+                    found.push((rank, saved_path, Sha256Digest::hash_bytes(&bytes), len));
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => continue,
+                Err(err) => return Err(disk_failure_of_io(&err)),
+            }
+        }
+        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        Ok(found.into_iter().map(|(_, path, sha, len)| (path, sha, len)).collect())
+    }
+
     /// A path that nothing has yet: with `name`, or `id` before that, or a number besides, avoiding
     /// manifest entries, `reserved` planned paths and anything already on disk.
     pub fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, OutputRefusal> {
+        self.check_artifacts_parent().map_err(|failure| match failure {
+            DiskFailure::NoSpace => OutputRefusal::Io(ErrorKind::StorageFull),
+            DiskFailure::PermissionDenied => OutputRefusal::Io(ErrorKind::PermissionDenied),
+            DiskFailure::ParentBlocked => OutputRefusal::Io(ErrorKind::NotADirectory),
+            DiskFailure::Other => OutputRefusal::Io(ErrorKind::Other),
+        })?;
         let named = file_name(name).unwrap_or_else(|| format!("artifact-{id}"));
         let mut taken: BTreeSet<String> =
             self.record.artifacts.iter().map(|own| folded(&own.local.saved_path)).collect();
@@ -528,6 +618,15 @@ impl RunFolder {
     ) -> Result<PlaceOutcome, CommitAbort> {
         if !is_saved_path(saved_path) {
             return Err(CommitAbort::Refused(OutputRefusal::Outside));
+        }
+        if let Err(failure) = self.check_artifacts_parent() {
+            let kind = match failure {
+                DiskFailure::NoSpace => ErrorKind::StorageFull,
+                DiskFailure::PermissionDenied => ErrorKind::PermissionDenied,
+                DiskFailure::ParentBlocked => ErrorKind::NotADirectory,
+                DiskFailure::Other => ErrorKind::Other,
+            };
+            return Err(CommitAbort::Refused(OutputRefusal::Io(kind)));
         }
         if self.owned_by_other(file.id, saved_path) {
             return Ok(PlaceOutcome::Occupied);
@@ -718,16 +817,21 @@ impl RunFolder {
 }
 
 impl RunFolderPort for RunFolder {
-    fn natural_path(&self, id: &str, name: &str) -> String {
-        Self::natural_path(self, id, name)
-    }
-
     fn full_path(&self, saved_path: &str) -> String {
         Self::full_path(self, saved_path)
     }
 
     fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile {
         Self::inspect(self, id, planned_path)
+    }
+
+    fn unplanned_candidates(
+        &self,
+        id: &str,
+        name: &str,
+        reserved: &[String],
+    ) -> Result<Vec<(String, Sha256Digest, u64)>, DiskFailure> {
+        Self::unplanned_candidates(self, id, name, reserved)
     }
 
     fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, DiskFailure> {
@@ -1567,4 +1671,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn file_standing_where_artifacts_folder_belongs_returns_failure_without_looping() {
+        use std::process::{Command, Stdio};
+
+        const CHILD_ENV: &str = "CP_RUNS_PARENT_FILE_PROBE";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let place = Place::new("parent-file-child");
+            let blocked_artifacts = place.path(".codepuppy/runs/job_1/artifacts");
+            fs::create_dir_all(blocked_artifacts.parent().unwrap()).unwrap();
+            fs::write(&blocked_artifacts, b"not a directory").unwrap();
+            let folder = place.run("job_1", EARLY);
+            let res = folder.choose_free_path("art_1", "report.md", &[]);
+            assert!(res.is_err(), "choose_free_path must fail when artifacts/ is a regular file: {res:?}");
+            return;
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "network::cloud::runs::tests::file_standing_where_artifacts_folder_belongs_returns_failure_without_looping",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "child probe failed with {status}");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().ok();
+                child.wait().ok();
+                panic!("choose_free_path looped infinitely when a regular file stood at artifacts/");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }

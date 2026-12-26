@@ -866,6 +866,51 @@ fn i45_disk_permission_failure_reports_no_permission_stays_due_and_retries_via_p
     host.shutdown(PATIENCE);
 }
 
+/// Finding #4 (I-45/I-46): restored directory-at-delivered-path scenario: first artifact `report.md`
+/// is delivered, second artifact's download drops, user replaces `report.md` with a directory of the
+/// same name, and next retry keeps the directory intact, saves the cloud's `report.md` beside it
+/// under a free name, delivers the second artifact, and marks the task done with 1 wire POST.
+#[test]
+fn i45_delivered_path_replaced_by_directory_saves_cloud_file_beside_it_and_completes() {
+    let world = World::new("cloud-files-dir-at-delivered");
+    let (host, mut rt) = opened_on(&world);
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    fill(&mut rt, QUESTION, "Directory replaces delivered file");
+    start(&mut rt, START, Some(&folder));
+
+    let second_bytes = b"second artifact";
+    done(&world, "job_acct_a_1", vec![("art_report", "report.md", REPORT), ("art_second", "second.md", second_bytes)]);
+    world
+        .platform
+        .state()
+        .next
+        .insert(String::from("GET /v1/cloud/artifacts/art_second/content"), vec![Fate::Lost].into());
+
+    pass(&world, &mut rt, 3_100);
+    let artifacts = folder.join(".codepuppy/runs/job_acct_a_1/artifacts");
+    let report = artifacts.join("report.md");
+    assert_eq!(std::fs::read(&report).unwrap(), REPORT);
+
+    // User replaces already-delivered `report.md` with a directory of the same name before retry.
+    std::fs::remove_file(&report).unwrap();
+    std::fs::create_dir(&report).unwrap();
+    std::fs::write(report.join("inside.txt"), b"user folder").unwrap();
+
+    pass(&world, &mut rt, 1_100);
+
+    assert!(report.is_dir(), "user directory at report.md must remain untouched");
+    assert_eq!(std::fs::read(report.join("inside.txt")).unwrap(), b"user folder");
+    assert_eq!(
+        std::fs::read(artifacts.join("art_report-report.md")).ok().as_deref(),
+        Some(REPORT),
+        "cloud report must get a new effective plan beside the directory"
+    );
+    assert_eq!(std::fs::read(artifacts.join("second.md")).ok().as_deref(), Some(second_bytes.as_slice()));
+    assert!(tells(&rt, Message::CloudTaskDone), "task must complete as delivered: {:?}", page(&rt));
+    assert_eq!(world.platform.count(DISPATCH), 1, "no extra POST on the wire");
+    host.shutdown(PATIENCE);
+}
+
 /// Finding #10 + Cause 1 (I-45): OS `ErrorKind::QuotaExceeded` raised inside the single
 /// `codepuppy-storage` commit executor (`WorkspaceFileStore`) flows end-to-end through platform,
 /// cloud domain, and desktop bindings to `Message::WorkspaceDiskFull` on the page, and recovers

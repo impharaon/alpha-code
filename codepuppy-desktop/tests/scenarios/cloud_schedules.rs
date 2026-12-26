@@ -1182,19 +1182,23 @@ fn i45_automation_crash_after_answer_and_file_before_manifest_never_duplicates()
     let folder = std::fs::canonicalize(&world.folder.path).unwrap();
     let run_dir = folder.join(".codepuppy/runs/job_1");
     let artifacts = run_dir.join("artifacts");
-    std::fs::create_dir_all(&artifacts).unwrap();
-    std::fs::write(folder.join(".codepuppy/.gitignore"), b"*\n").unwrap();
-    // Allow writing files inside artifacts/, while blocking artifacts.json inside job_1/ so the
-    // process can be SIGKILLed cleanly right between writing the files and committing the manifest.
-    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let gate = Arc::new(StepGate::default());
+    let third = b"third file";
 
     {
         let mut state = world.platform.state();
         state.signing_in = String::from("acct_a");
+        state.artifact_reads = Some(Arc::clone(&gate));
         state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        // Finding #3: two products with the same leaf name (`report.md`), killed after the second
+        // (`art_report_2-report.md`) lands on disk and before `artifacts.json` records it.
         state.schedules.files.insert(
             String::from("job_1"),
-            vec![("art_report", "report.md", REPORT), ("art_second", "second.md", ANOTHER)],
+            vec![
+                ("art_report", "out/report.md", REPORT),
+                ("art_report_2", "report.md", ANOTHER),
+                ("art_third", "third.md", third),
+            ],
         );
         state.jobs.insert(
             String::from("job_1"),
@@ -1203,7 +1207,6 @@ fn i45_automation_crash_after_answer_and_file_before_manifest_never_duplicates()
                 "finalAnswer": "Three things.", "citations": [],
             }),
         );
-        state.next.insert(String::from("GET /v1/cloud/artifacts/art_second/content"), vec![Fate::Lost].into());
     }
 
     let child = Command::new(std::env::current_exe().unwrap())
@@ -1218,18 +1221,36 @@ fn i45_automation_crash_after_answer_and_file_before_manifest_never_duplicates()
         .unwrap();
     let mut guard = KillOnDrop(child);
 
-    let answer_path = artifacts.join("answer.md");
-    let report_path = artifacts.join("report.md");
     let deadline = std::time::Instant::now() + PATIENCE;
-    while std::fs::read(&report_path).ok().as_deref() != Some(REPORT) || !answer_path.exists() {
-        assert!(std::time::Instant::now() < deadline, "child never wrote answer.md and report.md before kill");
+    // Gate entry 1 = art_report download; let it commit to artifacts.json normally, then pause on art_report_2.
+    while gate.entered() < 1 {
+        assert!(std::time::Instant::now() < deadline, "child never reached art_report download");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    // End the child process abruptly before artifacts.json could commit.
+    gate.release(1);
+    while gate.entered() < 2 {
+        assert!(std::time::Instant::now() < deadline, "child never reached art_report_2 download");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Block artifacts.json updates in run_dir while allowing art_report_2-report.md to land in artifacts/.
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    world.platform.state().artifact_reads = None;
+    gate.open();
+
+    let aside_path = artifacts.join("art_report_2-report.md");
+    while std::fs::read(&aside_path).ok().as_deref() != Some(ANOTHER) {
+        assert!(std::time::Instant::now() < deadline, "child never wrote art_report_2-report.md before kill");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // End the child process abruptly before artifacts.json could record art_report_2.
     guard.0.kill().unwrap();
     guard.0.wait().unwrap();
     std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!run_dir.join("artifacts.json").exists(), "manifest must not have committed before kill");
+    let before_record: Value = serde_json::from_slice(&std::fs::read(run_dir.join("artifacts.json")).unwrap()).unwrap();
+    assert!(
+        before_record["artifacts"].as_array().unwrap().iter().all(|e| e["descriptor"]["id"] != "art_report_2"),
+        "art_report_2 must not yet be in artifacts.json before restart"
+    );
 
     // Restart with a fresh host and finish the unsettled automation run.
     let (host, mut rt) = opened_on(&world);
@@ -1240,10 +1261,12 @@ fn i45_automation_crash_after_answer_and_file_before_manifest_never_duplicates()
     names.sort();
     assert_eq!(
         names,
-        ["answer.md", "report.md", "second.md"],
-        "automation restart after crash before manifest commit must claim answer.md and report.md without duplicates"
+        ["answer.md", "art_report_2-report.md", "report.md", "third.md"],
+        "automation restart after crash must claim art_report_2-report.md without creating art_report_2-2-report.md"
     );
     assert_eq!(std::fs::read(artifacts.join("report.md")).unwrap(), REPORT);
+    assert_eq!(std::fs::read(artifacts.join("art_report_2-report.md")).unwrap(), ANOTHER);
+    assert_eq!(std::fs::read(artifacts.join("third.md")).unwrap(), third);
     let record: Value = serde_json::from_slice(&std::fs::read(run_dir.join("artifacts.json")).unwrap()).unwrap();
     let recorded_paths: Vec<(&str, &str)> = record["artifacts"]
         .as_array()
@@ -1256,11 +1279,10 @@ fn i45_automation_crash_after_answer_and_file_before_manifest_never_duplicates()
         [
             ("answer", "artifacts/answer.md"),
             ("art_report", "artifacts/report.md"),
-            ("art_second", "artifacts/second.md")
+            ("art_report_2", "artifacts/art_report_2-report.md"),
+            ("art_third", "artifacts/third.md"),
         ]
     );
-    // `Schedules::files_of` omits announced `sha256`, so without a kept DueRun plan the restart reads
-    // `art_report` once more to verify disk bytes before claiming `report.md` in place without duplicating.
-    assert_eq!(world.platform.count("GET /v1/cloud/artifacts/art_report/content"), 2);
+    assert_eq!(world.platform.count("POST /v1/cloud/schedules"), 1, "schedule creation POST must happen once");
     host.shutdown(PATIENCE);
 }

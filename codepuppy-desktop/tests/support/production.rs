@@ -40,7 +40,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
-    HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
+    HistorySnapshot, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, SentCommand, SlashCall,
 };
 use codepuppy_storage::SealError;
 use codepuppy_ui::host::Env;
@@ -237,6 +237,11 @@ impl PromptReconcilePort for TaggedTransport {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         self.probed.lock().unwrap().push((self.generation, session.clone(), message.clone()));
         self.inner.probe_admitted(session, message)
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        self.probed.lock().unwrap().push((self.generation, session.clone(), message.clone()));
+        self.inner.probe_queued(session, message)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

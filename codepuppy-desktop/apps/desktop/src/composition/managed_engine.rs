@@ -2160,6 +2160,10 @@ impl PromptReconcilePort for WatchedPrompts {
         self.connection.probe_admitted(session, message)
     }
 
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> codepuppy_session::QueuedProbe {
+        self.connection.probe_queued(session, message)
+    }
+
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
         self.connection.before_command(submission, name)
     }

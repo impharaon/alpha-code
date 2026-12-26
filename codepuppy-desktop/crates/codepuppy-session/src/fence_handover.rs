@@ -3,9 +3,11 @@
 //! The running step on the retiring engine may finish, but messages still waiting in that engine's
 //! inbox must not begin inside the old fence. One function ([`SessionService::advance_queued_handover`])
 //! owns the exact order of steps:
-//! 1. Withdraw the queued item from the retiring engine (`CancelQueued`).
-//! 2. Probe the retiring engine read-only by message id (`probe_admitted`).
-//! 3. Send the kept submission intact to the next engine ONLY when the probe proves `Absent`.
+//! 1. Persist the kept submission to the unsent store (`PersistUnsent`) BEFORE withdraw leaves.
+//! 2. Withdraw the queued item from the retiring engine (`CancelQueued`).
+//! 3. Probe the retiring engine read-only by message id (`probe_queued`), telling "still in inbox"
+//!    apart from "already delivered". Still in inbox = withdraw once more, then mark `stays_in_old_fence`.
+//! 4. Send the kept submission intact to the next engine ONLY when the probe proves `Absent`.
 //!
 //! If the answer is lost (`StillUnknown`), the item stays tracked by id and is only probed again,
 //! never sent blindly. A queued item with no kept submission (queued from another client or before
@@ -15,8 +17,25 @@
 use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::session::PromptSubmissionSnapshot;
 
+use crate::comments::Claim;
+use crate::dock::InboxEvent;
+use crate::on_its_way::WaitingMessage;
 use crate::service::{PreparedPrompt, SessionService};
-use crate::{ControlFailure, Draft, DraftKey, ReconcileOutcome};
+use crate::{ControlFailure, Draft, DraftKey};
+
+/// Read-only probe outcome for a queued prompt on a retiring engine, distinguishing an item still
+/// lying in the inbox from one already delivered into the chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedProbe {
+    /// Neither in the inbox nor in the session's messages: safe to send to the next engine once.
+    Absent,
+    /// Still lying in the retiring engine's inbox (withdraw did not take effect).
+    StillQueued,
+    /// Already delivered as a user message on the retiring engine: never resend.
+    Delivered,
+    /// Retiring engine could not answer: stay tracked by id for another probe, never resend blindly.
+    StillUnknown,
+}
 
 /// Full submission fixed at send time, kept in memory from admission until the engine reports the
 /// message delivered or cancelled, so it can move intact to the next engine.
@@ -25,19 +44,21 @@ pub struct KeptQueuedSubmission {
     pub key: DraftKey,
     pub submission: PromptSubmissionSnapshot,
     pub confirmed: Draft,
-    pub comments_count: usize,
+    pub(crate) comments: Claim,
 }
 
 /// Where a queued item stands as it leaves an engine whose fence was taken back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueuedMovePhase {
+    /// Step 0: writing the message to the unsent store BEFORE `CancelQueued` leaves for the old engine.
+    SavingUnsent,
     /// Step 1: withdrawing the item from the retiring engine's inbox.
     Withdrawing,
-    /// Step 2: probing the retiring engine by message id to confirm it is genuinely absent.
+    /// Step 2: probing the retiring engine by message id to distinguish Absent / StillQueued / Delivered.
     Probing,
     /// The probe returned `StillUnknown`; tracked by id for another probe, never sent blindly.
     Unknown,
-    /// The probe returned `Accepted` (already delivered or still owned by the retiring engine): never resend.
+    /// The probe returned `Delivered` (already began on the retiring engine): never resend.
     Settled,
 }
 
@@ -49,6 +70,8 @@ pub(crate) struct QueuedMove {
     pub(crate) item: InboxItemId,
     pub(crate) kept: KeptQueuedSubmission,
     pub(crate) phase: QueuedMovePhase,
+    /// Number of `CancelQueued` attempts sent so far (at most 2: initial + 1 retry if still in inbox).
+    pub(crate) withdraw_attempts: u8,
 }
 
 /// Input to the single queued-handover state machine ([`SessionService::advance_queued_handover`]).
@@ -56,6 +79,8 @@ pub(crate) struct QueuedMove {
 pub enum QueuedMoveEvent {
     /// Engine `generation` has a folder taken back from its fence: scan every chat's queued items.
     FenceRetiring { generation: EngineGeneration },
+    /// The unsent store commit requested before withdrawing from `generation` finished (`saved` = on disk).
+    UnsentPersisted { generation: EngineGeneration, saved: bool },
     /// The withdraw control (`CancelQueued`) for `(session, item)` on `generation` answered.
     WithdrawAnswered {
         generation: EngineGeneration,
@@ -63,13 +88,15 @@ pub enum QueuedMoveEvent {
         item: InboxItemId,
         result: Result<(), ControlFailure>,
     },
-    /// The read-only probe (`probe_admitted`) for `(session, item)` on `generation` settled.
-    ProbeSettled { generation: EngineGeneration, session: SessionId, item: InboxItemId, outcome: ReconcileOutcome },
+    /// The read-only probe (`probe_queued`) for `(session, item)` on `generation` settled.
+    ProbeSettled { generation: EngineGeneration, session: SessionId, item: InboxItemId, outcome: QueuedProbe },
 }
 
 /// One step the host must carry out for queued-message handover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueuedMoveStep {
+    /// Persist `Snapshot::unsent` to the unsent store before withdrawing any item from `generation`.
+    PersistUnsent { generation: EngineGeneration },
     /// Withdraw `item` from `session` on the retiring engine `generation`.
     Withdraw { generation: EngineGeneration, session: SessionId, item: InboxItemId },
     /// Probe `message_id` in `session` on the retiring engine `generation`.
@@ -84,8 +111,32 @@ impl SessionService {
         std::mem::take(&mut self.queued_move_steps)
     }
 
+    /// Drains chat keys whose relocating queued messages were returned by [`crate::Command::AccountChanged`].
+    pub fn take_returned_queued(&mut self) -> Vec<DraftKey> {
+        std::mem::take(&mut self.returned_queued)
+    }
+
+    /// Cleans up `queued_moves`, `kept_queued`, `waiting` and `unsent` when a queued item is settled on
+    /// the retiring engine (delivered, given up to `stays_in_old_fence`, or unsent-store commit failed).
+    pub(crate) fn finish_queued_move(&mut self, session: &SessionId, item: &InboxItemId, keep_settled: bool) {
+        let key = (session.clone(), item.clone());
+        if keep_settled {
+            if let Some(moving) = self.snapshot.queued_moves.get_mut(&key) {
+                moving.phase = QueuedMovePhase::Settled;
+            }
+        } else {
+            self.snapshot.queued_moves.remove(&key);
+        }
+        if let Ok(message_id) = MessageId::new(item.as_str()) {
+            self.snapshot.kept_queued.remove(&message_id);
+            if let Some(removed) = self.snapshot.waiting.remove(&message_id) {
+                self.drop_waiting_from_unsent(&removed);
+            }
+        }
+    }
+
     /// Advances queued-message handover off a retiring engine generation. Owns the complete
-    /// withdraw -> probe-absent -> send-intact order across all chats (whether shown in a window or not).
+    /// persist-unsent -> withdraw -> probe -> send-intact order across all chats (shown or windowless).
     pub(crate) fn advance_queued_handover(&mut self, event: QueuedMoveEvent) {
         match event {
             QueuedMoveEvent::FenceRetiring { generation } => {
@@ -97,37 +148,79 @@ impl SessionService {
                         timeline.dock().queue().iter().map(move |queued| (session.clone(), queued.id.clone()))
                     })
                     .collect();
+                let mut needs_persist = false;
                 for (session, item) in queued_items {
                     let key = (session.clone(), item.clone());
+                    if self.snapshot.stays_in_old_fence.contains_key(&key) {
+                        continue;
+                    }
                     if let Some(existing) = self.snapshot.queued_moves.get_mut(&key) {
-                        if existing.generation == generation && existing.phase == QueuedMovePhase::Unknown {
-                            existing.phase = QueuedMovePhase::Probing;
-                            self.queued_move_steps.push(QueuedMoveStep::Probe {
-                                generation,
-                                session,
-                                message_id: existing.kept.submission.message_id.clone(),
-                                item,
-                            });
+                        if existing.generation == generation {
+                            match existing.phase {
+                                QueuedMovePhase::Unknown => {
+                                    existing.phase = QueuedMovePhase::Probing;
+                                    self.queued_move_steps.push(QueuedMoveStep::Probe {
+                                        generation,
+                                        session,
+                                        message_id: existing.kept.submission.message_id.clone(),
+                                        item,
+                                    });
+                                }
+                                QueuedMovePhase::SavingUnsent => needs_persist = true,
+                                _ => {}
+                            }
                         }
                         continue;
                     }
                     let kept =
                         MessageId::new(item.as_str()).ok().and_then(|id| self.snapshot.kept_queued.get(&id).cloned());
                     if let Some(kept) = kept {
+                        let prepared = PreparedPrompt::for_relocation(kept.clone());
+                        let waiting = WaitingMessage::of(&prepared);
+                        let (draft_key, confirmed) = (kept.key.clone(), kept.confirmed.clone());
+                        self.snapshot.waiting.insert(kept.submission.message_id.clone(), waiting);
+                        self.keep_waiting_in_unsent(&draft_key, &confirmed);
                         self.snapshot.queued_moves.insert(
                             key,
                             QueuedMove {
                                 generation,
-                                session: session.clone(),
-                                item: item.clone(),
+                                session,
+                                item,
                                 kept,
-                                phase: QueuedMovePhase::Withdrawing,
+                                phase: QueuedMovePhase::SavingUnsent,
+                                withdraw_attempts: 0,
                             },
                         );
-                        self.queued_move_steps.push(QueuedMoveStep::Withdraw { generation, session, item });
+                        needs_persist = true;
                     } else {
                         // Queued via another path (no kept submission): leave it in place and tell the page.
                         self.snapshot.stays_in_old_fence.insert(key, generation);
+                    }
+                }
+                if needs_persist {
+                    self.queued_move_steps.push(QueuedMoveStep::PersistUnsent { generation });
+                }
+            }
+            QueuedMoveEvent::UnsentPersisted { generation, saved } => {
+                let pending: Vec<(SessionId, InboxItemId)> = self
+                    .snapshot
+                    .queued_moves
+                    .iter()
+                    .filter(|(_, m)| m.generation == generation && m.phase == QueuedMovePhase::SavingUnsent)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for (session, item) in pending {
+                    if saved {
+                        let key = (session.clone(), item.clone());
+                        if let Some(moving) = self.snapshot.queued_moves.get_mut(&key) {
+                            moving.phase = QueuedMovePhase::Withdrawing;
+                            moving.withdraw_attempts = 1;
+                            self.queued_move_steps.push(QueuedMoveStep::Withdraw { generation, session, item });
+                        }
+                    } else {
+                        // Never withdraw from the old engine when durability to the unsent store failed.
+                        self.finish_queued_move(&session, &item, false);
+                        self.snapshot.stays_in_old_fence.insert((session, item), generation);
                     }
                 }
             }
@@ -158,23 +251,39 @@ impl SessionService {
                     return;
                 }
                 match outcome {
-                    ReconcileOutcome::Absent => {
+                    QueuedProbe::Absent => {
                         let Some(moving) = self.snapshot.queued_moves.remove(&key) else { return };
                         let message_id = moving.kept.submission.message_id.clone();
                         self.snapshot.kept_queued.remove(&message_id);
                         if let Some(ids) = self.snapshot.admitted.get_mut(&session) {
                             ids.retain(|id| id != &message_id);
                         }
+                        if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
+                            timeline.dock_mut().apply(InboxEvent::Cancelled { id: item });
+                        }
                         let prepared = PreparedPrompt::for_relocation(moving.kept);
                         self.queued_move_steps.push(QueuedMoveStep::SendToNextEngine(Box::new(prepared)));
                     }
-                    ReconcileOutcome::Accepted => {
-                        // Already delivered or still held by the retiring engine: never withdraw or send again.
-                        if let Some(moving) = self.snapshot.queued_moves.get_mut(&key) {
-                            moving.phase = QueuedMovePhase::Settled;
+                    QueuedProbe::Delivered => {
+                        // Already began on the retiring engine: never resend, not stuck in old inbox.
+                        self.finish_queued_move(&session, &item, true);
+                    }
+                    QueuedProbe::StillQueued => {
+                        let retry =
+                            self.snapshot.queued_moves.get(&key).is_some_and(|moving| moving.withdraw_attempts < 2);
+                        if retry {
+                            if let Some(moving) = self.snapshot.queued_moves.get_mut(&key) {
+                                moving.withdraw_attempts += 1;
+                                moving.phase = QueuedMovePhase::Withdrawing;
+                            }
+                            self.queued_move_steps.push(QueuedMoveStep::Withdraw { generation, session, item });
+                        } else {
+                            // Still in the old inbox after a second withdraw: stays in old fence and page says so.
+                            self.finish_queued_move(&session, &item, false);
+                            self.snapshot.stays_in_old_fence.insert(key, generation);
                         }
                     }
-                    ReconcileOutcome::StillUnknown => {
+                    QueuedProbe::StillUnknown => {
                         // No answer: stay tracked by id so a later probe checks it; never send blindly.
                         if let Some(moving) = self.snapshot.queued_moves.get_mut(&key) {
                             moving.phase = QueuedMovePhase::Unknown;
@@ -202,7 +311,7 @@ mod tests {
     use crate::prompt::PromptOrigin;
     use crate::service::SubmitOutcome;
     use crate::timeline::{EventSeq, LiveEvent, MessageRole, TimelineEvent};
-    use crate::{AttachmentRef, Command, PromptReconcilePort, PromptTransportPort};
+    use crate::{AttachmentRef, Command, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
 
     struct AdmitAll;
     impl PromptTransportPort for AdmitAll {
@@ -327,8 +436,16 @@ mod tests {
             ),
         );
 
-        // Step 1: FenceRetiring emits Withdraw for BOTH chats (including windowless chat B).
+        // Step 0: FenceRetiring persists BOTH chats into unsent BEFORE emitting Withdraw.
         sessions.apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::FenceRetiring { generation: gen1 })).unwrap();
+        assert_eq!(sessions.snapshot().unsent.of(Some(&ses_a)), Some("fix a"));
+        assert_eq!(sessions.snapshot().unsent.of(Some(&ses_b)), Some("fix b"));
+        assert_eq!(sessions.take_queued_move_steps(), vec![QueuedMoveStep::PersistUnsent { generation: gen1 }]);
+
+        // Step 1: once persisted, emits Withdraw for BOTH chats (including windowless chat B).
+        sessions
+            .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::UnsentPersisted { generation: gen1, saved: true }))
+            .unwrap();
         assert_eq!(
             sessions.take_queued_move_steps(),
             vec![
@@ -382,7 +499,7 @@ mod tests {
                 generation: gen1,
                 session: ses_a.clone(),
                 item: item_a,
-                outcome: ReconcileOutcome::Absent,
+                outcome: QueuedProbe::Absent,
             }))
             .unwrap();
         sessions
@@ -390,7 +507,7 @@ mod tests {
                 generation: gen1,
                 session: ses_b.clone(),
                 item: item_b,
-                outcome: ReconcileOutcome::Absent,
+                outcome: QueuedProbe::Absent,
             }))
             .unwrap();
         let steps = sessions.take_queued_move_steps();
@@ -464,6 +581,10 @@ mod tests {
         }
 
         sessions.apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::FenceRetiring { generation: gen1 })).unwrap();
+        assert_eq!(sessions.take_queued_move_steps(), vec![QueuedMoveStep::PersistUnsent { generation: gen1 }]);
+        sessions
+            .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::UnsentPersisted { generation: gen1, saved: true }))
+            .unwrap();
         assert_eq!(sessions.take_queued_move_steps().len(), 2, "external item is not withdrawn");
         assert!(sessions.snapshot().stays_in_old_fence(&ses, &i_ext), "page says external item stays in old fence");
         assert!(!sessions.snapshot().stays_in_old_fence(&ses, &i1));
@@ -480,24 +601,26 @@ mod tests {
         }
         assert_eq!(sessions.take_queued_move_steps().len(), 2);
 
-        // m1 Accepted -> dropped, never resent; m2 StillUnknown -> kept Unknown, never resent.
+        // m1 Delivered -> dropped, never resent, not stays_in_old_fence; m2 StillUnknown -> kept Unknown.
         sessions
             .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::ProbeSettled {
                 generation: gen1,
                 session: ses.clone(),
-                item: i1,
-                outcome: ReconcileOutcome::Accepted,
+                item: i1.clone(),
+                outcome: QueuedProbe::Delivered,
             }))
             .unwrap();
+        assert!(!sessions.snapshot().stays_in_old_fence(&ses, &i1), "already delivered is not stuck in old inbox");
         sessions
             .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::ProbeSettled {
                 generation: gen1,
                 session: ses.clone(),
                 item: i2.clone(),
-                outcome: ReconcileOutcome::StillUnknown,
+                outcome: QueuedProbe::StillUnknown,
             }))
             .unwrap();
-        assert!(sessions.take_queued_move_steps().is_empty(), "neither Accepted nor StillUnknown may send");
+        assert!(sessions.take_queued_move_steps().is_empty(), "neither Delivered nor StillUnknown may send");
+        assert_eq!(sessions.snapshot().unsent.of(Some(&ses)), Some("m2"), "delivered m1 left unsent, unknown m2 stays");
 
         // Next FenceRetiring re-probes m2 by id (never withdraws again, never sends blindly).
         sessions.apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::FenceRetiring { generation: gen1 })).unwrap();
@@ -520,5 +643,102 @@ mod tests {
             ),
         );
         assert!(!sessions.snapshot().stays_in_old_fence(&ses, &i_ext));
+    }
+
+    #[test]
+    fn probe_still_queued_withdraws_once_more_then_marks_stays_in_old_fence() {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let gen1 = EngineGeneration::new(1);
+        let ses = SessionId::new("ses_1").unwrap();
+        let chat_key = key(1, "ws_1", "ses_1");
+
+        sessions.apply(Command::EditDraft { key: chat_key.clone(), text: String::from("stuck in inbox") }).unwrap();
+        let SubmitOutcome::Admitted { message_id: msg_id, .. } =
+            sessions.submit_prompt(&chat_key, dir("/work/a"), PromptOrigin::Composer, &AdmitAll, &ids).unwrap()
+        else {
+            panic!()
+        };
+        let item = InboxItemId::new(msg_id.as_str()).unwrap();
+        sessions.apply_live_event(
+            ses.clone(),
+            live(
+                1,
+                1,
+                TimelineEvent::Inbox(InboxEvent::Enqueued {
+                    item: QueuedPrompt {
+                        id: item.clone(),
+                        text: String::from("stuck in inbox"),
+                        delivery: PromptDelivery::Queue,
+                    },
+                }),
+            ),
+        );
+
+        // First withdraw attempt fails (item stays in inbox).
+        sessions.apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::FenceRetiring { generation: gen1 })).unwrap();
+        assert_eq!(sessions.take_queued_move_steps(), vec![QueuedMoveStep::PersistUnsent { generation: gen1 }]);
+        sessions
+            .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::UnsentPersisted { generation: gen1, saved: true }))
+            .unwrap();
+        assert_eq!(
+            sessions.take_queued_move_steps(),
+            vec![QueuedMoveStep::Withdraw { generation: gen1, session: ses.clone(), item: item.clone() }]
+        );
+        sessions
+            .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::WithdrawAnswered {
+                generation: gen1,
+                session: ses.clone(),
+                item: item.clone(),
+                result: Err(ControlFailure::Refused),
+            }))
+            .unwrap();
+        assert_eq!(
+            sessions.take_queued_move_steps(),
+            vec![QueuedMoveStep::Probe {
+                generation: gen1,
+                session: ses.clone(),
+                message_id: msg_id.clone(),
+                item: item.clone(),
+            }]
+        );
+
+        // Probe finds it still in inbox: MUST withdraw ONCE MORE (never settle in silence!).
+        sessions
+            .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::ProbeSettled {
+                generation: gen1,
+                session: ses.clone(),
+                item: item.clone(),
+                outcome: QueuedProbe::StillQueued,
+            }))
+            .unwrap();
+        assert_eq!(
+            sessions.take_queued_move_steps(),
+            vec![QueuedMoveStep::Withdraw { generation: gen1, session: ses.clone(), item: item.clone() }],
+            "item still in old inbox must be withdrawn once more instead of silently settled"
+        );
+        assert!(!sessions.snapshot().stays_in_old_fence(&ses, &item));
+
+        // Second withdraw also fails and probe still finds it in inbox -> stays_in_old_fence so page says so.
+        sessions
+            .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::WithdrawAnswered {
+                generation: gen1,
+                session: ses.clone(),
+                item: item.clone(),
+                result: Err(ControlFailure::Refused),
+            }))
+            .unwrap();
+        assert_eq!(sessions.take_queued_move_steps().len(), 1);
+        sessions
+            .apply(Command::AdvanceQueuedHandover(QueuedMoveEvent::ProbeSettled {
+                generation: gen1,
+                session: ses.clone(),
+                item: item.clone(),
+                outcome: QueuedProbe::StillQueued,
+            }))
+            .unwrap();
+        assert!(sessions.take_queued_move_steps().is_empty(), "must not withdraw a third time");
+        assert!(sessions.snapshot().stays_in_old_fence(&ses, &item), "page must say it stays in old fence");
+        assert_eq!(sessions.snapshot().unsent.of(Some(&ses)), None, "item staying in old inbox leaves unsent");
     }
 }

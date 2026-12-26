@@ -602,6 +602,15 @@ impl PromptReconcilePort for EngineConnectionHandle {
         }
     }
 
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> codepuppy_session::QueuedProbe {
+        match self.locate(session, message) {
+            Ok(Located::Message) => codepuppy_session::QueuedProbe::Delivered,
+            Ok(Located::Queued(_)) => codepuppy_session::QueuedProbe::StillQueued,
+            Ok(Located::Absent) => codepuppy_session::QueuedProbe::Absent,
+            Err(_) => codepuppy_session::QueuedProbe::StillUnknown,
+        }
+    }
+
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
         let ids = |entries: Vec<Value>| -> BTreeSet<String> {
             entries.iter().filter_map(|entry| text(entry, "id").map(str::to_owned)).collect()

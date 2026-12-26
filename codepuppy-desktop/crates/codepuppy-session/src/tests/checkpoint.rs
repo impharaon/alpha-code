@@ -657,6 +657,43 @@ fn revert_waiting_wish_is_dropped_and_reported_when_chat_account_or_engine_chang
 }
 
 #[test]
+fn revert_busy_retry_then_unconfirmed_in_running_turn_terminates_and_never_hangs() {
+    use crate::{CheckpointDropReason, CheckpointNotice, SessionEffect};
+
+    let mut sessions = begin(None);
+    let chat_key = key(1, Some("ses_1"));
+    compose(&mut sessions, &chat_key);
+    event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+
+    // Attempt #1 -> Busy -> wait for turn end -> Attempt #2 (uses up the one retry).
+    let revert = EngineControl::Revert { session: session("ses_1"), message: mid("msg_3") };
+    assert_eq!(sessions.edit_message(&chat_key, &mid("msg_3"), address), Some(revert.clone()));
+    answered(&mut sessions, Err(ControlFailure::Busy));
+    event(&mut sessions, 12, TimelineEvent::ExecutionIdle);
+    assert_eq!(sessions.take_effects(), vec![SessionEffect::Control(revert)]);
+
+    // Attempt #2 comes back Unconfirmed while a turn is running again, and history shows it did not take effect.
+    answered(&mut sessions, Err(ControlFailure::Unconfirmed));
+    let mut still_running = history(None);
+    still_running.seq = EventSeq::new(13);
+    still_running.execution = HistoryExecution::Running { turn_id: None };
+    read(&mut sessions, still_running);
+
+    // Must terminate immediately with a plain notice rather than hanging forever in WaitingForTurnEnd.
+    assert!(sessions.snapshot().moving.is_empty(), "wish must end, never stay stuck in moving");
+    assert!(sessions.take_effects().is_empty(), "must not send a third time");
+    assert_eq!(
+        sessions.take_checkpoint_notices(),
+        vec![CheckpointNotice { key: chat_key.clone(), reason: CheckpointDropReason::Busy }]
+    );
+
+    // Later ExecutionIdle emits nothing and composer stays free.
+    event(&mut sessions, 14, TimelineEvent::ExecutionIdle);
+    assert!(sessions.take_effects().is_empty());
+    assert_eq!(draft(&sessions, &chat_key), (String::from("half a thought"), 1));
+}
+
+#[test]
 fn the_history_says_where_a_chat_was_taken_back_to() {
     let mut sessions = begin(Some("msg_3"));
     assert_eq!((chat(&sessions).checkpoint(), chat(&sessions).discards()), (Some(&mid("msg_3")), Some(1)));

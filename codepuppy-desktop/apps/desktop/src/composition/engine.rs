@@ -54,7 +54,8 @@ use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOut
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, Helper,
-    PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
+    PromptReceipt, PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome, SentCommand, SlashCall,
+    send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_workspace::{ToolWrite, TurnPatches};
@@ -1660,19 +1661,20 @@ impl LazyEngine {
         self.try_using(held, |engine| engine.control.control(request)).unwrap_or(Err(ControlFailure::EngineOffline))
     }
 
-    /// Probes `message` in `session` read-only on the engine of `generation` without starting another engine.
+    /// Probes `message` in `session` read-only on the engine of `generation` without starting another engine,
+    /// distinguishing an item still in the inbox from one already delivered.
     pub(crate) fn probe_on(
         &self,
         generation: EngineGeneration,
         session: &SessionId,
         message: &MessageId,
-    ) -> ReconcileOutcome {
+    ) -> QueuedProbe {
         let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.probe"))
         else {
-            return ReconcileOutcome::StillUnknown;
+            return QueuedProbe::StillUnknown;
         };
-        self.try_using(held, |engine| engine.prompts.probe_admitted(session, message))
-            .unwrap_or(ReconcileOutcome::StillUnknown)
+        self.try_using(held, |engine| engine.prompts.probe_queued(session, message))
+            .unwrap_or(QueuedProbe::StillUnknown)
     }
 
     /// Runs `call` on the connection to the engine of `generation`, for what a page only shows: that is no use of
@@ -2240,6 +2242,12 @@ impl PromptReconcilePort for LazyEngine {
             .unwrap_or(ReconcileOutcome::StillUnknown);
         self.prompt_found(session, message, found);
         found
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        let demand = EngineDemand::user("conversation.send");
+        self.with_engine_at_work(demand, |engine| engine.prompts.probe_queued(session, message))
+            .unwrap_or(QueuedProbe::StillUnknown)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

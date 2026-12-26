@@ -46,9 +46,9 @@ use crate::tool_display::TrustedBindingSet;
 use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, DomainError, Draft, DraftKey,
-    KeptQueuedSubmission, LastAgent, LastModel, MovingChat, MovingPhase, Ports, PromptReconcilePort, QueuedMoveStep,
-    ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState, tier_of_submission,
-    wider_tier,
+    KeptQueuedSubmission, LastAgent, LastModel, MovingChat, MovingPhase, Ports, PromptReconcilePort, QueuedMovePhase,
+    QueuedMoveStep, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
+    tier_of_submission, wider_tier,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -120,7 +120,7 @@ impl PreparedPrompt {
             starts_chat: false,
             command: None,
             ends_edit: false,
-            comments: Claim::default(),
+            comments: kept.comments,
             repeats: Vec::new(),
             unclear: Vec::new(),
             is_unclear: false,
@@ -324,6 +324,8 @@ pub struct SessionService {
     checkpoint_notices: Vec<CheckpointNotice>,
     /// Next steps emitted by [`Self::advance_queued_handover`] for retiring engine fences.
     pub(crate) queued_move_steps: Vec<QueuedMoveStep>,
+    /// Chat keys whose relocating queued messages were returned on account change so the host says why.
+    pub(crate) returned_queued: Vec<DraftKey>,
 }
 
 impl SessionService {
@@ -390,9 +392,10 @@ impl SessionService {
                     }
                     let session = key.session.clone();
                     // It is the text that was typed there, and no newer one.
-                    self.typed.given(key);
+                    self.typed.given(key.clone());
                     session.iter().for_each(|session| self.settle_undone(session));
                 }
+                self.restore_closed_chat_draft(&key);
             }
             Command::NewChatMoved { from, to } => self.move_new_chat(&from, &to),
             Command::CheckpointAnswered { session, result } => self.checkpoint_answered(&session, result),
@@ -490,19 +493,36 @@ impl SessionService {
             Command::ChatGone { session, is_deleted } => {
                 self.drop_moving_revert(&session, CheckpointDropReason::ChatChanged);
                 self.snapshot.moving.remove(&session);
+                let items: Vec<InboxItemId> = self
+                    .snapshot
+                    .queued_moves
+                    .keys()
+                    .filter(|(ses, _)| ses == &session)
+                    .map(|(_, item)| item.clone())
+                    .collect();
+                for item in items {
+                    self.finish_queued_move(&session, &item, false);
+                }
                 self.snapshot.kept_queued.retain(|_, kept| kept.submission.session_id.as_ref() != Some(&session));
-                self.snapshot.queued_moves.retain(|(ses, _), _| ses != &session);
                 self.snapshot.stays_in_old_fence.retain(|(ses, _), _| ses != &session);
                 self.snapshot.chat_gone(&session);
                 if is_deleted {
+                    self.snapshot.closed_chat_drafts.remove(&session);
                     self.snapshot.unsent.forget(session);
                 }
             }
             Command::AccountChanged => {
                 self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
                 self.snapshot.moving.clear();
+                let moves = std::mem::take(&mut self.snapshot.queued_moves);
+                for (_, moving) in moves {
+                    if moving.phase != QueuedMovePhase::Settled {
+                        let key = moving.kept.key.clone();
+                        self.give_back(PreparedPrompt::for_relocation(moving.kept));
+                        self.returned_queued.push(key);
+                    }
+                }
                 self.snapshot.kept_queued.clear();
-                self.snapshot.queued_moves.clear();
                 self.snapshot.stays_in_old_fence.clear();
                 self.queued_move_steps.clear();
                 self.snapshot.timelines.clear();
@@ -571,18 +591,17 @@ impl SessionService {
         if outcome == LiveOutcome::Applied {
             if let Some((id, is_delivered)) = inbox_ended {
                 self.snapshot.stays_in_old_fence.remove(&(session.clone(), id.clone()));
-                if let Ok(message_id) = MessageId::new(id.as_str()) {
-                    self.snapshot.kept_queued.remove(&message_id);
-                }
                 if is_delivered {
-                    self.snapshot.queued_moves.remove(&(session.clone(), id));
+                    self.finish_queued_move(&session, &id, false);
+                } else if let Ok(message_id) = MessageId::new(id.as_str()) {
+                    self.snapshot.kept_queued.remove(&message_id);
                 }
             }
             if let Some(message_id) = user_message {
                 self.snapshot.kept_queued.remove(&message_id);
                 if let Ok(item) = InboxItemId::new(message_id.as_str()) {
                     self.snapshot.stays_in_old_fence.remove(&(session.clone(), item.clone()));
-                    self.snapshot.queued_moves.remove(&(session.clone(), item));
+                    self.finish_queued_move(&session, &item, false);
                 }
                 self.settle_seen(&message_id);
                 if !is_known {
@@ -640,7 +659,7 @@ impl SessionService {
             for message_id in delivered {
                 self.snapshot.kept_queued.remove(&message_id);
                 if let Ok(item) = InboxItemId::new(message_id.as_str()) {
-                    self.snapshot.queued_moves.remove(&(session.clone(), item));
+                    self.finish_queued_move(&session, &item, false);
                 }
             }
             self.snapshot.stays_in_old_fence.retain(|(ses, item), _| ses != &session || waiting.contains(item));
@@ -756,8 +775,12 @@ impl SessionService {
     pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
         let PreparedPrompt { key, submission, confirmed, starts_chat, command, ends_edit, comments, .. } = prepared;
         let (repeats, unclear, message_id) = (prepared.repeats, prepared.unclear, submission.message_id.clone());
-        self.snapshot.waiting.remove(&message_id);
-        self.snapshot.keep_unsent(&key, &mut self.typed);
+        let removed = self.snapshot.waiting.remove(&message_id);
+        if let Some(removed) = removed {
+            self.drop_waiting_from_unsent(&removed);
+        } else {
+            self.snapshot.keep_unsent(&key, &mut self.typed);
+        }
         if self.snapshot.is_admitted(&message_id) {
             // It was sent before and the engine has said meanwhile that it has it.
             return self.let_go(&key);
@@ -1127,8 +1150,7 @@ impl SessionService {
                 before_comments,
                 phase: MovingPhase::InFlight,
                 generation,
-                busy_retries: 0,
-                unconfirmed_retries: 0,
+                retries: 0,
             },
         );
         Some(EngineControl::Revert { session: session.clone(), message: message.clone() })
@@ -1157,8 +1179,7 @@ impl SessionService {
                 before_comments: Vec::new(),
                 phase: MovingPhase::InFlight,
                 generation,
-                busy_retries: 0,
-                unconfirmed_retries: 0,
+                retries: 0,
             },
         );
         self.set_undone(session, true);
@@ -1191,7 +1212,7 @@ impl SessionService {
         match result {
             Ok(()) => self.apply_revert_to_draft(moving),
             Err(ControlFailure::Busy) => {
-                if moving.busy_retries == 0 {
+                if moving.retries == 0 {
                     moving.phase = MovingPhase::WaitingForTurnEnd;
                     self.snapshot.moving.insert(session.clone(), moving);
                 } else {
@@ -1256,12 +1277,19 @@ impl SessionService {
 
     /// Sends a waiting `Revert` wish once more after the engine reported the turn of `session` ended.
     fn retry_waiting_revert(&mut self, session: &SessionId) {
-        let Some(moving) = self.snapshot.moving.get_mut(session) else { return };
-        if moving.phase != MovingPhase::WaitingForTurnEnd || moving.busy_retries > 0 {
+        let Some(phase_and_retries) = self.snapshot.moving.get(session).map(|m| (m.phase, m.retries)) else { return };
+        if phase_and_retries.0 != MovingPhase::WaitingForTurnEnd {
             return;
         }
+        if phase_and_retries.1 > 0 {
+            if let Some(moving) = self.snapshot.moving.remove(session) {
+                self.checkpoint_notices.push(CheckpointNotice { key: moving.key, reason: CheckpointDropReason::Busy });
+            }
+            return;
+        }
+        let Some(moving) = self.snapshot.moving.get_mut(session) else { return };
         let Some(message) = moving.message.clone() else { return };
-        moving.busy_retries += 1;
+        moving.retries += 1;
         moving.phase = MovingPhase::InFlight;
         self.effects.push(SessionEffect::Control(EngineControl::Revert { session: session.clone(), message }));
     }
@@ -1304,9 +1332,9 @@ impl SessionService {
                     return;
                 }
                 let Some(moving) = self.snapshot.moving.get_mut(session) else { return };
-                if moving.unconfirmed_retries == 0 {
-                    moving.unconfirmed_retries += 1;
+                if moving.retries == 0 {
                     if rests {
+                        moving.retries += 1;
                         moving.phase = MovingPhase::InFlight;
                         self.effects.push(SessionEffect::Control(EngineControl::Revert {
                             session: session.clone(),
@@ -1316,8 +1344,8 @@ impl SessionService {
                         moving.phase = MovingPhase::WaitingForTurnEnd;
                     }
                 } else if let Some(moving) = self.snapshot.moving.remove(session) {
-                    self.checkpoint_notices
-                        .push(CheckpointNotice { key: moving.key, reason: CheckpointDropReason::Refused });
+                    let reason = if rests { CheckpointDropReason::Refused } else { CheckpointDropReason::Busy };
+                    self.checkpoint_notices.push(CheckpointNotice { key: moving.key, reason });
                 }
             }
         }
@@ -1813,7 +1841,7 @@ impl SessionService {
                     key: key.clone(),
                     submission: submission.clone(),
                     confirmed: confirmed.clone(),
-                    comments_count: comments.len(),
+                    comments: comments.clone(),
                 },
             );
         }

@@ -399,6 +399,29 @@ fn an_unanswered_prompt_is_ambiguous_and_only_ever_looked_up() {
 }
 
 #[test]
+fn probe_queued_distinguishes_inbox_item_from_delivered_message_and_absent() {
+    use codepuppy_session::QueuedProbe;
+
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/session/ses_1/message/msg_delivered" => {
+            ok(json!({ "id": "msg_delivered", "sessionID": "ses_1", "role": "user" }))
+        }
+        "GET /api/session/ses_1/message/msg_queued" | "GET /api/session/ses_1/message/msg_absent" => {
+            error(404, "MessageNotFoundError")
+        }
+        "GET /api/session/ses_1/inbox" => ok(json!([
+            { "id": "msg_queued", "sessionID": "ses_1", "payload": { "text": "waiting" } }
+        ])),
+        _ => error(404, "NotFound"),
+    });
+    let engine = external(&server);
+    let ses = SessionId::new("ses_1").unwrap();
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_delivered").unwrap()), QueuedProbe::Delivered);
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_queued").unwrap()), QueuedProbe::StillQueued);
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_absent").unwrap()), QueuedProbe::Absent);
+}
+
+#[test]
 fn nothing_is_sent_once_the_connection_is_closed_or_when_no_engine_listens() {
     let server = prompting(admitted);
     let engine = external(&server);

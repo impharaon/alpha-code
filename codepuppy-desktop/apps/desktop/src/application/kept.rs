@@ -65,6 +65,14 @@ impl<D> Kept<D> {
     pub(super) fn not_begun(&mut self) {
         self.is_writing = false;
     }
+
+    /// Whether `current` is confirmed on disk (earlier runs' document was read and matches `current`).
+    pub(super) fn has_stored(&self, current: &D) -> bool
+    where
+        D: PartialEq,
+    {
+        self.is_read && self.stored.as_ref() == Some(current)
+    }
 }
 
 impl HostCore {

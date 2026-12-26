@@ -45,7 +45,7 @@ pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
-pub use fence_handover::{KeptQueuedSubmission, QueuedMoveEvent, QueuedMovePhase, QueuedMoveStep};
+pub use fence_handover::{KeptQueuedSubmission, QueuedMoveEvent, QueuedMovePhase, QueuedMoveStep, QueuedProbe};
 pub use helpers::Helper;
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
@@ -295,10 +295,8 @@ pub struct MovingChat {
     pub(crate) phase: MovingPhase,
     /// Engine generation of the timeline when the wish was created.
     pub(crate) generation: Option<EngineGeneration>,
-    /// Number of retries already sent after `ControlFailure::Busy` (at most 1).
-    pub(crate) busy_retries: u8,
-    /// Number of retries already sent after `ControlFailure::Unconfirmed` when history showed no effect (at most 1).
-    pub(crate) unconfirmed_retries: u8,
+    /// Number of retries already sent for this wish (at most 1 total across `Busy` and `Unconfirmed`).
+    pub(crate) retries: u8,
 }
 
 /// Immutable view published to windows.
@@ -313,6 +311,8 @@ pub struct Snapshot {
     aside: BTreeMap<DraftKey, unsent::Aside>,
     /// The messages that were sent and are not handed to the engine yet.
     waiting: BTreeMap<MessageId, on_its_way::WaitingMessage>,
+    /// Returned messages of chats that had no open window when they came back; restored when opened again.
+    pub(crate) closed_chat_drafts: BTreeMap<SessionId, on_its_way::ClosedChatDraft>,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
@@ -415,6 +415,14 @@ impl Snapshot {
                 !self.queued_moves.contains_key(&key) && !self.stays_in_old_fence.contains_key(&key)
             })
         })
+    }
+
+    /// The retiring engine generation whose queued items wait for the unsent store to commit before `Withdraw`.
+    pub fn saving_unsent_generation(&self) -> Option<EngineGeneration> {
+        self.queued_moves
+            .values()
+            .find(|moving| moving.phase == QueuedMovePhase::SavingUnsent)
+            .map(|moving| moving.generation)
     }
 
     /// The session that admitted `message_id`.
@@ -805,6 +813,14 @@ pub trait PromptTransportPort: Send + Sync {
 /// events). Reading nothing is not proof of absence.
 pub trait PromptReconcilePort: Send + Sync {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome;
+    /// Read-only check distinguishing a queued prompt still in the inbox from one already delivered.
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        match self.probe_admitted(session, message) {
+            ReconcileOutcome::Absent => QueuedProbe::Absent,
+            ReconcileOutcome::Accepted => QueuedProbe::Delivered,
+            ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
+        }
+    }
     /// The chat of `submission` before the command `name` goes to it. `None` when the engine does not say.
     fn before_command(&self, _submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
         Some(SentCommand { name: name.to_owned(), ..SentCommand::default() })

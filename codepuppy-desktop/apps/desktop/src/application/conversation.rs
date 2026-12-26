@@ -58,6 +58,8 @@ pub(super) struct ConversationScope {
     usages: ChatUsages,
     /// Why the last send of a chat went nowhere, until it is read there or the chat sends again.
     unsent: BTreeMap<DraftKey, Unsent>,
+    /// Why the last send of a chat with no open window went nowhere; shown once any window opens that chat.
+    unsent_by_session: BTreeMap<SessionId, Unsent>,
     /// The new chats that became sessions in this run, in that order.
     became: Vec<StartedChat>,
 }
@@ -76,6 +78,7 @@ pub(super) struct LeftChats {
     session: SessionService,
     usages: ChatUsages,
     unsent: BTreeMap<DraftKey, Unsent>,
+    unsent_by_session: BTreeMap<SessionId, Unsent>,
 }
 
 /// What a window keeps of the conversation page.
@@ -222,12 +225,15 @@ impl ConversationScope {
 
     /// Why the last send of the chat `key` went nowhere.
     pub(super) fn unsent(&self, key: &DraftKey) -> Option<&Unsent> {
-        self.unsent.get(key)
+        self.unsent.get(key).or_else(|| key.session.as_ref().and_then(|session| self.unsent_by_session.get(session)))
     }
 
     /// The user read why the last send of the chat `key` went nowhere.
     pub(super) fn unsent_read(&mut self, key: &DraftKey) {
         self.unsent.remove(key);
+        if let Some(session) = &key.session {
+            self.unsent_by_session.remove(session);
+        }
     }
 
     /// What `asked` is by now, when `before` new chats had become sessions as it was asked: the session the new
@@ -270,6 +276,7 @@ impl ConversationScope {
         go.into_iter().for_each(|send| self.session.give_back(send.prepared));
         let usages = self.usages.forget();
         let unsent = self.unsent.clone();
+        let unsent_by_session = std::mem::take(&mut self.unsent_by_session);
         self.unsent.retain(|key, _| written_since && key.session.is_none());
         let mut before = std::mem::replace(&mut self.session, SessionService::new());
         // There are none left, which nobody has to be asked for.
@@ -299,16 +306,18 @@ impl ConversationScope {
         for send in &self.waiting {
             self.session.waits_here(&send.prepared, &mut before);
         }
-        LeftChats { session: before, usages, unsent }
+        LeftChats { session: before, usages, unsent, unsent_by_session }
     }
 
     /// The data root was not emptied after all: the chats are those of `before` again, with what was written,
     /// attached and chosen since.
     pub(super) fn returned(&mut self, before: LeftChats) {
-        let LeftChats { session, usages, mut unsent } = before;
+        let LeftChats { session, usages, mut unsent, mut unsent_by_session } = before;
         self.usages.take_back(usages);
         unsent.append(&mut self.unsent);
         self.unsent = unsent;
+        unsent_by_session.append(&mut self.unsent_by_session);
+        self.unsent_by_session = unsent_by_session;
         let since = std::mem::replace(&mut self.session, session);
         self.session.go_on_after(since);
         self.kept.is_uncertain();
@@ -423,12 +432,28 @@ impl Own<'_, ConversationScope> {
         self.became.push(StartedChat { slot, session });
     }
 
-    /// Why the last send of the chat `key` went nowhere, or that nothing stopped it. A window that closed has
-    /// no chat to say it in.
+    /// Why the last send of the chat `key` went nowhere, or that nothing stopped it. For a chat whose window
+    /// closed, the reason is kept by session so it shows when any window opens that chat again.
     fn say_unsent(&mut self, key: DraftKey, why: Option<Unsent>) {
         match why {
-            Some(why) if self.is_open(key.window) => drop(self.unsent.insert(key, why)),
-            _ => drop(self.unsent.remove(&key)),
+            Some(why) if self.is_open(key.window) => {
+                if let Some(session) = &key.session {
+                    self.unsent_by_session.remove(session);
+                }
+                self.unsent.insert(key, why);
+            }
+            Some(why) => {
+                self.unsent.remove(&key);
+                if let Some(session) = key.session {
+                    self.unsent_by_session.insert(session, why);
+                }
+            }
+            None => {
+                self.unsent.remove(&key);
+                if let Some(session) = &key.session {
+                    self.unsent_by_session.remove(session);
+                }
+            }
         }
     }
 
@@ -1033,6 +1058,10 @@ impl HostCore {
     pub(super) fn read_for_the_next_account(&mut self) {
         // Forgetting cannot fail.
         self.conversation.session.apply(codepuppy_session::Command::AccountChanged).ok();
+        let returned = self.conversation.session.take_returned_queued();
+        for key in returned {
+            self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Stopped(SendNotice::EngineOffline)));
+        }
         self.drain_checkpoint_notices();
         self.nothing_is_awaited();
         self.trails_begin_here();
@@ -1205,7 +1234,11 @@ impl HostCore {
     /// when none waits.
     pub(super) fn waiting_send(&self, window: WindowId) -> Option<bool> {
         let key = self.draft_key(window)?;
-        self.conversation.waiting.iter().find(|send| send.key() == &key).map(WaitingSend::waits_for_command)
+        self.conversation
+            .waiting
+            .iter()
+            .find(|send| send.key() == &key || key.session.is_some() && send.key().session == key.session)
+            .map(WaitingSend::waits_for_command)
     }
 
     /// The past chats of the folder of a window that match what it searches for, the one used last first; `None`

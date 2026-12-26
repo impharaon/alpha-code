@@ -15,7 +15,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
 use codepuppy_contracts::session::{CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 use codepuppy_models::{ChatChoice, SessionBinding};
-use codepuppy_session::{HeldBack, PreparedPrompt, QueuedMoveEvent, QueuedMoveStep, SentCommand, StartedChat};
+use codepuppy_session::{
+    HeldBack, PreparedPrompt, QueuedMoveEvent, QueuedMoveStep, QueuedProbe, SentCommand, StartedChat,
+};
 
 use super::*;
 use crate::application::begin::NotNow;
@@ -42,22 +44,25 @@ pub(super) struct WaitingSend {
     is_answered: bool,
     /// It waits for the end of a command.
     follows: bool,
-    /// Relocating a kept queued submission intact off a retiring engine fence (EP, I-41).
-    is_relocating: bool,
 }
 
 impl WaitingSend {
     pub(super) fn relocating(epoch: AccountEpoch, prepared: PreparedPrompt) -> Self {
+        let submission = prepared.submission();
+        let asked = ChatChoice {
+            session: Some(submission.model.clone().map_or(SessionBinding::Unknown, SessionBinding::Model)),
+            variant: submission.variant.clone(),
+            ..ChatChoice::default()
+        };
         Self {
             window: prepared.key().window,
             epoch,
             prepared,
-            asked: ChatChoice::default(),
+            asked,
             is_decided: true,
             starting: None,
             is_answered: false,
             follows: false,
-            is_relocating: true,
         }
     }
 
@@ -226,6 +231,11 @@ impl HostCore {
     pub(in crate::application) fn tell_of_send(&mut self, key: DraftKey, error: HostError) {
         if self.draft_key(key.window).as_ref() == Some(&key) {
             self.windows.tell(key.window, error);
+        } else if let Some(session) = &key.session
+            && let Some(window) =
+                self.windows.ids().into_iter().find(|window| self.chat_session(*window).as_ref() == Some(session))
+        {
+            self.windows.tell(window, error);
         } else {
             self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Refused(error)));
         }
@@ -268,7 +278,7 @@ impl HostCore {
                 (asked.explicit.as_ref().map(ModelKey::engine_ref), asked.variant.clone(), false)
             }
         };
-        self.conversation.unsent.remove(&key);
+        self.conversation.unsent_read(&key);
         let outdated = self.outdated_lines(&key);
         let session = &mut self.conversation.session;
         session.apply(codepuppy_session::Command::SetDraftModel { key: key.clone(), model, variant })?;
@@ -277,9 +287,8 @@ impl HostCore {
         let ids = self.kernel.ids.as_ref();
         let prepared = session.prepare_with_comments(&key, directory, origin, ids, &is_outdated)?;
         let epoch = self.account.epoch();
-        let (starting, is_answered, follows, is_relocating) = (None, false, false, false);
-        let send =
-            WaitingSend { window, epoch, prepared, asked, is_decided, starting, is_answered, follows, is_relocating };
+        let (starting, is_answered, follows) = (None, false, false);
+        let send = WaitingSend { window, epoch, prepared, asked, is_decided, starting, is_answered, follows };
         self.go_on_with(send, None)
     }
 
@@ -431,7 +440,7 @@ impl HostCore {
             return Ok(());
         }
         loop {
-            if !send.is_relocating && (!send.is_decided || hold.is_some()) {
+            if !send.is_decided || hold.is_some() {
                 let checked = self.checked_send(&send);
                 let is_silent = matches!(
                     checked,
@@ -483,7 +492,7 @@ impl HostCore {
             let demand = EngineDemand::user(CONVERSATION_SEND);
             // Before it is known what the message goes out on, the engine is asked for that first.
             let demand = if send.is_decided { demand } else { EngineDemand { subject: demand.subject, ..DISCOVERY } };
-            let owner = if send.is_relocating
+            let owner = if !self.windows.contains_key(&send.window)
                 && let Some(session) = send.prepared.submission().session_id.clone()
             {
                 LeaseOwner::Session { id: session }
@@ -548,13 +557,14 @@ impl HostCore {
         send: WaitingSend,
         call: impl FnOnce(&PromptSubmissionSnapshot, Option<&SentCommand>) -> PromptReceipt + Send + 'static,
     ) -> Result<(), HostError> {
-        let WaitingSend { window, prepared, is_relocating, .. } = send;
+        let WaitingSend { window, prepared, .. } = send;
         self.kernel.redraw();
         let (sent, prompts) = (prepared.clone(), self.server.prompts().cloned());
         let message = prepared.submission().message_id.clone();
         let check = self.file_check();
+        let asked_in = self.windows.contains_key(&window).then_some(window);
         let queued = self.way_out(prepared.submission()).and_then(|(lane, turn)| {
-            let job = send_job(lane, (!is_relocating).then_some(window), message.clone(), move || {
+            let job = send_job(lane, asked_in, message.clone(), move || {
                 // Its turn is there once the lane let go of the other end.
                 if let Some(turn) = turn {
                     turn.recv().ok();
@@ -574,8 +584,7 @@ impl HostCore {
                 // The engine may have it before the host looks again.
                 self.note_send(&message);
             }
-            Err(_) if !is_relocating => self.conversation.session.give_back(prepared),
-            Err(_) => {}
+            Err(_) => self.conversation.session.give_back(prepared),
         }
         queued
     }
@@ -583,14 +592,12 @@ impl HostCore {
     /// The message of `send` does not go out: its chat says `why`, and nothing of it is lost.
     fn come_back(&mut self, send: WaitingSend, why: SendNotice) {
         self.kernel.redraw();
-        if !send.is_relocating {
-            self.own::<ConversationScope>().say_unsent(send.key().clone(), Some(Unsent::Stopped(why)));
-            self.conversation.session.give_back(send.prepared);
-        }
+        self.own::<ConversationScope>().say_unsent(send.key().clone(), Some(Unsent::Stopped(why)));
+        self.conversation.session.give_back(send.prepared);
     }
 
     /// Hands `event` to `codepuppy-session`'s single queued-handover state machine and executes each step
-    /// it decides (withdraw on retiring engine -> probe read-only on retiring engine -> send intact to next).
+    /// it decides (persist-unsent -> withdraw -> probe -> send intact to next engine).
     pub(in crate::application) fn advance_retiring_fence(&mut self, event: QueuedMoveEvent) {
         if self.may_begin().is_err() {
             return;
@@ -603,6 +610,14 @@ impl HostCore {
         }
         for step in steps {
             match step {
+                QueuedMoveStep::PersistUnsent { generation } => {
+                    if self.conversation.kept.has_stored(&self.conversation.snapshot().unsent) {
+                        self.advance_retiring_fence(QueuedMoveEvent::UnsentPersisted { generation, saved: true });
+                    } else {
+                        self.conversation.unsent_is_due();
+                        self.store_unsent();
+                    }
+                }
                 QueuedMoveStep::Withdraw { generation, session, item } => {
                     let Some(engine) = self.server.engine().cloned() else { continue };
                     let control = EngineControl::CancelQueued { session: session.clone(), item: item.clone() };
@@ -653,7 +668,7 @@ impl HostCore {
                                 generation,
                                 session: s2,
                                 item: i2,
-                                outcome: ReconcileOutcome::StillUnknown,
+                                outcome: QueuedProbe::StillUnknown,
                             };
                             effects.raise(ConversationEffect::QueuedHandover(next));
                         }
@@ -662,7 +677,7 @@ impl HostCore {
                 }
                 QueuedMoveStep::SendToNextEngine(prepared) => {
                     let send = WaitingSend::relocating(self.account.epoch(), *prepared);
-                    self.go_on_with(send, None).ok();
+                    self.followed(send, None);
                 }
             }
         }

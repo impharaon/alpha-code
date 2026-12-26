@@ -170,18 +170,24 @@ export function loadCapabilityRules(file: string, account: string, ...workspaceK
 const FOLDER_RULE_ACTIONS = new Set(["external_directory", "external_directory_read"])
 
 function normalizeFolderRulePath(raw: string, stripTrailingWildcard: boolean): string | undefined {
-  let normalized = raw.trim().replaceAll("\\", "/")
+  const trimmed = raw.trim()
+  const isUnc = trimmed.startsWith("//") || trimmed.startsWith("\\\\")
+  let normalized = trimmed.replaceAll("\\", "/")
   if (stripTrailingWildcard && normalized.endsWith("/*")) normalized = normalized.slice(0, -2)
   normalized = normalized.replace(/\/+$/, "")
-  if (!normalized || normalized.split("/").some((segment) => segment === "..")) return undefined
-  return normalized
+  if (!isUnc) normalized = normalized.replace(/\/{2,}/g, "/")
+  if (!normalized || /^[A-Za-z]:$/.test(normalized) || normalized.split("/").some((segment) => segment === "..")) return undefined
+  const hasPath = normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized) || /^[^/]+:\/\/.+/.test(normalized)
+  return hasPath ? normalized : undefined
 }
 
 function folderRuleCovers(rule: CapabilityRule, resource: string): boolean {
   const ruleFolder = normalizeFolderRulePath(rule.resource, rule.match !== "exact")
   const target = normalizeFolderRulePath(resource, true)
   if (!ruleFolder || !target) return false
-  return target === ruleFolder || target.startsWith(`${ruleFolder}/`)
+  const ruleParts = ruleFolder.split("/")
+  const targetParts = target.split("/")
+  return ruleParts.length <= targetParts.length && ruleParts.every((part, index) => targetParts[index] === part)
 }
 
 /**

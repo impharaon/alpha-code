@@ -189,6 +189,42 @@ pub trait DirectoryApprovalPorts: Send + Sync {
 /// What a folder rule names after the folder itself: everything below it.
 const BELOW: &str = "/*";
 
+/// Whether a literal opened folder `opened` covers `target` by whole path components (`target` is
+/// `opened` itself or lies strictly below `opened`; `*` and `?` in directory names are literal
+/// characters, never glob patterns, and sibling prefixes such as `one` vs `one-more` never match).
+pub fn directory_path_covers(opened: &str, target: &str) -> bool {
+    let Some(opened) = crate::rules::normalize_literal_folder_path(opened, false) else {
+        return false;
+    };
+    let Some(target) = crate::rules::normalize_literal_folder_path(target, false) else {
+        return false;
+    };
+    let mut opened_parts = opened.split('/');
+    let mut target_parts = target.split('/');
+    loop {
+        match (opened_parts.next(), target_parts.next()) {
+            (Some(open_part), Some(target_part)) if open_part == target_part => {}
+            (Some(_), _) => return false,
+            (None, _) => return true,
+        }
+    }
+}
+
+/// [`directory_path_covers`] for typed canonical directories.
+pub fn directory_covers(opened: &CanonicalDirectory, target: &CanonicalDirectory) -> bool {
+    directory_path_covers(opened.as_str(), target.as_str())
+}
+
+/// Appends `candidate` to `folders` unless an already-listed directory covers it, removing any
+/// narrower subdirectories that `candidate` itself covers while preserving order.
+pub fn push_uncovered_directory(folders: &mut Vec<CanonicalDirectory>, candidate: CanonicalDirectory) {
+    if folders.iter().any(|open| directory_covers(open, &candidate)) {
+        return;
+    }
+    folders.retain(|open| !directory_covers(&candidate, open));
+    folders.push(candidate);
+}
+
 /// The rule that remembers a folder grant, as V1 saves it: the engine's `external_directory`
 /// action for the directory and everything below it (`<directory>/*`). It is the one record of the grant:
 /// the fences to come are made from it too ([`CapabilityRulesDocument::folders_of`]).
@@ -203,21 +239,19 @@ pub fn folder_rule(directory: &CanonicalDirectory, saved_at: SavedAt) -> Capabil
 
 impl CapabilityRulesDocument {
     /// The folders `account` opened for good, in whichever of its projects: one engine works for all of
-    /// them, and so does its fence.
+    /// them, and so does its fence. Subfolders covered by an opened ancestor are collapsed.
     pub fn folders_of(&self, account: &AccountPartition) -> Vec<CanonicalDirectory> {
         let mut folders = Vec::new();
         let rules = self.grants_of(account).filter(|rule| rule.action == EXTERNAL_DIRECTORY_ACTION && !rule.exact);
         for folder in rules.filter_map(|rule| CanonicalDirectory::new(rule.resource.strip_suffix(BELOW)?).ok()) {
-            if !folders.contains(&folder) {
-                folders.push(folder);
-            }
+            push_uncovered_directory(&mut folders, folder);
         }
         folders
     }
 
-    /// The folders opened for good in `partitions` (under every known name of each project), deduplicated.
-    /// Used by per-project terminal fences so a folder granted to one project is not opened in another
-    /// project's terminal.
+    /// The folders opened for good in `partitions` (under every known name of each project), deduplicated
+    /// and with covered subfolders collapsed. Used by per-project terminal fences so a folder granted to
+    /// one project is not opened in another project's terminal.
     pub fn folders_in(&self, partitions: &[PolicyPartition]) -> Vec<CanonicalDirectory> {
         let mut folders = Vec::new();
         let rules = self
@@ -225,9 +259,7 @@ impl CapabilityRulesDocument {
             .into_iter()
             .filter(|rule| rule.action == EXTERNAL_DIRECTORY_ACTION && !rule.exact);
         for folder in rules.filter_map(|rule| CanonicalDirectory::new(rule.resource.strip_suffix(BELOW)?).ok()) {
-            if !folders.contains(&folder) {
-                folders.push(folder);
-            }
+            push_uncovered_directory(&mut folders, folder);
         }
         folders
     }

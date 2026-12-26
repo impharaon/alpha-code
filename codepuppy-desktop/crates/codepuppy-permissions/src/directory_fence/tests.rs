@@ -584,3 +584,39 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     assert_eq!(&world.calls()[6..], ["revoke", "rejecting", "reject", "cleared"]);
     assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
 }
+
+#[test]
+fn literal_directory_coverage_matches_whole_path_components_and_collapses_subfolders() {
+    use crate::partitions::partition_of;
+
+    for (opened, candidate, expected) in [
+        ("/outside/one", "/outside/one", true),
+        ("/outside/one", "/outside/one/within", true),
+        ("/outside/one", "/outside/one/within/deep.txt", true),
+        ("/outside/one", "/outside/one-more", false),
+        ("/outside/one", "/outside", false),
+        ("/outside/QA?", "/outside/QA?", true),
+        ("/outside/QA?", "/outside/QA?/within", true),
+        ("/outside/QA?", "/outside/QA1", false),
+        ("/outside/QA?", "/outside/QA1/within", false),
+        ("/outside/*", "/outside/*", true),
+        ("/outside/*", "/outside/*/within", true),
+        ("/outside/*", "/outside/other", false),
+        ("C:\\outside\\one", "C:/outside/one/within", true),
+        ("/", "/outside/one", false),
+    ] {
+        assert_eq!(directory_path_covers(opened, candidate), expected, "opened={opened} candidate={candidate}");
+    }
+
+    let at = SavedAt::from_utc(UtcTimestamp::from_epoch_millis(1_700_000_000_000));
+    let part = partition_of(&ApprovalScope::User, None).unwrap();
+    let mut doc = CapabilityRulesDocument::default();
+    for path in ["/outside/one/within", "/outside/one", "/outside/QA?", "/outside/QA?/within", "/outside/QA1"] {
+        doc.save(std::slice::from_ref(&part), &[folder_rule(&dir(path), at.clone())]).unwrap();
+    }
+    let expected = vec![dir("/outside/one"), dir("/outside/QA?"), dir("/outside/QA1")];
+    assert_eq!(doc.folders_of(&AccountPartition::Anonymous), expected);
+    assert_eq!(doc.folders_in(std::slice::from_ref(&part)), expected);
+    assert!(doc.remembers(&part, &write_facts(target("/outside/one/within", "/outside/one/within", 1, 9))));
+    assert!(!doc.remembers(&part, &write_facts(target("/outside/one-more", "/outside/one-more", 1, 9))));
+}

@@ -64,6 +64,7 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
+use codepuppy_permissions::directory_fence::{directory_covers, push_uncovered_directory};
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
@@ -1361,14 +1362,14 @@ impl LiveFence {
         if !self.listed().is_some_and(|listed| wanted.iter().all(|directory| is_made(directory, &listed))) {
             return DirectoryOpened::Refused;
         }
-        let mut directories = opened.directories.clone();
+        let mut check = opened.directories.clone();
         for directory in wanted {
-            if !directories.contains(directory) {
-                directories.push(directory.clone());
+            if !check.contains(directory) {
+                check.push(directory.clone());
             }
         }
-        let Some((profile, writes)) = self.inputs.compile(&directories) else { return DirectoryOpened::Refused };
-        if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
+        let Some((_, check_writes)) = self.inputs.compile(&check) else { return DirectoryOpened::Refused };
+        if !wanted.iter().all(|directory| check_writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
         let mut unique = Vec::new();
@@ -1379,21 +1380,50 @@ impl LiveFence {
         }
         if is_open(&unique, in_force) {
             for directory in unique {
-                *opened.counts.entry(directory.clone()).or_insert(0) += 1;
-                if !opened.directories.contains(&directory) {
-                    opened.directories.push(directory);
+                if let Some(count) = opened.counts.get_mut(&directory) {
+                    *count += 1;
                 }
             }
             return DirectoryOpened::Opened;
+        }
+        let mut directories = opened.directories.clone();
+        let mut tracked = Vec::new();
+        for directory in &unique {
+            if is_open(std::slice::from_ref(directory), in_force) {
+                if opened.counts.contains_key(directory) {
+                    tracked.push(directory.clone());
+                }
+                continue;
+            }
+            if directories
+                .iter()
+                .any(|existing| check_writes.writable.contains(existing) && directory_covers(existing, directory))
+            {
+                continue;
+            }
+            directories
+                .retain(|existing| opened.counts.contains_key(existing) || !directory_covers(directory, existing));
+            directories.push(directory.clone());
+            tracked.push(directory.clone());
+        }
+        let mut minimal = Vec::new();
+        for directory in &directories {
+            if check_writes.writable.contains(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        let Some((profile, writes)) = self.inputs.compile(&minimal) else { return DirectoryOpened::Refused };
+        if !wanted.iter().all(|directory| writes.writable.iter().any(|root| directory_covers(root, directory))) {
+            return DirectoryOpened::Refused;
         }
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
         opened.revision = opened.revision.saturating_add(1);
         let revision = opened.revision;
         // One that is not there now is kept, and open again in the next fence that finds it.
-        let granted = directories.iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
+        let granted = minimal.into_iter().filter(|directory| writes.writable.contains(directory)).collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
-                for directory in unique {
+                for directory in tracked {
                     *opened.counts.entry(directory).or_insert(0) += 1;
                 }
                 opened.directories = directories;
@@ -1439,13 +1469,21 @@ impl LiveFence {
         if !changed && !opened.unconfirmed {
             return DirectoryOpened::Opened;
         }
-        let Some((profile, writes)) = self.inputs.compile(&opened.directories) else {
+        let Some((_, check_writes)) = self.inputs.compile(&opened.directories) else {
+            return DirectoryOpened::Refused;
+        };
+        let mut minimal = Vec::new();
+        for directory in &opened.directories {
+            if check_writes.writable.contains(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        let Some((profile, writes)) = self.inputs.compile(&minimal) else {
             return DirectoryOpened::Refused;
         };
         opened.revision = opened.revision.saturating_add(1);
         let revision = opened.revision;
-        let granted =
-            opened.directories.iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
+        let granted = minimal.into_iter().filter(|directory| writes.writable.contains(directory)).collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
                 opened.unconfirmed = false;
@@ -1479,11 +1517,9 @@ impl LiveFence {
 
 /// Whether the fence `in_force` has every one of `wanted` open.
 fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) -> bool {
-    let within = |directory: &CanonicalDirectory, root: &CanonicalDirectory| {
-        Path::new(directory.as_str()).starts_with(root.as_str())
+    let is_open = |fence: &WriteFence| {
+        wanted.iter().all(|directory| fence.writable.iter().any(|root| directory_covers(root, directory)))
     };
-    let is_open =
-        |fence: &WriteFence| wanted.iter().all(|directory| fence.writable.iter().any(|root| within(directory, root)));
     lock(in_force).as_ref().is_some_and(is_open)
 }
 
@@ -2817,9 +2853,20 @@ pub(crate) mod tests {
             vec![two.clone(), four.clone()],
             vec![two.clone(), four.clone(), five.clone()],
             vec![one.clone(), two.clone(), four.clone(), five.clone(), six.clone()],
-            vec![one, two, four, five, six, three],
+            vec![one.clone(), two.clone(), four.clone(), five.clone(), six.clone(), three.clone()],
         ];
         assert_eq!(revisions[3..], [4, 5, 6, 7].into_iter().zip(after).collect::<Vec<_>>());
+
+        // Opening a sub-folder of an already-open folder neither sends a revision nor adds a duplicate grant.
+        let within_two = folder(&root, "work/two/within");
+        let seven = folder(&root, "work/seven");
+        assert_eq!(open(&[&within_two], RevisionDelivery::Refused), DirectoryOpened::Opened);
+        assert_eq!(open(&[&seven], RevisionDelivery::Applied), DirectoryOpened::Opened);
+        assert_eq!(
+            sent_so_far().last().unwrap(),
+            &(8, vec![one, two, four, five, six, three, seven]),
+            "sub-folder of open parent must not add a grant of its own"
+        );
     }
 
     /// A late word of an engine that was let go, or of one that never was, measures nothing.

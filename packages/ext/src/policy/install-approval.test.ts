@@ -172,18 +172,29 @@ test("a compound install saved per command in capability-rules.json is read by l
     settleInstall(savedCall, "failed")
     expect(approvedBefore("ses_supersede", [line[0]!])).toBe(false)
 
-    // Item 3: external_directory_read on a folder containing `?` or `*` in its literal name never covers a sibling.
+    // Item 3: literal folder rules cover the folder and sub-folders below it on whole path components, never siblings.
     writeDoc([
+      { action: "external_directory", resource: "/outside/one/*", effect: "allow", at },
       { action: "external_directory_read", resource: "/outside/QA?", effect: "allow", match: "exact", at },
       { action: "external_directory_read", resource: "/outside/*", effect: "allow", match: "exact", at },
     ])
-    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/QA?/*"])).toBe(true)
-    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/QA?/notes.md"])).toBe(true)
-    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/QA1/*"])).toBe(false)
-    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/QA?/../QA1/*"])).toBe(false)
-    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/*/*"])).toBe(true)
-    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/*/sub/*"])).toBe(true)
-    expect(capabilityRulesAllow(readSaved(), "external_directory_read", ["/outside/other/*"])).toBe(false)
+    for (const [action, probe, expected] of [
+      ["external_directory", "/outside/one/*", true],
+      ["external_directory", "/outside/one/within/*", true],
+      ["external_directory", "/outside/one/within/notes.md", true],
+      ["external_directory", "/outside/one-more/*", false],
+      ["external_directory_read", "/outside/QA?/*", true],
+      ["external_directory_read", "/outside/QA?/within/*", true],
+      ["external_directory_read", "/outside/QA?/notes.md", true],
+      ["external_directory_read", "/outside/QA1/*", false],
+      ["external_directory_read", "/outside/QA1/within/*", false],
+      ["external_directory_read", "/outside/QA?/../QA1/*", false],
+      ["external_directory_read", "/outside/*/*", true],
+      ["external_directory_read", "/outside/*/within/*", true],
+      ["external_directory_read", "/outside/other/*", false],
+    ] as const) {
+      expect(capabilityRulesAllow(readSaved(), action, [probe])).toBe(expected)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

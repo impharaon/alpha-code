@@ -386,22 +386,54 @@ mod tests {
             "write after read-always must still ask"
         );
 
-        // Item 3: a folder literally named `QA?` (or `*`) opens itself and what is below it, never sibling `QA1`.
-        let qa_facts = facts(ApprovalAction::Read, &["/outside/QA?/*"]);
-        let Some(RememberPlan::CapabilityRules(qa_rules)) = remember_plan(&qa_facts, Some(&basis), saved()) else {
-            panic!("QA? folder read must be rememberable");
-        };
-        let mut qa_doc = CapabilityRulesDocument::default();
-        qa_doc.save(std::slice::from_ref(&project_a), &qa_rules).unwrap();
-        assert!(qa_doc.remembers_action_in(
-            std::slice::from_ref(&project_a),
-            EXTERNAL_DIRECTORY_READ_ACTION,
-            &[String::from("/outside/QA?/*")],
-        ));
-        assert!(!qa_doc.remembers_action_in(
-            std::slice::from_ref(&project_a),
-            EXTERNAL_DIRECTORY_READ_ACTION,
-            &[String::from("/outside/QA1/*")],
-        ));
+        // Item 3: a folder literally named `QA?` (or `*` or `one`) opens itself and sub-folders below it, never sibling `QA1` / `one-more`.
+        for (saved_card, checks) in [
+            (
+                "/outside/one/*",
+                [
+                    ("/outside/one/*", true),
+                    ("/outside/one/within/*", true),
+                    ("/outside/one/within/notes.md", true),
+                    ("/outside/one-more/*", false),
+                ],
+            ),
+            (
+                "/outside/QA?/*",
+                [
+                    ("/outside/QA?/*", true),
+                    ("/outside/QA?/within/*", true),
+                    ("/outside/QA1/*", false),
+                    ("/outside/QA1/within/*", false),
+                ],
+            ),
+            (
+                "/outside/*/*",
+                [
+                    ("/outside/*/*", true),
+                    ("/outside/*/within/*", true),
+                    ("/outside/other/*", false),
+                    ("/outside/*/../other/*", false),
+                ],
+            ),
+        ] {
+            let card_facts = facts(ApprovalAction::Read, &[saved_card]);
+            let Some(RememberPlan::CapabilityRules(card_rules)) = remember_plan(&card_facts, Some(&basis), saved())
+            else {
+                panic!("{saved_card} folder read must be rememberable");
+            };
+            let mut literal_doc = CapabilityRulesDocument::default();
+            literal_doc.save(std::slice::from_ref(&project_a), &card_rules).unwrap();
+            for (probe, expected) in checks {
+                assert_eq!(
+                    literal_doc.remembers_action_in(
+                        std::slice::from_ref(&project_a),
+                        EXTERNAL_DIRECTORY_READ_ACTION,
+                        &[probe.to_owned()],
+                    ),
+                    expected,
+                    "saved={saved_card} probe={probe}"
+                );
+            }
+        }
     }
 }

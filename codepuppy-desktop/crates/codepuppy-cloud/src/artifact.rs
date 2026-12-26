@@ -75,6 +75,14 @@ impl ArtifactRef {
         &self.id
     }
 
+    pub const fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    pub const fn sha256(&self) -> Option<Sha256Digest> {
+        self.sha256
+    }
+
     /// Where its bytes are read, below the cloud endpoint.
     pub fn content_path(&self) -> String {
         format!("/v1/cloud/artifacts/{}/content", self.id)

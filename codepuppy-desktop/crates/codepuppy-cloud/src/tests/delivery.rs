@@ -3,14 +3,18 @@
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest};
+use codepuppy_contracts::storage::StorageFailure;
 use serde_json::{Value, json};
 
-use super::{Harness, account, job};
+use super::{Harness, account, epoch, job};
 use crate::DomainError;
 use crate::activity::{JobPhase, RunPhase};
-use crate::delivery::{Attempt, Delivery};
-use crate::jobs::{CloudAnswer, CloudJobService, DispatchOutcome};
+use crate::delivery::{
+    Attempt, Delivery, DeliveryOrder, FileBytes, FileDeliveryAction, FileDeliveryState, FileSpec, FileStep, MarkResult,
+    ObservedFile, PlaceResult, RunFolderPort, TrackedFile, decide_file_delivery, deliver_file,
+};
+use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, UploadConsentLedger};
@@ -60,7 +64,9 @@ fn a_task_that_ended_is_due_until_its_files_are_saved_also_over_a_restart() {
     assert_eq!((shown.phase, shown.delivery), (RunPhase::Job(JobPhase::Completed), Some(Delivery::Fetching)));
     assert_eq!(shown.kind.as_deref(), Some("research"), "what it is called is known without the cloud");
 
-    service.attempted(&job("job_1"), Attempt::Saved, h.clock.monotonic(), h.storage.as_ref());
+    service
+        .attempted(&job("job_1"), epoch(1), Attempt::Saved, h.clock.monotonic(), h.account.as_ref(), h.storage.as_ref())
+        .unwrap();
     assert!(service.due(&account(1), h.clock.monotonic()).is_empty());
     assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::Saved));
     assert!(!h.storage.text(CloudStateFile::PendingRuns).contains("job_1"));
@@ -72,7 +78,16 @@ fn files_nobody_answered_for_are_asked_for_soon_then_seldom_and_at_once_when_the
     let service = ended(&h, "completed", &Value::Null);
     let mut waited = Vec::new();
     for _ in 0..6 {
-        service.attempted(&job("job_1"), Attempt::Unanswered, h.clock.monotonic(), h.storage.as_ref());
+        service
+            .attempted(
+                &job("job_1"),
+                epoch(1),
+                Attempt::Unanswered,
+                h.clock.monotonic(),
+                h.account.as_ref(),
+                h.storage.as_ref(),
+            )
+            .unwrap();
         let mut seconds = 0;
         while service.due(&account(1), h.clock.monotonic()).is_empty() {
             h.clock.advance_millis(1_000);
@@ -82,7 +97,16 @@ fn files_nobody_answered_for_are_asked_for_soon_then_seldom_and_at_once_when_the
     }
     assert_eq!(waited, [1, 2, 4, 8, 120, 120]);
     assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::Retrying));
-    service.attempted(&job("job_1"), Attempt::Unanswered, h.clock.monotonic(), h.storage.as_ref());
+    service
+        .attempted(
+            &job("job_1"),
+            epoch(1),
+            Attempt::Unanswered,
+            h.clock.monotonic(),
+            h.account.as_ref(),
+            h.storage.as_ref(),
+        )
+        .unwrap();
     assert!(service.due(&account(1), h.clock.monotonic()).is_empty());
     assert!(service.hurry(&job("job_1")));
     assert_eq!(service.due(&account(1), h.clock.monotonic()).len(), 1);
@@ -93,7 +117,16 @@ fn files_nobody_answered_for_are_asked_for_soon_then_seldom_and_at_once_when_the
 fn files_that_were_not_to_be_had_are_fetched_again_when_the_user_says_so() {
     let h = Harness::new(1);
     let service = ended(&h, "completed", &Value::Null);
-    service.attempted(&job("job_1"), Attempt::Failed, h.clock.monotonic(), h.storage.as_ref());
+    service
+        .attempted(
+            &job("job_1"),
+            epoch(1),
+            Attempt::Failed,
+            h.clock.monotonic(),
+            h.account.as_ref(),
+            h.storage.as_ref(),
+        )
+        .unwrap();
     assert_eq!(service.activity(&account(1))[0].delivery, Some(Delivery::Failed));
     assert!(service.due(&account(1), h.clock.monotonic()).is_empty());
     assert!(service.hurry(&job("job_1")));
@@ -155,4 +188,481 @@ fn what_a_job_made_is_listed_with_its_descriptions() {
         .answer(Err(MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Timeout }));
     let lost = asks(|planner| service.made(&job("job_1"), planner, &h.ctx()));
     assert_eq!(lost, Err(DomainError::Unreachable));
+}
+
+#[test]
+fn file_delivery_decisions_protect_user_edits_adopt_killed_writes_and_refuse_conflicts() {
+    let h1 = Sha256Digest::hash_bytes(b"first");
+    let h2 = Sha256Digest::hash_bytes(b"different");
+    let planned = TrackedFile {
+        id: String::from("art_1"),
+        saved_path: String::from("artifacts/report.md"),
+        sha256: Some(h1),
+        size: Some(5),
+        state: FileDeliveryState::Planned,
+    };
+    let delivered = TrackedFile { state: FileDeliveryState::Delivered, ..planned.clone() };
+
+    assert_eq!(
+        decide_file_delivery(
+            Some(&delivered),
+            Some(h1),
+            &ObservedFile::RecordedIntact { saved_path: String::from("artifacts/report.md"), sha256: h1, bytes: 5 }
+        ),
+        FileDeliveryAction::AlreadyDelivered {
+            saved_path: String::from("artifacts/report.md"),
+            sha256: Some(h1),
+            bytes: Some(5),
+        }
+    );
+    assert_eq!(
+        decide_file_delivery(
+            Some(&delivered),
+            Some(h1),
+            &ObservedFile::RecordedModified { saved_path: String::from("artifacts/report.md") }
+        ),
+        FileDeliveryAction::KeepModified { saved_path: String::from("artifacts/report.md") }
+    );
+    // Kill after write, before artifacts.json commit: disk matches planned digest -> adopt without duplicating.
+    assert_eq!(
+        decide_file_delivery(
+            Some(&planned),
+            None,
+            &ObservedFile::PlannedPresent {
+                saved_path: String::from("artifacts/report.md"),
+                actual_sha256: h1,
+                bytes: 5,
+            }
+        ),
+        FileDeliveryAction::AdoptLanded { saved_path: String::from("artifacts/report.md"), sha256: h1, bytes: 5 }
+    );
+    // Planned path occupied by different content -> refuse conflict, never overwrite.
+    assert_eq!(
+        decide_file_delivery(
+            Some(&planned),
+            Some(h1),
+            &ObservedFile::PlannedPresent {
+                saved_path: String::from("artifacts/report.md"),
+                actual_sha256: h2,
+                bytes: 9,
+            }
+        ),
+        FileDeliveryAction::Conflict { saved_path: String::from("artifacts/report.md") }
+    );
+    // Kill before file landed -> keep planned path and place once.
+    assert_eq!(
+        decide_file_delivery(
+            Some(&planned),
+            Some(h1),
+            &ObservedFile::PlannedAbsent { saved_path: String::from("artifacts/report.md") }
+        ),
+        FileDeliveryAction::FetchAndPlace { planned_path: Some(String::from("artifacts/report.md")) }
+    );
+    // Already delivered and later deleted while retrying a sibling -> do not silently resurrect.
+    assert_eq!(
+        decide_file_delivery(
+            Some(&delivered),
+            Some(h1),
+            &ObservedFile::RecordedMissing { saved_path: String::from("artifacts/report.md") }
+        ),
+        FileDeliveryAction::AlreadyDelivered {
+            saved_path: String::from("artifacts/report.md"),
+            sha256: Some(h1),
+            bytes: Some(5),
+        }
+    );
+    // Fresh retry (hurry) with missing disk file -> place back at recorded path via put_where_free.
+    assert_eq!(
+        decide_file_delivery(
+            None,
+            Some(h1),
+            &ObservedFile::RecordedMissing { saved_path: String::from("artifacts/report.md") }
+        ),
+        FileDeliveryAction::FetchAndPlace { planned_path: Some(String::from("artifacts/report.md")) }
+    );
+    assert_eq!(
+        decide_file_delivery(None, Some(h1), &ObservedFile::Absent),
+        FileDeliveryAction::FetchAndPlace { planned_path: None }
+    );
+    assert_eq!(
+        decide_file_delivery(None, Some(h1), &ObservedFile::Unusable { saved_path: String::from("artifacts/x") }),
+        FileDeliveryAction::Conflict { saved_path: String::from("artifacts/x") }
+    );
+}
+
+#[test]
+fn planned_file_delivery_survives_restart_rolls_back_on_storage_failure_and_freezes_on_account_change() {
+    let h = Harness::new(1);
+    let service = ended(&h, "completed", &Value::Null);
+    let digest = Sha256Digest::hash_bytes(b"report");
+    let plan = TrackedFile {
+        id: String::from("art_1"),
+        saved_path: String::from("artifacts/report.md"),
+        sha256: Some(digest),
+        size: Some(6),
+        state: FileDeliveryState::Planned,
+    };
+
+    // Storage failure before disk write rolls back the in-memory plan.
+    h.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+    assert_eq!(
+        service.plan_file_delivery(&job("job_1"), epoch(1), plan.clone(), h.account.as_ref(), h.storage.as_ref()),
+        Err(DomainError::Storage(StorageFailure::StorageFull))
+    );
+    assert_eq!(
+        service.delivery_plan(&job("job_1"), epoch(1), "art_1", h.account.as_ref()).unwrap(),
+        (None, Vec::new())
+    );
+
+    // Durable plan survives process kill + reload.
+    let saved_plan = service
+        .plan_file_delivery(&job("job_1"), epoch(1), plan.clone(), h.account.as_ref(), h.storage.as_ref())
+        .unwrap();
+    assert_eq!(saved_plan, plan);
+    let reloaded = CloudJobService::load(h.storage.as_ref()).unwrap();
+    assert_eq!(
+        reloaded.delivery_plan(&job("job_1"), epoch(1), "art_1", h.account.as_ref()).unwrap(),
+        (Some(plan.clone()), Vec::new())
+    );
+
+    // Account switches to acct_2: planning, marking delivered, and settling are all frozen with StaleEpoch.
+    h.account.switch_to(2);
+    assert_eq!(reloaded.authorize_delivery(&job("job_1"), epoch(1), h.account.as_ref()), Err(DomainError::StaleEpoch));
+    assert_eq!(
+        reloaded.plan_file_delivery(&job("job_1"), epoch(1), plan.clone(), h.account.as_ref(), h.storage.as_ref()),
+        Err(DomainError::StaleEpoch)
+    );
+    assert_eq!(
+        reloaded.mark_file_delivered(&job("job_1"), epoch(1), plan.clone(), h.account.as_ref(), h.storage.as_ref()),
+        Err(DomainError::StaleEpoch)
+    );
+    assert_eq!(
+        reloaded.attempted(
+            &job("job_1"),
+            epoch(1),
+            Attempt::Saved,
+            h.clock.monotonic(),
+            h.account.as_ref(),
+            h.storage.as_ref(),
+        ),
+        Err(DomainError::StaleEpoch)
+    );
+
+    // Even when acct_1 signs back in under a newer epoch (3), epoch 1's in-flight attempt is still frozen
+    // and job_1 remains immediately due with zero backoff penalty for epoch 3.
+    h.account.becomes(3, Some(account(1)));
+    assert_eq!(
+        reloaded.attempted(
+            &job("job_1"),
+            epoch(1),
+            Attempt::Saved,
+            h.clock.monotonic(),
+            h.account.as_ref(),
+            h.storage.as_ref(),
+        ),
+        Err(DomainError::StaleEpoch)
+    );
+    assert_eq!(reloaded.due(&account(1), h.clock.monotonic()).len(), 1);
+    reloaded.mark_file_delivered(&job("job_1"), epoch(3), plan, h.account.as_ref(), h.storage.as_ref()).unwrap();
+    reloaded
+        .attempted(&job("job_1"), epoch(3), Attempt::Saved, h.clock.monotonic(), h.account.as_ref(), h.storage.as_ref())
+        .unwrap();
+    assert!(reloaded.due(&account(1), h.clock.monotonic()).is_empty());
+
+    assert_eq!(Attempt::of_error(&DomainError::StaleEpoch), Attempt::Frozen);
+    assert_eq!(Attempt::of_error(&DomainError::Refused(CloudFailure::NotFound)), Attempt::Failed);
+    assert_eq!(Attempt::of_error(&DomainError::ContractIncompatible), Attempt::Failed);
+    assert_eq!(Attempt::of_error(&DomainError::Unreachable), Attempt::Unanswered);
+    assert_eq!(Attempt::of_refusal(&CloudFailure::RateLimited), Attempt::Unanswered);
+}
+
+type BeforePlace = Box<dyn FnMut(&str)>;
+
+/// In-memory `RunFolderPort` that verifies step ordering (plan persisted BEFORE disk write,
+/// account switches mid-fetch/pre-write, kill adoption, user edit preservation, and conflicts).
+#[derive(Default)]
+struct FakeFolder {
+    disk: std::collections::BTreeMap<String, Vec<u8>>,
+    manifest: std::collections::BTreeMap<String, (String, Sha256Digest, u64)>,
+    marked_modified: Vec<String>,
+    events: Vec<String>,
+    fail_conflict_on_place: bool,
+    on_before_place: Option<BeforePlace>,
+}
+
+impl FakeFolder {
+    fn full(saved_path: &str) -> String {
+        format!(".codepuppy/runs/job_1/{saved_path}")
+    }
+}
+
+impl RunFolderPort for FakeFolder {
+    fn full_path(&self, saved_path: &str) -> String {
+        Self::full(saved_path)
+    }
+
+    fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile {
+        if let Some((saved_path, recorded_sha, recorded_len)) = self.manifest.get(id) {
+            return match self.disk.get(saved_path) {
+                None => ObservedFile::RecordedMissing { saved_path: saved_path.clone() },
+                Some(bytes) => {
+                    let sha = Sha256Digest::hash_bytes(bytes);
+                    if sha == *recorded_sha && bytes.len() as u64 == *recorded_len {
+                        ObservedFile::RecordedIntact {
+                            saved_path: saved_path.clone(),
+                            sha256: sha,
+                            bytes: *recorded_len,
+                        }
+                    } else {
+                        ObservedFile::RecordedModified { saved_path: saved_path.clone() }
+                    }
+                }
+            };
+        }
+        if let Some(saved_path) = planned_path {
+            return match self.disk.get(saved_path) {
+                None => ObservedFile::PlannedAbsent { saved_path: saved_path.to_owned() },
+                Some(bytes) => ObservedFile::PlannedPresent {
+                    saved_path: saved_path.to_owned(),
+                    actual_sha256: Sha256Digest::hash_bytes(bytes),
+                    bytes: bytes.len() as u64,
+                },
+            };
+        }
+        ObservedFile::Absent
+    }
+
+    fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Option<String> {
+        let candidate = format!("artifacts/{name}");
+        if !self.disk.contains_key(&candidate) && !reserved.contains(&candidate) {
+            Some(candidate)
+        } else {
+            Some(format!("artifacts/{id}-{name}"))
+        }
+    }
+
+    fn place_new(&mut self, saved_path: &str, spec: FileSpec<'_>, bytes: &[u8]) -> PlaceResult {
+        if let Some(hook) = self.on_before_place.as_mut() {
+            hook(saved_path);
+        }
+        self.events.push(format!("place:{saved_path}"));
+        if self.fail_conflict_on_place || self.disk.contains_key(saved_path) {
+            return PlaceResult::Conflict;
+        }
+        let sha = Sha256Digest::hash_bytes(bytes);
+        self.disk.insert(saved_path.to_owned(), bytes.to_vec());
+        self.manifest.insert(spec.id.to_owned(), (saved_path.to_owned(), sha, bytes.len() as u64));
+        PlaceResult::Saved(Self::full(saved_path))
+    }
+
+    fn adopt_existing(
+        &mut self,
+        saved_path: &str,
+        spec: FileSpec<'_>,
+        expected_sha256: Sha256Digest,
+        expected_bytes: u64,
+    ) -> Option<String> {
+        self.events.push(format!("adopt:{saved_path}"));
+        let bytes = self.disk.get(saved_path)?;
+        if bytes.len() as u64 != expected_bytes || Sha256Digest::hash_bytes(bytes) != expected_sha256 {
+            return None;
+        }
+        self.manifest.insert(spec.id.to_owned(), (saved_path.to_owned(), expected_sha256, expected_bytes));
+        Some(Self::full(saved_path))
+    }
+
+    fn mark_modified(&mut self, id: &str) -> MarkResult {
+        self.events.push(format!("modified:{id}"));
+        self.marked_modified.push(id.to_owned());
+        MarkResult::Marked(self.manifest.get(id).map(|(path, _, _)| Self::full(path)))
+    }
+
+    fn close(&mut self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_on_switch_and_surfaces_conflict() {
+    let h = Harness::new(1);
+    let service = ended(&h, "completed", &Value::Null);
+    let job_id = job("job_1");
+    let desc = json!({ "id": "art_1", "name": "report.md" });
+    let spec = FileSpec { id: "art_1", name: "report.md", descriptor: &desc };
+    let order = DeliveryOrder::Tracked {
+        jobs: &service,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h.account.as_ref(),
+        storage: h.storage.as_ref(),
+    };
+
+    // 1. Plan is persisted in storage BEFORE place_new executes.
+    let storage_seen_at_place = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let storage_c = std::sync::Arc::clone(&h.storage);
+    let seen_c = std::sync::Arc::clone(&storage_seen_at_place);
+    let mut folder = FakeFolder {
+        on_before_place: Some(Box::new(move |_| {
+            *seen_c.lock().unwrap() = storage_c.text(CloudStateFile::PendingRuns);
+        })),
+        ..FakeFolder::default()
+    };
+    let fetches = std::cell::Cell::new(0usize);
+    let read = || {
+        fetches.set(fetches.get() + 1);
+        Ok(b"hello".to_vec())
+    };
+    let step = deliver_file(
+        &order,
+        &mut folder,
+        spec,
+        FileBytes::Fetch { announced_sha256: Some(Sha256Digest::hash_bytes(b"hello")), read: &read },
+    );
+    assert_eq!(step, FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/report.md")));
+    assert_eq!(fetches.get(), 1);
+    assert!(
+        storage_seen_at_place.lock().unwrap().contains("\"state\": \"planned\""),
+        "plan must be durably persisted in PendingRuns BEFORE writing the artifact file"
+    );
+    assert!(h.storage.text(CloudStateFile::PendingRuns).contains("\"state\": \"delivered\""));
+
+    // 2. User edits report.md -> retry keeps user edits, marks modified, 0 extra fetches, 0 overwrites.
+    folder.disk.insert(String::from("artifacts/report.md"), b"user edited".to_vec());
+    folder.events.clear();
+    let step = deliver_file(
+        &order,
+        &mut folder,
+        spec,
+        FileBytes::Fetch { announced_sha256: Some(Sha256Digest::hash_bytes(b"hello")), read: &read },
+    );
+    assert_eq!(step, FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/report.md")));
+    assert_eq!(fetches.get(), 1, "already-delivered modified file must not be re-fetched");
+    assert_eq!(folder.disk["artifacts/report.md"], b"user edited");
+    assert_eq!(folder.events, ["modified:art_1"]);
+
+    // 3. Kill after write before manifest commit -> restart adopts landed file without writing or fetching.
+    let h_kill = Harness::new(1);
+    let svc_kill = ended(&h_kill, "completed", &Value::Null);
+    let bytes = b"landed";
+    let sha = Sha256Digest::hash_bytes(bytes);
+    svc_kill
+        .plan_file_delivery(
+            &job_id,
+            epoch(1),
+            TrackedFile {
+                id: String::from("art_1"),
+                saved_path: String::from("artifacts/report.md"),
+                sha256: Some(sha),
+                size: Some(bytes.len() as u64),
+                state: FileDeliveryState::Planned,
+            },
+            h_kill.account.as_ref(),
+            h_kill.storage.as_ref(),
+        )
+        .unwrap();
+    let reloaded = CloudJobService::load(h_kill.storage.as_ref()).unwrap();
+    let mut kill_folder = FakeFolder::default();
+    kill_folder.disk.insert(String::from("artifacts/report.md"), bytes.to_vec());
+    let kill_order = DeliveryOrder::Tracked {
+        jobs: &reloaded,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h_kill.account.as_ref(),
+        storage: h_kill.storage.as_ref(),
+    };
+    let kill_fetches = std::cell::Cell::new(0usize);
+    let read_kill = || {
+        kill_fetches.set(kill_fetches.get() + 1);
+        Ok(bytes.to_vec())
+    };
+    let adopted = deliver_file(
+        &kill_order,
+        &mut kill_folder,
+        spec,
+        FileBytes::Fetch { announced_sha256: Some(sha), read: &read_kill },
+    );
+    assert_eq!(adopted, FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/report.md")));
+    assert_eq!(
+        (kill_fetches.get(), kill_folder.disk.len(), kill_folder.events.as_slice()),
+        (0, 1, &["adopt:artifacts/report.md".to_owned()][..])
+    );
+
+    // 4. Conflicting file at planned path -> returns FileStep::Conflict (not Missing), never overwrites,
+    // and settling Attempt::Conflict records Delivery::Conflict (retryable via hurry).
+    let mut conflict_folder = FakeFolder::default();
+    conflict_folder.disk.insert(String::from("artifacts/report.md"), b"someone else".to_vec());
+    let h_conf = Harness::new(1);
+    let svc_conf = ended(&h_conf, "completed", &Value::Null);
+    svc_conf
+        .plan_file_delivery(
+            &job_id,
+            epoch(1),
+            TrackedFile {
+                id: String::from("art_1"),
+                saved_path: String::from("artifacts/report.md"),
+                sha256: Some(sha),
+                size: Some(bytes.len() as u64),
+                state: FileDeliveryState::Planned,
+            },
+            h_conf.account.as_ref(),
+            h_conf.storage.as_ref(),
+        )
+        .unwrap();
+    let conf_order = DeliveryOrder::Tracked {
+        jobs: &svc_conf,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h_conf.account.as_ref(),
+        storage: h_conf.storage.as_ref(),
+    };
+    let step = deliver_file(&conf_order, &mut conflict_folder, spec, FileBytes::Inline(bytes));
+    assert_eq!(step, FileStep::Conflict(String::from("artifacts/report.md")));
+    assert_eq!(conflict_folder.disk["artifacts/report.md"], b"someone else");
+    svc_conf
+        .attempted(
+            &job_id,
+            epoch(1),
+            Attempt::Conflict,
+            h_conf.clock.monotonic(),
+            h_conf.account.as_ref(),
+            h_conf.storage.as_ref(),
+        )
+        .unwrap();
+    assert_eq!(svc_conf.activity(&account(1))[0].delivery, Some(Delivery::Conflict));
+    assert!(svc_conf.hurry(&job_id), "conflict delivery stays retryable via hurry");
+
+    // 5. Account switches mid-fetch even when read returns Ok(bytes) -> freezes BEFORE place_new!
+    let h_sw = Harness::new(1);
+    let svc_sw = ended(&h_sw, "completed", &Value::Null);
+    let sw_order = DeliveryOrder::Tracked {
+        jobs: &svc_sw,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h_sw.account.as_ref(),
+        storage: h_sw.storage.as_ref(),
+    };
+    let mut sw_folder = FakeFolder::default();
+    let acct_sw = std::sync::Arc::clone(&h_sw.account);
+    let read_switch = || {
+        acct_sw.switch_to(2);
+        Ok(b"old account bytes".to_vec())
+    };
+    let step =
+        deliver_file(&sw_order, &mut sw_folder, spec, FileBytes::Fetch { announced_sha256: None, read: &read_switch });
+    assert_eq!(step, FileStep::Frozen);
+    assert!(sw_folder.disk.is_empty() && sw_folder.events.is_empty(), "must never write after account switch");
+
+    // 6. Concurrent creator takes target path right before put_where_free -> FileStep::Conflict.
+    let h_race = Harness::new(1);
+    let svc_race = ended(&h_race, "completed", &Value::Null);
+    let race_order = DeliveryOrder::Tracked {
+        jobs: &svc_race,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h_race.account.as_ref(),
+        storage: h_race.storage.as_ref(),
+    };
+    let mut race_folder = FakeFolder { fail_conflict_on_place: true, ..FakeFolder::default() };
+    let step = deliver_file(&race_order, &mut race_folder, spec, FileBytes::Inline(b"cloud"));
+    assert_eq!(step, FileStep::Conflict(String::from("artifacts/report.md")));
 }

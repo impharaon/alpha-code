@@ -4,24 +4,518 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{AccountId, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::ports::MonotonicInstant;
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
 use crate::artifact::ArtifactRef;
-use crate::jobs::{CloudContext, CloudJobService, PendingRun};
+use crate::jobs::{CloudContext, CloudFailure, CloudJobService, PendingRun};
 use crate::schedules::{About, read};
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudRoute, FirstPartyCloudTool};
-use crate::{CloudStoragePorts, DomainError};
+use crate::{AccountEpochPort, CloudStoragePorts, DomainError};
 
 /// The pauses after the first attempts that got no answer, and the pause after any later one.
 const SOON: [u64; 4] = [1, 2, 4, 8];
 const SELDOM: u64 = 120;
 const SECOND: u64 = 1_000_000_000;
+
+/// How far one file of a due run is on its way to disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileDeliveryState {
+    /// Target path chosen and persisted before writing bytes to disk (I-45/I-46).
+    /// After a kill before manifest commit, disk content at `saved_path` is checked against
+    /// `sha256` before deciding whether the file already landed.
+    Planned,
+    /// Delivered to disk and recorded in the run manifest (or kept intact after user edits).
+    /// Retrying missing sibling files must not re-download or overwrite it.
+    Delivered,
+}
+
+/// Persisted delivery plan and settled path of one file of a due run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrackedFile {
+    pub id: String,
+    pub saved_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<Sha256Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub state: FileDeliveryState,
+}
+
+/// What the platform observed in the run manifest (`artifacts.json`) and on disk for one file id.
+/// Pure facts reported by the adapter; `codepuppy-cloud` decides what follows (I-45/I-46).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObservedFile {
+    /// Recorded in `artifacts.json` at `saved_path`, and disk content still matches its recorded digest.
+    RecordedIntact { saved_path: String, sha256: Sha256Digest, bytes: u64 },
+    /// Recorded in `artifacts.json` at `saved_path`, and disk content exists with different bytes
+    /// (modified by the user after delivery).
+    RecordedModified { saved_path: String },
+    /// Recorded in `artifacts.json` at `saved_path`, and the file is absent from disk.
+    RecordedMissing { saved_path: String },
+    /// Absent from `artifacts.json`, and a file exists at our planned `saved_path` with these content facts.
+    PlannedPresent { saved_path: String, actual_sha256: Sha256Digest, bytes: u64 },
+    /// Absent from `artifacts.json`, and our planned `saved_path` does not exist on disk.
+    PlannedAbsent { saved_path: String },
+    /// Absent from `artifacts.json` and no planned path exists yet.
+    Absent,
+    /// The recorded or planned path cannot be used (symlink, outside project, non-file, or owned by another id).
+    Unusable { saved_path: String },
+}
+
+/// Single domain decision for delivering one file of a cloud run (I-45/I-46).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileDeliveryAction {
+    /// Already delivered intact; do not download or write.
+    AlreadyDelivered { saved_path: String, sha256: Option<Sha256Digest>, bytes: Option<u64> },
+    /// Already delivered earlier and later edited by the user; preserve the user's file, downgrade
+    /// manifest state to `Mismatch`, and do not re-download, overwrite or duplicate.
+    KeepModified { saved_path: String },
+    /// A planned write landed before a kill prior to manifest commit; adopt it into `artifacts.json`
+    /// without writing a second copy.
+    AdoptLanded { saved_path: String, sha256: Sha256Digest, bytes: u64 },
+    /// Download (if remote) and place via `put_where_free` at `planned_path` (or a fresh free path).
+    FetchAndPlace { planned_path: Option<String> },
+    /// The planned or recorded target is occupied by conflicting content or unusable; refuse without
+    /// overwriting.
+    Conflict { saved_path: String },
+}
+
+/// Decides how to handle one file of a run from what `codepuppy-cloud` noted (`tracked`), what the
+/// cloud announced (`announced_sha256`), and what the platform observed (`observed`).
+pub fn decide_file_delivery(
+    tracked: Option<&TrackedFile>,
+    announced_sha256: Option<Sha256Digest>,
+    observed: &ObservedFile,
+) -> FileDeliveryAction {
+    match observed {
+        ObservedFile::RecordedIntact { saved_path, sha256, bytes } => FileDeliveryAction::AlreadyDelivered {
+            saved_path: saved_path.clone(),
+            sha256: Some(*sha256),
+            bytes: Some(*bytes),
+        },
+        ObservedFile::RecordedModified { saved_path } => {
+            FileDeliveryAction::KeepModified { saved_path: saved_path.clone() }
+        }
+        ObservedFile::RecordedMissing { saved_path } => {
+            if tracked.is_some_and(|file| file.state == FileDeliveryState::Delivered) {
+                FileDeliveryAction::AlreadyDelivered {
+                    saved_path: saved_path.clone(),
+                    sha256: tracked.and_then(|file| file.sha256),
+                    bytes: tracked.and_then(|file| file.size),
+                }
+            } else {
+                FileDeliveryAction::FetchAndPlace { planned_path: Some(saved_path.clone()) }
+            }
+        }
+        ObservedFile::PlannedPresent { saved_path, actual_sha256, bytes } => {
+            let tracked_sha = tracked.and_then(|file| file.sha256);
+            let matches_tracked = tracked_sha.is_some_and(|expected| expected == *actual_sha256);
+            let matches_announced = announced_sha256.is_none_or(|expected| expected == *actual_sha256);
+            let matches_size = tracked.and_then(|file| file.size).is_none_or(|expected| expected == *bytes);
+            let verified_landed = (matches_tracked || (tracked_sha.is_none() && announced_sha256.is_some()))
+                && matches_announced
+                && matches_size;
+            if verified_landed {
+                FileDeliveryAction::AdoptLanded {
+                    saved_path: saved_path.clone(),
+                    sha256: *actual_sha256,
+                    bytes: *bytes,
+                }
+            } else if tracked.is_some_and(|file| file.state == FileDeliveryState::Delivered) {
+                FileDeliveryAction::KeepModified { saved_path: saved_path.clone() }
+            } else {
+                FileDeliveryAction::Conflict { saved_path: saved_path.clone() }
+            }
+        }
+        ObservedFile::PlannedAbsent { saved_path } => {
+            if tracked.is_some_and(|file| file.state == FileDeliveryState::Delivered) {
+                FileDeliveryAction::AlreadyDelivered {
+                    saved_path: saved_path.clone(),
+                    sha256: tracked.and_then(|file| file.sha256),
+                    bytes: tracked.and_then(|file| file.size),
+                }
+            } else {
+                FileDeliveryAction::FetchAndPlace { planned_path: Some(saved_path.clone()) }
+            }
+        }
+        ObservedFile::Absent => FileDeliveryAction::FetchAndPlace { planned_path: None },
+        ObservedFile::Unusable { saved_path } => FileDeliveryAction::Conflict { saved_path: saved_path.clone() },
+    }
+}
+
+/// Outcome of placing a new file at a free path without overwriting existing files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaceResult {
+    Saved(String),
+    Conflict,
+    Failed,
+}
+
+/// Outcome of marking an already-recorded modified file as `Mismatch` in `artifacts.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkResult {
+    Marked(Option<String>),
+    Failed,
+}
+
+/// Platform port for inspecting and placing files in one run folder (`.codepuppy/runs/<job>`).
+/// The adapter reports disk/manifest facts and places via `put_where_free`; `codepuppy-cloud` owns
+/// the delivery order and every decision (I-45/I-46).
+pub trait RunFolderPort {
+    fn full_path(&self, saved_path: &str) -> String;
+    fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile;
+    fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Option<String>;
+    fn place_new(&mut self, saved_path: &str, spec: FileSpec<'_>, bytes: &[u8]) -> PlaceResult;
+    fn adopt_existing(
+        &mut self,
+        saved_path: &str,
+        spec: FileSpec<'_>,
+        expected_sha256: Sha256Digest,
+        expected_bytes: u64,
+    ) -> Option<String>;
+    fn mark_modified(&mut self, id: &str) -> MarkResult;
+    fn close(&mut self) -> bool;
+}
+
+/// Where the bytes for one file of a run come from: inline (`answer.md`) or fetched on demand.
+pub enum FileBytes<'a> {
+    Inline(&'a [u8]),
+    Fetch { announced_sha256: Option<Sha256Digest>, read: &'a dyn Fn() -> Result<Vec<u8>, DomainError> },
+}
+
+impl FileBytes<'_> {
+    fn announced_sha256(&self) -> Option<Sha256Digest> {
+        match self {
+            Self::Inline(bytes) => Some(Sha256Digest::hash_bytes(bytes)),
+            Self::Fetch { announced_sha256, .. } => *announced_sha256,
+        }
+    }
+}
+
+/// Metadata identifying one file to deliver into a run folder.
+#[derive(Clone, Copy)]
+pub struct FileSpec<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub descriptor: &'a Value,
+}
+
+/// Outcome of delivering one file of a run through [`deliver_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileStep {
+    Done(String),
+    /// A file with different content already occupies the target path and was left untouched.
+    Conflict(String),
+    Missing,
+    Unanswered,
+    Frozen,
+}
+
+impl FileStep {
+    pub fn of_error(error: &DomainError) -> Self {
+        match Attempt::of_error(error) {
+            Attempt::Frozen => Self::Frozen,
+            Attempt::Failed => Self::Missing,
+            Attempt::Conflict | Attempt::Unanswered | Attempt::Saved => Self::Unanswered,
+        }
+    }
+}
+
+/// Who authorizes and tracks a file delivery.
+pub enum DeliveryOrder<'a> {
+    /// A due run in [`CloudJobService`]: persists its plan before writing and marks delivered after.
+    Tracked {
+        jobs: &'a CloudJobService,
+        job: &'a CloudJobId,
+        origin_epoch: AccountEpoch,
+        account: &'a dyn AccountEpochPort,
+        storage: &'a dyn CloudStoragePorts,
+    },
+    /// No tracked `DueRun`, but bound to an active account epoch.
+    Account { origin_epoch: AccountEpoch, account: &'a dyn AccountEpochPort },
+    /// Local folder-only write with no `DueRun` or active cloud session.
+    Local,
+}
+
+impl DeliveryOrder<'_> {
+    fn plan(&self, file_id: &str) -> Result<(Option<TrackedFile>, Vec<String>), DomainError> {
+        match self {
+            Self::Tracked { jobs, job, origin_epoch, account, .. } => {
+                jobs.delivery_plan(job, *origin_epoch, file_id, *account)
+            }
+            Self::Account { origin_epoch, account } => {
+                if account.current_epoch() == *origin_epoch {
+                    Ok((None, Vec::new()))
+                } else {
+                    Err(DomainError::StaleEpoch)
+                }
+            }
+            Self::Local => Ok((None, Vec::new())),
+        }
+    }
+
+    pub fn authorize(&self) -> Result<(), DomainError> {
+        match self {
+            Self::Tracked { jobs, job, origin_epoch, account, .. } => {
+                jobs.authorize_delivery(job, *origin_epoch, *account)
+            }
+            Self::Account { origin_epoch, account } => {
+                if account.current_epoch() == *origin_epoch {
+                    Ok(())
+                } else {
+                    Err(DomainError::StaleEpoch)
+                }
+            }
+            Self::Local => Ok(()),
+        }
+    }
+
+    fn record_plan(&self, file: TrackedFile) -> Result<TrackedFile, DomainError> {
+        match self {
+            Self::Tracked { jobs, job, origin_epoch, account, storage } => {
+                jobs.plan_file_delivery(job, *origin_epoch, file, *account, *storage)
+            }
+            Self::Account { .. } => {
+                self.authorize()?;
+                Ok(file)
+            }
+            Self::Local => Ok(file),
+        }
+    }
+
+    fn mark_delivered(&self, file: TrackedFile) -> Result<(), DomainError> {
+        match self {
+            Self::Tracked { jobs, job, origin_epoch, account, storage } => {
+                jobs.mark_file_delivered(job, *origin_epoch, file, *account, *storage)
+            }
+            Self::Account { .. } => self.authorize(),
+            Self::Local => Ok(()),
+        }
+    }
+}
+
+struct Landed {
+    full_path: String,
+    saved_path: String,
+    sha256: Option<Sha256Digest>,
+    size: Option<u64>,
+}
+
+/// Executes the complete, crash-safe, account-authorized delivery order for one file of a run:
+/// 1. Check account & read persisted plan (when tracked).
+/// 2. Inspect disk & manifest via [`RunFolderPort`] and decide via [`decide_file_delivery`].
+/// 3. Carry out the decided step (skip / keep modified / adopt landed / fetch -> persist plan ->
+///    re-verify account -> place via `put_where_free`).
+/// 4. Mark the file delivered in one place.
+pub fn deliver_file(
+    order: &DeliveryOrder<'_>,
+    folder: &mut dyn RunFolderPort,
+    spec: FileSpec<'_>,
+    source: FileBytes<'_>,
+) -> FileStep {
+    let (tracked, reserved) = match order.plan(spec.id) {
+        Ok(plan) => plan,
+        Err(error) => return FileStep::of_error(&error),
+    };
+    let observed = folder.inspect(spec.id, tracked.as_ref().map(|file| file.saved_path.as_str()));
+    let announced = source.announced_sha256();
+    let landed = match decide_file_delivery(tracked.as_ref(), announced, &observed) {
+        FileDeliveryAction::AlreadyDelivered { saved_path, sha256, bytes } => {
+            Ok(Landed { full_path: folder.full_path(&saved_path), saved_path, sha256, size: bytes })
+        }
+        FileDeliveryAction::KeepModified { saved_path } => {
+            if let Err(error) = order.authorize() {
+                return FileStep::of_error(&error);
+            }
+            match folder.mark_modified(spec.id) {
+                MarkResult::Marked(marked) => Ok(Landed {
+                    full_path: marked.unwrap_or_else(|| folder.full_path(&saved_path)),
+                    saved_path,
+                    sha256: tracked.as_ref().and_then(|file| file.sha256).or(announced),
+                    size: tracked.as_ref().and_then(|file| file.size),
+                }),
+                MarkResult::Failed => Err(FileStep::Missing),
+            }
+        }
+        FileDeliveryAction::AdoptLanded { saved_path, sha256, bytes } => {
+            if let Err(error) = order.authorize() {
+                return FileStep::of_error(&error);
+            }
+            match folder.adopt_existing(&saved_path, spec, sha256, bytes) {
+                Some(full_path) => Ok(Landed { full_path, saved_path, sha256: Some(sha256), size: Some(bytes) }),
+                None => Err(FileStep::Conflict(saved_path)),
+            }
+        }
+        FileDeliveryAction::Conflict { saved_path } => Err(FileStep::Conflict(saved_path)),
+        FileDeliveryAction::FetchAndPlace { planned_path } => {
+            let owned;
+            let bytes: &[u8] = match source {
+                FileBytes::Inline(bytes) => bytes,
+                FileBytes::Fetch { read, .. } => match read() {
+                    Ok(bytes) => {
+                        owned = bytes;
+                        &owned
+                    }
+                    Err(error) => return FileStep::of_error(&error),
+                },
+            };
+            let digest = Sha256Digest::hash_bytes(bytes);
+            let size = bytes.len() as u64;
+            let Some(saved_path) = planned_path.or_else(|| folder.choose_free_path(spec.id, spec.name, &reserved))
+            else {
+                return FileStep::Missing;
+            };
+            let planned = TrackedFile {
+                id: spec.id.to_owned(),
+                saved_path,
+                sha256: Some(digest),
+                size: Some(size),
+                state: FileDeliveryState::Planned,
+            };
+            let saved_path = match order.record_plan(planned) {
+                Ok(planned) => planned.saved_path,
+                Err(error) => return FileStep::of_error(&error),
+            };
+            if let Err(error) = order.authorize() {
+                return FileStep::of_error(&error);
+            }
+            match folder.place_new(&saved_path, spec, bytes) {
+                PlaceResult::Saved(full_path) => {
+                    Ok(Landed { full_path, saved_path, sha256: Some(digest), size: Some(size) })
+                }
+                PlaceResult::Conflict => Err(FileStep::Conflict(saved_path)),
+                PlaceResult::Failed => Err(FileStep::Missing),
+            }
+        }
+    };
+    let landed = match landed {
+        Ok(landed) => landed,
+        Err(step) => return step,
+    };
+    let done = TrackedFile {
+        id: spec.id.to_owned(),
+        saved_path: landed.saved_path,
+        sha256: landed.sha256,
+        size: landed.size,
+        state: FileDeliveryState::Delivered,
+    };
+    match order.mark_delivered(done) {
+        Ok(()) => FileStep::Done(landed.full_path),
+        Err(error) => FileStep::of_error(&error),
+    }
+}
+
+/// What the record of a run calls its answer. No cloud artifact id takes this form.
+pub const ANSWER_FILE_ID: &str = "answer";
+
+fn answer_descriptor(bytes: &[u8]) -> Value {
+    let sha256 = Sha256Digest::hash_bytes(bytes).to_hex();
+    serde_json::json!({
+        "id": ANSWER_FILE_ID, "name": "answer.md", "mime": "text/markdown", "size": bytes.len(), "sha256": sha256,
+    })
+}
+
+/// Result of delivering all files (and optional `answer.md`) of a completed cloud run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunDelivery {
+    pub paths: Vec<String>,
+    pub missing: u32,
+    pub conflict: bool,
+    pub attempt: Attempt,
+}
+
+/// Saves or preserves `answer.md` for a local (untracked) run folder without overwriting user edits.
+pub fn deliver_answer(folder: &mut dyn RunFolderPort, says: Option<&str>) -> Option<String> {
+    let Some(bytes) = says.map(str::as_bytes) else {
+        return match folder.inspect(ANSWER_FILE_ID, None) {
+            ObservedFile::RecordedIntact { saved_path, .. } => Some(folder.full_path(&saved_path)),
+            _ => None,
+        };
+    };
+    let descriptor = answer_descriptor(bytes);
+    let spec = FileSpec { id: ANSWER_FILE_ID, name: "answer.md", descriptor: &descriptor };
+    match deliver_file(&DeliveryOrder::Local, folder, spec, FileBytes::Inline(bytes)) {
+        FileStep::Done(path) => Some(path),
+        _ => None,
+    }
+}
+
+fn absorb_step(step: FileStep, paths: &mut Vec<String>, missing: &mut u32, conflict: &mut bool) -> Option<Attempt> {
+    match step {
+        FileStep::Done(path) => {
+            paths.push(path);
+            None
+        }
+        FileStep::Conflict(_) => {
+            *conflict = true;
+            None
+        }
+        FileStep::Missing => {
+            *missing += 1;
+            None
+        }
+        FileStep::Unanswered => Some(Attempt::Unanswered),
+        FileStep::Frozen => Some(Attempt::Frozen),
+    }
+}
+
+/// Delivers optional `answer.md` and every `listed` artifact of a run in domain order.
+pub fn deliver_run_files(
+    order: &DeliveryOrder<'_>,
+    folder: &mut dyn RunFolderPort,
+    answer: Option<&str>,
+    listed: &[MadeFile],
+    read_artifact: &dyn Fn(&ArtifactRef) -> Result<Vec<u8>, DomainError>,
+) -> RunDelivery {
+    let (mut paths, mut missing, mut conflict) = (Vec::new(), 0u32, false);
+    if let Some(says) = answer {
+        let bytes = says.as_bytes();
+        let descriptor = answer_descriptor(bytes);
+        let spec = FileSpec { id: ANSWER_FILE_ID, name: "answer.md", descriptor: &descriptor };
+        if let Some(stop) = absorb_step(
+            deliver_file(order, folder, spec, FileBytes::Inline(bytes)),
+            &mut paths,
+            &mut missing,
+            &mut conflict,
+        ) {
+            return RunDelivery { paths, missing, conflict, attempt: stop };
+        }
+    }
+    for MadeFile { name, descriptor, artifact } in listed {
+        let Some(artifact) = artifact else {
+            missing += 1;
+            continue;
+        };
+        let read = || read_artifact(artifact);
+        let spec = FileSpec { id: artifact.id(), name, descriptor };
+        let bytes = FileBytes::Fetch { announced_sha256: artifact.sha256(), read: &read };
+        if let Some(stop) =
+            absorb_step(deliver_file(order, folder, spec, bytes), &mut paths, &mut missing, &mut conflict)
+        {
+            return RunDelivery { paths, missing, conflict, attempt: stop };
+        }
+    }
+    if let Err(error) = order.authorize() {
+        return RunDelivery { paths, missing, conflict, attempt: Attempt::of_error(&error) };
+    }
+    let closed = !matches!(order, DeliveryOrder::Tracked { .. }) || folder.close();
+    let attempt = if conflict {
+        Attempt::Conflict
+    } else if missing == 0 && closed {
+        Attempt::Saved
+    } else {
+        Attempt::Failed
+    };
+    RunDelivery { paths, missing, conflict, attempt }
+}
 
 /// A job that ended and whose files are not saved yet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +535,9 @@ pub struct DueRun {
     pub failure: Option<String>,
     pub created_at: UtcTimestamp,
     pub ended_at: UtcTimestamp,
+    /// Per-file delivery plans and delivered records, persisted before writing bytes to disk (I-45/I-46).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<TrackedFile>,
 }
 
 /// How far the files of a job that ended are.
@@ -51,6 +548,8 @@ pub enum Delivery {
     /// The cloud did not answer the first times; it is asked again.
     Retrying,
     Saved,
+    /// A target path already held another file and was left untouched.
+    Conflict,
     /// They are not to be had, or not to be saved.
     Failed,
 }
@@ -61,7 +560,31 @@ pub enum Attempt {
     Saved,
     /// No answer; the next attempt may have one.
     Unanswered,
+    /// A target path already held another file and was left untouched.
+    Conflict,
     Failed,
+    /// The account signed out or changed during delivery: frozen with no disk write and no retry
+    /// penalty so the originating account resumes cleanly when it returns (I-46).
+    Frozen,
+}
+
+impl Attempt {
+    /// How `codepuppy-cloud` classifies a domain error during artifact delivery (I-46).
+    pub fn of_error(error: &DomainError) -> Self {
+        match error {
+            DomainError::StaleEpoch => Self::Frozen,
+            DomainError::Refused(
+                CloudFailure::NotFound | CloudFailure::InvalidRequest { .. } | CloudFailure::ContractIncompatible,
+            )
+            | DomainError::ContractIncompatible => Self::Failed,
+            _ => Self::Unanswered,
+        }
+    }
+
+    /// How `codepuppy-cloud` classifies a definite refusal from the status query of a due run.
+    pub fn of_refusal(failure: &CloudFailure) -> Self {
+        Self::of_error(&DomainError::Refused(failure.clone()))
+    }
 }
 
 /// The attempts at the files of one job.
@@ -104,6 +627,7 @@ impl DueRun {
             failure: status.failure.clone(),
             created_at: run.created_at,
             ended_at: now,
+            files: Vec::new(),
         })
     }
 
@@ -120,6 +644,7 @@ impl DueRun {
             failure: run.failure.clone(),
             created_at: run.created_at,
             ended_at: run.ended_at?,
+            files: Vec::new(),
         })
     }
 
@@ -156,6 +681,137 @@ impl CloudJobService {
         due.cloned().collect()
     }
 
+    /// Verifies that `job` is still due and that `origin_epoch` and its owning account are still
+    /// active right now. Returns [`DomainError::StaleEpoch`] when the account signed out or switched.
+    pub fn authorize_delivery(
+        &self,
+        job: &CloudJobId,
+        origin_epoch: AccountEpoch,
+        account: &dyn AccountEpochPort,
+    ) -> Result<(), DomainError> {
+        let current = account.current();
+        if current.epoch != origin_epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        let ledger = self.ledger();
+        let due = ledger.document.due.iter().find(|due| due.job == *job).ok_or(DomainError::UnknownJob)?;
+        if !current.is(&due.account) {
+            return Err(DomainError::StaleEpoch);
+        }
+        Ok(())
+    }
+
+    /// Returns the tracked record for `file_id` (if any) and paths already reserved by other files
+    /// of `job`, only while `origin_epoch` and the owning account are still active.
+    pub fn delivery_plan(
+        &self,
+        job: &CloudJobId,
+        origin_epoch: AccountEpoch,
+        file_id: &str,
+        account: &dyn AccountEpochPort,
+    ) -> Result<(Option<TrackedFile>, Vec<String>), DomainError> {
+        let current = account.current();
+        if current.epoch != origin_epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        let ledger = self.ledger();
+        let due = ledger.document.due.iter().find(|due| due.job == *job).ok_or(DomainError::UnknownJob)?;
+        if !current.is(&due.account) {
+            return Err(DomainError::StaleEpoch);
+        }
+        let own = due.files.iter().find(|file| file.id == file_id).cloned();
+        let reserved = due.files.iter().filter(|file| file.id != file_id).map(|file| file.saved_path.clone()).collect();
+        Ok((own, reserved))
+    }
+
+    /// Persists the delivery intention (`saved_path`, `sha256`, `size`) for `file` BEFORE any byte is
+    /// written to disk (I-45/I-46). Refuses with [`DomainError::StaleEpoch`] if the account changed,
+    /// and rolls back the in-memory plan if persisting fails so nothing is written without a durable record.
+    pub fn plan_file_delivery(
+        &self,
+        job: &CloudJobId,
+        origin_epoch: AccountEpoch,
+        file: TrackedFile,
+        account: &dyn AccountEpochPort,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<TrackedFile, DomainError> {
+        let current = account.current();
+        if current.epoch != origin_epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        let (previous, planned) = {
+            let mut ledger = self.ledger();
+            let due = ledger.document.due.iter_mut().find(|due| due.job == *job).ok_or(DomainError::UnknownJob)?;
+            if !current.is(&due.account) {
+                return Err(DomainError::StaleEpoch);
+            }
+            if let Some(existing) = due.files.iter_mut().find(|entry| entry.id == file.id) {
+                let previous = Some(existing.clone());
+                if existing.sha256.is_none() {
+                    existing.sha256 = file.sha256;
+                }
+                if existing.size.is_none() {
+                    existing.size = file.size;
+                }
+                (previous, existing.clone())
+            } else {
+                let planned = TrackedFile { state: FileDeliveryState::Planned, ..file };
+                due.files.push(planned.clone());
+                (None, planned)
+            }
+        };
+        if let Err(error) = self.persist(storage) {
+            let mut ledger = self.ledger();
+            if let Some(due) = ledger.document.due.iter_mut().find(|due| due.job == *job) {
+                match previous {
+                    Some(old) => {
+                        if let Some(entry) = due.files.iter_mut().find(|entry| entry.id == planned.id) {
+                            *entry = old;
+                        }
+                    }
+                    None => {
+                        if let Some(pos) = due.files.iter().position(|entry| entry.id == planned.id) {
+                            due.files.remove(pos);
+                        }
+                    }
+                }
+            }
+            return Err(error);
+        }
+        Ok(planned)
+    }
+
+    /// Marks `file` as delivered at `saved_path` after its file and manifest entry are in place
+    /// (or after preserving an already-delivered user-edited file). Checks account and epoch first.
+    pub fn mark_file_delivered(
+        &self,
+        job: &CloudJobId,
+        origin_epoch: AccountEpoch,
+        file: TrackedFile,
+        account: &dyn AccountEpochPort,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<(), DomainError> {
+        let current = account.current();
+        if current.epoch != origin_epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        {
+            let mut ledger = self.ledger();
+            let due = ledger.document.due.iter_mut().find(|due| due.job == *job).ok_or(DomainError::UnknownJob)?;
+            if !current.is(&due.account) {
+                return Err(DomainError::StaleEpoch);
+            }
+            let delivered = TrackedFile { state: FileDeliveryState::Delivered, ..file };
+            if let Some(existing) = due.files.iter_mut().find(|entry| entry.id == delivered.id) {
+                *existing = delivered;
+            } else {
+                due.files.push(delivered);
+            }
+        }
+        self.persist_best_effort(storage);
+        Ok(())
+    }
+
     /// The user wants the files of `job` now, also those that were not to be had before. Whether they are on
     /// their way.
     pub fn hurry(&self, job: &CloudJobId) -> bool {
@@ -166,28 +822,49 @@ impl CloudJobService {
         ledger.document.due.iter().any(|due| due.job == *job)
     }
 
-    /// Takes in what became of an attempt at the files of `job`. Without an answer they stay due.
+    /// Takes in what became of an attempt at the files of `job` for `origin_epoch`.
+    /// Freezes with [`DomainError::StaleEpoch`] when `attempt` is [`Attempt::Frozen`] or the account
+    /// signed out / switched meanwhile, leaving `due` and backoff untouched.
     pub fn attempted(
         &self,
         job: &CloudJobId,
+        origin_epoch: AccountEpoch,
         attempt: Attempt,
         now: MonotonicInstant,
+        account: &dyn AccountEpochPort,
         storage: &dyn CloudStoragePorts,
-    ) {
+    ) -> Result<(), DomainError> {
+        if attempt == Attempt::Frozen {
+            return Err(DomainError::StaleEpoch);
+        }
+        let current = account.current();
+        if current.epoch != origin_epoch {
+            return Err(DomainError::StaleEpoch);
+        }
         {
             let mut ledger = self.ledger();
+            let Some(index) = ledger.document.due.iter().position(|due| due.job == *job) else {
+                return Ok(());
+            };
+            if !current.is(&ledger.document.due[index].account) {
+                return Err(DomainError::StaleEpoch);
+            }
             if attempt == Attempt::Unanswered {
                 let count = ledger.tries.get(job).map_or(0, |tries| tries.count) + 1;
                 ledger.tries.insert(job.clone(), Tries { count, at: now });
-                return;
+                return Ok(());
             }
             ledger.tries.remove(job);
-            let Some(index) = ledger.document.due.iter().position(|due| due.job == *job) else { return };
             let due = ledger.document.due.remove(index);
-            let delivery = if attempt == Attempt::Saved { Delivery::Saved } else { Delivery::Failed };
+            let delivery = match attempt {
+                Attempt::Saved => Delivery::Saved,
+                Attempt::Conflict => Delivery::Conflict,
+                _ => Delivery::Failed,
+            };
             ledger.keep_recent(due.activity(delivery));
         }
         self.persist_best_effort(storage);
+        Ok(())
     }
 
     /// What `job` made, each file as the cloud describes it.

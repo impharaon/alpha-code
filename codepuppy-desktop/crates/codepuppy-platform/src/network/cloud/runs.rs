@@ -4,15 +4,17 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
+use codepuppy_cloud::delivery::{FileSpec, MarkResult, ObservedFile, PlaceResult, RunFolderPort};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::output::{OutputRefusal, ProjectFolder};
 use crate::release_manifest::parse_rfc3339;
+use crate::system::new_file::put_where_free;
 
 const RUNS: &str = ".codepuppy/runs";
 const RECORD: &str = "artifacts.json";
@@ -127,6 +129,15 @@ pub struct NewFile<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Outcome of placing a new run artifact file via `put_where_free` without overwriting existing files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaceOutcome {
+    /// Placed atomically at a free path and committed to `artifacts.json`. Returns project-relative path.
+    Saved(String),
+    /// A file already existed at the target path and was left untouched.
+    Conflict,
+}
+
 /// The folder of one run, open for what the run made.
 #[derive(Debug)]
 pub struct RunFolder {
@@ -139,6 +150,7 @@ pub struct RunFolder {
 
 impl RunFolder {
     /// The folder of `run` in `project`. One whose record this build does not read is left alone.
+    /// Opening performs no disk writes so an aborted or stale-account attempt leaves the project untouched.
     pub fn open(project: ProjectFolder, run: &str, now: String) -> Result<Self, OutputRefusal> {
         if !is_run(run) {
             return Err(OutputRefusal::Outside);
@@ -155,12 +167,26 @@ impl RunFolder {
             },
             Err(_) => return Err(OutputRefusal::Io(io::ErrorKind::InvalidData)),
         };
-        // What an application puts into a project is nobody's change of it.
-        let ignored = project.output(".codepuppy/.gitignore")?;
-        if !ignored.path().exists() {
-            ignored.write(b"*\n")?;
-        }
         Ok(Self { project, below, record, now })
+    }
+
+    /// Ensures `.codepuppy/.gitignore` exists before any authorized write lands in the project.
+    fn ensure_ignored(&self) -> Result<(), OutputRefusal> {
+        let ignored = self.project.output(".codepuppy/.gitignore")?;
+        if ignored.path().exists() {
+            return Ok(());
+        }
+        let parent = ignored.path().parent().ok_or(OutputRefusal::Outside)?;
+        fs::create_dir_all(parent)?;
+        let ignored = self.project.output(".codepuppy/.gitignore")?;
+        match put_where_free(ignored.path(), |_, mut file| {
+            file.write_all(b"*\n")?;
+            file.sync_all()
+        }) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Says which chat ordered the run. The first one stays.
@@ -170,69 +196,248 @@ impl RunFolder {
         self.record.origin.get_or_insert(origin);
     }
 
+    /// Project-relative path for a run-relative `saved_path`.
+    pub fn full_path(&self, saved_path: &str) -> String {
+        format!("{}/{saved_path}", self.below)
+    }
+
     /// Writes the document `name` of the run: the task, or what the cloud said at its end.
     pub fn write(&self, name: &str, document: &Value) -> Result<(), OutputRefusal> {
+        self.ensure_ignored()?;
         let mut bytes = serde_json::to_vec_pretty(document).map_err(io::Error::other)?;
         bytes.push(b'\n');
         self.project.output(&format!("{}/{name}", self.below))?.write(&bytes)
     }
 
+    /// Read-only inspection of `id` comparing what `artifacts.json` recorded and what is actually on
+    /// disk (by content digest and byte length), plus an optional planned path from `codepuppy-cloud`.
+    pub fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile {
+        if let Some(entry) = self.record.artifacts.iter().find(|entry| entry.id() == Some(id)) {
+            let saved_path = entry.local.saved_path.clone();
+            let full = self.full_path(&saved_path);
+            let Ok(output) = self.project.output(&full) else {
+                return ObservedFile::Unusable { saved_path };
+            };
+            return match fs::read(output.path()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => ObservedFile::RecordedMissing { saved_path },
+                Err(_) => ObservedFile::Unusable { saved_path },
+                Ok(bytes) => {
+                    let actual_sha256 = Sha256Digest::hash_bytes(&bytes);
+                    let actual_len = bytes.len() as u64;
+                    let intact = match entry.local.verified_sha256.as_deref() {
+                        Some(recorded) => recorded == actual_sha256.to_hex() && actual_len == entry.local.bytes_on_disk,
+                        None => entry.local.state != FileState::Mismatch && actual_len == entry.local.bytes_on_disk,
+                    };
+                    if intact {
+                        ObservedFile::RecordedIntact { saved_path, sha256: actual_sha256, bytes: actual_len }
+                    } else {
+                        ObservedFile::RecordedModified { saved_path }
+                    }
+                }
+            };
+        }
+        if let Some(saved_path) = planned_path {
+            if !is_saved_path(saved_path) || self.owned_by_other(id, saved_path) {
+                return ObservedFile::Unusable { saved_path: saved_path.to_owned() };
+            }
+            let full = self.full_path(saved_path);
+            let Ok(output) = self.project.output(&full) else {
+                return ObservedFile::Unusable { saved_path: saved_path.to_owned() };
+            };
+            return match fs::read(output.path()) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ObservedFile::PlannedAbsent { saved_path: saved_path.to_owned() }
+                }
+                Err(_) => ObservedFile::Unusable { saved_path: saved_path.to_owned() },
+                Ok(bytes) => ObservedFile::PlannedPresent {
+                    saved_path: saved_path.to_owned(),
+                    actual_sha256: Sha256Digest::hash_bytes(&bytes),
+                    bytes: bytes.len() as u64,
+                },
+            };
+        }
+        ObservedFile::Absent
+    }
+
+    fn owned_by_other(&self, id: &str, saved_path: &str) -> bool {
+        let key = folded(saved_path);
+        self.record.artifacts.iter().any(|entry| entry.id() != Some(id) && folded(&entry.local.saved_path) == key)
+    }
+
     /// Where in the project the file `id` is saved, as long as it still is what was saved.
     pub fn saved(&self, id: &str) -> Option<String> {
-        let entry = self.record.artifacts.iter().find(|entry| entry.id() == Some(id))?;
-        let path = format!("{}/{}", self.below, entry.local.saved_path);
-        let bytes = fs::read(self.project.output(&path).ok()?.path()).ok()?;
-        let digest = Sha256Digest::hash_bytes(&bytes).to_hex();
-        (entry.local.verified_sha256.as_deref() == Some(digest.as_str())).then_some(path)
+        match self.inspect(id, None) {
+            ObservedFile::RecordedIntact { saved_path, .. } => Some(self.full_path(&saved_path)),
+            _ => None,
+        }
     }
 
-    /// A path that nothing has yet: with the name of `file`, or its id before that, or a number besides.
-    fn free_path(&self, file: &NewFile<'_>) -> Result<String, OutputRefusal> {
-        let named = file_name(file.name).unwrap_or_else(|| format!("artifact-{}", file.id));
-        let taken: BTreeSet<String> = self.record.artifacts.iter().map(|own| folded(&own.local.saved_path)).collect();
+    /// A path that nothing has yet: with `name`, or `id` before that, or a number besides, avoiding
+    /// manifest entries, `reserved` planned paths and anything already on disk.
+    pub fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, OutputRefusal> {
+        let named = file_name(name).unwrap_or_else(|| format!("artifact-{id}"));
+        let mut taken: BTreeSet<String> =
+            self.record.artifacts.iter().map(|own| folded(&own.local.saved_path)).collect();
+        taken.extend(reserved.iter().map(|path| folded(path)));
         let mut attempt = 1;
         let mut path = format!("{FILES}/{named}");
-        while taken.contains(&folded(&path)) || self.project.output(&format!("{}/{path}", self.below))?.path().exists()
-        {
+        loop {
+            let full = self.full_path(&path);
+            let occupied_on_disk = match self.project.output(&full) {
+                Ok(output) => fs::symlink_metadata(output.path()).is_ok(),
+                // Existing symlink or non-file at this name counts as occupied; pick another free name.
+                Err(OutputRefusal::Outside | OutputRefusal::NotAFile) => true,
+                Err(error) => return Err(error),
+            };
+            if !taken.contains(&folded(&path)) && !occupied_on_disk {
+                return Ok(path);
+            }
             let number = if attempt == 1 { String::new() } else { format!("{attempt}-") };
-            path = format!("{FILES}/{}-{number}{named}", file.id);
+            path = format!("{FILES}/{id}-{number}{named}");
             attempt += 1;
         }
-        Ok(path)
     }
 
-    /// Saves `file`, whose bytes were checked before, and puts it on record. Returns its path in the project.
-    /// Two files of one name are two files; the same one again takes its own place.
-    pub fn save(&mut self, file: NewFile<'_>) -> Result<String, OutputRefusal> {
-        let known = self.record.artifacts.iter().position(|entry| entry.id() == Some(file.id));
-        let saved_path = match known {
-            Some(known) => self.record.artifacts[known].local.saved_path.clone(),
-            None => self.free_path(&file)?,
-        };
-        let path = format!("{}/{saved_path}", self.below);
-        self.project.output(&path)?.write(file.bytes)?;
-        let digest = Sha256Digest::hash_bytes(file.bytes).to_hex();
-        let announced = file.descriptor.get("sha256").and_then(Value::as_str);
-        let entry = EntryWire {
-            descriptor: file.descriptor.clone(),
+    fn upsert_entry(&mut self, id: &str, entry: EntryWire) {
+        match self.record.artifacts.iter().position(|existing| existing.id() == Some(id)) {
+            Some(known) => self.record.artifacts[known] = entry,
+            None => self.record.artifacts.push(entry),
+        }
+    }
+
+    fn entry_wire(
+        &self,
+        saved_path: String,
+        descriptor: &Value,
+        digest: Sha256Digest,
+        bytes_on_disk: u64,
+    ) -> EntryWire {
+        let digest_hex = digest.to_hex();
+        let announced = descriptor.get("sha256").and_then(Value::as_str);
+        EntryWire {
+            descriptor: descriptor.clone(),
             local: LocalWire {
                 saved_path,
                 downloaded_at: self.now.clone(),
-                bytes_on_disk: file.bytes.len() as u64,
-                state: if announced == Some(digest.as_str()) { FileState::Verified } else { FileState::Unverified },
-                verified_sha256: Some(digest),
+                bytes_on_disk,
+                state: if announced == Some(digest_hex.as_str()) { FileState::Verified } else { FileState::Unverified },
+                verified_sha256: Some(digest_hex),
                 detected_mime: None,
                 detector: None,
                 warnings: Vec::new(),
             },
-        };
-        match known {
-            Some(known) => self.record.artifacts[known] = entry,
-            None => self.record.artifacts.push(entry),
         }
+    }
+
+    /// Places `file` at `saved_path` ONLY when that path is free (`put_where_free`), never overwriting
+    /// an existing file, and commits the manifest immediately after.
+    pub fn place_new(&mut self, saved_path: &str, file: NewFile<'_>) -> Result<PlaceOutcome, OutputRefusal> {
+        if !is_saved_path(saved_path) {
+            return Err(OutputRefusal::Outside);
+        }
+        if self.owned_by_other(file.id, saved_path) {
+            return Ok(PlaceOutcome::Conflict);
+        }
+        let path = self.full_path(saved_path);
+        let output = self.project.output(&path)?;
+        self.ensure_ignored()?;
+        let parent = output.path().parent().ok_or(OutputRefusal::Outside)?;
+        fs::create_dir_all(parent)?;
+        let output = self.project.output(&path)?;
+        let mut refusal: Option<OutputRefusal> = None;
+        let placed = put_where_free(output.path(), |_, mut handle| {
+            handle.write_all(file.bytes)?;
+            handle.sync_all()?;
+            if let Err(err) = self.project.output(&path) {
+                refusal = Some(err);
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok(())
+        });
+        if let Some(err) = refusal {
+            return Err(err);
+        }
+        match placed {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(PlaceOutcome::Conflict),
+            Err(error) => return Err(error.into()),
+        }
+        let digest = Sha256Digest::hash_bytes(file.bytes);
+        let entry = self.entry_wire(saved_path.to_owned(), file.descriptor, digest, file.bytes.len() as u64);
+        self.upsert_entry(file.id, entry);
         // At once: a file that is there is on record, whatever becomes of the next one.
         self.close()?;
-        Ok(path)
+        Ok(PlaceOutcome::Saved(path))
+    }
+
+    /// Registers an already-landed file at `saved_path` into `artifacts.json` after verifying its bytes
+    /// on disk still match `expected_sha256` and `expected_bytes` (kill recovery before manifest commit).
+    pub fn adopt_existing(
+        &mut self,
+        saved_path: &str,
+        id: &str,
+        descriptor: &Value,
+        expected_sha256: Sha256Digest,
+        expected_bytes: u64,
+    ) -> Result<Option<String>, OutputRefusal> {
+        if !is_saved_path(saved_path) {
+            return Err(OutputRefusal::Outside);
+        }
+        if self.owned_by_other(id, saved_path) {
+            return Ok(None);
+        }
+        let path = self.full_path(saved_path);
+        let output = self.project.output(&path)?;
+        let bytes = match fs::read(output.path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if bytes.len() as u64 != expected_bytes || Sha256Digest::hash_bytes(&bytes) != expected_sha256 {
+            return Ok(None);
+        }
+        let entry = self.entry_wire(saved_path.to_owned(), descriptor, expected_sha256, expected_bytes);
+        self.upsert_entry(id, entry);
+        self.close()?;
+        Ok(Some(path))
+    }
+
+    /// Marks an already-recorded artifact whose disk file the user modified as `FileState::Mismatch` in
+    /// `artifacts.json`, leaving the user's file on disk untouched.
+    pub fn mark_modified(&mut self, id: &str) -> Result<Option<String>, OutputRefusal> {
+        let Some(index) = self.record.artifacts.iter().position(|entry| entry.id() == Some(id)) else {
+            return Ok(None);
+        };
+        let path = self.full_path(&self.record.artifacts[index].local.saved_path);
+        if self.record.artifacts[index].local.state != FileState::Mismatch {
+            self.record.artifacts[index].local.state = FileState::Mismatch;
+            self.close()?;
+        }
+        Ok(Some(path))
+    }
+
+    /// Saves `file`, whose bytes were checked before, and puts it on record. Returns its path in the project.
+    /// Never overwrites an existing file with different or user-modified content.
+    pub fn save(&mut self, file: NewFile<'_>) -> Result<String, OutputRefusal> {
+        let digest = Sha256Digest::hash_bytes(file.bytes);
+        let saved_path = match self.inspect(file.id, None) {
+            ObservedFile::RecordedIntact { saved_path, sha256, .. } if sha256 == digest => {
+                return Ok(self.full_path(&saved_path));
+            }
+            ObservedFile::RecordedIntact { .. }
+            | ObservedFile::RecordedModified { .. }
+            | ObservedFile::Unusable { .. } => {
+                return Err(OutputRefusal::Io(io::ErrorKind::AlreadyExists));
+            }
+            ObservedFile::RecordedMissing { saved_path } => saved_path,
+            ObservedFile::Absent | ObservedFile::PlannedAbsent { .. } | ObservedFile::PlannedPresent { .. } => {
+                self.choose_free_path(file.id, file.name, &[])?
+            }
+        };
+        match self.place_new(&saved_path, file)? {
+            PlaceOutcome::Saved(path) => Ok(path),
+            PlaceOutcome::Conflict => Err(OutputRefusal::Io(io::ErrorKind::AlreadyExists)),
+        }
     }
 
     /// Writes the record.
@@ -240,6 +445,50 @@ impl RunFolder {
         self.record.updated_at.clone_from(&self.now);
         let record = serde_json::to_value(&self.record).map_err(io::Error::other)?;
         self.write(RECORD, &record)
+    }
+}
+
+impl RunFolderPort for RunFolder {
+    fn full_path(&self, saved_path: &str) -> String {
+        Self::full_path(self, saved_path)
+    }
+
+    fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile {
+        Self::inspect(self, id, planned_path)
+    }
+
+    fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Option<String> {
+        Self::choose_free_path(self, id, name, reserved).ok()
+    }
+
+    fn place_new(&mut self, saved_path: &str, spec: FileSpec<'_>, bytes: &[u8]) -> PlaceResult {
+        let file = NewFile { name: spec.name, id: spec.id, descriptor: spec.descriptor, bytes };
+        match Self::place_new(self, saved_path, file) {
+            Ok(PlaceOutcome::Saved(path)) => PlaceResult::Saved(path),
+            Ok(PlaceOutcome::Conflict) => PlaceResult::Conflict,
+            Err(_) => PlaceResult::Failed,
+        }
+    }
+
+    fn adopt_existing(
+        &mut self,
+        saved_path: &str,
+        spec: FileSpec<'_>,
+        expected_sha256: Sha256Digest,
+        expected_bytes: u64,
+    ) -> Option<String> {
+        Self::adopt_existing(self, saved_path, spec.id, spec.descriptor, expected_sha256, expected_bytes).ok().flatten()
+    }
+
+    fn mark_modified(&mut self, id: &str) -> MarkResult {
+        match Self::mark_modified(self, id) {
+            Ok(path) => MarkResult::Marked(path),
+            Err(_) => MarkResult::Failed,
+        }
+    }
+
+    fn close(&mut self) -> bool {
+        Self::close(self).is_ok()
     }
 }
 
@@ -428,11 +677,18 @@ mod tests {
         // Two files of one name are two files, also where the case of a letter does not count.
         let other = save(&mut folder, "art_b", "sub/Report.md", b"other", false);
         assert_eq!(other, ".codepuppy/runs/job_1/artifacts/art_b-Report.md");
-        // The same one again takes its own place.
+        // The same one again with the same content keeps its own place without rewriting or duplicating.
         assert_eq!(
-            save(&mut folder, "art_a", "report.md", b"again", true),
+            save(&mut folder, "art_a", "report.md", b"first", true),
             ".codepuppy/runs/job_1/artifacts/report.md"
         );
+        // Different content for an already-saved file refuses instead of overwriting.
+        let different = descriptor("art_a", "report.md", Some(b"again"));
+        assert_eq!(
+            folder.save(NewFile { name: "report.md", id: "art_a", descriptor: &different, bytes: b"again" }),
+            Err(OutputRefusal::Io(io::ErrorKind::AlreadyExists))
+        );
+        assert_eq!(fs::read(place.path(".codepuppy/runs/job_1/artifacts/report.md")).unwrap(), b"first");
         assert!(folder.saved("art_a").is_some() && folder.saved("art_c").is_none());
         assert_eq!(fs::read(place.path(".codepuppy/.gitignore")).unwrap(), b"*\n");
 
@@ -469,8 +725,8 @@ mod tests {
         assert_eq!(read, files.map(|(.., bytes)| bytes.to_vec()), "{paths:?}");
         assert_eq!(files.map(|(id, ..)| folder.saved(id).unwrap()), paths);
         assert_eq!(fs::read(&mine).unwrap(), b"mine");
-        // Each keeps the name it has.
-        assert_eq!(save(&mut folder, "art_3", "out/REPORT.md", b"again", true), paths[2]);
+        // Each keeps the name it has when saved again with its own content.
+        assert_eq!(save(&mut folder, "art_3", "out/REPORT.md", b"three", true), paths[2]);
     }
 
     #[test]
@@ -527,5 +783,74 @@ mod tests {
         assert!(!saved_runs(&place.0).unwrap()[0].is_readable);
         // A record that is not understood is not written over.
         assert!(RunFolder::open(place.0.clone(), "job_1", LATE.to_owned()).is_err());
+    }
+
+    #[test]
+    fn a_modified_file_is_never_overwritten_when_saved_again() {
+        let place = Place::new("no-overwrite");
+        let mut folder = place.run("job_1", EARLY);
+        let saved = save(&mut folder, "art_a", "report.md", b"first", true);
+        let on_disk = place.path(&saved);
+        // Same byte length as b"first" (5 bytes) to ensure content digest catches edits too.
+        fs::write(&on_disk, b"edits").unwrap();
+
+        assert_eq!(
+            folder.inspect("art_a", None),
+            ObservedFile::RecordedModified { saved_path: String::from("artifacts/report.md") }
+        );
+        let desc = descriptor("art_a", "report.md", Some(b"first"));
+        let again = folder.save(NewFile { name: "report.md", id: "art_a", descriptor: &desc, bytes: b"first" });
+        assert_eq!(
+            again,
+            Err(OutputRefusal::Io(io::ErrorKind::AlreadyExists)),
+            "saving an already-delivered modified file must refuse instead of overwriting"
+        );
+        assert_eq!(fs::read(&on_disk).unwrap(), b"edits", "user edits must stay untouched");
+
+        assert_eq!(folder.mark_modified("art_a").unwrap().as_deref(), Some(saved.as_str()));
+        assert_eq!(fs::read(&on_disk).unwrap(), b"edits");
+        let listed = saved_runs(&place.0).unwrap();
+        assert_eq!(listed[0].files[0].state, Some(FileState::Mismatch));
+    }
+
+    #[test]
+    fn kill_before_manifest_commit_adopts_landed_file_and_put_where_free_refuses_conflicts() {
+        let place = Place::new("adopt-and-conflict");
+        // Opening performs no disk writes until an authorized write actually happens.
+        let _read_only = place.run("job_ro", EARLY);
+        assert!(!place.path(".codepuppy").exists());
+
+        // Simulate a kill right after artifacts/report.md landed on disk, before artifacts.json was written.
+        let landed = place.path(".codepuppy/runs/job_1/artifacts/report.md");
+        fs::create_dir_all(landed.parent().unwrap()).unwrap();
+        fs::write(&landed, b"first").unwrap();
+        let digest = Sha256Digest::hash_bytes(b"first");
+        let mut folder = place.run("job_1", EARLY);
+        assert_eq!(
+            folder.inspect("art_a", Some("artifacts/report.md")),
+            ObservedFile::PlannedPresent {
+                saved_path: String::from("artifacts/report.md"),
+                actual_sha256: digest,
+                bytes: 5,
+            }
+        );
+        let desc = descriptor("art_a", "report.md", Some(b"first"));
+        let adopted = folder.adopt_existing("artifacts/report.md", "art_a", &desc, digest, 5).unwrap();
+        assert_eq!(adopted.as_deref(), Some(".codepuppy/runs/job_1/artifacts/report.md"));
+        let entries: Vec<_> = fs::read_dir(landed.parent().unwrap()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "adopting must never create a duplicate file");
+
+        // Concurrent/existing file at target path: place_new uses put_where_free and reports Conflict without overwriting.
+        let occupied = place.path(".codepuppy/runs/job_1/artifacts/other.md");
+        fs::write(&occupied, b"user concurrent file").unwrap();
+        let other_desc = descriptor("art_b", "other.md", Some(b"cloud"));
+        let outcome = folder
+            .place_new(
+                "artifacts/other.md",
+                NewFile { name: "other.md", id: "art_b", descriptor: &other_desc, bytes: b"cloud" },
+            )
+            .unwrap();
+        assert_eq!(outcome, PlaceOutcome::Conflict);
+        assert_eq!(fs::read(&occupied).unwrap(), b"user concurrent file");
     }
 }

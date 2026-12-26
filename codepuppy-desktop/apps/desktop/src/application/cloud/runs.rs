@@ -4,9 +4,10 @@
 
 use std::path::Path;
 
+use codepuppy_cloud::delivery::{DeliveryOrder, deliver_answer, deliver_run_files};
 use codepuppy_cloud::{Attempt, DueRun, JobPhase, MadeFile, PendingRun, Stopping};
 use codepuppy_extensions::encoding::format_iso_utc;
-use codepuppy_platform::network::cloud::runs::{NewFile, RunFolder};
+use codepuppy_platform::network::cloud::runs::RunFolder;
 
 use super::*;
 
@@ -59,65 +60,43 @@ pub(in crate::application) struct SavedFiles {
     pub(in crate::application) awaits: bool,
 }
 
-/// Saves the files `listed` in `folder`. One that is there already is not fetched again.
+/// Saves the files `listed` in `folder`. One that is there already (or modified by the user after delivery)
+/// is neither fetched again nor overwritten.
 pub(in crate::application) fn save_listed(
     desk: &CloudDesk,
-    mut folder: Option<&mut RunFolder>,
+    folder: Option<&mut RunFolder>,
     listed: &[MadeFile],
 ) -> SavedFiles {
-    let mut saved = SavedFiles::default();
-    for MadeFile { name, descriptor, artifact } in listed {
-        let (Some(folder), Some(artifact)) = (&mut folder, artifact) else {
-            saved.missing += 1;
-            continue;
-        };
-        if let Some(path) = folder.saved(artifact.id()) {
-            saved.paths.push(path);
-            continue;
-        }
-        match desk.file(artifact) {
-            Ok(bytes) => match folder.save(NewFile { name, id: artifact.id(), descriptor, bytes: &bytes }) {
-                Ok(path) => saved.paths.push(path),
-                Err(_) => saved.missing += 1,
-            },
-            Err(error) if is_final(&error) => saved.missing += 1,
-            Err(_) => {
-                saved.awaits = true;
-                break;
-            }
-        }
-    }
-    saved
-}
-
-/// What the record of a run calls its answer. No file of the cloud has such an id.
-const ANSWER: &str = "answer";
-
-/// Saves what a run `says` in `folder`, where it stays to be read. `None` when it cannot be saved there. Once saved
-/// it is found again although the cloud says nothing any more.
-pub(in crate::application) fn save_answer(folder: Option<&mut RunFolder>, says: Option<&str>) -> Option<String> {
-    let folder = folder?;
-    folder.saved(ANSWER).or_else(|| {
-        let (name, bytes) = ("answer.md", says?.as_bytes());
-        let descriptor =
-            serde_json::json!({ "id": ANSWER, "name": name, "mime": "text/markdown", "size": bytes.len() });
-        folder.save(NewFile { name, id: ANSWER, descriptor: &descriptor, bytes }).ok()
-    })
-}
-
-/// Whether asking again would bring the same.
-fn is_final(error: &CloudError) -> bool {
-    let is_refused = |failure: &CloudFailure| {
-        matches!(
-            failure,
-            CloudFailure::NotFound | CloudFailure::InvalidRequest { .. } | CloudFailure::ContractIncompatible
-        )
+    let Some(folder) = folder else {
+        return SavedFiles { missing: listed.len() as u32, ..SavedFiles::default() };
     };
-    matches!(error, CloudError::Refused(failure) if is_refused(failure)) || *error == CloudError::ContractIncompatible
+    let order = DeliveryOrder::Account { origin_epoch: desk.line.epoch, account: &desk.live };
+    let done = deliver_run_files(&order, folder, None, listed, &|artifact| desk.file(artifact));
+    SavedFiles {
+        paths: done.paths,
+        missing: done.missing + u32::from(done.conflict),
+        awaits: matches!(done.attempt, Attempt::Unanswered | Attempt::Frozen),
+    }
+}
+
+/// Saves what a run `says` in `folder`, where it stays to be read. `None` when it cannot be saved there.
+/// Once saved (even if modified by the user meanwhile), it is kept without being overwritten.
+pub(in crate::application) fn save_answer(folder: Option<&mut RunFolder>, says: Option<&str>) -> Option<String> {
+    deliver_answer(folder?, says)
 }
 
 /// Fetches what the task `due` made and saves it with what the cloud says of its end.
 fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
+    let order = DeliveryOrder::Tracked {
+        jobs: &desk.jobs,
+        job: &due.job,
+        origin_epoch: desk.line.epoch,
+        account: &desk.live,
+        storage: desk.storage.as_ref(),
+    };
+    if let Err(error) = order.authorize() {
+        return (Attempt::of_error(&error), None);
+    }
     let folder = ProjectFolder::open(Path::new(due.order.folder.as_str())).ok();
     let now = format_iso_utc(desk.clock.now_utc());
     let Some(mut folder) = folder.and_then(|folder| RunFolder::open(folder, due.job.as_str(), now).ok()) else {
@@ -130,14 +109,17 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
         CloudToolCall { job: Some(due.job.clone()), ..CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new()) };
     let said = match desk.send(&about) {
         Ok(DispatchOutcome::Answered { body, .. }) => body,
-        Ok(DispatchOutcome::Refused { failure, .. }) if is_final(&CloudError::Refused(failure.clone())) => {
-            return (Attempt::Failed, None);
-        }
+        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) => return (Attempt::Frozen, None),
+        Ok(DispatchOutcome::Refused { failure, .. }) => return (Attempt::of_refusal(&failure), None),
+        Err(error) => return (Attempt::of_error(&error), None),
         _ => return (Attempt::Unanswered, None),
     };
     let (Ok(status), Ok(document)) = (JobStatus::decode(&said), serde_json::from_slice(&said)) else {
         return (Attempt::Failed, None);
     };
+    if let Err(error) = order.authorize() {
+        return (Attempt::of_error(&error), None);
+    }
     if folder.write("status.json", &document).is_err() {
         return (Attempt::Failed, None);
     }
@@ -147,19 +129,15 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
     }
     let listed = match desk.run(|jobs, planner, ctx| jobs.made(&due.job, planner, ctx)) {
         Ok(listed) => listed,
-        Err(error) if is_final(&error) => return (Attempt::Failed, None),
-        Err(_) => return (Attempt::Unanswered, None),
+        Err(error) => return (Attempt::of_error(&error), None),
     };
-    let says = status.document();
-    let answer = save_answer(Some(&mut folder), says.as_deref());
-    let mut saved = save_listed(desk, Some(&mut folder), &listed);
-    saved.missing += u32::from(says.is_some() && answer.is_none());
-    (made.files, made.answer) = (answer.into_iter().chain(saved.paths).collect(), status.answer());
-    match saved {
-        SavedFiles { awaits: true, .. } => (Attempt::Unanswered, None),
-        SavedFiles { missing: 0, .. } if folder.close().is_ok() => (Attempt::Saved, Some(made)),
-        _ => (Attempt::Failed, Some(made)),
+    let done =
+        deliver_run_files(&order, &mut folder, status.document().as_deref(), &listed, &|artifact| desk.file(artifact));
+    if matches!(done.attempt, Attempt::Unanswered | Attempt::Frozen) {
+        return (done.attempt, None);
     }
+    (made.files, made.answer) = (done.paths, status.answer());
+    (done.attempt, Some(made))
 }
 
 /// Asks how far `runs` are, and has those stopped that are to end. What the cloud does not know any more has ended.
@@ -204,7 +182,7 @@ impl HostCore {
     pub(in crate::application) fn follow_cloud_tasks(&mut self) -> bool {
         let is_in = self.start.account_known()
             && (self.account.service().is_none() || self.account.signed_in().is_some())
-            && !self.data_clear.is_running();
+            && self.may_begin().is_ok();
         if !is_in {
             return false;
         }
@@ -244,7 +222,9 @@ impl HostCore {
                 }
                 None
             },
-        );
+        )
+        .for_its_account()
+        .within(&[Scope::Account]);
         let is_asked = self.submit(job.lost_untold().if_lost(|own, _, _| own.followed.is_looking = false)).is_ok();
         let followed = &mut self.cloud.followed;
         (followed.is_looking, followed.is_due) = (is_asked, followed.is_due && !is_asked);
@@ -257,14 +237,22 @@ impl HostCore {
         let due = account.and_then(|account| jobs.due(&account, now).into_iter().next());
         let Some(due) = due.filter(|_| !self.cloud.followed.is_fetching) else { return false };
         let Ok(desk) = self.cloud_desk() else { return false };
+        let origin_epoch = desk.line.epoch;
         let (jobs, storage) = (jobs.clone(), Arc::clone(&self.cloud.host.storage));
         let job = cloud_job(
             None,
             desk,
             move |desk| {
                 let (attempt, made) = fetch(desk, &due);
-                jobs.attempted(&due.job, attempt, desk.clock.monotonic(), storage.as_ref());
-                (due.job, made)
+                let settled = jobs.attempted(
+                    &due.job,
+                    origin_epoch,
+                    attempt,
+                    desk.clock.monotonic(),
+                    &desk.live,
+                    storage.as_ref(),
+                );
+                (due.job, settled.ok().and(made))
             },
             |own: &mut Own<'_, CloudScope>, effects, (job, made): (CloudJobId, Option<Made>)| {
                 own.followed.is_fetching = false;
@@ -272,7 +260,9 @@ impl HostCore {
                 effects.look_again(CloudEffect::FollowTasks);
                 None
             },
-        );
+        )
+        .for_its_account()
+        .within(&[Scope::Account]);
         let is_begun = self.submit(job.lost_untold().if_lost(|own, _, _| own.followed.is_fetching = false)).is_ok();
         self.cloud.followed.is_fetching |= is_begun;
         is_begun
@@ -314,5 +304,251 @@ impl HostCore {
         for job in wanted.filter(|job| unwanted.contains(job)) {
             self.stop_job(None, job.clone()).ok();
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use codepuppy_account::{AccountService, EnvironmentTier, EnvironmentsV1};
+    use codepuppy_cloud::{CloudAnswer, CloudJobService, CloudRequestPlanner, UploadConsentLedger};
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, CloudJobId};
+    use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+    use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
+    use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+    use codepuppy_workspace::{ClearLevel, ClearSubsystem, DataClearCoordinator};
+    use serde_json::json;
+
+    use super::*;
+    use crate::PlatformWriteHardening;
+    use crate::application::cloud::tests::grant;
+    use crate::application::cloud::{AccountLine, CloudDesk, LiveEpoch};
+
+    struct MemCloudStorage(Mutex<HashMap<CloudStateFile, Vec<u8>>>);
+
+    impl codepuppy_cloud::CloudStoragePorts for MemCloudStorage {
+        fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+            Ok(self.0.lock().unwrap().get(&file).cloned().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes))
+        }
+
+        fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            self.0.lock().unwrap().insert(file, bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    struct StaticTransport;
+
+    impl CloudTransportPort for StaticTransport {
+        fn send(
+            &self,
+            _: &codepuppy_cloud::DirectCloudHttpRequest,
+        ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            Ok(CloudAnswer::Accepted { job: CloudJobId::new("job_1").unwrap() })
+        }
+
+        fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> codepuppy_cloud::ReconcileFinding {
+            codepuppy_cloud::ReconcileFinding::NotReceived
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let id = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+            let path = std::env::temp_dir().join(format!("cp-cloud-runs-{name}-{}", id.as_str()));
+            codepuppy_storage::write_durable(
+                &path.join("README.md"),
+                b"project",
+                Confidentiality::Ordinary,
+                &PlatformWriteHardening,
+            )
+            .unwrap();
+            Self(codepuppy_platform::directory_identity(&path).unwrap().canonical)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(self.0.clone()).unwrap() };
+            let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let now = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)).monotonic();
+            let mut clear = DataClearCoordinator::default();
+            let generation = clear.begin(ClearLevel::Data, now, 5_000).unwrap();
+            for subsystem in ClearSubsystem::ALL {
+                clear.report_drained(generation, subsystem, now).unwrap();
+            }
+            composition.wiper.wipe(&clear.authorize_wipe(generation).unwrap()).ok();
+        }
+    }
+
+    struct ForgetsAccount;
+
+    impl codepuppy_account::Ports for ForgetsAccount {
+        fn store(&self, _: codepuppy_account::CredentialRecord<'_>) -> codepuppy_account::Persisted {
+            Ok(())
+        }
+
+        fn clear(&self, _: codepuppy_account::CredentialSlot) -> codepuppy_account::Persisted {
+            Ok(())
+        }
+
+        fn note_sign_in_over(&self, _: AccountEpoch) -> codepuppy_account::Persisted {
+            Ok(())
+        }
+
+        fn store_discovery(&self, _: &codepuppy_account::DiscoveredEndpoints) -> codepuppy_account::Persisted {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn follow_cloud_tasks_asks_may_begin_and_stops_when_ending() {
+        let dir = TempDir::new("may-begin");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(dir.0.clone()).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
+        {
+            let mut core = host.core.borrow_mut();
+            let account = Arc::clone(core.account.service().expect("composed host has account service"));
+            let epoch = account.current_epoch();
+            account.complete_sign_in(epoch, grant(now)).unwrap();
+            core.credentials_used(None);
+            let storage = Arc::new(MemCloudStorage(Mutex::default()));
+            let service = CloudJobService::default();
+            let clock = ManualClock::starting_at(now);
+            let ids = SequentialIdMint::default();
+            let live = LiveEpoch::Account(Arc::clone(&account));
+            let ctx = CloudContext {
+                transport: &StaticTransport,
+                storage: storage.as_ref(),
+                ids: &ids,
+                clock: &clock,
+                account: &live,
+            };
+            let limits = codepuppy_cloud::CheckedLimits::locked().unwrap();
+            let consents = UploadConsentLedger::new();
+            let planner = CloudRequestPlanner::new(&limits, &consents);
+            let order = codepuppy_cloud::TaskOrder {
+                kind: Some(String::from("research")),
+                folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
+                session: None,
+            };
+            let call = CloudToolCall {
+                order: Some(order),
+                ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
+            };
+            service.dispatch(&call, &planner, &ctx).unwrap();
+            let status = serde_json::to_vec(&json!({
+                "schema_version": 1, "job_id": "job_1", "status": "completed",
+                "result": { "finalAnswer": "ok" }, "error": null
+            }))
+            .unwrap();
+            service.record_status(&status, &ctx).unwrap();
+
+            core.cloud.set_storage(storage);
+            Arc::get_mut(&mut core.cloud.host).unwrap().transport = Some(Arc::new(StaticTransport));
+            core.cloud.host.restored((Ok(service), None));
+            core.start.account_restored();
+            core.kernel.is_ending = true;
+            assert_eq!(core.may_begin(), Err(crate::application::begin::NotNow::Ending));
+            assert!(
+                !core.follow_cloud_tasks(),
+                "follow_cloud_tasks must consult may_begin() and refuse to start while ending"
+            );
+            core.kernel.is_ending = false;
+            assert!(core.follow_cloud_tasks(), "follow_cloud_tasks must run once may_begin() is Ok");
+        }
+    }
+
+    #[test]
+    fn stale_account_cannot_write_answer_or_settle_delivery() {
+        let dir = TempDir::new("stale-settle");
+        let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
+        let clock = Arc::new(ManualClock::starting_at(now));
+        let ids = Arc::new(SequentialIdMint::default());
+        let storage = Arc::new(MemCloudStorage(Mutex::default()));
+        let account = Arc::new(AccountService::new(
+            Box::new(ForgetsAccount),
+            Box::new(ManualClock::starting_at(now)),
+            EnvironmentsV1::locked().unwrap(),
+            EnvironmentTier::Dev,
+            AccountEpoch::new(1),
+        ));
+        account.complete_sign_in(AccountEpoch::new(1), grant(now)).unwrap();
+        let service = CloudJobService::default();
+        let live = LiveEpoch::Account(Arc::clone(&account));
+        let ctx = CloudContext {
+            transport: &StaticTransport,
+            storage: storage.as_ref(),
+            ids: ids.as_ref(),
+            clock: clock.as_ref(),
+            account: &live,
+        };
+        let limits = codepuppy_cloud::CheckedLimits::locked().unwrap();
+        let consents = UploadConsentLedger::new();
+        let planner = CloudRequestPlanner::new(&limits, &consents);
+        let order = codepuppy_cloud::TaskOrder {
+            kind: Some(String::from("research")),
+            folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
+            session: None,
+        };
+        let call = CloudToolCall {
+            order: Some(order),
+            ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
+        };
+        service.dispatch(&call, &planner, &ctx).unwrap();
+        let status = serde_json::to_vec(&json!({
+            "schema_version": 1, "job_id": "job_1", "status": "completed",
+            "result": { "finalAnswer": "secret of account A" }, "error": null
+        }))
+        .unwrap();
+        service.record_status(&status, &ctx).unwrap();
+        let due = service.due(&AccountId::new("acct_a").unwrap(), clock.monotonic()).remove(0);
+
+        let origin_epoch = account.current_epoch();
+        let desk = CloudDesk {
+            jobs: service.clone(),
+            line: AccountLine {
+                transport: Arc::new(StaticTransport),
+                account: Some((Arc::clone(&account), Arc::new(codepuppy_account::UnavailableAccountGateway))),
+                epoch: origin_epoch,
+                last_generation: std::sync::atomic::AtomicU64::new(0),
+            },
+            storage: Arc::clone(&storage) as Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+            limits,
+            consents,
+            ids,
+            clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+            account: Some(AccountId::new("acct_a").unwrap()),
+            live: LiveEpoch::Account(Arc::clone(&account)),
+            credentials: None,
+        };
+
+        // Account A signs out right before delivery touches disk or settles.
+        let _ = account.sign_out();
+        let (attempt, made) = fetch(&desk, &due);
+        assert_eq!(attempt, Attempt::Frozen, "stale account delivery must freeze");
+        assert!(made.is_none(), "stale account delivery must return no Made");
+        assert!(
+            !dir.0.join(".codepuppy").exists(),
+            "stale account delivery must not create .codepuppy or write any file on disk"
+        );
+        // Even if attempted is called with Attempt::Saved after sign-out, domain freezes with StaleEpoch.
+        assert_eq!(
+            service.attempted(&due.job, origin_epoch, Attempt::Saved, clock.monotonic(), &desk.live, storage.as_ref()),
+            Err(CloudError::StaleEpoch)
+        );
+        assert_eq!(
+            service.due(&AccountId::new("acct_a").unwrap(), clock.monotonic()).len(),
+            1,
+            "due job of account A must stay immediately due without backoff penalty after sign-out"
+        );
     }
 }

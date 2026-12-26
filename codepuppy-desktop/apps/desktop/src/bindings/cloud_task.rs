@@ -52,7 +52,9 @@ pub(crate) fn kind_name(kind: Option<&str>) -> Message {
 /// Whether nothing more comes of `run`.
 pub(crate) fn is_over(run: &RunActivity) -> bool {
     match run.phase {
-        RunPhase::Job(JobPhase::Completed) => matches!(run.delivery, Some(Delivery::Saved | Delivery::Failed)),
+        RunPhase::Job(JobPhase::Completed) => {
+            matches!(run.delivery, Some(Delivery::Saved | Delivery::Conflict | Delivery::Failed))
+        }
         RunPhase::Job(phase) => phase.is_terminal(),
         RunPhase::NotReceived => true,
         RunPhase::Unconfirmed | RunPhase::Accepted => false,
@@ -166,6 +168,9 @@ fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
                 is_copied: shown.page.is_copied,
             };
             (done, None)
+        }
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Conflict)) => {
+            (CloudTaskStep::Open, failed(Message::WorkspaceFileCopyTaken))
         }
         (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed)) => {
             (CloudTaskStep::Open, failed(Message::CloudTaskSaveFailed))

@@ -3,19 +3,19 @@
 //! other under one lock, re-read if another process changes the file meanwhile, and carry any
 //! deferred silent changes forward into the next successful commit.
 
-use std::fs;
-use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_workspace::{
-    AppStateCommand, AppStateDocument, AppStateV1, LayoutChange, decode_app_state, encode_app_state,
+    AppStateCommand, AppStateDocument, AppStateV1, CommitOutcome, FileFailure, LayoutChange, UnknownCommit,
+    decode_app_state, encode_app_state,
 };
 
-use crate::io::{WriteHardening, classify, read_raw, write_durable_by};
+use crate::io::{WriteHardening, read_raw};
+use crate::workspace_files::commit_document_bytes;
 
 /// Maximum times an update re-reads when another process changes the file during the commit.
 const EXTERNAL_ATTEMPTS: usize = 64;
@@ -184,53 +184,28 @@ impl AppStateFileStore {
     }
 
     fn replace(&self, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), MutationFailure<PutError>> {
-        write_durable_by(&self.path, bytes, Confidentiality::Ordinary, self.hardening.as_ref(), |new| {
-            self.put(new, expected)
-        })
-    }
-
-    /// Atomically places `new` at `self.path` only while it still holds `expected`. A change made by
-    /// another process in between leaves that process's bytes in place and returns `PutError::Changed`.
-    fn put(&self, new: &Path, expected: Option<&[u8]>) -> Result<(), PutError> {
-        let failed = |error: io::Error| PutError::Storage(classify(&error));
-        let now = match read_raw(&self.path) {
-            Ok(RawReadOutcome::Missing) => None,
-            Ok(RawReadOutcome::Bytes(bytes)) => Some(bytes),
-            Err(failure) => return Err(PutError::Storage(failure)),
-        };
-        if now.as_deref() != expected {
-            return Err(PutError::Changed);
-        }
-        let placed =
-            if expected.is_some() { self.hardening.exchange(new, &self.path) } else { fs::hard_link(new, &self.path) };
-        match (placed, expected) {
-            (Ok(()), Some(expected)) => {
-                if fs::read(new).is_ok_and(|was| was == expected) {
-                    let _ = fs::remove_file(new);
-                    Ok(())
-                } else {
-                    fs::rename(new, &self.path).map_err(failed)?;
-                    Err(PutError::Changed)
-                }
+        let (outcome, staged) =
+            commit_document_bytes(&self.path, expected, bytes, Confidentiality::Ordinary, self.hardening.as_ref());
+        match outcome {
+            CommitOutcome::Saved { .. } => Ok(()),
+            CommitOutcome::Changed { .. } => Err(MutationFailure::definite(PutError::Changed)),
+            CommitOutcome::Failed(failure) => Err(MutationFailure::definite(PutError::Storage(match failure {
+                FileFailure::NoPermission => StorageFailure::PermissionDenied,
+                FileFailure::NotAFile => StorageFailure::NotAFile,
+                FileFailure::Outside => StorageFailure::OutsideDataRoot,
+                FileFailure::Full => StorageFailure::StorageFull,
+                FileFailure::Missing | FileFailure::Device | FileFailure::Changed => StorageFailure::Other,
+            }))),
+            CommitOutcome::Unknown(UnknownCommit::DurabilityUnconfirmed) => Err(MutationFailure::Ambiguous {
+                correlation_id: self.path.display().to_string(),
+                cause: AmbiguousCause::DurabilityUnconfirmed,
+            }),
+            CommitOutcome::Unknown(UnknownCommit::ExchangeUncertain | UnknownCommit::RollbackUnconfirmed) => {
+                Err(MutationFailure::Ambiguous {
+                    correlation_id: staged.as_deref().unwrap_or(&self.path).display().to_string(),
+                    cause: AmbiguousCause::DurabilityUnconfirmed,
+                })
             }
-            (Ok(()), None) => {
-                let _ = fs::remove_file(new);
-                Ok(())
-            }
-            (Err(error), Some(_)) if error.kind() == ErrorKind::NotFound => Err(PutError::Changed),
-            (Err(error), None) if error.kind() == ErrorKind::AlreadyExists => Err(PutError::Changed),
-            (Err(error), _) if error.kind() == ErrorKind::Unsupported => {
-                let now = match read_raw(&self.path) {
-                    Ok(RawReadOutcome::Missing) => None,
-                    Ok(RawReadOutcome::Bytes(bytes)) => Some(bytes),
-                    Err(failure) => return Err(PutError::Storage(failure)),
-                };
-                if now.as_deref() != expected {
-                    return Err(PutError::Changed);
-                }
-                fs::rename(new, &self.path).map_err(failed)
-            }
-            (Err(error), _) => Err(failed(error)),
         }
     }
 }
@@ -239,6 +214,7 @@ impl AppStateFileStore {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::fs;
+    use std::io::{self, ErrorKind};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -289,11 +265,17 @@ mod tests {
             }
 
             fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
-                let n = self.0.fetch_add(1, Ordering::SeqCst);
-                let state = AppStateV1::default().apply(AppStateCommand::SetLastVersion(format!("ext-{n}")));
-                let external = other.with_extension("other-process");
-                fs::write(&external, encode_app_state(&state).unwrap())?;
-                fs::rename(&external, other)?;
+                let is_forward = fs::read(other)
+                    .ok()
+                    .map(|bytes| decode_app_state(&RawReadOutcome::Bytes(bytes)).state())
+                    .is_none_or(|state| !state.surface_diagnostics_opt_in);
+                if is_forward {
+                    let n = self.0.fetch_add(1, Ordering::SeqCst);
+                    let state = AppStateV1::default().apply(AppStateCommand::SetLastVersion(format!("ext-{n}")));
+                    let external = other.with_extension("other-process");
+                    fs::write(&external, encode_app_state(&state).unwrap())?;
+                    fs::rename(&external, other)?;
+                }
                 let aside = other.with_extension("aside");
                 fs::rename(other, &aside)?;
                 fs::rename(one, other)?;
@@ -551,5 +533,214 @@ mod tests {
         let kept = store.update(AppStateCommand::SetLanguage(InterfaceLanguage::English)).unwrap();
         assert_eq!(kept.last_version.as_deref(), Some("0.5.0"));
         assert_eq!(kept.language, Some(InterfaceLanguage::English));
+    }
+
+    #[test]
+    fn repro_app_store_1_rollback_plain_rename_must_not_erase_third_write() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct InterleavedTwoStores {
+            calls: AtomicUsize,
+            store_a: AppStateFileStore,
+            v2_after_swap: Vec<u8>,
+        }
+        impl WriteHardening for InterleavedTwoStores {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // B passed pre-check on v0; A saves language -> v1.
+                    self.store_a.update(AppStateCommand::SetLanguage(InterfaceLanguage::English)).unwrap();
+                }
+                let aside = other.with_extension("swap");
+                fs::rename(other, &aside)?;
+                fs::rename(one, other)?;
+                fs::rename(&aside, one)?;
+                if n == 0 {
+                    // Between B's exchange and B's put-back, A's third write (language + sidebar) succeeds.
+                    let tmp = other.with_extension("third");
+                    fs::write(&tmp, &self.v2_after_swap)?;
+                    fs::rename(&tmp, other)?;
+                }
+                Ok(())
+            }
+        }
+
+        let (_root, layout, hardening) = root("app-repro-1");
+        let store_a = AppStateFileStore::new(&layout, hardening.clone());
+        let v0 = store_a.update(AppStateCommand::CompleteOnboarding).unwrap();
+        let v2 = v0
+            .apply(AppStateCommand::SetLanguage(InterfaceLanguage::English))
+            .apply(AppStateCommand::ChangeSidebar(LayoutChange::CloseSidebar(true)));
+        let hook = Arc::new(InterleavedTwoStores {
+            calls: AtomicUsize::new(0),
+            store_a: store_a.clone(),
+            v2_after_swap: encode_app_state(&v2).unwrap(),
+        });
+        let store_b = AppStateFileStore::new(&layout, hook);
+        let chosen = model("fable");
+        store_b.update(AppStateCommand::SetSelectedModel(Some(chosen.clone()))).unwrap();
+
+        let final_state = AppStateFileStore::new(&layout, hardening).read().unwrap().state();
+        assert_eq!(final_state.language, Some(InterfaceLanguage::English), "A's language must stand");
+        assert!(final_state.sidebar.is_closed, "A's sidebar saved after B's exchange must stand");
+        assert_eq!(final_state.window.selected_model, Some(chosen), "B's model must stand");
+    }
+
+    #[test]
+    fn repro_app_store_2_windows_unsupported_exchange_two_stores_must_not_overwrite() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        // Windows port simulation (`ReplaceFileW` with sibling backup reclaimed into `one`, matching
+        // `codepuppy-platform/src/hardening.rs::windows_replace::exchange`). Unverified on Windows.
+        struct SpinSyncedWindowsReplacePort {
+            arrived: AtomicUsize,
+            fs_lock: Mutex<()>,
+        }
+        impl WriteHardening for SpinSyncedWindowsReplacePort {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+                let n = self.arrived.fetch_add(1, Ordering::SeqCst) + 1;
+                let target = if n % 2 == 1 { n + 1 } else { n };
+                let deadline = Instant::now() + Duration::from_millis(50);
+                while self.arrived.load(Ordering::SeqCst) < target && Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+                let _g = self.fs_lock.lock().unwrap();
+                let backup = one.with_file_name(format!(
+                    "{}{}",
+                    codepuppy_workspace::COMMIT_WINBAK_PREFIX,
+                    one.file_name().unwrap().to_str().unwrap()
+                ));
+                fs::rename(other, &backup)?;
+                fs::rename(one, other)?;
+                fs::rename(&backup, one)
+            }
+        }
+
+        let (_root, layout, hardening) = root("app-repro-2");
+        let shared = Arc::new(SpinSyncedWindowsReplacePort { arrived: AtomicUsize::new(0), fs_lock: Mutex::new(()) });
+        let chosen = model("fable");
+        for round in 0..40 {
+            let seed = AppStateFileStore::new(&layout, hardening.clone());
+            let _ = fs::remove_file(seed.path());
+            seed.update(AppStateCommand::CompleteOnboarding).unwrap();
+            let store_a = AppStateFileStore::new(&layout, shared.clone());
+            let store_b = AppStateFileStore::new(&layout, shared.clone());
+            let chosen_b = chosen.clone();
+            std::thread::scope(|scope| {
+                let a = scope.spawn(move || store_a.update(AppStateCommand::SetLanguage(InterfaceLanguage::English)));
+                let b = scope.spawn(move || store_b.update(AppStateCommand::SetSelectedModel(Some(chosen_b))));
+                a.join().unwrap().unwrap();
+                b.join().unwrap().unwrap();
+            });
+            let state = seed.read().unwrap().state();
+            assert_eq!(
+                (state.onboarding_completed, state.language, state.window.selected_model),
+                (true, Some(InterfaceLanguage::English), Some(chosen.clone())),
+                "round {round}: two stores on Windows ReplaceFileW port must keep all writes"
+            );
+        }
+    }
+
+    #[test]
+    fn repro_app_store_3_failed_rollback_must_keep_original_and_report_unknown_with_place() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct LockDirAfterFirstSwap {
+            calls: AtomicUsize,
+            damaged: Vec<u8>,
+        }
+        impl WriteHardening for LockDirAfterFirstSwap {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    fs::write(other, &self.damaged)?;
+                    let aside = other.with_extension("swap");
+                    fs::rename(other, &aside)?;
+                    fs::rename(one, other)?;
+                    fs::rename(&aside, one)?;
+                    let parent = other.parent().unwrap();
+                    let mut perms = fs::metadata(parent).unwrap().permissions();
+                    perms.set_readonly(true);
+                    fs::set_permissions(parent, perms)?;
+                    return Ok(());
+                }
+                Err(io::Error::from(ErrorKind::PermissionDenied))
+            }
+        }
+
+        let (_root, layout, hardening) = root("app-repro-3");
+        let seed = AppStateFileStore::new(&layout, hardening);
+        seed.update(AppStateCommand::CompleteOnboarding).unwrap();
+        let damaged = b"{corrupt-original-must-survive".to_vec();
+        let parent = seed.path().parent().unwrap().to_path_buf();
+        let failing = AppStateFileStore::new(
+            &layout,
+            Arc::new(LockDirAfterFirstSwap { calls: AtomicUsize::new(0), damaged: damaged.clone() }),
+        );
+        let result = failing.update(AppStateCommand::SetLanguage(InterfaceLanguage::Chinese));
+        let mut perms = fs::metadata(&parent).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&parent, perms).unwrap();
+
+        match result {
+            Err(AppStateWriteError::Write(MutationFailure::Ambiguous { correlation_id, .. })) => {
+                assert_eq!(
+                    fs::read(&correlation_id).unwrap(),
+                    damaged,
+                    "original swapped into temp must be kept at the reported place: {correlation_id}"
+                );
+            }
+            other => panic!("failed rollback must report Unknown/Ambiguous with temp place, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repro_app_store_4_non_unsupported_exchange_errnos_must_fall_back() {
+        struct RawErrnoExchange(i32);
+        impl WriteHardening for RawErrnoExchange {
+            fn restrict_to_owner(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync_directory(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn exchange(&self, _: &Path, _: &Path) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(self.0))
+            }
+        }
+
+        let (_root, layout, hardening) = root("app-repro-4");
+        let seed = AppStateFileStore::new(&layout, hardening);
+        seed.update(AppStateCommand::CompleteOnboarding).unwrap();
+        // EINVAL=22, Linux ENOSYS=38, Darwin ENOTSUP=45, Darwin ENOSYS=78, Linux EOPNOTSUPP=95, Darwin EOPNOTSUPP=102.
+        for (i, errno) in [22, 38, 45, 78, 95, 102].into_iter().enumerate() {
+            let store = AppStateFileStore::new(&layout, Arc::new(RawErrnoExchange(errno)));
+            let version = format!("0.5.{i}");
+            let saved = store
+                .update(AppStateCommand::SetLastVersion(version.clone()))
+                .unwrap_or_else(|err| panic!("exchange errno {errno} must fall back, got: {err:?}"));
+            assert_eq!(saved.last_version.as_deref(), Some(version.as_str()));
+        }
+        assert_eq!(fs::read_dir(seed.path().parent().unwrap()).unwrap().count(), 1, "no temporary file remains");
     }
 }

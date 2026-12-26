@@ -92,7 +92,7 @@ fn clear_gates() -> &'static Mutex<HashMap<PathBuf, Arc<ClearGate>>> {
 pub(crate) fn clear_gate_for_root(root: &Path) -> Arc<ClearGate> {
     let key = normalize_root(root);
     let mut table = clear_gates().lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(table.entry(key).or_insert_with(ClearGate::new))
+    Arc::clone(table.entry(key).or_default())
 }
 
 /// Keeps a host's [`ClearGate`] bound to its data root for the lifetime of the host.

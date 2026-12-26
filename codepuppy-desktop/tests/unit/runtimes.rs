@@ -333,7 +333,7 @@ fn a_data_clear_waits_for_real_pinned_runtime_fetch_mid_write_and_aborts_if_stuc
         !matches!(completed, Some(ClearPhase::Completed { .. })),
         "data clear must not report Completed while real PinnedFiles thread is mid-write: {completed:?}"
     );
-    let err = begun.err().expect("stuck download must fail begin_clear");
+    let err = begun.expect_err("stuck download must fail begin_clear");
     let words =
         crate::bindings::status::failure_words(&err, &codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::ZhCn));
     assert!(

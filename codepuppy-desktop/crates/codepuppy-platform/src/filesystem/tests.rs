@@ -396,6 +396,97 @@ fn repository(tag: &str, files: &[(&str, &str)]) -> (Scratch, WorkspaceGit) {
     (scratch, git)
 }
 
+/// Minimal `FileReplacePort` stub for `codepuppy-platform` unit tests: exercises `WorkspaceGit::revert_with`'s
+/// `WriteToPath` callback and `ExpectedTarget` contract without duplicating `codepuppy-storage`'s executor.
+struct TestGitStore;
+
+impl FileReplacePort for TestGitStore {
+    fn replace(
+        &self,
+        _: &CanonicalDirectory,
+        _: &str,
+        _: Option<&[u8]>,
+        _: &[u8],
+    ) -> Result<(), codepuppy_contracts::primitives::MutationFailure<FileFailure>> {
+        Ok(())
+    }
+
+    fn commit_file(&self, request: &mut FileCommitRequest<'_>, files: &dyn FolderFilesPort) -> CommitOutcome {
+        let CommitSource::WriteToPath(writer) = &mut request.source else {
+            return CommitOutcome::Failed(FileFailure::Device);
+        };
+        let target = Path::new(request.root.as_str()).join(request.place);
+        let Some(parent) = target.parent() else { return CommitOutcome::Failed(FileFailure::Outside) };
+        if !parent.exists() {
+            if !matches!(request.expected, ExpectedTarget::Absent) {
+                return CommitOutcome::Changed {
+                    match_kind: codepuppy_workspace::TargetMatch::Absent,
+                    unproven: Vec::new(),
+                };
+            }
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                return CommitOutcome::Failed(failure_of(err.kind()));
+            }
+        }
+        let staged = parent.join(format!(".test-git-stage-{}", std::process::id()));
+        let _ = std::fs::remove_file(&staged);
+        if let Err(err) = std::fs::File::create(&staged) {
+            return CommitOutcome::Failed(failure_of(err.kind()));
+        }
+        if let Err(err) = writer(&staged) {
+            let _ = std::fs::remove_file(&staged);
+            return CommitOutcome::Failed(err);
+        }
+        let observed = match std::fs::symlink_metadata(&target) {
+            Err(err) if err.kind() == ErrorKind::NotFound => codepuppy_workspace::TargetState::Absent,
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged);
+                return CommitOutcome::Failed(failure_of(err.kind()));
+            }
+            Ok(meta) if meta.is_dir() => codepuppy_workspace::TargetState::OtherObject {
+                kind: ObjectKind::Directory,
+                version: Some(FileVersion::Digest(RevisionToken::of_bytes(b"a folder"))),
+            },
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&target).unwrap();
+                let bytes = link.into_os_string().into_encoded_bytes();
+                codepuppy_workspace::TargetState::OtherObject {
+                    kind: ObjectKind::Symlink,
+                    version: Some(FileVersion::Digest(RevisionToken::of_bytes(&[b"a link to ", &*bytes].concat()))),
+                }
+            }
+            Ok(meta) => {
+                let stamp = files.git_stamp(&target, &target);
+                let digest = (meta.len() <= SEEN_BYTES)
+                    .then(|| std::fs::read(&target).ok().map(|b| RevisionToken::of_bytes(&b)))
+                    .flatten();
+                codepuppy_workspace::TargetState::RegularFile {
+                    identity: files.object_facts(&target).and_then(|f| f.identity),
+                    bytes: meta.len(),
+                    digest,
+                    stamp,
+                }
+            }
+        };
+        let m = codepuppy_workspace::compare_target(&request.expected, &observed);
+        if m.is_conflict() {
+            let _ = std::fs::remove_file(&staged);
+            return CommitOutcome::Changed { match_kind: m, unproven: Vec::new() };
+        }
+        match std::fs::rename(&staged, &target) {
+            Ok(()) => CommitOutcome::Saved { new_identity: None, unproven: Vec::new() },
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged);
+                CommitOutcome::Failed(failure_of(err.kind()))
+            }
+        }
+    }
+}
+
+fn git_revert(git: &WorkspaceGit, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+    git.revert_with(path, seen, &TestGitStore, &PlatformWorkspaceFs)
+}
+
 /// Does this to the file at `path` as the list shows it now.
 fn act(
     git: &WorkspaceGit,
@@ -447,17 +538,17 @@ fn changes_are_listed_shown_staged_and_reverted_one_file_at_a_time() {
     assert_eq!(git.hunks("old.txt").unwrap()[0].lines, [(GitLineKind::Removed, String::from("old"))]);
 
     // `[1]` is a name here, not a pattern that would also reach `1.md`.
-    act(&git, WorkspaceGit::revert, "报告 [1].md").unwrap();
+    act(&git, git_revert, "报告 [1].md").unwrap();
     assert_eq!(std::fs::read_to_string(scratch.path().join("报告 [1].md")).unwrap(), "甲\n");
     act(&git, WorkspaceGit::stage, "src/lib.rs").unwrap();
     act(&git, WorkspaceGit::stage, "old.txt").unwrap();
     assert_eq!(listed(&git), all[..1], "what is staged differs from the working tree no more");
     // Reverting puts back what was staged, not the last commit.
     put(&scratch, "src/lib.rs", "gone\n");
-    act(&git, WorkspaceGit::revert, "src/lib.rs").unwrap();
+    act(&git, git_revert, "src/lib.rs").unwrap();
     assert_eq!(std::fs::read_to_string(scratch.path().join("src/lib.rs")).unwrap(), "one\n2\nthree\nfour\n");
 
-    assert_eq!(act(&git, WorkspaceGit::revert, "new/file.txt"), Err(GitError::Refused));
+    assert_eq!(act(&git, git_revert, "new/file.txt"), Err(GitError::Refused));
     assert!(scratch.path().join("new/file.txt").exists(), "reverting a new file never deletes it");
 }
 
@@ -472,7 +563,7 @@ fn what_was_saved_since_a_change_was_listed_is_neither_put_back_nor_staged() {
     let drawn = seen("a.txt");
     // As long as before.
     put(&scratch, "a.txt", "ours\n");
-    assert_eq!(git.revert("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "a.txt", drawn.as_ref()), Err(GitError::Changed));
     assert_eq!(git.stage("a.txt", drawn.as_ref()), Err(GitError::Changed));
     assert_eq!((read("a.txt").as_str(), &*staged("a.txt")), ("ours\n", &b"a\n"[..]));
     // Written again as it was, it is what was seen.
@@ -484,10 +575,10 @@ fn what_was_saved_since_a_change_was_listed_is_neither_put_back_nor_staged() {
     std::fs::remove_file(scratch.path().join("gone.txt")).unwrap();
     assert_eq!(seen("gone.txt"), None);
     put(&scratch, "gone.txt", "new\n");
-    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "gone.txt", None), Err(GitError::Changed));
     std::fs::remove_file(scratch.path().join("gone.txt")).unwrap();
     put(&scratch, "gone.txt/kept", "kept\n");
-    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "gone.txt", None), Err(GitError::Changed));
     assert_eq!(read("gone.txt/kept"), "kept\n");
     git.stage("gone.txt", None).unwrap();
 
@@ -501,7 +592,7 @@ fn what_was_saved_since_a_change_was_listed_is_neither_put_back_nor_staged() {
     let drawn = seen("large.bin");
     large(2);
     assert_eq!(git.stage("large.bin", drawn.as_ref()), Err(GitError::Changed));
-    git.revert("large.bin", seen("large.bin").as_ref()).unwrap();
+    git_revert(&git, "large.bin", seen("large.bin").as_ref()).unwrap();
     assert_eq!(read("large.bin"), "large\n");
 }
 
@@ -521,11 +612,11 @@ fn what_is_saved_while_git_works_on_a_file_stays() {
     put(&scratch, "a.txt", "mine\n");
     let drawn = seen("a.txt");
     saves("smudge", "a.txt");
-    assert_eq!(git.revert("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "a.txt", drawn.as_ref()), Err(GitError::Changed));
     assert_eq!(read("a.txt"), "theirs\n");
     std::fs::remove_file(place("gone.txt")).unwrap();
     saves("smudge", "gone.txt");
-    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(git_revert(&git, "gone.txt", None), Err(GitError::Changed));
     assert_eq!(read("gone.txt"), "theirs\n");
     put(&scratch, "a.txt", "mine\n");
     saves("clean", "a.txt");
@@ -555,7 +646,7 @@ fn a_file_that_is_put_back_is_as_git_has_it() {
     put(&scratch, "a.txt", "mine\n");
     std::fs::remove_dir_all(place("deep")).unwrap();
     for path in ["run.sh", "a.txt", "deep/er/gone.txt"] {
-        act(&git, WorkspaceGit::revert, path).unwrap();
+        act(&git, git_revert, path).unwrap();
     }
     assert_eq!((is_run("run.sh"), is_run("a.txt")), (true, false));
     assert_eq!(std::fs::read(place("a.txt")).unwrap(), b"a\r\n");
@@ -574,7 +665,7 @@ fn git_never_reaches_outside_the_workspace_or_into_its_own_storage() {
     assert_eq!(listed(&inner), [(String::from("a.txt"), GitChangeKind::Modified, 1, 1)]);
     assert_eq!((git.prefix(), inner.prefix()), (Ok(String::new()), Ok(String::from("inner/"))));
     for path in ["../b.txt", "/etc/hosts", ".git/config", "sub/.GIT/config", "", "."] {
-        for refused in [inner.stage(path, None), inner.revert(path, None), inner.hunks(path).map(drop)] {
+        for refused in [inner.stage(path, None), git_revert(&inner, path, None), inner.hunks(path).map(drop)] {
             assert_eq!(refused, Err(GitError::Outside), "{path}");
         }
     }
@@ -596,7 +687,7 @@ fn a_file_behind_a_link_out_of_the_workspace_is_neither_staged_nor_reverted() {
     std::fs::remove_dir_all(scratch.path().join("folder")).unwrap();
     std::os::unix::fs::symlink(away.path(), scratch.path().join("folder")).unwrap();
     assert_eq!(git.stage("folder/a.txt", None), Err(GitError::Outside));
-    assert_eq!(git.revert("folder/a.txt", None), Err(GitError::Outside));
+    assert_eq!(git_revert(&git, "folder/a.txt", None), Err(GitError::Outside));
     assert_eq!(std::fs::read_to_string(away.path().join("a.txt")).unwrap(), "theirs\n");
 }
 
@@ -648,4 +739,49 @@ fn a_file_closed_to_the_user_is_told_from_one_that_cannot_be_read() {
     allow(&folder, 0o700);
     assert_eq!(closed, (Err(PreviewReadError::NoPermission), Err(PreviewReadError::NoPermission)));
     assert_eq!(read().unwrap().concat(), b"note");
+}
+
+/// (d) Dangling symlink: place_below must resolve the symlink target (rejecting escapes, pointing inside for interior).
+#[cfg(unix)]
+#[test]
+fn repro_d_dangling_symlink_place_resolves_target_and_blocks_escape() {
+    let (scratch, outside) = (Scratch::new("dangling"), Scratch::new("dangling-outside"));
+    std::os::unix::fs::symlink(outside.path().join("escape.txt"), scratch.path().join("escape.txt")).unwrap();
+    std::os::unix::fs::symlink(scratch.path().join("sub/target.txt"), scratch.path().join("link.txt")).unwrap();
+    assert_eq!(
+        PlatformWorkspaceFs.place(&root(&scratch), "escape.txt"),
+        Err(FileFailure::Outside),
+        "dangling symlink outside workspace must be rejected"
+    );
+    assert_eq!(
+        PlatformWorkspaceFs.place(&root(&scratch), "link.txt").as_deref(),
+        Ok("sub/target.txt"),
+        "dangling symlink inside workspace must resolve to its target"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn copy_attributes_preserves_xattr_and_resource_fork_without_touching_data() {
+    let scratch = Scratch::new("xattr-rsrc");
+    let orig = scratch.path().join("orig.sh");
+    let copy = scratch.path().join("copy.sh");
+    std::fs::write(&orig, "old\n").unwrap();
+    std::fs::write(&copy, "new\n").unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "user.codepuppy.test", "kept"])
+            .arg(&orig)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(format!("{}/..namedfork/rsrc", orig.display()), b"rsrc-payload").unwrap();
+    PlatformWorkspaceFs.copy_attributes(&orig, &copy);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "new\n");
+    let xval =
+        std::process::Command::new("/usr/bin/xattr").args(["-p", "user.codepuppy.test"]).arg(&copy).output().unwrap();
+    assert!(xval.status.success());
+    assert_eq!(String::from_utf8_lossy(&xval.stdout).trim(), "kept");
+    assert_eq!(std::fs::read(format!("{}/..namedfork/rsrc", copy.display())).unwrap(), b"rsrc-payload");
 }

@@ -1,0 +1,20 @@
+# Synthetic Codex custom subagent fixture checked against
+# https://developers.openai.com/codex/subagents (2026-12-25)
+name = "security_auditor"
+description = "Read-only security audit of code changes and dependencies."
+model = "gpt-5.4"
+model_reasoning_effort = "high"
+sandbox_mode = "read-only"
+nickname_candidates = ["Security Auditor"]
+
+developer_instructions = """
+You are a read-only security auditor.
+Prioritize auth boundaries, secret handling, and path traversal risks.
+"""
+
+[mcp_servers.inline_secret]
+command = "node"
+args = ["audit.js"]
+
+[mcp_servers.inline_secret.env]
+AUDIT_KEY = "CANARY_CODEX_AGENT_INLINE_SECRET_010"

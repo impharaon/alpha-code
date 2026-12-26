@@ -4,15 +4,6 @@ use codepuppy_extensions::project_extensions::{Asks, ProjectExtensions, question
 
 use super::*;
 
-/// The parts of a package that run something.
-const RUNS: [LedgerComponentKind; 5] = [
-    LedgerComponentKind::Mcp,
-    LedgerComponentKind::Hook,
-    LedgerComponentKind::Lsp,
-    LedgerComponentKind::Monitor,
-    LedgerComponentKind::HostPlugin,
-];
-
 impl Committed {
     /// The projects the engine runs what is their own of.
     pub(super) fn trusted_projects(&self) -> BTreeSet<&str> {
@@ -47,7 +38,7 @@ impl ExtensionsHost {
         };
         // Its own plugins are among what was found.
         let runs = |row: &&LedgerPackage| {
-            row.enabled && row.content.is_some() && row.components.iter().any(|part| RUNS.contains(&part.kind))
+            row.enabled && row.content.is_some() && row.components.iter().any(|part| part.kind.runs())
         };
         let own = self.committed.packages.iter().filter(|row| row.project_path.as_ref() == Some(directory));
         found.packages = own.filter(runs).map(|row| self.texts(row, language).0).collect();
@@ -69,18 +60,5 @@ impl ExtensionsHost {
             ProjectTrustRecord { project, path, decision, prompt_version: TRUST_PROMPT_VERSION, decided_at: at };
         let committed = self.db(at)?.record_project_trust_tx(&record)?;
         self.settle(committed, at)
-    }
-
-    pub(super) fn trust_of(&self, package: &LedgerPackage) -> ProjectTrustState {
-        let InstallScope::Project { project_id } = &package.key.scope else { return ProjectTrustState::NotRequired };
-        match self.committed.trust.get(project_id) {
-            Some(TrustDecision::Trusted) => ProjectTrustState::Trusted,
-            Some(_) => ProjectTrustState::Denied,
-            None => ProjectTrustState::Undecided,
-        }
-    }
-
-    pub(super) fn trusts(&self, directory: &str) -> bool {
-        self.committed.trusted_projects().contains(directory)
     }
 }

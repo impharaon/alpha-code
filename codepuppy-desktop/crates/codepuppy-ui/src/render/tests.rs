@@ -466,16 +466,17 @@ fn an_approval_without_always_allow_offers_only_once_and_deny() {
 }
 
 #[test]
-fn escape_returns_focus_to_the_composer_then_collapses_without_answering() {
+fn escape_returns_focus_to_the_composer_and_never_dismisses_or_answers() {
     assert_eq!(handle_approval_escape(false), ApprovalEscapeOutcome::ReturnFocusToComposer);
-    assert_eq!(handle_approval_escape(true), ApprovalEscapeOutcome::Dismiss);
+    assert_eq!(handle_approval_escape(true), ApprovalEscapeOutcome::ReturnFocusToComposer);
     let mut rt = runtime(Page::new(conversation(RiskClassification::High, true)));
     tab_to(&mut rt, &approval_part_key(BAR, "deny"));
     key(&mut rt, Key::Escape);
     assert_eq!(focused(&rt).as_deref(), Some(COMPOSER));
     assert_eq!(rt.state.escapes, [ApprovalEscapeOutcome::ReturnFocusToComposer]);
     key(&mut rt, Key::Escape);
-    assert_eq!(rt.state.escapes.last(), Some(&ApprovalEscapeOutcome::Dismiss));
+    assert_eq!(focused(&rt).as_deref(), Some(COMPOSER));
+    assert_eq!(rt.state.escapes.last(), Some(&ApprovalEscapeOutcome::ReturnFocusToComposer));
     assert!(rt.state.intents.is_empty(), "Escape never answers the request: {:?}", rt.state.intents);
 }
 

@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::ResolvedDataLayout;
-use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::EngineApproval;
 use codepuppy_engine::sidecar_wire::{
     PackageFoldersQuestion, PackageManagerAuthorization, PackageManagerControl, PackageManagerReply,
@@ -23,6 +22,7 @@ use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, WorkspaceP
 use codepuppy_platform::package_managers::{
     Called, Destination, EnginePackageManagers, Landed, PackageStop, ShellCommand,
 };
+use codepuppy_storage::runtime_snapshot::read_published;
 use codepuppy_storage::{ExtensionRuntimeSnapshotStore, WriteLocationsStore};
 
 use super::free_places::locations;
@@ -252,8 +252,9 @@ impl PackageCommands {
     }
 }
 
-/// The commands the installed extensions declare. None when it cannot be told: they stay in the fence.
+/// The commands the installed extensions declare that count for the engine. None when it cannot be told: they stay in
+/// the fence.
 fn declared(extensions: &ExtensionRuntimeSnapshotStore) -> Vec<Vec<String>> {
-    let Ok(RawReadOutcome::Bytes(bytes)) = extensions.read() else { return Vec::new() };
-    serde_json::from_slice(&bytes).map(|snapshot| declared_commands(&snapshot)).unwrap_or_default()
+    let installed = read_published(extensions.path()).unwrap_or_default();
+    declared_commands(installed.packages.iter().flat_map(|package| package.live("mcp")))
 }

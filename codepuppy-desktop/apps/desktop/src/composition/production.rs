@@ -847,10 +847,9 @@ pub fn production_ports(
     let runtimes = engine.as_ref().and_then(|engine| engine.runtimes());
     let runtimes =
         runtimes.map(|seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn RuntimesPort>);
-    let connectors = engine.clone().map(|engine| {
-        let packages = composition.runtime_snapshot.clone();
-        Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), packages, egress.desk()))
-    });
+    let connectors = engine.clone();
+    let connectors =
+        connectors.map(|engine| Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), egress.desk())));
     if let Some(desk) = egress.desk() {
         desk.send_engines_to(Arc::new(EngineDestinations {
             account: Arc::clone(&link),

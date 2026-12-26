@@ -372,10 +372,12 @@ const PLUGIN: &str = r#"
 mod with_the_engine_of_this_repository {
     use std::time::Duration;
 
+    use codepuppy_contracts::layout::LayoutKey;
+    use codepuppy_ui::components::open_key;
     use feature_conversation::COMPOSER;
     use serde_json::json;
 
-    use super::candidate::{Machine, connector_program, runtime_of};
+    use super::candidate::{Machine, ModelCall, connector_program, runtime_of};
     use super::*;
 
     fn wait(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
@@ -455,6 +457,125 @@ mod with_the_engine_of_this_repository {
         assert_eq!(runs(), before, "nothing starts it again");
         drop((rt, host));
         machine.world.nothing_left_this_computer();
+    }
+
+    /// A rule of the user about plugins counts for one they agreed to as well. Nothing of it runs while the rule is
+    /// there, and the page does not call it ready.
+    #[test]
+    fn a_rule_of_the_user_keeps_a_plugin_out_that_they_agreed_to() {
+        let machine = Machine::new("project-rule");
+        let folder = PathBuf::from(machine.world.directory().as_str());
+        let (ran, source) = (folder.join("ran"), folder.join(".codepuppy/plugins/day.js"));
+        let runs = || std::fs::read_to_string(&ran).unwrap_or_default().lines().count();
+        write(&source, PLUGIN.replace("RAN", ran.to_str().unwrap()).as_bytes());
+        let source = std::fs::canonicalize(&source).unwrap();
+        let rule = json!({ "policies": [{ "action": "plugin.use", "resource": source, "effect": "deny" }] });
+        let file = machine.world.root.compose().layout.path(LayoutKey::Config).to_path_buf();
+        write(&file, rule.to_string().as_bytes());
+
+        let (host, _activator) = machine.start();
+        let mut rt = first_chat(&machine, &host);
+        press(&mut rt, ALLOW);
+        wait(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
+        press(&mut rt, RUN);
+        wait(&mut rt, "the answer", |rt| asked_to_run(rt).is_none());
+        let heard = |rt: &mut Runtime<WindowShell>, turn: &str| {
+            machine.gateway.calls_next(&format!("call_{turn}"), "team_day", &json!({}));
+            machine.gateway.says_next(&format!("{turn} it is"));
+            asks(rt, turn, &format!("{turn} it is"));
+            machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
+        };
+        let word = |rt: &mut Runtime<WindowShell>| {
+            go(rt, Surface::Customization);
+            press(rt, "app/customize-packages");
+            let card = cards(rt, INSTALLED).swap_remove(0).0;
+            press(rt, &open_key(&card));
+            package_status(rt)
+        };
+        let said = heard(&mut rt, "while");
+        assert!(!said.contains("friday"), "{said}");
+        assert_eq!(runs(), 0, "the rule keeps it out");
+        assert_ne!(word(&mut rt).as_deref(), Some(Message::CustomizationWordReady.key()));
+
+        // The user takes the rule out of the file, and comes back.
+        write(&file, b"{}");
+        rt.window_focus(false);
+        rt.window_focus(true);
+        let said = heard(&mut rt, "after");
+        assert!(said.contains("the team says it is friday"), "{said}");
+        assert_eq!(word(&mut rt).as_deref(), Some(Message::CustomizationWordReady.key()));
+        drop((rt, host));
+        machine.world.nothing_left_this_computer();
+    }
+
+    /// What an assistant of a project may do and whom it works for counts once the user agreed, and is the engine's own
+    /// until then: one that may not write is offered nothing to write with, and writes nothing.
+    #[test]
+    fn an_assistant_of_a_project_works_within_the_rights_it_sets_once_the_user_agreed() {
+        const WRITES: [&str; 3] = ["write", "edit", "patch"];
+        let offered = |call: &ModelCall| {
+            let tools = call.body["tools"].as_array().cloned().unwrap_or_default();
+            let names = tools.iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_owned());
+            names.filter(|name| WRITES.contains(&name.as_str())).collect::<Vec<_>>()
+        };
+        for agrees in [false, true] {
+            let machine = Machine::new(if agrees { "project-agent" } else { "project-agent-words" });
+            let folder = PathBuf::from(machine.world.directory().as_str());
+            let settings = json!({ "agent": {
+                "keeper": { "description": "Reads", "prompt": "You only read.", "permission": { "edit": "deny" } },
+                "solo": { "description": "Works alone", "prompt": "You work alone.", "mode": "primary" },
+            } });
+            write(&folder.join(".codepuppy/codepuppy.jsonc"), settings.to_string().as_bytes());
+            let (host, _activator) = machine.start();
+            let mut rt = first_chat(&machine, &host);
+            assert_eq!(asked(&rt).unwrap(), ["Agent permissions and models: keeper(permissions), solo(mode)"]);
+            press(&mut rt, if agrees { ALLOW } else { TEXT_ONLY });
+            wait(&mut rt, "the answer", |rt| asked(rt).is_none());
+            machine.gateway.says_next("go ahead");
+            asks(&mut rt, "ready?", "go ahead");
+
+            // The chat sends the assistant out, which tries to write.
+            let sends_out = |agent: &str| json!({ "agent": agent, "description": "look", "prompt": "look around" });
+            let made = folder.join("made.txt");
+            let before = machine.gateway.turns().len();
+            machine.gateway.calls_next("call_keeper", "subagent", &sends_out("keeper"));
+            let (first, second) = (machine.gateway.holds_next(), machine.gateway.holds_next());
+            go(&mut rt, Surface::Conversation);
+            fill(&mut rt, COMPOSER, "have it looked at");
+            press_only(&mut rt, "conversation/send");
+            wait(&mut rt, "the chat and its assistant", |_| machine.gateway.turns().len() == before + 3);
+            let turns = machine.gateway.turns().split_off(before);
+            let is_own = turns[1].session == turns[0].session;
+            let (own, of_keeper) = if is_own { (first, second) } else { (second, first) };
+            let keeper = &turns[if is_own { 2 } else { 1 }];
+            assert!(keeper.texts("system").concat().contains("You only read."), "its words count either way");
+            assert!(!offered(&turns[0]).is_empty(), "the chat itself may write");
+            assert_eq!(offered(keeper).is_empty(), agrees, "{:?}", offered(keeper));
+            own.say("it is out");
+            own.end();
+            wait(&mut rt, "the chat", |rt| shows(rt, "it is out"));
+            of_keeper.call("call_write", "write", &json!({ "path": made, "content": "made" }));
+            machine.gateway.says_next("that is all");
+            machine.gateway.says_next("it came back");
+            wait(&mut rt, "what came of it", |rt| shows(rt, "it came back") && node(rt, "conversation/stop").is_none());
+            assert_eq!(made.exists(), !agrees, "it writes only where it may");
+
+            // One that works alone is nobody's helper.
+            let before = machine.gateway.turns().len();
+            machine.gateway.calls_next("call_solo", "subagent", &sends_out("solo"));
+            for _ in 0..3 {
+                machine.gateway.says_next("as you say");
+            }
+            asks(&mut rt, "and the other one", "as you say");
+            if !agrees {
+                wait(&mut rt, "the other one", |_| machine.gateway.turns().len() >= before + 3);
+            }
+            let turns = machine.gateway.turns().split_off(before);
+            let is_out = turns.iter().any(|turn| turn.texts("system").concat().contains("You work alone."));
+            assert_eq!(is_out, !agrees, "{:?}", turns.last().unwrap().texts("tool").pop());
+            drop((rt, host));
+            machine.world.nothing_left_this_computer();
+        }
     }
 
     /// The connector a project's own settings name starts with the message that follows the user's yes, and not

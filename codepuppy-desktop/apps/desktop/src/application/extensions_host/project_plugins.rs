@@ -20,7 +20,7 @@ impl ExtensionsHost {
     /// Whether `package` is a file of the user whose code they have not agreed to. There is nothing to install it
     /// from: it goes on once they agree.
     pub(super) fn awaits_code_consent(&self, package: &LedgerPackage) -> bool {
-        package.content.is_none() && self.consent_of(package) == McpSkillConsentState::Pending
+        package.content.is_none() && self.committed.consent_of(package) == McpSkillConsentState::Pending
     }
 
     /// Records whether the code of `plugins` of `project` at `path` may run. A running engine is replaced for it

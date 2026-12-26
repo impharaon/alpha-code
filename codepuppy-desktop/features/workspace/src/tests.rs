@@ -414,9 +414,16 @@ fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
     });
     let between = [DiffRow::Fold { count: 37, opens: false }, line(DiffLineTint::Added, 40, "more();")];
     assert_eq!(lines(&view(&later))[3..], between);
+    let cut = ViewProps { omitted_diff_lines: 42, ..props.clone() };
+    let cut_tree = view(&cut);
+    assert_eq!(cut_tree.validate(), Ok(()));
+    assert!(cut_tree.find("workspace/hunks-omitted").is_some());
+    let cut_rt = runtime(cut_tree, Locale::ZhCn);
+    assert!(cut_rt.elements().iter().any(|info| info.text.as_deref() == Some("… +42")));
     // Without a selected change no diff is drawn.
     let unselected = view(&ViewProps { selected_change: None, ..props.clone() });
     assert!(unselected.find(HUNKS_KEY).is_none());
+    assert!(unselected.find("workspace/hunks-omitted").is_none());
     let none = view(&ViewProps { changes: Some(Vec::new()), ..props.clone() });
     assert!(none.find("workspace/changes-none").is_some() && none.find(CHANGES_KEY).is_none());
 
@@ -1341,14 +1348,16 @@ fn a_file_of_data_stands_as_what_it_is() {
     let note = |page: &Node| <&PreviewFrame>::try_from(page.find(PREVIEW_SURFACE_KEY).unwrap()).unwrap().note.clone();
     let rows: Arc<[Vec<String>]> =
         [["Region", "Total"], ["North", "12"]].map(|row| row.map(str::to_owned).to_vec()).into();
-    let table = |more| TextLaid::Table { rows: Arc::clone(&rows), more };
-    let page = view(&props(table(false), false));
+    let table = |more, more_columns| TextLaid::Table { rows: Arc::clone(&rows), more, more_columns };
+    let page = view(&props(table(false, false), false));
     assert_eq!(note(&page), None);
     let rt = runtime(page, Locale::ZhCn);
     assert!(has(&rt, "workspace/preview-table") && rt.find("workspace/preview-text").is_none());
     let words = |rt: &Runtime<Window>| rt.elements().into_iter().filter_map(|info| info.text).collect::<Vec<_>>();
     assert!(["Region", "Total", "North", "12"].iter().all(|cell| words(&rt).iter().any(|word| word == cell)));
-    assert_eq!(note(&view(&props(table(true), false))), Some(Message::WorkspacePreviewRowsCut.into()));
+    assert_eq!(note(&view(&props(table(true, false), false))), Some(Message::WorkspacePreviewRowsCut.into()));
+    assert_eq!(note(&view(&props(table(false, true), false))), Some(Message::WorkspacePreviewColumnsCut.into()));
+    assert_eq!(note(&view(&props(table(true, true), false))), Some(Message::WorkspacePreviewRowsAndColumnsCut.into()));
 
     let row = |depth, name: Option<&str>, value| JsonRow { depth, name: name.map(str::to_owned), value };
     let tree = vec![row(0, None, JsonWords::Object(1)), row(1, Some("name"), JsonWords::Word("null"))];

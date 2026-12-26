@@ -14,7 +14,10 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalToolId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin};
+use codepuppy_contracts::entities::{
+    CanonicalToolId, RiskClassification, SessionId, ToolAuthority, ToolLocation, ToolOrigin,
+};
+use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::timeline::Span;
@@ -33,12 +36,14 @@ pub enum ToolCallStatus {
     Error,
     /// The engine ended while it ran. What it started may have gone on without it, so nobody knows what became of it.
     Unknown,
+    /// The engine ended while the user was still asked whether it may run, so it never did.
+    NotRun,
 }
 
 impl ToolCallStatus {
     /// A finished call does not go back to running.
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Error | Self::Unknown)
+        matches!(self, Self::Completed | Self::Error | Self::Unknown | Self::NotRun)
     }
 }
 
@@ -227,6 +232,20 @@ pub fn verify_authority(
     if verified { claimed } else { ToolAuthority::NotAsserted }
 }
 
+/// Which model a subagent worked on, and the one that was asked for and not used (`codepuppyWorkModel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkModel {
+    pub model: EngineModelRef,
+    pub instead_of: Option<EngineModelRef>,
+}
+
+/// Subagent-specific facts recorded on an own `subagent`/`task` call (`codepuppyWorkModel`, `sessionID`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentFacts {
+    pub work_model: Option<WorkModel>,
+    pub child_session: Option<SessionId>,
+}
+
 /// What else is known of a call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallFacts {
@@ -235,6 +254,8 @@ pub struct CallFacts {
     pub purpose: Option<String>,
     /// Why it did not work, in the words of the tool.
     pub error: Option<String>,
+    /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
+    pub subagent: Option<Box<SubagentFacts>>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -302,8 +323,13 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error } = report.facts;
-        let facts = CallFacts { time, purpose: told(purpose), error: told(error) };
+        let CallFacts { time, purpose, error, subagent } = report.facts;
+        let facts = CallFacts {
+            time,
+            purpose: told(purpose),
+            error: told(error),
+            subagent: subagent.filter(|_| redacted_reason.is_none()),
+        };
         let summary = said(&report.summary);
         Self {
             canonical_id: report.canonical_id,
@@ -336,15 +362,39 @@ impl ToolDisplaySnapshotV1 {
         self.redacted_reason.is_some()
     }
 
+    /// The engine ended while the user was still asked about the call.
+    pub(crate) fn ends_unanswered(&mut self) {
+        if !self.status.is_terminal() && self.asks_first() {
+            self.status = ToolCallStatus::NotRun;
+        }
+    }
+
+    /// Whether it does nothing before the user allowed it. A script asks for each thing it comes to, and what makes a
+    /// picture or a video asks once more before that takes the place of a file. When a tool of a plugin asks nobody
+    /// knows.
+    fn asks_first(&self) -> bool {
+        let name = self.canonical_id.as_str().rsplit(':').next();
+        match self.origin {
+            ToolOrigin::Builtin | ToolOrigin::BuiltinV2 => {
+                !matches!(name, Some("execute" | "generate_image" | "generate_video"))
+            }
+            ToolOrigin::Mcp => true,
+            ToolOrigin::Plugin | ToolOrigin::Host => false,
+        }
+    }
+
     /// A later report of the same call. Identity, origin, authority and location stay as first
     /// written (only Code Puppy mints provenance, once); status, risk and text follow the report
     /// under the same redaction. One that vouches for nothing has no text of its own and takes back
-    /// none. A finished call never returns to running.
+    /// none. A finished call never returns to running, and one that never ran is not unknown to the host because it is
+    /// to the next engine.
     pub fn merge_update(&mut self, later: Self) {
         if self.status.is_terminal() && !later.status.is_terminal() {
             return;
         }
-        self.status = later.status;
+        if (self.status, later.status) != (ToolCallStatus::NotRun, ToolCallStatus::Unknown) {
+            self.status = later.status;
+        }
         self.risk = later.risk;
         let time = self.facts.time.then(later.facts.time);
         if later.is_metadata_only() && !self.is_metadata_only() {
@@ -356,7 +406,17 @@ impl ToolDisplaySnapshotV1 {
         }
         let (summary, facts) = match self.is_metadata_only() {
             true => (String::new(), CallFacts::default()),
-            false => (later.summary, later.facts),
+            false => {
+                let prev = self.facts.subagent.take();
+                let subagent = match (prev, later.facts.subagent) {
+                    (Some(prev), Some(next)) => Some(Box::new(SubagentFacts {
+                        work_model: next.work_model.or(prev.work_model),
+                        child_session: next.child_session.or(prev.child_session),
+                    })),
+                    (prev, next) => next.or(prev),
+                };
+                (later.summary, CallFacts { subagent, ..later.facts })
+            }
         };
         (self.summary, self.facts) = (summary, CallFacts { time, ..facts });
     }

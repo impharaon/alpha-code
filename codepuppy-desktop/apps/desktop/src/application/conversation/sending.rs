@@ -395,7 +395,7 @@ impl HostCore {
             }
             (Some(EnginePoll::Ready(held)), Some(engine)) => {
                 let generation = held.ports().generation;
-                if engine.has_a_folder_taken_back_in(generation) {
+                if engine.keeps_out_of_the_fence_of(generation) {
                     engine.give_back(held);
                     send.starting = None;
                 } else {
@@ -451,7 +451,7 @@ impl HostCore {
             if let (Some(hold), true) = (hold.take(), send.is_decided) {
                 let outdated = held_generation
                     .take()
-                    .is_some_and(|generation| engine.as_ref().is_some_and(|e| e.has_a_folder_taken_back_in(generation)));
+                    .is_some_and(|generation| engine.as_ref().is_some_and(|e| e.keeps_out_of_the_fence_of(generation)));
                 if !outdated {
                     if self.has_to_follow(&mut send) {
                         self.conversation.waiting.push(send);
@@ -476,7 +476,7 @@ impl HostCore {
             match engine.request(LeaseOwner::Window { id: send.window }, demand) {
                 Ok(EngineAnswer::Ready(held)) => {
                     let generation = held.ports().generation;
-                    if send.is_decided && engine.has_a_folder_taken_back_in(generation) {
+                    if send.is_decided && engine.keeps_out_of_the_fence_of(generation) {
                         engine.give_back(held);
                         self.conversation.waiting.push(send);
                         return Ok(());

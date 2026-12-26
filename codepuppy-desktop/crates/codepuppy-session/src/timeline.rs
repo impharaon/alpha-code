@@ -18,7 +18,7 @@
 mod facts;
 mod rows;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
     EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
@@ -494,14 +494,25 @@ impl SessionTimeline {
         Some(self.messages.since(from).iter().filter(|message| message.role == MessageRole::User).count())
     }
 
-    /// What the user wrote in the message `id`; `None` when that is nothing, or no message of the user.
-    pub fn written_in(&self, id: &MessageId) -> Option<String> {
+    /// What the user wrote in the message `id` and the review comments that went along with it;
+    /// `None` when neither is present, or `id` is not a user message.
+    pub(crate) fn written_and_comments_in(
+        &self,
+        id: &MessageId,
+    ) -> Option<(String, Vec<crate::comments::RestoredComment>)> {
         let message = self.message(id).filter(|message| message.role == MessageRole::User)?;
         let texts = message.parts.iter().filter_map(|part| match &part.content {
             PartContent::Text(text) => Some(text.text.as_str()),
             _ => None,
         });
-        Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.trim().is_empty())
+        let joined = texts.collect::<Vec<_>>().join("\n");
+        let (said, comments) = crate::comments::said_with_lines(&joined, id);
+        (!said.trim().is_empty() || !comments.is_empty()).then(|| (said.to_owned(), comments))
+    }
+
+    /// What the user wrote in the message `id`; `None` when that is nothing, or no message of the user.
+    pub fn written_in(&self, id: &MessageId) -> Option<String> {
+        self.written_and_comments_in(id).map(|(said, _)| said)
     }
 
     /// The files that went along with the message `id`.
@@ -558,6 +569,23 @@ impl SessionTimeline {
         self.awaiting_snapshot = true;
         self.buffer.clear();
         self.buffer_overflowed = false;
+    }
+
+    /// The engine ended while the user was still asked about `calls`. The history the next one tells does not say so.
+    pub(crate) fn end_unanswered(&mut self, calls: &BTreeSet<PartId>) {
+        let is_one = |part: &TimelinePart| calls.contains(&part.id);
+        let messages = self.messages.all().iter().enumerate();
+        let places: Vec<usize> =
+            messages.filter(|(_, message)| message.parts.iter().any(is_one)).map(|(place, _)| place).collect();
+        for place in places {
+            self.messages.edit(place, |message| {
+                for part in message.parts.iter_mut().filter(|part| is_one(part)) {
+                    if let PartContent::ToolCall(call) = &mut part.content {
+                        call.display.ends_unanswered();
+                    }
+                }
+            });
+        }
     }
 
     /// The stream is back under `generation`. Events of older generations are dropped; the rest

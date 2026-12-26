@@ -8,6 +8,7 @@ import { join } from "node:path"
 import { pluginText, sha256Hex, type EntryV2 } from "@codepuppy/kernel"
 import { readRuntimeSnapshot, runtimeSnapshotCache, skillProjectionLeaf, watchRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import type { ExtensionRuntimeSnapshotV1 } from "../../../ext/host/shared/extension-runtime-snapshot"
+import { packageKey } from "../../../ext/host/shared/package-key"
 import { writeFileAtomicSync } from "../../../ext/host/main/ext-atomic-fs"
 
 type RuntimePackage = ExtensionRuntimeSnapshotV1["packages"][number]
@@ -232,4 +233,29 @@ test("#1994 R1 the same revision with other content withdraws the snapshot; the 
     await until(() => heard.length === 3, "The newer revision")
     expect(heard).toEqual(["withdrawn", 3, 4])
   } finally { stop() }
+})
+
+test("reads the published lists of the shared samples as the native desktop does (T08)", () => {
+  const samples = JSON.parse(fs.readFileSync(join(import.meta.dir, "../../../../docs/verification/2026-12-23-t08-shared-package-parity/corpus/published.json"), "utf8"))
+  for (const { scope, scopeKey, packageId, key } of samples.keys) expect(packageKey(scope, scopeKey, packageId)).toBe(key)
+  for (const { path, scopeKey } of samples.projects) expect(sha256Hex(new TextEncoder().encode(path))).toBe(scopeKey)
+  for (const { entryId, leaf } of samples.leaves) expect(skillProjectionLeaf({ scope: "global", packageId: "p" }, entryId).split("/")[1]).toBe(leaf)
+  expect(samples.lists).toHaveLength(22)
+  for (const { name, list, text, read, fails } of samples.lists) {
+    rmSync(root, { recursive: true, force: true })
+    root = mkdtempSync(join(tmpdir(), "snapshot-index-"))
+    logs = []
+    const stop = quietly()
+    try {
+      writeFileAtomicSync(join(root, "runtime-snapshot.json"), text ?? JSON.stringify(list))
+      const current = index()
+      if (fails) {
+        expect([name, current, logs]).toEqual([name, undefined, [`[runtime-snapshot] {"code":"${fails}"}`]])
+        continue
+      }
+      expect([name, [...current!.packageByKey.keys()]]).toEqual([name, read.packages])
+      expect([name, current!.diagnostics]).toEqual([name, read.refused])
+      expect([name, current!.liveSkillDirs]).toEqual([name, read.skills.map((leaf: string) => "/engine/skills/" + leaf)])
+    } finally { stop() }
+  }
 })

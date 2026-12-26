@@ -541,7 +541,10 @@ fn as_an_application(home: &Path) -> Command {
     let program = home.join("Check.app/Contents/MacOS/Check");
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
-    Command::new(program)
+    let mut run = Command::new(program);
+    // The system moves no animation on while the display is off: a window would stay as small as it begins to open.
+    run.args(["-NSAutomaticWindowAnimationsEnabled", "NO"]);
+    run
 }
 
 /// Puts the page that lays out documents where a package has it.

@@ -976,8 +976,11 @@ mod macos {
             host.show(shown);
             host.heard.is_loaded(shown, 1);
             let mut wide = 0;
-            // Waits until the block is as wide as `is_due` says.
+            // Waits until the block is as wide as `is_due` says, where a screen shows it.
             let mut widens = |what: &str, is_due: &dyn Fn(usize) -> bool| {
+                if supervised::is_out_of_sight() {
+                    return 0;
+                }
                 until(|| {
                     wide = desk.width_of(colour);
                     is_due(wide)

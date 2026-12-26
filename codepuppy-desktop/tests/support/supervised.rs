@@ -78,8 +78,8 @@ fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let (mut filters, mut rest) = (Vec::new(), words.iter());
     while let Some(word) = rest.next() {
-        if word == "--test-threads" {
-            // How many: here it is always one after the other.
+        if word == "--test-threads" || word.starts_with("-NS") {
+            // How many: here it is always one after the other. Or what the system reads for the run.
             rest.next();
         } else if !word.starts_with('-') {
             filters.push(word);

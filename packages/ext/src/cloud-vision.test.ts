@@ -727,7 +727,13 @@ describe("#1897 原生 cloud_vision(模型追问)", () => {
     await seen(offline, "ses_n5")
     const unreachable = await offline.tool().execute({ image: "1" }, ctx("ses_n5")).then(() => undefined, (error: unknown) => error)
     const [, unreachableBody] = (unreachable as { message: string }).message.split("\n")
-    expect(JSON.parse(unreachableBody!)).toEqual({ ok: false, code: "cloud-bridge-unavailable", message: "sidecar bridge closed", next: "none" })
+    expect(JSON.parse(unreachableBody!)).toEqual({
+      ok: false,
+      code: "cloud-bridge-unavailable",
+      message: "sidecar bridge closed",
+      certainty: "outcome-unknown",
+      next: "none",
+    })
   })
 })
 
@@ -820,6 +826,85 @@ describe("I-46 — automatic picture reading pays at most once per picture and t
       expect([callCount, effects]).toEqual([2, 2])
       expect(texts(afterSwitch.messages[0])[1]).toBe("〔图片 #1 first.png 未能识别:连不上云端识图服务,请检查网络〕")
       expect(texts(afterSwitch.messages[1])[1]).toBe(transcript("#2 second.png", CLOUD_TEXT))
+    }),
+  )
+
+  it.live("same picture in two turns asked concurrently shares ONE reading and binds both turns' records to it", () =>
+    Effect.gen(function* () {
+      let effects = 0
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const calls: Array<{ callID: string; messageID: string }> = []
+      const hooks = createCloudVisionHooks({
+        directory: root,
+        seesImages: async () => false,
+        isVideoFrames: async () => false,
+        bridge: {
+          cloudAccess: () => ({ state: "ready" }),
+          cloudCall: async (req) => {
+            calls.push({ callID: req.call.callID, messageID: req.call.messageID })
+            effects += 1
+            await gate
+            return { type: "codepuppy.cloud.call.reply", id: calls.length, ok: true, output: { text: CLOUD_TEXT, model: "qwen", fallback_used: false } }
+          },
+        },
+      })
+
+      // Same screenshot appears in Turn 1 AND Turn 2; model switched to non-vision so both slots run together.
+      const msg1 = Message.user([TextPart.make("turn 1"), image(screenshot, "dup-a.png")])
+      const msg2 = Message.user([TextPart.make("turn 2"), image(screenshot, "dup-b.png")])
+      const ev = { sessionID: "ses_i46_two_turns", model: GLM, system: [] as Array<{ type: "text"; text: string }>, messages: [msg1, msg2] }
+      const pending = hooks.context(ev)
+      release()
+      yield* Effect.promise(() => pending)
+      expect([calls.length, effects]).toEqual([1, 1])
+      expect(texts(ev.messages[0])[1]).toBe(transcript("#1 dup-a.png", CLOUD_TEXT))
+      expect(texts(ev.messages[1])[1]).toBe(transcript("#1 dup-b.png", CLOUD_TEXT))
+
+      // If that one shared reading loses its answer, BOTH turns' records point to it so a later wake pays 0 extra.
+      let lostEffects = 0
+      let releaseLost!: () => void
+      const lostGate = new Promise<void>((resolve) => {
+        releaseLost = resolve
+      })
+      let lostCalls = 0
+      const lostHooks = createCloudVisionHooks({
+        directory: root,
+        seesImages: async () => false,
+        isVideoFrames: async () => false,
+        bridge: {
+          cloudAccess: () => ({ state: "ready" }),
+          cloudCall: async () => {
+            lostCalls += 1
+            lostEffects += 1
+            await lostGate
+            return {
+              type: "codepuppy.cloud.call.reply",
+              id: lostCalls,
+              ok: false,
+              failure: {
+                ok: false,
+                code: "outcome-unknown",
+                message: "lost",
+                certainty: "outcome-unknown",
+                retryable: false,
+                next: "none",
+              },
+            }
+          },
+        },
+      })
+      const evLost1 = { sessionID: "ses_i46_two_turns_lost", model: GLM, system: [] as Array<{ type: "text"; text: string }>, messages: [msg1, msg2] }
+      const pLost = lostHooks.context(evLost1)
+      releaseLost()
+      yield* Effect.promise(() => pLost)
+      expect([lostCalls, lostEffects]).toEqual([1, 1])
+
+      const evLost2 = { sessionID: "ses_i46_two_turns_lost", model: GLM, system: [] as Array<{ type: "text"; text: string }>, messages: [msg1, msg2] }
+      yield* Effect.promise(() => lostHooks.context(evLost2))
+      expect([lostCalls, lostEffects]).toEqual([1, 1])
     }),
   )
 })

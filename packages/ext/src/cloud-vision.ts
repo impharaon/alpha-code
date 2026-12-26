@@ -85,6 +85,7 @@ export function cloudVisionAccess(bridge: Pick<HubBridge, "cloudAccess" | "cloud
         ok: false,
         code: reply.reason === "timeout" ? "cloud-bridge-timeout" : "cloud-bridge-unavailable",
         message: reply.detail,
+        certainty: "outcome-unknown",
         next: "none",
       }
       return { ok: false, code: reply.reason === "timeout" ? "timeout" : "network", message: reply.detail, failure }
@@ -152,21 +153,18 @@ export async function describeImage(input: DescribeImageInput): Promise<VisionOu
 
 /**
  * I-46: 自动识图失联、结果未知、已执行丢回执或换号冻结时，同图同回合绝不再发起第二次收费请求；
- * 仅在明确未执行（422 审核拒收、402、401/403、429、400/413、未收到、无端点、未登录、本地压缩失败）或
- * 宿主明确可按原 request_id 只读核实（"it is looked up"）时不本地短路。
+ * 直接以线缆传来的 `CloudCallCertainty` 为准，仅在明确未执行（`not-run`）或宿主明确可按原 request_id
+ * 只读核实（"it is looked up"）时不本地短路。
  */
 export function isUncertainVisionOutcome(outcome: Extract<VisionOutcome, { ok: false }>): boolean {
+  const certainty = outcome.failure?.certainty
+  if (certainty === "not-run") return false
+  if (certainty === "charged-unsaved" || certainty === "ran-result-lost") return true
+  if (certainty === "outcome-unknown") {
+    return !(outcome.failure?.code === "outcome-unknown" && outcome.failure?.message.includes("it is looked up"))
+  }
   const code = outcome.failure?.code
   if (code === "outcome-unknown" && outcome.failure?.message.includes("it is looked up")) return false
-  if (
-    code === "outcome-unknown" ||
-    code === "result-lost" ||
-    code === "account-changed" ||
-    code === "cloud-bridge-timeout" ||
-    code === "cloud-bridge-unavailable"
-  ) {
-    return true
-  }
   if (code === "not-received" || code === "no-cloud-endpoint") return false
   return outcome.kind === "provider" || outcome.kind === "network"
 }
@@ -384,12 +382,16 @@ export class VisionSession {
     return this.unresolved.get(`${scope}\0${visionCacheKey(entry, question)}`)
   }
 
-  /** 同一张图在途的调用只发一次;成功即记入 transcripts;自动识图结果未知/失联则按回合冻结,绝不二次计费。 */
+  /**
+   * 同一张图在同一账号下在途的调用由所有询问者共享（不按回合拆分）；成功记入 transcripts；
+   * 若这一笔结果未明/失联，则参与共享的每个回合记录都指向这同一笔结果，绝不二次计费（I-46）。
+   */
   describeOnce(
     entry: VisionImageEntry,
     run: () => Promise<VisionOutcome>,
     question?: string,
     scope?: string,
+    accountKey = "",
   ): Promise<VisionOutcome> {
     const key = visionCacheKey(entry, question)
     const cached = this.transcripts.get(key)
@@ -399,9 +401,14 @@ export class VisionSession {
       const prior = this.unresolved.get(unresolvedKey)
       if (prior) return Promise.resolve(prior)
     }
-    const inflightKey = unresolvedKey ?? key
+    const inflightKey = `${accountKey}\0${key}`
     const pending = this.inflight.get(inflightKey)
-    if (pending) return pending
+    if (pending) {
+      return pending.then((outcome) => {
+        if (!outcome.ok && unresolvedKey && isUncertainVisionOutcome(outcome)) this.unresolved.set(unresolvedKey, outcome)
+        return outcome
+      })
+    }
     const promise = run()
       .then((outcome) => {
         if (outcome.ok) this.transcripts.set(key, outcome.text)
@@ -418,6 +425,7 @@ export type TranscribeDeps = {
   readonly signal?: AbortSignal
   readonly access: CloudVisionAccess
   readonly log?: (message: string) => void
+  readonly accountKey?: string
 }
 
 /**
@@ -447,7 +455,13 @@ export async function describeEntry(
     return { ok: false, kind: "unsupported-format", detail: "Local image compression failed" }
   }
   const send = deps.access.send
-  const outcome = await session.describeOnce(entry, () => describeImage({ send, image, question, signal: deps.signal }), question, scope)
+  const outcome = await session.describeOnce(
+    entry,
+    () => describeImage({ send, image, question, signal: deps.signal }),
+    question,
+    scope,
+    deps.accountKey,
+  )
   if (!outcome.ok) deps.log?.(`[@codepuppy/ext] cloud vision: ${entry.label} failed (${outcome.kind}): ${outcome.detail}`)
   return outcome
 }

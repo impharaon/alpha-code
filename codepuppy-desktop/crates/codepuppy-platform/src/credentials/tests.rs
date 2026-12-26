@@ -159,6 +159,58 @@ fn purposes_derive_distinct_keys_and_separate_labels_outlive_each_other() {
 }
 
 #[test]
+fn open_many_fetches_the_master_key_once_and_distinguishes_unavailable_from_unreadable() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountingStore {
+        inner: InMemoryMasterKeyStore,
+        loads: AtomicUsize,
+        unavailable: AtomicBool,
+    }
+
+    impl MasterKeyStore for CountingStore {
+        fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            if self.unavailable.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            self.inner.load_key(label)
+        }
+
+        fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
+            self.inner.load_or_create_key(label, source)
+        }
+    }
+
+    let store = Arc::new(CountingStore {
+        inner: InMemoryMasterKeyStore::new(),
+        loads: AtomicUsize::new(0),
+        unavailable: AtomicBool::new(false),
+    });
+    let sealer = PlatformCredentialSealer::new(store.clone(), label(), Arc::new(CountingSource::default()))
+        .with_purpose("package-secrets");
+    let other_purpose = PlatformCredentialSealer::new(store.clone(), label(), Arc::new(CountingSource::default()))
+        .with_purpose("other");
+    let a = sealer.seal(b"alpha").unwrap();
+    let b = sealer.seal(b"beta").unwrap();
+    let foreign = other_purpose.seal(b"gamma").unwrap();
+
+    // Empty batch never touches the key store.
+    assert_eq!(sealer.open_many(&[]).unwrap(), Vec::<Result<Vec<u8>, SealError>>::new());
+    assert_eq!(store.loads.load(Ordering::SeqCst), 0);
+
+    // Multi-item batch loads the master key exactly once and reports per-item unreadable failures.
+    let results = sealer.open_many(&[a.clone(), foreign, b.clone()]).unwrap();
+    assert_eq!(store.loads.load(Ordering::SeqCst), 1);
+    assert_eq!(results, vec![Ok(b"alpha".to_vec()), Err(SealError::Unreadable), Ok(b"beta".to_vec())]);
+
+    // Key-store outage surfaces as Err(SealError::Unavailable) after one attempt.
+    store.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(sealer.open_many(&[a, b]), Err(SealError::Unavailable));
+    assert_eq!(store.loads.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn labels_refuse_option_like_or_quoting_characters() {
     assert!(KeyStoreLabel::new("com.tide.codepuppy", "master_key-1").is_ok());
     for (service, account) in [("", "a"), ("-s", "a"), ("svc", "a b"), ("svc", "a\"b"), ("svc", "a\nb"), ("svc", "ü")]

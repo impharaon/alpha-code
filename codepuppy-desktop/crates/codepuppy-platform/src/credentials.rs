@@ -409,6 +409,16 @@ impl CredentialSealer for PlatformCredentialSealer {
         let key = self.store.load_key(&self.label)?.ok_or(SealError::Unreadable)?;
         open_with_key(&key, self.purpose.as_deref(), sealed)
     }
+
+    fn open_many(&self, sealed: &[Vec<u8>]) -> Result<Vec<Result<Vec<u8>, SealError>>, SealError> {
+        if sealed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(key) = self.store.load_key(&self.label)? else {
+            return Ok(vec![Err(SealError::Unreadable); sealed.len()]);
+        };
+        Ok(sealed.iter().map(|bytes| open_with_key(&key, self.purpose.as_deref(), bytes)).collect())
+    }
 }
 
 struct DerivedKeys {

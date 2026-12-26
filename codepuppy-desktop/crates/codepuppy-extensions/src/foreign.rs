@@ -443,6 +443,27 @@ impl ImportableItem {
             .map(|env| env.name.clone())
             .collect()
     }
+
+    /// Tools declared in `allowed-tools` that this agent or command runs without prompting.
+    pub fn allowed_tools(&self) -> Vec<String> {
+        let Some(rules) = self.plugin.definition["entries"][0]["invocation"]["allowedTools"].as_array() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let Some(tool) = rule.get("tool").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let label = match rule.get("pattern").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                Some(pattern) => format!("{tool}({pattern})"),
+                None => tool.to_owned(),
+            };
+            if !out.contains(&label) {
+                out.push(label);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

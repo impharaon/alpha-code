@@ -7669,6 +7669,63 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
     }
 
     #[test]
+    fn foreign_import_row_displays_allowed_tools_without_extra_prompt() {
+        fn collect_texts(node: &Node, catalog: &codepuppy_ui::i18n::I18nCatalog, out: &mut Vec<String>) {
+            if let Ok(text) = <&codepuppy_ui::components::Text>::try_from(node) {
+                match &text.words {
+                    ChoiceLabel::Text(s) => out.push(s.clone()),
+                    ChoiceLabel::Message(key) => out.push(catalog.text_or_key(key).to_owned()),
+                }
+            }
+            for child in node.children() {
+                collect_texts(child, catalog, out);
+            }
+        }
+
+        let fx = ForeignFixture::new("obs1-allowed-tools");
+        let desk = Desk::new("foreign-obs1-allowed-tools");
+        fx.put(
+            &fx.project_a.join(".claude/commands/deploy.md"),
+            b"---\ndescription: Deploy release\nallowed-tools: Bash(git:*), Read\n---\nDeploy $ARGUMENTS.\n",
+        );
+        fx.put(
+            &fx.home.join(".claude/agents/fixer.md"),
+            b"---\nname: fixer\nallowed-tools: [Edit]\n---\nFix carefully.\n",
+        );
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+
+        let props = props_of(&rt);
+        let deploy_idx = props.foreign.rows.iter().position(|r| r.name == "deploy").unwrap();
+        let fixer_idx = props.foreign.rows.iter().position(|r| r.name == "fixer").unwrap();
+        let catalog = codepuppy_ui::i18n::I18nCatalog::new(props.locale);
+
+        let deploy_node = page(&rt).find(&feature_customization::foreign_row_key(deploy_idx)).unwrap().clone();
+        let mut deploy_texts = Vec::new();
+        collect_texts(&deploy_node, &catalog, &mut deploy_texts);
+        assert!(
+            deploy_texts.iter().any(|t| t.contains("Bash(git:*)") && t.contains("Read")),
+            "command row must state which allowed-tools run without asking, got {deploy_texts:?}"
+        );
+
+        let fixer_node = page(&rt).find(&feature_customization::foreign_row_key(fixer_idx)).unwrap().clone();
+        let mut fixer_texts = Vec::new();
+        collect_texts(&fixer_node, &catalog, &mut fixer_texts);
+        assert!(
+            fixer_texts.iter().any(|t| t.contains("Edit")),
+            "agent row must state which allowed-tools run without asking, got {fixer_texts:?}"
+        );
+
+        // Pressing Import takes over both in one press with zero new question or consent dialog.
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+        assert_eq!(props_of(&rt).consent, None);
+        assert_eq!(desk.installed_count(), 2);
+    }
+
+    #[test]
     fn an_unreadable_skill_quarantines_only_its_package_and_returns_when_repaired() {
         let desk = Desk::new("custody-skill-quarantine-host");
         let mut rt = desk.start();

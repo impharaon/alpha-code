@@ -508,9 +508,9 @@ fn foreign_row(
         ForeignKind::Agent => Message::CustomizationForeignKindAgent,
         ForeignKind::Command => Message::CustomizationForeignKindCommand,
     };
-    let (status, disabled_in_source, unmapped) = match &entry.outcome {
+    let (status, disabled_in_source, allowed_tools, unmapped) = match &entry.outcome {
         EntryOutcome::Unimportable(reason) => {
-            (ForeignRowStatus::Unimportable(unimportable_words(say, reason)), false, &[][..])
+            (ForeignRowStatus::Unimportable(unimportable_words(say, reason)), false, Vec::new(), &[][..])
         }
         EntryOutcome::Importable(item) => {
             let status = match entry.existing {
@@ -518,7 +518,7 @@ fn foreign_row(
                 ExistingMatch::Changed { .. } => ForeignRowStatus::Changed,
                 ExistingMatch::New | ExistingMatch::SameIdentity => ForeignRowStatus::New,
             };
-            (status, item.disabled_in_source, item.unmapped_fields.as_slice())
+            (status, item.disabled_in_source, item.allowed_tools(), item.unmapped_fields.as_slice())
         }
     };
     let mut notes: Vec<ChoiceLabel> = Vec::new();
@@ -556,6 +556,7 @@ fn foreign_row(
         status,
         selected: session.selected().contains(&entry.identity),
         disabled_in_source,
+        allowed_tools,
         notes,
         failure: session.failures().get(&entry.identity).copied().map(foreign_failure_message),
         live_status,

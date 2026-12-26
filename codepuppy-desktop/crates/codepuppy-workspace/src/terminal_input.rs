@@ -7,6 +7,45 @@ use std::collections::VecDeque;
 /// Maximum bytes handed to a PTY in one write so large pastes never exceed the PTY input buffer.
 pub const TERMINAL_INPUT_CHUNK: usize = 16 * 1024;
 
+/// Result of attempting to write one slice of bytes to a terminal's PTY.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteStep {
+    /// `0..=slice.len()` bytes were accepted by the PTY. When fewer than `slice.len()`, the untaken
+    /// tail stays at the head of the queue in order for the next attempt.
+    Taken(usize),
+    /// Zero bytes were accepted right now (e.g. `WouldBlock`, `Interrupted`, temporary refusal while
+    /// the session lives); every untaken byte stays in order for the next attempt.
+    Refused,
+    /// Whether the slice reached the PTY is unknown (ambiguous I/O failure): that in-flight slice is
+    /// not replayed blindly, while any later queued entries remain waiting.
+    Unknown,
+    /// The PTY session has ended (`UnknownSession` or broken pipe): the queue is freed.
+    Ended,
+}
+
+impl WriteStep {
+    /// Classifies an operating-system I/O error from a PTY write without losing or blindly replaying bytes.
+    pub const fn from_io_error(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::TimedOut => Self::Refused,
+            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected => Self::Ended,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Outcome of draining a [`TerminalInput`] queue against a PTY writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushOutcome {
+    /// Every queued byte was accepted, or remaining bytes wait behind backpressure / temporary refusal.
+    Ready,
+    /// One write failed with an unknown outcome; that slice was not replayed blindly.
+    UnknownWrite,
+    /// The session ended; the queue was freed.
+    SessionEnded,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QueuedEntry {
     bytes: Vec<u8>,
@@ -44,15 +83,55 @@ impl TerminalInput {
         self.entries.push_back(QueuedEntry { bytes: bytes.to_vec(), offset: 0 });
     }
 
-    /// Drops any waiting input and places `bytes` (such as Ctrl+C `\x03`) first in the queue.
+    /// Drops waiting input per today's rule and places `bytes` (such as Ctrl+C `\x03`) ahead of anything else.
     pub fn interrupt(&mut self, bytes: &[u8]) {
         self.clear();
-        self.enqueue(bytes);
+        if !bytes.is_empty() {
+            self.pending = bytes.len();
+            self.entries.push_front(QueuedEntry { bytes: bytes.to_vec(), offset: 0 });
+        }
+    }
+
+    /// Drains queued entries in FIFO order in slices of at most [`TERMINAL_INPUT_CHUNK`] according to
+    /// [`WriteStep`]: partial and refused writes retain exact untaken bytes, unknown writes never replay
+    /// blindly, and ended sessions free the queue.
+    pub fn flush_steps(&mut self, mut write: impl FnMut(&[u8]) -> WriteStep) -> FlushOutcome {
+        while let Some(front) = self.entries.front_mut() {
+            let end = (front.offset + TERMINAL_INPUT_CHUNK).min(front.bytes.len());
+            let piece = &front.bytes[front.offset..end];
+            let piece_len = piece.len();
+            match write(piece) {
+                WriteStep::Taken(0) | WriteStep::Refused => return FlushOutcome::Ready,
+                WriteStep::Taken(taken) => {
+                    let taken = taken.min(piece_len);
+                    front.offset += taken;
+                    self.pending = self.pending.saturating_sub(taken);
+                    if front.offset >= front.bytes.len() {
+                        self.entries.pop_front();
+                    }
+                    if taken < piece_len {
+                        return FlushOutcome::Ready;
+                    }
+                }
+                WriteStep::Unknown => {
+                    front.offset = end;
+                    self.pending = self.pending.saturating_sub(piece_len);
+                    if front.offset >= front.bytes.len() {
+                        self.entries.pop_front();
+                    }
+                    return FlushOutcome::UnknownWrite;
+                }
+                WriteStep::Ended => {
+                    self.clear();
+                    return FlushOutcome::SessionEnded;
+                }
+            }
+        }
+        FlushOutcome::Ready
     }
 
     /// Drains queued entries in FIFO order in slices of at most [`TERMINAL_INPUT_CHUNK`]. Stops cleanly
-    /// without losing order when `is_would_block` reports backpressure. Clears the queue and returns `Err`
-    /// on any other error.
+    /// without losing untaken bytes when `write` returns an error (backpressure or transient refusal).
     pub fn flush<E>(
         &mut self,
         mut write: impl FnMut(&[u8]) -> Result<(), E>,
@@ -70,10 +149,7 @@ impl TerminalInput {
                     }
                 }
                 Err(error) if is_would_block(&error) => return Ok(()),
-                Err(error) => {
-                    self.clear();
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -487,9 +563,21 @@ mod tests {
         );
         assert_eq!(interrupted, [0x03]);
 
-        // Non-backpressure errors clear the queue and surface the error.
-        queue.enqueue(b"lost");
-        assert_eq!(queue.flush(|_| Err("closed"), |error| *error == "would-block"), Err("closed"));
+        // Non-backpressure errors in `flush` preserve untaken bytes; `WriteStep::Ended` frees the queue.
+        queue.enqueue(b"kept");
+        assert_eq!(queue.flush(|_| Err("transient"), |error| *error == "would-block"), Err("transient"));
+        assert_eq!(queue.pending_bytes(), 4);
+        assert_eq!(queue.flush_steps(|_| WriteStep::Ended), FlushOutcome::SessionEnded);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn transient_write_refusal_and_interrupted_write_keep_untaken_bytes_in_order() {
+        let mut queue = TerminalInput::default();
+        queue.enqueue(b"hello ");
+        queue.enqueue(b"world");
+        // An interrupted / temporarily refused write (distinct from session close) must NOT wipe the queue.
+        let _ = queue.flush(|_| Err(std::io::ErrorKind::Interrupted), |kind| *kind == std::io::ErrorKind::WouldBlock);
+        assert_eq!(queue.pending_bytes(), 11, "Interrupted write must keep all untaken bytes in order");
     }
 }

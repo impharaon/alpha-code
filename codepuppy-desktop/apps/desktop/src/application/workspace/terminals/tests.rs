@@ -7,7 +7,9 @@ use std::thread::ThreadId;
 
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_contracts::ports::ManualClock;
-use codepuppy_ui::host::Env;
+use codepuppy_contracts::terminal::TerminalPoint;
+use codepuppy_ui::{TerminalPlace, host::Env};
+use codepuppy_workspace::MAX_SIZE_REFUSALS;
 
 use super::*;
 use crate::application::DEFAULT_CAPACITY;
@@ -42,6 +44,8 @@ struct Programs {
     input_capacity: AtomicUsize,
     /// Forced failure returned by `write` when set.
     write_error: Mutex<Option<PtyError>>,
+    /// Forced failure returned by `open` when set.
+    open_error: Mutex<Option<PtyError>>,
 }
 
 impl PtySupervisor for Programs {
@@ -50,6 +54,9 @@ impl PtySupervisor for Programs {
         lease: &ResourceLease,
         spec: &codepuppy_platform::pty::PtySessionSpec,
     ) -> Result<PtySessionHandle, PtyError> {
+        if let Some(error) = *self.open_error.lock().unwrap() {
+            return Err(error);
+        }
         self.sizes.lock().unwrap().push(spec.size);
         Ok(lease.into())
     }
@@ -124,6 +131,7 @@ fn host(name: &str) -> (DesktopHost, Arc<Programs>) {
         pending_bytes: AtomicUsize::new(0),
         input_capacity: AtomicUsize::new(usize::MAX),
         write_error: Mutex::default(),
+        open_error: Mutex::default(),
     });
     let mut environment = crate::HostEnvironment::system(|_| None);
     environment.clock = Arc::new(ManualClock::starting_at(started));
@@ -222,7 +230,7 @@ fn a_terminal_starts_in_the_size_of_its_window_and_is_told_of_every_other() {
     fits(first);
     (0..10).for_each(|_| turn(&host));
     let refused = asked();
-    assert_eq!(refused, before + 1 + usize::from(SIZE_REFUSALS));
+    assert_eq!(refused, before + 1 + usize::from(MAX_SIZE_REFUSALS));
     programs.is_broken.store(false, Ordering::SeqCst);
     programs.have.lock().unwrap().insert(lease, Has::Said("$ "));
     turn(&host);
@@ -244,7 +252,7 @@ fn every_terminal_has_its_turn_however_much_the_others_write() {
         host.poll_background();
         // The rounds end; their receipts wait for the next look.
         std::thread::sleep(Duration::from_millis(20));
-        host.core.borrow().workspace.terminals[last].program == Program::Ended
+        host.core.borrow().workspace.terminals[last].instance.is_ended()
     });
     assert!(has_ended, "nobody saw that its program ended");
 }
@@ -302,6 +310,14 @@ fn input_the_terminal_did_not_take_is_not_reported_as_taken() {
     let received = programs.written.lock().unwrap().clone();
     assert_eq!(received.len(), ONE_MIB + 2, "every byte of the 1 MiB+1 paste and Enter must arrive");
     assert_eq!(&received[ONE_MIB..], b"Z\r", "paste tail and following key stay in order");
+
+    // Ambiguous OS write failure reports unconfirmed (`HostError::Interrupted`) and never blindly replays.
+    *programs.write_error.lock().unwrap() = Some(PtyError::Io(std::io::ErrorKind::Other));
+    assert!(!host.paste_in_terminal(window, "ambiguous", screen));
+    assert_eq!(host.job_error(window), Some(HostError::Interrupted));
+    *programs.write_error.lock().unwrap() = None;
+    turn(&host);
+    assert_eq!(programs.written.lock().unwrap().len(), ONE_MIB + 2, "ambiguous write is never replayed blindly");
 
     // Once the session refuses writes (ended), paste, key and IME commit are NOT reported as taken
     // and report the refusal via record_intent_result.
@@ -450,4 +466,155 @@ fn unbounded_paste_ctrl_c_interrupt_and_ended_terminal_notice() {
     host.record_intent_result(window, Ok(()));
     assert!(!host.ime_in_terminal(window, &Ime::Commit(String::from("词")), screen));
     assert_eq!(host.job_error(window), Some(HostError::Workspace(DomainError::UnknownLease)));
+}
+
+/// Defect B: when a lease number is reused with a newer generation while an old round is settling,
+/// neither the old terminal's late output nor its DSR auto-answers nor stale actions may touch the new terminal.
+#[test]
+fn reused_lease_id_never_receives_late_output_or_answers_from_prior_generation() {
+    let (host, programs) = host("reused-lease-gen");
+    let window = host.open_window(Surface::Workspace).window();
+    let first_id = terminal(&host, window);
+    let first_lease = host.window_leases(window).into_iter().find(|l| l.lease_id == first_id).unwrap();
+
+    // Prepare an old Round from generation 1 carrying late output + DSR query `\x1b[6n`.
+    let old_round = Round {
+        service: Arc::clone(&host.core.borrow().workspace.service),
+        pty: programs.clone(),
+        lease: first_lease.clone(),
+        session: PtySessionHandle::from(&first_lease),
+        size: None,
+        acts: Vec::new(),
+        output: vec![PtyOutputChunk { sequence: 0, bytes: b"OLD-GEN-SECRET\x1b[6n".to_vec() }],
+    };
+
+    // Close generation 1 and acquire a new terminal reusing the SAME LeaseId(first_id) at generation 2.
+    host.workspace_action(window, WorkspaceAction::CloseTerminal { lease: first_lease.clone() }).unwrap();
+    let workspace = host.chat(window).unwrap().workspace;
+    let reused_lease = ResourceLease {
+        lease_id: first_id,
+        owner: LeaseOwner::Window { id: window },
+        generation: LeaseGeneration::new(2),
+    };
+    {
+        let mut core = host.core.borrow_mut();
+        core.workspace
+            .service
+            .handle(WorkspaceCommand::AcquireLease { workspace: workspace.clone(), lease: reused_lease.clone() })
+            .unwrap();
+        core.workspace.leases.record(workspace, reused_lease.clone());
+        let mut instance = TerminalInstance::new(reused_lease.clone(), std::iter::empty(), Some(String::from("sh")));
+        instance.begin_start(DEFAULT_TERMINAL_SIZE, true);
+        instance.on_opened(reused_lease.generation, DEFAULT_TERMINAL_SIZE, |_| WriteStep::Refused);
+        let term = Terminal { instance, session: PtySessionHandle::from(&reused_lease), start: None };
+        core.workspace.terminals.insert(first_id, term);
+        core.workspace.service.with_terminal(first_id, |screen| {
+            screen.bind_generation(reused_lease.generation);
+            screen.resize(80, 24);
+        });
+    }
+    programs.written.lock().unwrap().clear();
+
+    // Stale action targeting generation 1 must be refused and never touch generation 2.
+    let at = TerminalPlace { point: TerminalPoint { line: 0, column: 0 }, row: 0 };
+    assert_eq!(
+        host.workspace_action(
+            window,
+            WorkspaceAction::ActOnTerminal {
+                lease: first_lease.clone(),
+                act: TerminalAct::Wheel { at, lines: -1, held: HeldKeys::default() },
+            },
+        ),
+        Err(HostError::Workspace(DomainError::UnknownLease)),
+    );
+
+    // Now the stale generation-1 round runs and settles.
+    let done = old_round.run();
+    {
+        let mut core = host.core.borrow_mut();
+        let mut effects = crate::application::receipts::Effects::new(crate::application::receipts::Standing::Current);
+        core.own::<WorkspaceScope>().round_done(first_lease, done, &mut effects);
+    }
+
+    let screen_text = host.core.borrow().workspace.service.terminal(first_id).unwrap().view.text();
+    assert!(
+        !screen_text.contains("OLD-GEN-SECRET"),
+        "late output from generation 1 must not appear in generation 2: {screen_text:?}"
+    );
+    assert!(
+        programs.written.lock().unwrap().is_empty(),
+        "DSR answer from generation 1 must not be written to generation 2: {:?}",
+        programs.written.lock().unwrap()
+    );
+}
+
+/// Defect C: when a session ends during round_done answer flush (while the window is on another tab),
+/// owning windows must still be redrawn immediately so the tab says that it ended; and an engine
+/// generation change while a terminal open is in flight must not swallow a startup failure.
+#[test]
+fn ending_on_round_flush_redraws_all_owning_windows_and_open_reports_failure_across_engine_change() {
+    let (host, programs) = host("end-everywhere");
+    let window = host.open_window(Surface::Workspace).window();
+    let lease_id = terminal(&host, window);
+    let lease = host.window_leases(window).into_iter().find(|l| l.lease_id == lease_id).unwrap();
+    host.workspace_action(window, WorkspaceAction::SelectTab(WorkspaceTab::Files)).unwrap();
+    settle(&host, &[window]);
+
+    // Program emits DSR query `\x1b[6n` and exits before the answer is written.
+    *programs.write_error.lock().unwrap() = Some(PtyError::UnknownSession);
+    {
+        let mut core = host.core.borrow_mut();
+        let mut effects = crate::application::receipts::Effects::new(crate::application::receipts::Standing::Current);
+        core.own::<WorkspaceScope>().round_done(lease, (Vec::new(), None, b"\x1b[1;1R".to_vec()), &mut effects);
+    }
+    assert!(
+        host.is_stale(window),
+        "window on Files tab must be redrawn immediately when its terminal ends during round flush"
+    );
+
+    // A terminal open failure across an engine generation change is still reported to the window and releases once.
+    *programs.write_error.lock().unwrap() = None;
+    *programs.open_error.lock().unwrap() = Some(PtyError::Spawn(std::io::ErrorKind::Other));
+    host.record_intent_result(window, Ok(()));
+    host.workspace_action(window, WorkspaceAction::NewTerminal).unwrap();
+    host.core.borrow_mut().advance_engine_generation(EngineGeneration::new(99));
+    host.flush_background();
+    assert_eq!(host.job_error(window), Some(HostError::Workspace(DomainError::TerminalNotStarted)));
+}
+
+/// Defect D: if an in-flight resize fails after the window already returned to the size the PTY has,
+/// no redundant retry is issued for the size the PTY already holds.
+#[test]
+fn failed_in_flight_resize_is_not_retried_when_window_returned_to_current_pty_size() {
+    let (host, programs) = host("resize-last-only");
+    let window = host.open_window(Surface::Workspace).window();
+    let [first, second] = [(80, 24), (100, 30)].map(|(columns, rows)| PtySize { columns, rows });
+    let fits = |PtySize { columns, rows }| {
+        host.terminal_act(
+            window,
+            UiIntent::Terminal { terminal: TERMINAL_SCREEN_KEY, act: TerminalAct::Fits { columns, rows } },
+        );
+    };
+    fits(first);
+    let lease = terminal(&host, window);
+    assert_eq!(*programs.sizes.lock().unwrap(), [first]);
+
+    // Window asks for `second`, round starts while PTY temporarily refuses resize (`is_broken`),
+    // and before the round settles the window returns to `first` (which the PTY ALREADY has!).
+    programs.is_broken.store(true, Ordering::SeqCst);
+    fits(second);
+    host.poll_background();
+    fits(first);
+    host.poll_background();
+    host.flush_background();
+
+    programs.is_broken.store(false, Ordering::SeqCst);
+    let asked_before = programs.asked.load(Ordering::SeqCst);
+    turn(&host);
+    assert_eq!(
+        programs.asked.load(Ordering::SeqCst),
+        asked_before,
+        "must not retry resize for `first` when the PTY already has `first`"
+    );
+    let _ = lease;
 }

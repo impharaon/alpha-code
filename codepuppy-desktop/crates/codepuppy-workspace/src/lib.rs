@@ -74,10 +74,15 @@ pub use review::{
     TurnPatch, block_row,
 };
 pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
-pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
+pub use terminal::{
+    DEFAULT_TERMINAL_SIZE, InputVerdict, MAX_SIZE_REFUSALS, MAX_WHEEL_LINES_TOLD, ResizeStep, RoundOutcome,
+    SELECTION_LINES_BEYOND, TERMINAL_COLORS, TERMINAL_LINES, TerminalInstance, TerminalPhase, TerminalPointerInput,
+    TerminalScreen, TerminalScreenAct, TerminalScreenAsk, TerminalSelect, TerminalShown, TerminalSize, WheelAction,
+    next_terminal_after_close, usable_terminals_of,
+};
 pub use terminal_input::{
-    MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
-    TerminalModes, TerminalMods,
+    FlushOutcome, MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
+    TerminalModes, TerminalMods, WriteStep,
 };
 pub use unsaved::UnsavedFiles;
 

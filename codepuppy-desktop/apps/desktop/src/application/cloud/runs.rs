@@ -42,10 +42,12 @@ pub(super) struct Heard {
 pub(in crate::application) struct SavedFiles {
     /// Their paths in the project.
     pub(in crate::application) paths: Vec<String>,
-    /// How many are not to be had, or not to be saved.
+    /// How many are no longer to be had from the cloud.
     pub(in crate::application) missing: u32,
-    /// The cloud did not hand over the rest now.
+    /// Some files are still waited for (from the cloud or because the local folder could not be written).
     pub(in crate::application) awaits: bool,
+    /// The local project folder could not be opened or written right now.
+    pub(in crate::application) local_blocked: bool,
 }
 
 fn account_folder<'a>(desk: &'a CloudDesk, folder: &'a mut RunFolder) -> (DeliveryOrder<'a>, &'a mut RunFolder) {
@@ -60,13 +62,17 @@ pub(in crate::application) fn save_listed(
     folder: Option<&mut RunFolder>,
     listed: &[MadeFile],
 ) -> SavedFiles {
+    if listed.is_empty() {
+        return SavedFiles::default();
+    }
     let Some(folder) = folder else {
-        return SavedFiles { missing: listed.len() as u32, ..SavedFiles::default() };
+        return SavedFiles { awaits: true, local_blocked: true, ..SavedFiles::default() };
     };
     let (order, folder) = account_folder(desk, folder);
     let done = deliver_run_files(&order, folder, None, listed, &|artifact| desk.file(artifact));
+    let local_blocked = matches!(done.attempt, Attempt::LocalFailed(_));
     let awaits = matches!(done.attempt, Attempt::Unanswered | Attempt::LocalFailed(_) | Attempt::Frozen);
-    SavedFiles { paths: done.paths, missing: done.missing, awaits }
+    SavedFiles { paths: done.paths, missing: done.missing, awaits, local_blocked }
 }
 
 /// Saves what a run `says` in `folder`, under the same account check as the files. `None` when it

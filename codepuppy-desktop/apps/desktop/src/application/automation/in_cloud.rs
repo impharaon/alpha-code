@@ -118,23 +118,39 @@ fn look(desk: &CloudDesk, on_record: &CloudLedgerRecord) -> Said<News> {
     Ok(News { kept, runs, passes, orphans })
 }
 
-/// Saves what `run` `says` and the files it made in its project. What the cloud does not hand over now it is asked
-/// for again, and until then that is said.
+/// Saves what `run` `says` and the files it made in its project. What the cloud does not hand over now, or what
+/// cannot be written while the local project folder is unopenable, is waited for and tried again.
 fn save_made(desk: &CloudDesk, run: CloudRun, says: Option<String>) -> CloudRun {
     let project = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
     let now = format_iso_utc(desk.clock.now_utc());
     let mut folder = project.and_then(|project| RunFolder::open(project, run.job.as_str(), now).ok());
-    let saved = save_answer(desk, folder.as_mut(), says.as_deref());
-    let answer = says.and_then(|says| CloudAnswer::new(says, saved.is_some())).or(run.answer);
+    let answer_text = says.or_else(|| run.answer.as_ref().and_then(|answer| answer.text.clone()));
+    let saved = save_answer(desk, folder.as_mut(), answer_text.as_deref());
+    let answer = answer_text.and_then(|says| CloudAnswer::new(says, saved.is_some())).or(run.answer);
     let run = CloudRun { state: CloudJobState::Completed, answer, files: saved.into_iter().collect(), ..run };
     let listed = match desk.run(|jobs, plan, ctx| jobs.made(&run.job, plan, ctx)) {
         Ok(listed) => listed,
-        // It keeps them no longer than the job.
-        Err(CloudError::Refused(CloudFailure::NotFound)) => Vec::new(),
-        Err(_) => return CloudRun { awaits_files: true, ..run },
+        // Lost is only what the cloud no longer has.
+        Err(CloudError::Refused(CloudFailure::NotFound)) => {
+            let missing = run.missing.saturating_add(run.pending_files);
+            return CloudRun { missing, pending_files: 0, awaits_files: false, awaits_folder: false, ..run };
+        }
+        Err(_) => return CloudRun { awaits_files: true, awaits_folder: false, ..run },
     };
-    let SavedFiles { paths, missing, awaits: awaits_files } = save_listed(desk, folder.as_mut(), &listed);
-    CloudRun { files: run.files.into_iter().chain(paths).collect(), missing, awaits_files, ..run }
+    if run.project.is_none() {
+        let missing = listed.len() as u32;
+        return CloudRun { missing, pending_files: 0, awaits_files: false, awaits_folder: false, ..run };
+    }
+    let SavedFiles { paths, missing, awaits, local_blocked } = save_listed(desk, folder.as_mut(), &listed);
+    let pending_files = if awaits { (listed.len() as u32).saturating_sub(paths.len() as u32 + missing) } else { 0 };
+    CloudRun {
+        files: run.files.into_iter().chain(paths).collect(),
+        missing,
+        pending_files,
+        awaits_files: awaits,
+        awaits_folder: awaits && local_blocked,
+        ..run
+    }
 }
 
 enum CloudOutcome<T> {

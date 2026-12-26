@@ -91,7 +91,9 @@ fn cloud_run(of: &str, job: &str, minutes: i64, state: CloudJobState) -> CloudRu
         answer: None,
         files: Vec::new(),
         missing: 0,
+        pending_files: 0,
         awaits_files: false,
+        awaits_folder: false,
     }
 }
 

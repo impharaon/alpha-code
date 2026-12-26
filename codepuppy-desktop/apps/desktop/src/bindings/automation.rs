@@ -652,11 +652,16 @@ impl Shown<'_> {
         let files = run.files.iter().skip(usize::from(is_first)).filter(|_| !run.awaits_files);
         let names: Vec<&str> = files.map(|file| file.rsplit('/').next().unwrap_or(file)).collect();
         let names = names.join(if self.locale == Locale::ZhCn { "、" } else { ", " });
-        let lost = match (run.awaits_files, run.missing, self.locale) {
-            (true, ..) => self.said("产出文件没能取回", "The files could not be fetched"),
-            (_, 0, _) => String::new(),
-            (_, missing, Locale::ZhCn) => format!("{missing} 个文件没能存入项目"),
-            (_, missing, Locale::EnUs) => format!("{missing} files could not be saved"),
+        let folder = run.project.as_ref().map_or("—", CanonicalDirectory::as_str);
+        let lost = match (run.awaits_files, run.awaits_folder, run.missing, self.locale) {
+            (true, true, _, Locale::ZhCn) => format!("打不开项目文件夹「{folder}」，产出文件待存入"),
+            (true, true, _, Locale::EnUs) => {
+                format!("Project folder “{folder}” cannot be opened right now; waiting to save the files")
+            }
+            (true, false, ..) => self.said("产出文件没能取回", "The files could not be fetched"),
+            (false, _, 0, _) => String::new(),
+            (false, _, missing, Locale::ZhCn) => format!("{missing} 个文件没能存入项目"),
+            (false, _, missing, Locale::EnUs) => format!("{missing} files could not be saved"),
         };
         let summary = run.answer.as_ref().map(|answer| answer.summary.clone()).unwrap_or_default();
         let parts: Vec<String> = [summary, names, lost].into_iter().filter(|part| !part.is_empty()).collect();

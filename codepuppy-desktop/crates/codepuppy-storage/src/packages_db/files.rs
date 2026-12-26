@@ -39,7 +39,7 @@ pub enum PackageCommitError {
 pub fn write_tree(
     PackageTree { root, files, programs }: &PackageTree<'_>,
     hardening: &dyn WriteHardening,
-    make_executable: impl Fn(&Path) -> io::Result<()>,
+    mut make_executable: impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<(), MutationFailure<StorageFailure>> {
     for (path, content) in *files {
         let target = root.join(path);
@@ -93,13 +93,13 @@ impl PackagesDb {
         install: &PackageInstall,
         trees: &[PackageTree<'_>],
         config: Option<&PackageConfig>,
-        make_executable: impl Fn(&Path) -> io::Result<()>,
+        mut make_executable: impl FnMut(&Path) -> io::Result<()>,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackageCommitError> {
         let prepared = self.begin(TxOp::Install, at)?;
         let written = trees
             .iter()
-            .try_for_each(|tree| write_tree(tree, self.hardening.as_ref(), &make_executable))
+            .try_for_each(|tree| write_tree(tree, self.hardening.as_ref(), &mut make_executable))
             .map_err(PackageCommitError::FilesUnwritten);
         let committed = written.and_then(|()| {
             self.install_package_with_config_tx(&prepared, install, config, at).map_err(PackageCommitError::Ledger)

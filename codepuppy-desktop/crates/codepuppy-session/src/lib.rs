@@ -26,8 +26,8 @@ pub mod unsent;
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId,
-    WorkspaceId,
+    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId, SessionId,
+    WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -49,9 +49,9 @@ pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
 };
-pub use on_its_way::{OnItsWay, send_what_did_not_arrive};
+pub use on_its_way::{OnItsWay, OnItsWayPlace, send_what_did_not_arrive};
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
-pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
+pub use prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{
     FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_submission,
@@ -92,12 +92,14 @@ pub struct Draft {
     /// What was picked from the list for the text, the last pick at the end. It goes along where the text says it,
     /// so what the user takes out and brings back goes along again.
     pub mentions: Vec<composer::Mention>,
+    /// Content revisions of attachments in this draft, by attachment URL.
+    pub(crate) revisions: BTreeMap<String, Sha256Digest>,
 }
 
 impl Draft {
     /// Whether the user sees nothing in it that they wrote or chose.
     pub fn is_blank(&self) -> bool {
-        let Self { text, attachments, agent, model, variant, mentions: _ } = self;
+        let Self { text, attachments, agent, model, variant, mentions: _, revisions: _ } = self;
         text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
     }
 
@@ -113,12 +115,22 @@ impl Draft {
         text: &str,
         mut attachments: Vec<AttachmentRef>,
         mentions: Vec<composer::Mention>,
+        revisions: BTreeMap<String, Sha256Digest>,
     ) {
         self.text = on_its_way::joined(text, &self.text);
         self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
         mentions.into_iter().for_each(|mention| self.mention(mention));
+        for (url, digest) in revisions {
+            self.revisions.entry(url).or_insert(digest);
+        }
+        self.prune_revisions();
+    }
+
+    /// Drops content revisions of attachments no longer in the draft.
+    pub(crate) fn prune_revisions(&mut self) {
+        self.revisions.retain(|url, _| self.attachments.iter().any(|file| &file.url == url));
     }
 
     /// The attachments as submission file parts, in draft order.
@@ -156,6 +168,9 @@ pub struct SubmissionRecord {
     pub state: SubmissionState,
     /// How sending this very message ended before, when nobody knows that yet.
     pub unconfirmed: Option<AmbiguousSendCause>,
+    /// The submission actually sent in an earlier unconfirmed attempt of this same id, kept while a retry is
+    /// on its way so finding it already admitted settles the tier and execution agent that really ran.
+    pub(crate) sent_before: Option<PromptSubmissionSnapshot>,
     /// The command that may have run, to be looked for.
     pub command: Option<SentCommand>,
     /// The messages that came back whose words it repeats.
@@ -178,6 +193,13 @@ impl SubmissionRecord {
             SubmissionState::Rejected { error } => definite_recovery(error),
             SubmissionState::Unconfirmed { cause } => ambiguous_recovery(cause),
         }
+    }
+
+    /// The tier this message runs in if the engine has it. An attempt before under the same id may have arrived: that
+    /// one comes first until it is known.
+    pub(crate) fn went_out_in(&self) -> Option<PermissionTier> {
+        let went = self.sent_before.as_ref().unwrap_or(&self.submission);
+        went.tier.or_else(|| went.agent.as_deref().map(|agent| PermissionTier::from_agent_name(Some(agent))))
     }
 }
 
@@ -220,6 +242,10 @@ pub struct MovingChat {
     /// What takes the place of that draft once the engine did it, which is what the message said and took along, and
     /// the draft it is meant to take the place of. `None` leaves the draft.
     pub edited: Option<(Draft, Draft)>,
+    /// Review comments restored from the edited message.
+    pub(crate) edited_comments: Vec<comments::RestoredComment>,
+    /// Review comments that were over the composer when the edit was requested.
+    pub(crate) before_comments: Vec<ReviewComment>,
 }
 
 /// Immutable view published to windows.
@@ -330,16 +356,24 @@ impl Snapshot {
         self.chosen_tiers.get(key).copied().or_else(|| self.submitted_tier(key))
     }
 
-    /// The permission tier the last prompt of `key` went out in, whatever was chosen for the next one since.
+    /// The permission tier the last non-refused prompt of `key` went out in, whatever was chosen for the next one
+    /// since. A prompt that the engine definitely refused does not count, nor does one the chat went on from since.
     pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        if let Some(agent) = self.latest_submission(key).and_then(|record| record.submission.agent.as_deref()) {
-            return Some(PermissionTier::from_agent_name(Some(agent)));
+        let last = key.session.as_ref().and_then(|session| self.last_agents.get(session));
+        let counts = |record: &&SubmissionRecord| {
+            !matches!(record.state, SubmissionState::Rejected { .. })
+                && last.is_none_or(|last| record.submission.message_id >= last.message_id)
+        };
+        let sent = self
+            .latest_submission(key)
+            .filter(counts)
+            .or_else(|| self.submissions.values().rev().find(|record| &record.key == key && counts(record)));
+        if let Some(tier) = sent.and_then(SubmissionRecord::went_out_in) {
+            return Some(tier);
         }
         match &key.session {
             None => Some(PermissionTier::Auto),
-            Some(session) => {
-                self.last_agents.get(session).map(|last| PermissionTier::from_agent_name(last.agent.as_deref()))
-            }
+            Some(_) => last.map(|last| PermissionTier::from_agent_name(last.agent.as_deref())),
         }
     }
 
@@ -468,6 +502,11 @@ pub enum Command {
     },
     /// The engine event stream dropped; every timeline waits for a history snapshot.
     StreamDisconnected,
+    /// The engine ended while the user was still asked about these calls of `session`.
+    EndUnanswered {
+        session: SessionId,
+        calls: BTreeSet<PartId>,
+    },
     /// The event stream is back under `generation`.
     StreamReconnected {
         generation: EngineGeneration,
@@ -484,10 +523,11 @@ pub enum Command {
         viewport: ViewportKey,
         anchor: ScrollAnchor,
     },
-    /// Sends a queued follow-up of the chat `key` at once, in the tier that shows: what the engine does now is
-    /// ended for it.
+    /// Sends a queued follow-up of the chat `key`, which works in `directory`, at once, in the tier that shows: what
+    /// the engine does now is ended for it.
     SendNow {
         key: DraftKey,
+        directory: CanonicalDirectory,
         item: InboxItemId,
     },
     /// The engine was asked for `request` and answered, or cannot any more.

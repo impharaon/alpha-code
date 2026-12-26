@@ -18,6 +18,15 @@ pub(crate) fn definitions() -> Value {
     .unwrap()
 }
 
+/// The names of packages and the published lists of them, which the engine's own reader is held to as well
+/// (`packages/ui-mac/src/shared/extension-runtime-snapshot-read.test.ts`).
+pub(crate) fn published() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../../../docs/verification/2026-12-23-t08-shared-package-parity/corpus/published.json"
+    ))
+    .unwrap()
+}
+
 pub(crate) fn conversions() -> Value {
     serde_json::from_str(include_str!(
         "../../../../../docs/verification/2026-12-23-t08-shared-package-parity/corpus/conversions.json"

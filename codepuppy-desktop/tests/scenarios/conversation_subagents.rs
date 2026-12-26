@@ -29,7 +29,7 @@ use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::Helper;
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_ui::components::fold_key;
+use codepuppy_ui::components::{TurnStep, TurnStepState, fold_key};
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
 use feature_conversation::{
@@ -185,6 +185,15 @@ fn what_a_subagent_asks_stands_in_the_chat_it_works_for() {
         run.answers(HANDS_OVER, "allow-once");
         run.wait("the card of the subagent", |rt| asked(rt).contains(&format!("echo ran >> {file}")));
         assert!(asked(&run.rt).contains(&title), "{}", asked(&run.rt));
+        // The parent's subagent step itself is marked as waiting for the user while its child asks.
+        let step_state = |rt: &Runtime<WindowShell>| {
+            host_of(rt)
+                .page(id_of(rt))
+                .unwrap()
+                .component::<TurnStep>(&format!("conversation/item-tool:call_{file}"))
+                .map(|step| step.state)
+        };
+        assert_eq!(step_state(&run.rt), Some(TurnStepState::Waiting), "subagent step must wait while child asks");
         // The turn of the chat is over, and it says that somebody still works for it.
         run.wait("the end of the turn", |rt| shows(rt, "it is on its way"));
         assert!(helpers(&run.rt).contains(&title) && node(&run.rt, STOP).is_some(), "{:?}", drawn(&run.rt));
@@ -201,6 +210,7 @@ fn what_a_subagent_asks_stands_in_the_chat_it_works_for() {
         run.wait("the chat", |rt| element(rt, TO_PARENT).is_none() && asked(rt).contains(&title));
         press(&mut run.rt, &card(part));
         run.ends_with(&format!("done with {file}"));
+        assert_eq!(step_state(&run.rt), Some(TurnStepState::Done), "subagent step settles once child is answered");
         assert_eq!((runs(&machine, file), helpers(&run.rt).as_str()), (ran, ""), "{file}");
     }
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
@@ -254,12 +264,14 @@ fn two_subagents_that_ask_at_once_are_answered_one_after_the_other() {
     };
     let first = file_of(&run.rt);
     let mut beside = run.window_in(Some(session.clone()));
-    let elsewhere = run.window_in(None);
+    let mut elsewhere = run.window_in(None);
     until_within(&mut beside, ENGINE_PATIENCE, "the same card", |rt| asked(rt).contains(first));
-    assert_eq!((asked(&elsewhere).trim(), helpers(&elsewhere).as_str()), ("", ""), "another chat has nothing of it");
+    // Another chat in the same project shows the waiting approval (naming the chat/subagent), not the subagent list.
+    until_within(&mut elsewhere, ENGINE_PATIENCE, "project-wide card", |rt| asked(rt).contains(first));
+    assert_eq!(helpers(&elsewhere).as_str(), "", "another chat has none of its subagents");
 
     run.host.open_chat_session(id_of(&run.rt), None).unwrap();
-    run.wait("the other chat", |rt| asked(rt).trim().is_empty());
+    run.wait("still visible in another chat of the same project", |rt| asked(rt).contains(first));
     run.host.open_chat_session(id_of(&run.rt), Some(session)).unwrap();
     run.wait("the chat of before", |rt| asked(rt).contains(first));
 

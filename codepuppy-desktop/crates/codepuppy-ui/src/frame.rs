@@ -212,6 +212,15 @@ pub fn page_window(page: El, theme: &DesktopTheme) -> El {
     col().w_full().h_full().fill(colours(theme).raised.color()).child(page)
 }
 
+/// A non-modal card pinned at the bottom center of the window (e.g. a waiting approval on another page).
+pub fn floating_bottom(key: &'static str, card: El) -> El {
+    row()
+        .key(key)
+        .pin(Some(24.0), None, Some(24.0), Some(16.0))
+        .justify_center()
+        .child(col().w_full().max_w(640.0).child(card))
+}
+
 /// Draws the frame. `on_intent` hears what the user did to the frame itself; the trees in the places have
 /// handlers of their own.
 pub fn window_frame<S, F>(frame: WindowFrame<'_>, theme: &DesktopTheme, on_intent: F) -> El

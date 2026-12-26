@@ -1,0 +1,1791 @@
+{
+  "version": 1,
+  "source": "docs/specs/codepuppy-native-upgrade/plan.md",
+  "commit": "4a69bd12547f29b9958857a0ab2fd7f280cf0015",
+  "sourceSha256": "77594ef5dddddf32d38be7f170a3b1102e3356a0ff75a9a57809f64d19a5992a",
+  "tables": {
+    "tasks": [
+      {
+        "id": "T00",
+        "owners": [
+          "架构负责人"
+        ],
+        "title": "架构负责人固定输入与行为基线",
+        "start": [],
+        "join": [],
+        "scopeTokens": [
+          "LAYER_LAYOUT",
+          "video-mcp",
+          "cua-driver"
+        ],
+        "ac": [
+          "AC-12",
+          "AC-18",
+          "AC-19",
+          "AC-22"
+        ],
+        "line": 203
+      },
+      {
+        "id": "T01",
+        "owners": [
+          "A"
+        ],
+        "title": "A 建独立 Workspace、零 I/O 契约包、标准原语、装配根和首批端口",
+        "start": [
+          "T00"
+        ],
+        "join": [],
+        "scopeTokens": [
+          "forbid(unsafe_code)",
+          "deny(unwrap_used, expect_used, await_holding_lock)",
+          "crates/codepuppy-contracts",
+          "Sha256Digest / UtcTimestamp / MoneyMinor / RevisionToken / Redacted<T> / EpochFence / MutationFailure / ResourceLease",
+          "Value",
+          "Snapshot/Command/DomainError/Ports",
+          "ClockPort",
+          "EngineStoragePaths",
+          "U",
+          "state/cloud",
+          "state/app.json",
+          "storage",
+          "fsync"
+        ],
+        "ac": [
+          "AC-04",
+          "AC-15",
+          "AC-16"
+        ],
+        "line": 204
+      },
+      {
+        "id": "T02",
+        "owners": [
+          "A"
+        ],
+        "title": "A 原生窗口、品牌多语言与设计系统最小集",
+        "start": [
+          "T01"
+        ],
+        "join": [],
+        "scopeTokens": [
+          "ui",
+          "rune",
+          "rune-headless",
+          "rune-kit-core",
+          "I18nKey / CommandId / DesktopTheme",
+          ".key(\"domain/control\")",
+          "rune::Runtime"
+        ],
+        "ac": [
+          "AC-04",
+          "AC-05",
+          "AC-17"
+        ],
+        "line": 205
+      },
+      {
+        "id": "T03",
+        "owners": [
+          "C",
+          "A"
+        ],
+        "title": "C 模型与受理纯核、A 设置与主引擎投影纯核",
+        "start": [
+          "T01"
+        ],
+        "join": [],
+        "scopeTokens": [
+          "models",
+          "EngineModelFacts",
+          "SelectedVerdict",
+          "DefaultResolution",
+          "PreflightBlockReason",
+          "session",
+          "PromptAdmission",
+          "MutationFailure::Definite / Ambiguous",
+          "engine",
+          "settings",
+          "UiInvalid",
+          "last-good",
+          "storage",
+          "0600",
+          "ClockPort"
+        ],
+        "ac": [
+          "AC-04",
+          "AC-06",
+          "AC-07",
+          "AC-08",
+          "AC-18",
+          "AC-19"
+        ],
+        "line": 206
+      },
+      {
+        "id": "T04",
+        "owners": [
+          "架构负责人"
+        ],
+        "title": "架构负责人验证基础门禁与样板反例，后续检查分阶段复验",
+        "start": [
+          "T01"
+        ],
+        "join": [],
+        "scopeTokens": [
+          "Cargo.lock",
+          "opencode-kit",
+          "std/tokio::{fs,net,process}",
+          "#[cfg(target_os)]",
+          "Value",
+          "Redacted<T>",
+          "unsafe/unwrap/expect/panic!",
+          "ui-mac",
+          "cargo check"
+        ],
+        "ac": [
+          "AC-12",
+          "AC-15",
+          "AC-18",
+          "AC-19"
+        ],
+        "line": 207
+      },
+      {
+        "id": "T05",
+        "owners": [
+          "A"
+        ],
+        "title": "A 架构样板集成与交接",
+        "start": [
+          "T02",
+          "T03",
+          "T04"
+        ],
+        "join": [],
+        "scopeTokens": [
+          "feature-models",
+          "feature-settings",
+          "codepuppy-contracts",
+          "last-good"
+        ],
+        "ac": [
+          "AC-04",
+          "AC-05",
+          "AC-06",
+          "AC-07",
+          "AC-08",
+          "AC-15",
+          "AC-16",
+          "AC-20"
+        ],
+        "line": 208
+      },
+      {
+        "id": "T06",
+        "owners": [
+          "G"
+        ],
+        "title": "G 将正式 2.6.7 合入主线",
+        "start": [
+          "T00"
+        ],
+        "join": [],
+        "scopeTokens": [],
+        "ac": [
+          "AC-01",
+          "AC-12"
+        ],
+        "line": 209
+      },
+      {
+        "id": "T07",
+        "owners": [
+          "G"
+        ],
+        "title": "G 验证模型请求挂点",
+        "start": [
+          "T00"
+        ],
+        "join": [],
+        "scopeTokens": [],
+        "ac": [
+          "AC-03",
+          "AC-17"
+        ],
+        "line": 210
+      },
+      {
+        "id": "T08",
+        "owners": [
+          "D"
+        ],
+        "title": "D 验证共享包规则",
+        "start": [
+          "T00"
+        ],
+        "join": [],
+        "scopeTokens": [],
+        "ac": [
+          "AC-14",
+          "AC-17"
+        ],
+        "line": 211
+      },
+      {
+        "id": "T09",
+        "owners": [
+          "H"
+        ],
+        "title": "H 纯净渠道数据根与双端安全隔离取证",
+        "start": [
+          "T00"
+        ],
+        "join": [],
+        "scopeTokens": [],
+        "ac": [
+          "AC-13",
+          "AC-16",
+          "AC-21"
+        ],
+        "line": 212
+      },
+      {
+        "id": "T10",
+        "owners": [
+          "A"
+        ],
+        "title": "A 全窗口、导航、设置、深链与记忆",
+        "start": [
+          "T05"
+        ],
+        "join": [],
+        "scopeTokens": [
+          "ui",
+          "codepuppy://",
+          "state/app.json",
+          "workspace"
+        ],
+        "ac": [
+          "AC-05",
+          "AC-06",
+          "AC-15"
+        ],
+        "line": 213
+      },
+      {
+        "id": "T11",
+        "owners": [
+          "G"
+        ],
+        "title": "G 唯一引擎客户端、私有控制管道与容器流复用",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T06"
+        ],
+        "scopeTokens": [
+          "engine",
+          "ext",
+          "host-code",
+          "syncNativeSources",
+          "(generation, channelId)"
+        ],
+        "ac": [
+          "AC-01",
+          "AC-06",
+          "AC-12",
+          "AC-17"
+        ],
+        "line": 214
+      },
+      {
+        "id": "T12",
+        "owners": [
+          "G"
+        ],
+        "title": "G 本地 Rust 模型集成（遵循 `ADR-037` 独立代际门禁）",
+        "start": [
+          "T05",
+          "T07"
+        ],
+        "join": [
+          "T11"
+        ],
+        "scopeTokens": [],
+        "ac": [
+          "AC-03",
+          "AC-12",
+          "AC-17"
+        ],
+        "line": 215
+      },
+      {
+        "id": "T13",
+        "owners": [
+          "C"
+        ],
+        "title": "C 身份、锁定端点选路、凭据与访问用途",
+        "start": [
+          "T05"
+        ],
+        "join": [],
+        "scopeTokens": [
+          "account",
+          "feature-account",
+          "EnvironmentsV1",
+          "AccountEpoch"
+        ],
+        "ac": [
+          "AC-13",
+          "AC-18",
+          "AC-19"
+        ],
+        "line": 216
+      },
+      {
+        "id": "T14",
+        "owners": [
+          "C"
+        ],
+        "title": "C 模型目录、自定义节点及选择",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T11",
+          "T13"
+        ],
+        "scopeTokens": [
+          "feature-models",
+          "state/custom-providers.json"
+        ],
+        "ac": [
+          "AC-07",
+          "AC-19",
+          "AC-22"
+        ],
+        "line": 217
+      },
+      {
+        "id": "T15",
+        "owners": [
+          "B"
+        ],
+        "title": "B 发送、媒体附件逐字稿预取、时间线与历史",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T11",
+          "T14"
+        ],
+        "scopeTokens": [
+          "session",
+          "feature-conversation",
+          "#233",
+          "ui",
+          "queue/steer"
+        ],
+        "ac": [
+          "AC-06",
+          "AC-08",
+          "AC-17",
+          "AC-22"
+        ],
+        "line": 218
+      },
+      {
+        "id": "T16",
+        "owners": [
+          "B"
+        ],
+        "title": "B 统一审批、目录与出网策略、电脑操控许可及收据",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T11"
+        ],
+        "scopeTokens": [
+          "permissions",
+          "capability-rules.json",
+          "fence",
+          "egress",
+          "once",
+          "cua-driver"
+        ],
+        "ac": [
+          "AC-09",
+          "AC-15"
+        ],
+        "line": 219
+      },
+      {
+        "id": "T17",
+        "owners": [
+          "E"
+        ],
+        "title": "E 工作区、文件、差异与终端",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T11",
+          "T16"
+        ],
+        "scopeTokens": [
+          "workspace",
+          "feature-workspace"
+        ],
+        "ac": [
+          "AC-06",
+          "AC-10"
+        ],
+        "line": 220
+      },
+      {
+        "id": "T18",
+        "owners": [
+          "E"
+        ],
+        "title": "E 预览、统一隔离网页载体、随包 Office 与文档产物",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T17",
+          "T21"
+        ],
+        "scopeTokens": [
+          "preview",
+          "platform",
+          "WebSurfaceCarrier",
+          "McpAppSandbox",
+          "HtmlPreviewSandbox",
+          "OffscreenHtmlCapture"
+        ],
+        "ac": [
+          "AC-10",
+          "AC-17"
+        ],
+        "line": 221
+      },
+      {
+        "id": "T19",
+        "owners": [
+          "D"
+        ],
+        "title": "D 安装、本机与容器连接器、JS 插件熔断与定制中心",
+        "start": [
+          "T05",
+          "T08"
+        ],
+        "join": [
+          "T11",
+          "T13",
+          "T16"
+        ],
+        "scopeTokens": [
+          "extensions",
+          "feature-customization",
+          "packages.db",
+          "host-code-supervisor",
+          "platform"
+        ],
+        "ac": [
+          "AC-09",
+          "AC-14"
+        ],
+        "line": 222
+      },
+      {
+        "id": "T20",
+        "owners": [
+          "F"
+        ],
+        "title": "F 调度与执行反馈",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T11",
+          "T15",
+          "T16"
+        ],
+        "scopeTokens": [
+          "automation",
+          "feature-automation",
+          "queue -> steer"
+        ],
+        "ac": [
+          "AC-06",
+          "AC-11"
+        ],
+        "line": 223
+      },
+      {
+        "id": "T21",
+        "owners": [
+          "C"
+        ],
+        "title": "C 十类云工具、视频理解云恢复、对话归档敏感词与隔离钱包",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T11",
+          "T13",
+          "T16"
+        ],
+        "scopeTokens": [
+          "cloud",
+          "LIMITS",
+          "#233",
+          "state/cloud/",
+          "WebSurfaceCarrier::WalletSession",
+          "HttpOnly"
+        ],
+        "ac": [
+          "AC-11",
+          "AC-13",
+          "AC-22"
+        ],
+        "line": 224
+      },
+      {
+        "id": "T22",
+        "owners": [
+          "核心路径集成负责人"
+        ],
+        "title": "核心路径集成负责人",
+        "start": [
+          "T15",
+          "T16"
+        ],
+        "join": [
+          "T10",
+          "T12"
+        ],
+        "scopeTokens": [],
+        "ac": [
+          "AC-01",
+          "AC-03",
+          "AC-07",
+          "AC-08",
+          "AC-09",
+          "AC-18",
+          "AC-19",
+          "AC-20"
+        ],
+        "line": 225
+      },
+      {
+        "id": "T23",
+        "owners": [
+          "H"
+        ],
+        "title": "H 原生包、签名发布清单、平滑升级桥接与双端安全底座",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T11"
+        ],
+        "scopeTokens": [
+          "ReleaseManifestV1",
+          "Cargo.lock",
+          "electron-updater",
+          "exe/dll",
+          "video-mcp",
+          "cua-driver"
+        ],
+        "ac": [
+          "AC-02",
+          "AC-16",
+          "AC-21"
+        ],
+        "line": 226
+      },
+      {
+        "id": "T24",
+        "owners": [
+          "产品验收负责人"
+        ],
+        "title": "产品验收负责人逐功能对照",
+        "start": [
+          "T05"
+        ],
+        "join": [
+          "T18",
+          "T19",
+          "T20",
+          "T21",
+          "T22"
+        ],
+        "scopeTokens": [],
+        "ac": [
+          "AC-05",
+          "AC-06",
+          "AC-10",
+          "AC-11",
+          "AC-14",
+          "AC-15",
+          "AC-17",
+          "AC-18",
+          "AC-19",
+          "AC-20",
+          "AC-22"
+        ],
+        "line": 227
+      },
+      {
+        "id": "T25",
+        "owners": [
+          "双端验收负责人"
+        ],
+        "title": "双端验收负责人形成候选证据",
+        "start": [
+          "T23"
+        ],
+        "join": [
+          "T09",
+          "T12",
+          "T24"
+        ],
+        "scopeTokens": [],
+        "ac": [
+          "AC-01",
+          "AC-02",
+          "AC-03",
+          "AC-13",
+          "AC-18",
+          "AC-19",
+          "AC-21"
+        ],
+        "line": 228
+      },
+      {
+        "id": "T26",
+        "owners": [
+          "发布负责人"
+        ],
+        "title": "发布负责人汇总替换决定",
+        "start": [
+          "T25"
+        ],
+        "join": [],
+        "scopeTokens": [],
+        "ac": [
+          "AC-18",
+          "AC-19",
+          "AC-21",
+          "AC-22"
+        ],
+        "line": 229
+      }
+    ],
+    "batches": [
+      {
+        "id": "C1",
+        "prerequisites": [],
+        "tasks": [
+          "T01",
+          "T02",
+          "T10",
+          "T22"
+        ],
+        "ownerHint": "应用负责人",
+        "line": 313
+      },
+      {
+        "id": "C2",
+        "prerequisites": [],
+        "tasks": [
+          "T01",
+          "T03",
+          "T04",
+          "T13",
+          "T16",
+          "T19"
+        ],
+        "ownerHint": "与 C1 并行",
+        "line": 314
+      },
+      {
+        "id": "C3",
+        "prerequisites": [
+          "C2"
+        ],
+        "tasks": [
+          "T06",
+          "T07",
+          "T11"
+        ],
+        "ownerHint": "引擎负责人",
+        "line": 315
+      },
+      {
+        "id": "C4",
+        "prerequisites": [
+          "C1",
+          "C2"
+        ],
+        "tasks": [
+          "T09",
+          "T10",
+          "T11",
+          "T13",
+          "T17",
+          "T18",
+          "T22"
+        ],
+        "ownerHint": "运行时负责人",
+        "line": 316
+      },
+      {
+        "id": "C5",
+        "prerequisites": [
+          "C3",
+          "C4"
+        ],
+        "tasks": [
+          "T08",
+          "T14",
+          "T15",
+          "T16",
+          "T17",
+          "T18",
+          "T19",
+          "T20",
+          "T21",
+          "T22",
+          "T24"
+        ],
+        "ownerHint": "先按[完整首场景](#审计后的实施顺序)取得扩面证据，再按功能并",
+        "line": 317
+      },
+      {
+        "id": "C6",
+        "prerequisites": [
+          "C5"
+        ],
+        "tasks": [
+          "T12",
+          "T22",
+          "T23",
+          "T24",
+          "T25"
+        ],
+        "ownerHint": "SDK 与打包负责人",
+        "line": 318
+      }
+    ],
+    "gateBatches": [
+      {
+        "gate": "G5",
+        "batches": [
+          "C1",
+          "C2"
+        ],
+        "summary": "Rust 公共接口与依赖图检查",
+        "line": 326
+      },
+      {
+        "gate": "G6",
+        "batches": [
+          "C4",
+          "C5"
+        ],
+        "summary": "C4 从正式 main 验证 HC-04 的监督器与已接非引擎端口，队满同步执行必须失败",
+        "line": 327
+      },
+      {
+        "gate": "G7",
+        "batches": [
+          "C2",
+          "C3",
+          "C4",
+          "C5"
+        ],
+        "summary": "对照状态表做可控时钟、计数适配器和竞态回放，再观察实际进程",
+        "line": 328
+      },
+      {
+        "gate": "G8",
+        "batches": [
+          "C1",
+          "C5"
+        ],
+        "summary": "Rune 真窗口验证七个 feature、中文输入、键盘、焦点、读屏、多窗和故障反馈",
+        "line": 329
+      },
+      {
+        "gate": "G9",
+        "batches": [
+          "C3",
+          "C6"
+        ],
+        "summary": "固定上游版本、清点嵌入和 SDK 依赖",
+        "line": 330
+      },
+      {
+        "gate": "G10",
+        "batches": [
+          "C6"
+        ],
+        "summary": "双平台安装包运行核心旅程和性能矩阵",
+        "line": 331
+      }
+    ],
+    "sampleGates": [
+      {
+        "gate": "G1",
+        "tasks": [
+          "T03",
+          "T04",
+          "T05"
+        ],
+        "line": 241
+      },
+      {
+        "gate": "G2",
+        "tasks": [
+          "T04",
+          "T05"
+        ],
+        "line": 242
+      },
+      {
+        "gate": "G3",
+        "tasks": [
+          "T03",
+          "T04",
+          "T05"
+        ],
+        "line": 243
+      },
+      {
+        "gate": "G4",
+        "tasks": [
+          "T01",
+          "T02",
+          "T04",
+          "T05"
+        ],
+        "line": 244
+      }
+    ],
+    "acProof": [
+      {
+        "ac": "AC-01",
+        "tasks": [
+          "T06",
+          "T11",
+          "T25"
+        ],
+        "layers": [
+          "I",
+          "S",
+          "R"
+        ],
+        "tests": [],
+        "line": 280
+      },
+      {
+        "ac": "AC-02",
+        "tasks": [
+          "T23",
+          "T25"
+        ],
+        "layers": [
+          "I",
+          "R"
+        ],
+        "tests": [],
+        "line": 281
+      },
+      {
+        "ac": "AC-03",
+        "tasks": [
+          "T12",
+          "T25"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S",
+          "R"
+        ],
+        "tests": [],
+        "line": 282
+      },
+      {
+        "ac": "AC-04",
+        "tasks": [
+          "T05"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S"
+        ],
+        "tests": [],
+        "line": 283
+      },
+      {
+        "ac": "AC-05",
+        "tasks": [
+          "T10",
+          "T24"
+        ],
+        "layers": [
+          "I",
+          "S"
+        ],
+        "tests": [],
+        "line": 284
+      },
+      {
+        "ac": "AC-06",
+        "tasks": [
+          "T05",
+          "T10",
+          "T20",
+          "T24"
+        ],
+        "layers": [
+          "I",
+          "S"
+        ],
+        "tests": [
+          "native-view-coordinator.test.ts"
+        ],
+        "line": 285
+      },
+      {
+        "ac": "AC-07",
+        "tasks": [
+          "T03",
+          "T14"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S"
+        ],
+        "tests": [
+          "model-default-core.test.ts"
+        ],
+        "line": 286
+      },
+      {
+        "ac": "AC-08",
+        "tasks": [
+          "T03",
+          "T05",
+          "T15",
+          "T22"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S"
+        ],
+        "tests": [
+          "engine-sync.test.ts",
+          "engine-session-turn.test.ts"
+        ],
+        "line": 287
+      },
+      {
+        "ac": "AC-09",
+        "tasks": [
+          "T16",
+          "T22"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S"
+        ],
+        "tests": [
+          "PermissionDialog.test.ts",
+          "directory-write-approval.test.ts"
+        ],
+        "line": 288
+      },
+      {
+        "ac": "AC-10",
+        "tasks": [
+          "T17",
+          "T18",
+          "T24"
+        ],
+        "layers": [
+          "I",
+          "S"
+        ],
+        "tests": [],
+        "line": 289
+      },
+      {
+        "ac": "AC-11",
+        "tasks": [
+          "T20",
+          "T21"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S"
+        ],
+        "tests": [
+          "automation-run-outcome.test.ts"
+        ],
+        "line": 290
+      },
+      {
+        "ac": "AC-12",
+        "tasks": [
+          "T04",
+          "T06",
+          "T11"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S"
+        ],
+        "tests": [],
+        "line": 291
+      },
+      {
+        "ac": "AC-13",
+        "tasks": [
+          "T13",
+          "T21",
+          "T25"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S",
+          "R"
+        ],
+        "tests": [
+          "main-cloud-http-client.test.ts"
+        ],
+        "line": 292
+      },
+      {
+        "ac": "AC-14",
+        "tasks": [
+          "T08",
+          "T19"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S"
+        ],
+        "tests": [
+          "packages-store/store.scenario.test.ts"
+        ],
+        "line": 293
+      },
+      {
+        "ac": "AC-15",
+        "tasks": [
+          "T04",
+          "T05",
+          "T10"
+        ],
+        "layers": [
+          "F",
+          "I"
+        ],
+        "tests": [
+          "settings-adapters.test.ts",
+          "memory-ipc.test.ts"
+        ],
+        "line": 294
+      },
+      {
+        "ac": "AC-16",
+        "tasks": [
+          "T01",
+          "T05",
+          "T09"
+        ],
+        "layers": [
+          "I",
+          "S"
+        ],
+        "tests": [
+          "db-safety.test.ts"
+        ],
+        "line": 295
+      },
+      {
+        "ac": "AC-17",
+        "tasks": [
+          "T02",
+          "T07",
+          "T08",
+          "T11",
+          "T12",
+          "T15",
+          "T18"
+        ],
+        "layers": [
+          "D",
+          "I"
+        ],
+        "tests": [],
+        "line": 296
+      },
+      {
+        "ac": "AC-18",
+        "tasks": [
+          "T00",
+          "T04",
+          "T22",
+          "T24",
+          "T25",
+          "T26"
+        ],
+        "layers": [
+          "D",
+          "F"
+        ],
+        "tests": [],
+        "line": 297
+      },
+      {
+        "ac": "AC-19",
+        "tasks": [
+          "T03",
+          "T13",
+          "T22",
+          "T24",
+          "T25",
+          "T26"
+        ],
+        "layers": [
+          "F",
+          "I",
+          "S",
+          "R"
+        ],
+        "tests": [],
+        "line": 298
+      },
+      {
+        "ac": "AC-20",
+        "tasks": [
+          "T05",
+          "T22",
+          "T24"
+        ],
+        "layers": [
+          "I",
+          "S"
+        ],
+        "tests": [],
+        "line": 299
+      },
+      {
+        "ac": "AC-21",
+        "tasks": [
+          "T09",
+          "T23",
+          "T25",
+          "T26"
+        ],
+        "layers": [
+          "D",
+          "S",
+          "R"
+        ],
+        "tests": [],
+        "line": 300
+      },
+      {
+        "ac": "AC-22",
+        "tasks": [
+          "T00",
+          "T14",
+          "T15",
+          "T21",
+          "T24",
+          "T26"
+        ],
+        "layers": [
+          "D"
+        ],
+        "tests": [],
+        "line": 301
+      }
+    ],
+    "moduleCoverage": [
+      {
+        "packages": [
+          "codepuppy-desktop"
+        ],
+        "tasks": [
+          "T01",
+          "T05",
+          "T09",
+          "T10",
+          "T11",
+          "T22"
+        ],
+        "line": 86
+      },
+      {
+        "packages": [
+          "codepuppy-contracts",
+          "codepuppy-ui"
+        ],
+        "tasks": [
+          "T01",
+          "T02",
+          "T03",
+          "T04",
+          "T05",
+          "T24"
+        ],
+        "line": 87
+      },
+      {
+        "packages": [
+          "feature-settings",
+          "codepuppy-settings"
+        ],
+        "tasks": [
+          "T03",
+          "T10",
+          "T16"
+        ],
+        "line": 88
+      },
+      {
+        "packages": [
+          "feature-account",
+          "codepuppy-account"
+        ],
+        "tasks": [
+          "T13",
+          "T21"
+        ],
+        "line": 89
+      },
+      {
+        "packages": [
+          "feature-models",
+          "codepuppy-models"
+        ],
+        "tasks": [
+          "T03",
+          "T12",
+          "T13",
+          "T14"
+        ],
+        "line": 90
+      },
+      {
+        "packages": [
+          "feature-conversation",
+          "codepuppy-session"
+        ],
+        "tasks": [
+          "T03",
+          "T11",
+          "T14",
+          "T15",
+          "T22"
+        ],
+        "line": 91
+      },
+      {
+        "packages": [
+          "codepuppy-permissions"
+        ],
+        "tasks": [
+          "T04",
+          "T11",
+          "T16",
+          "T17",
+          "T19"
+        ],
+        "line": 92
+      },
+      {
+        "packages": [
+          "feature-customization",
+          "codepuppy-extensions"
+        ],
+        "tasks": [
+          "T08",
+          "T16",
+          "T19"
+        ],
+        "line": 93
+      },
+      {
+        "packages": [
+          "feature-workspace",
+          "codepuppy-workspace",
+          "codepuppy-preview"
+        ],
+        "tasks": [
+          "T17",
+          "T18"
+        ],
+        "line": 94
+      },
+      {
+        "packages": [
+          "feature-automation",
+          "codepuppy-automation"
+        ],
+        "tasks": [
+          "T11",
+          "T16",
+          "T20",
+          "T21"
+        ],
+        "line": 95
+      },
+      {
+        "packages": [
+          "codepuppy-cloud"
+        ],
+        "tasks": [
+          "T13",
+          "T18",
+          "T21"
+        ],
+        "line": 96
+      },
+      {
+        "packages": [
+          "codepuppy-engine"
+        ],
+        "tasks": [
+          "T06",
+          "T07",
+          "T08",
+          "T11",
+          "T12"
+        ],
+        "line": 97
+      },
+      {
+        "packages": [
+          "codepuppy-platform",
+          "codepuppy-storage"
+        ],
+        "tasks": [
+          "T09",
+          "T13",
+          "T16",
+          "T17",
+          "T18",
+          "T19",
+          "T23",
+          "T25"
+        ],
+        "line": 98
+      }
+    ],
+    "parallelLines": [
+      {
+        "lineGroup": "A 宿主与运行时，H 数据根",
+        "tasks": [
+          "T09",
+          "T10",
+          "T11",
+          "T20"
+        ],
+        "writeScope": "H 在 T09 取进程与根证据。A 独写共享宿主、装配和运行时入口，整合 T10、T11、T20 的所有权消费点",
+        "line": 61
+      },
+      {
+        "lineGroup": "设置、模型、会话、页面",
+        "tasks": [
+          "T11",
+          "T13",
+          "T14",
+          "T15",
+          "T16"
+        ],
+        "writeScope": "A 设置与窗口，C 模型和身份，B 会话和审批，各写领域、功能和对应绑定",
+        "line": 62
+      },
+      {
+        "lineGroup": "上游与 SDK（G）、打包（H）",
+        "tasks": [
+          "T00",
+          "T05",
+          "T06",
+          "T07",
+          "T11",
+          "T12",
+          "T23",
+          "T25"
+        ],
+        "writeScope": "T06 源码同步与 T07 挂点探查分树，G 独写引擎入口、接管与注册。H 负责独立 Node、构建清单和平台包",
+        "line": 63
+      },
+      {
+        "lineGroup": "D 共享包、E 工作区、F 计划、C 云",
+        "tasks": [
+          "T05",
+          "T08",
+          "T11",
+          "T13",
+          "T15",
+          "T16",
+          "T17",
+          "T18",
+          "T19",
+          "T21"
+        ],
+        "writeScope": "T08 样本、平台事件、组件和各自端口。扩展、工作区、调度分别落在原属主",
+        "line": 64
+      },
+      {
+        "lineGroup": "证据与复核",
+        "tasks": [
+          "T04",
+          "T24",
+          "T25"
+        ],
+        "writeScope": "T04 的规则和失败样本、T24 映射、T25 实测绑定由指定维护者各自独写，产品作者提供复现输入",
+        "line": 65
+      }
+    ],
+    "cohesionPhases": [
+      {
+        "phase": "先核对 T00",
+        "tasks": [
+          "T00"
+        ],
+        "backticks": [],
+        "handoff": "锁定双仓主线、集成分支、当前差异与在途写入者。逐项对原审计记录复用、待复现、待整改或待证",
+        "line": 108
+      },
+      {
+        "phase": "共用边界 T01 → T02、T03、T04 → T05",
+        "tasks": [
+          "T01",
+          "T02",
+          "T03",
+          "T04",
+          "T05"
+        ],
+        "backticks": [],
+        "handoff": "T01 校准类型、写者、端口委托与配置修订。T02 处理 UI 原语，T03 处理设置、模型和受理，T04 校准反例与影响查询，并行后 T05 同版合流",
+        "line": 109
+      },
+      {
+        "phase": "两个局部样板 T10、T15、T20",
+        "tasks": [
+          "T10",
+          "T15",
+          "T20"
+        ],
+        "backticks": [
+          "bindings/models.rs"
+        ],
+        "handoff": "在原开工条件满足后，沿用[写入范围](#本次复审的写入范围与先后)，B 负责会话命令，C 独写 `bindings/models.rs` 并交还草稿编辑意图，A 集成共享入口。自动化线用既有记录并行做只读摘要",
+        "line": 110
+      },
+      {
+        "phase": "引擎及扩展 T06～T08、T11、T19",
+        "tasks": [
+          "T06",
+          "T07",
+          "T08",
+          "T11",
+          "T19"
+        ],
+        "backticks": [],
+        "handoff": "T06 接目标内核，T07 查 SDK 接缝，T08 对齐三端快照。T11 在生命周期与消息回执样本明确后按消费者收窄接口",
+        "line": 111
+      },
+      {
+        "phase": "并行推进身份、审批、工作区和页面 T09、T10、T13～T18、T21",
+        "tasks": [
+          "T09",
+          "T10",
+          "T13",
+          "T14",
+          "T15",
+          "T16",
+          "T17",
+          "T18",
+          "T21"
+        ],
+        "backticks": [],
+        "handoff": "账号与模型共用凭据更新样本，审批与平台共用目标事实，工作区先锁文件版本和资源键。T14 等 T11、T13 联调，T16 等 T11，T17 等 T11、T16，T21 等 T11、T13、T16，T18 等 T17、T21",
+        "line": 112
+      },
+      {
+        "phase": "集成取证 T12、T22～T26",
+        "tasks": [
+          "T12",
+          "T22",
+          "T23",
+          "T24",
+          "T25",
+          "T26"
+        ],
+        "backticks": [],
+        "handoff": "T12 保留 T07 取证、T11 联调及 SDK 六轴。T23 可先按原计划制包准备",
+        "line": 113
+      }
+    ],
+    "convergence": [
+      {
+        "id": "I-42",
+        "priority": "P1",
+        "owners": [
+          "A",
+          "B",
+          "C"
+        ],
+        "tasks": [
+          "T01",
+          "T04",
+          "T05",
+          "T10",
+          "T14",
+          "T15"
+        ],
+        "backticks": [
+          "bindings/models.rs"
+        ],
+        "handoff": "T01、T04 建移交样本。T10、T14、T15 在 T05 后按原分工推进。B 独写会话命令及对话消费点，C 独写 `bindings/models.rs` 与模型选择，A 集成共享宿主",
+        "line": 134
+      },
+      {
+        "id": "I-43",
+        "priority": "P1",
+        "owners": [
+          "架构负责人"
+        ],
+        "tasks": [
+          "T01",
+          "T04",
+          "T05",
+          "T24"
+        ],
+        "backticks": [],
+        "handoff": "T01 明确来源和输出，T04 扩展原查询与反例。T05 只验原退出条件，T24 复核查询与实际证据。与各功能开发并行，查询落地前按原表派发",
+        "line": 135
+      },
+      {
+        "id": "I-41",
+        "priority": "P1",
+        "owners": [
+          "B",
+          "G"
+        ],
+        "tasks": [
+          "T01",
+          "T11",
+          "T14",
+          "T15",
+          "T22",
+          "T24"
+        ],
+        "backticks": [
+          "tests/tier.rs"
+        ],
+        "handoff": "T01 对齐字段样本，T11 接受理与对账，T15 接对话，联调等 T11、T14。可与模型端样本和引擎恢复准备并行。T22、T24 联验",
+        "line": 136
+      },
+      {
+        "id": "I-44",
+        "priority": "P0",
+        "owners": [
+          "C",
+          "D",
+          "G",
+          "A"
+        ],
+        "tasks": [
+          "T01",
+          "T04",
+          "T05",
+          "T08",
+          "T11",
+          "T13",
+          "T14",
+          "T16",
+          "T18",
+          "T19",
+          "T21"
+        ],
+        "backticks": [],
+        "handoff": "T01、T04 校准查询。T13、T14 核对账号和模型，T19 接扩展保管，T11 接交付，钱包沿原表 T21 的 WalletSession 与 T18 的通用载体边界交接，交付确认和钱包隔离分证。T19 按 T05、T08 开工，等 T11、T13、T16 联调",
+        "line": 137
+      },
+      {
+        "id": "I-45",
+        "priority": "P0",
+        "owners": [
+          "H",
+          "E"
+        ],
+        "tasks": [
+          "T01",
+          "T05",
+          "T09",
+          "T11",
+          "T16",
+          "T17"
+        ],
+        "backticks": [],
+        "handoff": "T01 定版本与结果，T09 可独立查双端平台能力。T17 于 T05 后分别推进保存与 Git 还原，联调等 T11、T16。共用提交接口一人集成",
+        "line": 138
+      },
+      {
+        "id": "I-46",
+        "priority": "P0",
+        "owners": [
+          "各业务属主",
+          "A"
+        ],
+        "tasks": [
+          "T01",
+          "T11",
+          "T13",
+          "T15",
+          "T16",
+          "T19",
+          "T20",
+          "T21"
+        ],
+        "backticks": [],
+        "handoff": "T01 定裁决样本。T11、T13、T15、T19、T20、T21 各守原开工条件，先固定有查询与无查询两种行为，再将宿主中的业务判断归回原域。T20 等 T11、T15、T16，T21 等 T11、T13、T16 联调",
+        "line": 139
+      }
+    ],
+    "epMapping": [
+      {
+        "eps": [
+          "EP-01",
+          "EP-02",
+          "EP-11"
+        ],
+        "tasks": [
+          "T11",
+          "T13",
+          "T16",
+          "T17"
+        ],
+        "order": "无",
+        "line": 419
+      },
+      {
+        "eps": [
+          "EP-05",
+          "EP-06",
+          "EP-07"
+        ],
+        "tasks": [
+          "T11",
+          "T13",
+          "T14",
+          "T19"
+        ],
+        "order": "无",
+        "line": 420
+      },
+      {
+        "eps": [
+          "EP-04",
+          "EP-09"
+        ],
+        "tasks": [
+          "T11",
+          "T16"
+        ],
+        "order": "EP-04 在 EP-01 之后",
+        "line": 421
+      },
+      {
+        "eps": [
+          "EP-08"
+        ],
+        "tasks": [
+          "T10",
+          "T15",
+          "T16",
+          "T22"
+        ],
+        "order": "无沙盒档在 T22 与 EP-09 一起验收",
+        "line": 422
+      },
+      {
+        "eps": [
+          "EP-12",
+          "EP-10"
+        ],
+        "tasks": [
+          "T17",
+          "T19",
+          "T20"
+        ],
+        "order": "无",
+        "line": 423
+      },
+      {
+        "eps": [
+          "EP-13"
+        ],
+        "tasks": [
+          "T09",
+          "T10",
+          "T16",
+          "T23",
+          "T25"
+        ],
+        "order": "无",
+        "line": 424
+      },
+      {
+        "eps": [
+          "EP-03",
+          "EP-14"
+        ],
+        "tasks": [
+          "T24",
+          "T25",
+          "T26"
+        ],
+        "order": "汇总以上各行",
+        "line": 425
+      }
+    ]
+  },
+  "notes": {
+    "disciplineLine": 115,
+    "sharedPaths": [
+      "application/mod.rs",
+      "application/use_cases.rs",
+      "application/receipts.rs",
+      "composition/engine.rs",
+      "composition/local.rs",
+      "composition/managed_engine.rs"
+    ],
+    "conflictLine": 255,
+    "conflictSummary": "根清单、锁文件、公共导出、模块图、规则与装配注册由架构负责人集中合入",
+    "continuousGatesLine": 322
+  }
+}

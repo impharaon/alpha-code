@@ -1,0 +1,67 @@
+{
+  "numStartups": 7,
+  "oauthAccount": {
+    "emailAddress": "synthetic@example.invalid",
+    "accessToken": "CANARY_CLAUDE_UNRELATED_ACCOUNT_TOKEN"
+  },
+  "mcpServers": {
+    "github": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@example/github-mcp"],
+      "env": {
+        "GITHUB_TOKEN": "CANARY_CLAUDE_ENV_LITERAL_001",
+        "ORG_SLUG": "${CLAUDE_ORG_SLUG}",
+        "BACKUP_KEY": "${BACKUP_API_KEY:-CANARY_CLAUDE_ENV_FALLBACK_002}"
+      },
+      "x-experimental-flag": true
+    },
+    "docs-remote": {
+      "type": "http",
+      "url": "https://docs.example.invalid/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DOCS_BEARER_VAR}",
+        "X-Team-Key": "CANARY_CLAUDE_HEADER_LITERAL_003"
+      },
+      "oauth": {
+        "clientId": "docs-client",
+        "clientSecret": "CANARY_CLAUDE_OAUTH_SECRET_004",
+        "scopes": ["docs:read"]
+      }
+    },
+    "legacy-ws": {
+      "type": "websocket",
+      "url": "wss://ws.example.invalid/mcp"
+    }
+  },
+  "projects": {
+    "/work/sample-app": {
+      "history": ["CANARY_PRIVATE_PROJECT_HISTORY_NEVER_COPY"],
+      "mcpServers": {
+        "local-db": {
+          "type": "stdio",
+          "command": "node",
+          "args": [
+            "db-server.js",
+            "--token",
+            "CANARY_CLAUDE_ARG_TOKEN_005",
+            "--env-ref",
+            "${DB_MODE}"
+          ],
+          "env": {
+            "DATABASE_URL": "postgres://app:CANARY_CLAUDE_DB_PASS_006@localhost:5432/sample"
+          }
+        }
+      }
+    },
+    "/work/other-closed-app": {
+      "mcpServers": {
+        "other-project-server": {
+          "type": "stdio",
+          "command": "node",
+          "args": ["other.js"]
+        }
+      }
+    }
+  }
+}

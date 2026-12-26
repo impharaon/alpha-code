@@ -417,6 +417,13 @@ impl HostCore {
         self.follow_warm_up(&engine);
         self.take_over_engine();
         self.follow_events(&engine);
+        if self.may_begin().is_ok()
+            && self.conversation.snapshot().has_untracked_queued()
+            && let Some(generation) = engine.running_generation()
+            && engine.keeps_out_of_the_fence_of(generation)
+        {
+            self.advance_retiring_fence(codepuppy_session::QueuedMoveEvent::FenceRetiring { generation });
+        }
         self.follow_loss(&engine);
         self.report_viewed_folders(&engine);
         (self.kernel.generation, self.windows.changes()) != before

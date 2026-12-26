@@ -11,6 +11,7 @@ pub mod composer;
 pub mod dock;
 pub mod elicitation;
 pub mod engine_control;
+pub mod fence_handover;
 pub mod helpers;
 pub mod media_prefetch;
 pub mod on_its_way;
@@ -44,6 +45,7 @@ pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
+pub use fence_handover::{KeptQueuedSubmission, QueuedMoveEvent, QueuedMovePhase, QueuedMoveStep};
 pub use helpers::Helper;
 pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
@@ -317,6 +319,13 @@ pub struct Snapshot {
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
+    /// Full fixed submissions kept in memory from admission until delivered or cancelled, so a queued
+    /// prompt can move intact off a retiring engine fence (EP, I-41).
+    pub(crate) kept_queued: BTreeMap<MessageId, KeptQueuedSubmission>,
+    /// Queued prompts currently being withdrawn/probed to move off a retiring engine fence.
+    pub(crate) queued_moves: BTreeMap<(SessionId, InboxItemId), fence_handover::QueuedMove>,
+    /// Queued prompts with no kept submission that stay in the retiring engine generation.
+    pub(crate) stays_in_old_fence: BTreeMap<(SessionId, InboxItemId), EngineGeneration>,
     /// The commands that went out, by the messages they are here, each with its chat and what that had before it:
     /// the engine makes messages of its own of them.
     commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
@@ -386,6 +395,26 @@ impl Snapshot {
 
     pub fn is_admitted(&self, message_id: &MessageId) -> bool {
         self.admitted_in(message_id).is_some()
+    }
+
+    /// Whether `item` in `session` has no kept submission and therefore remains in a retiring engine fence.
+    pub fn stays_in_old_fence(&self, session: &SessionId, item: &InboxItemId) -> bool {
+        self.stays_in_old_fence.contains_key(&(session.clone(), item.clone()))
+    }
+
+    /// Number of queued items currently marked as staying in a retiring engine fence.
+    pub fn stays_in_old_fence_count(&self) -> usize {
+        self.stays_in_old_fence.len()
+    }
+
+    /// Whether any chat has a queued item not yet tracked in `queued_moves` or `stays_in_old_fence`.
+    pub fn has_untracked_queued(&self) -> bool {
+        self.timelines.iter().any(|(session, timeline)| {
+            timeline.dock().queue().iter().any(|queued| {
+                let key = (session.clone(), queued.id.clone());
+                !self.queued_moves.contains_key(&key) && !self.stays_in_old_fence.contains_key(&key)
+            })
+        })
     }
 
     /// The session that admitted `message_id`.
@@ -682,6 +711,8 @@ pub enum Command {
         field: usize,
         edit: ElicitationEdit,
     },
+    /// Advances queued-message handover off a retiring engine fence (withdraw -> probe-absent -> resend intact).
+    AdvanceQueuedHandover(QueuedMoveEvent),
     /// What became of a reply of [`SessionService::settle_elicitation`].
     ElicitationReplied {
         reply: ElicitationReply,

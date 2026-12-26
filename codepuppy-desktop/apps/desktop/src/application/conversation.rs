@@ -15,7 +15,8 @@ use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
     CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal,
-    MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, StartedChat, SubmissionRecord, UnsentTexts, classify_attachment,
+    MAX_ATTACHMENT_BYTES, QueuedMoveEvent, RefusedFile, SendNow, StartedChat, SubmissionRecord, UnsentTexts,
+    classify_attachment,
 };
 use codepuppy_ui::Message;
 use feature_account::AccountRead;
@@ -174,6 +175,8 @@ pub(super) enum ConversationEffect {
     AttachedAgain(SessionId),
     /// More happened in a chat while the engine said how full it is.
     UsageDue(SessionId),
+    /// A step of withdrawing/probing a queued message off a retiring engine fence completed.
+    QueuedHandover(QueuedMoveEvent),
 }
 
 /// A file that was attached and is being read.
@@ -491,6 +494,7 @@ impl HostCore {
             }
             ConversationEffect::AttachedAgain(session) => self.read_clips_again(&session),
             ConversationEffect::UsageDue(session) => self.usage_due(&session),
+            ConversationEffect::QueuedHandover(event) => self.advance_retiring_fence(event),
         }
         Ok(())
     }

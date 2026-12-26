@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
 use codepuppy_contracts::session::{CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 use codepuppy_models::{ChatChoice, SessionBinding};
-use codepuppy_session::{HeldBack, PreparedPrompt, SentCommand, StartedChat};
+use codepuppy_session::{HeldBack, PreparedPrompt, QueuedMoveEvent, QueuedMoveStep, SentCommand, StartedChat};
 
 use super::*;
 use crate::application::begin::NotNow;
@@ -42,9 +42,25 @@ pub(super) struct WaitingSend {
     is_answered: bool,
     /// It waits for the end of a command.
     follows: bool,
+    /// Relocating a kept queued submission intact off a retiring engine fence (EP, I-41).
+    is_relocating: bool,
 }
 
 impl WaitingSend {
+    pub(super) fn relocating(epoch: AccountEpoch, prepared: PreparedPrompt) -> Self {
+        Self {
+            window: prepared.key().window,
+            epoch,
+            prepared,
+            asked: ChatChoice::default(),
+            is_decided: true,
+            starting: None,
+            is_answered: false,
+            follows: false,
+            is_relocating: true,
+        }
+    }
+
     pub(super) const fn key(&self) -> &DraftKey {
         self.prepared.key()
     }
@@ -92,7 +108,7 @@ impl Own<'_, ConversationScope> {
     /// check, and nothing is sent again.
     fn prompt_ended(
         &mut self,
-        window: WindowId,
+        window: Option<WindowId>,
         message_id: &MessageId,
         receipt: PromptReceipt,
         standing: Standing,
@@ -140,7 +156,9 @@ impl Own<'_, ConversationScope> {
                 }
             }
             SubmitOutcome::Unconfirmed { .. } => {
-                if !self.is_open(window) {
+                if let Some(window) = window
+                    && !self.is_open(window)
+                {
                     effects.look_again(ConversationEffect::GiveUp(window));
                 }
             }
@@ -152,7 +170,7 @@ impl Own<'_, ConversationScope> {
 /// reached the engine: the composer offers the read-only check.
 fn send_job(
     lane: LaneName,
-    window: WindowId,
+    window: Option<WindowId>,
     message_id: MessageId,
     send: impl FnOnce() -> PromptReceipt + Send + 'static,
 ) -> Job<ConversationScope> {
@@ -259,8 +277,9 @@ impl HostCore {
         let ids = self.kernel.ids.as_ref();
         let prepared = session.prepare_with_comments(&key, directory, origin, ids, &is_outdated)?;
         let epoch = self.account.epoch();
-        let (starting, is_answered, follows) = (None, false, false);
-        let send = WaitingSend { window, epoch, prepared, asked, is_decided, starting, is_answered, follows };
+        let (starting, is_answered, follows, is_relocating) = (None, false, false, false);
+        let send =
+            WaitingSend { window, epoch, prepared, asked, is_decided, starting, is_answered, follows, is_relocating };
         self.go_on_with(send, None)
     }
 
@@ -412,7 +431,7 @@ impl HostCore {
             return Ok(());
         }
         loop {
-            if !send.is_decided || hold.is_some() {
+            if !send.is_relocating && (!send.is_decided || hold.is_some()) {
                 let checked = self.checked_send(&send);
                 let is_silent = matches!(
                     checked,
@@ -441,6 +460,10 @@ impl HostCore {
                 }
             }
             if let (Some(hold), true) = (hold.take(), send.is_decided) {
+                if hold.is_outside_fence() {
+                    // A folder was taken back from this engine's fence before hand-over: wait for the next engine.
+                    continue;
+                }
                 if self.has_to_follow(&mut send) {
                     self.conversation.waiting.push(send);
                     return Ok(());
@@ -460,7 +483,14 @@ impl HostCore {
             let demand = EngineDemand::user(CONVERSATION_SEND);
             // Before it is known what the message goes out on, the engine is asked for that first.
             let demand = if send.is_decided { demand } else { EngineDemand { subject: demand.subject, ..DISCOVERY } };
-            match engine.request(LeaseOwner::Window { id: send.window }, demand) {
+            let owner = if send.is_relocating
+                && let Some(session) = send.prepared.submission().session_id.clone()
+            {
+                LeaseOwner::Session { id: session }
+            } else {
+                LeaseOwner::Window { id: send.window }
+            };
+            match engine.request(owner, demand) {
                 Ok(EngineAnswer::Ready(held)) => {
                     hold = Some(EngineHold::new(Arc::clone(engine), held));
                     send.is_answered = true;
@@ -518,13 +548,13 @@ impl HostCore {
         send: WaitingSend,
         call: impl FnOnce(&PromptSubmissionSnapshot, Option<&SentCommand>) -> PromptReceipt + Send + 'static,
     ) -> Result<(), HostError> {
-        let WaitingSend { window, prepared, .. } = send;
+        let WaitingSend { window, prepared, is_relocating, .. } = send;
         self.kernel.redraw();
         let (sent, prompts) = (prepared.clone(), self.server.prompts().cloned());
         let message = prepared.submission().message_id.clone();
         let check = self.file_check();
         let queued = self.way_out(prepared.submission()).and_then(|(lane, turn)| {
-            let job = send_job(lane, window, message.clone(), move || {
+            let job = send_job(lane, (!is_relocating).then_some(window), message.clone(), move || {
                 // Its turn is there once the lane let go of the other end.
                 if let Some(turn) = turn {
                     turn.recv().ok();
@@ -544,7 +574,8 @@ impl HostCore {
                 // The engine may have it before the host looks again.
                 self.note_send(&message);
             }
-            Err(_) => self.conversation.session.give_back(prepared),
+            Err(_) if !is_relocating => self.conversation.session.give_back(prepared),
+            Err(_) => {}
         }
         queued
     }
@@ -552,8 +583,89 @@ impl HostCore {
     /// The message of `send` does not go out: its chat says `why`, and nothing of it is lost.
     fn come_back(&mut self, send: WaitingSend, why: SendNotice) {
         self.kernel.redraw();
-        self.own::<ConversationScope>().say_unsent(send.key().clone(), Some(Unsent::Stopped(why)));
-        self.conversation.session.give_back(send.prepared);
+        if !send.is_relocating {
+            self.own::<ConversationScope>().say_unsent(send.key().clone(), Some(Unsent::Stopped(why)));
+            self.conversation.session.give_back(send.prepared);
+        }
+    }
+
+    /// Hands `event` to `codepuppy-session`'s single queued-handover state machine and executes each step
+    /// it decides (withdraw on retiring engine -> probe read-only on retiring engine -> send intact to next).
+    pub(in crate::application) fn advance_retiring_fence(&mut self, event: QueuedMoveEvent) {
+        if self.may_begin().is_err() {
+            return;
+        }
+        let had_stays = self.conversation.snapshot().stays_in_old_fence_count();
+        self.conversation.session.apply(codepuppy_session::Command::AdvanceQueuedHandover(event)).ok();
+        let steps = self.conversation.session.take_queued_move_steps();
+        if !steps.is_empty() || self.conversation.snapshot().stays_in_old_fence_count() != had_stays {
+            self.kernel.redraw();
+        }
+        for step in steps {
+            match step {
+                QueuedMoveStep::Withdraw { generation, session, item } => {
+                    let Some(engine) = self.server.engine().cloned() else { continue };
+                    let control = EngineControl::CancelQueued { session: session.clone(), item: item.clone() };
+                    let (s2, i2) = (session.clone(), item.clone());
+                    let job = Job::on(LaneName::Control, move || -> Settle<ConversationScope> {
+                        let result = engine.control_on(generation, &control);
+                        Box::new(move |_, standing, effects| {
+                            if standing.is_current() {
+                                let next = QueuedMoveEvent::WithdrawAnswered { generation, session, item, result };
+                                effects.raise(ConversationEffect::QueuedHandover(next));
+                            }
+                            None
+                        })
+                    })
+                    .within(&[Scope::Account])
+                    .lost_untold()
+                    .if_lost(move |_, standing, effects| {
+                        if standing.is_current() {
+                            let next = QueuedMoveEvent::WithdrawAnswered {
+                                generation,
+                                session: s2,
+                                item: i2,
+                                result: Err(ControlFailure::Unconfirmed),
+                            };
+                            effects.raise(ConversationEffect::QueuedHandover(next));
+                        }
+                    });
+                    self.submit(job).ok();
+                }
+                QueuedMoveStep::Probe { generation, session, message_id, item } => {
+                    let Some(engine) = self.server.engine().cloned() else { continue };
+                    let (s2, i2) = (session.clone(), item.clone());
+                    let job = Job::on(LaneName::Prompt, move || -> Settle<ConversationScope> {
+                        let outcome = engine.probe_on(generation, &session, &message_id);
+                        Box::new(move |_, standing, effects| {
+                            if standing.is_current() {
+                                let next = QueuedMoveEvent::ProbeSettled { generation, session, item, outcome };
+                                effects.raise(ConversationEffect::QueuedHandover(next));
+                            }
+                            None
+                        })
+                    })
+                    .within(&[Scope::Account])
+                    .lost_untold()
+                    .if_lost(move |_, standing, effects| {
+                        if standing.is_current() {
+                            let next = QueuedMoveEvent::ProbeSettled {
+                                generation,
+                                session: s2,
+                                item: i2,
+                                outcome: ReconcileOutcome::StillUnknown,
+                            };
+                            effects.raise(ConversationEffect::QueuedHandover(next));
+                        }
+                    });
+                    self.submit(job).ok();
+                }
+                QueuedMoveStep::SendToNextEngine(prepared) => {
+                    let send = WaitingSend::relocating(self.account.epoch(), *prepared);
+                    self.go_on_with(send, None).ok();
+                }
+            }
+        }
     }
 
     /// Takes back the messages that wait and are of a chat `of` names: they were never sent, and what they said is in
@@ -643,7 +755,7 @@ impl HostCore {
             own.session.begin_prompt_submission(sent);
             let admission = codepuppy_contracts::session::PromptAdmission::Admitted;
             let receipt = PromptReceipt::from(admission);
-            own.prompt_ended(window, &message, receipt, Standing::Current, effects);
+            own.prompt_ended(Some(window), &message, receipt, Standing::Current, effects);
         });
         done.unwrap_or_else(|failed| unreachable!("{failed}"));
     }

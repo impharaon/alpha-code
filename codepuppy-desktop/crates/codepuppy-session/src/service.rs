@@ -46,8 +46,9 @@ use crate::tool_display::TrustedBindingSet;
 use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, DomainError, Draft, DraftKey,
-    LastAgent, LastModel, MovingChat, MovingPhase, Ports, PromptReconcilePort, ReconcileOutcome, SessionEffect,
-    Snapshot, StartedChat, SubmissionRecord, SubmissionState, tier_of_submission, wider_tier,
+    KeptQueuedSubmission, LastAgent, LastModel, MovingChat, MovingPhase, Ports, PromptReconcilePort, QueuedMoveStep,
+    ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState, tier_of_submission,
+    wider_tier,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -106,6 +107,22 @@ impl PreparedPrompt {
             comments: sent.comments.clone(),
             repeats: sent.repeats.clone(),
             unclear: sent.unclear.clone(),
+            is_unclear: false,
+        }
+    }
+
+    /// Rebuilds a `PreparedPrompt` intact from a kept queued submission confirmed absent on a retiring engine.
+    pub(crate) fn for_relocation(kept: KeptQueuedSubmission) -> Self {
+        Self {
+            key: kept.key,
+            submission: kept.submission,
+            confirmed: kept.confirmed,
+            starts_chat: false,
+            command: None,
+            ends_edit: false,
+            comments: Claim::default(),
+            repeats: Vec::new(),
+            unclear: Vec::new(),
             is_unclear: false,
         }
     }
@@ -305,6 +322,8 @@ pub struct SessionService {
     pub(crate) open_claims: OpenClaims,
     /// Plain notices for waiting go-back wishes that failed or were dropped.
     checkpoint_notices: Vec<CheckpointNotice>,
+    /// Next steps emitted by [`Self::advance_queued_handover`] for retiring engine fences.
+    pub(crate) queued_move_steps: Vec<QueuedMoveStep>,
 }
 
 impl SessionService {
@@ -410,6 +429,7 @@ impl SessionService {
             Command::StreamReconnected { generation } => {
                 self.snapshot.timelines.values_mut().for_each(|timeline| timeline.reconnect(generation));
                 self.snapshot.elicitations_of(generation);
+                self.snapshot.stays_in_old_fence.retain(|_, had| *had >= generation);
                 self.drop_waiting_reverts(
                     |moving| {
                         moving.phase != MovingPhase::InFlight && moving.generation.is_some_and(|had| had != generation)
@@ -470,6 +490,9 @@ impl SessionService {
             Command::ChatGone { session, is_deleted } => {
                 self.drop_moving_revert(&session, CheckpointDropReason::ChatChanged);
                 self.snapshot.moving.remove(&session);
+                self.snapshot.kept_queued.retain(|_, kept| kept.submission.session_id.as_ref() != Some(&session));
+                self.snapshot.queued_moves.retain(|(ses, _), _| ses != &session);
+                self.snapshot.stays_in_old_fence.retain(|(ses, _), _| ses != &session);
                 self.snapshot.chat_gone(&session);
                 if is_deleted {
                     self.snapshot.unsent.forget(session);
@@ -478,6 +501,10 @@ impl SessionService {
             Command::AccountChanged => {
                 self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
                 self.snapshot.moving.clear();
+                self.snapshot.kept_queued.clear();
+                self.snapshot.queued_moves.clear();
+                self.snapshot.stays_in_old_fence.clear();
+                self.queued_move_steps.clear();
                 self.snapshot.timelines.clear();
                 self.snapshot.pending_send_now_seq.clear();
                 self.snapshot.pending_compact_tier.clear();
@@ -490,6 +517,7 @@ impl SessionService {
                     asked.edit(field, edit);
                 }
             }
+            Command::AdvanceQueuedHandover(event) => self.advance_queued_handover(event),
             Command::ElicitationReplied { reply, result } => self.snapshot.elicitation_replied(&reply, result),
         }
         Ok(&self.snapshot)
@@ -531,12 +559,31 @@ impl SessionService {
             TimelineEvent::CheckpointMoved { message_id } => Some(message_id.clone()),
             _ => None,
         };
+        let inbox_ended = match &event.event {
+            TimelineEvent::Inbox(crate::dock::InboxEvent::Delivered { id }) => Some((id.clone(), true)),
+            TimelineEvent::Inbox(crate::dock::InboxEvent::Cancelled { id }) => Some((id.clone(), false)),
+            _ => None,
+        };
         let held = || SessionTimeline::new(session.clone());
         let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(held);
         let is_known = user_message.as_ref().is_some_and(|message_id| timeline.message(message_id).is_some());
         let outcome = timeline.apply_live(event, &self.trusted);
         if outcome == LiveOutcome::Applied {
+            if let Some((id, is_delivered)) = inbox_ended {
+                self.snapshot.stays_in_old_fence.remove(&(session.clone(), id.clone()));
+                if let Ok(message_id) = MessageId::new(id.as_str()) {
+                    self.snapshot.kept_queued.remove(&message_id);
+                }
+                if is_delivered {
+                    self.snapshot.queued_moves.remove(&(session.clone(), id));
+                }
+            }
             if let Some(message_id) = user_message {
+                self.snapshot.kept_queued.remove(&message_id);
+                if let Ok(item) = InboxItemId::new(message_id.as_str()) {
+                    self.snapshot.stays_in_old_fence.remove(&(session.clone(), item.clone()));
+                    self.snapshot.queued_moves.remove(&(session.clone(), item));
+                }
                 self.settle_seen(&message_id);
                 if !is_known {
                     self.drop_waiting_revert_on(&session, CheckpointDropReason::ChatChanged);
@@ -581,6 +628,23 @@ impl SessionService {
         self.look_for_commands(&session);
         self.settle_undone(&session);
         self.reconcile_moving_from_history(&session);
+        if let Some(timeline) = self.snapshot.timeline(&session) {
+            let delivered: BTreeSet<MessageId> = timeline
+                .messages()
+                .iter()
+                .filter(|message| message.role == MessageRole::User)
+                .map(|message| message.id.clone())
+                .collect();
+            let waiting: BTreeSet<InboxItemId> =
+                timeline.dock().queue().iter().map(|queued| queued.id.clone()).collect();
+            for message_id in delivered {
+                self.snapshot.kept_queued.remove(&message_id);
+                if let Ok(item) = InboxItemId::new(message_id.as_str()) {
+                    self.snapshot.queued_moves.remove(&(session.clone(), item));
+                }
+            }
+            self.snapshot.stays_in_old_fence.retain(|(ses, item), _| ses != &session || waiting.contains(item));
+        }
         Ok(report)
     }
 
@@ -1737,6 +1801,22 @@ impl SessionService {
         let sent = admitted;
         let SubmissionRecord { key, submission, confirmed, ends_edit, comments, .. } = sent;
         let message_id = &submission.message_id;
+        let already_delivered = submission
+            .session_id
+            .as_ref()
+            .and_then(|session| self.snapshot.timeline(session))
+            .is_some_and(|timeline| timeline.message(message_id).is_some());
+        if !already_delivered {
+            self.snapshot.kept_queued.insert(
+                message_id.clone(),
+                KeptQueuedSubmission {
+                    key: key.clone(),
+                    submission: submission.clone(),
+                    confirmed: confirmed.clone(),
+                    comments_count: comments.len(),
+                },
+            );
+        }
         if let Some(session) = &submission.session_id {
             let admitted = self.snapshot.admitted.entry(session.clone()).or_default();
             if !admitted.contains(message_id) {

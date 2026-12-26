@@ -2468,6 +2468,10 @@ messages! {
     ConversationQueuedNow = "conversation.queued.now" { zh: "立即发送", en: "Send now" }
     ConversationQueuedRemove = "conversation.queued.remove" { zh: "移除", en: "Remove" }
     ConversationQueuedTier = "conversation.queued.tier" { zh: "按「{}」运行", en: "Runs in {}" }
+    ConversationQueuedStays = "conversation.queued.stays" {
+        zh: "留在原引擎中等待（非本窗口发送，不会自动改道）",
+        en: "Stays in the previous engine (not sent from here; won’t be moved automatically)"
+    }
     ModelsListSearch = "models.list.search" { zh: "搜索模型 / 供应商", en: "Search models / providers" }
     ModelsListNone = "models.list.none" { zh: "无匹配模型", en: "No matching models" }
     ModelsListLoading = "models.list.loading" { zh: "正在加载模型目录…", en: "Loading model catalog…" }

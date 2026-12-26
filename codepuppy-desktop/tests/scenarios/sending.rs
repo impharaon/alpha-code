@@ -627,3 +627,241 @@ fn a_message_into_a_chat_whose_history_is_on_its_way_is_judged_by_the_model_of_t
     held.open();
     run.has_sent(&outside, &["on my own key", "into the unknown"]);
 }
+
+/// EP + I-41: when a folder is taken back while an engine is still running turns inside its old fence,
+/// queued messages waiting in that engine's inbox are withdrawn, probed absent on the retiring engine,
+/// and sent ONCE to the next engine with their exact original message id, file, model, tier, agent, and
+/// chat folder — even for a chat shown in NO window. A queued item with no kept submission stays where it
+/// is and the page says so.
+#[test]
+fn queued_messages_move_intact_to_next_engine_when_folder_is_taken_back() {
+    use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId};
+    use codepuppy_contracts::permissions::{ASK_AGENT, READONLY_AGENT};
+    use codepuppy_contracts::session::PromptDelivery;
+    use codepuppy_engine::EngineLiveNotification;
+    use codepuppy_session::dock::{InboxEvent, QueuedPrompt};
+    use codepuppy_session::timeline::{LiveEvent, TimelineEvent};
+    use codepuppy_session::{EngineControl, ReconcileOutcome};
+    use codepuppy_ui::host::Env;
+
+    let root = TempRoot::new("send-retire-queued", BuildChannel::Dev);
+    let dir_a_path = root.path.join("project-a");
+    let dir_b_path = root.path.join("project-b");
+    std::fs::create_dir_all(&dir_a_path).unwrap();
+    std::fs::create_dir_all(&dir_b_path).unwrap();
+    let dir_a = CanonicalDirectory::new(std::fs::canonicalize(&dir_a_path).unwrap().to_str().unwrap()).unwrap();
+    let dir_b = CanonicalDirectory::new(std::fs::canonicalize(&dir_b_path).unwrap().to_str().unwrap()).unwrap();
+
+    let outside = computer(&[CHAT, REASONER]);
+    run_with_a_key(&outside, &root);
+
+    let host = outside.compose(&root, CompositionProfile::Production).unwrap().desktop_host(config(&outside));
+    let open_in = |folder: CanonicalDirectory| {
+        let shell = host.open_window_in(folder);
+        let window = shell.window();
+        let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
+        rt.frame(0.0);
+        poll_until(&host, "window folder ready", |host| host.chat(window).is_some());
+        (window, rt)
+    };
+    let (w1, mut rt1) = open_in(dir_a.clone());
+    let (w2, rt2) = open_in(dir_b.clone());
+    poll_until(&host, "restore done", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+
+    let pick = |window: WindowId, model: &str| {
+        let key = model_key(ModelSource::Byok, BYOK, model);
+        host.models_action(window, ModelsAction::Select(key)).unwrap();
+    };
+    let attach = |window: WindowId, folder: &Path, name: &str| {
+        let path = folder.join(name);
+        std::fs::write(&path, format!("contents of {name}")).unwrap();
+        let attachment = AttachmentRef {
+            mime: String::new(),
+            url: format!("file://{}", path.display()),
+            filename: Some(name.to_owned()),
+        };
+        host.attach_to_draft(window, attachment, None).unwrap();
+    };
+
+    // Start two running chats on generation 1 in two distinct projects.
+    pick(w1, CHAT);
+    press_send(&host, w1, "running in a");
+    poll_until(&host, "running a sent", |_| outside.engine.prompts.submitted().len() == 1);
+    host.flush_background();
+    let ses_a = host.chat(w1).unwrap().session.expect("ses_a created");
+
+    pick(w2, REASONER);
+    press_send(&host, w2, "running in b");
+    poll_until(&host, "running b sent", |_| outside.engine.prompts.submitted().len() == 2);
+    host.flush_background();
+    let ses_b = host.chat(w2).unwrap().session.expect("ses_b created");
+
+    let gen1 = outside.engine.submitted_by_generation.lock().unwrap()[0].0;
+    assert_eq!(outside.engine.submitted_by_generation.lock().unwrap()[1].0, gen1);
+
+    let report = |session: &SessionId, directory: &CanonicalDirectory, seq: u64, event: TimelineEvent| {
+        outside.engine.live.report(EngineLiveNotification::SessionEvent {
+            session: session.clone(),
+            directory: Ok(directory.clone()),
+            event: LiveEvent { generation: gen1, seq: EventSeq::new(seq), event },
+        });
+    };
+    report(&ses_a, &dir_a, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    report(&ses_b, &dir_b, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    host.flush_background();
+
+    // Queue one message with its own file, model and tier in each chat while their turns run on gen 1.
+    attach(w1, Path::new(dir_a.as_str()), "spec_a.md");
+    host.conversation_action(w1, ConversationAction::SelectTier(PermissionTier::Ask)).unwrap();
+    press_send(&host, w1, "queued for a");
+    poll_until(&host, "queued a admitted", |_| outside.engine.prompts.submitted().len() == 3);
+    host.flush_background();
+    let msg_a = outside.engine.prompts.submitted()[2].message_id.clone();
+
+    attach(w2, Path::new(dir_b.as_str()), "notes_b.md");
+    host.conversation_action(w2, ConversationAction::SelectTier(PermissionTier::ReadOnly)).unwrap();
+    press_send(&host, w2, "queued for b");
+    poll_until(&host, "queued b admitted", |_| outside.engine.prompts.submitted().len() == 4);
+    host.flush_background();
+    let msg_b = outside.engine.prompts.submitted()[3].message_id.clone();
+
+    // Engine reports both items enqueued, plus one external queued item in ses_a with NO kept submission.
+    let item_a = InboxItemId::new(msg_a.as_str()).unwrap();
+    let item_b = InboxItemId::new(msg_b.as_str()).unwrap();
+    let item_ext = InboxItemId::new("msg_external_other_client").unwrap();
+    report(
+        &ses_a,
+        &dir_a,
+        2,
+        TimelineEvent::Inbox(InboxEvent::Enqueued {
+            item: QueuedPrompt {
+                id: item_a.clone(),
+                text: String::from("queued for a"),
+                delivery: PromptDelivery::Queue,
+            },
+        }),
+    );
+    report(
+        &ses_a,
+        &dir_a,
+        3,
+        TimelineEvent::Inbox(InboxEvent::Enqueued {
+            item: QueuedPrompt {
+                id: item_ext.clone(),
+                text: String::from("from another client"),
+                delivery: PromptDelivery::Queue,
+            },
+        }),
+    );
+    report(
+        &ses_b,
+        &dir_b,
+        2,
+        TimelineEvent::Inbox(InboxEvent::Enqueued {
+            item: QueuedPrompt {
+                id: item_b.clone(),
+                text: String::from("queued for b"),
+                delivery: PromptDelivery::Queue,
+            },
+        }),
+    );
+    host.flush_background();
+
+    // Close window 2 so chat B (project-b) is shown in NO window at all.
+    drop(rt2);
+    host.close_window(w2);
+    host.flush_background();
+
+    // Probes on retiring gen 1 will confirm both withdrawn items are absent.
+    outside.engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent, ReconcileOutcome::Absent]);
+
+    // Take a folder back while gen 1 is still running turns.
+    outside.engine.take_folder_back();
+
+    // Both kept queued messages are withdrawn from gen 1 and probed absent on gen 1 before gen 2 starts.
+    poll_until(&host, "withdraw and probe both queued messages on gen 1", |_| {
+        let cancels = outside
+            .engine
+            .controls_by_generation
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(g, c)| *g == gen1 && matches!(c, EngineControl::CancelQueued { .. }))
+            .count();
+        let probes = outside.engine.probed_by_generation.lock().unwrap().iter().filter(|(g, _, _)| *g == gen1).count();
+        cancels == 2 && probes == 2
+    });
+
+    // External queued item (no kept submission) was NOT withdrawn and the page says it stays in the old engine.
+    let cancelled_items: Vec<_> = outside
+        .engine
+        .controls_by_generation
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, c)| match c {
+            EngineControl::CancelQueued { item, .. } => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!cancelled_items.contains(&item_ext), "unknown queued item must stay in place");
+    rt1.invalidate();
+    rt1.frame(0.1);
+    let shown: Vec<String> = rt1.elements().into_iter().filter_map(|info| info.text).collect();
+    assert!(
+        shown.iter().any(|text| text.contains("留在原引擎中等待") || text.contains("Stays in the previous engine")),
+        "page must tell user the external queued item stays in the previous engine: {shown:?}"
+    );
+
+    // End the running turns on gen 1 so gen 2 can start with the new fence.
+    report(&ses_a, &dir_a, 4, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item_a }));
+    report(&ses_b, &dir_b, 3, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item_b }));
+    report(&ses_a, &dir_a, 5, TimelineEvent::ExecutionIdle);
+    report(&ses_b, &dir_b, 4, TimelineEvent::ExecutionIdle);
+
+    // Both messages must be sent ONCE each to gen 2 with exact original identity, folder, file, model, tier & agent.
+    poll_until(&host, "both queued messages sent on gen 2", |_| {
+        outside.engine.submitted_by_generation.lock().unwrap().iter().filter(|(g, _)| *g != gen1).count() == 2
+    });
+    host.flush_background();
+
+    let relocated: Vec<_> =
+        outside.engine.submitted_by_generation.lock().unwrap().iter().filter(|(g, _)| *g != gen1).cloned().collect();
+    assert_eq!(relocated.len(), 2, "each queued message begins once on the next engine");
+    let gen2 = relocated[0].0;
+    assert!(gen2 > gen1, "must run on a newer engine generation");
+    assert_eq!(relocated[1].0, gen2);
+
+    let find = |id: &MessageId| relocated.iter().find(|(_, s)| s.message_id == *id).map(|(_, s)| s.clone()).unwrap();
+    let got_a = find(&msg_a);
+    let got_b = find(&msg_b);
+
+    fn file_names(parts: &[PromptPartSnapshotV1]) -> Vec<&str> {
+        parts
+            .iter()
+            .filter_map(|p| match p {
+                PromptPartSnapshotV1::File { filename, .. } => filename.as_deref(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    assert_eq!(got_a.session_id, Some(ses_a));
+    assert_eq!(got_a.directory, dir_a, "chat A begins in project-a");
+    assert_eq!(got_a.text, "queued for a");
+    assert_eq!(got_a.model, Some(model_ref(BYOK, CHAT)));
+    assert_eq!(got_a.tier, Some(PermissionTier::Ask));
+    assert_eq!(got_a.agent.as_deref(), Some(ASK_AGENT));
+    assert_eq!(file_names(&got_a.parts), ["spec_a.md"]);
+
+    assert_eq!(got_b.session_id, Some(ses_b));
+    assert_eq!(got_b.directory, dir_b, "windowless chat B begins in project-b, NOT project-a");
+    assert_eq!(got_b.text, "queued for b");
+    assert_eq!(got_b.model, Some(model_ref(BYOK, REASONER)));
+    assert_eq!(got_b.tier, Some(PermissionTier::ReadOnly));
+    assert_eq!(got_b.agent.as_deref(), Some(READONLY_AGENT));
+    assert_eq!(file_names(&got_b.parts), ["notes_b.md"]);
+
+    drop(rt1);
+    host.shutdown(Duration::from_secs(5));
+}

@@ -841,6 +841,11 @@ impl EngineHold {
         // The hold is full until it is sent on or dropped.
         self.held.take().map_or_else(PromptReceipt::unanswered, |held| self.engine.send(held, submission, earlier))
     }
+
+    /// Whether this held engine has a folder taken back from its fence and should not begin new turns.
+    pub fn is_outside_fence(&self) -> bool {
+        self.held.as_ref().is_some_and(|held| self.engine.keeps_out_of_the_fence_of(held.leased.handle.generation))
+    }
 }
 
 impl Drop for EngineHold {
@@ -1640,6 +1645,34 @@ impl LazyEngine {
     ) -> Option<T> {
         let held = self.join(generation, LeaseOwner::Application, demand)?;
         self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
+    }
+
+    /// Runs `request` on the engine of `generation` without starting another engine.
+    pub(crate) fn control_on(
+        &self,
+        generation: EngineGeneration,
+        request: &EngineControl,
+    ) -> Result<(), ControlFailure> {
+        let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.control"))
+        else {
+            return Err(ControlFailure::EngineOffline);
+        };
+        self.try_using(held, |engine| engine.control.control(request)).unwrap_or(Err(ControlFailure::EngineOffline))
+    }
+
+    /// Probes `message` in `session` read-only on the engine of `generation` without starting another engine.
+    pub(crate) fn probe_on(
+        &self,
+        generation: EngineGeneration,
+        session: &SessionId,
+        message: &MessageId,
+    ) -> ReconcileOutcome {
+        let Some(held) = self.join(generation, LeaseOwner::Application, EngineDemand::user("conversation.probe"))
+        else {
+            return ReconcileOutcome::StillUnknown;
+        };
+        self.try_using(held, |engine| engine.prompts.probe_admitted(session, message))
+            .unwrap_or(ReconcileOutcome::StillUnknown)
     }
 
     /// Runs `call` on the connection to the engine of `generation`, for what a page only shows: that is no use of

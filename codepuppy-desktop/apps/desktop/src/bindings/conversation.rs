@@ -730,6 +730,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                         comments: comments.len().max(item.comments),
                         tier: item.tier.or(runs_in).filter(|runs| Some(*runs) != props.tier),
                         is_on_its_way: true,
+                        stays_in_old_engine: false,
                     });
                 }
             }
@@ -762,6 +763,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                     comments: comments.len(),
                     tier: queued_tier,
                     is_on_its_way: false,
+                    stays_in_old_engine: session.stays_in_old_fence(timeline.session_id(), &queued.id),
                 }
             })
             .collect();

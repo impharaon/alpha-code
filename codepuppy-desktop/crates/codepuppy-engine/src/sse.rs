@@ -296,6 +296,8 @@ pub enum EngineLiveNotification {
     },
     /// The registered models may have changed.
     ModelsChanged,
+    /// A connector does not work as it did: the engine is to be asked how they are.
+    ConnectorsChanged,
     /// A conversation or a project came or went that no event here describes: they are to be listed again.
     ChatsChanged,
     /// The engine made a session that works for another one.

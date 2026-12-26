@@ -79,9 +79,13 @@ fn platform_sealer_and_credential_file_store_roundtrip_and_reject_tampering_with
     let keys = Arc::new(InMemoryMasterKeyStore::new());
     let label = KeyStoreLabel::new("codepuppy.test", "dev-root").unwrap();
     let sealer = Arc::new(PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));
-    let composed =
-        codepuppy_desktop::compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealer)
-            .unwrap();
+    let composed = codepuppy_desktop::compose_with_sealer(
+        &root.layout(),
+        &EngineStorageRoots::IsolatedUnderDataRoot,
+        sealer.clone(),
+    )
+    .unwrap()
+    .with_package_sealer(sealer);
 
     let provider = ProviderId::new("deepseek").unwrap();
     let mut table = ByokKeyTable::default();

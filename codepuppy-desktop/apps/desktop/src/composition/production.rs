@@ -775,6 +775,22 @@ pub(super) fn credential_sealer(
     Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))
 }
 
+/// The sealer of this data root's package and connector credentials: independent master key and
+/// purpose from login credentials so signing out or losing the account key leaves plugin keys intact.
+fn package_credential_sealer(
+    layout: &DataRootLayout,
+    seams: &HostSeams,
+    diagnostics: &Arc<RuntimeDiagnostics>,
+) -> Result<Arc<PlatformCredentialSealer>, CompositionError> {
+    let keys = Watched { seam: Arc::clone(&seams.key_store), diagnostics: Arc::clone(diagnostics) };
+    let account = key_label(layout)?;
+    let label = KeyStoreLabel::new(KEY_SERVICE, format!("{}.packages", account.account()))
+        .map_err(|_| CompositionError::MissingProvider { capability: "account.sign-in", port: "CredentialSealer" })?;
+    let sealer = PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))
+        .with_purpose("package-secrets");
+    Ok(Arc::new(sealer))
+}
+
 /// Constructs the adapter of every capability over `seams`. Starts and opens nothing.
 pub fn production_ports(
     composition: &Composition,
@@ -847,10 +863,9 @@ pub fn production_ports(
     let runtimes = engine.as_ref().and_then(|engine| engine.runtimes());
     let runtimes =
         runtimes.map(|seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn RuntimesPort>);
-    let connectors = engine.clone().map(|engine| {
-        let packages = composition.runtime_snapshot.clone();
-        Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), packages, egress.desk()))
-    });
+    let connectors = engine.clone();
+    let connectors =
+        connectors.map(|engine| Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), egress.desk())));
     if let Some(desk) = egress.desk() {
         desk.send_engines_to(Arc::new(EngineDestinations {
             account: Arc::clone(&link),
@@ -930,7 +945,8 @@ pub(super) fn compose_production(
     // The thread that composes the application is the one that draws it.
     diagnostics.frame().watch_current_thread();
     let sealer = credential_sealer(layout, &seams, &diagnostics)?;
-    let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?;
+    let package_sealer = package_credential_sealer(layout, &seams, &diagnostics)?;
+    let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?.with_package_sealer(package_sealer);
     let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
     let ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);
     let environment = HostEnvironment::production(ports)?;
@@ -950,7 +966,7 @@ impl CompositionError {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::composition::terminals::tests::sh;
@@ -986,5 +1002,184 @@ mod tests {
         assert_eq!(account(BuildChannel::Prod, &base.join("link")), labels[0]);
         assert_ne!(account(BuildChannel::Beta, &one), labels[0]);
         sh("rm -r \"$1\"", base);
+    }
+
+    /// Repair #3: tests the real Production assembly (`compose_for_profile(Production)`): account and
+    /// package credentials file under distinct `KeyStoreLabel`s, cannot open each other's sealed
+    /// bytes, and deleting the account master key leaves package credentials readable after restart.
+    #[test]
+    fn production_assembly_uses_distinct_key_labels_and_survives_account_key_loss() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Mutex;
+
+        use codepuppy_account::{ByokKeyTable, CredentialRecord, Ports as AccountPorts, SealError};
+        use codepuppy_contracts::entities::{ContentDigest, InstallScope, PackageId, ServerOwner};
+        use codepuppy_contracts::layout::{DataRoot, LayoutKey};
+        use codepuppy_contracts::models::ProviderId;
+        use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
+        use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
+        use codepuppy_platform::credentials::{InMemoryMasterKeyStore, MasterKey, MasterKeyStore};
+        use codepuppy_storage::packages_db::{
+            DesiredState, LedgerScope, Materialization, PackageConfig, PackageInstall, PackageKey, TxOp,
+        };
+        use codepuppy_storage::{read_raw, write_durable};
+
+        use crate::composition::engine::{Aspect, EngineInstanceId, EngineRuntimePorts, EngineStart};
+        use crate::composition::profiles::compose_for_profile;
+        use crate::runtime::{StartFailure, StopReport};
+
+        #[derive(Default)]
+        struct RecordingKeys {
+            inner: InMemoryMasterKeyStore,
+            created: Mutex<BTreeSet<KeyStoreLabel>>,
+        }
+
+        impl MasterKeyStore for RecordingKeys {
+            fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
+                self.inner.load_key(label)
+            }
+
+            fn load_or_create_key(
+                &self,
+                label: &KeyStoreLabel,
+                source: &dyn codepuppy_platform::SecretSource,
+            ) -> Result<MasterKey, SealError> {
+                self.created.lock().unwrap().insert(label.clone());
+                self.inner.load_or_create_key(label, source)
+            }
+        }
+
+        struct DormantEngine;
+        impl EngineActivatorPort for DormantEngine {
+            fn engine_owner(&self) -> ServerOwner {
+                ServerOwner::Managed
+            }
+            fn activate_engine(&self, _: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+                Err(StartFailure::clean("unavailable"))
+            }
+            fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+                StopReport::Released
+            }
+            fn disconnect_engine(&self, _: EngineInstanceId) {}
+            fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+                false
+            }
+        }
+
+        let made = sh("cd \"$1\" && cd \"$(mktemp -d ./cp-prod-sealer.XXXXXX)\" && pwd -P", &std::env::temp_dir());
+        let root_path = PathBuf::from(made.trim_end());
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root_path.clone()).unwrap() };
+        let keys = Arc::new(RecordingKeys::default());
+        let assemble = || {
+            let mut seams = HostSeams::system(&layout, Arc::new(DormantEngine), |_| None).unwrap();
+            seams.key_store = keys.clone();
+            let codepuppy_platform::InstanceClaim::First(instance) = codepuppy_platform::claim_instance(
+                layout.root.as_path(),
+                &codepuppy_platform::HandedLaunch::default(),
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap() else {
+                panic!("expected fresh running instance claim");
+            };
+            compose_for_profile(
+                CompositionProfile::Production,
+                &layout,
+                &EngineStorageRoots::IsolatedUnderDataRoot,
+                seams,
+                instance,
+            )
+            .unwrap()
+        };
+
+        let at = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
+        let pkg_key = PackageKey { id: PackageId::new("acme:notes").unwrap(), scope: InstallScope::Global };
+        let secret_path = {
+            let composed = assemble();
+            let mut byok = ByokKeyTable::default();
+            byok.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("FAKE-prod-byok"))).unwrap();
+            composed.composition.credentials.store(CredentialRecord::ByokKeys(&byok)).unwrap();
+
+            let ledger = composed.composition.packages_source().open();
+            let db = (ledger.create)().unwrap();
+            db.recover_incomplete_transactions(at).unwrap();
+            let digest = Sha256Digest::hash_bytes(b"prod-pkg");
+            let prepared = db.begin(TxOp::Install, at).unwrap();
+            let install = PackageInstall {
+                package_id: pkg_key.id.clone(),
+                scope: LedgerScope::Global,
+                manifest_json: String::from(
+                    r#"{"id":"acme:notes","provider":"acme","name":"Notes","entries":[],"secrets":[{"id":"token","componentId":"$package","label":"Token","targets":[]}]}"#,
+                ),
+                manifest_digest: digest,
+                materialization: Materialization::Copy { content: ContentDigest::new(digest) },
+                desired_state: DesiredState::Enabled,
+                source_key: None,
+                install_metadata_json: None,
+                preinstalled: false,
+                components: Vec::new(),
+                grants: Vec::new(),
+            };
+            db.finish(db.install_package_tx(&prepared, &install, at).unwrap(), at).unwrap();
+            let config = PackageConfig {
+                options: BTreeMap::new(),
+                secrets: BTreeMap::from([(String::from("token"), Redacted::new(String::from("FAKE-prod-pkg")))]),
+            };
+            db.finish(db.save_package_config(&pkg_key, &config, at).unwrap(), at).unwrap();
+            let snapshot = db
+                .runtime_snapshot(&codepuppy_storage::packages_db::RuntimeSnapshotInputs {
+                    plugin_data: composed.composition.layout.path(LayoutKey::Packages),
+                    platform: None,
+                    trust_prompt_version: 1,
+                    unavailable_entries: &std::collections::HashSet::new(),
+                })
+                .unwrap();
+            let reference = snapshot.packages[0].secret_refs["token"].clone();
+            let path = PathBuf::from(reference.strip_prefix("{file:").unwrap().strip_suffix('}').unwrap());
+
+            // Cross-purpose opening fails even before removing any key.
+            let RawReadOutcome::Bytes(byok_bytes) =
+                read_raw(composed.composition.layout.path(LayoutKey::ByokKeys)).unwrap()
+            else {
+                panic!("missing byok")
+            };
+            let RawReadOutcome::Bytes(pkg_bytes) = read_raw(&path).unwrap() else { panic!("missing pkg secret") };
+            assert_eq!(db.open_secret(&pkg_key, "token", &byok_bytes), Err(SealError::Unreadable));
+            assert_eq!(db.open_secret(&pkg_key, "token", &pkg_bytes).unwrap().expose_secret(), "FAKE-prod-pkg");
+            path
+        };
+
+        // Production assembly filed two distinct KeyStoreLabels under KEY_SERVICE.
+        let account_label = key_label(&layout).unwrap();
+        let package_label = KeyStoreLabel::new(KEY_SERVICE, format!("{}.packages", account_label.account())).unwrap();
+        assert_ne!(account_label, package_label);
+        let created: BTreeSet<KeyStoreLabel> = keys.created.lock().unwrap().clone();
+        assert_eq!(created, BTreeSet::from([account_label.clone(), package_label.clone()]));
+
+        // Deleting the account master key invalidates account BYOK after a fresh Production
+        // assembly, while the package secret still opens cleanly.
+        keys.inner.remove(&account_label);
+        let reopened = assemble();
+        let report = reopened.composition.credentials.read_restored();
+        assert!(report.restored.byok.configured_providers().is_empty());
+        assert!(report.unreadable.contains(&LayoutKey::ByokKeys));
+
+        let ledger = reopened.composition.packages_source().open();
+        let db = ledger.existing.unwrap().expect("existing packages.db");
+        let RawReadOutcome::Bytes(pkg_bytes) = read_raw(&secret_path).unwrap() else { panic!("missing pkg secret") };
+        assert_eq!(db.open_secret(&pkg_key, "token", &pkg_bytes).unwrap().expose_secret(), "FAKE-prod-pkg");
+
+        // Package bytes placed into byok-keys.json cannot be opened as account BYOK either.
+        write_durable(
+            reopened.composition.layout.path(LayoutKey::ByokKeys),
+            &pkg_bytes,
+            Confidentiality::OwnerOnly,
+            &PlatformWriteHardening,
+        )
+        .unwrap();
+        let cross = reopened.composition.credentials.read_restored();
+        assert!(cross.restored.byok.configured_providers().is_empty());
+        assert!(cross.unreadable.contains(&LayoutKey::ByokKeys));
+        drop(reopened);
+        sh("rm -r \"$1\"", &root_path);
     }
 }

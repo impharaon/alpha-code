@@ -29,8 +29,9 @@ impl WorkspaceScope {
         }
     }
 
-    /// Reads on this thread what earlier runs kept, before there is a window.
-    pub(in crate::application) fn start_with_unsaved(&mut self) {
+    /// Recovers pending data-root file commits once at startup, then reads unsaved texts.
+    pub(in crate::application) fn start_with_unsaved(&mut self, protected: &Protected) {
+        self.disk.recover_startup(&closes(protected));
         let files = self.kept.store.read();
         self.unsaved_known(files);
     }
@@ -46,7 +47,10 @@ impl HostCore {
     /// Reads on the host lane what earlier runs kept. Every window goes on with what was typed in the file it shows.
     pub(in crate::application) fn read_unsaved(&mut self) -> Result<(), TaskSubmitError> {
         let store = self.workspace.kept.store.clone();
+        let disk = self.workspace.disk.clone();
+        let protected = Arc::clone(self.approvals.protected());
         let read = move || -> Settle<WorkspaceScope> {
+            disk.recover_startup(&closes(&protected));
             let files = store.read();
             Box::new(move |own, _, _| {
                 own.unsaved_known(files);

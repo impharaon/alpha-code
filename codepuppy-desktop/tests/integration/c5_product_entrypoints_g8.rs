@@ -65,7 +65,8 @@ use codepuppy_engine::sidecar_wire::{
     HostCodeRequestId,
 };
 use codepuppy_engine::{HostReply, ManagedLimits, ManagedNodeRuntime, ProjectionOutcome, SidecarInbound};
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::conversion::local::{LocalFile, convert};
+use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_platform::web_surface::{EpochWipeReport, WalletOwner};
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
@@ -634,9 +635,11 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     open_installed(&mut rt, &video);
     world.engine.offers_local("codepuppy-video");
     let try_it = |rt: &mut Runtime<WindowShell>| choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    assert_eq!(status(&rt), Message::CustomizationStatusEnabled.key(), "nobody has seen it work");
     try_it(&mut rt);
     let healthy = Some(Message::CustomizationConnectorHealthy.key().to_owned());
     assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
+    assert_eq!(status(&rt), Message::CustomizationWordReady.key());
 
     // Nobody uses it for longer than an idle connector is kept: the engine ends its transport, what
     // the user agreed to stays in the ledger, and the next use connects it anew.
@@ -680,9 +683,10 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     press(&mut rt, "customization/detail:authorize");
     assert_eq!(host.job_error(id_of(&rt)), None);
     assert_eq!(world.browser.opened(), ["https://supabase.example.test/authorize?state=s"]);
-    assert_eq!(status(&rt), Message::CustomizationWordReady.key());
+    assert_eq!(status(&rt), Message::CustomizationStatusEnabled.key(), "signed in, and nobody has seen it work");
     try_it(&mut rt);
     assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
+    assert_eq!(status(&rt), Message::CustomizationWordReady.key());
 
     // Nobody uses it for longer than an idle connector is kept: it goes, the sign-in stays, and the
     // next test starts it again without one.
@@ -748,6 +752,46 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     world.nothing_left_this_computer();
 }
 
+/// A connector that drops out while its page is open is said to be broken there, and one that comes back to be ready:
+/// the engine tells that something changed, and nobody presses anything for it.
+#[test]
+fn a_connector_that_drops_out_changes_the_page_without_a_press() {
+    let world = World::new("g8-drops-out");
+    publish_catalog(&world.platform);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization);
+    show_catalog(&mut rt);
+    // The test of another one starts the engine, which has the folder of the user open.
+    install_offered(&mut rt, "Audio and video", &pid("package:video"));
+    world.engine.offers_local("codepuppy-video");
+    world.engine.state().folders = vec![world.directory()];
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTestConnection);
+
+    let servers = json!({ "mcpServers": { "docs": { "type": "http", "url": "https://docs.example.test/mcp" } } });
+    let plugin = convert("/tmp/docs.json", LocalFile::Servers(servers)).unwrap();
+    let docs = pid(plugin.definition["id"].as_str().unwrap());
+    host.import_plugin(id_of(&rt), plugin, InstallScope::Global).unwrap();
+    until(&mut rt, "the question whether to install it", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut rt, "customization/consent:allow");
+    open_installed(&mut rt, &docs);
+    let told = || world.engine.asked("PUT /api/experimental/mcp/docs") > 0;
+    until(&mut rt, "the engine to be told of it", |_| told() && !world.engine.state().streams.is_empty());
+
+    world.engine.state().breaks.insert("docs".to_owned(), "connect ECONNREFUSED 192.0.2.1:443");
+    for (status, says) in [
+        ("connected", Message::CustomizationWordReady),
+        ("failed", Message::CustomizationConnectorFailed),
+        ("connected", Message::CustomizationWordReady),
+    ] {
+        let mut engine = world.engine.state();
+        engine.connectors.insert("docs".to_owned(), status);
+        engine.publish("mcp.status.changed", &json!({ "server": "docs" }), "");
+        drop(engine);
+        until(&mut rt, says.key(), |rt| package_status(rt).as_deref() == Some(says.key()));
+    }
+    world.nothing_left_this_computer();
+}
+
 /// A clear of the credentials takes what the user gave the connectors too: the keys they typed, and the
 /// sign-ins the engine keeps, which only an engine removes. What stays is said to stay, and the clear can be
 /// asked for again. The next start knows of none of it, and the packages and chats are as they were.
@@ -765,7 +809,7 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     world.engine.keeps("ses_kept", world.directory().as_str(), "Pricing", 5);
     let state_of = |host: &DesktopHost, id: &PackageId| host.package_state(id, &InstallScope::Global);
     let waits = |host: &DesktopHost| {
-        [&keyed, &signed].map(|id| matches!(state_of(host, id), Some(PackageRuntimeState::NeedsAuth)))
+        [&keyed, &signed].map(|id| matches!(state_of(host, id), Some(PackageRuntimeState::NeedsAuth(_))))
     };
     assert_eq!(waits(&host), [true, true]);
 
@@ -776,12 +820,17 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     open_installed(&mut rt, &signed);
     press(&mut rt, "customization/detail:authorize");
     assert_eq!((host.job_error(id_of(&rt)), waits(&host)), (None, [false, false]));
-    // Every file below the data root, with what is in it.
-    let holds = |what: &str| files(&world.root.path).into_values().any(|bytes| contains(&bytes, what.as_bytes()));
+    // The key is stored sealed: a file of its own says that it is there, and none has it as it was typed.
+    let sealed = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::PackageSecrets));
+    let holds_key = || {
+        let stored = files(&world.root.path);
+        assert!(!stored.values().any(|bytes| contains(bytes, KEY.as_bytes())), "it can be read as it was typed");
+        stored.keys().any(|path| path.starts_with(&sealed))
+    };
     let sign_ins = || world.engine.state().sign_ins.len();
     // The ledger has a note of every sign-in, behind the packages.
     let is_noted = || !world.agreed().ends_with(" []");
-    assert!(holds(KEY) && sign_ins() == 1 && is_noted(), "{}", world.agreed());
+    assert!(holds_key() && sign_ins() == 1 && is_noted(), "{}", world.agreed());
 
     let clear = |rt: &mut Runtime<WindowShell>| {
         ask_to_clear(rt, ClearLevel::Credentials);
@@ -798,13 +847,13 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     for refuses in refusals {
         refuses(&mut world.engine.state());
         clear(&mut rt);
-        assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY)), (stays.clone(), 1, false));
+        assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds_key()), (stays.clone(), 1, false));
         assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }));
         let mut engine = world.engine.state();
         (engine.clings, engine.broken) = (false, false);
     }
     clear(&mut rt);
-    assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY), is_noted()), (None, 0, false, false));
+    assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds_key(), is_noted()), (None, 0, false, false));
     assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     assert_eq!(waits(&host), [true, true], "and the page says so");
     assert!(world.engine.state().chats.contains_key("ses_kept"));
@@ -813,7 +862,7 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
 
     let host = world.start();
     let _rt = window(&host, Surface::Customization);
-    assert_eq!((waits(&host), sign_ins(), holds(KEY)), ([true, true], 0, false), "nor after the next start");
+    assert_eq!((waits(&host), sign_ins(), holds_key()), ([true, true], 0, false), "nor after the next start");
     world.nothing_left_this_computer();
 }
 
@@ -875,7 +924,7 @@ fn clear_beside_a_sign_in(name: &str, agrees_late: bool) {
     let has_key = || !host.account_service().unwrap().byok_status().configured.is_empty();
     let waits = || {
         let of = |id| host.package_state(id, &InstallScope::Global);
-        [&keyed, &signed].map(|id| matches!(of(id), Some(PackageRuntimeState::NeedsAuth)))
+        [&keyed, &signed].map(|id| matches!(of(id), Some(PackageRuntimeState::NeedsAuth(_))))
     };
     // An engine ran on this data root before.
     write(&world.engine.state().database.clone(), b"");
@@ -1034,6 +1083,10 @@ impl ConnectorLauncher for Watched {
         let connector = self.launcher.launch(launch, start)?;
         self.started.fetch_add(1, SeqCst);
         Ok(Arc::new(WatchedConnector { connector, stopped: Arc::clone(&self.stopped) }))
+    }
+
+    fn present(&self) -> Option<EngineGeneration> {
+        self.launcher.present()
     }
 }
 

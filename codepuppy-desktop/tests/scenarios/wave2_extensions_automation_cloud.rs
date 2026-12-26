@@ -64,8 +64,8 @@ use codepuppy_desktop::application::extensions_host::{CustomizationError, Instal
 use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
 use codepuppy_desktop::bindings::sidebar::task_key;
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostError, PlatformWriteHardening, Surface};
-use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::package_validator::{AdmissionDiagnosticCode, PathViolation};
+use codepuppy_extensions::standing::{PackageRuntimeState, Unagreed};
 use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorError, SupervisorEvent, TripReason};
 use codepuppy_preview::Effect;
 use codepuppy_storage::packages_db::{GrantRecord, PackageKey};
@@ -236,7 +236,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(real_reader(&composition)["live"]["acme:office"], json!(all));
     refresh(&mut rt);
     open_installed(&mut rt, &office.id);
-    assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationWordReady.key()));
+    assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationStatusEnabled.key()), "no engine runs");
 
     // Disable from the Customization Center: committed and republished with nothing of it live.
     choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
@@ -264,7 +264,10 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     let guard = host_code("guard");
     let guard_key = PackageKey { id: pid("acme:guard"), scope: InstallScope::Global };
     host_of(&rt).install_package(&install(&guard, false, false)).unwrap();
-    assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::NeedsConsent));
+    assert_eq!(
+        host_of(&rt).package_state(&guard_key.id, &guard_key.scope),
+        Some(PackageRuntimeState::NeedsConsent(Unagreed::Code))
+    );
     assert_eq!(live_entries(&published(&composition), "acme:guard"), None, "ungranted host code is not published");
     host_of(&rt).install_package(&install(&guard, false, true)).unwrap();
     assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::Active));
@@ -1028,6 +1031,55 @@ mod on_a_managed_engine {
         path.to_str().unwrap().to_owned()
     }
 
+    /// Walks every regular file below `dir` and asserts none contains `secret` in plaintext.
+    fn assert_no_plaintext_below(dir: &Path, secret: &str) {
+        let mut stack = vec![dir.to_path_buf()];
+        let mut checked = 0usize;
+        while let Some(at) = stack.pop() {
+            for entry in fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.is_dir() {
+                        stack.push(path);
+                    } else if meta.is_file() {
+                        checked += 1;
+                        let bytes = fs::read(&path).unwrap();
+                        assert!(
+                            !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                            "plaintext secret {secret:?} leaked into {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "expected stored files under {}", dir.display());
+    }
+
+    /// Saves `value` for the first secret (`option_input(0)`) of `acme:notes` through the real
+    /// Customization page and returns the stored credential file path from the published snapshot.
+    fn save_notes_token(host: &DesktopHost, bench: &Bench, value: &str) -> String {
+        use feature_customization::{FeatureAction as Press, option_input};
+        let (window, _rt) = open_drawn(host, Surface::Customization);
+        let item = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
+        host.flush_background();
+        host.customization_action(window, Press::OpenOptions(item.clone())).unwrap();
+        let typed = codepuppy_ui::host::Ime::Commit(value.to_owned());
+        assert!(host.handle_ime(window, &typed, Some(option_input(0))));
+        host.customization_action(window, Press::SaveOptions(item)).unwrap();
+        host.flush_background();
+        assert_eq!(host.job_error(window), None);
+        let snapshot = published(&bench.root.compose());
+        let package =
+            snapshot["packages"].as_array().unwrap().iter().find(|row| row["packageId"] == "acme:notes").unwrap();
+        package["secretRefs"]["token"]
+            .as_str()
+            .and_then(|reference| reference.strip_prefix("{file:"))
+            .and_then(|path| path.strip_suffix('}'))
+            .unwrap()
+            .to_owned()
+    }
+
     /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`. Its own engine is gone
     /// for want of work.
     fn signed_in(bench: &Bench, outside: &Outside, ids: &[&str]) -> (DesktopHost, WindowId) {
@@ -1040,15 +1092,14 @@ mod on_a_managed_engine {
         (host, window)
     }
 
-    /// EP-06: the account keeps the platform's credential, the extensions host those of the packages, and
-    /// only the composition puts them in one table.
+    /// EP-06 + I-44: the account keeps the platform's credential, the extensions host seals and keeps
+    /// those of the packages under a separate key/purpose, and only the composition puts them in one table.
     #[test]
     fn the_credentials_of_packages_and_account_reach_the_engine_in_one_table_and_follow_every_change() {
         let (bench, outside) = (Bench::new("w2-credentials"), Outside::new(CountingEngine::managed()));
         let (host, window) = signed_in(&bench, &outside, &["token"]);
-        let own = put(&bench.credentials_of("acme:notes").join("tx-1/TOKEN"), "FAKE-one");
-        bench.record("acme:notes", &[("token", &own)]);
-        change_something(&host, "first");
+        let own = save_notes_token(&host, &bench, "FAKE-one");
+        assert_no_plaintext_below(&bench.root.path, "FAKE-one");
         let engine = bench.run(&host);
         let started = bench.heard("start").pop().unwrap()["credentials"].as_object().unwrap().clone();
         let folder = bench.credentials_of("acme:notes").file_name().unwrap().to_str().unwrap().to_owned();
@@ -1057,10 +1108,13 @@ mod on_a_managed_engine {
         let (account, platform) = started.iter().find(|(path, _)| **path != own).unwrap();
         assert_eq!(platform["use"], json!({ "kind": "inline" }));
 
-        // Replaced: the engine is given the new one alone, and is asked to load once more for it.
-        let next = put(&bench.credentials_of("acme:notes").join("tx-2/TOKEN"), "FAKE-two");
-        bench.record("acme:notes", &[("token", &next)]);
-        change_something(&host, "second");
+        // Replaced through the real page: the engine is given the new one alone, the old file is gone,
+        // and no plaintext secret exists anywhere below the data root.
+        let next = save_notes_token(&host, &bench, "FAKE-two");
+        assert_ne!(next, own);
+        assert!(!Path::new(&own).exists(), "the replaced credential file is removed");
+        assert_no_plaintext_below(&bench.root.path, "FAKE-one");
+        assert_no_plaintext_below(&bench.root.path, "FAKE-two");
         let told = bench.hears("credentials", |told| told["credentials"].get(&next).is_some());
         assert_eq!(told["credentials"].as_object().unwrap().len(), 2);
         assert_eq!(told["credentials"][&next]["value"], "FAKE-two");
@@ -1083,7 +1137,7 @@ mod on_a_managed_engine {
     }
 
     /// The options of a package, as its page shows them: set by the user, by the package, or not at all. What
-    /// the user types is saved for the engine to read, and what is sensitive is never shown or published.
+    /// the user types is saved sealed for the engine to read, and what is sensitive is never shown or published.
     #[test]
     fn the_page_shows_what_the_options_of_a_package_are_set_to_and_never_a_sensitive_one() {
         use codepuppy_ui::components::TextField;
@@ -1133,7 +1187,11 @@ mod on_a_managed_engine {
         let sealed = package["secretRefs"]["token"].as_str().and_then(|reference| reference.strip_prefix("{file:"));
         let sealed = PathBuf::from(sealed.and_then(|path| path.strip_suffix('}')).unwrap());
         assert!(sealed.starts_with(bench.credentials_of("acme:notes")), "{}", sealed.display());
-        assert_eq!(std::fs::read(&sealed).unwrap(), b"FAKE-one");
+        assert!(sealed.is_file());
+        assert_no_plaintext_below(&bench.root.path, "FAKE-one");
+        let held = host.sidecar_answers().package_credentials().unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].value.expose_secret(), "FAKE-one");
         assert!(!published.to_string().contains("FAKE-"), "the snapshot names it and no more");
     }
 
@@ -1344,44 +1402,68 @@ mod on_a_managed_engine {
     }
 
     /// EP-07, on the table this app makes: the samples of `packages/util/src/codepuppy-credentials.test.ts`.
+    /// Each forbidden spelling, link, foreign folder, case variant and unsealed copy is tested IN TURN
+    /// as the reference of `token` itself with sealed bytes that WOULD open if read, so disabling either
+    /// the spelling check or the link/case check turns this test red.
     #[test]
     fn a_credential_is_followed_by_its_one_exact_name_and_given_to_nobody_but_its_owner() {
         let (bench, outside) = (Bench::new("w2-aliases"), Outside::new(CountingEngine::managed()));
-        let ids =
-            ["token", "relative", "dotted", "outside", "link", "folder-link", "tilde", "variable", "case", "other"];
-        let (host, _) = signed_in(&bench, &outside, &ids);
+        let (host, _) = signed_in(&bench, &outside, &["token"]);
         let folder = bench.credentials_of("acme:notes");
-        let own = put(&folder.join("tx-1/TOKEN"), "FAKE-own");
-        let other = put(&bench.credentials_of("acme:other").join("tx-1/TOKEN"), "FAKE-other");
-        let elsewhere = put(&bench.app.join("elsewhere"), "FAKE-elsewhere");
-        let (link, folder_link) = (folder.join("tx-1/LINK"), folder.join("linked"));
+        let own = save_notes_token(&host, &bench, "FAKE-own");
+        assert_no_plaintext_below(&bench.root.path, "FAKE-own");
+        let own_path = PathBuf::from(&own);
+        let sealed_bytes = fs::read(&own_path).unwrap();
+        let tx_dir = own_path.parent().unwrap().to_path_buf();
+        let rel_inside = own_path.strip_prefix(&folder).unwrap().to_str().unwrap().to_owned();
+        let write_bytes = |path: &Path, bytes: &[u8]| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        // Copies of the validly sealed `token` bytes placed outside the package's own folder.
+        let other = write_bytes(&bench.credentials_of("acme:other").join("tx-1/TOKEN"), &sealed_bytes);
+        let elsewhere = write_bytes(&bench.app.join("elsewhere"), &sealed_bytes);
+        let unsealed = put(&tx_dir.join("unsealed"), "FAKE-unsealed");
+        let (link, folder_link) = (tx_dir.join("LINK"), folder.join("linked"));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&own, &link).unwrap();
-            std::os::unix::fs::symlink(folder.join("tx-1"), &folder_link).unwrap();
+            std::os::unix::fs::symlink(&tx_dir, &folder_link).unwrap();
         }
         let name = folder.file_name().unwrap().to_str().unwrap();
         let below = own.trim_start_matches('/').to_owned();
-        let paths = [
-            own.clone(),
-            below.clone(),
-            format!("{}/../{name}/tx-1/TOKEN", folder.display()),
-            elsewhere,
-            link.to_str().unwrap().to_owned(),
-            folder_link.join("TOKEN").to_str().unwrap().to_owned(),
-            format!("~/{below}"),
-            format!("$HOME/{below}"),
-            own.replace("/tx-1/", "/TX-1/"),
-            other,
+        let forbidden = [
+            ("relative", below.clone()),
+            ("dotted-up", format!("{}/../{name}/{rel_inside}", folder.display())),
+            ("dotted-same", own.replace("/token", "/./token")),
+            ("outside", elsewhere),
+            ("link", link.to_str().unwrap().to_owned()),
+            ("folder-link", folder_link.join("token").to_str().unwrap().to_owned()),
+            ("tilde", format!("~/{below}")),
+            ("variable", format!("$HOME/{below}")),
+            ("case", own.replace("/token", "/TOKEN")),
+            ("other", other),
+            ("unsealed", unsealed),
         ];
-        let secrets: Vec<(&str, &str)> = ids.into_iter().zip(paths.iter().map(String::as_str)).collect();
-        bench.record("acme:notes", &secrets);
-        change_something(&host, "first");
+        for (index, (label, candidate)) in forbidden.iter().enumerate() {
+            // Keep `own` referenced under an undeclared secret id so `collect_garbage` does not
+            // delete `tx_dir` while testing each forbidden spelling of `token`.
+            bench.record("acme:notes", &[("token", candidate.as_str()), ("_keep", own.as_str())]);
+            change_something(&host, &format!("probe-{index}"));
+            assert!(own_path.is_file(), "own sealed file must remain on disk while probing {label}");
+            let held = host.sidecar_answers().package_credentials().unwrap();
+            assert!(held.is_empty(), "forbidden spelling {label:?} ({candidate}) must not open `token`, got {held:?}");
+        }
+
+        // Restore the one exact canonical reference: it opens cleanly and reaches the engine alone.
+        bench.record("acme:notes", &[("token", own.as_str())]);
+        change_something(&host, "canonical");
         let engine = bench.run(&host);
         let table = bench.table();
         let given = table.as_object().unwrap();
         let (account, platform) = given.iter().find(|(_, entry)| entry["use"]["kind"] == "inline").unwrap();
-        assert_eq!(given.len(), 2, "only its own name leads to it");
+        assert_eq!(given.len(), 2, "only its own sealed file under its exact name leads to it");
         assert_eq!(given[&own]["value"], "FAKE-own");
 
         // The engine puts each of the two only where it belongs, and names what it left out.
@@ -1451,8 +1533,9 @@ mod with_the_engine_of_this_repository {
     use feature_customization::{OPTIONS_SAVE, option_input};
     use serde_json::json;
 
-    use crate::candidate::{ENGINE_PATIENCE, Machine};
+    use crate::candidate::{ENGINE_PATIENCE, Machine, connector_package, runtime_of, skill_package};
     use crate::entrypoints::*;
+    use crate::pid;
     use crate::production::account_of;
     use crate::support::*;
 
@@ -1619,6 +1702,76 @@ mod with_the_engine_of_this_repository {
         asks(&mut rt, "and now?", "it is gone");
         assert!(!heard().contains("friday"), "{}", heard());
         assert_eq!(programs(), before, "nothing starts it again");
+        machine.world.nothing_left_this_computer();
+    }
+
+    /// The page says of a connector what the engine that runs says of it, without a test. A test has it start, and says
+    /// what one lacks that cannot.
+    #[test]
+    fn a_connector_is_ready_by_the_word_of_the_engine_and_a_test_starts_it() {
+        let machine = Machine::new("connector-test");
+        let folder = machine.world.directory();
+        let started = Path::new(folder.as_str()).join("started");
+        let starts = || std::fs::read_to_string(&started).unwrap_or_default().lines().count();
+        let (host, _activator) = machine.start();
+        let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+        go(&mut rt, Surface::Account);
+        sign_in(&machine.world, &mut rt, "account/sign-in", "acct_tests");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
+        wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
+        choose(&mut rt, platform.0, platform.1);
+        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        go(&mut rt, Surface::Workspace);
+        fill(&mut rt, "workspace/folder-input", folder.as_str());
+        press(&mut rt, "workspace/open-folder");
+        wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
+
+        // From here on the programs of the engine may write in the folder.
+        machine.gateway.says_next("hello");
+        asks(&mut rt, "hi", "hello");
+
+        let layout = machine.world.root.compose().layout;
+        // With the first change there is a ledger, and with each one goes what no package has: the content of one is
+        // put there right before it is installed.
+        host.install_package(&skill_package(&layout, "seed")).unwrap();
+        for (name, program) in [("notes", runtime_of(&machine.install)), ("gone", Path::new("/nowhere/program"))] {
+            host.install_package(&connector_package(&layout, program, name, &started)).unwrap();
+        }
+        let opens = |rt: &mut Runtime<WindowShell>, id: &str| {
+            go(rt, Surface::Customization);
+            open_installed(rt, &pid(id));
+        };
+
+        let clock = &machine.world.clock;
+        let says = |rt: &mut Runtime<WindowShell>, id: &str, word: Message| {
+            opens(rt, id);
+            wait(rt, word.key(), |rt| {
+                clock.advance_millis(100);
+                package_status(rt).as_deref() == Some(word.key())
+            });
+        };
+        says(&mut rt, "acme:notes", Message::CustomizationWordReady);
+        says(&mut rt, "acme:gone", Message::CustomizationConnectorFailed);
+
+        // The engine ended the one that runs as soon as it knew its tools, and starts it for the test.
+        let before = starts();
+        opens(&mut rt, "acme:notes");
+        choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTestConnection);
+        let healthy = Message::CustomizationConnectorHealthy.key();
+        wait(&mut rt, "the test", |rt| page_says(rt).as_deref() == Some(healthy));
+        assert_eq!(starts(), before + 1);
+        assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationWordReady.key()));
+
+        opens(&mut rt, "acme:gone");
+        choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTestConnection);
+        let because = "This test failed: A program it needs to start is missing";
+        wait(&mut rt, "the other test", |rt| page_says(rt).as_deref() == Some(because));
+        assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationConnectorFailed.key()));
+        let report = host.shutdown(PATIENCE);
+        drop((rt, host));
+        assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
         machine.world.nothing_left_this_computer();
     }
 

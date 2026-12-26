@@ -233,14 +233,33 @@ fn a_prompt_whose_outcome_is_unknown_is_sent_again_as_the_same_message() {
     let sent = engine.sent_ids();
     assert_eq!((sent.len(), &sent[0]), (3, &sent[2]), "the engine admits it once");
 
-    // What the user chooses is another message all the same.
-    let refused = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
-    let last = key(3, Some("ses_3"));
-    send(&mut sessions, &last, "one", &refused, &ids);
-    choose(&mut sessions, &last, PermissionTier::ReadOnly);
-    assert_eq!(send(&mut sessions, &last, "one", &refused, &ids).as_deref(), Some(READONLY_AGENT));
-    assert_ne!(refused.sent_ids()[0], refused.sent_ids()[1]);
-    assert!(sessions.snapshot().admitted.contains_key(&session("ses_3")), "the second one was admitted");
+    // U-39 (design 4.12): changing only the permission tier after a timeout keeps the same message id
+    // and computes the execution agent name anew from the tier of now.
+    for (index, (from, to, expected_agent)) in [
+        (PermissionTier::Auto, PermissionTier::Ask, Some(ASK_AGENT)),
+        (PermissionTier::Auto, PermissionTier::ReadOnly, Some(READONLY_AGENT)),
+        (PermissionTier::FullUnsandboxed, PermissionTier::Auto, Some("build")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+        let chat_id = format!("ses_tier_retry_{index}");
+        let last = key(3 + index as u64, Some(&chat_id));
+        choose(&mut sessions, &last, from);
+        send(&mut sessions, &last, "甲", &refused, &ids);
+        choose(&mut sessions, &last, to);
+        assert_eq!(send(&mut sessions, &last, "甲", &refused, &ids).as_deref(), expected_agent, "{from:?} -> {to:?}");
+        let sent = refused.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{from:?} -> {to:?}");
+        assert_eq!(sent[0].message_id, sent[1].message_id, "{from:?} -> {to:?}");
+        assert_eq!(sent[1].tier, Some(to), "{from:?} -> {to:?}");
+        assert_eq!(
+            sessions.snapshot().admitted.get(&session(&chat_id)),
+            Some(&vec![sent[0].message_id.clone()]),
+            "{from:?} -> {to:?}"
+        );
+    }
 }
 
 #[test]

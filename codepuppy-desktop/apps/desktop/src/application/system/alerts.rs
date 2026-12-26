@@ -91,16 +91,19 @@ impl HostCore {
         if notices.is_none() && sounds.is_none() {
             return false;
         }
-        let is_seen = self.is_seen(&notice.target);
+        let is_seen = match kind {
+            AlertKind::Permissions => ApprovalRequestId::new(&notice.id)
+                .ok()
+                .map_or_else(|| self.is_seen(&notice.target), |request| self.is_approval_seen(&request)),
+            _ => self.is_seen(&notice.target),
+        };
         let settings = self.settings.store();
         let tell = move || -> Settle<SystemScope> {
             settings.reload().ok();
             let snapshot = settings.shared_snapshot();
             let ui = snapshot.ui.as_ref().map(|ui| &ui.value);
-            let sound = ui
-                .map(|ui| &ui.sounds)
-                .filter(|cfg| kind.sound_enabled(cfg))
-                .map(|cfg| kind.sound(cfg).to_owned());
+            let sound =
+                ui.map(|ui| &ui.sounds).filter(|cfg| kind.sound_enabled(cfg)).map(|cfg| kind.sound(cfg).to_owned());
             let is_wanted = ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !is_seen;
             let is_shown = is_always_shown || is_wanted;
             notice.sound = sound.is_some() && sounds.is_none();
@@ -116,6 +119,19 @@ impl HostCore {
             Box::new(|_, _, _| None)
         };
         self.submit(Job::on(LaneName::Host, tell)).is_ok()
+    }
+
+    /// Whether a focused window currently shows (or queues right behind its open card) the approval request `request`
+    /// via [`crate::application::approvals::ApprovalsView::shown_in`].
+    fn is_approval_seen(&self, request: &ApprovalRequestId) -> bool {
+        let chats = self.conversation.snapshot();
+        let approvals = self.approvals.view();
+        self.windows.values().any(|state| {
+            state.parts.system().is_in_front
+                && approvals
+                    .shown_in(chats, state)
+                    .is_some_and(|shown| &shown.request == request || approvals.is_visible_in(chats, state, request))
+        })
     }
 
     /// Whether the user looks at a window that has what `target` is about. Of what no window had any window may.

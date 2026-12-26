@@ -181,8 +181,65 @@ pub struct Composition {
     /// How every store of this data root restricts and syncs its files; the extensions ledger
     /// opens with it when a host is built.
     hardening: Hardening,
-    /// Seals package credentials in the extensions ledger; defaults to unavailable until wired.
+    /// Seals package credentials in the extensions ledger.
     package_sealer: Sealer,
+}
+
+/// A data root whose account credential sealer is wired and which requires an explicit package
+/// credential sealer via [`Self::with_package_sealer`] before becoming a [`Composition`].
+#[derive(Debug)]
+pub struct SealedAccountComposition {
+    layout: ResolvedDataLayout,
+    settings: SettingsFileStore,
+    engine_storage: EngineStoragePaths,
+    engine_config: EngineConfigFiles,
+    credentials: CredentialFileStore,
+    app_state: AppStateFileStore,
+    capability_config: CapabilityConfigFileStore,
+    perception: PerceptionFiles,
+    engine_inputs: EngineInputFiles,
+    memory: MemoryFileStore,
+    wiper: DataRootWiper,
+    runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    custom_providers: CustomProvidersFileStore,
+    policy: PolicyJsonStores,
+    projects: ProjectsFileStore,
+    automations: AutomationsFileStore,
+    cloud_state: CloudStateFileStore,
+    unsent_texts: UnsentTextsFileStore,
+    unsaved_files: UnsavedFilesStore,
+    approval_journal: ApprovalDecisionJournalStore,
+    hardening: Hardening,
+}
+
+impl SealedAccountComposition {
+    /// Hands `sealer` into the extensions ledger for package credentials, completing the composition.
+    pub fn with_package_sealer(self, sealer: Arc<dyn CredentialSealer>) -> Composition {
+        Composition {
+            layout: self.layout,
+            settings: self.settings,
+            engine_storage: self.engine_storage,
+            engine_config: self.engine_config,
+            credentials: self.credentials,
+            app_state: self.app_state,
+            capability_config: self.capability_config,
+            perception: self.perception,
+            engine_inputs: self.engine_inputs,
+            memory: self.memory,
+            wiper: self.wiper,
+            runtime_snapshot: self.runtime_snapshot,
+            custom_providers: self.custom_providers,
+            policy: self.policy,
+            projects: self.projects,
+            automations: self.automations,
+            cloud_state: self.cloud_state,
+            unsent_texts: self.unsent_texts,
+            unsaved_files: self.unsaved_files,
+            approval_journal: self.approval_journal,
+            hardening: self.hardening,
+            package_sealer: Sealer(sealer),
+        }
+    }
 }
 
 /// The write hardening a composition keeps for the stores it opens later.
@@ -208,15 +265,17 @@ impl std::fmt::Debug for Sealer {
 /// Composes the adapters of `layout`. Pure construction: nothing is read or written. This build
 /// has no operating-system key store, so a sign-in is kept in memory only for the run.
 pub fn compose(layout: &DataRootLayout, engine_roots: &EngineStorageRoots) -> Result<Composition, CompositionError> {
-    compose_with_sealer(layout, engine_roots, Arc::new(UnavailableSealer))
+    let unavailable: Arc<dyn CredentialSealer> = Arc::new(UnavailableSealer);
+    Ok(compose_with_sealer(layout, engine_roots, Arc::clone(&unavailable))?.with_package_sealer(unavailable))
 }
 
-/// [`compose`] with the key store that seals login credentials.
+/// [`compose`] with the key store that seals login credentials; callers must finish wiring by
+/// passing an explicit package credential sealer via [`SealedAccountComposition::with_package_sealer`].
 pub fn compose_with_sealer(
     layout: &DataRootLayout,
     engine_roots: &EngineStorageRoots,
     sealer: Arc<dyn CredentialSealer>,
-) -> Result<Composition, CompositionError> {
+) -> Result<SealedAccountComposition, CompositionError> {
     let resolved = resolve_data_layout(layout)?;
     let hardening = Arc::new(PlatformWriteHardening);
     let settings = SettingsFileStore::new(&resolved, hardening.clone());
@@ -238,7 +297,7 @@ pub fn compose_with_sealer(
     let unsent_texts = UnsentTextsFileStore::new(&resolved, hardening.clone());
     let unsaved_files = UnsavedFilesStore::new(&resolved, hardening.clone());
     let approval_journal = ApprovalDecisionJournalStore::new(&resolved, hardening.clone());
-    Ok(Composition {
+    Ok(SealedAccountComposition {
         layout: resolved,
         settings,
         engine_storage,
@@ -260,12 +319,11 @@ pub fn compose_with_sealer(
         unsaved_files,
         approval_journal,
         hardening: Hardening(hardening),
-        package_sealer: Sealer(Arc::new(UnavailableSealer)),
     })
 }
 
 impl Composition {
-    /// Hands `sealer` into the extensions ledger for package credentials.
+    /// Replaces the sealer wired into the extensions ledger for package credentials.
     pub fn with_package_sealer(mut self, sealer: Arc<dyn CredentialSealer>) -> Self {
         self.package_sealer = Sealer(sealer);
         self

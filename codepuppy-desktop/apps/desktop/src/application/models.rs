@@ -2214,9 +2214,11 @@ mod tests {
 
     /// A host whose engine starts on demand, over what `root` holds.
     fn start(root: &Root, engine: &Arc<Engine>, account: AccountFacts, start: StartOrder) -> DesktopHost {
-        let sealed = Arc::new(Reversible);
+        let sealed: Arc<dyn codepuppy_storage::CredentialSealer> = Arc::new(Reversible);
         let composition =
-            compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealed).unwrap();
+            compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealed.clone())
+                .unwrap()
+                .with_package_sealer(sealed);
         composition.desktop_host(config(root, account, CatalogFacts::default()), environment(root, engine, start))
     }
 

@@ -1239,7 +1239,8 @@ mod on_a_managed_engine {
             }
         }
 
-        let bench = Bench::new("w2-fence");
+        let (bench, outside) = (Bench::new("w2-fence"), Outside::new(CountingEngine::managed()));
+        let _host = bench.host(&outside);
         let program = bench.app.join("connector.mjs");
         fs::write(&program, CONNECTOR).unwrap();
         let start = |generation| {

@@ -483,6 +483,18 @@ impl DirectoryApprovalPorts for LookedAt<'_> {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         self.project.persist_folder_rules(scope, rules)
     }
+
+    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
+        self.project.folder_rules_are_persisted(scope, rules)
+    }
+
+    fn rollback_folder_rules(
+        &self,
+        scope: &ApprovalScope,
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.project.rollback_folder_rules(scope, rules)
+    }
 }
 
 /// Where a card that waits for the user stands.

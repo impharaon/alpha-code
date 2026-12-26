@@ -175,6 +175,21 @@ pub trait DirectoryApprovalPorts: Send + Sync {
         rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>>;
 
+    /// Reads back whether `rules` for `scope` actually landed on disk after an ambiguous write.
+    fn folder_rules_are_persisted(&self, _scope: &ApprovalScope, _rules: &[CapabilityRule]) -> Option<bool> {
+        None
+    }
+
+    /// Takes back `rules` for `scope` that may have landed on disk during an earlier unconfirmed write
+    /// before settling a subsequent rejection.
+    fn rollback_folder_rules(
+        &self,
+        _scope: &ApprovalScope,
+        _rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        Ok(())
+    }
+
     /// [`Self::grant_fence_directories`] for one directory.
     fn grant_fence_directory(
         &self,
@@ -639,7 +654,21 @@ impl PermissionsService {
             if is_persistent(decision.scope) {
                 let saved_at = SavedAt::from_utc(clock.now_utc());
                 let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
-                if directory.persist_folder_rules(decision.scope, &rules).is_err() {
+                let saved = match directory.persist_folder_rules(decision.scope, &rules) {
+                    Ok(()) => Ok(()),
+                    Err(MutationFailure::Ambiguous { .. })
+                        if directory.folder_rules_are_persisted(decision.scope, &rules) == Some(true) =>
+                    {
+                        Ok(())
+                    }
+                    Err(failure) => Err(failure),
+                };
+                if let Err(failure) = saved {
+                    if matches!(failure, MutationFailure::Ambiguous { .. }) {
+                        self.snapshot
+                            .unsettled_folder_rules
+                            .insert(decision.request.clone(), (decision.scope.clone(), rules));
+                    }
                     // Close the opened folder in the live fence before clearing the decision record so the
                     // answer that counts and the fence that stands remain the same.
                     match directory.revoke_fence_directories(&directories, decision.fence) {
@@ -653,6 +682,7 @@ impl PermissionsService {
                     }
                     return Err(DomainError::SaveFailed);
                 }
+                self.snapshot.unsettled_folder_rules.remove(decision.request);
             }
             self.snapshot.open_unsettled_fences.remove(decision.request);
         }
@@ -686,6 +716,10 @@ impl PermissionsService {
                     return Err(DomainError::FenceGrantUnconfirmed);
                 }
             }
+        }
+        if let Some((scope, rules)) = self.snapshot.unsettled_folder_rules.get(request).cloned() {
+            directory.rollback_folder_rules(&scope, &rules).map_err(|_| DomainError::SaveFailed)?;
+            self.snapshot.unsettled_folder_rules.remove(request);
         }
         self.reject(request, fence, ports)
     }

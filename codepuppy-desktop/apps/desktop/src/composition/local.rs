@@ -409,6 +409,22 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
             partition_of(scope, self.account.as_ref()).ok_or(MutationFailure::definite(StorageFailure::Other))?;
         self.stores.save_rules(std::slice::from_ref(&partition), rules)
     }
+
+    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
+        let partition = partition_of(scope, self.account.as_ref())?;
+        self.stores.has_rules_in(std::slice::from_ref(&partition), rules)
+    }
+
+    fn rollback_folder_rules(
+        &self,
+        scope: &ApprovalScope,
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let Some(partition) = partition_of(scope, self.account.as_ref()) else {
+            return Ok(());
+        };
+        self.stores.rollback_rules_in(std::slice::from_ref(&partition), rules)
+    }
 }
 
 /// How long a running engine may take to say what it made of a new fence. It starts what works on files
@@ -482,6 +498,20 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }
         self.local.stores.save_rules(&partitions, rules)
+    }
+
+    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
+        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
+        self.local.stores.has_rules_in(&partitions, rules)
+    }
+
+    fn rollback_folder_rules(
+        &self,
+        scope: &ApprovalScope,
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
+        self.local.stores.rollback_rules_in(&partitions, rules)
     }
 }
 

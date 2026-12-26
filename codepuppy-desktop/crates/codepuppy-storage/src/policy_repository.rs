@@ -11,7 +11,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_permissions::rules::{
-    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, SHELL_ACTION,
+    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, PolicySelector, SHELL_ACTION,
 };
 
 use crate::domain_stores::{PolicyDocument, PolicyJsonStores};
@@ -37,7 +37,51 @@ impl PolicyJsonStores {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut document = self.rules().map_err(MutationFailure::definite)?;
         document.save(partitions, rules).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        self.commit_rules(&document)
+        match self.commit_rules(&document) {
+            Ok(()) => Ok(()),
+            Err(failure @ MutationFailure::Ambiguous { .. }) => match self.rules() {
+                Ok(kept) if kept == document => Ok(()),
+                _ => Err(failure),
+            },
+            Err(definite) => Err(definite),
+        }
+    }
+
+    /// Reads back whether every capability grant in `rules` is currently stored across all `partitions`.
+    /// Returns `None` when the rules document cannot be read.
+    pub fn has_rules_in(&self, partitions: &[PolicyPartition], rules: &[CapabilityRule]) -> Option<bool> {
+        if partitions.is_empty() {
+            return Some(true);
+        }
+        let document = self.rules().ok()?;
+        let present = rules.iter().all(|rule| match &rule.selector {
+            PolicySelector::Capability(grant) => partitions.iter().all(|partition| {
+                document
+                    .grants_for(partition)
+                    .iter()
+                    .any(|kept| (&kept.action, &kept.resource) == (&grant.action, &grant.resource))
+            }),
+            _ => false,
+        });
+        Some(present)
+    }
+
+    /// Takes back every capability grant in `rules` across `partitions` (and their shared project aliases)
+    /// when rolling back an earlier unconfirmed write before rejecting.
+    pub fn rollback_rules_in(
+        &self,
+        partitions: &[PolicyPartition],
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        if partitions.is_empty() {
+            return Ok(());
+        }
+        for rule in rules {
+            if let PolicySelector::Capability(grant) = &rule.selector {
+                self.take_back_rule(partitions, &grant.action, &grant.resource)?;
+            }
+        }
+        Ok(())
     }
 
     /// Takes the rule that allows `action` for `resource` back in every one of `partitions`, under every name
@@ -199,6 +243,10 @@ mod tests {
         let unsure = PolicyJsonStores::new(&layout, Arc::new(Failing { writes: true }));
         let left = unsure.take_back_rule(&own, "shell", "ls").unwrap();
         assert_eq!((left, names.iter().flatten().any(is_kept)), (CapabilityRulesDocument::default(), false));
+
+        // Saving under the same ambiguous directory-sync failure reads back from disk (`there = saved`).
+        unsure.save_rules(&names[0], &[rule("pwd")]).unwrap();
+        assert_eq!(policy.rules().unwrap().grants_in(&own).len(), 1);
     }
 
     #[test]

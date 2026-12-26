@@ -70,6 +70,12 @@ pub struct Snapshot {
     /// Directories that may still be open in the live fence after a failed persistent save or
     /// unconfirmed fence revision whose rollback has not yet been confirmed.
     pub open_unsettled_fences: BTreeMap<ApprovalRequestId, Vec<codepuppy_contracts::entities::CanonicalDirectory>>,
+    /// Generic persistent policies whose save ended `Ambiguous` without read-back confirmation; a
+    /// subsequent rejection rolls them back on disk before replying.
+    pub unsettled_policies: BTreeMap<ApprovalRequestId, ApprovalScope>,
+    /// Directory-write rules whose save ended `Ambiguous` without read-back confirmation; a
+    /// subsequent rejection rolls them back on disk before replying.
+    pub unsettled_folder_rules: BTreeMap<ApprovalRequestId, (ApprovalScope, Vec<crate::rules::CapabilityRule>)>,
 }
 
 /// What an asked request lets the engine do once approved.
@@ -197,6 +203,20 @@ pub trait Ports: Send + Sync {
         request: &ApprovalRequestId,
         state: &DecisionState,
     ) -> Result<(), MutationFailure<StorageFailure>>;
+    /// Reads back whether the policy for `(scope, fingerprint)` actually landed on disk after an
+    /// ambiguous write (`Some(true)` = on disk, `Some(false)` = absent, `None` = unconfirmed).
+    fn policy_is_persisted(&self, _scope: &ApprovalScope, _fingerprint: &PermissionFingerprint) -> Option<bool> {
+        None
+    }
+    /// Takes back a policy that may have landed on disk during an earlier unconfirmed write before
+    /// settling a subsequent rejection.
+    fn rollback_persisted_policy(
+        &self,
+        _scope: &ApprovalScope,
+        _fingerprint: &PermissionFingerprint,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        Ok(())
+    }
 }
 
 /// Scopes that outlive the engine process and therefore go to the policy document first.
@@ -269,6 +289,8 @@ impl PermissionsService {
                 self.snapshot.pending.remove(&request);
                 self.snapshot.directory_writes.remove(&request);
                 self.snapshot.open_unsettled_fences.remove(&request);
+                self.snapshot.unsettled_policies.remove(&request);
+                self.snapshot.unsettled_folder_rules.remove(&request);
                 Ok(None)
             }
             Command::FenceAdvanced(fence) => {
@@ -278,6 +300,8 @@ impl PermissionsService {
                     self.snapshot.pending.clear();
                     self.snapshot.directory_writes.clear();
                     self.snapshot.open_unsettled_fences.clear();
+                    self.snapshot.unsettled_policies.clear();
+                    self.snapshot.unsettled_folder_rules.clear();
                     let awaiting = std::mem::take(&mut self.snapshot.awaiting).into_keys();
                     let rejections = std::mem::take(&mut self.snapshot.awaiting_rejections).into_keys();
                     for request in awaiting.chain(rejections) {
@@ -386,6 +410,8 @@ impl PermissionsService {
         self.snapshot.pending.remove(request);
         self.snapshot.directory_writes.remove(request);
         self.snapshot.open_unsettled_fences.remove(request);
+        self.snapshot.unsettled_policies.remove(request);
+        self.snapshot.unsettled_folder_rules.remove(request);
         self.snapshot.receipts.push(receipt.clone());
         // The reply is confirmed. If this record fails, the durable state stays at "awaiting" and
         // a restart settles it by replaying this same decision.
@@ -416,10 +442,23 @@ impl PermissionsService {
             Admission::Settled(receipt) => Ok(receipt),
             Admission::Reconciling(candidate) => self.reply_and_settle(request, candidate, true, ports, clock),
             Admission::Fresh(candidate) => {
-                if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {
-                    // Whether the failure is definite or ambiguous, the engine is not released: a
-                    // retry re-persists the same policy before the single reply.
-                    return Err(DomainError::SaveFailed);
+                if is_persistent(scope) {
+                    match ports.persist_policy(scope, fingerprint) {
+                        Ok(()) => {
+                            self.snapshot.unsettled_policies.remove(request);
+                        }
+                        Err(MutationFailure::Ambiguous { .. })
+                            if ports.policy_is_persisted(scope, fingerprint) == Some(true) =>
+                        {
+                            self.snapshot.unsettled_policies.remove(request);
+                        }
+                        Err(failure) => {
+                            if matches!(failure, MutationFailure::Ambiguous { .. }) {
+                                self.snapshot.unsettled_policies.insert(request.clone(), scope.clone());
+                            }
+                            return Err(DomainError::SaveFailed);
+                        }
+                    }
                 }
                 self.reply_and_settle(request, candidate, false, ports, clock)
             }
@@ -448,6 +487,12 @@ impl PermissionsService {
                 None => return Err(DomainError::UnknownRequest),
             },
         };
+        if !replaying
+            && let Some(scope) = self.snapshot.unsettled_policies.get(request).cloned()
+        {
+            ports.rollback_persisted_policy(&scope, &candidate.fingerprint).map_err(|_| DomainError::SaveFailed)?;
+            self.snapshot.unsettled_policies.remove(request);
+        }
         // Write-ahead: the rejection is durable before the reply can reach the engine.
         if !replaying
             && ports
@@ -472,6 +517,8 @@ impl PermissionsService {
         self.snapshot.pending.remove(request);
         self.snapshot.directory_writes.remove(request);
         self.snapshot.open_unsettled_fences.remove(request);
+        self.snapshot.unsettled_policies.remove(request);
+        self.snapshot.unsettled_folder_rules.remove(request);
         ports.record_decision_state(request, &DecisionState::Cleared).ok();
         Ok(())
     }

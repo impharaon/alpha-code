@@ -18,6 +18,7 @@ pub(crate) enum Fault {
     None,
     PersistDefinite,
     PersistAmbiguous,
+    PersistAmbiguousOnDisk,
     ReplyAmbiguous,
     RejectAmbiguous,
     RejectDefinite,
@@ -54,12 +55,25 @@ impl Ports for Recorder {
         self.calls.lock().unwrap().push(format!("persist:{scope:?}"));
         match *self.fault.lock().unwrap() {
             Fault::PersistDefinite => Err(MutationFailure::definite(StorageFailure::StorageFull)),
-            Fault::PersistAmbiguous => Err(MutationFailure::Ambiguous {
+            Fault::PersistAmbiguous | Fault::PersistAmbiguousOnDisk => Err(MutationFailure::Ambiguous {
                 correlation_id: String::from("policy"),
                 cause: AmbiguousCause::DurabilityUnconfirmed,
             }),
             _ => Ok(()),
         }
+    }
+
+    fn policy_is_persisted(&self, _scope: &ApprovalScope, _fingerprint: &PermissionFingerprint) -> Option<bool> {
+        (*self.fault.lock().unwrap() == Fault::PersistAmbiguousOnDisk).then_some(true)
+    }
+
+    fn rollback_persisted_policy(
+        &self,
+        scope: &ApprovalScope,
+        _fingerprint: &PermissionFingerprint,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.calls.lock().unwrap().push(format!("rollback:{scope:?}"));
+        Ok(())
     }
 
     fn reply_once(&self, request: &ApprovalRequestId, _fence: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
@@ -233,6 +247,29 @@ fn a_failed_save_never_releases_the_engine_and_a_retry_saves_again_first() {
             [format!("persist:{:?}", project()), format!("persist:{:?}", project()), String::from("once:per_1")]
         );
     }
+
+    // Observation 2: if read-back confirms the ambiguous save landed on disk (`there = saved`), settle;
+    // if read-back could not confirm and the user subsequently rejects, roll back the policy before rejecting.
+    let (on_disk, clock_a) = (Recorder::with(Fault::PersistAmbiguousOnDisk), clock());
+    let mut service_a = shown(&on_disk, &clock_a);
+    let receipt = decide(&mut service_a, &on_disk, &clock_a, project(), "dec_ambig_ok").unwrap().unwrap();
+    assert_eq!(receipt.scope, project());
+
+    let (unconfirmed, clock_b) = (Recorder::with(Fault::PersistAmbiguous), clock());
+    let mut service_b = shown(&unconfirmed, &clock_b);
+    assert_eq!(decide(&mut service_b, &unconfirmed, &clock_b, project(), "dec_ambig_no"), Err(DomainError::SaveFailed));
+    unconfirmed.heal();
+    service_b.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &unconfirmed, &clock_b).unwrap();
+    assert_eq!(
+        unconfirmed.calls(),
+        [
+            format!("persist:{:?}", project()),
+            format!("rollback:{:?}", project()),
+            String::from("rejecting:per_1"),
+            String::from("reject:per_1"),
+            String::from("cleared:per_1"),
+        ]
+    );
 }
 
 #[test]

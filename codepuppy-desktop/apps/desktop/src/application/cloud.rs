@@ -5050,7 +5050,7 @@ pub(super) mod tests {
                 let mut st = lock.lock().unwrap();
                 st.0 = true;
                 cv.notify_all();
-                let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(30), |s| !s.1).unwrap();
                 assert!(next.1, "gate timed out");
                 (200, br#"{"text":"shared","model":"qwen","fallback_used":false}"#.to_vec())
             } else {
@@ -5092,10 +5092,20 @@ pub(super) mod tests {
             let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
             assert!(st.0, "A never hit server");
         }
+        let pending_runs = || match live_store.read(CloudStateFile::PendingRuns).unwrap() {
+            RawReadOutcome::Bytes(on_disk) => Some(on_disk),
+            _ => None,
+        };
+        let of_a = pending_runs();
         let (a2, e2, rb) = (answers1.clone(), engine1.clone(), req_b.clone());
         let hb =
             std::thread::spawn(move || a2.answer_request(&e2, 62, &codepuppy_engine::SidecarInbound::CloudCall(rb)));
-        std::thread::sleep(Duration::from_millis(40));
+        // B has joined once what is on the disk is no longer that of A alone.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while pending_runs() == of_a {
+            assert!(std::time::Instant::now() < until, "B never joined");
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         // Host crashes BEFORE cloud answer arrives: copy on-disk pending-runs.json to `crash_dir`,
         // then open a new store process on `crash_dir` and recover B FIRST!

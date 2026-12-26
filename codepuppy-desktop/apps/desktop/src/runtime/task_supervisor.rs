@@ -557,8 +557,12 @@ mod tests {
         waker.wakes(move || wake.send(()).unwrap());
         for result in [2, 3] {
             lane.submit((), move || result).unwrap();
-            woken.recv_timeout(Duration::from_secs(20)).unwrap();
-            assert_eq!(lane.drain(), [completed((), result)]);
+            // The wake of an earlier one may come late, and finds nothing: its own comes when it can be taken.
+            let taken = std::iter::repeat_with(|| {
+                woken.recv_timeout(Duration::from_secs(20)).unwrap();
+                lane.drain()
+            });
+            assert_eq!(taken.take(2).find(|taken| !taken.is_empty()), Some(vec![completed((), result)]));
         }
     }
 

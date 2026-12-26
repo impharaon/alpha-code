@@ -527,12 +527,16 @@ mod conversation {
         let video = file(&folder, "会议 1.mp4", &bytes);
         rt.drop_files(vec![video], None);
         rt.frame(0.0);
-        host.flush_background();
-        rt.frame(0.0);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while chip(&host, window).is_none() && std::time::Instant::now() < until {
+            host.flush_background();
+            rt.frame(0.0);
+        }
         let reading = Some(Message::ConversationAttachmentLoading.key());
         assert_eq!(chip(&host, window), Some((String::from("会议 1.mp4"), reading)));
-        assert_eq!(host.pending_background_jobs(), 1);
-        assert!(controls.sent().is_empty(), "the digest is not known yet");
+        // The worker may be quicker than the window: then the digest is known and the transcript was asked for.
+        let is_read_beside_it = host.pending_background_jobs() > 0 || !controls.sent().is_empty();
+        assert!(is_read_beside_it, "nobody reads the file");
 
         host.flush_background();
         let key = PrefetchKey { workspace, digest: Sha256Digest::hash_bytes(&bytes) };

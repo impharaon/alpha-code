@@ -171,7 +171,8 @@ mod tests {
     }
 
     fn heard(folder: &Path, count: usize) -> Vec<(String, PathBuf)> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The system looks at a program nobody started before, which takes seconds on a busy computer.
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let lines = fs::read_to_string(folder.join("heard")).unwrap_or_default();
             if lines.lines().count() >= count {

@@ -277,13 +277,23 @@ fn a_start_without_a_window_leaves_such_chats_to_the_user() {
     assert!(root.opens().is_err());
 }
 
-/// What the window says of a start that failed is in the log as well: the user can hand that on.
+/// What the window says of a start that failed is in the log as well (with filesystem paths redacted per RT-15):
+/// the user sees the full failure on the recovery window and can hand the scrubbed log on without leaking paths.
 #[test]
 fn a_start_that_fails_is_written_down() {
     let (root, _) = Root::new("", false);
-    let Err(window) = root.opens_in(Some(root.0.join("a/../b"))) else { panic!("it opened in no folder") };
-    let Trouble::NotOpened(reason) = window.trouble() else { panic!("{:?}", window.trouble()) };
-    assert!(root.log().contains(&format!("the application did not open: {reason}")), "{}", root.log());
+    let bad = root.0.join("a/../b");
+    let Err(window) = root.opens_in(Some(bad.clone())) else { panic!("it opened in no folder") };
+    let Trouble::NotOpened(reason) = window.trouble().clone() else { panic!("{:?}", window.trouble()) };
+    let shown = Shown::new(*window, Opened::default());
+    assert!(shown.shows(Message::RecoveryFailedTitle) && shown.shows(Message::RecoveryFailedDetail));
+    let drawn = shown.rt.elements().into_iter().find(|element| element.key.as_deref() == Some(REASON_KEY));
+    assert_eq!(drawn.and_then(|element| element.text), Some(reason.clone()));
+    let scrubbed = codepuppy_platform::redaction::SharedText::default().scrub(&reason);
+    assert_eq!(scrubbed, "the --workspace directory is not a canonical absolute directory: [REDACTED]");
+    let log = root.log();
+    assert!(log.contains(&format!("the application did not open: {scrubbed}")), "{log}");
+    assert!(!log.contains(bad.to_string_lossy().as_ref()), "{log}");
 }
 
 /// Everything fits the smallest window, in both looks.

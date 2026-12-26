@@ -160,9 +160,7 @@ impl Ports for Arc<FakeStore> {
             CredentialRecord::Auth { epoch, table, .. } => {
                 (Some(epoch), table.refresh_token().map(|token| token.expose_secret().clone()))
             }
-            CredentialRecord::Pkce(_) | CredentialRecord::ByokKeys(_) | CredentialRecord::EnvAllowlist(_) => {
-                (None, None)
-            }
+            CredentialRecord::Pkce(_) | CredentialRecord::ByokKeys(_) => (None, None),
         };
         let outcome = self.outcome();
         if outcome.is_ok() {

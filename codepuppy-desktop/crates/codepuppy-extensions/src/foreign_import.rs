@@ -8,6 +8,7 @@
 //!   (`ForeignImportSession`, `ForeignBatchRunner`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{InstallScope, PackageId};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
@@ -18,8 +19,9 @@ use crate::conversion::ConvertedPlugin;
 use crate::conversion::local::package_name;
 use crate::definition::is_builtin_command;
 use crate::foreign::{
-    EntryOutcome, ExistingEntry, ExistingMatch, ExtractedSecret, ForeignEntry, ForeignIdentity, ForeignKind,
-    ForeignScope, ForeignTool, NameConflict, ScanReport, SourceToolFilter,
+    EntryOutcome, ExistingEntry, ExistingMatch, ExtractedSecret, FileContent, ForeignEntry, ForeignIdentity,
+    ForeignKind, ForeignScope, ForeignTool, NameConflict, PlaceId, PlaceLayout, PlaceRoot, ScanInput, ScanReport,
+    SourceFile, SourceToolFilter, codex_referenced_agent_files, places, scan,
 };
 use crate::key::PackageKey;
 use crate::secrets::{MAX_SECRET_BYTES, PackageSecretView, SecretState};
@@ -248,11 +250,7 @@ pub fn apply_install_name(plugin: &ConvertedPlugin, install_name: &str) -> Conve
     apply_install_plan(plugin, install_name, None)
 }
 
-fn apply_install_plan(
-    plugin: &ConvertedPlugin,
-    install_name: &str,
-    resolved_agent: Option<&str>,
-) -> ConvertedPlugin {
+fn apply_install_plan(plugin: &ConvertedPlugin, install_name: &str, resolved_agent: Option<&str>) -> ConvertedPlugin {
     let pkg_name = package_name(install_name);
     let current_source = plugin.definition["entries"][0]["sourceName"].as_str();
     let current_pkg = plugin.definition["name"].as_str();
@@ -364,7 +362,7 @@ pub struct CommittedForeignPackage<'a> {
     pub components: &'a [(LedgerEntryKind, String)],
     pub declared_need_ids: &'a [&'a str],
     /// Stored secret references currently committed in `package_secrets`.
-    pub stored_secret_refs: &'a BTreeMap<String, String>,
+    pub committed_need_refs: &'a BTreeMap<String, String>,
     pub held_credentials: PackageSecretView<'a>,
     pub stored_fingerprint_hex: Option<&'a str>,
     pub stored_tool_filter_json: Option<&'a str>,
@@ -408,15 +406,11 @@ fn committed_fingerprint(package: &CommittedForeignPackage<'_>) -> Option<Sha256
         return None;
     }
     if package.declared_need_ids.is_empty() {
-        return Some(content_fingerprint_of_with_filter(
-            package.manifest_digest,
-            &[],
-            package.stored_tool_filter_json,
-        ));
+        return Some(content_fingerprint_of_with_filter(package.manifest_digest, &[], package.stored_tool_filter_json));
     }
     // Every declared secret must still have a live reference in `package_secrets`; clearing
     // credentials removes references while leaving options untouched, so never mask that with fallback.
-    if !package.declared_need_ids.iter().all(|need_id| package.stored_secret_refs.contains_key(*need_id)) {
+    if !package.declared_need_ids.iter().all(|need_id| package.committed_need_refs.contains_key(*need_id)) {
         return None;
     }
     let mut digests = Vec::with_capacity(package.declared_need_ids.len());
@@ -713,7 +707,8 @@ impl ForeignImportSession {
                 continue;
             }
             let EntryOutcome::Importable(item) = &entry.outcome else { continue };
-            let install_name = self.install_names.get(&entry.identity).cloned().unwrap_or_else(|| entry.install_name.clone());
+            let install_name =
+                self.install_names.get(&entry.identity).cloned().unwrap_or_else(|| entry.install_name.clone());
             let plugin = plugin_for_install(entry, &install_name).ok_or(ForeignFailure::InvalidDefinition);
             remaining.push_back(ForeignBatchItem {
                 identity: entry.identity.clone(),
@@ -764,6 +759,146 @@ impl ForeignImportSession {
             self.phase = ForeignImportPhase::Ready;
         }
     }
+}
+
+/// Read-only filesystem and environment queries supplied by the host for [`scan_places`].
+pub trait ForeignScanSource {
+    /// Reads one file up to `max_bytes`, returning `(canonical_path, content)`.
+    fn read_file(&self, path: &Path, max_bytes: usize) -> Option<(PathBuf, FileContent)>;
+    /// Lists every file under `dir` up to `max_depth` levels matching `extension`, returning
+    /// `(canonical_path, relative_path, content)`.
+    fn read_dir(
+        &self,
+        dir: &Path,
+        extension: &str,
+        max_depth: usize,
+        max_bytes: usize,
+    ) -> Vec<(PathBuf, String, FileContent)>;
+    /// Whether environment variable `name` is currently set to a non-empty value.
+    fn has_var(&self, name: &str) -> bool;
+}
+
+/// Complete domain scan result: settled [`ScanReport`] plus unset `${NAME}` variables per entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedPlaces {
+    pub report: ScanReport,
+    pub missing_env: BTreeMap<ForeignIdentity, Vec<String>>,
+}
+
+/// Walks every place named by [`crate::foreign::places`], resolves any Codex `config_file` agent
+/// references, calls [`crate::foreign::scan`], and computes unset `${NAME}` warnings per entry.
+pub fn scan_places(
+    source: &dyn ForeignScanSource,
+    home: Option<&Path>,
+    project_dir: Option<&Path>,
+    open_project: Option<String>,
+    existing: Vec<ExistingEntry>,
+) -> ScannedPlaces {
+    let mut files = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut codex_refs: Vec<(PlaceId, PathBuf, PathBuf, usize, String)> = Vec::new();
+
+    for spec in places(project_dir.is_some()) {
+        let Some(root) = (match spec.root {
+            PlaceRoot::Home => home,
+            PlaceRoot::Project => project_dir,
+        }) else {
+            continue;
+        };
+        let target = root.join(spec.relative_path);
+        match spec.layout {
+            PlaceLayout::SingleFile => {
+                let Some((real, content)) = source.read_file(&target, spec.max_bytes) else { continue };
+                seen_paths.insert(real);
+                if matches!(spec.id, PlaceId::CodexUserConfig | PlaceId::CodexProjectConfig)
+                    && let FileContent::Bytes(bytes) = &content
+                {
+                    let agent_place = if spec.id == PlaceId::CodexUserConfig {
+                        PlaceId::CodexUserAgents
+                    } else {
+                        PlaceId::CodexProjectAgents
+                    };
+                    let config_dir = target.parent().unwrap_or(root).to_path_buf();
+                    let agent_limit = agent_place.spec().max_bytes;
+                    for referenced in codex_referenced_agent_files(bytes) {
+                        codex_refs.push((agent_place, config_dir.clone(), root.to_path_buf(), agent_limit, referenced));
+                    }
+                }
+                files.push(SourceFile {
+                    place: spec.id,
+                    relative_path: String::new(),
+                    path: target.to_string_lossy().into_owned(),
+                    content,
+                });
+            }
+            PlaceLayout::Directory { extension, max_depth } => {
+                for (real, relative_path, content) in source.read_dir(&target, extension, max_depth, spec.max_bytes) {
+                    let path = real.to_string_lossy().into_owned();
+                    seen_paths.insert(real);
+                    files.push(SourceFile { place: spec.id, relative_path, path, content });
+                }
+            }
+        }
+    }
+
+    for (agent_place, config_dir, base_root, limit, raw_ref) in codex_refs {
+        let Some((resolved, real, content)) = resolve_codex_ref(source, &raw_ref, &config_dir, &base_root, home, limit)
+        else {
+            continue;
+        };
+        if !seen_paths.insert(real) {
+            continue;
+        }
+        files.push(SourceFile {
+            place: agent_place,
+            relative_path: raw_ref,
+            path: resolved.to_string_lossy().into_owned(),
+            content,
+        });
+    }
+
+    let report = scan(&ScanInput { open_project, files, existing });
+    let mut missing_env = BTreeMap::new();
+    for entry in &report.entries {
+        if let EntryOutcome::Importable(item) = &entry.outcome {
+            let unset = item.missing_env_vars(|name| source.has_var(name));
+            if !unset.is_empty() {
+                missing_env.insert(entry.identity.clone(), unset);
+            }
+        }
+    }
+    ScannedPlaces { report, missing_env }
+}
+
+fn resolve_codex_ref(
+    source: &dyn ForeignScanSource,
+    raw: &str,
+    config_dir: &Path,
+    base_root: &Path,
+    home: Option<&Path>,
+    limit: usize,
+) -> Option<(PathBuf, PathBuf, FileContent)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let path = home?.join(rest);
+        let (real, content) = source.read_file(&path, limit)?;
+        return Some((path, real, content));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        let (real, content) = source.read_file(path, limit)?;
+        return Some((path.to_path_buf(), real, content));
+    }
+    let in_codex = config_dir.join(path);
+    if let Some((real, content)) = source.read_file(&in_codex, limit) {
+        return Some((in_codex, real, content));
+    }
+    let in_root = base_root.join(path);
+    let (real, content) = source.read_file(&in_root, limit)?;
+    Some((in_root, real, content))
 }
 
 #[cfg(test)]
@@ -868,7 +1003,7 @@ mod tests {
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
-            stored_secret_refs: &refs,
+            committed_need_refs: &refs,
             held_credentials: secrets.of(&key),
             stored_fingerprint_hex: None,
             stored_tool_filter_json: None,
@@ -901,7 +1036,7 @@ mod tests {
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
-            stored_secret_refs: &refs,
+            committed_need_refs: &refs,
             held_credentials: empty.of(&key),
             stored_fingerprint_hex: Some(&fallback_hex),
             stored_tool_filter_json: None,
@@ -909,14 +1044,14 @@ mod tests {
         }]);
         assert_eq!(projected_off[0].fingerprint, Some(expected_fp));
 
-        // When credentials were cleared (`stored_secret_refs` is empty), fallback is NOT used so re-import is allowed.
+        // When credentials were cleared (`committed_need_refs` is empty), fallback is NOT used so re-import is allowed.
         let cleared_refs = BTreeMap::new();
         let projected_cleared = project_existing_entries(&[CommittedForeignPackage {
             key: &key,
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
-            stored_secret_refs: &cleared_refs,
+            committed_need_refs: &cleared_refs,
             held_credentials: empty.of(&key),
             stored_fingerprint_hex: Some(&fallback_hex),
             stored_tool_filter_json: None,
@@ -1003,7 +1138,7 @@ mod tests {
             manifest_digest: second_accepted.definition.digest,
             components: &[(LedgerEntryKind::Mcp, second.install_name.clone())],
             declared_need_ids: &[],
-            stored_secret_refs: &empty_refs,
+            committed_need_refs: &empty_refs,
             held_credentials: empty_secrets.of(&second_key),
             stored_fingerprint_hex: None,
             stored_tool_filter_json: None,
@@ -1038,14 +1173,15 @@ mod tests {
             reference: String::from("{file:/store/p/tx1/token}"),
         };
         secrets.settle(SecretOutcome::Completed { opened: Vec::new(), unreadable: vec![need] });
-        let stored_fp = content_fingerprint_of(manifest_digest, &[("token", Sha256Digest::hash_bytes(b"old"))]).to_hex();
+        let stored_fp =
+            content_fingerprint_of(manifest_digest, &[("token", Sha256Digest::hash_bytes(b"old"))]).to_hex();
         let components = [(LedgerEntryKind::Mcp, String::from("notes"))];
         let projected = project_existing_entries(&[CommittedForeignPackage {
             key: &key,
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
-            stored_secret_refs: &refs,
+            committed_need_refs: &refs,
             held_credentials: secrets.of(&key),
             stored_fingerprint_hex: Some(&stored_fp),
             stored_tool_filter_json: None,
@@ -1061,11 +1197,8 @@ mod tests {
             "/proj/.mcp.json",
             r#"{"mcpServers":{"alpha":{"command":"npx","args":["-y","@a/alpha"]},"beta":{"command":"npx","args":["-y","@a/beta"]}}}"#,
         );
-        let report = scan(&ScanInput {
-            open_project: Some(String::from("/proj")),
-            files: vec![file],
-            existing: Vec::new(),
-        });
+        let report =
+            scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing: Vec::new() });
         let mut session = ForeignImportSession::default();
         assert!(session.begin_scan());
         session.apply_scan(report, &[], false);
@@ -1094,11 +1227,8 @@ mod tests {
             "/proj/.mcp.json",
             r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","@a/docs"]}}}"#,
         );
-        let report = scan(&ScanInput {
-            open_project: Some(String::from("/proj")),
-            files: vec![file],
-            existing: Vec::new(),
-        });
+        let report =
+            scan(&ScanInput { open_project: Some(String::from("/proj")), files: vec![file], existing: Vec::new() });
         let existing = vec![ExistingEntry {
             kind: ForeignKind::McpServer,
             name: String::from("docs"),
@@ -1122,14 +1252,19 @@ mod tests {
             manifest_digest: accepted.definition.digest,
             components: &[(LedgerEntryKind::Mcp, item.install_name.clone())],
             declared_need_ids: &[],
-            stored_secret_refs: &empty_refs,
+            committed_need_refs: &empty_refs,
             held_credentials: PackageSecrets::default().of(&key),
             stored_fingerprint_hex: None,
             stored_tool_filter_json: None,
             is_published: true,
         }]);
         assert_eq!(
-            decide_foreign_install(&projected, ForeignScope::Project, &accepted.definition.id, item.content_fingerprint),
+            decide_foreign_install(
+                &projected,
+                ForeignScope::Project,
+                &accepted.definition.id,
+                item.content_fingerprint
+            ),
             ForeignInstallDecision::AlreadyCommitted
         );
     }

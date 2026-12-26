@@ -57,6 +57,30 @@ pub struct McpToolRule {
     pub allow: bool,
 }
 
+impl McpToolRule {
+    /// Canonical tool identity (`mcp:<escaped-server>:<escaped-tool>`) when this rule targets a single tool.
+    pub fn canonical_tool_id(&self) -> Option<String> {
+        let tool = self.tool.as_deref()?;
+        Some(format!("mcp:{}:{}", escape_canonical_segment(&self.server), escape_canonical_segment(tool)))
+    }
+}
+
+fn escape_canonical_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '*' => out.push_str("%2A"),
+            '?' => out.push_str("%3F"),
+            '\\' => out.push_str("%5C"),
+            '/' => out.push_str("%2F"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 impl SourceToolFilter {
     pub fn is_empty(&self) -> bool {
         self.enabled_tools.is_none() && self.disabled_tools.is_empty()
@@ -81,9 +105,9 @@ impl SourceToolFilter {
     pub fn from_json_str(raw: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(raw).ok()?;
         let obj = value.as_object()?;
-        let enabled_tools = obj.get("enabled_tools").and_then(|v| {
-            v.as_array().map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
-        });
+        let enabled_tools = obj
+            .get("enabled_tools")
+            .and_then(|v| v.as_array().map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()));
         let disabled_tools = obj
             .get("disabled_tools")
             .and_then(Value::as_array)
@@ -114,6 +138,22 @@ impl SourceToolFilter {
             }
         }
         rules
+    }
+
+    /// Returns `(rules_to_set, obsolete_rules_to_remove)` when transitioning from `previous` to `self`.
+    pub fn diff_mcp_tool_rules(
+        &self,
+        server_name: &str,
+        previous: Option<&Self>,
+    ) -> (Vec<McpToolRule>, Vec<McpToolRule>) {
+        let current = self.mcp_tool_rules(server_name);
+        let kept: BTreeSet<Option<&str>> = current.iter().map(|r| r.tool.as_deref()).collect();
+        let obsolete = previous
+            .into_iter()
+            .flat_map(|prev| prev.mcp_tool_rules(server_name))
+            .filter(|old| !kept.contains(&old.tool.as_deref()))
+            .collect();
+        (current, obsolete)
     }
 }
 
@@ -566,8 +606,7 @@ fn role_locator(path: &str, role: Option<&str>) -> String {
 impl Collector {
     fn add_with_locator(
         &mut self,
-        f: &SourceFile,
-        locator: &str,
+        (f, locator): (&SourceFile, &str),
         scope: ForeignScope,
         project: Option<&str>,
         kind: ForeignKind,
@@ -599,7 +638,7 @@ impl Collector {
         name: &str,
         outcome: EntryOutcome,
     ) {
-        self.add_with_locator(f, &f.path, scope, project, kind, name, outcome);
+        self.add_with_locator((f, &f.path), scope, project, kind, name, outcome);
     }
 
     fn fail(&mut self, f: &SourceFile, scope: ForeignScope, kind: ForeignKind, name: &str, r: UnimportableReason) {
@@ -745,7 +784,14 @@ impl Collector {
             Ok(tbl) => self.codex_agent_table(f, scope, role_override, fallback_name, fallback_desc, &tbl),
             Err(r) => {
                 let locator = role_locator(&f.path, role_override);
-                self.add_with_locator(f, &locator, scope, None, ForeignKind::Agent, fallback_name, EntryOutcome::Unimportable(r));
+                self.add_with_locator(
+                    (f, &locator),
+                    scope,
+                    None,
+                    ForeignKind::Agent,
+                    fallback_name,
+                    EntryOutcome::Unimportable(r),
+                );
             }
         }
     }
@@ -782,7 +828,7 @@ impl Collector {
                 finalize_entry(converted, &id, &name, &key, false, SourceToolFilter::default(), unmapped)
             })
             .map_or_else(EntryOutcome::Unimportable, |item| EntryOutcome::Importable(Box::new(item)));
-        self.add_with_locator(f, &locator, scope, None, ForeignKind::Agent, declared, outcome);
+        self.add_with_locator((f, &locator), scope, None, ForeignKind::Agent, declared, outcome);
     }
 
     fn markdown(&mut self, f: &SourceFile, kind: ForeignKind) {
@@ -1059,7 +1105,11 @@ fn has_word(list: &str, key: &str) -> bool {
 fn classify_mcp_field(tool: ForeignTool, is_stdio: bool, has_headers: bool, key: &str) -> Option<UnmappedFieldKind> {
     let codex = tool == ForeignTool::Codex;
     let common = has_word("type timeout title description note enabled", key)
-        || (codex && has_word("transport startup_timeout_sec startup_timeout_ms tool_timeout_sec enabled_tools disabled_tools", key));
+        || (codex
+            && has_word(
+                "transport startup_timeout_sec startup_timeout_ms tool_timeout_sec enabled_tools disabled_tools",
+                key,
+            ));
     if common {
         return None;
     }

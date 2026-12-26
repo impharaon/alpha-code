@@ -96,6 +96,7 @@ impl Effect {
     fn controlled(self) -> Result<(), ControlFailure> {
         match self {
             Self::Done(_) => Ok(()),
+            Self::Refused { status: 409, tag: Some(tag) } if tag == "SessionBusyError" => Err(ControlFailure::Busy),
             Self::Refused { .. } | Self::NotSent(NotSentReason::Unencodable) => Err(ControlFailure::Refused),
             Self::NotSent(_) => Err(ControlFailure::EngineOffline),
             Self::Unconfirmed(_) => Err(ControlFailure::Unconfirmed),
@@ -689,26 +690,20 @@ impl EngineConnectionHandle {
         gone_is_done(self.stop_work(session))
     }
 
-    /// Takes the session back to before `message`. One that works is stopped for it and asked again until its
-    /// turn is over: the engine's answer to a stop is that it heard of it. Its subagents are stopped before, or
-    /// they would go on with what was taken back.
+    /// Takes the session back to before `message`, sending the write ONCE. When the engine refuses with
+    /// `SessionBusyError`, interrupts the running turn once and returns `ControlFailure::Busy` so
+    /// `codepuppy-session` waits for the engine's turn-ended event instead of polling on a timer (I-46, T15).
+    /// Its subagents are stopped before, or they would go on with what was taken back.
     fn revert(&self, session: &SessionId, message: &MessageId) -> Effect {
         if let Err(failure) = self.stop_helpers(session) {
             return failure;
         }
         let route = ["api", "session", session.as_str(), "revert", "stage"];
         let stage = EngineRequest::post(&route, &json!({ "messageID": message.as_str() }));
-        let is_busy =
-            |effect: &Effect| matches!(effect, Effect::Refused { tag: Some(tag), .. } if tag == "SessionBusyError");
-        let mut effect = self.effect(&stage);
-        if is_busy(&effect) {
-            // Whether it was heard shows in what the session does.
+        let effect = self.effect(&stage);
+        if matches!(&effect, Effect::Refused { tag: Some(tag), .. } if tag == "SessionBusyError") {
+            // Stop the turn once so the engine reports when it ends; never repeat the write here.
             self.interrupt(session);
-            let until = Instant::now() + ENDS_WITHIN;
-            while is_busy(&effect) && Instant::now() < until {
-                thread::sleep(ENDS_POLL);
-                effect = self.effect(&stage);
-            }
         }
         effect
     }

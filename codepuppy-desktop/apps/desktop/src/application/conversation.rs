@@ -14,8 +14,8 @@ use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
-    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, MAX_ATTACHMENT_BYTES, RefusedFile,
-    SendNow, StartedChat, SubmissionRecord, UnsentTexts, classify_attachment,
+    CheckpointDropReason, Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal,
+    MAX_ATTACHMENT_BYTES, RefusedFile, SendNow, StartedChat, SubmissionRecord, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
 use feature_account::AccountRead;
@@ -360,12 +360,12 @@ impl ConversationScope {
                 effects.raise(EngineEffect::ReadAgain(session.clone()));
             }
         }
+        let is_revert = matches!(&control, EngineControl::Revert { .. });
         let told = match (&control, result) {
             // The attachment itself says that it has no transcript; it can be sent all the same.
             (EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. }, _) => None,
-            (EngineControl::Revert { .. }, Err(ControlFailure::Refused | ControlFailure::Unconfirmed)) => {
-                Some(HostError::OperationRefused(Message::ConversationEditFailed))
-            }
+            // Revert failures and waiting drops are reported from `take_checkpoint_notices` below.
+            (EngineControl::Revert { .. }, _) => None,
             (EngineControl::Compact { .. }, Err(_)) => Some(HostError::OperationRefused(Message::ContextCompactFailed)),
             _ => result.err().map(HostError::from),
         };
@@ -373,6 +373,15 @@ impl ConversationScope {
             effects.raise(ConversationEffect::AttachedAgain(session.clone()));
         }
         self.keep_control(control, result);
+        let notices = self.session.take_checkpoint_notices();
+        if is_revert {
+            for notice in notices {
+                effects.raise(HostEffect::Tell {
+                    window: notice.key.window,
+                    error: checkpoint_notice_error(notice.reason),
+                });
+            }
+        }
         told
     }
 
@@ -600,6 +609,7 @@ impl HostCore {
     pub(super) fn stream_moved(&mut self, change: codepuppy_session::Command) -> Vec<SessionId> {
         // Neither change can fail.
         self.conversation.session.apply(change).ok();
+        self.drain_checkpoint_notices();
         self.kernel.redraw();
         let timelines = &self.conversation.snapshot().timelines;
         let waiting = timelines.iter().filter(|(_, timeline)| timeline.awaiting_snapshot());
@@ -644,6 +654,7 @@ impl HostCore {
     pub(super) fn unlist_chat(&mut self, session: SessionId, is_deleted: bool) {
         self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::ChatGone { session, is_deleted }).ok();
+        self.drain_checkpoint_notices();
     }
 
     /// Ends what a message of the chat `window` shows calls, if one is on its way.
@@ -774,9 +785,17 @@ impl HostCore {
     pub(super) fn drain_session_effects(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         self.follow_started_chats();
         self.look_for_lost();
+        self.drain_checkpoint_notices();
         let effects = self.conversation.session.take_effects();
         let sent = approval_desk::controls_of(effects).into_iter().map(|control| self.send_control(window, control));
         sent.fold(Ok(()), Result::and)
+    }
+
+    /// Tells the asking window whenever a waiting go-back wish failed or was dropped.
+    pub(super) fn drain_checkpoint_notices(&mut self) {
+        for notice in self.conversation.session.take_checkpoint_notices() {
+            self.windows.tell(notice.key.window, checkpoint_notice_error(notice.reason));
+        }
     }
 
     /// Hands `control` to the engine and keeps its outcome. An engine that starts on demand is asked
@@ -802,6 +821,7 @@ impl HostCore {
             // Nothing reached the engine.
             return self.submit(control_job(engine, window, control.clone())).map_err(|busy| {
                 self.conversation.keep_control(control, Err(ControlFailure::EngineOffline));
+                self.drain_checkpoint_notices();
                 self.kernel.redraw();
                 busy.into()
             });
@@ -810,8 +830,18 @@ impl HostCore {
             Some(engine) => engine.control(&control),
             None => Err(ControlFailure::EngineOffline),
         };
+        let revert_session = match &control {
+            EngineControl::Revert { session, .. } => Some(session.clone()),
+            _ => None,
+        };
         self.conversation.keep_control(control, result);
+        self.drain_checkpoint_notices();
         self.kernel.redraw();
+        if matches!(result, Err(ControlFailure::Busy | ControlFailure::Unconfirmed))
+            && revert_session.as_ref().is_some_and(|session| self.conversation.snapshot().moving.contains_key(session))
+        {
+            return Ok(());
+        }
         Ok(result?)
     }
 
@@ -999,6 +1029,7 @@ impl HostCore {
     pub(super) fn read_for_the_next_account(&mut self) {
         // Forgetting cannot fail.
         self.conversation.session.apply(codepuppy_session::Command::AccountChanged).ok();
+        self.drain_checkpoint_notices();
         self.nothing_is_awaited();
         self.trails_begin_here();
         for window in self.windows.ids() {
@@ -1286,6 +1317,18 @@ impl HostCore {
     }
 }
 
+/// Plain user-facing error for a go-back wish that failed or was dropped while waiting.
+const fn checkpoint_notice_error(reason: CheckpointDropReason) -> HostError {
+    match reason {
+        CheckpointDropReason::Busy => HostError::Control(ControlFailure::Busy),
+        CheckpointDropReason::EngineOffline => HostError::Control(ControlFailure::EngineOffline),
+        CheckpointDropReason::Refused
+        | CheckpointDropReason::EngineChanged
+        | CheckpointDropReason::AccountChanged
+        | CheckpointDropReason::ChatChanged => HostError::OperationRefused(Message::ConversationEditFailed),
+    }
+}
+
 /// `control` for the engine. What a transcript needs may start the engine first, as a prompt may, and is
 /// withdrawn after it. A stop gets through while the lane is full of other requests, and there is one of it
 /// for each turn that runs.
@@ -1524,6 +1567,7 @@ impl DesktopHost {
         let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
         let address = |path: &str| conversation_binding::address_in(&folder, path);
         let Some(control) = core.conversation.session.edit_message(&key, message, address) else { return Ok(()) };
+        core.drain_checkpoint_notices();
         // What a command would still say has no place after a message that is taken back. Where it cannot be stopped
         // the edit is refused for the same reason.
         core.stop_call(window).ok();
@@ -1539,6 +1583,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
         let Some(control) = core.conversation.session.undo_edit(&key) else { return Ok(()) };
+        core.drain_checkpoint_notices();
         core.kernel.redraw();
         core.send_control(Some(window), control)
     }
@@ -1612,6 +1657,7 @@ impl DesktopHost {
         core.kernel.redraw();
         // Marking the stream down cannot fail.
         core.conversation.session.apply(codepuppy_session::Command::StreamDisconnected).ok();
+        core.drain_checkpoint_notices();
     }
 
     /// The event stream is back under `generation`.
@@ -1623,6 +1669,7 @@ impl DesktopHost {
         core.advance_engine_generation(generation);
         core.kernel.redraw();
         core.conversation.session.apply(codepuppy_session::Command::StreamReconnected { generation }).ok();
+        core.drain_checkpoint_notices();
     }
 
     /// The tool bindings the host verified; only these keep a first-party authority (#587).

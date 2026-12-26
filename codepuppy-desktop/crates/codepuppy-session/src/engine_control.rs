@@ -52,6 +52,8 @@ impl EngineControl {
 pub enum ControlFailure {
     #[error("the engine refused the request")]
     Refused,
+    #[error("the chat is still finishing a turn")]
+    Busy,
     #[error("the request was sent but its effect is not confirmed")]
     Unconfirmed,
     #[error("no engine is connected")]
@@ -83,6 +85,7 @@ pub fn controls_of(effects: Vec<SessionEffect>) -> Vec<EngineControl> {
             SessionEffect::Prefetch(PrefetchEffect::Cancel { key, job_id }) => {
                 EngineControl::CancelTranscript { key, job: job_id }
             }
+            SessionEffect::Control(control) => control,
         })
         .collect()
 }

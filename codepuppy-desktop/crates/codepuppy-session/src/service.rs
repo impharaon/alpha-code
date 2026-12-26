@@ -45,9 +45,9 @@ use crate::timeline::{
 use crate::tool_display::TrustedBindingSet;
 use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
-    AttachmentRef, CallsUnread, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports,
-    PromptReconcilePort, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
-    tier_of_submission, wider_tier,
+    AttachmentRef, CallsUnread, CheckpointDropReason, CheckpointNotice, Command, DomainError, Draft, DraftKey,
+    LastAgent, LastModel, MovingChat, MovingPhase, Ports, PromptReconcilePort, ReconcileOutcome, SessionEffect,
+    Snapshot, StartedChat, SubmissionRecord, SubmissionState, tier_of_submission, wider_tier,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -303,6 +303,8 @@ pub struct SessionService {
     /// How many comments were written on lines.
     pub(crate) comments_written: u64,
     pub(crate) open_claims: OpenClaims,
+    /// Plain notices for waiting go-back wishes that failed or were dropped.
+    checkpoint_notices: Vec<CheckpointNotice>,
 }
 
 impl SessionService {
@@ -393,7 +395,13 @@ impl SessionService {
                 self.snapshot.media.progress(&prefetch, state);
             }
             Command::SetTrustedToolBindings { bindings } => self.trusted = bindings,
-            Command::StreamDisconnected => self.snapshot.timelines.values_mut().for_each(SessionTimeline::disconnect),
+            Command::StreamDisconnected => {
+                self.snapshot.timelines.values_mut().for_each(SessionTimeline::disconnect);
+                self.drop_waiting_reverts(
+                    |moving| moving.phase == MovingPhase::WaitingForTurnEnd,
+                    CheckpointDropReason::EngineChanged,
+                );
+            }
             Command::EndUnanswered { session, calls } => {
                 if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
                     timeline.end_unanswered(&calls);
@@ -402,6 +410,12 @@ impl SessionService {
             Command::StreamReconnected { generation } => {
                 self.snapshot.timelines.values_mut().for_each(|timeline| timeline.reconnect(generation));
                 self.snapshot.elicitations_of(generation);
+                self.drop_waiting_reverts(
+                    |moving| {
+                        moving.phase != MovingPhase::InFlight && moving.generation.is_some_and(|had| had != generation)
+                    },
+                    CheckpointDropReason::EngineChanged,
+                );
             }
             Command::LiveEvent { session, event } => {
                 self.apply_live_event(session, event);
@@ -454,12 +468,16 @@ impl SessionService {
             }
             Command::HelperFound(helper) => self.snapshot.helper_found(helper),
             Command::ChatGone { session, is_deleted } => {
+                self.drop_moving_revert(&session, CheckpointDropReason::ChatChanged);
+                self.snapshot.moving.remove(&session);
                 self.snapshot.chat_gone(&session);
                 if is_deleted {
                     self.snapshot.unsent.forget(session);
                 }
             }
             Command::AccountChanged => {
+                self.drop_waiting_reverts(|_| true, CheckpointDropReason::AccountChanged);
+                self.snapshot.moving.clear();
                 self.snapshot.timelines.clear();
                 self.snapshot.pending_send_now_seq.clear();
                 self.snapshot.pending_compact_tier.clear();
@@ -505,16 +523,33 @@ impl SessionService {
             TimelineEvent::MessageStarted { message_id, role: MessageRole::User, .. } => Some(message_id.clone()),
             _ => None,
         };
+        let is_turn_ended = matches!(
+            event.event,
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted | TimelineEvent::ExecutionCutOff
+        );
+        let checkpoint_moved = match &event.event {
+            TimelineEvent::CheckpointMoved { message_id } => Some(message_id.clone()),
+            _ => None,
+        };
         let held = || SessionTimeline::new(session.clone());
         let timeline = self.snapshot.timelines.entry(session.clone()).or_insert_with(held);
         let is_known = user_message.as_ref().is_some_and(|message_id| timeline.message(message_id).is_some());
         let outcome = timeline.apply_live(event, &self.trusted);
-        if outcome == LiveOutcome::Applied
-            && let Some(message_id) = user_message
-        {
-            self.settle_seen(&message_id);
-            if !is_known && !self.snapshot.is_admitted(&message_id) {
-                self.look_for_commands(&session);
+        if outcome == LiveOutcome::Applied {
+            if let Some(message_id) = user_message {
+                self.settle_seen(&message_id);
+                if !is_known {
+                    self.drop_waiting_revert_on(&session, CheckpointDropReason::ChatChanged);
+                    if !self.snapshot.is_admitted(&message_id) {
+                        self.look_for_commands(&session);
+                    }
+                }
+            }
+            if let Some(moved_to) = checkpoint_moved {
+                self.reconcile_moving_checkpoint(&session, moved_to.as_ref());
+            }
+            if is_turn_ended {
+                self.retry_waiting_revert(&session);
             }
         }
         self.settle_undone(&session);
@@ -545,6 +580,7 @@ impl SessionService {
         }
         self.look_for_commands(&session);
         self.settle_undone(&session);
+        self.reconcile_moving_from_history(&session);
         Ok(report)
     }
 
@@ -665,6 +701,7 @@ impl SessionService {
         self.supersede_latest(&key, &message_id);
         self.snapshot.forget_timed_out(&ElicitationOwner::Global);
         if let Some(session) = &submission.session_id {
+            self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
             self.snapshot.forget_timed_out(&ElicitationOwner::Session(session.clone()));
             let (directory, text) = (submission.directory.clone(), Some(submission.text.as_str()));
             self.snapshot.chat_used(session.clone(), directory, text);
@@ -987,15 +1024,23 @@ impl SessionService {
     /// The user edits the message `message` of the chat of `key` to send it again. The chat goes back to before
     /// it, which is the engine's to do; the composer gets its text then, which goes on mentioning the files it did, and
     /// the other files that went along. `address` is the address of a file by its path in the folder of the chat.
-    /// `None` when there is nothing to edit, or this chat already moves.
+    /// `None` when there is nothing to edit, or a request for this chat is currently in flight. A waiting wish for
+    /// another message is dropped and reported before starting this one.
     pub fn edit_message(
         &mut self,
         key: &DraftKey,
         message: &MessageId,
         address: impl Fn(&str) -> String,
     ) -> Option<EngineControl> {
-        let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
+        let session = key.session.as_ref()?;
+        if let Some(moving) = self.snapshot.moving.get(session) {
+            if moving.phase == MovingPhase::InFlight {
+                return None;
+            }
+            self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
+        }
         let chat = self.snapshot.timeline(session)?;
+        let generation = chat.generation();
         let (text, edited_comments) = chat.written_and_comments_in(message)?;
         let files = chat.sent_with(message);
         let named = files.iter().filter_map(|file| Some((file.url.as_str(), file.filename.as_deref()?)));
@@ -1008,48 +1053,110 @@ impl SessionService {
         let said = Draft { text, attachments, mentions, ..Draft::default() };
         let edited = Some((said, self.snapshot.drafts.get(key).cloned().unwrap_or_default()));
         let before_comments = self.snapshot.comments_of(key).to_vec();
-        self.snapshot
-            .moving
-            .insert(session.clone(), MovingChat { key: key.clone(), edited, edited_comments, before_comments });
+        self.snapshot.moving.insert(
+            session.clone(),
+            MovingChat {
+                key: key.clone(),
+                message: Some(message.clone()),
+                edited,
+                edited_comments,
+                before_comments,
+                phase: MovingPhase::InFlight,
+                generation,
+                busy_retries: 0,
+                unconfirmed_retries: 0,
+            },
+        );
         Some(EngineControl::Revert { session: session.clone(), message: message.clone() })
     }
 
-    /// The user leaves the chat of `key` as it was before it was taken back. `None` when it was not, or already
-    /// moves.
+    /// The user leaves the chat of `key` as it was before it was taken back. `None` when it was not, or a request
+    /// is currently in flight.
     pub fn undo_edit(&mut self, key: &DraftKey) -> Option<EngineControl> {
-        let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
-        self.snapshot.timeline(session)?.checkpoint()?;
+        let session = key.session.as_ref()?;
+        if let Some(moving) = self.snapshot.moving.get(session) {
+            if moving.phase == MovingPhase::InFlight {
+                return None;
+            }
+            self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
+        }
+        let timeline = self.snapshot.timeline(session)?;
+        timeline.checkpoint()?;
+        let generation = timeline.generation();
         self.snapshot.moving.insert(
             session.clone(),
-            MovingChat { key: key.clone(), edited: None, edited_comments: Vec::new(), before_comments: Vec::new() },
+            MovingChat {
+                key: key.clone(),
+                message: None,
+                edited: None,
+                edited_comments: Vec::new(),
+                before_comments: Vec::new(),
+                phase: MovingPhase::InFlight,
+                generation,
+                busy_retries: 0,
+                unconfirmed_retries: 0,
+            },
         );
         self.set_undone(session, true);
         Some(EngineControl::Unrevert { session: session.clone() })
     }
 
+    /// Drains plain notices for go-back wishes that failed or were dropped while waiting.
+    pub fn take_checkpoint_notices(&mut self) -> Vec<CheckpointNotice> {
+        std::mem::take(&mut self.checkpoint_notices)
+    }
+
     /// What the edited message said and took along takes the place of the draft, which is put aside for as long as it
-    /// is edited. A chat that was not taken back leaves both as they are, and so does one whose user typed or
-    /// attached something since: the message can be edited again.
+    /// is edited. `Busy` waits for the engine's turn-ended event (at most one retry, never on a timer); `Unconfirmed`
+    /// waits for a chat history read to check whether the revert took effect before deciding.
     fn checkpoint_answered(&mut self, session: &SessionId, result: Result<(), ControlFailure>) {
-        let Some(MovingChat { key, edited, edited_comments, before_comments }) = self.snapshot.moving.remove(session)
-        else {
+        let Some(mut moving) = self.snapshot.moving.remove(session) else {
             return;
         };
-        let Some((edited, before)) = edited else {
+        if moving.edited.is_none() {
             match result {
                 Ok(()) => self.edits_undone(session),
                 // Its chat says what became of it.
                 Err(ControlFailure::Unconfirmed) => {}
-                Err(ControlFailure::Refused | ControlFailure::EngineOffline) => self.set_undone(session, false),
+                Err(ControlFailure::Refused | ControlFailure::EngineOffline | ControlFailure::Busy) => {
+                    self.set_undone(session, false);
+                }
             }
             return;
-        };
+        }
+        match result {
+            Ok(()) => self.apply_revert_to_draft(moving),
+            Err(ControlFailure::Busy) => {
+                if moving.busy_retries == 0 {
+                    moving.phase = MovingPhase::WaitingForTurnEnd;
+                    self.snapshot.moving.insert(session.clone(), moving);
+                } else {
+                    self.checkpoint_notices
+                        .push(CheckpointNotice { key: moving.key, reason: CheckpointDropReason::Busy });
+                }
+            }
+            Err(ControlFailure::Unconfirmed) => {
+                moving.phase = MovingPhase::ReconcilingUnconfirmed;
+                self.snapshot.moving.insert(session.clone(), moving);
+            }
+            Err(ControlFailure::Refused) => {
+                self.checkpoint_notices
+                    .push(CheckpointNotice { key: moving.key, reason: CheckpointDropReason::Refused });
+            }
+            Err(ControlFailure::EngineOffline) => {
+                self.checkpoint_notices
+                    .push(CheckpointNotice { key: moving.key, reason: CheckpointDropReason::EngineOffline });
+            }
+        }
+    }
+
+    /// Swaps the reverted message's content into the composer if the user has not edited the composer since.
+    fn apply_revert_to_draft(&mut self, moving: MovingChat) {
+        let MovingChat { key, edited, edited_comments, before_comments, .. } = moving;
+        let Some((edited, before)) = edited else { return };
         let now = self.snapshot.drafts.get(&key).cloned().unwrap_or_default();
         let now_comments = self.snapshot.comments_of(&key).to_vec();
-        if result.is_err()
-            || (&now.text, &now.attachments) != (&before.text, &before.attachments)
-            || now_comments != before_comments
-        {
+        if (&now.text, &now.attachments) != (&before.text, &before.attachments) || now_comments != before_comments {
             return;
         }
         let (draft, comments) = match self.snapshot.aside.remove(&key) {
@@ -1081,6 +1188,110 @@ impl SessionService {
         });
         // Also when the message says what was there.
         self.snapshot.keep_unsent(&key, &mut self.typed);
+    }
+
+    /// Sends a waiting `Revert` wish once more after the engine reported the turn of `session` ended.
+    fn retry_waiting_revert(&mut self, session: &SessionId) {
+        let Some(moving) = self.snapshot.moving.get_mut(session) else { return };
+        if moving.phase != MovingPhase::WaitingForTurnEnd || moving.busy_retries > 0 {
+            return;
+        }
+        let Some(message) = moving.message.clone() else { return };
+        moving.busy_retries += 1;
+        moving.phase = MovingPhase::InFlight;
+        self.effects.push(SessionEffect::Control(EngineControl::Revert { session: session.clone(), message }));
+    }
+
+    /// Reconciles a live `CheckpointMoved` event against a waiting/unconfirmed `Revert` wish.
+    fn reconcile_moving_checkpoint(&mut self, session: &SessionId, moved_to: Option<&MessageId>) {
+        let Some(phase) = self.snapshot.moving.get(session).map(|m| m.phase) else { return };
+        if phase == MovingPhase::InFlight {
+            return;
+        }
+        let target = self.snapshot.moving.get(session).and_then(|m| m.message.clone());
+        if phase == MovingPhase::ReconcilingUnconfirmed && target.as_ref() == moved_to {
+            if let Some(moving) = self.snapshot.moving.remove(session) {
+                self.apply_revert_to_draft(moving);
+            }
+        } else if moved_to.is_some() {
+            self.drop_waiting_revert_on(session, CheckpointDropReason::ChatChanged);
+        }
+    }
+
+    /// Reconciles a waiting/unconfirmed `Revert` wish against a newly arrived history snapshot of `session`.
+    fn reconcile_moving_from_history(&mut self, session: &SessionId) {
+        let Some(phase) = self.snapshot.moving.get(session).map(|m| m.phase) else { return };
+        match phase {
+            MovingPhase::InFlight => {}
+            MovingPhase::WaitingForTurnEnd => {
+                if self.snapshot.timeline(session).is_some_and(|timeline| timeline.status().rests()) {
+                    self.retry_waiting_revert(session);
+                }
+            }
+            MovingPhase::ReconcilingUnconfirmed => {
+                let Some(timeline) = self.snapshot.timeline(session) else { return };
+                let Some(target) = self.snapshot.moving.get(session).and_then(|m| m.message.clone()) else { return };
+                let took_effect = timeline.checkpoint() == Some(&target) || timeline.message(&target).is_none();
+                let rests = timeline.status().rests();
+                if took_effect {
+                    if let Some(moving) = self.snapshot.moving.remove(session) {
+                        self.apply_revert_to_draft(moving);
+                    }
+                    return;
+                }
+                let Some(moving) = self.snapshot.moving.get_mut(session) else { return };
+                if moving.unconfirmed_retries == 0 {
+                    moving.unconfirmed_retries += 1;
+                    if rests {
+                        moving.phase = MovingPhase::InFlight;
+                        self.effects.push(SessionEffect::Control(EngineControl::Revert {
+                            session: session.clone(),
+                            message: target,
+                        }));
+                    } else {
+                        moving.phase = MovingPhase::WaitingForTurnEnd;
+                    }
+                } else if let Some(moving) = self.snapshot.moving.remove(session) {
+                    self.checkpoint_notices
+                        .push(CheckpointNotice { key: moving.key, reason: CheckpointDropReason::Refused });
+                }
+            }
+        }
+    }
+
+    /// Drops a waiting or reconciling `Revert` wish on `session` (leaving any in-flight request untouched) and
+    /// records a plain notice.
+    fn drop_waiting_revert_on(&mut self, session: &SessionId, reason: CheckpointDropReason) {
+        if self.snapshot.moving.get(session).is_some_and(|m| m.edited.is_some() && m.phase != MovingPhase::InFlight)
+            && let Some(moving) = self.snapshot.moving.remove(session)
+        {
+            self.checkpoint_notices.push(CheckpointNotice { key: moving.key, reason });
+        }
+    }
+
+    /// Drops any `Revert` wish on `session` (including in-flight when the chat disappears) and records a notice.
+    fn drop_moving_revert(&mut self, session: &SessionId, reason: CheckpointDropReason) {
+        if self.snapshot.moving.get(session).is_some_and(|m| m.edited.is_some())
+            && let Some(moving) = self.snapshot.moving.remove(session)
+        {
+            self.checkpoint_notices.push(CheckpointNotice { key: moving.key, reason });
+        }
+    }
+
+    /// Drops every `Revert` wish matching `predicate` across all chats and records a plain notice for each.
+    fn drop_waiting_reverts(&mut self, predicate: impl Fn(&MovingChat) -> bool, reason: CheckpointDropReason) {
+        let drop_ids: Vec<SessionId> = self
+            .snapshot
+            .moving
+            .iter()
+            .filter(|(_, moving)| moving.edited.is_some() && predicate(moving))
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in drop_ids {
+            if let Some(moving) = self.snapshot.moving.remove(&session) {
+                self.checkpoint_notices.push(CheckpointNotice { key: moving.key, reason });
+            }
+        }
     }
 
     /// The chat `session` is at its end again: every composer has what was there before an old message was edited in

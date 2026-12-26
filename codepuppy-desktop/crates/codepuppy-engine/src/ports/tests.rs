@@ -825,7 +825,8 @@ fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
     );
     assert_eq!(server.requests()[2].json(), json!({ "messageID": "msg_1" }));
 
-    // It works, and goes on for a while after it was told to stop.
+    // I-46 (T15): when a turn is still ending, revert sends POST /revert/stage ONCE, interrupts once,
+    // and reports ControlFailure::Busy instead of repeating the write on a timer inside the engine port.
     let busy = Mutex::new(3);
     let server = alone(move |request| {
         let mut busy = busy.lock().unwrap();
@@ -838,8 +839,12 @@ fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
             _ => staged(),
         }
     });
-    assert_eq!(external(&server).control(&revert), Ok(()));
-    assert_eq!(server.lines(), [HELPERS, ACTIVE, stage, interrupt, stage, stage, stage], "stopped once");
+    assert_eq!(external(&server).control(&revert), Err(ControlFailure::Busy));
+    assert_eq!(
+        server.lines(),
+        [HELPERS, ACTIVE, stage, interrupt],
+        "revert writes once, interrupts once, and answers Busy without looping on a timer"
+    );
 
     let outcome = |reply: fn() -> Reply| {
         let server = alone(move |_| reply());

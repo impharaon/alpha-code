@@ -264,11 +264,24 @@ pub struct StartedChat {
     pub session: SessionId,
 }
 
+/// Where a pending go-back (`Revert`) or undo (`Unrevert`) request stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovingPhase {
+    /// Request is currently in flight to the engine.
+    InFlight,
+    /// Engine answered `Busy`; waiting for the engine's turn-ended event (never on a timer).
+    WaitingForTurnEnd,
+    /// Answer was lost (`Unconfirmed`); waiting for a chat history read to see whether it took effect.
+    ReconcilingUnconfirmed,
+}
+
 /// A chat that goes back to one of its messages, or to its end again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MovingChat {
     /// The draft of the window that asked for it.
     pub key: DraftKey,
+    /// Target message id for a `Revert` wish (`None` for `Unrevert`).
+    pub(crate) message: Option<MessageId>,
     /// What takes the place of that draft once the engine did it, which is what the message said and took along, and
     /// the draft it is meant to take the place of. `None` leaves the draft.
     pub edited: Option<(Draft, Draft)>,
@@ -276,6 +289,14 @@ pub struct MovingChat {
     pub(crate) edited_comments: Vec<comments::RestoredComment>,
     /// Review comments that were over the composer when the edit was requested.
     pub(crate) before_comments: Vec<ReviewComment>,
+    /// Current phase of the go-back / undo wish.
+    pub(crate) phase: MovingPhase,
+    /// Engine generation of the timeline when the wish was created.
+    pub(crate) generation: Option<EngineGeneration>,
+    /// Number of retries already sent after `ControlFailure::Busy` (at most 1).
+    pub(crate) busy_retries: u8,
+    /// Number of retries already sent after `ControlFailure::Unconfirmed` when history showed no effect (at most 1).
+    pub(crate) unconfirmed_retries: u8,
 }
 
 /// Immutable view published to windows.
@@ -668,12 +689,37 @@ pub enum Command {
     },
 }
 
+/// Why a waiting go-back (`Revert`) wish could not complete and was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointDropReason {
+    /// The chat is still busy after waiting for the turn to end.
+    Busy,
+    /// The engine refused the go-back request.
+    Refused,
+    /// No engine was reachable.
+    EngineOffline,
+    /// The engine disconnected or changed generation while waiting.
+    EngineChanged,
+    /// The signed-in account changed while waiting.
+    AccountChanged,
+    /// The chat changed meanwhile (a new message or another go-back).
+    ChatChanged,
+}
+
+/// Plain notice emitted when a waiting go-back wish is dropped or fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointNotice {
+    pub key: DraftKey,
+    pub reason: CheckpointDropReason,
+}
+
 /// Work the host must do for the session domain, drained with
 /// [`SessionService::take_effects`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEffect {
     Prefetch(PrefetchEffect),
     Dock(DockEffect),
+    Control(EngineControl),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

@@ -1948,7 +1948,7 @@ impl LazyEngine {
         for _ in 0..TAKE_BACK_ATTEMPTS {
             match engine.control.settle_elicitation(&reply) {
                 // One that was refused would be again.
-                Ok(()) | Err(ControlFailure::Refused) => return,
+                Ok(()) | Err(ControlFailure::Refused | ControlFailure::Busy) => return,
                 Err(ControlFailure::EngineOffline) => break,
                 Err(ControlFailure::Unconfirmed) => {}
             }

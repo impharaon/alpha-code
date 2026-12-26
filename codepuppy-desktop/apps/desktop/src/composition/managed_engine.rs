@@ -2125,7 +2125,7 @@ impl EngineControlPort for WatchedPrompts {
             _ => return control(),
         };
         self.watch(session, tier.agent_name(), message.as_ref(), control, |sent| {
-            matches!(sent, Err(ControlFailure::Refused | ControlFailure::EngineOffline))
+            matches!(sent, Err(ControlFailure::Refused | ControlFailure::Busy | ControlFailure::EngineOffline))
         })
     }
 

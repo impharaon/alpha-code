@@ -540,6 +540,7 @@ impl HostCore {
         match queued {
             Ok(()) => {
                 self.conversation.session.begin_prompt_submission(prepared);
+                self.drain_checkpoint_notices();
                 // The engine may have it before the host looks again.
                 self.note_send(&message);
             }

@@ -190,7 +190,7 @@ pub enum ExecutionStatus {
 
 impl ExecutionStatus {
     /// Whether nothing runs, however the last turn ended.
-    const fn rests(&self) -> bool {
+    pub(crate) const fn rests(&self) -> bool {
         matches!(self, Self::Idle | Self::CutOff)
     }
 }

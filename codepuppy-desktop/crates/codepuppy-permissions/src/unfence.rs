@@ -126,15 +126,6 @@ impl EngineSessions {
         self.unattended = sessions.into_iter().collect();
     }
 
-    /// The tier the first session of `lineage` works in: that of the nearest chat the user sent a prompt to.
-    /// What runs unattended works without asking. `None` when this host sent none of them anything.
-    pub fn tier(&self, lineage: &[SessionId]) -> Option<PermissionTier> {
-        if lineage.iter().any(|session| self.unattended.contains(session)) {
-            return Some(PermissionTier::Auto);
-        }
-        self.chosen(lineage)?.last().copied()
-    }
-
     /// The tiers the user chose for the nearest chat of `lineage` they sent a prompt to.
     fn chosen(&self, lineage: &[SessionId]) -> Option<&Vec<PermissionTier>> {
         lineage.iter().find_map(|session| self.tiers.get(session))
@@ -293,9 +284,8 @@ mod tests {
     #[test]
     fn a_subagent_works_in_the_tier_of_its_chat() {
         let (chat, child) = (session("ses_chat"), session("ses_child"));
-        let lineage = [child.clone(), chat.clone()];
         let mut sessions = EngineSessions::default();
-        assert_eq!(sessions.tier(&lineage), None);
+        assert_eq!(sessions.tier_of(&from("build", &[&child, &chat])), None);
         for (agent, tier) in [
             (Some("codepuppy-ask"), PermissionTier::Ask),
             (Some("reviewer"), PermissionTier::Auto),
@@ -303,11 +293,12 @@ mod tests {
             (Some("codepuppy-readonly"), PermissionTier::ReadOnly),
         ] {
             sessions.prompted(&chat, agent, None);
-            assert_eq!(sessions.tier(&lineage), Some(tier));
+            let step = agent.unwrap_or("build");
+            assert_eq!(sessions.tier_of(&from(step, &[&child, &chat])), Some(tier));
         }
-        sessions.set_unattended([chat]);
-        assert_eq!(sessions.tier(&lineage), Some(PermissionTier::Auto));
-        assert_eq!(sessions.tier(&[]), None);
+        sessions.set_unattended([chat.clone()]);
+        assert_eq!(sessions.tier_of(&from(UNSANDBOXED_AGENT, &[&child, &chat])), Some(PermissionTier::Auto));
+        assert_eq!(sessions.tier_of(&from("build", &[])), None);
     }
 
     fn from(step: &str, lineage: &[&SessionId]) -> WorkOrigin {

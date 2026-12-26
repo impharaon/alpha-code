@@ -226,6 +226,7 @@ pub(super) struct Emptied {
 /// The data root as a clear empties it and reads it again, on any thread but the one that draws.
 pub(super) struct ClearedRoot {
     pub(super) wiper: DataRootWiper,
+    pub(super) app_state: AppStateFileStore,
     /// What engines keep there, once one ran.
     pub(super) engine_database: PathBuf,
     pub(super) settings: Arc<DesktopSettings>,
@@ -324,6 +325,7 @@ impl ClearedRoot {
             Ok(_) if wallets_gone => Ok(()),
             _ => Err(ClearAbortReason::WipeFailed),
         };
+        self.app_state.forget_pending();
         Emptied { removed, domains: self.read() }
     }
 

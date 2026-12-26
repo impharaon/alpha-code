@@ -104,14 +104,25 @@ impl WriteHardening for PlatformWriteHardening {
     }
 }
 
-/// The files and the git of this computer, for the folders that are open.
-pub(crate) fn system_disk() -> FolderDisk {
+/// The files and the git of this computer, for the folders that are open. Pending commit records
+/// live in `<data root>/state/file-commits.json` and both save and Git restore share one executor.
+pub(crate) fn system_disk(layout: &ResolvedDataLayout) -> FolderDisk {
     let keep_permissions = codepuppy_platform::pty::keep_permissions;
-    FolderDisk {
-        files: Arc::new(codepuppy_platform::PlatformWorkspaceFs),
-        store: Arc::new(WorkspaceFileStore::new(Arc::new(PlatformWriteHardening), keep_permissions)),
-        git: Arc::new(codepuppy_platform::PlatformFolderGit),
-    }
+    let files: Arc<dyn codepuppy_workspace::FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn codepuppy_workspace::FileReplacePort> =
+        Arc::new(WorkspaceFileStore::new(layout, Arc::new(PlatformWriteHardening), keep_permissions));
+    let git = Arc::new(codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files)));
+    FolderDisk { files, store, git }
+}
+
+#[cfg(test)]
+pub(crate) fn test_system_disk(record_file: PathBuf) -> FolderDisk {
+    let keep_permissions = codepuppy_platform::pty::keep_permissions;
+    let files: Arc<dyn codepuppy_workspace::FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn codepuppy_workspace::FileReplacePort> =
+        Arc::new(WorkspaceFileStore::in_record_file(record_file, Arc::new(PlatformWriteHardening), keep_permissions));
+    let git = Arc::new(codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files)));
+    FolderDisk { files, store, git }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -181,6 +192,65 @@ pub struct Composition {
     /// How every store of this data root restricts and syncs its files; the extensions ledger
     /// opens with it when a host is built.
     hardening: Hardening,
+    /// Seals package credentials in the extensions ledger.
+    package_sealer: Sealer,
+}
+
+/// A data root whose account credential sealer is wired and which requires an explicit package
+/// credential sealer via [`Self::with_package_sealer`] before becoming a [`Composition`].
+#[derive(Debug)]
+pub struct SealedAccountComposition {
+    layout: ResolvedDataLayout,
+    settings: SettingsFileStore,
+    engine_storage: EngineStoragePaths,
+    engine_config: EngineConfigFiles,
+    credentials: CredentialFileStore,
+    app_state: AppStateFileStore,
+    capability_config: CapabilityConfigFileStore,
+    perception: PerceptionFiles,
+    engine_inputs: EngineInputFiles,
+    memory: MemoryFileStore,
+    wiper: DataRootWiper,
+    runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    custom_providers: CustomProvidersFileStore,
+    policy: PolicyJsonStores,
+    projects: ProjectsFileStore,
+    automations: AutomationsFileStore,
+    cloud_state: CloudStateFileStore,
+    unsent_texts: UnsentTextsFileStore,
+    unsaved_files: UnsavedFilesStore,
+    approval_journal: ApprovalDecisionJournalStore,
+    hardening: Hardening,
+}
+
+impl SealedAccountComposition {
+    /// Hands `sealer` into the extensions ledger for package credentials, completing the composition.
+    pub fn with_package_sealer(self, sealer: Arc<dyn CredentialSealer>) -> Composition {
+        Composition {
+            layout: self.layout,
+            settings: self.settings,
+            engine_storage: self.engine_storage,
+            engine_config: self.engine_config,
+            credentials: self.credentials,
+            app_state: self.app_state,
+            capability_config: self.capability_config,
+            perception: self.perception,
+            engine_inputs: self.engine_inputs,
+            memory: self.memory,
+            wiper: self.wiper,
+            runtime_snapshot: self.runtime_snapshot,
+            custom_providers: self.custom_providers,
+            policy: self.policy,
+            projects: self.projects,
+            automations: self.automations,
+            cloud_state: self.cloud_state,
+            unsent_texts: self.unsent_texts,
+            unsaved_files: self.unsaved_files,
+            approval_journal: self.approval_journal,
+            hardening: self.hardening,
+            package_sealer: Sealer(sealer),
+        }
+    }
 }
 
 /// The write hardening a composition keeps for the stores it opens later.
@@ -193,18 +263,30 @@ impl std::fmt::Debug for Hardening {
     }
 }
 
+/// The sealer a composition keeps for the extensions ledger it opens later.
+#[derive(Clone)]
+struct Sealer(Arc<dyn CredentialSealer>);
+
+impl std::fmt::Debug for Sealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sealer")
+    }
+}
+
 /// Composes the adapters of `layout`. Pure construction: nothing is read or written. This build
 /// has no operating-system key store, so a sign-in is kept in memory only for the run.
 pub fn compose(layout: &DataRootLayout, engine_roots: &EngineStorageRoots) -> Result<Composition, CompositionError> {
-    compose_with_sealer(layout, engine_roots, Arc::new(UnavailableSealer))
+    let unavailable: Arc<dyn CredentialSealer> = Arc::new(UnavailableSealer);
+    Ok(compose_with_sealer(layout, engine_roots, Arc::clone(&unavailable))?.with_package_sealer(unavailable))
 }
 
-/// [`compose`] with the key store that seals login credentials.
+/// [`compose`] with the key store that seals login credentials; callers must finish wiring by
+/// passing an explicit package credential sealer via [`SealedAccountComposition::with_package_sealer`].
 pub fn compose_with_sealer(
     layout: &DataRootLayout,
     engine_roots: &EngineStorageRoots,
     sealer: Arc<dyn CredentialSealer>,
-) -> Result<Composition, CompositionError> {
+) -> Result<SealedAccountComposition, CompositionError> {
     let resolved = resolve_data_layout(layout)?;
     let hardening = Arc::new(PlatformWriteHardening);
     let settings = SettingsFileStore::new(&resolved, hardening.clone());
@@ -226,7 +308,7 @@ pub fn compose_with_sealer(
     let unsent_texts = UnsentTextsFileStore::new(&resolved, hardening.clone());
     let unsaved_files = UnsavedFilesStore::new(&resolved, hardening.clone());
     let approval_journal = ApprovalDecisionJournalStore::new(&resolved, hardening.clone());
-    Ok(Composition {
+    Ok(SealedAccountComposition {
         layout: resolved,
         settings,
         engine_storage,
@@ -252,9 +334,19 @@ pub fn compose_with_sealer(
 }
 
 impl Composition {
+    /// Replaces the sealer wired into the extensions ledger for package credentials.
+    pub fn with_package_sealer(mut self, sealer: Arc<dyn CredentialSealer>) -> Self {
+        self.package_sealer = Sealer(sealer);
+        self
+    }
+
     /// Where the extensions ledger of this data root opens from.
     pub(crate) fn packages_source(&self) -> PackagesLedgerSource {
-        PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() }
+        PackagesLedgerSource {
+            layout: self.layout.clone(),
+            hardening: self.hardening.clone(),
+            sealer: self.package_sealer.clone(),
+        }
     }
 
     /// Projects the user capability config into the last-good input of the engine, which a broken
@@ -375,7 +467,7 @@ impl Composition {
             preview_views,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
-            workspace_disk: workspace_disk.unwrap_or_else(system_disk),
+            workspace_disk: workspace_disk.unwrap_or_else(|| system_disk(&self.layout)),
             user_files,
             system,
             pty,
@@ -702,6 +794,7 @@ pub struct PackagesLedger {
 pub struct PackagesLedgerSource {
     layout: ResolvedDataLayout,
     hardening: Hardening,
+    sealer: Sealer,
 }
 
 impl PackagesLedgerSource {
@@ -710,9 +803,16 @@ impl PackagesLedgerSource {
     pub fn open(&self) -> PackagesLedger {
         let layout = self.layout.clone();
         let hardening = Arc::clone(&self.hardening.0);
+        let sealer = Arc::clone(&self.sealer.0);
         PackagesLedger {
-            existing: PackagesDb::open_existing(&self.layout, Arc::clone(&self.hardening.0)),
-            create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+            existing: PackagesDb::open_existing_with_sealer(
+                &self.layout,
+                Arc::clone(&self.hardening.0),
+                Arc::clone(&self.sealer.0),
+            ),
+            create: Box::new(move || {
+                PackagesDb::open_with_sealer(&layout, Arc::clone(&hardening), Arc::clone(&sealer))
+            }),
         }
     }
 
@@ -721,9 +821,12 @@ impl PackagesLedgerSource {
     pub fn unopened(&self) -> PackagesLedger {
         let layout = self.layout.clone();
         let hardening = Arc::clone(&self.hardening.0);
+        let sealer = Arc::clone(&self.sealer.0);
         PackagesLedger {
             existing: Ok(None),
-            create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+            create: Box::new(move || {
+                PackagesDb::open_with_sealer(&layout, Arc::clone(&hardening), Arc::clone(&sealer))
+            }),
         }
     }
 }

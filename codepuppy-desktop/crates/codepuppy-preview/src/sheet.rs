@@ -2,10 +2,7 @@
 //! the released client reads them (`artifact-workbench/renderers/{csv-model,json-model}.ts`). A cell and a
 //! value stay the words that stand in the file: a formula is never computed.
 
-use std::fmt;
 use std::sync::Arc;
-
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 /// Most rows of a table shown under its head, and most cells of one.
 const MAX_ROWS: usize = 500;
@@ -21,6 +18,8 @@ pub struct TextTable {
     pub rows: Arc<[Vec<String>]>,
     /// Whether the file has more rows.
     pub more: bool,
+    /// Whether at least one shown row has more columns.
+    pub more_columns: bool,
 }
 
 impl TextTable {
@@ -29,7 +28,7 @@ impl TextTable {
     pub(crate) fn of(text: &str, by: Option<char>) -> Self {
         let by = by.unwrap_or_else(|| divider(text));
         let mut table = Rows::default();
-        let (mut row, mut cell, mut is_quoted) = (Vec::new(), String::new(), false);
+        let (mut row, mut cell, mut is_quoted, mut row_cut) = (Vec::new(), String::new(), false, false);
         let mut letters = text.chars().peekable();
         while let Some(letter) = letters.next() {
             match letter {
@@ -39,18 +38,18 @@ impl TextTable {
                 '"' if cell.is_empty() => is_quoted = true,
                 '\r' if !is_quoted && letters.peek() == Some(&'\n') => {}
                 '\r' | '\n' if !is_quoted => {
-                    end_cell(&mut row, &mut cell);
-                    if !table.take(std::mem::take(&mut row)) {
+                    end_cell(&mut row, &mut cell, &mut row_cut);
+                    if !table.take(std::mem::take(&mut row), std::mem::take(&mut row_cut)) {
                         return table.into();
                     }
                 }
-                _ if letter == by && !is_quoted => end_cell(&mut row, &mut cell),
+                _ if letter == by && !is_quoted => end_cell(&mut row, &mut cell, &mut row_cut),
                 _ => cell.push(letter),
             }
         }
         if !row.is_empty() || !cell.is_empty() {
-            end_cell(&mut row, &mut cell);
-            table.take(row);
+            end_cell(&mut row, &mut cell, &mut row_cut);
+            table.take(row, row_cut);
         }
         table.into()
     }
@@ -61,32 +60,36 @@ impl TextTable {
 struct Rows {
     rows: Vec<Vec<String>>,
     more: bool,
+    more_columns: bool,
 }
 
 impl From<Rows> for TextTable {
-    fn from(Rows { rows, more }: Rows) -> Self {
-        Self { rows: rows.into(), more }
+    fn from(Rows { rows, more, more_columns }: Rows) -> Self {
+        Self { rows: rows.into(), more, more_columns }
     }
 }
 
 impl Rows {
     /// Whether there is room for more rows after `row`.
-    fn take(&mut self, row: Vec<String>) -> bool {
+    fn take(&mut self, row: Vec<String>, row_cut: bool) -> bool {
         if matches!(row.as_slice(), [only] if only.is_empty()) {
             return true;
         }
         self.more = self.rows.len() > MAX_ROWS;
         if !self.more {
+            self.more_columns |= row_cut;
             self.rows.push(row);
         }
         !self.more
     }
 }
 
-fn end_cell(row: &mut Vec<String>, cell: &mut String) {
+fn end_cell(row: &mut Vec<String>, cell: &mut String, row_cut: &mut bool) {
     let cell = std::mem::take(cell);
     if row.len() < MAX_COLUMNS {
         row.push(cell);
+    } else {
+        *row_cut = true;
     }
 }
 
@@ -145,11 +148,9 @@ pub struct JsonTree {
 impl JsonTree {
     /// The tree of `text`, `None` when it is no JSON.
     pub(crate) fn of(text: &str) -> Option<Self> {
-        let mut tree = Lines::default();
-        let mut read = serde_json::Deserializer::from_str(text);
-        Line { tree: &mut tree, depth: 0, key: None }.deserialize(&mut read).ok()?;
-        read.end().ok()?;
-        Some(Self { lines: tree.lines.into(), more: tree.more })
+        let mut parser = JsonParser { text, bytes: text.as_bytes(), pos: 0, tree: Lines::default() };
+        parser.parse_document()?;
+        Some(Self { lines: parser.tree.lines.into(), more: parser.tree.more })
     }
 }
 
@@ -160,112 +161,312 @@ struct Lines {
     more: bool,
 }
 
-/// The place in the tree the next value goes to.
-struct Line<'a> {
-    tree: &'a mut Lines,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Object,
+    List,
+}
+
+struct Frame {
+    kind: FrameKind,
+    /// Slot of this container in `Lines::lines`, or `None` when it lies past the display bounds.
+    line_at: Option<usize>,
     depth: u16,
-    key: Option<String>,
+    count: usize,
 }
 
-impl Line<'_> {
-    fn is(self, value: JsonValue) {
-        self.tree.lines.push(JsonLine { depth: self.depth, key: self.key, value });
+/// Iterative RFC 8259 JSON parser that slices numbers verbatim from the input instead of converting
+/// them through fixed-width integer or floating-point types.
+struct JsonParser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    tree: Lines,
+}
+
+impl<'a> JsonParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
     }
 
-    /// Puts the line of an object or a list and has `next` read what lies in it, one after another: it gets
-    /// the place of the next one, or `None` where there is no room for it, and says whether there was one.
-    fn holds<E>(
-        self,
-        value: impl Fn(usize) -> JsonValue,
-        mut next: impl FnMut(Option<Line<'_>>, usize) -> Result<bool, E>,
-    ) -> Result<(), E> {
-        let Self { tree, depth, key } = self;
-        let at = tree.lines.len();
-        tree.lines.push(JsonLine { depth, key, value: value(0) });
-        let mut count = 0;
-        loop {
-            let has_room = depth < MAX_DEPTH && tree.lines.len() < MAX_LINES;
-            let place = has_room.then(|| Line { tree: &mut *tree, depth: depth + 1, key: None });
-            if !next(place, count)? {
-                break;
-            }
-            count += 1;
-            tree.more |= !has_room;
+    fn next_byte(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let rest = self.text.get(self.pos..)?;
+        let ch = rest.chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
         }
-        tree.lines[at].value = value(count);
-        Ok(())
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for Line<'_> {
-    type Value = ();
-
-    fn deserialize<D: serde::Deserializer<'de>>(self, read: D) -> Result<(), D::Error> {
-        read.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Line<'_> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("JSON")
     }
 
-    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
-        self.is(JsonValue::Bool(value));
-        Ok(())
+    fn consume_bytes(&mut self, expected: &[u8]) -> Option<()> {
+        let end = self.pos.checked_add(expected.len())?;
+        (self.bytes.get(self.pos..end) == Some(expected)).then(|| self.pos = end)
     }
 
-    fn visit_i64<E>(self, value: i64) -> Result<(), E> {
-        self.is(JsonValue::Number(value.to_string()));
-        Ok(())
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let mut value = 0_u16;
+        for _ in 0..4 {
+            let digit = match self.next_byte()? {
+                b @ b'0'..=b'9' => u16::from(b - b'0'),
+                b @ b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b @ b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return None,
+            };
+            value = (value << 4) | digit;
+        }
+        Some(value)
     }
 
-    fn visit_u64<E>(self, value: u64) -> Result<(), E> {
-        self.is(JsonValue::Number(value.to_string()));
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<(), E> {
-        self.is(JsonValue::Number(value.to_string()));
-        Ok(())
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<(), E> {
-        let end = value.char_indices().nth(MAX_LETTERS).map(|(end, _)| end);
-        let words = value[..end.unwrap_or(value.len())].to_owned();
-        self.is(JsonValue::Text { words, more: end.is_some() });
-        Ok(())
-    }
-
-    fn visit_unit<E>(self) -> Result<(), E> {
-        self.is(JsonValue::Null);
-        Ok(())
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<(), A::Error> {
-        self.holds(
-            |count| JsonValue::List { count },
-            |place, index| match place {
-                Some(place) => Ok(list.next_element_seed(Line { key: Some(index.to_string()), ..place })?.is_some()),
-                None => Ok(list.next_element::<IgnoredAny>()?.is_some()),
-            },
-        )
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<(), A::Error> {
-        self.holds(
-            |count| JsonValue::Object { count },
-            |place, _| {
-                let Some(key) = object.next_key::<String>()? else { return Ok(false) };
-                match place {
-                    Some(place) => object.next_value_seed(Line { key: Some(key), ..place })?,
-                    None => drop(object.next_value::<IgnoredAny>()?),
+    /// Parses a JSON string, optionally keeping up to `max_chars` characters in `out`.
+    /// Returns whether characters beyond `max_chars` were dropped.
+    fn parse_string(&mut self, mut out: Option<&mut String>, max_chars: Option<usize>) -> Option<bool> {
+        if self.next_byte() != Some(b'"') {
+            return None;
+        }
+        let mut kept = 0_usize;
+        let mut more = false;
+        loop {
+            let ch = self.next_char()?;
+            let decoded = match ch {
+                '"' => return Some(more),
+                // RFC 8259 §7: unescaped control characters U+0000..U+001F are invalid.
+                c if (c as u32) < 0x20 => return None,
+                '\\' => match self.next_byte()? {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000C}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let first = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&first) {
+                            self.consume_bytes(b"\\u")?;
+                            let second = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&second) {
+                                return None;
+                            }
+                            let code = 0x10000 + (((u32::from(first) - 0xD800) << 10) | (u32::from(second) - 0xDC00));
+                            char::from_u32(code)?
+                        } else if (0xDC00..=0xDFFF).contains(&first) {
+                            return None;
+                        } else {
+                            char::from_u32(u32::from(first))?
+                        }
+                    }
+                    _ => return None,
+                },
+                other => other,
+            };
+            if let Some(buffer) = out.as_deref_mut() {
+                if max_chars.is_some_and(|max| kept >= max) {
+                    more = true;
+                } else {
+                    buffer.push(decoded);
+                    kept += 1;
                 }
-                Ok(true)
-            },
-        )
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.next_byte()? {
+            b'0' => {
+                if self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !self.next_byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.next_byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        self.text.get(start..self.pos)
+    }
+
+    fn next_object_entry(&mut self, frame: &mut Frame) -> Option<Option<(u16, Option<String>)>> {
+        let has_room = frame.line_at.is_some() && frame.depth < MAX_DEPTH && self.tree.lines.len() < MAX_LINES;
+        let key = if has_room {
+            let mut key = String::new();
+            self.parse_string(Some(&mut key), None)?;
+            Some(key)
+        } else {
+            self.parse_string(None, None)?;
+            None
+        };
+        self.skip_ws();
+        if self.next_byte() != Some(b':') {
+            return None;
+        }
+        frame.count += 1;
+        self.tree.more |= frame.line_at.is_some() && !has_room;
+        Some(has_room.then(|| (frame.depth + 1, key)))
+    }
+
+    fn next_list_entry(&mut self, frame: &mut Frame) -> Option<(u16, Option<String>)> {
+        let has_room = frame.line_at.is_some() && frame.depth < MAX_DEPTH && self.tree.lines.len() < MAX_LINES;
+        let index = frame.count;
+        frame.count += 1;
+        self.tree.more |= frame.line_at.is_some() && !has_room;
+        has_room.then(|| (frame.depth + 1, Some(index.to_string())))
+    }
+
+    fn parse_document(&mut self) -> Option<()> {
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut place: Option<(u16, Option<String>)> = Some((0, None));
+        loop {
+            self.skip_ws();
+            match self.peek()? {
+                b'{' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    let (line_at, depth) = match place.take() {
+                        Some((depth, key)) => {
+                            let at = self.tree.lines.len();
+                            self.tree.lines.push(JsonLine { depth, key, value: JsonValue::Object { count: 0 } });
+                            (Some(at), depth)
+                        }
+                        None => (None, 0),
+                    };
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                    } else {
+                        let mut frame = Frame { kind: FrameKind::Object, line_at, depth, count: 0 };
+                        place = self.next_object_entry(&mut frame)?;
+                        stack.push(frame);
+                        continue;
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    let (line_at, depth) = match place.take() {
+                        Some((depth, key)) => {
+                            let at = self.tree.lines.len();
+                            self.tree.lines.push(JsonLine { depth, key, value: JsonValue::List { count: 0 } });
+                            (Some(at), depth)
+                        }
+                        None => (None, 0),
+                    };
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                    } else {
+                        let mut frame = Frame { kind: FrameKind::List, line_at, depth, count: 0 };
+                        place = self.next_list_entry(&mut frame);
+                        stack.push(frame);
+                        continue;
+                    }
+                }
+                b'"' => {
+                    if let Some((depth, key)) = place.take() {
+                        let mut words = String::new();
+                        let more = self.parse_string(Some(&mut words), Some(MAX_LETTERS))?;
+                        self.tree.lines.push(JsonLine { depth, key, value: JsonValue::Text { words, more } });
+                    } else {
+                        self.parse_string(None, None)?;
+                    }
+                }
+                b'-' | b'0'..=b'9' => {
+                    let raw = self.parse_number()?;
+                    if let Some((depth, key)) = place.take() {
+                        self.tree.lines.push(JsonLine { depth, key, value: JsonValue::Number(raw.to_owned()) });
+                    }
+                }
+                b't' => {
+                    self.consume_bytes(b"true")?;
+                    if let Some((depth, key)) = place.take() {
+                        self.tree.lines.push(JsonLine { depth, key, value: JsonValue::Bool(true) });
+                    }
+                }
+                b'f' => {
+                    self.consume_bytes(b"false")?;
+                    if let Some((depth, key)) = place.take() {
+                        self.tree.lines.push(JsonLine { depth, key, value: JsonValue::Bool(false) });
+                    }
+                }
+                b'n' => {
+                    self.consume_bytes(b"null")?;
+                    if let Some((depth, key)) = place.take() {
+                        self.tree.lines.push(JsonLine { depth, key, value: JsonValue::Null });
+                    }
+                }
+                _ => return None,
+            }
+
+            loop {
+                self.skip_ws();
+                let Some(frame) = stack.last_mut() else {
+                    return (self.pos == self.bytes.len()).then_some(());
+                };
+                match (frame.kind, self.peek()) {
+                    (FrameKind::Object, Some(b',')) => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        place = self.next_object_entry(frame)?;
+                        break;
+                    }
+                    (FrameKind::Object, Some(b'}')) => {
+                        self.pos += 1;
+                        let closed = stack.pop()?;
+                        if let Some(at) = closed.line_at {
+                            self.tree.lines[at].value = JsonValue::Object { count: closed.count };
+                        }
+                    }
+                    (FrameKind::List, Some(b',')) => {
+                        self.pos += 1;
+                        place = self.next_list_entry(frame);
+                        break;
+                    }
+                    (FrameKind::List, Some(b']')) => {
+                        self.pos += 1;
+                        let closed = stack.pop()?;
+                        if let Some(at) = closed.line_at {
+                            self.tree.lines[at].value = JsonValue::List { count: closed.count };
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
     }
 }
 
@@ -295,10 +496,13 @@ mod tests {
     fn a_long_table_is_cut_after_its_first_rows_and_says_so() {
         let text: String = (0..=MAX_ROWS).map(|row| format!("{row}\n")).collect();
         let table = TextTable::of(&text, None);
-        assert_eq!((table.rows.len(), table.more), (MAX_ROWS + 1, false));
+        assert_eq!((table.rows.len(), table.more, table.more_columns), (MAX_ROWS + 1, false, false));
         let table = TextTable::of(&format!("{text}one more"), None);
-        assert_eq!((table.rows.len(), table.more), (MAX_ROWS + 1, true));
-        assert_eq!(rows(&"x,".repeat(MAX_COLUMNS + 5), None)[0].len(), MAX_COLUMNS);
+        assert_eq!((table.rows.len(), table.more, table.more_columns), (MAX_ROWS + 1, true, false));
+        let exact_wide = TextTable::of(&vec!["x"; MAX_COLUMNS].join(","), None);
+        assert_eq!((exact_wide.rows[0].len(), exact_wide.more_columns), (MAX_COLUMNS, false));
+        let wide = TextTable::of(&"x,".repeat(MAX_COLUMNS + 5), None);
+        assert_eq!((wide.rows[0].len(), wide.more, wide.more_columns), (MAX_COLUMNS, false, true));
     }
 
     #[test]
@@ -321,6 +525,37 @@ mod tests {
         );
         assert_eq!(JsonTree::of("{\"a\": 1,}"), None);
         assert_eq!(JsonTree::of("1 2"), None);
+    }
+
+    #[test]
+    fn numbers_in_a_document_stay_exactly_as_written_in_the_file() {
+        let raw = r#"{"id":18446744073709551617,"neg":-9223372036854775809,"price":12.30,"precise":0.12345678901234567890123456789,"exp":1e5,"huge":1e400}"#;
+        let tree = JsonTree::of(raw).unwrap();
+        let numbers: Vec<(&str, &str)> = tree
+            .lines
+            .iter()
+            .filter_map(|line| match (&line.key, &line.value) {
+                (Some(key), JsonValue::Number(value)) => Some((key.as_str(), value.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            numbers,
+            [
+                ("id", "18446744073709551617"),
+                ("neg", "-9223372036854775809"),
+                ("price", "12.30"),
+                ("precise", "0.12345678901234567890123456789"),
+                ("exp", "1e5"),
+                ("huge", "1e400"),
+            ]
+        );
+        // Escaped UTF-16 surrogate pairs decode cleanly; invalid RFC 8259 numbers and strings are rejected.
+        let emoji = JsonTree::of(r#""\uD83D\uDE00""#).unwrap();
+        assert_eq!(emoji.lines[0].value, JsonValue::Text { words: String::from("😀"), more: false });
+        for invalid in ["01", "-01", "1.", "+1", "1e", "1e+", r#""\uD800""#, "\"a\nb\"", "[1,]", "{\"a\":1,}"] {
+            assert_eq!(JsonTree::of(invalid), None, "invalid JSON must be rejected: {invalid}");
+        }
     }
 
     #[test]

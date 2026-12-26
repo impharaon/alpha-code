@@ -201,6 +201,16 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
         time: span(1_000, 13_000),
         purpose: Some(String::from("列出文件 token=abc123")),
         error: Some(String::from("no such file\nsk-0123456789")),
+        subagent: Some(Box::new(crate::tool_display::SubagentFacts {
+            work_model: Some(crate::tool_display::WorkModel {
+                model: codepuppy_contracts::models::EngineModelRef {
+                    provider_id: codepuppy_contracts::models::ProviderId::new("anthropic").unwrap(),
+                    model_id: codepuppy_contracts::models::ModelId::new("claude-sonnet-4").unwrap(),
+                },
+                instead_of: None,
+            }),
+            child_session: Some(codepuppy_contracts::entities::SessionId::new("ses_child").unwrap()),
+        })),
     };
     let shown = |origin| {
         let mut chat = timeline();
@@ -229,6 +239,7 @@ fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when(
     );
     assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}")));
     assert_eq!(facts.error, Some(format!("no such file sk-{REDACTED}")));
+    assert_eq!(facts.subagent, said.subagent);
     let (about, facts) = shown(ToolOrigin::Mcp);
     assert_eq!((about.as_str(), facts), ("", CallFacts { time: span(1_000, 13_000), ..CallFacts::default() }));
 }

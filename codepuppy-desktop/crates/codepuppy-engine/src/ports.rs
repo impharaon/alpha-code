@@ -37,6 +37,7 @@ use crate::connection::directories::same_directory;
 use crate::connection::history::{
     EngineReadError, find_in_folder, read, read_helpers, read_helpers_at_work, read_inbox, read_since,
 };
+use crate::connection::left_work::next_of_user;
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
 
@@ -518,9 +519,12 @@ impl EngineConnectionHandle {
                 }
             })?;
             let is_switched = self.select(session, &info, submission).map_err(definite)?;
-            // What it does not hear of now keeps no message back.
-            if self.tell_of_left_work(session, &info).unwrap_or(false) {
-                body["delivery"] = json!(delivery_name(PromptDelivery::Steer));
+            // What it does not hear of now keeps no message back. One of the user that waits already goes first.
+            if let Some(waiting) = self.tell_of_left_work(session, &info).unwrap_or_default() {
+                match next_of_user(&waiting) {
+                    Some(first) => drop(self.set_delivery(session, first, PromptDelivery::Steer)),
+                    None => body["delivery"] = json!(delivery_name(PromptDelivery::Steer)),
+                }
             }
             let sent = if is_command {
                 self.run_command(session, submission, &body)
@@ -709,26 +713,62 @@ impl EngineConnectionHandle {
     }
 
     /// Sends a waiting message at once, in the tier it was asked for in. One that goes on waiting changes nothing.
-    fn send_now(&self, SendNow { session, item, tier, .. }: &SendNow) -> Effect {
-        let Some(tier) = tier else { return self.go_on_with(session, item) };
-        let read = self.effect(&EngineRequest::get(&["api", "session", session.as_str()]));
-        let Effect::Done(answer) = read else { return read };
-        let info = answer.json::<Value>().and_then(|mut answer| answer.get_mut("data").map(Value::take));
-        let info = info.unwrap_or_default();
-        let current = text(&info, "agent");
-        let Some(agent) = agent_of_tier(*tier, current).filter(|agent| current != Some(*agent)) else {
-            return self.go_on_with(session, item);
+    fn send_now(&self, SendNow { session, item, tier, is_chosen, .. }: &SendNow) -> Effect {
+        let info = match self.info(session) {
+            Ok(info) => info,
+            Err(unread) => return unread,
         };
-        let route = ["api", "session", session.as_str(), "agent"];
-        let is_switched = self.effect(&EngineRequest::post(&route, &json!({ "agent": agent })));
-        if !matches!(is_switched, Effect::Done(_)) {
-            return is_switched;
+        let current = text(&info, "agent");
+        // In a tier nobody changed it is worked on by whom it was sent to.
+        let agent = tier.filter(|_| *is_chosen).and_then(|tier| agent_of_tier(tier, current));
+        let agent = agent.filter(|agent| current != Some(*agent));
+        if let Some(agent) = agent {
+            let route = ["api", "session", session.as_str(), "agent"];
+            let is_switched = self.effect(&EngineRequest::post(&route, &json!({ "agent": agent })));
+            if !matches!(is_switched, Effect::Done(_)) {
+                return is_switched;
+            }
         }
-        let sent = self.go_on_with(session, item);
-        if !matches!(sent, Effect::Done(_)) {
+        // Whoever is told of what was left rests, so there is nothing to end, and the message goes out with that.
+        let told = self.tell_of_left_work(session, &info).unwrap_or_default();
+        let along = told.map(|_| self.set_delivery(session, item.as_str(), PromptDelivery::Steer));
+        let sent = match along {
+            Some(sent @ Effect::Done(_)) => sent,
+            _ => self.go_on_with(session, item),
+        };
+        if agent.is_some() && !matches!(sent, Effect::Done(_)) {
             self.take_back_agent(session, &info);
         }
         sent
+    }
+
+    /// Sums the chat up. A message that waits there goes out right behind that by itself, and what an earlier engine
+    /// left is told with it. With none waiting that is told with the next one.
+    fn compact(&self, session: &SessionId) -> Effect {
+        let info = match self.info(session) {
+            Ok(info) => info,
+            Err(unread) => return unread,
+        };
+        let waiting = read_inbox(self, session).unwrap_or_default();
+        let next = next_of_user(&waiting).filter(|_| matches!(self.tell_of_left_work(session, &info), Ok(Some(_))));
+        if next.is_none() {
+            // What cannot be kept is no reason not to make room.
+            self.keep_left_work(session, &info).ok();
+        }
+        let summed = self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "compact"], &json!({})));
+        if let (Some(next), Effect::Done(_)) = (next, &summed) {
+            // The engine sums up before it takes up anything that steers.
+            self.set_delivery(session, next, PromptDelivery::Steer);
+        }
+        summed
+    }
+
+    /// `session` as the engine describes it.
+    fn info(&self, session: &SessionId) -> Result<Value, Effect> {
+        let read = self.effect(&EngineRequest::get(&["api", "session", session.as_str()]));
+        let Effect::Done(answer) = read else { return Err(read) };
+        let info = answer.json::<Value>().and_then(|mut answer| answer.get_mut("data").map(Value::take));
+        Ok(info.unwrap_or_default())
     }
 
     /// Ends what the session does and goes on with `item`. First the end: a turn that `item` began, or that took it
@@ -793,9 +833,7 @@ impl EngineControlPort for EngineConnectionHandle {
             EngineControl::Unrevert { session } => {
                 self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "revert"]))
             }
-            EngineControl::Compact { session, .. } => {
-                self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "compact"], &json!({})))
-            }
+            EngineControl::Compact { session, .. } => self.compact(session),
             // Neither the engine's routes nor the control pipe carries a transcript request: the
             // host has the cloud make transcripts (`application/cloud.rs`) and asks no engine for one.
             EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => {

@@ -1,6 +1,8 @@
 //! What was typed in files and is not in them, as it outlives the application: it is kept while it is typed, and is
 //! there again, still not saved, where a window shows its file next. Beside it is what the file held as it was
 //! edited, so what somebody wrote there meanwhile is seen before anything is written over it.
+//!
+//! Device/inode identity is never persisted across runs: across runs content decides (Ruling 4).
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use serde::{Deserialize, Serialize};
@@ -9,6 +11,14 @@ use crate::work::{DraftKey, FileDraft};
 
 /// `v` of the document this build reads and writes.
 const VERSION: u32 = 1;
+
+/// A save whose outcome was not settled before the previous process ended: the next run looks it up
+/// by this record and never writes blindly.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingSave {
+    expected: Option<String>,
+    text: String,
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct UnsavedFile {
@@ -19,6 +29,8 @@ struct UnsavedFile {
     text: String,
     /// The line that was typed in, counted from 0.
     line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unconfirmed: Option<PendingSave>,
 }
 
 /// What was typed in each file, that of earlier runs first. A file that was edited in two windows is there twice.
@@ -40,12 +52,18 @@ impl std::fmt::Debug for UnsavedFiles {
 
 impl UnsavedFiles {
     pub(crate) fn of<'a>(drafts: impl Iterator<Item = (&'a DraftKey, &'a FileDraft)>) -> Self {
-        let kept = |(DraftKey { directory, path }, draft): (&DraftKey, &FileDraft)| UnsavedFile {
-            directory: directory.clone(),
-            path: path.clone(),
-            base: draft.base_text().map(str::to_owned),
-            text: draft.text(),
-            line: draft.selected(),
+        let kept = |(DraftKey { directory, path }, draft): (&DraftKey, &FileDraft)| {
+            let unconfirmed = draft
+                .pending_save_text()
+                .map(|(expected, text)| PendingSave { expected: expected.map(str::to_owned), text: text.to_owned() });
+            UnsavedFile {
+                directory: directory.clone(),
+                path: path.clone(),
+                base: draft.base_text().map(str::to_owned),
+                text: draft.text(),
+                line: draft.selected(),
+                unconfirmed,
+            }
         };
         Self(drafts.map(kept).collect())
     }
@@ -54,8 +72,14 @@ impl UnsavedFiles {
     pub(crate) fn are<'a>(&self, mut drafts: impl Iterator<Item = (&'a DraftKey, &'a FileDraft)>) -> bool {
         let is_said = |file: &UnsavedFile| {
             drafts.next().is_some_and(|(key, draft)| {
+                let same_pending = match (&file.unconfirmed, draft.pending_save_text()) {
+                    (None, None) => true,
+                    (Some(stored), Some((exp, text))) => stored.expected.as_deref() == exp && stored.text == text,
+                    _ => false,
+                };
                 (&file.directory, &file.path, file.line) == (&key.directory, &key.path, draft.selected())
                     && file.base.as_deref() == draft.base_text()
+                    && same_pending
                     && draft.says(file.text.as_bytes())
             })
         };
@@ -63,8 +87,17 @@ impl UnsavedFiles {
     }
 
     pub(crate) fn into_drafts(self) -> impl Iterator<Item = (DraftKey, FileDraft)> {
-        self.0.into_iter().map(|UnsavedFile { directory, path, base, text, line }| {
-            (DraftKey { directory, path }, FileDraft::of_an_earlier_run(base.map(String::into_bytes), &text, line))
+        self.0.into_iter().map(|UnsavedFile { directory, path, base, text, line, unconfirmed }| {
+            let key = DraftKey { directory, path };
+            let mut draft = FileDraft::of_an_earlier_run(base.map(String::into_bytes), &text, line);
+            if let Some(PendingSave { expected, text: sent_text }) = unconfirmed {
+                draft.mark_unconfirmed_from_earlier_run(
+                    key.clone(),
+                    expected.map(String::into_bytes),
+                    sent_text.into_bytes(),
+                );
+            }
+            (key, draft)
         })
     }
 

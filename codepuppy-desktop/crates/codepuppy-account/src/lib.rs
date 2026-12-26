@@ -126,13 +126,6 @@ pub enum Command {
     },
     /// Forgets the keys of all services but these.
     KeepServiceKeys(BTreeSet<ServiceAt>),
-    SetEnvSecret {
-        name: EnvSecretName,
-        value: Redacted<String>,
-    },
-    RemoveEnvSecret {
-        name: EnvSecretName,
-    },
     /// Account status fetched under `expected_epoch`; a stale epoch is dropped.
     RecordAccountStatus {
         expected_epoch: AccountEpoch,
@@ -221,7 +214,6 @@ pub enum CredentialRecord<'a> {
     },
     Pkce(&'a PkceChallengeState),
     ByokKeys(&'a ByokKeyTable),
-    EnvAllowlist(&'a AllowedEnvSecrets),
 }
 
 impl CredentialRecord<'_> {
@@ -230,7 +222,6 @@ impl CredentialRecord<'_> {
             Self::Auth { .. } => CredentialSlot::Auth,
             Self::Pkce(_) => CredentialSlot::Pkce,
             Self::ByokKeys(_) => CredentialSlot::ByokKeys,
-            Self::EnvAllowlist(_) => CredentialSlot::EnvAllowlist,
         }
     }
 }

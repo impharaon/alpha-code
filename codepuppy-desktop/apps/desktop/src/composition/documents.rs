@@ -13,16 +13,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::sidecar_wire::{
     DeferredDocumentCheck, DocumentAnswer, DocumentBootstrap, DocumentCaller, DocumentEnvironment, DocumentNotice,
     DocumentPlace, DocumentPythonEnvironment, DocumentRequest, DocumentRuntimeStage, DocumentRuntimeState,
     DocumentUserFile, LauncherPlatform, PinnedArchive, RenderFault, UserFilesQuestion,
 };
+use codepuppy_extensions::published::{NoList, PublishedPackage};
 use codepuppy_platform::crypto::{OsSecretSource, mint_token};
 use codepuppy_platform::fs_identity::digest_contained_file;
 use codepuppy_platform::own_files;
-use codepuppy_storage::{read_raw, relative_path};
+use codepuppy_storage::relative_path;
+use codepuppy_storage::runtime_snapshot::read_published;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -190,31 +191,34 @@ impl DocumentKit {
 
     /// The folder of the skill that leads to all others for documents, of the installed package.
     fn skills(&self) -> Result<String, String> {
-        let unavailable = |why: &str| {
-            let ask = "install or turn it on in the Customization Center";
-            format!("document environment unavailable: the Office documents plugin {why}; {ask}")
-        };
-        let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(&self.packages) else {
-            return Err(unavailable("is not installed"));
-        };
-        let installed: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable("is not installed"))?;
-        let list = |of: &Value, name: &str| of.get(name).and_then(Value::as_array).cloned().unwrap_or_default();
-        let is = |of: &Value, at: &str, what: &str| of.pointer(at).and_then(Value::as_str) == Some(what);
-        let office = list(&installed, "packages");
-        let office =
-            office.iter().find(|package| is(package, "/packageId", OFFICE_PACKAGE) && is(package, "/scope", "global"));
-        let office = office.ok_or_else(|| unavailable("is not installed"))?;
-        let entries = list(office, "entries");
-        let is_skill = |item: &&Value| is(item, "/entry/kind", "skill") && is(item, "/entry/sourceName", OFFICE_SKILL);
-        let skill = entries.iter().find(is_skill).ok_or_else(|| unavailable("has no office-docs skill"))?;
-        if skill.get("enabled") != Some(&Value::Bool(true)) || skill.get("tripped") != Some(&Value::Bool(false)) {
-            return Err(unavailable("is turned off"));
+        let unavailable = |why: &str| format!("document environment unavailable: {why}");
+        let place = "in the Customization Center";
+        let absent =
+            || unavailable(&format!("the Office documents plugin is not installed; install or turn it on {place}"));
+        let list = read_published(&self.packages).map_err(|none| match none {
+            NoList::Missing => absent(),
+            // The application publishes it anew when it starts.
+            NoList::Unreadable | NoList::Damaged | NoList::OtherVersion => {
+                unavailable("the list of installed plugins cannot be read; restart the application")
+            }
+        })?;
+        let is_office = |package: &&PublishedPackage| package.id() == OFFICE_PACKAGE && package.project().is_none();
+        let office = list.packages.iter().find(is_office).ok_or_else(|| {
+            let is_refused = list.refused.iter().any(|refused| refused.id.as_deref() == Some(OFFICE_PACKAGE));
+            let damaged = "the record of the Office documents plugin is damaged; remove it and install it again";
+            if is_refused { unavailable(&format!("{damaged} {place}")) } else { absent() }
+        })?;
+        let is = |of: &Value, name: &str, what: &str| of.get(name).and_then(Value::as_str) == Some(what);
+        let mut parts = office.parts();
+        let skill = parts.find(|part| is(part.entry, "kind", "skill") && is(part.entry, "sourceName", OFFICE_SKILL));
+        let no_skill = || unavailable("the Office documents plugin has no office-docs skill; install it again");
+        let skill = skill.ok_or_else(no_skill)?;
+        if !skill.is_live {
+            let off = format!("the Office documents plugin is turned off; install or turn it on {place}");
+            return Err(unavailable(&off));
         }
-        let of = |value: &Value, at: &str| value.pointer(at).and_then(Value::as_str).map(PathBuf::from);
-        let folder =
-            of(office, "/packageRoot").zip(of(skill, "/entry/directory")).map(|(root, folder)| root.join(folder));
-        let folder = folder.and_then(|folder| own_files::real(&folder).ok());
-        text(&folder.ok_or_else(|| unavailable("has no office-docs skill"))?)
+        let folder = skill.entry.get("directory").and_then(Value::as_str).map(|folder| office.root().join(folder));
+        text(&folder.and_then(|folder| own_files::real(&folder).ok()).ok_or_else(no_skill)?)
     }
 }
 

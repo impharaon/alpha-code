@@ -70,7 +70,7 @@ use codepuppy_engine::{
     ManagedLimits, ManagedNodeRuntime, SidecarInbound,
 };
 use codepuppy_extensions::conversion::local::{LocalFile, convert};
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
@@ -572,7 +572,8 @@ fn production_ports_of(root: &TempRoot, outside: &Outside) -> ProductionPorts {
         Arc::new(fixtures::CountingSecrets::default()),
     ));
     let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
-    let composition = compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap();
+    let composition =
+        compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap().with_package_sealer(sealer.clone());
     let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
     production_ports(&composition, BuildChannel::Dev, sealer, outside.seams(), diagnostics)

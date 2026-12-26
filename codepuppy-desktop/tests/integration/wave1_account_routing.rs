@@ -1574,7 +1574,9 @@ fn started_over(root: &TempRoot, stored: &[(&str, &str)]) -> (Arc<AccountLink>, 
     drop(host);
     let gate = Arc::new(StepGate::default());
     let sealer = Arc::new(OpensLater { gate: Arc::clone(&gate), asked: AtomicBool::default() });
-    let composition = compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealer).unwrap();
+    let composition = compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealer.clone())
+        .unwrap()
+        .with_package_sealer(sealer);
     let link = Arc::new(AccountLink::default());
     let mut environment = outside(&Arc::new(Website::default()), StartOrder::AfterFirstFrame, false);
     environment.account_link = Some(Arc::clone(&link));

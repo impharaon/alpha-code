@@ -6,7 +6,7 @@
 //! (`packages/ui-mac/src/shared/package-codepuppy-connection.ts`): an unknown field is refused and
 //! there is none for a credential, so neither side can put one into the ledger.
 
-use codepuppy_contracts::entities::{InstallScope, PackageId};
+use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,11 @@ pub struct AuthorizedAccount {
 pub struct AuthorizationRequest {
     pub package: PackageId,
     pub entry_id: String,
+    /// What the engine calls the connector.
+    pub name: String,
+    /// The project its package is installed for; `None` for one that is for everybody. Of two that are called the
+    /// same it says which.
+    pub project: Option<CanonicalDirectory>,
     pub connector: String,
     pub login: LoginNeed,
 }

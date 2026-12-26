@@ -467,6 +467,8 @@ pub enum TextLaid {
         rows: Arc<[Vec<String>]>,
         /// The file has more rows.
         more: bool,
+        /// At least one shown row has more columns.
+        more_columns: bool,
     },
     /// As the tree of a JSON document.
     Tree {
@@ -775,6 +777,8 @@ pub struct ViewProps {
     pub selected_change: Option<String>,
     /// Hunks of `selected_change`.
     pub hunks: Vec<UnifiedDiffHunkView>,
+    /// Lines omitted at the end of a cut diff of `selected_change`.
+    pub omitted_diff_lines: usize,
     pub turn: TurnState,
     pub auto_save: AutoSaveStatus,
     pub terminals: Vec<TerminalTabView>,
@@ -813,6 +817,7 @@ impl ViewProps {
             changes: None,
             selected_change: None,
             hunks: Vec::new(),
+            omitted_diff_lines: 0,
             turn: TurnState::default(),
             auto_save: AutoSaveStatus::default(),
             terminals: Vec::new(),

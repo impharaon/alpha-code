@@ -205,10 +205,7 @@ fn a_key_is_tested_saved_replaced_and_removed() {
     opens_dialog(&mut rt, ADD);
     fill(&mut rt, TYPED_KEY, "sk-wrong");
     press(&mut rt, TEST_TYPED);
-    until_says(
-        &mut rt,
-        "Can’t connect: The key was not accepted · HTTP 401 · {\"error\":{\"message\":\"Incorrect API key provided: ••••\"}}",
-    );
+    until_says(&mut rt, "Can’t connect: The key was not accepted · HTTP 401 · Incorrect API key provided: ••••");
     assert!(!says_now(&rt, "sk-wrong"), "a service that repeats the key does not put it on the page");
     empty(&mut rt, TYPED_KEY);
     assert!(!says_now(&rt, "HTTP 401"), "it was said of another key");
@@ -383,6 +380,58 @@ fn a_switch_that_could_not_be_stored_goes_back_and_says_why() {
     allow(&folder, 0o700);
     assert_eq!(failure, refused);
     assert!(says_now(&rt, off), "{}", page(&rt));
+}
+
+/// When `app.json` cannot be read, a failed switch on one service keeps the previously confirmed
+/// switched-off services disabled instead of silently turning them back on.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_app_state_keeps_previously_disabled_services_off() {
+    let world = World::new("providers-two-unreadable");
+    let host = world.start();
+    let mut rt = window(&host);
+    add_gateway(&mut rt);
+    saves(&mut rt);
+
+    opens_dialog(&mut rt, ADD);
+    pick_option(&mut rt, PROVIDER, text(Message::ProvidersOther));
+    for (field, typed) in
+        [(NAME, "Backup LLM"), (ADDRESS, &address(MOVED)), ("models/custom-model", "qwen-max"), (TYPED_KEY, NEW_KEY)]
+    {
+        fill(&mut rt, field, typed);
+    }
+    saves(&mut rt);
+    assert!(offered(&host, &rt).contains(&String::from("company-llm/gpt-5-mini")));
+    assert!(offered(&host, &rt).contains(&String::from("backup-llm/qwen-max")));
+
+    // Switch service A (`company-llm`) off and confirm it is off.
+    more(&mut rt, "company-llm", 1);
+    refresh(&mut rt);
+    let off = text(Message::CustomizationStatusDisabled);
+    assert!(says_now(&rt, off), "{}", page(&rt));
+    assert!(!offered(&host, &rt).contains(&String::from("company-llm/gpt-5-mini")));
+    assert!(offered(&host, &rt).contains(&String::from("backup-llm/qwen-max")));
+
+    // Make `app.json` unreadable and attempt to switch service B (`backup-llm`) off.
+    let app_file = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::App));
+    allow(&app_file, 0o000);
+    more(&mut rt, "backup-llm", 1);
+    refresh(&mut rt);
+    let failure = host.job_error(id_of(&rt));
+    let models_after = offered(&host, &rt);
+    let page_after = page(&rt);
+    allow(&app_file, 0o600);
+
+    assert_eq!(failure, Some(HostError::AppState(AppStateWriteError::Read(StorageFailure::PermissionDenied))));
+    assert!(
+        !models_after.contains(&String::from("company-llm/gpt-5-mini")),
+        "service A must stay off when app.json is unreadable: {models_after:?}"
+    );
+    assert!(
+        models_after.contains(&String::from("backup-llm/qwen-max")),
+        "service B must revert to on when its switch failed: {models_after:?}"
+    );
+    assert!(page_after.contains(off), "page must still show service A disabled: {page_after}");
 }
 
 /// An address no key is sent to, a service that is not there, and a name whose id is taken.

@@ -64,17 +64,21 @@ impl DaySpend {
     }
 }
 
-/// What `transactions` say was charged on each of the last `days` days, today last. A day older than the
-/// oldest transaction there is shows what is known of it.
+const fn day_of(at: UtcTimestamp) -> i64 {
+    at.epoch_millis().div_euclid(DAY_MS)
+}
+
+/// When the first of the last `days` days begins, today being the last one.
+pub fn first_of_days(days: u16, now: UtcTimestamp) -> UtcTimestamp {
+    UtcTimestamp::from_epoch_millis((day_of(now) + 1 - i64::from(days)).saturating_mul(DAY_MS))
+}
+
+/// What `transactions` say was charged on each of the last `days` days, today last. They are all there are since
+/// [`first_of_days`], or a day shows less than it cost.
 pub fn daily_spend(transactions: &[LedgerTransaction], days: u16, now: UtcTimestamp) -> Vec<DaySpend> {
-    let day_of = |at: UtcTimestamp| at.epoch_millis().div_euclid(DAY_MS);
-    let today = day_of(now);
-    let mut spend: Vec<DaySpend> = (0..i64::from(days))
+    let mut spend: Vec<DaySpend> = (0..days)
         .rev()
-        .map(|before| DaySpend {
-            day: UtcTimestamp::from_epoch_millis((today - before).saturating_mul(DAY_MS)),
-            by_source: BTreeMap::new(),
-        })
+        .map(|before| DaySpend { day: first_of_days(before + 1, now), by_source: BTreeMap::new() })
         .collect();
     for (entry, source) in transactions.iter().zip(spend_sources(transactions)) {
         let is_charge =

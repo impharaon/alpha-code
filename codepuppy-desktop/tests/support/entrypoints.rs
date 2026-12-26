@@ -436,6 +436,20 @@ impl Schedules {
 /// A page the website ends the connection for instead of sending it.
 pub const LOST_PAGE: &str = "(lost)";
 
+/// The page of `ledger` that `query` asks for, as `ledgerFactsPage` of alpha-platform cuts it: the newest lines
+/// first, those before `before`, and no more than `limit`.
+fn ledger_page(ledger: &Value, query: &str) -> Value {
+    let named = |name: &str| -> Option<u64> {
+        query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='))?.parse().ok()
+    };
+    let (before, limit) = (named("before").unwrap_or(u64::MAX), named("limit").unwrap_or(100).min(500));
+    let mut page = ledger.clone();
+    let lines = page["transactions"].as_array_mut().unwrap();
+    lines.retain(|line| line["seq"].as_u64().unwrap() < before);
+    lines.truncate(usize::try_from(limit).unwrap());
+    page
+}
+
 /// How the website refuses a sign-in that is used again, if it does: as [`PlatformState::account_errors`] has
 /// it, or a session because its token is [not taken any more](PlatformState::expired).
 fn refused_sign_in(state: &PlatformState, asked: &Asked) -> Option<u16> {
@@ -629,7 +643,16 @@ impl Platform {
             if let Some(gate) = held {
                 gate.pass();
             }
-            let status = state.lock().unwrap().account_errors.get(&asked.line).copied();
+            // A later page of the ledger is refused by its `before=` cursor or by `?before` for any later page.
+            let before = asked.query.split('&').find(|part| part.starts_with("before="));
+            let status = {
+                let errors = &state.lock().unwrap().account_errors;
+                errors
+                    .get(&asked.line)
+                    .or_else(|| before.and_then(|part| errors.get(&format!("{}?{part}", asked.line))))
+                    .or_else(|| before.and_then(|_| errors.get(&format!("{}?before", asked.line))))
+                    .copied()
+            };
             match status {
                 None => {}
                 Some(0) => return Reply::Lost,
@@ -682,7 +705,7 @@ impl Platform {
                 }
                 Reply::Json(200, summary)
             }
-            "GET /v1/billing/transactions" => Reply::Json(200, state.ledger.clone()),
+            "GET /v1/billing/transactions" => Reply::Json(200, ledger_page(&state.ledger, &asked.query)),
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
             "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
             "GET /wallet" if !state.wallet_page.is_empty() => {
@@ -941,6 +964,8 @@ pub struct EngineState {
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
     pub lose_next_answer: bool,
+    /// The folders it says it has open.
+    pub folders: Vec<CanonicalDirectory>,
     /// Its connectors by name, with the state each is in.
     pub connectors: BTreeMap<String, &'static str>,
     /// Those of them that are a process on this computer: there is no service to sign in with.
@@ -977,6 +1002,8 @@ pub struct EngineState {
     pub obstinate: bool,
     /// Its answers to a new name for a chat wait here, once it took that.
     pub renames: Option<Arc<StepGate>>,
+    /// If set, the next `POST .../prompt` waits here BEFORE taking the message into the engine's inbox.
+    pub prompt_gate: Option<Arc<StepGate>>,
 }
 
 /// An engine that speaks its own HTTP protocol, as `protocol-engine.mjs` does, and leaves it to the
@@ -1104,6 +1131,14 @@ impl Engine {
                 thread::sleep(Duration::from_millis(5));
                 state = held.lock().unwrap();
             }
+            if asked.line.starts_with("POST ")
+                && asked.line.ends_with("/prompt")
+                && let Some(gate) = state.prompt_gate.take()
+            {
+                drop(state);
+                gate.pass();
+                state = held.lock().unwrap();
+            }
             let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
             let gate = renames.or_else(|| state.lists.clone().filter(|_| asked.line == "GET /api/credential"));
             let reply = Self::answer(&mut state, asked);
@@ -1168,7 +1203,10 @@ impl Engine {
                 kept.sort_by_key(|chat| std::cmp::Reverse(chat["time"]["updated"].as_u64()));
                 Reply::Json(200, json!({ "data": kept, "cursor": {} }))
             }
-            ("GET", ["debug", "location"]) => Reply::Json(200, json!([])),
+            ("GET", ["debug", "location"]) => {
+                let row = |folder: &CanonicalDirectory| json!({ "directory": folder.as_str() });
+                Reply::Json(200, state.folders.iter().map(row).collect())
+            }
             ("GET", ["plugin"]) => data(json!([{ "id": "codepuppy.ext" }])),
             ("GET", ["mcp"]) => {
                 let row = |(name, status): (&String, &&str)| {
@@ -2284,12 +2322,15 @@ pub fn chats(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
     .collect()
 }
 
-/// The texts of the messages that wait for the running answer.
+/// The texts of the messages that wait in the engine's queue for the running answer.
 pub fn waiting(rt: &Runtime<WindowShell>) -> Vec<String> {
     match node(rt, QUEUE) {
-        Some(Node::Component(Component::QueuedInputsBar(queue))) => {
-            queue.rows.into_iter().map(|row| row.text).collect()
-        }
+        Some(Node::Component(Component::QueuedInputsBar(queue))) => queue
+            .rows
+            .into_iter()
+            .filter(|row| !row.items.is_empty() || row.last.is_some())
+            .map(|row| row.text)
+            .collect(),
         _ => Vec::new(),
     }
 }

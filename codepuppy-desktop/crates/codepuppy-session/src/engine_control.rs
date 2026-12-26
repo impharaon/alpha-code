@@ -2,7 +2,7 @@
 //! session domain decides which controls its effects ask for; `codepuppy-engine` carries them out
 //! and the composition root injects the port.
 
-use codepuppy_contracts::entities::{CloudJobId, InboxItemId, MessageId, SessionId, TurnId};
+use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId, InboxItemId, MessageId, SessionId, TurnId};
 use codepuppy_contracts::permissions::PermissionTier;
 
 use crate::dock::SendNow;
@@ -28,13 +28,23 @@ pub enum EngineControl {
     Revert { session: SessionId, message: MessageId },
     /// Let a chat that was taken back go on from its end again.
     Unrevert { session: SessionId },
-    /// Sum up the chat so far to make room in the context of its model. What waits in it goes out after that, in the
-    /// `tier` it was sent in; `None` where nobody here knows one.
-    Compact { session: SessionId, tier: Option<PermissionTier> },
+    /// Sum up the chat so far, which works in `directory`, to make room in the context of its model. What waits in it
+    /// goes out after that, in the `tier` it was sent in; `None` where nobody here knows one.
+    Compact { session: SessionId, directory: CanonicalDirectory, tier: Option<PermissionTier> },
     /// Start transcribing an attached audio or video file (#233).
     StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },
     /// Stop the transcript of a file no draft holds any more.
     CancelTranscript { key: PrefetchKey, job: Option<CloudJobId> },
+}
+
+impl EngineControl {
+    /// The folder of the chat a turn may begin in because of this, as it does because of a prompt.
+    pub fn goes_on_in(&self) -> Option<&CanonicalDirectory> {
+        match self {
+            Self::SendNow(SendNow { directory, .. }) | Self::Compact { directory, .. } => Some(directory),
+            _ => None,
+        }
+    }
 }
 
 /// Why an engine control did not take effect.
@@ -94,7 +104,8 @@ mod tests {
         let job = CloudJobId::new("job-1").unwrap();
         let chat =
             DraftKey { window: WindowId::new(1), workspace: key.workspace.clone(), session: Some(session.clone()) };
-        let now = SendNow { key: chat, session: session.clone(), item, tier: None };
+        let directory = CanonicalDirectory::new("/work/repo").unwrap();
+        let now = SendNow { key: chat, session: session.clone(), directory, item, tier: None, is_chosen: false };
         let controls = controls_of(vec![
             SessionEffect::Dock(DockEffect::SendNow(now.clone())),
             SessionEffect::Prefetch(PrefetchEffect::Start {

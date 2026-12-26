@@ -269,10 +269,22 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
   ])
   expect(impact.provider.delegated.map(p => `${p.package}::${p.type}`)).toContain("codepuppy-storage::PolicyJsonStores")
   expect(impact.verdict.status).toBe("unknown")
-  expect(impact.verdict.unknown).toEqual([expect.objectContaining({
-    kind: "opaque-delegation",
-    at: placeOf("apps/desktop/src/application/approvals.rs", ".map(|engine| engine.save_tool_rule(demand, directory, of, record))"),
-  })])
+  // Remembering an address also names the open fences and tells the engine that hears: both leave through a port and a
+  // callback the query does not follow, and it says so with their places.
+  expect(impact.verdict.unknown).toEqual([
+    expect.objectContaining({
+      kind: "opaque-delegation",
+      at: placeOf("apps/desktop/src/application/approval_desk.rs", "proxy_identity(proxy.current_fence())"),
+    }),
+    expect.objectContaining({
+      kind: "boxed-closure",
+      at: placeOf("apps/desktop/src/application/approval_desk.rs", "tell(notice);"),
+    }),
+    expect.objectContaining({
+      kind: "opaque-delegation",
+      at: placeOf("apps/desktop/src/application/approvals.rs", ".map(|engine| engine.save_tool_rule(demand, directory, of, record))"),
+    }),
+  ])
   expect(impact.verdict.provenWrong).toEqual([])
   const compact = compactReport(impact)
   expect(compact.lines.length).toBeLessThanOrEqual(40)
@@ -383,8 +395,8 @@ mod port_test_type_only {
   const noProdCall = editFile(
     withTestOnly,
     "crates/codepuppy-permissions/src/lib.rs",
-    "if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {",
-    "if false {",
+    "match ports.persist_policy(scope, fingerprint) {",
+    "match Ok(()) {",
   )
   const impactNoProd = analyzePort(buildWorkspaceModel(noProdCall, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(impactNoProd.consumer.observed).toEqual([])
@@ -543,8 +555,8 @@ test.if(hasRealWorkspace)("impact --port counterexample 5a: boxed closure paths 
   const boxedConsumerTree = editFile(
     realTree(),
     "crates/codepuppy-permissions/src/lib.rs",
-    "if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {",
-    "let dispatch: Box<dyn Fn(&dyn Ports)> = Box::new(|_| {}); dispatch(ports); if false {",
+    "match ports.persist_policy(scope, fingerprint) {",
+    "let dispatch: Box<dyn Fn(&dyn Ports)> = Box::new(|_| {}); dispatch(ports); match Ok(()) {",
   )
   const boxedConsumer = analyzePort(buildWorkspaceModel(boxedConsumerTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(boxedConsumer.verdict.status).toBe("unknown")
@@ -599,8 +611,8 @@ test.if(hasRealWorkspace)("impact --port counterexample 5b: macro paths stay unk
     editFile(
       realTree(),
       "crates/codepuppy-permissions/src/lib.rs",
-      "if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {",
-      "if is_persistent(scope) && invoke_persist!(ports, scope, fingerprint).is_err() {",
+      "match ports.persist_policy(scope, fingerprint) {",
+      "match invoke_persist!(ports, scope, fingerprint) {",
     ),
     "crates/codepuppy-permissions/src/lib.rs",
     `macro_rules! invoke_persist {
@@ -646,8 +658,8 @@ test.if(hasRealWorkspace)("impact --port counterexample 5c: std/harmless macro (
   const dbgMacroTree = editFile(
     realTree(),
     "crates/codepuppy-permissions/src/lib.rs",
-    "if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {",
-    "if is_persistent(scope) && dbg!(ports.persist_policy(scope, fingerprint)).is_err() {",
+    "match ports.persist_policy(scope, fingerprint) {",
+    "match dbg!(ports.persist_policy(scope, fingerprint)) {",
   )
   const dbgMacro = analyzePort(buildWorkspaceModel(dbgMacroTree, baseInputs), "codepuppy-permissions::Ports::persist_policy")
   expect(dbgMacro.verdict.status).toBe("unknown")
@@ -662,13 +674,13 @@ test.if(hasRealWorkspace)("impact --port counterexample 5c: std/harmless macro (
 
 test.if(hasRealWorkspace)("impact --port counterexample 6a: boxed and named method values stay unknown with file:line", () => {
   for (const binding of [
-    "let f = Box::new(<dyn Ports>::persist_policy); if is_persistent(scope) && f(ports, scope, fingerprint).is_err() {",
-    "let f = Ports::persist_policy; if is_persistent(scope) && f(ports, scope, fingerprint).is_err() {",
+    "let f = Box::new(<dyn Ports>::persist_policy); match f(ports, scope, fingerprint) {",
+    "let f = Ports::persist_policy; match f(ports, scope, fingerprint) {",
   ]) {
     const tree = editFile(
       realTree(),
       "crates/codepuppy-permissions/src/lib.rs",
-      "if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {",
+      "match ports.persist_policy(scope, fingerprint) {",
       binding,
     )
     const res = analyzePort(buildWorkspaceModel(tree, baseInputs), "codepuppy-permissions::Ports::persist_policy")

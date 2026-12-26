@@ -1282,11 +1282,13 @@ fn a_run_of_an_automation_ends_with_its_engine_and_says_so() {
     run.quits();
 }
 
-/// A command that notes its begin and its end in `ran.txt` of the project, and goes on until `go.txt` is there.
+/// A command that records its process in `pid.txt`, notes its begin and its end in `ran.txt` of the project,
+/// and goes on until `go.txt` is there unless ended with its engine.
 fn command_that_waits(machine: &Machine) -> Value {
     let folder = machine.world.directory();
     let command = format!(
-        "cd '{}'; echo begun >> ran.txt; for i in $(seq 300); do [ -e go.txt ] && break; sleep 0.1; done; \
+        "cd '{}'; printf '%s\\n' \"$$\" >> pid.txt; echo begun >> ran.txt; \
+         for i in $(seq 300); do [ -e go.txt ] && break; sleep 0.1; done; \
          echo ended >> ran.txt",
         folder.as_str()
     );
@@ -1297,19 +1299,31 @@ fn ran(machine: &Machine) -> String {
     std::fs::read_to_string(Path::new(machine.world.directory().as_str()).join("ran.txt")).unwrap_or_default()
 }
 
-/// Lets what [`command_that_waits`] come to its end.
-fn lets_it_end(machine: &Machine) {
-    std::fs::write(Path::new(machine.world.directory().as_str()).join("go.txt"), "").unwrap();
-    let until = Instant::now() + ENGINE_PATIENCE;
-    while !ran(machine).ends_with("ended\n") {
-        assert!(Instant::now() < until, "the command did not go on: {}", ran(machine));
-        std::thread::sleep(Duration::from_millis(20));
+/// Verifies that [`command_that_waits`] ended with its engine: no process of it is alive and releasing
+/// `go.txt` never produces `"ended"`.
+fn assert_command_ended_with_engine(machine: &Machine) {
+    let directory = machine.world.directory();
+    let folder = Path::new(directory.as_str());
+    let pids = std::fs::read_to_string(folder.join("pid.txt")).unwrap_or_default();
+    let pids: Vec<&str> = pids.lines().filter(|line| !line.is_empty()).collect();
+    assert!(!pids.is_empty(), "expected command pid in pid.txt");
+    for pid in &pids {
+        let alive = Command::new("/bin/kill").args(["-0", pid]).output().unwrap().status.success();
+        assert!(!alive, "command process {pid} outlived its engine");
     }
+    std::fs::write(folder.join("go.txt"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(ran(machine), "begun\n");
 }
 
-/// A command goes on without the engine that ran it. Nobody says that it failed or did not run: the step says that
-/// its outcome is unknown, and the model hears with the next message, once, to look before it does it again. Nothing
-/// is run a second time by itself.
+fn has_rendered_text(rt: &Runtime<WindowShell>, text: &str) -> bool {
+    rt.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
+}
+
+/// What an engine started ends with it, yet it may have done half of its work before that. Nobody says
+/// that it failed or did not run: the step says `"Outcome unknown"`, the page says the turn was cut off,
+/// and the model hears with the next message, once, to look before it does it again. Nothing is run a
+/// second time by itself.
 #[test]
 fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     let machine = machine("chat-cut");
@@ -1319,11 +1333,12 @@ fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     run.send("build it", SEND);
     run.wait("the command", |_| ran(&machine) == "begun\n");
     run.loses_its_engine();
+    assert!(has_rendered_text(&run.rt, "This turn was cut off. Send a message to go on."), "{:?}", drawn(&run.rt));
     unfold_steps(&mut run.rt);
     let status = |run: &Run| label_of(&run.rt, "conversation/item-tool:call_cut");
     let unknown = Some(String::from("Run of the test Outcome unknown"));
     assert_eq!(status(&run), unknown, "{:?}", drawn(&run.rt));
-    lets_it_end(&machine);
+    assert_command_ended_with_engine(&machine);
     assert_eq!(told(&machine).len(), 1, "nobody is asked without a press");
 
     run.asks("go on", "it is built");
@@ -1335,13 +1350,13 @@ fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     run.asks("and now", "nothing is left");
     assert_eq!(told(&machine).last().unwrap().len(), 4, "it is told once");
     assert_eq!(status(&run), unknown, "nobody looked: {:?}", drawn(&run.rt));
-    assert_eq!(ran(&machine), "begun\nended\n");
+    assert_command_ended_with_engine(&machine);
     run.quits();
 }
 
 /// `engineRestart`, `restore`: what waited is sent at once, before anything else happens in its chat on the engine that
 /// came. It goes out in the tier the chat was in, here outside the fence, and the model hears in one go with it what
-/// became of the command that was left.
+/// became of the command that ended with the previous engine.
 #[test]
 fn a_message_that_waited_is_sent_at_once_on_the_next_engine_as_on_the_one_before() {
     let machine = machine("chat-now-anew");
@@ -1354,6 +1369,8 @@ fn a_message_that_waited_is_sent_at_once_on_the_next_engine_as_on_the_one_before
     run.wait("the command", |_| ran(&machine) == "begun\n");
     run.queues("keep it", &[]);
     run.loses_its_engine();
+    assert!(has_rendered_text(&run.rt, "This turn was cut off. Send a message to go on."), "{:?}", drawn(&run.rt));
+    assert_command_ended_with_engine(&machine);
     let writes = json!({ "command": format!("echo kept >> '{}'", outside.display()), "description": "keep it" });
     machine.gateway.calls_next("call_outside", "shell", &writes);
     machine.gateway.says_next("it is kept");
@@ -1368,7 +1385,7 @@ fn a_message_that_waited_is_sent_at_once_on_the_next_engine_as_on_the_one_before
     let [asked, next, note] = users[1].as_slice() else { panic!("{users:?}") };
     assert_eq!((asked.as_str(), next.as_str()), ("build it", "keep it"), "in one go");
     assert!(note.contains("shell") && note.contains("nobody knows what became of them"), "{note}");
-    lets_it_end(&machine);
+    assert_command_ended_with_engine(&machine);
     run.quits();
 }
 
@@ -1388,6 +1405,8 @@ fn what_waited_behind_the_sum_of_a_chat_goes_out_with_what_became_of_its_command
     run.wait("the command", |_| ran(&machine) == "begun\n");
     run.queues("and then", &[]);
     run.loses_its_engine();
+    assert!(has_rendered_text(&run.rt, "This turn was cut off. Send a message to go on."), "{:?}", drawn(&run.rt));
+    assert_command_ended_with_engine(&machine);
     let before = told(&machine).len();
     machine.gateway.says_next("## Objective\nwhat was said so far");
     machine.gateway.says_next("then that");
@@ -1400,7 +1419,7 @@ fn what_waited_behind_the_sum_of_a_chat_goes_out_with_what_became_of_its_command
     assert_eq!(sent, "and then", "{users:?}");
     assert!(note.contains("nobody knows what became of them"), "{users:?}");
     assert!(waiting(&run.rt).is_empty() && element(&run.rt, WINDOW_ERROR_KEY).is_none());
-    lets_it_end(&machine);
+    assert_command_ended_with_engine(&machine);
     run.quits();
 }
 
@@ -1526,8 +1545,8 @@ fn a_run_that_waited_for_a_command_ends_with_its_engine() {
     refresh(&mut run.rt);
     let result = text_of(&run.rt, "automation/run-0-result");
     assert_eq!(result.as_deref(), Some("The engine ended halfway, so this run wasn’t finished"));
-    lets_it_end(&machine);
-    assert_eq!((runs_of(&run.host).len(), told(&machine).len(), ran(&machine).as_str()), (1, 2, "begun\nended\n"));
+    assert_command_ended_with_engine(&machine);
+    assert_eq!((runs_of(&run.host).len(), told(&machine).len(), ran(&machine).as_str()), (1, 2, "begun\n"));
 
     // The next one starts.
     machine.gateway.says_next("all is well");

@@ -442,6 +442,9 @@ fn exported_diagnosis_strips_user_name_project_path_and_file_name_from_every_log
             "WARN failed for zora.kestrel@acme.example at /home/zora_kestrel/nebula-ledger/quarterly-plan.md:19: EACCES\n",
             "INFO user=zora_kestrel path=./nebula-ledger/quarterly-plan.md\n",
             "INFO escaped=\\/Users\\/zora_kestrel\\/nebula-ledger\\/quarterly-plan.md\n",
+            "WARN message=\"snapshots are off because C:\\\\Users\\\\Zora Kestrel is the home folder\"\n",
+            "WARN opening /Users/zora kestrel/My Notes/quarterly-plan.md in the middle of a sentence\n",
+            "WARN opening /Users/zora kestrel/My Notes/quarterly-plan.md failed status=500\n",
         ),
     )
     .unwrap();
@@ -470,7 +473,16 @@ fn exported_diagnosis_strips_user_name_project_path_and_file_name_from_every_log
     walk(&opened, &mut archived);
     assert!(archived.len() >= 4, "{archived:?}");
 
-    let forbidden = ["zora_kestrel", "zora.kestrel@acme.example", "nebula-ledger", "quarterly-plan.md"];
+    let forbidden = [
+        "zora_kestrel",
+        "zora.kestrel@acme.example",
+        "nebula-ledger",
+        "quarterly-plan.md",
+        "Zora",
+        "Kestrel",
+        "kestrel",
+        "My Notes",
+    ];
     let mut all_text = String::new();
     for file in &archived {
         let name = file.strip_prefix(&opened).unwrap().to_string_lossy();
@@ -481,6 +493,7 @@ fn exported_diagnosis_strips_user_name_project_path_and_file_name_from_every_log
         all_text.push_str(&text);
     }
     assert!(all_text.contains("service=watcher"), "{all_text}");
+    assert!(all_text.contains("status=500"), "{all_text}");
     assert!(all_text.contains(":42:"), "{all_text}");
     assert!(all_text.contains(":19: EACCES"), "{all_text}");
     assert!(all_text.contains("Code Puppy 0."), "{all_text}");

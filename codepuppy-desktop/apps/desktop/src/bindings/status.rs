@@ -30,10 +30,10 @@ use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
-use crate::application::{ClearPart, HostError};
 use crate::application::approval_desk::ApprovalError;
 use crate::application::automation_host::AutomationError;
 use crate::application::extensions_host::CustomizationError;
+use crate::application::{ClearPart, HostError};
 use crate::bindings::workspace;
 use crate::runtime::TaskSubmitError;
 

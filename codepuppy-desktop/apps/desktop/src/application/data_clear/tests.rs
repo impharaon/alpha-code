@@ -275,7 +275,10 @@ fn a_data_clear_names_what_stayed_without_hiding_one_part_behind_another() {
                         panic!("expected named stayed parts in en for {left:?}");
                     };
                     assert!(!zh_words.contains("剩下的内容"), "must name parts instead of generic copy: {zh_words}");
-                    assert!(!en_words.contains("Not everything"), "must name parts instead of generic copy: {en_words}");
+                    assert!(
+                        !en_words.contains("Not everything"),
+                        "must name parts instead of generic copy: {en_words}"
+                    );
                     for (stayed, zh_part, en_part) in [
                         (left.data, "应用数据", "app data"),
                         (left.credentials, "登录凭证或密钥", "sign-ins or keys"),

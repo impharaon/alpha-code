@@ -29,7 +29,8 @@ fn named(names: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
 fn folder() -> FolderOffers {
     let commands = named(&[("init", ""), ("deploy", "Ship the site"), ("my_server:ask", ""), ("other:ask", "")]);
     let skills = named(&[("pdf", "Reads a document"), ("agent-creator", "")]);
-    let agent = |name: &str, role, is_builtin| FolderAgent { name: name.to_owned(), description: None, role, is_builtin };
+    let agent =
+        |name: &str, role, is_builtin| FolderAgent { name: name.to_owned(), description: None, role, is_builtin };
     let resource = |name: &str, uri: &str| FolderResource {
         server: String::from("docs"),
         name: name.to_owned(),
@@ -172,7 +173,8 @@ fn an_at_sign_offers_what_a_message_can_name() {
     );
     assert_eq!(hidden_groups[1], (Some(OfferSection::Subagents), owned(&["@general"])));
 
-    let active_custom = MentioningChat { agent: "writer", is_of_tier: false, is_begun: true, show_custom_agents: false };
+    let active_custom =
+        MentioningChat { agent: "writer", is_of_tier: false, is_begun: true, show_custom_agents: false };
     let active_groups = words(&mentions_for(&folder(), active_custom, "", &[], word));
     assert_eq!(
         active_groups[0],

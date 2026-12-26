@@ -45,7 +45,10 @@ impl Running {
         let left_behind = self.ownership.as_ref().is_none_or(end_engines_left_behind);
         let terminals = self.pty.as_ref().is_none_or(|pty| pty.shutdown(until) == 0);
         let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(until));
-        let runtimes = self.runtimes.as_ref().is_none_or(|runtimes| runtimes.stop_and_wait(until));
+        let runtimes = self
+            .runtimes
+            .as_ref()
+            .is_none_or(|runtimes| runtimes.stop_and_wait(until.saturating_duration_since(Instant::now())));
         let writers =
             self.root_writes.as_deref().is_none_or(|root| crate::composition::local::wait_root_writes(root, until));
         engines && left_behind && terminals && answers && runtimes && writers

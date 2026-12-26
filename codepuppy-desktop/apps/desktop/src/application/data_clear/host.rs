@@ -360,7 +360,10 @@ impl DesktopHost {
         if level == ClearLevel::Data {
             core.runtimes.stop();
             crate::composition::local::cancel_root_writes(core.data_clear.root());
-            let runtimes_done = core.runtimes.handle().is_none_or(|runtimes| runtimes.stop_and_wait(until));
+            let runtimes_done = core
+                .runtimes
+                .handle()
+                .is_none_or(|runtimes| runtimes.stop_and_wait(until.saturating_duration_since(Instant::now())));
             let writers_done = crate::composition::local::wait_root_writes(core.data_clear.root(), until);
             if !runtimes_done || !writers_done {
                 core.data_clear.clear.coordinator.report_failed(generation, ClearSubsystem::BackgroundWriters)?;

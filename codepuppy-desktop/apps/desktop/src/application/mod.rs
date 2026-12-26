@@ -366,8 +366,6 @@ struct HostCore {
     sites: SitesScope,
     tool_rules: ToolRulesScope,
     data_clear: ClearScope,
-    /// Keeps this host's [`WriteGate`] bound to its data root for background writers (`pinned-file`, `login-shell`).
-    _root_writes: crate::composition::local::RootWriteRegistration,
     system: SystemScope,
     runtimes: RuntimesScope,
 }
@@ -552,8 +550,7 @@ impl DesktopHost {
             palette: PaletteScope::default(),
             sites: SitesScope::default(),
             tool_rules: ToolRulesScope::default(),
-            data_clear: ClearScope::start(wiper, engine_database),
-            _root_writes: root_writes,
+            data_clear: ClearScope::start(wiper, engine_database, root_writes),
             system,
             runtimes: RuntimesScope::start(runtimes),
         };

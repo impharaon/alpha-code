@@ -111,9 +111,7 @@ impl HostCore {
             if let (Some(player), Some(sound)) = (sounds, sound) {
                 player.play(&sound).ok();
             }
-            if is_shown
-                && let Some(notices) = notices
-            {
+            if is_shown && let Some(notices) = notices {
                 notices.post(notice);
             }
             Box::new(|_, _, _| None)

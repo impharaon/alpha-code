@@ -730,7 +730,6 @@ impl HostCore {
             own.memory_ended(batch.jobs);
         }
         let sync_changed = batch.context_sync.is_some_and(|sync| own.apply_memory_sync(sync));
-        drop(own);
         if had_jobs {
             self.kernel.redraw();
         }
@@ -2124,7 +2123,12 @@ mod tests {
         }
         assert!(cleared, "background refresh must clear stale memory-context error once writable");
         let limit_file = folder.join(codepuppy_workspace::MEMORY_CONTEXT_LIMIT_FILE);
-        assert_eq!(std::fs::read_to_string(&limit_file).unwrap().trim(), r#"{"maxItems":9}"#);
+        let codepuppy_contracts::storage::RawReadOutcome::Bytes(bytes) =
+            codepuppy_storage::read_raw(&limit_file).unwrap()
+        else {
+            panic!("expected limit.json after background refresh");
+        };
+        assert_eq!(String::from_utf8(bytes).unwrap().trim(), r#"{"maxItems":9}"#);
     }
 
     #[test]

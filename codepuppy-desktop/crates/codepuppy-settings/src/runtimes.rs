@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::Duration;
 
 /// One of them, in the order of the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,9 +73,9 @@ pub trait RuntimesPort: Send + Sync {
     fn fetch(&self, fetch: RuntimeFetch);
     /// Drops any cached on-disk measurements (for example, when the data root is cleared).
     fn reset(&self) {}
-    /// Stops any in-flight downloads belonging to this port and waits until `deadline` for their worker threads
-    /// to finish. Returns whether every worker ended before `deadline`.
-    fn stop_and_wait(&self, _deadline: Instant) -> bool {
+    /// Stops any in-flight downloads belonging to this port and waits at most `wait` for their worker threads
+    /// to finish. Returns whether every worker ended in time.
+    fn stop_and_wait(&self, _wait: Duration) -> bool {
         self.reset();
         true
     }
@@ -221,13 +221,13 @@ impl Runtimes {
         self.port.reset();
     }
 
-    /// Stops all fetches and waits until `deadline` for both the port's download workers and every
+    /// Stops all fetches and waits at most `wait` for both the port's download workers and every
     /// [`RuntimeFetch`] thread to finish. Returns whether none is still running.
-    pub fn stop_and_wait(&self, deadline: Instant) -> bool {
+    pub fn stop_and_wait(&self, wait: Duration) -> bool {
         self.stop_all();
-        let port_done = self.port.stop_and_wait(deadline);
+        let port_done = self.port.stop_and_wait(wait);
         let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = if port_done { wait } else { Duration::ZERO };
         let (active, _) =
             self.idle.wait_timeout_while(active, left, |count| *count > 0).unwrap_or_else(PoisonError::into_inner);
         let fetches_done = *active == 0;

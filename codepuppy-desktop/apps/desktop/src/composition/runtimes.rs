@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_engine::sidecar_wire::PinnedFileFailure;
@@ -111,9 +111,9 @@ impl RuntimesPort for PinnedRuntimes {
         self.measured.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
-    fn stop_and_wait(&self, deadline: Instant) -> bool {
+    fn stop_and_wait(&self, wait: Duration) -> bool {
         self.reset();
-        self.files.stop_and_wait(deadline)
+        self.files.stop_and_wait(Instant::now() + wait)
     }
 }
 
@@ -132,8 +132,8 @@ impl RuntimesPort for Watched<dyn RuntimesPort> {
         self.seam.reset();
     }
 
-    fn stop_and_wait(&self, deadline: Instant) -> bool {
-        self.seam.stop_and_wait(deadline)
+    fn stop_and_wait(&self, wait: Duration) -> bool {
+        self.seam.stop_and_wait(wait)
     }
 }
 

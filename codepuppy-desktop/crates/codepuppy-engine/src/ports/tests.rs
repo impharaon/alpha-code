@@ -1568,12 +1568,8 @@ fn a_folder_says_what_a_message_can_name() {
     let agents: Vec<_> =
         offers.agents.iter().map(|agent| (agent.name.as_str(), agent.role, agent.is_builtin)).collect();
     let primary = |name| (name, AgentRole::Primary, true);
-    let expected = [
-        primary("build"),
-        primary("plan"),
-        ("general", AgentRole::Subagent, true),
-        ("helper", AgentRole::Both, false),
-    ];
+    let expected =
+        [primary("build"), primary("plan"), ("general", AgentRole::Subagent, true), ("helper", AgentRole::Both, false)];
     assert_eq!(agents, expected, "a hidden one is the engine's own business");
     let resources: Vec<_> = offers.resources.iter().map(|resource| resource.uri.as_str()).collect();
     assert_eq!((resources, offers.changed_files), (vec!["docs://guide", "docs://issue/{id}"], vec!["src/a.rs".into()]));

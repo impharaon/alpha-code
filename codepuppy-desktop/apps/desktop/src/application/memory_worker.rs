@@ -131,9 +131,7 @@ fn run_and_carry(
     job: MemoryJob,
 ) -> (MemoryDone, Option<Result<(), HostError>>) {
     let mut done = run(memory, seq, job);
-    let sync = context.map(|context| {
-        context.refresh().map_err(|failure| SettingsError::Unwritten(failure).into())
-    });
+    let sync = context.map(|context| context.refresh().map_err(|failure| SettingsError::Unwritten(failure).into()));
     if let Some(Err(HostError::Settings(SettingsError::Unwritten(failure)))) = &sync
         && matches!(done.purpose, MemoryPurpose::Write(_))
         && done.result.is_ok()
@@ -514,9 +512,8 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!("cp-mem-worker-full-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = codepuppy_contracts::ports::ClockPort::monotonic(&SystemClock::new()).nanos();
+        let dir = std::env::temp_dir().join(format!("cp-mem-worker-full-{stamp}"));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(dir.clone()).unwrap() };
         let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let settings = Arc::new(SettingsService::new(SettingsPortsBox::new(Box::new(composed.settings))));
@@ -565,6 +562,5 @@ mod tests {
         let finished = worker.finish();
         assert_eq!(finished.context_sync, Some(Ok(())));
         assert!(!context.is_due());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -217,7 +217,7 @@ END"#;
         assert!(wait_root_writes(&user.home, Instant::now() + Duration::from_secs(5)), "login-shell must stop");
         {
             let _shut = gate.shut(Instant::now() + Duration::from_secs(1)).expect("gate must shut cleanly");
-            std::fs::remove_file(user.at()).unwrap();
+            sh("rm -f \"$1/kept/shell-env.json\"", &user.home);
         }
         // Even if the shell produces output later, it was cancelled and must not resurrect shell-env.json.
         sh("printf 2 >\"$1/new\" && mv \"$1/new\" \"$1/says\"", &user.home);

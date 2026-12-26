@@ -53,6 +53,8 @@ pub(super) struct ClearScope {
     clear: DataClear,
     /// What the windows held of the data root as its removal began, until some of it was removed.
     left: Option<Left>,
+    /// Keeps this host's [`WriteGate`] bound to its data root for background writers (`pinned-file`, `login-shell`).
+    _root_writes: crate::composition::local::RootWriteRegistration,
 }
 
 /// What a window asks before it clears anything.
@@ -80,8 +82,12 @@ struct Left {
 }
 
 impl ClearScope {
-    pub(super) fn start(wiper: DataRootWiper, engine_database: PathBuf) -> Self {
-        Self { wiper, engine_database, clear: DataClear::default(), left: None }
+    pub(super) fn start(
+        wiper: DataRootWiper,
+        engine_database: PathBuf,
+        root_writes: crate::composition::local::RootWriteRegistration,
+    ) -> Self {
+        Self { wiper, engine_database, clear: DataClear::default(), left: None, _root_writes: root_writes }
     }
 
     /// The folder a clear empties.

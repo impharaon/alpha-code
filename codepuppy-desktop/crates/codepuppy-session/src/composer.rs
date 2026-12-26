@@ -282,8 +282,7 @@ pub fn mentions_for(
         let of_a_tier = codepuppy_contracts::permissions::PermissionTier::ALL;
         !of_a_tier.into_iter().any(|tier| tier.agent_name() == Some(agent.name.as_str()))
     };
-    let is_visible =
-        |agent: &&FolderAgent| chat.show_custom_agents || agent.is_builtin || chat.agent == agent.name;
+    let is_visible = |agent: &&FolderAgent| chat.show_custom_agents || agent.is_builtin || chat.agent == agent.name;
     let agents = || offers.agents.iter().filter(is_own).filter(is_visible);
 
     let mut add = vec![Offer::Attach];

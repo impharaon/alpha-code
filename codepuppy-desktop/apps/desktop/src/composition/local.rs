@@ -71,7 +71,7 @@ impl Default for RootWriteState {
 }
 
 fn normalize_root(root: &Path) -> PathBuf {
-    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    codepuppy_platform::directory_identity(root).map(|id| id.canonical).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn root_states() -> &'static Mutex<HashMap<PathBuf, Arc<RootWriteState>>> {
@@ -833,9 +833,8 @@ mod tests {
 
     #[test]
     fn a_failed_memory_context_refresh_does_not_advance_followed() {
-        let dir = std::env::temp_dir().join(format!("cp-mem-ctx-followed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = codepuppy_contracts::ports::ClockPort::monotonic(&codepuppy_platform::SystemClock::new()).nanos();
+        let dir = std::env::temp_dir().join(format!("cp-mem-ctx-followed-{stamp}"));
         let layout = codepuppy_contracts::layout::DataRootLayout {
             channel: codepuppy_contracts::layout::BuildChannel::Dev,
             root: codepuppy_contracts::layout::DataRoot::new(dir.clone()).unwrap(),
@@ -856,13 +855,13 @@ mod tests {
         assert!(context.is_due(), "fresh context has not synced yet");
 
         let blocker = dir.join(MEMORY_CONTEXT_DIR);
-        std::fs::write(&blocker, b"blocked").unwrap();
+        write_durable(&blocker, b"blocked", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
         assert!(context.refresh().is_err(), "refresh must fail while memory-context is a file");
         assert!(context.is_due(), "failed refresh must not advance followed");
 
-        std::fs::remove_file(&blocker).unwrap();
+        codepuppy_platform::own_files::remove_folder(&dir).unwrap();
         context.refresh().unwrap();
         assert!(!context.is_due(), "successful refresh advances followed");
-        let _ = std::fs::remove_dir_all(&dir);
+        codepuppy_platform::own_files::remove_folder(&dir).unwrap();
     }
 }

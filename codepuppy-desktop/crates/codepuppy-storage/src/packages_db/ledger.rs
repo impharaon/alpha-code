@@ -145,10 +145,7 @@ impl PackagesLedgerStore {
         trust_prompt_version: u32,
     ) -> Result<Option<RecoveredLedger>, PackagesDbError> {
         if matches!(self.ledger, Ledger::NotCreated) {
-            self.ledger = match (self.create)() {
-                Ok(db) => Ledger::Open(Box::new(db)),
-                Err(error) => return Err(error),
-            };
+            self.ledger = Ledger::Open(Box::new((self.create)()?));
             if let Some(recovered) = self.recover(at, false, trust_prompt_version) {
                 return Ok(Some(recovered));
             }

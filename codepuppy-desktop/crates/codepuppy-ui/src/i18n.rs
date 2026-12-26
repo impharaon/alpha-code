@@ -1929,6 +1929,169 @@ messages! {
         zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
         en: "Nothing was imported: the file can’t be read, or has no MCP server, skill or agent in it."
     }
+    CustomizationForeignTitle = "customization.foreign.title" {
+        zh: "从 Claude Code 和 Codex 导入",
+        en: "Import from Claude Code and Codex"
+    }
+    CustomizationForeignEmpty = "customization.foreign.empty" {
+        zh: "没有在 Claude Code 或 Codex 中找到可导入的 MCP 服务器、助手或命令",
+        en: "No MCP servers, agents or commands were found in Claude Code or Codex"
+    }
+    CustomizationForeignAction = "customization.foreign.action" {
+        zh: "导入所选项（{}）",
+        en: "Import selected ({})"
+    }
+    CustomizationForeignRescan = "customization.foreign.rescan" { zh: "重新扫描", en: "Rescan" }
+    CustomizationForeignManual = "customization.foreign.manual" {
+        zh: "或导入单个配置文件",
+        en: "Or import a single configuration file"
+    }
+    CustomizationForeignImported = "customization.foreign.imported" {
+        zh: "已导入 {} 项",
+        en: "Imported {} items"
+    }
+    CustomizationForeignPartial = "customization.foreign.partial" {
+        zh: "已导入 {} 项，仍有未导入项，可在列表中查看原因并重试",
+        en: "Imported {} items; some failed—review the reasons below and try again"
+    }
+    CustomizationForeignAllFailed = "customization.foreign.all-failed" {
+        zh: "没有导入任何项，可在列表中查看原因",
+        en: "Nothing was imported; review the reasons below"
+    }
+    CustomizationForeignClaude = "customization.foreign.claude" { zh: "Claude Code", en: "Claude Code" }
+    CustomizationForeignCodex = "customization.foreign.codex" { zh: "Codex", en: "Codex" }
+    CustomizationForeignScopeUser = "customization.foreign.scope.user" { zh: "用户", en: "User" }
+    CustomizationForeignScopeProject = "customization.foreign.scope.project" { zh: "当前项目", en: "This project" }
+    CustomizationForeignKindMcp = "customization.foreign.kind.mcp" { zh: "MCP 服务器", en: "MCP server" }
+    CustomizationForeignKindAgent = "customization.foreign.kind.agent" { zh: "助手", en: "Agent" }
+    CustomizationForeignKindCommand = "customization.foreign.kind.command" { zh: "命令", en: "Command" }
+    CustomizationForeignSource = "customization.foreign.source" { zh: "来源：{}", en: "Source: {}" }
+    CustomizationForeignStatusImported = "customization.foreign.status.imported" { zh: "已导入", en: "Imported" }
+    CustomizationForeignStatusChanged = "customization.foreign.status.changed" {
+        zh: "源文件已变化",
+        en: "Source changed"
+    }
+    CustomizationForeignStatusCannot = "customization.foreign.status.cannot" { zh: "无法导入", en: "Cannot import" }
+    CustomizationForeignStatusDisabledSource = "customization.foreign.status.disabled-source" {
+        zh: "原工具中已停用，导入后保持关闭",
+        en: "Disabled in its source tool; stays off after import"
+    }
+    CustomizationForeignWillInstallAs = "customization.foreign.will-install-as" {
+        zh: "保留原有项，新项以「{}」导入",
+        en: "Existing item kept; will import as “{}”"
+    }
+    CustomizationForeignConflictInstalled = "customization.foreign.conflict.installed" {
+        zh: "已有同名项",
+        en: "Already installed with this name"
+    }
+    CustomizationForeignConflictOther = "customization.foreign.conflict.other" {
+        zh: "与另一来源同名",
+        en: "Same name in another source"
+    }
+    CustomizationForeignConflictScope = "customization.foreign.conflict.scope" {
+        zh: "用户与项目作用域存在同名项",
+        en: "Same name in both user and project scopes"
+    }
+    CustomizationForeignConflictBuiltin = "customization.foreign.conflict.builtin" {
+        zh: "与内置命令同名",
+        en: "Same name as a built-in command"
+    }
+    CustomizationForeignMissingEnv = "customization.foreign.missing-env" {
+        zh: "环境变量未设置：{}",
+        en: "Environment variable not set: {}"
+    }
+    CustomizationForeignUnmappedCapability = "customization.foreign.unmapped.capability" {
+        zh: "未导入不支持的能力：{}",
+        en: "Unsupported capability not imported: {}"
+    }
+    CustomizationForeignUnmappedSetting = "customization.foreign.unmapped.setting" {
+        zh: "未导入不支持的设置：{}",
+        en: "Unsupported setting not imported: {}"
+    }
+    CustomizationForeignUnmappedField = "customization.foreign.unmapped.field" {
+        zh: "已忽略未识别字段：{}",
+        en: "Unrecognized field ignored: {}"
+    }
+    CustomizationForeignReasonTooLarge = "customization.foreign.reason.too-large" {
+        zh: "文件过大，未导入",
+        en: "File is too large"
+    }
+    CustomizationForeignReasonUtf8 = "customization.foreign.reason.utf8" {
+        zh: "文件不是有效的 UTF-8 文本",
+        en: "File is not valid UTF-8 text"
+    }
+    CustomizationForeignReasonJson = "customization.foreign.reason.json" {
+        zh: "JSON 格式无法解析",
+        en: "Invalid JSON format"
+    }
+    CustomizationForeignReasonToml = "customization.foreign.reason.toml" {
+        zh: "TOML 格式无法解析",
+        en: "Invalid TOML format"
+    }
+    CustomizationForeignReasonFrontmatter = "customization.foreign.reason.frontmatter" {
+        zh: "Markdown 头部信息无法解析",
+        en: "Invalid Markdown frontmatter"
+    }
+    CustomizationForeignReasonPath = "customization.foreign.reason.path" {
+        zh: "文件路径不安全",
+        en: "Unsafe file path"
+    }
+    CustomizationForeignReasonEmpty = "customization.foreign.reason.empty" {
+        zh: "定义内容为空",
+        en: "Definition is empty"
+    }
+    CustomizationForeignReasonInstructions = "customization.foreign.reason.instructions" {
+        zh: "缺少助手说明（developer_instructions）",
+        en: "Missing agent instructions (developer_instructions)"
+    }
+    CustomizationForeignReasonMissingFile = "customization.foreign.reason.missing-file" {
+        zh: "引用的配置文件不存在：{}",
+        en: "Referenced config file not found: {}"
+    }
+    CustomizationForeignReasonTransport = "customization.foreign.reason.transport" {
+        zh: "不支持的传输方式：{}",
+        en: "Unsupported transport: {}"
+    }
+    CustomizationForeignReasonMissingEndpoint = "customization.foreign.reason.missing-endpoint" {
+        zh: "缺少启动命令或服务地址",
+        en: "Missing command or server URL"
+    }
+    CustomizationForeignReasonAmbiguousEndpoint = "customization.foreign.reason.ambiguous-endpoint" {
+        zh: "同时包含启动命令和服务地址，无法确定连接方式",
+        en: "Has both a command and a server URL"
+    }
+    CustomizationForeignReasonInvalidField = "customization.foreign.reason.invalid-field" {
+        zh: "字段格式无效：{}",
+        en: "Invalid field: {}"
+    }
+    CustomizationForeignReasonRejected = "customization.foreign.reason.rejected" {
+        zh: "转换后的配置未通过校验",
+        en: "Converted definition did not pass validation"
+    }
+    CustomizationForeignFailKeyStore = "customization.foreign.fail.key-store" {
+        zh: "系统钥匙串不可用，密钥未写入，该项未导入",
+        en: "System keychain unavailable; secret not saved and item not imported"
+    }
+    CustomizationForeignFailSecretTooLarge = "customization.foreign.fail.secret-too-large" {
+        zh: "密钥超出长度限制，该项未导入",
+        en: "Secret exceeds maximum length; item not imported"
+    }
+    CustomizationForeignFailConflict = "customization.foreign.fail.conflict" {
+        zh: "已有同名组件冲突，该项未导入",
+        en: "Component name conflict; item not imported"
+    }
+    CustomizationForeignFailProjectClosed = "customization.foreign.fail.project-closed" {
+        zh: "原项目已切换或关闭，该项未导入",
+        en: "Original project is no longer open; item not imported"
+    }
+    CustomizationForeignFailWrite = "customization.foreign.fail.write" {
+        zh: "写入本地存储失败，该项未导入",
+        en: "Failed to write to local storage; item not imported"
+    }
+    CustomizationForeignFailInvalid = "customization.foreign.fail.invalid" {
+        zh: "该项配置未通过校验，未导入",
+        en: "Item did not pass validation; not imported"
+    }
     CustomizationReopen = "customization.reopen" {
         zh: "扩展记录还没恢复，请重新打开应用",
         en: "Your extensions haven’t recovered yet. Reopen the app."

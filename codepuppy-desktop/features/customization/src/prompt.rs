@@ -1,8 +1,6 @@
 //! What the page asks the user: to agree to an install, to a skill of a connector, and the dialogs the user opens.
 
-use codepuppy_ui::components::{
-    Banner, Button, ConsentDialog, ConsentItem, Dialog, InlineNotice, SettingGroup, SettingRow, TextField,
-};
+use codepuppy_ui::components::{Banner, Button, ConsentDialog, ConsentItem, InlineNotice, SettingGroup, SettingRow};
 use codepuppy_ui::{IconName, Tone};
 
 use super::*;
@@ -45,26 +43,12 @@ fn requested(prompt: &InstallPrompt) -> Node {
         .into()
 }
 
-/// Where the user names a file of another tool to import: an MCP configuration, a skill or an agent.
-fn import(path: &str) -> Node {
-    let field = TextField::new(IMPORT_INPUT_KEY, Message::CustomizationImportPath, path).submit(IMPORT);
-    let start = Button::primary(IMPORT_KEY, Message::CustomizationImport).enabled(!path.trim().is_empty());
-    Dialog::new("customization/import", Message::CustomizationImport)
-        .close(CLOSE_DIALOG)
-        .children(nodes![field])
-        .footer(nodes![
-            Button::ghost("customization/import-cancel", Message::CommonCancel).press(CLOSE_DIALOG),
-            start.press(IMPORT),
-        ])
-        .into()
-}
-
 /// The one dialog that is open. What somebody waits for an answer to comes first.
 pub(crate) fn dialog(props: &ViewProps) -> Option<Node> {
     let asked = props.consent.as_ref().map(consent).or_else(|| props.requested.as_ref().map(requested));
     asked.or_else(|| match props.dialog? {
         PageDialog::Options => options::dialog(&props.package()?.1.about.name, &props.options),
-        PageDialog::Import => Some(import(&props.import_path)),
+        PageDialog::Import => Some(foreign::dialog(props)),
         PageDialog::Rewrite(at) => builtin::rewrite(props, at),
         PageDialog::DisableDefault => Some(builtin::ask_ban()),
         PageDialog::Defaults => Some(builtin::ask_defaults()),

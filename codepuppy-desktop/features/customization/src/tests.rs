@@ -1046,3 +1046,109 @@ fn intents_only_apply_to_what_is_shown() {
     let switched = intent_action(&broken, UiIntent::Choose { listbox: INSTALLED_SWITCH, index: 0 });
     assert_eq!(switched, None, "what keeps crashing is let back in and not switched");
 }
+
+#[test]
+fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection() {
+    let sample_rows = || {
+        vec![
+            ForeignRowView {
+                name: String::from("github"),
+                install_name: String::from("github-claude"),
+                tool: Message::CustomizationForeignClaude,
+                scope: Message::CustomizationForeignScopeUser,
+                kind: Message::CustomizationForeignKindMcp,
+                source_file: String::from("/home/u/.claude.json"),
+                status: ForeignRowStatus::New,
+                selected: true,
+                disabled_in_source: false,
+                notes: vec![
+                    Message::CustomizationForeignConflictInstalled.into(),
+                    ChoiceLabel::Text(String::from("环境变量未设置：ORG_SLUG")),
+                ],
+                failure: None,
+                live_status: None,
+            },
+            ForeignRowView {
+                name: String::from("review"),
+                install_name: String::from("review-codex"),
+                tool: Message::CustomizationForeignCodex,
+                scope: Message::CustomizationForeignScopeProject,
+                kind: Message::CustomizationForeignKindCommand,
+                source_file: String::from("/work/app/.codex/prompts/review.md"),
+                status: ForeignRowStatus::Changed,
+                selected: false,
+                disabled_in_source: false,
+                notes: vec![Message::CustomizationForeignConflictBuiltin.into()],
+                failure: Some(Message::CustomizationForeignFailKeyStore),
+                live_status: Some(RuntimeStatus::Enabled),
+            },
+            ForeignRowView {
+                name: String::from("done-agent"),
+                install_name: String::from("done-agent"),
+                tool: Message::CustomizationForeignClaude,
+                scope: Message::CustomizationForeignScopeUser,
+                kind: Message::CustomizationForeignKindAgent,
+                source_file: String::from("/home/u/.claude/agents/done-agent.md"),
+                status: ForeignRowStatus::Imported,
+                selected: false,
+                disabled_in_source: false,
+                notes: Vec::new(),
+                failure: None,
+                live_status: Some(RuntimeStatus::Ready),
+            },
+            ForeignRowView {
+                name: String::from("bad-ws"),
+                install_name: String::from("bad-ws"),
+                tool: Message::CustomizationForeignClaude,
+                scope: Message::CustomizationForeignScopeUser,
+                kind: Message::CustomizationForeignKindMcp,
+                source_file: String::from("/home/u/.claude.json"),
+                status: ForeignRowStatus::Unimportable(Message::CustomizationForeignReasonMissingEndpoint.into()),
+                selected: false,
+                disabled_in_source: true,
+                notes: Vec::new(),
+                failure: None,
+                live_status: None,
+            },
+        ]
+    };
+
+    for foreign in [
+        ForeignImportView { phase: ForeignPhase::Loading, rows: Vec::new() },
+        ForeignImportView { phase: ForeignPhase::Ready, rows: Vec::new() },
+        ForeignImportView { phase: ForeignPhase::Ready, rows: sample_rows() },
+        ForeignImportView { phase: ForeignPhase::Importing, rows: sample_rows() },
+    ] {
+        let props = ViewProps { dialog: Some(PageDialog::Import), foreign, ..full() };
+        let tree = view(&props);
+        assert_eq!(tree.validate(), Ok(()), "{props:?}");
+        for locale in Locale::ALL {
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
+        }
+    }
+
+    let props = ViewProps {
+        dialog: Some(PageDialog::Import),
+        foreign: ForeignImportView { phase: ForeignPhase::Ready, rows: sample_rows() },
+        ..full()
+    };
+    let mut rt = runtime(props.clone());
+    assert_eq!(press(&mut rt, &foreign_check_key(0)), Some(FeatureAction::ToggleForeign(0)));
+    assert_eq!(press(&mut rt, &foreign_check_key(1)), Some(FeatureAction::ToggleForeign(1)));
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 2 }), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 3 }), None);
+    assert_eq!(press(&mut rt, FOREIGN_IMPORT_KEY), Some(FeatureAction::ImportForeign));
+    assert_eq!(press(&mut rt, FOREIGN_RESCAN_KEY), Some(FeatureAction::RefreshForeign));
+    assert_eq!(says(&rt, &format!("{}:rename", foreign_row_key(0))).1, "保留原有项，新项以「github-claude」导入");
+    assert_eq!(says(&rt, &format!("{}:live", foreign_row_key(2))).1, "已就绪");
+
+    // While importing, double press and toggle are refused.
+    let importing = ViewProps {
+        dialog: Some(PageDialog::Import),
+        foreign: ForeignImportView { phase: ForeignPhase::Importing, rows: sample_rows() },
+        ..full()
+    };
+    assert_eq!(intent_action(&importing, UiIntent::Command("customization.foreign.import")), None);
+    assert_eq!(intent_action(&importing, UiIntent::Choose { listbox: FOREIGN_TOGGLE, index: 0 }), None);
+    assert!(a11y(&runtime(importing), FOREIGN_IMPORT_KEY).is_disabled());
+}

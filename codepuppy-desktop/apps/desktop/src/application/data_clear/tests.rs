@@ -494,7 +494,8 @@ fn a_retry_wipe_that_cannot_begin_keeps_earlier_stayed_parts() {
 fn closing_the_asking_window_delivers_clear_outcome_to_the_next_settings_window() {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 
-    let stamp = codepuppy_contracts::ports::ClockPort::monotonic(&codepuppy_platform::SystemClock::new()).nanos();
+    let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+    let stamp = own.as_str();
     let root = std::env::temp_dir().join(format!("cp-clear-closed-win-{stamp}"));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
     let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -558,7 +559,8 @@ fn a_stuck_log_writer_does_not_hang_clear_beyond_its_deadline() {
         fn go_on(&self) {}
     }
 
-    let stamp = codepuppy_contracts::ports::ClockPort::monotonic(&codepuppy_platform::SystemClock::new()).nanos();
+    let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+    let stamp = own.as_str();
     let root = std::env::temp_dir().join(format!("cp-clear-stuck-log-{stamp}"));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
     let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();

@@ -857,7 +857,8 @@ mod tests {
 
     #[test]
     fn a_failed_memory_context_refresh_does_not_advance_followed() {
-        let stamp = codepuppy_contracts::ports::ClockPort::monotonic(&codepuppy_platform::SystemClock::new()).nanos();
+        let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let stamp = own.as_str();
         let dir = std::env::temp_dir().join(format!("cp-mem-ctx-followed-{stamp}"));
         let layout = codepuppy_contracts::layout::DataRootLayout {
             channel: codepuppy_contracts::layout::BuildChannel::Dev,

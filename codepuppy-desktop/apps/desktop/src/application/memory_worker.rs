@@ -531,7 +531,8 @@ mod tests {
             }
         }
 
-        let stamp = codepuppy_contracts::ports::ClockPort::monotonic(&SystemClock::new()).nanos();
+        let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let stamp = own.as_str();
         let dir = std::env::temp_dir().join(format!("cp-mem-worker-full-{stamp}"));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(dir.clone()).unwrap() };
         let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -593,7 +594,8 @@ mod tests {
         use crate::composition::SettingsPortsBox;
         use crate::composition::local::{DesktopWorkspaces, HostWorkspaces, LexicalWorkspaces};
 
-        let stamp = codepuppy_contracts::ports::ClockPort::monotonic(&SystemClock::new()).nanos();
+        let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let stamp = own.as_str();
         let dir = std::env::temp_dir().join(format!("cp-mem-worker-unread-full-{stamp}"));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(dir.clone()).unwrap() };
         let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -623,11 +625,11 @@ mod tests {
                 request: MemoryRequest::Read,
             });
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while context.is_due() && Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while worker.lane.gauge().load().unread < QUEUE_CAPACITY {
+            assert!(Instant::now() < deadline, "all 64 jobs end: {:?}", worker.lane.gauge().load());
             std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(25));
         assert!(!context.is_due(), "all 64 jobs completed and refreshed context");
 
         // Mutate settings so a newer refresh becomes due while all 64 unread outcomes still occupy capacity.

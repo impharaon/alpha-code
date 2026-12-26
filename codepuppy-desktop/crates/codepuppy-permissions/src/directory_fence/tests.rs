@@ -21,6 +21,7 @@ enum DirFault {
     GrantAmbiguous,
     PersistFolder,
     PersistAndRevoke,
+    PersistAndRefuseRevoke,
     StatMissing,
 }
 
@@ -94,11 +95,17 @@ impl DirectoryApprovalPorts for World {
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
         let directories: Vec<&str> = directories.iter().map(CanonicalDirectory::as_str).collect();
         self.log(format!("revoke:{}", directories.join(",")));
-        if *self.fault.lock().unwrap() == DirFault::PersistAndRevoke {
-            return Err(MutationFailure::Ambiguous {
-                correlation_id: String::from("fence-revoke"),
-                cause: AmbiguousCause::Timeout,
-            });
+        match *self.fault.lock().unwrap() {
+            DirFault::PersistAndRevoke => {
+                return Err(MutationFailure::Ambiguous {
+                    correlation_id: String::from("fence-revoke"),
+                    cause: AmbiguousCause::Timeout,
+                });
+            }
+            DirFault::PersistAndRefuseRevoke => {
+                return Err(MutationFailure::definite(FenceGrantFailure::Refused));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -110,7 +117,10 @@ impl DirectoryApprovalPorts for World {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let selectors: Vec<_> = rules.iter().map(|rule| &rule.selector).collect();
         self.log(format!("folder-rule:{selectors:?}"));
-        if matches!(*self.fault.lock().unwrap(), DirFault::PersistFolder | DirFault::PersistAndRevoke) {
+        if matches!(
+            *self.fault.lock().unwrap(),
+            DirFault::PersistFolder | DirFault::PersistAndRevoke | DirFault::PersistAndRefuseRevoke
+        ) {
             return Err(MutationFailure::definite(StorageFailure::StorageFull));
         }
         Ok(())
@@ -583,6 +593,56 @@ fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecti
     service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
     assert_eq!(&world.calls()[6..], ["revoke", "rejecting", "reject", "cleared"]);
     assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+
+    // 3) Save fails AND immediate revoke is Refused: folder stays tracked as open; first Deny while still Refused
+    // fails with FenceGrantFailed without dismissing; second Deny once engine confirms close settles cleanly.
+    let world = World::new(&shown_target());
+    world.fail(DirFault::PersistAndRefuseRevoke);
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert!(service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert_eq!(
+        service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
+        Err(DomainError::FenceGrantFailed),
+        "Deny must not say closed when engine refused the narrower fence"
+    );
+    assert!(service.snapshot().pending.contains_key(&request("per_1")), "card stays open for retry");
+    world.fail(DirFault::None);
+    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+}
+
+#[test]
+fn opened_directories_only_closes_a_folder_once_the_engine_confirms_applied() {
+    let one = dir("/outside/one");
+    let mut opened = OpenedDirectories::default();
+    let plan = match opened.plan_open(std::slice::from_ref(&one), |_| false, |_| true) {
+        OpenFencePlan::Revise(plan) => plan,
+        other => panic!("expected Revise, got {other:?}"),
+    };
+    assert_eq!((opened.next_revision(), plan.minimal()), (1, std::slice::from_ref(&one)));
+    opened.finish_open(plan, FenceRevisionOutcome::Applied);
+    assert_eq!(opened.directories(), std::slice::from_ref(&one));
+
+    // Refused close must NOT drop `one` from `directories` or `counts`: the next press must still revise!
+    for unapplied in [FenceRevisionOutcome::Refused, FenceRevisionOutcome::Unconfirmed] {
+        let close = match opened.plan_close(std::slice::from_ref(&one), |_| true) {
+            CloseFencePlan::Revise(plan) => plan,
+            CloseFencePlan::AlreadyClosed => panic!("folder must still count as open after {unapplied:?}"),
+        };
+        assert!(close.minimal().is_empty());
+        opened.finish_close(close, unapplied);
+        assert_eq!(opened.directories(), std::slice::from_ref(&one));
+    }
+
+    // Confirmed close finally drops `one`, and a further close needs no revision.
+    let close = match opened.plan_close(std::slice::from_ref(&one), |_| true) {
+        CloseFencePlan::Revise(plan) => plan,
+        CloseFencePlan::AlreadyClosed => panic!("expected Revise until Applied"),
+    };
+    opened.finish_close(close, FenceRevisionOutcome::Applied);
+    assert!(opened.directories().is_empty());
+    assert_eq!(opened.plan_close(std::slice::from_ref(&one), |_| true), CloseFencePlan::AlreadyClosed);
 }
 
 #[test]

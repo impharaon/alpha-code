@@ -64,7 +64,9 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
-use codepuppy_permissions::directory_fence::{directory_covers, push_uncovered_directory};
+use codepuppy_permissions::directory_fence::{
+    CloseFencePlan, FenceRevisionOutcome, OpenFencePlan, OpenedDirectories, directory_covers,
+};
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
@@ -1327,7 +1329,7 @@ impl FenceInputs {
 pub(super) struct LiveFence {
     inputs: FenceInputs,
     /// Held while the engine takes a revision: each holds everything the ones before it opened.
-    opened: Mutex<Opened>,
+    opened: Mutex<OpenedDirectories>,
 }
 
 impl LiveFence {
@@ -1338,7 +1340,7 @@ impl LiveFence {
 
     /// The same with `places` open too, for one command. What is protected stays closed in them.
     fn profile_with(&self, places: &[OpenPlace]) -> Option<String> {
-        let opened = lock(&self.opened).directories.clone();
+        let opened = lock(&self.opened).directories().to_vec();
         self.inputs.compile_with(&opened, places).map(|(profile, _)| profile)
     }
 
@@ -1380,78 +1382,44 @@ impl LiveFence {
         if !self.listed().is_some_and(|listed| wanted.iter().all(|directory| is_made(directory, &listed))) {
             return DirectoryOpened::Refused;
         }
-        let mut check = opened.directories.clone();
-        for directory in wanted {
-            if !check.contains(directory) {
-                check.push(directory.clone());
-            }
-        }
+        let check = opened.candidate_open(wanted);
         let Some((_, check_writes)) = self.inputs.compile(&check) else { return DirectoryOpened::Refused };
         if !wanted.iter().all(|directory| check_writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
-        let mut unique = Vec::new();
-        for directory in wanted {
-            if !unique.contains(directory) {
-                unique.push(directory.clone());
-            }
-        }
-        if is_open(&unique, in_force) {
-            for directory in unique {
-                if let Some(count) = opened.counts.get_mut(&directory) {
-                    *count += 1;
-                }
-            }
-            return DirectoryOpened::Opened;
-        }
-        let mut directories = opened.directories.clone();
-        let mut tracked = Vec::new();
-        for directory in &unique {
-            if is_open(std::slice::from_ref(directory), in_force) {
-                if opened.counts.contains_key(directory) {
-                    tracked.push(directory.clone());
-                }
-                continue;
-            }
-            if directories
-                .iter()
-                .any(|existing| check_writes.writable.contains(existing) && directory_covers(existing, directory))
-            {
-                continue;
-            }
-            directories
-                .retain(|existing| opened.counts.contains_key(existing) || !directory_covers(directory, existing));
-            directories.push(directory.clone());
-            tracked.push(directory.clone());
-        }
-        let mut minimal = Vec::new();
-        for directory in &directories {
-            if check_writes.writable.contains(directory) {
-                push_uncovered_directory(&mut minimal, directory.clone());
-            }
-        }
-        let Some((profile, writes)) = self.inputs.compile(&minimal) else { return DirectoryOpened::Refused };
+        let pending = match opened.plan_open(
+            wanted,
+            |dirs| is_open(dirs, in_force),
+            |dir| check_writes.writable.contains(dir),
+        ) {
+            OpenFencePlan::AlreadyOpen => return DirectoryOpened::Opened,
+            OpenFencePlan::Revise(pending) => pending,
+        };
+        let Some((profile, writes)) = self.inputs.compile(pending.minimal()) else { return DirectoryOpened::Refused };
         if !wanted.iter().all(|directory| writes.writable.iter().any(|root| directory_covers(root, directory))) {
             return DirectoryOpened::Refused;
         }
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
-        opened.revision = opened.revision.saturating_add(1);
-        let revision = opened.revision;
+        let revision = opened.next_revision();
         // One that is not there now is kept, and open again in the next fence that finds it.
-        let granted = minimal.into_iter().filter(|directory| writes.writable.contains(directory)).collect();
+        let granted = pending
+            .minimal()
+            .iter()
+            .filter(|directory| writes.writable.contains(directory))
+            .cloned()
+            .collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
-                for directory in tracked {
-                    *opened.counts.entry(directory).or_insert(0) += 1;
-                }
-                opened.directories = directories;
-                opened.unconfirmed = false;
+                opened.finish_open(pending, FenceRevisionOutcome::Applied);
                 *lock(in_force) = Some(WriteFence { revision, ..writes });
                 DirectoryOpened::Opened
             }
-            RevisionDelivery::Refused => DirectoryOpened::Refused,
+            RevisionDelivery::Refused => {
+                opened.finish_open(pending, FenceRevisionOutcome::Refused);
+                DirectoryOpened::Refused
+            }
             RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => {
-                opened.unconfirmed = true;
+                opened.finish_open(pending, FenceRevisionOutcome::Unconfirmed);
                 DirectoryOpened::Unconfirmed
             }
         }
@@ -1459,7 +1427,7 @@ impl LiveFence {
 
     /// Closes `unwanted` again by pushing a revised fence without them when rolling back an unsaved
     /// persistent grant or unconfirmed open. Directories still held by an earlier grant or startup
-    /// rule remain open.
+    /// rule remain open, and a refused or unanswered revision leaves the directory counted as open.
     fn close(
         &self,
         unwanted: &[CanonicalDirectory],
@@ -1467,50 +1435,35 @@ impl LiveFence {
         revise: impl FnOnce(FenceRevision) -> RevisionDelivery,
     ) -> DirectoryOpened {
         let mut opened = lock(&self.opened);
-        let mut unique = Vec::new();
-        for directory in unwanted {
-            if !unique.contains(directory) {
-                unique.push(directory.clone());
-            }
-        }
-        let mut changed = false;
-        for directory in &unique {
-            if let Some(count) = opened.counts.get_mut(directory) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    opened.counts.remove(directory);
-                    opened.directories.retain(|kept| kept != directory);
-                    changed = true;
-                }
-            }
-        }
-        if !changed && !opened.unconfirmed {
-            return DirectoryOpened::Opened;
-        }
-        let Some((_, check_writes)) = self.inputs.compile(&opened.directories) else {
+        let Some((_, check_writes)) = self.inputs.compile(opened.directories()) else {
             return DirectoryOpened::Refused;
         };
-        let mut minimal = Vec::new();
-        for directory in &opened.directories {
-            if check_writes.writable.contains(directory) {
-                push_uncovered_directory(&mut minimal, directory.clone());
-            }
-        }
-        let Some((profile, writes)) = self.inputs.compile(&minimal) else {
+        let pending = match opened.plan_close(unwanted, |dir| check_writes.writable.contains(dir)) {
+            CloseFencePlan::AlreadyClosed => return DirectoryOpened::Opened,
+            CloseFencePlan::Revise(pending) => pending,
+        };
+        let Some((profile, writes)) = self.inputs.compile(pending.minimal()) else {
             return DirectoryOpened::Refused;
         };
-        opened.revision = opened.revision.saturating_add(1);
-        let revision = opened.revision;
-        let granted = minimal.into_iter().filter(|directory| writes.writable.contains(directory)).collect();
+        let revision = opened.next_revision();
+        let granted = pending
+            .minimal()
+            .iter()
+            .filter(|directory| writes.writable.contains(directory))
+            .cloned()
+            .collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
-                opened.unconfirmed = false;
+                opened.finish_close(pending, FenceRevisionOutcome::Applied);
                 *lock(in_force) = Some(WriteFence { revision, ..writes });
                 DirectoryOpened::Opened
             }
-            RevisionDelivery::Refused => DirectoryOpened::Refused,
+            RevisionDelivery::Refused => {
+                opened.finish_close(pending, FenceRevisionOutcome::Refused);
+                DirectoryOpened::Refused
+            }
             RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => {
-                opened.unconfirmed = true;
+                opened.finish_close(pending, FenceRevisionOutcome::Unconfirmed);
                 DirectoryOpened::Unconfirmed
             }
         }
@@ -1539,15 +1492,6 @@ fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) 
         wanted.iter().all(|directory| fence.writable.iter().any(|root| directory_covers(root, directory)))
     };
     lock(in_force).as_ref().is_some_and(is_open)
-}
-
-#[derive(Default)]
-struct Opened {
-    /// The last number a revision was sent under, whatever became of it.
-    revision: u64,
-    directories: Vec<CanonicalDirectory>,
-    counts: BTreeMap<CanonicalDirectory, usize>,
-    unconfirmed: bool,
 }
 
 /// The models an engine is started with (`codepuppy-applied-catalog.json`). Without a list of the direct
@@ -2968,6 +2912,61 @@ pub(crate) mod tests {
             &(8, vec![one, two, four, five, six, three, seven]),
             "sub-folder of open parent must not add a grant of its own"
         );
+        sh("rm -r \"$1\"", &root);
+    }
+
+    #[test]
+    fn a_folder_whose_closing_was_refused_or_unanswered_stays_open_and_is_asked_to_close_again() {
+        let root = own_executable().unwrap().with_extension("live-fence-close");
+        let fence = fence_below(&root);
+        let one = folder(&root, "work/one");
+        let in_force = Mutex::new(Some(WriteFence::default()));
+        let sent = Mutex::new(Vec::new());
+        let writes =
+            |dir: &CanonicalDirectory| lock(&in_force).as_ref().is_some_and(|active| active.writable.contains(dir));
+
+        assert_eq!(
+            fence.open(std::slice::from_ref(&one), &in_force, |rev| {
+                lock(&sent).push((rev.revision, rev.granted));
+                RevisionDelivery::Applied
+            }),
+            DirectoryOpened::Opened
+        );
+        assert!(writes(&one));
+
+        // First rollback close is Refused by the engine: folder still counts as open.
+        assert_eq!(
+            fence.close(std::slice::from_ref(&one), &in_force, |rev| {
+                lock(&sent).push((rev.revision, rev.granted));
+                RevisionDelivery::Refused
+            }),
+            DirectoryOpened::Refused
+        );
+        assert!(writes(&one), "refused fence revision leaves folder writable in force");
+
+        // Second close is Unanswered: still counts as open.
+        assert_eq!(
+            fence.close(std::slice::from_ref(&one), &in_force, |rev| {
+                lock(&sent).push((rev.revision, rev.granted));
+                RevisionDelivery::Unanswered
+            }),
+            DirectoryOpened::Unconfirmed
+        );
+        assert!(writes(&one));
+
+        // Third close is Applied: MUST send the narrower revision (granted == []) and close the folder.
+        let before = lock(&sent).len();
+        assert_eq!(
+            fence.close(std::slice::from_ref(&one), &in_force, |rev| {
+                lock(&sent).push((rev.revision, rev.granted));
+                RevisionDelivery::Applied
+            }),
+            DirectoryOpened::Opened
+        );
+        assert_eq!(lock(&sent).len(), before + 1, "subsequent close after Refused must re-send narrower revision");
+        assert!(lock(&sent).last().unwrap().1.is_empty(), "narrowed fence grants no extra directory");
+        assert!(!writes(&one), "confirmed close removes folder from in-force WriteFence");
+        sh("rm -r \"$1\"", &root);
     }
 
     /// A late word of an engine that was let go, or of one that never was, measures nothing.

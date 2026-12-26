@@ -680,3 +680,109 @@ fn the_grace_period_begins_after_each_terminate_request_is_sent_and_is_measured(
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned_children_stay() {
+    let stamp = |t: u64| unix_sys::ProcessStamp { abstime: Some(t), start_us: t };
+    let row = |pid: u32, ppid: u32, pgid: u32, t: u64, is_born_of_system: bool| unix_sys::UnixProcess {
+        pid,
+        ppid,
+        pgid,
+        stamp: stamp(t),
+        started_key: t,
+        is_born_of_system,
+    };
+
+    let host = row(10, 1, 10, 100, true);
+    let leader = row(20, 10, 20, 200, false);
+    // `code .` / `open -n -a ... --env CODEPUPPY_PROCESS_TREE=...`: carries our mark, born of launchd.
+    let marked_editor = row(30, 1, 30, 300, true);
+    // Child of a command whose launcher exited: parent is now 1, carry mark, NOT born of launchd.
+    let marked_orphan = row(40, 1, 40, 310, false);
+    // Born of system while sharing our process group or parent id.
+    let grouped_system = row(50, 1, 20, 320, true);
+    let parented_system = row(60, 20, 60, 330, true);
+
+    let mut descent = UnixDescent {
+        leader_pid: leader.pid,
+        leader_stamp: Some(leader.stamp),
+        leader_started_key: leader.started_key,
+        mark_entry: Some(b"CODEPUPPY_PROCESS_TREE=10-1".to_vec()),
+        members: BTreeMap::from([(leader.pid, leader)]),
+        groups: BTreeMap::from([(leader.pgid, leader.stamp)]),
+    };
+
+    let (_, _, live_proven) = descent.refresh_from(
+        vec![host, leader, marked_editor, marked_orphan, grouped_system, parented_system],
+        host.pid,
+        |pid, entry| entry == b"CODEPUPPY_PROCESS_TREE=10-1" && matches!(pid, 30 | 40),
+    );
+    let proven_pids: Vec<u32> = live_proven.iter().map(|p| p.pid).collect();
+    assert_eq!(
+        proven_pids,
+        vec![20, 40],
+        "marked or grouped processes born of system must never be claimed, while orphaned children stay ours"
+    );
+    assert!(!descent.groups.contains_key(&30), "a system-born process's group must not be recorded");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_kernel_distinguishes_a_process_born_of_launchd_from_an_orphaned_child() {
+    let ps = Command::new("/bin/ps").args(["-axo", "uid=,pid=,ppid=,comm="]).output().unwrap();
+    let text = String::from_utf8_lossy(&ps.stdout);
+    let my_uid_out = Command::new("/usr/bin/id").arg("-u").output().unwrap();
+    let my_uid: u32 = String::from_utf8_lossy(&my_uid_out.stdout).trim().parse().unwrap();
+
+    let system_pid = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let uid: u32 = parts.next()?.parse().ok()?;
+            let pid: u32 = parts.next()?.parse().ok()?;
+            let ppid: u32 = parts.next()?.parse().ok()?;
+            let comm = parts.next()?;
+            (uid == my_uid
+                && ppid == 1
+                && (comm.ends_with("/cfprefsd")
+                    || comm.ends_with("/distnoted")
+                    || comm.ends_with("/UserEventAgent")
+                    || comm.contains("loginwindow.app")))
+            .then_some(pid)
+        })
+        .next()
+        .expect("at least one user daemon born of launchd runs on macOS");
+    let sys_info = unix_sys::process_of(system_pid).expect("system daemon is readable");
+    assert_eq!(sys_info.ppid, 1);
+    assert!(sys_info.is_born_of_system, "daemon {system_pid} started by launchd must report is_born_of_system=true");
+
+    // Spawn a launcher that waits for its child's `posix_spawn`/`execve` (`'spawn'` event) and then
+    // exits immediately so launchd adopts the already-exec'd orphan (`ppid == 1`, `p_puniqueid != 1`).
+    let node = node_on_path();
+    let mut launcher = Command::new(&node)
+        .args([
+            "-e",
+            "const { spawn } = require('node:child_process'); \
+             const c = spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' }); \
+             c.on('spawn', () => { process.stdout.write(String(c.pid) + '\\n', () => process.exit(0)); });",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(launcher.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let orphan_pid: u32 = line.trim().parse().unwrap();
+    let _guard = KillGroup(orphan_pid);
+    let _ = launcher.wait();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ppid_of(orphan_pid) != Some(1) {
+        assert!(Instant::now() < deadline, "orphan was never reparented to launchd");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let orphan_info = unix_sys::process_of(orphan_pid).expect("orphan child is readable");
+    assert_eq!(orphan_info.ppid, 1, "orphan now has parent launchd");
+    assert!(!orphan_info.is_born_of_system, "orphan left by its parent was NOT born of launchd");
+    let _ = Command::new("/bin/kill").args(["-KILL", &orphan_pid.to_string()]).output();
+}

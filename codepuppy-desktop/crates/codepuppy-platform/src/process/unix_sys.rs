@@ -59,6 +59,8 @@ pub(super) struct UnixProcess {
     pub stamp: ProcessStamp,
     /// Approximate start in Unix seconds (on macOS) or monotonic ticks (on Linux), for fast filtering.
     pub started_key: u64,
+    /// True when the kernel records that PID 1 (`launchd`) forked this process directly.
+    pub is_born_of_system: bool,
 }
 
 /// Looks up `(pid, expected)` in the kernel right before `kill(2)` and sends `SIGTERM` or `SIGKILL`
@@ -141,10 +143,13 @@ mod imp {
 
     const PROC_UID_ONLY: u32 = 4;
     const PROC_PIDTBSDINFO: c_int = 3;
+    const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
     const RUSAGE_INFO_V4: c_int = 4;
     const BSDINFO_BYTES: usize = 136;
+    const UNIQIDENTIFIERINFO_BYTES: usize = 56;
     const RUSAGE_V4_BYTES: usize = 296;
     const SZOMB: u32 = 5;
+    const LAUNCHD_UNIQUEID: u64 = 1;
 
     const OFFSET_STATUS: usize = 4;
     const OFFSET_PID: usize = 12;
@@ -152,6 +157,7 @@ mod imp {
     const OFFSET_PGID: usize = 100;
     const OFFSET_START_SEC: usize = 120;
     const OFFSET_START_USEC: usize = 128;
+    const OFFSET_P_PUNIQUEID: usize = 24;
     const OFFSET_BORN_ABSTIME: usize = 80;
 
     const CTL_KERN: c_int = 1;
@@ -192,6 +198,23 @@ mod imp {
         u64_at(&raw, OFFSET_BORN_ABSTIME).filter(|&t| t != 0)
     }
 
+    fn is_born_of_launchd(id: c_int) -> bool {
+        if id <= 1 {
+            return true;
+        }
+        let mut aligned = [0u64; UNIQIDENTIFIERINFO_BYTES.div_ceil(8)];
+        let Ok(len) = c_int::try_from(UNIQIDENTIFIERINFO_BYTES) else {
+            return true;
+        };
+        // SAFETY: `aligned` is 8-byte aligned and holds `UNIQIDENTIFIERINFO_BYTES` (56) writable bytes.
+        let written = unsafe { proc_pidinfo(id, PROC_PIDUNIQIDENTIFIERINFO, 0, aligned.as_mut_ptr().cast(), len) };
+        if usize::try_from(written).ok() != Some(UNIQIDENTIFIERINFO_BYTES) {
+            return true;
+        }
+        let raw: Vec<u8> = aligned.iter().flat_map(|w| w.to_ne_bytes()).take(UNIQIDENTIFIERINFO_BYTES).collect();
+        u64_at(&raw, OFFSET_P_PUNIQUEID).is_none_or(|parent_uid| parent_uid == LAUNCHD_UNIQUEID)
+    }
+
     pub(in crate::process) fn process_of(pid: u32) -> Option<UnixProcess> {
         let id = c_int::try_from(pid).ok().filter(|&id| id > 0)?;
         let mut aligned = [0u64; BSDINFO_BYTES.div_ceil(8)];
@@ -211,7 +234,8 @@ mod imp {
         let tvusec = u64_at(&raw, OFFSET_START_USEC)?;
         let start_us = tvsec.saturating_mul(1_000_000).saturating_add(tvusec);
         let stamp = ProcessStamp { abstime: born_abstime(id), start_us };
-        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: tvsec })
+        let is_born_of_system = is_born_of_launchd(id);
+        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: tvsec, is_born_of_system })
     }
 
     pub(in crate::process) fn processes() -> Option<Vec<UnixProcess>> {
@@ -307,7 +331,7 @@ mod imp {
         // Field 22 of `/proc/<pid>/stat` is 19 fields after `state` (field 3): `ppid`(4), `pgrp`(5), then 16 more.
         let starttime: u64 = fields.nth(16)?.parse().ok()?;
         let stamp = ProcessStamp { abstime: Some(starttime), start_us: starttime };
-        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: starttime })
+        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: starttime, is_born_of_system: false })
     }
 
     pub(in crate::process) fn processes() -> Option<Vec<UnixProcess>> {

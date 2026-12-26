@@ -4,13 +4,16 @@
 //! managed server, and never sends any signal without checking the target's `(pid, start_time)`
 //! identity right before:
 //! - **Windows**: the child is spawned suspended, assigned to an unnamed kill-on-close job object
-//!   without breakaway permission, and resumed (`process/windows_job.rs`). Every descendant stays
-//!   in the job even after the child or an intermediate launcher exits, and no user process started
-//!   outside can enter it. "Gone" means `ActiveProcesses == 0`; `taskkill` by number is never used.
+//!   without breakaway permission, and resumed (`process/windows_job.rs`). At an orderly stop,
+//!   headless members are ended one by one while any process owning a visible top-level window is
+//!   spared and `KILL_ON_JOB_CLOSE` is cleared before closing the job handle; if the host itself
+//!   crashes, the job still ends everything (named Windows limit). `taskkill` by number is never used.
 //! - **macOS and Linux**: the child runs in its own process group (`process/unix_sys.rs`), carries
 //!   an inherited `CODEPUPPY_PROCESS_TREE` environment mark when tree tracking is requested, and
 //!   records `(pid, birth_stamp, ppid, pgid)` descent whenever the bridge reports a child start or
-//!   exit and on every tree check. What can still escape on Unix without a subreaper/cgroup is an
+//!   exit and on every tree check. On macOS `PROC_PIDUNIQIDENTIFIERINFO` excludes any process
+//!   forked directly by `launchd` (`p_puniqueid == 1`, such as apps opened via `open --env`), while
+//!   children left behind by an exited launcher (`ppid == 1`, `p_puniqueid != 1`) stay ours. What can still escape on Unix without a subreaper/cgroup is an
 //!   intermediate native launcher that strips its environment (`env -i` — or on macOS spawns an
 //!   Apple SIP platform binary whose `KERN_PROCARGS2` environment XNU redacts), creates a new
 //!   process group, and exits before any observation: such a process leaves no kernel provenance
@@ -212,7 +215,16 @@ impl UnixDescent {
     /// Updates the recorded descent from a fresh kernel snapshot and returns `(snapshot, host_pgid, live_proven)`.
     fn refresh(&mut self) -> Option<(Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>)> {
         let rows = unix_sys::processes()?;
-        let host_pid = std::process::id();
+        Some(self.refresh_from(rows, std::process::id(), unix_sys::has_tree_mark))
+    }
+
+    /// Pure descent step over a snapshot `rows`.
+    fn refresh_from(
+        &mut self,
+        rows: Vec<unix_sys::UnixProcess>,
+        host_pid: u32,
+        has_mark: impl Fn(u32, &[u8]) -> bool,
+    ) -> (Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>) {
         let host_pgid = rows.iter().find(|row| row.pid == host_pid).map(|row| row.pgid);
         let forbidden_pgid = |pgid: u32| pgid <= 1 || pgid == host_pid || host_pgid.is_some_and(|own| pgid == own);
 
@@ -234,7 +246,7 @@ impl UnixDescent {
 
         if let Some(mark_entry) = &self.mark_entry {
             for &row in &rows {
-                if row.pid <= 1 || row.pid == host_pid || self.members.contains_key(&row.pid) {
+                if row.pid <= 1 || row.pid == host_pid || row.is_born_of_system || self.members.contains_key(&row.pid) {
                     continue;
                 }
                 if row.started_key.saturating_add(2) < self.leader_started_key {
@@ -243,7 +255,7 @@ impl UnixDescent {
                 if self.leader_stamp.is_some_and(|ls| !row.stamp.not_before(ls)) {
                     continue;
                 }
-                if unix_sys::has_tree_mark(row.pid, mark_entry) {
+                if has_mark(row.pid, mark_entry) {
                     self.members.insert(row.pid, row);
                     if row.pgid == row.pid && !forbidden_pgid(row.pgid) {
                         self.groups.insert(row.pgid, row.stamp);
@@ -255,7 +267,7 @@ impl UnixDescent {
         loop {
             let before = (self.members.len(), self.groups.len());
             for &row in &rows {
-                if row.pid <= 1 || row.pid == host_pid || self.members.contains_key(&row.pid) {
+                if row.pid <= 1 || row.pid == host_pid || row.is_born_of_system || self.members.contains_key(&row.pid) {
                     continue;
                 }
                 let by_parent = self.members.get(&row.ppid).is_some_and(|parent| row.stamp.not_before(parent.stamp));
@@ -281,7 +293,7 @@ impl UnixDescent {
         // Ended processes and empty groups leave the record.
         self.members.retain(|pid, recorded| by_pid.get(pid).is_some_and(|live| live.stamp.matches(recorded.stamp)));
         self.groups.retain(|&pgid, _| live_proven.iter().any(|member| member.pgid == pgid));
-        Some((rows, host_pgid, live_proven))
+        (rows, host_pgid, live_proven)
     }
 }
 
@@ -336,7 +348,14 @@ impl ProcessGroupTracker {
     fn insert_synthetic_historical(&self, pid: u32, start_us: u64) {
         let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
         let stamp = unix_sys::ProcessStamp { abstime: Some(0), start_us };
-        let synthetic = unix_sys::UnixProcess { pid, ppid: 1, pgid: pid, stamp, started_key: start_us / 1_000_000 };
+        let synthetic = unix_sys::UnixProcess {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            stamp,
+            started_key: start_us / 1_000_000,
+            is_born_of_system: false,
+        };
         descent.members.insert(pid, synthetic);
         descent.groups.insert(pid, stamp);
     }

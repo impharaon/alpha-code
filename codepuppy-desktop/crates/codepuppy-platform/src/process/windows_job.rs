@@ -2,12 +2,14 @@
 //!
 //! Every [`ManagedChild`](super::ManagedChild) on Windows is spawned suspended, assigned to an
 //! unnamed job object without breakaway permission (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and only
-//! then resumed. Every process the child starts—detached or not, and even after the child or an
-//! intermediate launcher has exited—stays inside that job; no process started by the user outside
-//! it can ever enter it. "Gone" means `ActiveProcesses == 0` in the job; `taskkill` by process id
-//! is never used.
+//! then resumed. At an orderly stop, headless members are ended one by one while any member owning
+//! a visible top-level window (such as an editor or browser opened via `start`) is left running and
+//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is taken off before closing the job handle. Named limit:
+//! if the desktop host itself dies abruptly, the kernel closes the handle and ends everything in the
+//! job. `taskkill` by process id is never used.
 #![allow(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -27,8 +29,10 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CTRL_BREAK_EVENT: u32 = 1;
 
 const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
+const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const ERROR_MORE_DATA: i32 = 234;
 
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -139,6 +143,43 @@ unsafe extern "system" {
     fn CloseHandle(object: Handle) -> Bool;
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> Bool, lparam: isize) -> Bool;
+    fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: isize) -> Bool;
+}
+
+unsafe extern "system" fn collect_visible_window_pid(hwnd: isize, lparam: isize) -> Bool {
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` comes from `EnumWindows`, `pid` is writable, and `lparam` is `visible_window_pids`'s set.
+    if unsafe { IsWindowVisible(hwnd) } != 0 && {
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        pid != 0
+    } {
+        // SAFETY: `EnumWindows` invokes this callback synchronously on the current thread.
+        unsafe { (&mut *(lparam as *mut BTreeSet<u32>)).insert(pid) };
+    }
+    1
+}
+
+fn visible_window_pids() -> BTreeSet<u32> {
+    let mut pids = BTreeSet::new();
+    // SAFETY: `collect_visible_window_pid` only accesses `pids` during this synchronous call.
+    unsafe { EnumWindows(collect_visible_window_pid, (&raw mut pids) as isize) };
+    pids
+}
+
+fn set_job_limit_flags(job: Handle, limit_flags: u32) -> io::Result<()> {
+    let mut limits = JobObjectExtendedLimitInformation::default();
+    limits.basic_limit_information.limit_flags = limit_flags;
+    let len = u32::try_from(size_of::<JobObjectExtendedLimitInformation>()).map_err(io::Error::other)?;
+    // SAFETY: `job` is a valid job handle and `limits` has exact byte size `len`.
+    let ok =
+        unsafe { SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, (&raw const limits).cast(), len) };
+    if ok != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 struct OwnedHandle(Handle);
 
 // SAFETY: Win32 kernel object handles (`Job`, `Process`, `Thread`, snapshot) are process-wide
@@ -221,23 +262,7 @@ impl WindowsJob {
             return Err(io::Error::last_os_error());
         }
         let job = OwnedHandle(raw_job);
-        let mut limits = JobObjectExtendedLimitInformation::default();
-        limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let Ok(limits_len) = u32::try_from(size_of::<JobObjectExtendedLimitInformation>()) else {
-            return Err(io::Error::other("job limit struct size overflow"));
-        };
-        // SAFETY: `job.0` is valid and `limits` has exact byte size `limits_len`.
-        let configured = unsafe {
-            SetInformationJobObject(
-                job.0,
-                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                (&raw const limits).cast(),
-                limits_len,
-            )
-        };
-        if configured == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        set_job_limit_flags(job.0, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
 
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
         let mut child = command.spawn()?;
@@ -287,46 +312,101 @@ impl WindowsJob {
         (ok != 0).then_some(info.active_processes)
     }
 
+    fn open_in_job(&self, pid: u32, access: u32) -> Option<OwnedHandle> {
+        // SAFETY: opens `pid` so holding the handle pins identity across job and start-time checks.
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        let handle = (!raw.is_null()).then(|| OwnedHandle(raw))?;
+        let mut in_job: Bool = 0;
+        // SAFETY: both `handle.0` and `self.job.0` are valid Win32 handles.
+        (unsafe { IsProcessInJob(handle.0, self.job.0, &mut in_job) } != 0 && in_job != 0).then_some(handle)
+    }
+
+    fn job_pids(&self) -> Option<Vec<u32>> {
+        let hdr_words = 8 / size_of::<usize>();
+        let mut cap = usize::try_from(self.active_processes()?.saturating_add(32)).ok()?;
+        for _ in 0..2 {
+            let mut buf = vec![0usize; hdr_words + cap];
+            let len = u32::try_from(buf.len().saturating_mul(size_of::<usize>())).ok()?;
+            // SAFETY: `self.job.0` is valid and `buf` is writable for `len` bytes.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job.0,
+                    JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                    buf.as_mut_ptr().cast(),
+                    len,
+                    std::ptr::null_mut(),
+                )
+            };
+            // SAFETY: `buf` holds at least 8 initialized header bytes (`[assigned: u32, count: u32]`).
+            let [assigned, count] = unsafe { buf.as_ptr().cast::<[u32; 2]>().read_unaligned() };
+            if ok != 0 {
+                let slice = buf.get(hdr_words..hdr_words + usize::try_from(count).ok()?)?;
+                return Some(slice.iter().filter_map(|&id| u32::try_from(id).ok()).collect());
+            }
+            (io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA)).then_some(())?;
+            cap = usize::try_from(assigned).ok()?.saturating_add(32);
+        }
+        None
+    }
+
+    /// Live headless members of this job; takes `KILL_ON_JOB_CLOSE` off when only windowed ones remain.
+    fn headless_members(&self) -> Option<Vec<u32>> {
+        if self.active_processes()? == 0 {
+            return Some(Vec::new());
+        }
+        let visible = visible_window_pids();
+        let live: Vec<u32> = self
+            .job_pids()?
+            .into_iter()
+            .filter(|&p| self.open_in_job(p, PROCESS_QUERY_LIMITED_INFORMATION).is_some())
+            .collect();
+        let (headless, windowed): (Vec<u32>, Vec<u32>) = live.into_iter().partition(|p| !visible.contains(p));
+        if headless.is_empty() && !windowed.is_empty() {
+            let _ = set_job_limit_flags(self.job.0, 0);
+        }
+        Some(headless)
+    }
+
     pub(super) fn is_left(&self) -> bool {
-        self.active_processes().is_none_or(|active| active > 0)
+        self.headless_members().is_none_or(|headless| !headless.is_empty())
     }
 
     pub(super) fn signal(&self, force: bool, timeout: Duration) -> TreeSignal {
-        match self.active_processes() {
-            Some(0) => return TreeSignal::Gone,
+        match self.headless_members() {
+            Some(headless) if headless.is_empty() => return TreeSignal::Gone,
             None if force => return TreeSignal::Failed,
             _ => {}
         }
         if !force {
-            // Verify the leader handle still belongs to this job and matches its creation stamp right before CTRL_BREAK.
-            // Holding `proc_handle` open prevents Windows from reusing `leader_pid` during the call.
-            // SAFETY: opens leader process for limited query if it still exists.
-            let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.leader_pid) };
-            if !raw.is_null() {
-                let proc_handle = OwnedHandle(raw);
-                let mut in_job: Bool = 0;
-                // SAFETY: both `proc_handle.0` and `self.job.0` are valid handles.
-                let checked = unsafe { IsProcessInJob(proc_handle.0, self.job.0, &mut in_job) } != 0 && in_job != 0;
-                if checked && creation_ticks(proc_handle.0) == Some(self.leader_creation) {
-                    // SAFETY: `self.leader_pid` leads its own console process group (`CREATE_NEW_PROCESS_GROUP`)
-                    // and its handle is pinned open and verified in this job right above.
-                    let _ = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.leader_pid) };
-                }
+            if !visible_window_pids().contains(&self.leader_pid)
+                && let Some(h) = self.open_in_job(self.leader_pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                && creation_ticks(h.0) == Some(self.leader_creation)
+            {
+                // SAFETY: `self.leader_pid` leads its own console group and is verified in this job.
+                let _ = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.leader_pid) };
             }
             return TreeSignal::Delivered;
         }
 
-        // SAFETY: terminates every process currently inside `self.job.0` atomically in the kernel.
-        if unsafe { TerminateJobObject(self.job.0, 1) } == 0 {
-            return if self.active_processes() == Some(0) { TreeSignal::Gone } else { TreeSignal::Failed };
-        }
-        let deadline = Instant::now() + timeout;
+        let (deadline, mut killed) = (Instant::now() + timeout, false);
+        let done = |any| if any { TreeSignal::Delivered } else { TreeSignal::Gone };
         loop {
-            match self.active_processes() {
-                Some(0) => return TreeSignal::Delivered,
-                _ if Instant::now() >= deadline => return TreeSignal::Failed,
-                _ => thread::sleep(DRAIN_POLL),
+            let Some(headless) = self.headless_members() else { return TreeSignal::Failed };
+            if headless.is_empty() {
+                return done(killed);
             }
+            for pid in headless {
+                if let Some(h) = self.open_in_job(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+                    && creation_ticks(h.0).is_some_and(|t| t >= self.leader_creation)
+                    && unsafe { TerminateProcess(h.0, 1) } != 0
+                {
+                    killed = true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return self.headless_members().filter(Vec::is_empty).map_or(TreeSignal::Failed, |_| done(killed));
+            }
+            thread::sleep(DRAIN_POLL);
         }
     }
 }

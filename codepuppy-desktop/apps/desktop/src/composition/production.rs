@@ -134,7 +134,10 @@ impl HostSeams {
             egress_listener: Some(egress),
             process_endpoints: process_endpoints(&read_variable),
             environment_keys: environment_keys(&read_variable),
-            user_files: UserFiles { system: Some(Arc::new(SystemFiles::default())), default_folder: None },
+            user_files: UserFiles {
+                system: Some(Arc::new(SystemFiles::with_store(super::system_disk(&resolved).store))),
+                default_folder: None,
+            },
             system,
         })
     }

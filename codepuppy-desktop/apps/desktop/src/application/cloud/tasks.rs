@@ -16,7 +16,6 @@ use feature_customization::cloud_task::{
     CloudTaskAction, CloudTaskFailure, CloudTaskGate, CloudTaskView, CloudTaskWay, cloud_task_field,
 };
 
-use super::runs::Made;
 use super::*;
 use crate::application::extensions_host::PackageView;
 use crate::bindings::cloud_task as binding;
@@ -214,10 +213,23 @@ impl Own<'_, CloudScope> {
 }
 
 impl TaskPage {
-    /// The task it sent, when that is one of `runs`.
-    fn run_among<'a>(&self, runs: &'a [RunActivity]) -> Option<&'a RunActivity> {
-        let TaskStep::Sent { request, account } = &self.step else { return None };
-        runs.iter().find(|run| (&run.request_id, &run.account) == (request, account))
+    /// The task this form sent in the current window, or after a restart the newest attention-needing
+    /// run of `account` for `form.kind`.
+    fn run_for_form<'a>(
+        &self,
+        form: &TaskForm,
+        account: Option<&AccountId>,
+        runs: &'a [RunActivity],
+    ) -> Option<&'a RunActivity> {
+        match &self.step {
+            TaskStep::Sent { request, account } => {
+                runs.iter().find(|r| (&r.request_id, &r.account) == (request, account))
+            }
+            TaskStep::Open if self.failure.is_none() => {
+                runs.iter().find(|r| account.is_some_and(|a| r.reattaches_to(a, &form.kind)))
+            }
+            TaskStep::Open | TaskStep::Choosing { .. } | TaskStep::Sending => None,
+        }
     }
 }
 
@@ -274,13 +286,14 @@ impl HostCore {
     pub(in crate::application) fn cloud_task_views(&self, window: WindowId) -> Vec<CloudTaskView> {
         let Some(state) = self.windows.get(&window) else { return Vec::new() };
         let shown = self.shown_tasks(window);
-        let (epoch, gate, blank) = (self.account.epoch(), self.task_gate(), TaskPage::default());
+        let (epoch, gate, blank, account) =
+            (self.account.epoch(), self.task_gate(), TaskPage::default(), self.cloud_account());
         let runs = if shown.is_empty() { Vec::new() } else { self.runs_of_mine() };
         let is_one = shown.len() == 1;
         let is_told = matches!(state.parts.extensions().shown(), Shown::Offer { .. });
         let view = |ShownTask { key, form }: &ShownTask| {
             let page = state.parts.cloud().tasks.get(key).unwrap_or(&blank);
-            let run = page.run_among(&runs);
+            let run = page.run_for_form(form, account.as_ref(), &runs);
             let job = run.and_then(|run| run.job.as_ref());
             binding::view(
                 &binding::Shown {
@@ -289,7 +302,6 @@ impl HostCore {
                     gate,
                     admission: self.cloud.admission(&form.kind, epoch),
                     run,
-                    made: job.and_then(|job| self.cloud.made(job)),
                     is_stop_asked: job.is_some_and(|job| self.cloud.is_stop_asked(job)),
                     is_named: !is_one,
                     is_told,
@@ -356,11 +368,10 @@ impl HostCore {
         let runs = self.runs_of_mine();
         let is_begun = self.on_task(window, &key, |page| {
             let is_busy = matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Sending)
-                || page.run_among(&runs).is_some_and(|run| !binding::is_over(run));
+                || page.run_for_form(&form, current.id.as_ref(), &runs).is_some_and(|run| !binding::is_over(run));
             let Some(prepared) = form.prepare(&page.typed, &current).filter(|_| !is_busy) else { return false };
-            let typed = std::mem::take(&mut page.typed);
-            let step = TaskStep::Choosing { prepared };
-            *page = TaskPage { typed, step, ..TaskPage::default() };
+            (page.step, page.failure, page.is_quiet, page.is_copied) =
+                (TaskStep::Choosing { prepared }, None, false, false);
             true
         });
         if is_begun == Some(true) {
@@ -486,40 +497,43 @@ impl HostCore {
         true
     }
 
-    /// The task the form at `index` of `window` sent.
+    /// The task the form at `index` of `window` sent or recovered.
     fn task_run(&self, window: WindowId, index: usize) -> Option<(TaskKey, RunActivity)> {
-        let ShownTask { key, .. } = self.shown_tasks(window).into_iter().nth(index)?;
-        let page = self.windows.get(&window)?.parts.cloud().tasks.get(&key)?;
-        let run = page.run_among(&self.runs_of_mine())?.clone();
-        Some((key, run))
+        let ShownTask { key, form } = self.shown_tasks(window).into_iter().nth(index)?;
+        let blank = TaskPage::default();
+        let page = self.windows.get(&window)?.parts.cloud().tasks.get(&key).unwrap_or(&blank);
+        Some((key, page.run_for_form(&form, self.cloud_account().as_ref(), &self.runs_of_mine())?.clone()))
+    }
+
+    fn bind_task_job(&mut self, window: WindowId, index: usize) -> Option<CloudJobId> {
+        let (key, run) = self.task_run(window, index)?;
+        let (job, request, account) = (run.job?, run.request_id, run.account);
+        self.on_task(window, &key, |p| (p.step, p.failure) = (TaskStep::Sent { request, account }, None));
+        Some(job)
     }
 
     /// Has the cloud stop the task of the form at `index`. The form says why it could not.
     fn cancel_task(&mut self, window: WindowId, index: usize) -> Result<(), HostError> {
-        let Some((key, run)) = self.task_run(window, index) else { return Ok(()) };
-        let Some(job) = run.job else { return Ok(()) };
-        self.on_task(window, &key, |page| page.failure = None);
-        self.stop_job(Some(window), job)
+        self.bind_task_job(window, index).map_or(Ok(()), |job| self.stop_job(Some(window), job))
     }
 
-    /// What the task of the form at `index` made, as long as it is there.
-    fn task_made(&self, window: WindowId, index: usize) -> Option<(TaskKey, &Made)> {
-        let (key, run) = self.task_run(window, index)?;
-        Some((key, self.cloud.made(run.job.as_ref()?)?))
+    /// Asks the domain to deliver the files of the task at `index` immediately without resending it.
+    fn retry_task_files(&mut self, window: WindowId, index: usize) {
+        if self.bind_task_job(window, index).zip(self.cloud.host.read()).is_some_and(|(job, jobs)| jobs.hurry(&job)) {
+            self.follow_cloud_tasks();
+        }
     }
 
     fn copy_answer(&mut self, window: WindowId, index: usize) {
-        let made = self.task_made(window, index).and_then(|(key, made)| Some((key, made.answer.clone()?)));
-        let Some((key, text)) = made else { return };
+        let Some((key, run)) = self.task_run(window, index) else { return };
+        let Some(text) = run.answer else { return };
         self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: false });
         self.on_task(window, &key, |page| page.is_copied = true);
     }
 
     fn open_task_file(&mut self, window: WindowId, index: usize, file: usize) -> Result<(), HostError> {
-        let made = self.task_made(window, index);
-        let Some((folder, path)) =
-            made.and_then(|(_, made)| Some((made.folder.clone(), made.files.get(file)?.clone())))
-        else {
+        let Some((_, run)) = self.task_run(window, index) else { return Ok(()) };
+        let Some((folder, path)) = run.order.map(|o| o.folder).zip(run.saved_files.get(file).cloned()) else {
             return Ok(());
         };
         self.open_file_of(window, folder, path)
@@ -556,6 +570,10 @@ impl DesktopHost {
                 Ok(())
             }
             CloudTaskAction::OpenFile { task, file } => core.open_task_file(window, task, file),
+            CloudTaskAction::GoOn { task, way: CloudTaskWay::Retry } => {
+                core.retry_task_files(window, task);
+                Ok(())
+            }
             CloudTaskAction::GoOn { way: CloudTaskWay::TopUp, .. } => core.open_web(window, WebPage::TopUp),
             CloudTaskAction::GoOn { .. } => core.open_web(window, WebPage::Account),
         }

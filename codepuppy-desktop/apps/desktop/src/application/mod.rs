@@ -479,6 +479,7 @@ impl DesktopHost {
             account.connection(),
             Arc::clone(&ids),
             Arc::clone(&clock),
+            Arc::clone(&workspace_disk.store),
         );
         if !is_staged {
             cloud.read_here(account.epoch());

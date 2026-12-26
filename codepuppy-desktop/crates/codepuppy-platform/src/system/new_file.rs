@@ -5,7 +5,38 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::hardening::create_empty_exclusive;
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_workspace::{
+    CommitKind, CommitOutcome, CommitSource, ExpectedTarget, FileCommitRequest, FileFailure, FileReplacePort,
+};
+
+use crate::PlatformWorkspaceFs;
+
+pub(crate) fn io_file_failure(error: &io::Error) -> FileFailure {
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(28 | 69 | 122)) {
+        return FileFailure::Full;
+    }
+    match error.kind() {
+        ErrorKind::NotFound => FileFailure::Missing,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => FileFailure::NoPermission,
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => FileFailure::Full,
+        ErrorKind::IsADirectory | ErrorKind::NotADirectory => FileFailure::NotAFile,
+        _ => FileFailure::Device,
+    }
+}
+
+pub(crate) fn commit_save(
+    store: &dyn FileReplacePort,
+    root: &CanonicalDirectory,
+    place: &str,
+    expected: ExpectedTarget,
+    write: &mut dyn FnMut(&Path) -> Result<(), FileFailure>,
+) -> CommitOutcome {
+    let mut req =
+        FileCommitRequest { root, place, kind: CommitKind::Save, expected, source: CommitSource::WriteToPath(write) };
+    store.commit_file(&mut req, &PlatformWorkspaceFs)
+}
 
 /// Has `write` fill a new file beside `to`, which then takes the place of `to` in one step. No link is
 /// followed to it, and when that fails nothing but this file is taken away.
@@ -13,35 +44,10 @@ pub(super) fn put_in_place(to: &Path, write: impl FnOnce(&Path, File) -> io::Res
     put(to, write, |beside| fs::rename(beside, to))
 }
 
-/// Like [`put_in_place`] where nothing has the name `to`. What got it meanwhile stays: `AlreadyExists`.
+/// Like [`put_in_place`], only where nothing stands at `to` yet (`hard_link`). Volumes without hard
+/// links go through the single `codepuppy-storage` `FileReplacePort::commit_file` executor (I-45).
 pub(crate) fn put_where_free(to: &Path, write: impl FnOnce(&Path, File) -> io::Result<()>) -> io::Result<()> {
-    put(to, write, |beside| match fs::hard_link(beside, to) {
-        Ok(()) => {
-            fs::remove_file(beside).ok();
-            Ok(())
-        }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(error),
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::Unsupported | ErrorKind::InvalidInput | ErrorKind::PermissionDenied
-            ) =>
-        {
-            create_empty_exclusive(to)?;
-            let meta = fs::symlink_metadata(to)?;
-            if !meta.is_file() || meta.len() != 0 {
-                return Err(io::Error::from(ErrorKind::AlreadyExists));
-            }
-            if let Err(err) = fs::rename(beside, to) {
-                if fs::symlink_metadata(to).is_ok_and(|m| m.is_file() && m.len() == 0) {
-                    let _ = fs::remove_file(to);
-                }
-                return Err(err);
-            }
-            Ok(())
-        }
-        Err(error) => Err(error),
-    })
+    put(to, write, |beside| fs::hard_link(beside, to).inspect(|()| drop(fs::remove_file(beside))))
 }
 
 fn put(
@@ -74,4 +80,35 @@ pub(crate) fn with_own_name<T>(folder: &Path, make: impl Fn(&Path) -> io::Result
 /// What the names of this process begin with.
 pub(super) fn own_names() -> String {
     format!(".codepuppy-{}-", std::process::id())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn put_where_free_places_atomically_via_hard_link_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("cp-new-file-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("result.md");
+        put_where_free(&target, |_, mut f| {
+            f.write_all(b"complete payload")?;
+            f.sync_all()
+        })
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"complete payload");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "staged temp file must be removed");
+
+        let err = put_where_free(&target, |_, mut f| f.write_all(b"overwrite attempt")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"complete payload");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "staged temp file must be cleaned up on conflict");
+
+        fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -134,9 +134,31 @@ fn what_the_platform_says_before_the_task_gives_way_to_what_became_of_it() {
     assert!(words(&drawn(vec![taken])).contains("现在可以发起"));
 
     let failure = CloudTaskFailure { words: Message::CloudTaskSignInFirst.into(), way: Some(CloudTaskWay::SignIn) };
-    let mut rt = drawn(vec![CloudTaskView { verdict: None, failure: Some(failure), ..task }]);
+    let mut rt = drawn(vec![CloudTaskView { verdict: None, failure: Some(failure), ..task.clone() }]);
     let way = CloudTaskAction::GoOn { task: 0, way: CloudTaskWay::SignIn };
     assert_eq!(press(&mut rt, "cloud-task/0:failure-way"), Some(way));
+
+    let disk_full = CloudTaskFailure { words: Message::WorkspaceDiskFull.into(), way: Some(CloudTaskWay::Retry) };
+    let mut rt = drawn(vec![CloudTaskView {
+        step: CloudTaskStep::Done {
+            folder: String::from("/work/.codepuppy/runs/job_1"),
+            answer: Some(String::from("# 结论")),
+            files: vec![String::from("report.md")],
+            is_copied: false,
+        },
+        verdict: None,
+        failure: Some(disk_full),
+        ..task
+    }]);
+    assert_eq!(
+        rt.state.tasks[0].failure.as_ref().map(|f| &f.words),
+        Some(&ChoiceLabel::from(Message::WorkspaceDiskFull))
+    );
+    assert_eq!(press(&mut rt, "cloud-task/start#0"), Some(CloudTaskAction::Start(0)));
+    assert_eq!(
+        press(&mut rt, "cloud-task/0:failure-way"),
+        Some(CloudTaskAction::GoOn { task: 0, way: CloudTaskWay::Retry })
+    );
 
     for (gate, said) in [(CloudTaskGate::SignedOut, "请先登录平台账号"), (CloudTaskGate::Recovering, "正在恢复")]
     {

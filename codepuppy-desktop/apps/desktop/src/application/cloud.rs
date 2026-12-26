@@ -59,6 +59,7 @@ pub(super) struct CloudHost {
     account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
+    file_store: Arc<dyn codepuppy_workspace::FileReplacePort>,
     held: Mutex<CloudHeld>,
 }
 
@@ -377,6 +378,7 @@ pub(super) struct CloudDesk {
     jobs: CloudJobService,
     line: AccountLine,
     storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+    file_store: Arc<dyn codepuppy_workspace::FileReplacePort>,
     limits: codepuppy_cloud::CheckedLimits,
     consents: codepuppy_cloud::UploadConsentLedger,
     ids: Arc<dyn IdMintPort>,
@@ -649,9 +651,10 @@ impl CloudHost {
         account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
         ids: Arc<dyn IdMintPort>,
         clock: Arc<dyn ClockPort>,
+        file_store: Arc<dyn codepuppy_workspace::FileReplacePort>,
     ) -> Self {
         let limits = codepuppy_cloud::CheckedLimits::locked();
-        Self { storage, transport, limits, uploads, account, ids, clock, held: Mutex::default() }
+        Self { storage, transport, limits, uploads, account, ids, clock, file_store, held: Mutex::default() }
     }
 
     fn held(&self) -> MutexGuard<'_, CloudHeld> {
@@ -778,6 +781,7 @@ impl CloudHost {
                 cancel: CancelSignal::default(),
             },
             storage: Arc::clone(&self.storage),
+            file_store: Arc::clone(&self.file_store),
             limits: self.limits.map_err(CloudError::from)?,
             consents: self.held().consents.clone(),
             ids: Arc::clone(&self.ids),
@@ -1211,11 +1215,16 @@ impl CloudScope {
         account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
         ids: Arc<dyn IdMintPort>,
         clock: Arc<dyn ClockPort>,
+        file_store: Arc<dyn codepuppy_workspace::FileReplacePort>,
     ) -> Self {
         let answering = Arc::<AnswerGate>::default();
         let storage = Arc::new(FencedCloudState { files: state, gate: Arc::clone(&answering) });
-        let host = Arc::new(CloudHost::new(storage, transport, uploads, account, ids, clock));
+        let host = Arc::new(CloudHost::new(storage, transport, uploads, account, ids, clock, file_store));
         Self { host, answered: Arc::default(), answering, admissions: BTreeMap::new(), followed: Followed::default() }
+    }
+
+    pub(in crate::application) fn file_store(&self) -> Arc<dyn codepuppy_workspace::FileReplacePort> {
+        Arc::clone(&self.host.file_store)
     }
 
     /// Reads the pending runs under `epoch` on this thread. Before the first window only.
@@ -2353,6 +2362,10 @@ pub(super) mod tests {
             account: Some((account, Arc::new(UnavailableAccountGateway))),
             ids: Arc::new(SequentialIdMint::default()),
             clock,
+            file_store: crate::composition::test_system_disk(
+                std::env::temp_dir().join(format!("cp-cloud-host-test-{}", std::process::id())),
+            )
+            .store,
             held: Mutex::default(),
         };
         host.restored(host.restore(epoch)());
@@ -3786,6 +3799,10 @@ pub(super) mod tests {
             account: Some((account, Arc::new(RenewingGateway(Arc::clone(&clock))))),
             ids: Arc::new(SequentialIdMint::default()),
             clock,
+            file_store: crate::composition::test_system_disk(
+                std::env::temp_dir().join(format!("cp-cloud-budget-test-{}", std::process::id())),
+            )
+            .store,
             held: Mutex::default(),
         };
         host.restored(host.restore(epoch)());

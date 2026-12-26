@@ -171,6 +171,10 @@ pub struct RunActivity {
     pub ended_at: Option<UtcTimestamp>,
     /// How far its files are, once it ended.
     pub delivery: Option<Delivery>,
+    /// What the completed job said in words, available even while files wait for local disk space or permissions.
+    pub answer: Option<String>,
+    /// Project-relative paths of files already saved on disk for this run.
+    pub saved_files: Vec<String>,
     /// It is to end, and the cloud has not said yet that it did.
     pub is_stopping: bool,
 }
@@ -189,7 +193,34 @@ impl RunActivity {
             failure: None,
             ended_at: None,
             delivery: None,
+            answer: None,
+            saved_files: Vec::new(),
             is_stopping: false,
         }
+    }
+
+    /// Whether the cloud execution is over and this run no longer holds the form from starting another task.
+    pub const fn allows_next_task(&self) -> bool {
+        match (self.phase, self.delivery) {
+            (RunPhase::Job(JobPhase::Completed), d) => {
+                matches!(d, Some(Delivery::Saved | Delivery::LocalBlocked(_) | Delivery::Failed))
+            }
+            (RunPhase::Job(phase), _) => phase.is_terminal(),
+            (RunPhase::NotReceived, _) => true,
+            (RunPhase::Unconfirmed | RunPhase::Accepted, _) => false,
+        }
+    }
+
+    /// Whether an ability page opened after a restart should re-attach this run for progress or retry.
+    pub const fn needs_attention(&self) -> bool {
+        !matches!(self.phase, RunPhase::Unconfirmed)
+            && (!self.allows_next_task() || matches!(self.delivery, Some(Delivery::LocalBlocked(_) | Delivery::Failed)))
+    }
+
+    /// Whether this run belongs to `account` and `kind` and still needs progress or local retry on the form.
+    pub fn reattaches_to(&self, account: &AccountId, kind: &str) -> bool {
+        self.account == *account
+            && self.needs_attention()
+            && self.order.as_ref().and_then(|o| o.kind.as_deref()).or(self.kind.as_deref()) == Some(kind)
     }
 }

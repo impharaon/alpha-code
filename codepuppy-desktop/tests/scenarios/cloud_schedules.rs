@@ -1383,3 +1383,156 @@ fn c3_12_schedule_and_running_job_created_on_another_machine_are_left_alone() {
         "another machine's schedule and running job under the same account must never be stopped or deleted"
     );
 }
+
+/// Finding 1 (I-45): an automation cloud run killed after writing `answer.md` and `report.md` and
+/// before committing `artifacts.json` must adopt both files on restart without saving duplicates.
+#[cfg(unix)]
+#[test]
+fn i45_automation_crash_after_answer_and_file_before_manifest_never_duplicates() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command, Stdio};
+
+    const CHILD_URL: &str = "CP_AUTO_CRASH_PLATFORM_URL";
+    const CHILD_ROOT: &str = "CP_AUTO_CRASH_ROOT";
+    const CHILD_FOLDER: &str = "CP_AUTO_CRASH_FOLDER";
+
+    if let (Ok(url), Ok(root_dir), Ok(folder_dir)) =
+        (std::env::var(CHILD_URL), std::env::var(CHILD_ROOT), std::env::var(CHILD_FOLDER))
+    {
+        let root = TempRoot::borrowed(PathBuf::from(root_dir), codepuppy_contracts::layout::BuildChannel::Dev);
+        let folder = TempRoot::borrowed(PathBuf::from(folder_dir), codepuppy_contracts::layout::BuildChannel::Dev);
+        let world = World::among(
+            root,
+            folder,
+            production::CountingKeys::default(),
+            Platform { url, state: Arc::default() },
+            ToUpstream::start(),
+        );
+        let (_host, mut rt) = opened_on(&world);
+        make(&mut rt, DAILY, true);
+        world.clock.advance_millis(120_000);
+        host_of(&rt).on_system_wake();
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while std::time::Instant::now() < deadline {
+            refresh(&mut rt);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::process::exit(0);
+    }
+
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+
+    let world = World::new("cloud-auto-crash-before-manifest");
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    let run_dir = folder.join(".codepuppy/runs/job_1");
+    let artifacts = run_dir.join("artifacts");
+    let gate = Arc::new(StepGate::default());
+    let third = b"third file";
+
+    {
+        let mut state = world.platform.state();
+        state.signing_in = String::from("acct_a");
+        state.artifact_reads = Some(Arc::clone(&gate));
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        // Finding #3: two products with the same leaf name (`report.md`), killed after the second
+        // (`art_report_2-report.md`) lands on disk and before `artifacts.json` records it.
+        state.schedules.files.insert(
+            String::from("job_1"),
+            vec![
+                ("art_report", "out/report.md", REPORT),
+                ("art_report_2", "report.md", ANOTHER),
+                ("art_third", "third.md", third),
+            ],
+        );
+        state.jobs.insert(
+            String::from("job_1"),
+            json!({
+                "kind": "research", "question": "What is new?", "searchBackend": "native",
+                "finalAnswer": "Three things.", "citations": [],
+            }),
+        );
+    }
+
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["i45_automation_crash_after_answer_and_file_before_manifest_never_duplicates", "--exact", "--nocapture"])
+        .env(CHILD_URL, &world.platform.url)
+        .env(CHILD_ROOT, &world.root.path)
+        .env(CHILD_FOLDER, &folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = KillOnDrop(child);
+
+    let deadline = std::time::Instant::now() + PATIENCE;
+    // Gate entry 1 = art_report download; let it commit to artifacts.json normally, then pause on art_report_2.
+    while gate.entered() < 1 {
+        assert!(std::time::Instant::now() < deadline, "child never reached art_report download");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    gate.release(1);
+    while gate.entered() < 2 {
+        assert!(std::time::Instant::now() < deadline, "child never reached art_report_2 download");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Block artifacts.json updates in run_dir while allowing art_report_2-report.md to land in artifacts/.
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    world.platform.state().artifact_reads = None;
+    gate.open();
+
+    let aside_path = artifacts.join("art_report_2-report.md");
+    while std::fs::read(&aside_path).ok().as_deref() != Some(ANOTHER) {
+        assert!(std::time::Instant::now() < deadline, "child never wrote art_report_2-report.md before kill");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // End the child process abruptly before artifacts.json could record art_report_2.
+    guard.0.kill().unwrap();
+    guard.0.wait().unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let before_record: Value = serde_json::from_slice(&std::fs::read(run_dir.join("artifacts.json")).unwrap()).unwrap();
+    assert!(
+        before_record["artifacts"].as_array().unwrap().iter().all(|e| e["descriptor"]["id"] != "art_report_2"),
+        "art_report_2 must not yet be in artifacts.json before restart"
+    );
+
+    // Restart with a fresh host and finish the unsettled automation run.
+    let (host, mut rt) = opened_on(&world);
+    pass(&world, &mut rt, 120_000);
+
+    let mut names: Vec<String> =
+        std::fs::read_dir(&artifacts).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["answer.md", "art_report_2-report.md", "report.md", "third.md"],
+        "automation restart after crash must claim art_report_2-report.md without creating art_report_2-2-report.md"
+    );
+    assert_eq!(std::fs::read(artifacts.join("report.md")).unwrap(), REPORT);
+    assert_eq!(std::fs::read(artifacts.join("art_report_2-report.md")).unwrap(), ANOTHER);
+    assert_eq!(std::fs::read(artifacts.join("third.md")).unwrap(), third);
+    let record: Value = serde_json::from_slice(&std::fs::read(run_dir.join("artifacts.json")).unwrap()).unwrap();
+    let recorded_paths: Vec<(&str, &str)> = record["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry["descriptor"]["id"].as_str().unwrap(), entry["local"]["savedPath"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        recorded_paths,
+        [
+            ("answer", "artifacts/answer.md"),
+            ("art_report", "artifacts/report.md"),
+            ("art_report_2", "artifacts/art_report_2-report.md"),
+            ("art_third", "artifacts/third.md"),
+        ]
+    );
+    assert_eq!(world.platform.count("POST /v1/cloud/schedules"), 1, "schedule creation POST must happen once");
+    host.shutdown(PATIENCE);
+}

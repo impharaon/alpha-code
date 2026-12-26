@@ -103,10 +103,17 @@ struct Runs {
     fails: bool,
     /// By folder and name: its definition and state.
     held: BTreeMap<(String, String), (Value, &'static str)>,
+    /// Drops the TCP response without replying on the next `GET /api/mcp` after a `PUT`.
+    drop_get_after_put: bool,
+    /// Drops the TCP response without replying on the next `PUT` (after applying it when `apply` is true).
+    drop_put_answer: Option<bool>,
+    /// Set by `answer` when the TCP connection should be closed without writing an HTTP response.
+    drop_response: bool,
 }
 
 impl Runs {
     fn answer(&mut self, line: &str, body: &Value, done: &mut Vec<String>) -> Option<Value> {
+        self.drop_response = false;
         let (path, folder) = line.split_once("?location%5Bdirectory%5D=").unwrap_or((line, ""));
         let folder = folder.replace("%2F", "/");
         // How a client finds out whether it speaks to the engine it means.
@@ -137,6 +144,11 @@ impl Runs {
             return Some(json!({ "data": [] }));
         }
         if path == "GET /api/mcp" {
+            if self.drop_get_after_put && !self.held.is_empty() {
+                self.drop_get_after_put = false;
+                self.drop_response = true;
+                return None;
+            }
             let here = self.held.iter().filter(|((of, _), _)| *of == folder);
             let listed: Vec<_> =
                 here.map(|((_, name), (_, state))| json!({ "name": name, "status": { "status": state } })).collect();
@@ -148,9 +160,17 @@ impl Runs {
         done.push(format!("{} {name} in {folder}", if act.is_empty() { verb } else { act }));
         match (verb, act) {
             ("PUT", "") => {
-                let config = body["config"].clone();
-                if self.held.get(&key).is_none_or(|(held, _)| *held != config) {
-                    self.held.insert(key, (config, "connected"));
+                let drop_put = self.drop_put_answer.take();
+                let should_apply = drop_put.unwrap_or(true);
+                if should_apply {
+                    let config = body["config"].clone();
+                    if self.held.get(&key).is_none_or(|(held, _)| *held != config) {
+                        self.held.insert(key, (config, "connected"));
+                    }
+                }
+                if drop_put.is_some() {
+                    self.drop_response = true;
+                    return None;
                 }
             }
             ("DELETE", "") => drop(self.held.remove(&key)?),
@@ -291,7 +311,15 @@ impl Engine {
                 let Some(engine) = served.upgrade() else { return };
                 let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let answer = engine.said.lock().unwrap().answer(&line, &body);
+                let (answer, drop_response) = {
+                    let mut said = engine.said.lock().unwrap();
+                    let answer = said.answer(&line, &body);
+                    let drop_response = said.runs.as_ref().is_some_and(|runs| runs.drop_response);
+                    (answer, drop_response)
+                };
+                if drop_response {
+                    continue;
+                }
                 let status = if answer.is_some() { "200 OK" } else { "404 Not Found" };
                 let body =
                     answer.filter(|answer| !answer.is_null()).map_or_else(String::new, |answer| answer.to_string());
@@ -1396,4 +1424,87 @@ fn an_engine_that_nothing_needs_ends_as_a_folder_is_taken_back() {
     desk.engine.give_back(chat);
     desk.engine.folder_taken_back();
     assert!(!runs(), "it still has the folder open");
+}
+
+/// I-46 / AC-14 / AC-19: a local connector whose follow-up lookup after PUT was lost is already registered;
+/// the next round looks first and neither PUTs nor starts it a second time.
+#[test]
+fn a_local_connector_whose_lookup_after_put_was_lost_is_not_registered_or_started_again() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs { folders: vec!["/work/site"], drop_get_after_put: true, ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("lost-get-after-put", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+    let turn = turn_of(&notes, true);
+    let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+    assert_eq!(left, vec![turn.clone()], "follow-up lookup was lost so it is checked once more");
+    assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+    // Now the engine answers GET /api/mcp with `notes` connected: look first, settle without a second PUT.
+    let left = launcher.follow(&left, std::slice::from_ref(&notes));
+    assert_eq!(left, [], "confirmed running by lookup");
+    assert_eq!(engine.done(), Vec::<String>::new(), "registered once, never PUT or started a second time");
+    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+    // Preparing the folder before a prompt does not PUT it again either.
+    launcher.prepare(&site, std::slice::from_ref(&notes));
+    assert_eq!(engine.done(), Vec::<String>::new());
+}
+
+/// I-46 / AC-14 / AC-19: a local connector whose PUT answer itself was lost looks first on the next turn;
+/// if the engine lists it running it confirms without a second PUT (and can still turn it off later), and if
+/// the engine does not confirm it, it stops as unclear without blindly sending a second PUT.
+#[test]
+fn a_local_connector_whose_put_answer_was_lost_looks_first_and_never_registers_twice() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let turn = turn_of(&notes, true);
+
+    // Case 1: PUT took effect on the engine, but the HTTP answer was lost.
+    {
+        let runs = Runs { folders: vec!["/work/site"], drop_put_answer: Some(true), ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("lost-put-applied", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+        assert_eq!(left, vec![turn.clone()]);
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+        // Next turn looks first: sees `notes` connected, confirms it without a second PUT.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes));
+        assert_eq!(left, []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "never PUT a second time");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+
+        // Because the domain retained ownership of the unconfirmed registration, turning it off still ends it.
+        let off = turn_of(&notes, false);
+        assert_eq!(launcher.follow(&[off], &[]), []);
+        assert_eq!(engine.done(), ["disconnect notes in /work/site", "DELETE notes in /work/site"]);
+    }
+
+    // Case 2: PUT answer was lost and the engine does not list it yet (effect unclear -> no automatic second PUT).
+    {
+        let runs = Runs { folders: vec!["/work/site"], drop_put_answer: Some(false), ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("lost-put-unclear", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+        assert_eq!(left, vec![turn.clone()]);
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+        // Look first finds nothing: effect of the lost PUT stays unclear -> stops retrying, never PUTs twice.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes));
+        assert_eq!(left, [], "stays unclear without automatic second PUT");
+        assert_eq!(engine.done(), Vec::<String>::new(), "zero automatic second PUT when effect is unknown");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        // Preparing a folder before a prompt does not blindly re-PUT an unclear registration either.
+        launcher.prepare(&site, std::slice::from_ref(&notes));
+        assert_eq!(engine.done(), Vec::<String>::new());
+    }
 }

@@ -337,7 +337,8 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<Option<RequestId>, DomainError> {
         let (request_id, before) = {
-            let document = &mut self.ledger().document;
+            let mut ledger = self.ledger();
+            let document = &mut ledger.document;
             let found = match document.runs.iter_mut().find(|run| question.is_run(run)) {
                 Some(run) => Some((&run.request_id, &mut run.asked_by)),
                 None => {
@@ -347,7 +348,12 @@ impl CloudJobService {
             };
             let Some((request_id, asked_by)) = found else { return Ok(None) };
             let before = match asked_by.iter_mut().find(|ask| ask.caller == caller) {
-                Some(ask) if !ask.gave_up => return Ok(Some(request_id.clone())),
+                Some(ask) if !ask.gave_up => {
+                    let id = request_id.clone();
+                    drop(ledger);
+                    self.flush_best_effort(ctx.storage);
+                    return Ok(Some(id));
+                }
                 Some(ask) => Some(std::mem::replace(ask, VideoAsk::of(caller))),
                 None => {
                     asked_by.push(VideoAsk::of(caller));

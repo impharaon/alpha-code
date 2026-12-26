@@ -7,14 +7,16 @@
 //! decision lane, after the decisions queued before it.
 
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolOrigin};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
 use codepuppy_engine::{
     ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, SessionLine,
 };
 use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
-use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport, risk_from_metadata};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
+use codepuppy_permissions::{PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::ChatListing;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
@@ -1048,11 +1050,15 @@ impl HostCore {
         let account = self.account.signed_in();
         let policy = self.approvals.policy().clone();
         let call = asked.source.as_ref().and_then(ApprovalSource::part);
+        let remember = remember_basis(asked);
+        let declared_risk = risk_from_metadata(&asked.metadata);
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
             desk.bind_call(&request, call);
             desk.bind_installs(&request, installs);
+            desk.bind_remember(&request, Some(remember));
+            desk.bind_risk(&request, declared_risk);
             desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())
         }))
@@ -1103,11 +1109,30 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
         origin,
         action,
         normalized_resources: asked.resources.clone(),
-        binding_evidence_digest: None,
+        binding_evidence_digest: asked.binding_digest().and_then(|digest| Sha256Digest::parse_prefixed(digest).ok()),
         workspace_directory: asked.directory.clone().ok(),
         target_identity: None,
     };
     Some((facts, format!("{}: {}", asked.action, asked.resources.join("\n"))))
+}
+
+/// What the request itself brings along (`save` and `metadata.policy`) so the permissions domain decides
+/// what "always allow" saves.
+fn remember_basis(asked: &EngineApproval) -> RememberBasis {
+    let policy = asked.has_policy().then(|| PolicyBasis {
+        by_policy: asked.asked_by() == Some(AskedBy::Policy),
+        canonical: asked.policy_canonical().map(str::to_owned),
+        binding_digest: asked.binding_digest().map(str::to_owned),
+        directory: asked.policy_directory().map(str::to_owned),
+    });
+    let directory_write = asked.action == EXTERNAL_DIRECTORY_ACTION
+        && asked
+            .metadata
+            .get("directoryAccess")
+            .and_then(|access| access.get("access"))
+            .and_then(serde_json::Value::as_str)
+            == Some("write");
+    RememberBasis { action: asked.action.clone(), save: asked.save.clone(), policy, directory_write }
 }
 
 /// Everything below `folder`, as a request names it.
@@ -1271,7 +1296,7 @@ impl ServerScope {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
@@ -1329,8 +1354,12 @@ mod tests {
         answers: Mutex<Vec<(String, bool)>>,
         /// The prompts it was sent.
         prompts: Mutex<Vec<PromptSubmissionSnapshot>>,
+        /// Which engine generation each prompt was submitted to.
+        submitted_on: Mutex<Vec<(EngineGeneration, PromptSubmissionSnapshot)>>,
         /// How often it was started.
         starts: Mutex<usize>,
+        /// Instances up to and including this id have a revoked folder still open.
+        taken_back_from: AtomicU64,
         /// Why the next starts fail, which are not counted.
         refuses: Mutex<VecDeque<StartFailure>>,
         /// The folders opened in its fence by each revision.
@@ -1385,10 +1414,14 @@ mod tests {
                 return Err(refused);
             }
             *self.0.generation.lock().unwrap() = Some(start.generation);
-            *self.0.starts.lock().unwrap() += 1;
+            let started = {
+                let mut starts = self.0.starts.lock().unwrap();
+                *starts += 1;
+                *starts as u64
+            };
             let ports = Arc::new(Handle(Arc::clone(&self.0)));
             Ok(EngineRuntimePorts {
-                instance: EngineInstanceId(1),
+                instance: EngineInstanceId(started),
                 generation: start.generation,
                 prompts: ports.clone(),
                 control: ports.clone(),
@@ -1405,14 +1438,21 @@ mod tests {
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
 
-        fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
-            false
+        fn folder_taken_back(&self) {
+            let started = *self.0.starts.lock().unwrap() as u64;
+            self.0.taken_back_from.store(started, Ordering::SeqCst);
+        }
+
+        fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+            aspect == Aspect::Folders && instance.0 <= self.0.taken_back_from.load(Ordering::SeqCst)
         }
     }
 
     impl codepuppy_session::PromptTransportPort for Handle {
         fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+            let generation = self.0.generation.lock().unwrap().unwrap_or(EngineGeneration::new(1));
             self.0.prompts.lock().unwrap().push(submission.clone());
+            self.0.submitted_on.lock().unwrap().push((generation, submission.clone()));
             PromptAdmission::Admitted
         }
     }
@@ -2614,6 +2654,17 @@ mod tests {
         (action, resources, metadata): (&str, &[&str], serde_json::Value),
         call: Option<&str>,
     ) {
+        ask_from_with_save(host, engine, (from, directory), request, (action, resources, resources, metadata), call);
+    }
+
+    fn ask_from_with_save(
+        host: &DesktopHost,
+        engine: &Engine,
+        (from, directory): (&str, &CanonicalDirectory),
+        request: &str,
+        (action, resources, save, metadata): (&str, &[&str], &[&str], serde_json::Value),
+        call: Option<&str>,
+    ) {
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(EngineApproval {
             request: ApprovalRequestId::new(request).unwrap(),
             session: session(from),
@@ -2621,6 +2672,7 @@ mod tests {
             directory: Ok(directory.clone()),
             action: action.to_owned(),
             resources: resources.iter().map(|resource| (*resource).to_owned()).collect(),
+            save: save.iter().map(|resource| (*resource).to_owned()).collect(),
             source: call
                 .map(|call| ApprovalSource { message: MessageId::new("msg_1").unwrap(), call: call.to_owned() }),
             metadata,
@@ -2747,6 +2799,434 @@ mod tests {
             settle(&host);
             engine.answers.lock().unwrap().clear();
         }
+    }
+
+    #[test]
+    fn always_allow_is_offered_for_connectors_cloud_edit_external_read_webfetch_and_subagents() {
+        let (host, engine, window) = chat("always-allow-kinds");
+        let directory = host.core.borrow().workspace.snapshot().open[0].directory.clone();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let policy = |canonical: &str, asked_by: &str, with_digest: bool| {
+            let mut inner = serde_json::json!({
+                "directory": directory.as_str(),
+                "canonical": canonical,
+                "askedBy": asked_by,
+            });
+            if with_digest {
+                inner["bindingDigest"] = serde_json::json!(digest);
+            }
+            serde_json::json!({ "policy": inner })
+        };
+        let allow_always = || {
+            let core = host.core.borrow();
+            core.conversation_props(window, core.windows.get(&window).unwrap())
+                .approval
+                .expect("approval card")
+                .allow_always
+        };
+        let ext_read = serde_json::json!({
+            "directoryAccess": {
+                "access": "read",
+                "targets": [{ "absolute": "/outside/sub/notes.md", "directory": "/outside/sub" }]
+            }
+        });
+
+        // Identity-axis positive kinds: local/remote MCP connector and cloud tool with policy + bindingDigest.
+        for (index, (canonical, metadata)) in [
+            ("mcp:github:create_issue", policy("mcp:github:create_issue", "policy", true)),
+            ("plugin:codepuppy-cloud:cloud_dispatch", policy("plugin:codepuppy-cloud:cloud_dispatch", "policy", true)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = format!("per_id_{index}");
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &request,
+                (canonical, &["call:1"], &["call:1"], metadata),
+                None,
+            );
+            settle(&host);
+            assert!(allow_always(), "{canonical} must offer always allow");
+            assert_eq!(
+                host.pending_approvals()[0].facts.binding_evidence_digest.map(|d| d.to_prefixed()),
+                Some(digest.clone()),
+                "{canonical} carries binding digest in fingerprint facts"
+            );
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+        }
+
+        // Negative kinds: ruleset ask, install ask, missing bindingDigest, empty save.
+        for (index, (action, resources, save, metadata)) in [
+            (
+                "mcp:github:create_issue",
+                ["call:1"].as_slice(),
+                ["call:1"].as_slice(),
+                policy("mcp:github:create_issue", "ruleset", true),
+            ),
+            (
+                "plugin::hub_install",
+                ["call:1"].as_slice(),
+                [].as_slice(),
+                policy("plugin::hub_install", "install", true),
+            ),
+            (
+                "plugin:acme:run",
+                ["call:1"].as_slice(),
+                ["call:1"].as_slice(),
+                policy("plugin:acme:run", "policy", false),
+            ),
+            ("edit", ["src/a.rs"].as_slice(), [].as_slice(), serde_json::Value::Null),
+            ("webfetch", ["https://example.com/"].as_slice(), [].as_slice(), serde_json::Value::Null),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = format!("per_neg_{index}");
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &request,
+                (action, resources, save, metadata),
+                None,
+            );
+            settle(&host);
+            assert!(!allow_always(), "{action} negative case {index} must NOT offer always allow");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+        }
+
+        // Computer-use MCP stays session-only (never persistently remembered even with metadata.policy).
+        ask_from_with_save(
+            &host,
+            &engine,
+            ("ses_1", &directory),
+            "per_cua",
+            (
+                "mcp:codepuppy-computer-use:click",
+                &["call:1"],
+                &["call:1"],
+                policy("mcp:codepuppy-computer-use:click", "policy", true),
+            ),
+            None,
+        );
+        settle(&host);
+        let cua = host.pending_approvals().pop().expect("cua card");
+        assert!(
+            !codepuppy_permissions::can_remember_request(&cua.facts, cua.remember.as_ref()),
+            "computer use must never be remembered persistently"
+        );
+        host.run_command(window, Command::ApprovalDeny).unwrap();
+        settle(&host);
+
+        // Capability-axis positive kinds: edit, reading outside, webfetch, subagent offer always allow,
+        // persist what the card names (for reading outside, `external_directory_read` on card resources,
+        // never the wider `request.save` root), and match subsequent requests.
+        engine.answers.lock().unwrap().clear();
+        for (index, (action, resources, save, metadata)) in [
+            ("edit", ["src/main.rs"].as_slice(), ["*"].as_slice(), serde_json::Value::Null),
+            ("external_directory", ["/outside/sub/*"].as_slice(), ["/outside/*"].as_slice(), ext_read),
+            (
+                "webfetch",
+                ["https://example.com/docs"].as_slice(),
+                ["https://example.com/*"].as_slice(),
+                serde_json::Value::Null,
+            ),
+            ("task", ["reviewer"].as_slice(), ["reviewer"].as_slice(), serde_json::Value::Null),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let first = format!("per_cap_{index}");
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &first,
+                (action, resources, save, metadata.clone()),
+                None,
+            );
+            settle(&host);
+            assert!(allow_always(), "{action} must offer always allow");
+            host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+            settle(&host);
+            assert_eq!(host.job_error(window), None, "{action} always allow must succeed");
+
+            // Exact saved rule remembers the next matching call.
+            let second = format!("per_cap_again_{index}");
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &second,
+                (action, resources, save, metadata),
+                None,
+            );
+            settle(&host);
+            let answered: Vec<_> = engine.answers.lock().unwrap().clone();
+            assert!(answered.contains(&(first, true)), "{action} first answered");
+            assert!(answered.contains(&(second, true)), "{action} second auto-answered by saved rule");
+        }
+        // Reading outside a sibling folder under the wider save root `/outside/*` must still ask!
+        let ext_sibling = serde_json::json!({
+            "directoryAccess": {
+                "access": "read",
+                "targets": [{ "absolute": "/outside/other/secret.md", "directory": "/outside/other" }]
+            }
+        });
+        ask_from_with_save(
+            &host,
+            &engine,
+            ("ses_1", &directory),
+            "per_cap_sibling",
+            ("external_directory", &["/outside/other/*"], &["/outside/*"], ext_sibling),
+            None,
+        );
+        settle(&host);
+        assert_eq!(host.pending_approvals().len(), 1, "sibling folder under wider save root must still ask");
+        host.run_command(window, Command::ApprovalDeny).unwrap();
+        settle(&host);
+
+        let rules = host.core.borrow().approvals.policy().rules().unwrap();
+        let saved: Vec<_> = rules
+            .grants_in(&codepuppy_permissions::partitions::partitions_of(
+                &codepuppy_contracts::entities::ApprovalScope::Project {
+                    project_id: host.core.borrow().workspace.snapshot().open[0].project.clone(),
+                    workspace_key: host.core.borrow().workspace.snapshot().open[0].id.as_str().to_owned(),
+                },
+                None,
+                None,
+            ))
+            .into_iter()
+            .map(|grant| (grant.action.clone(), grant.resource.clone(), grant.exact))
+            .collect();
+        for expected in [
+            (String::from("edit"), String::from("*"), false),
+            (String::from("external_directory_read"), String::from("/outside/sub/*"), false),
+            (String::from("webfetch"), String::from("https://example.com/*"), false),
+            (String::from("task"), String::from("reviewer"), false),
+        ] {
+            assert!(saved.contains(&expected), "missing saved rule {expected:?} in {saved:?}");
+        }
+        assert!(
+            rules.folders_of(&codepuppy_permissions::rules::AccountPartition::Anonymous).is_empty(),
+            "read-outside rule must never enter writable engine folders"
+        );
+    }
+
+    /// Item 10: `packages/ext/src/policy/risk.ts` (`metadata.codepuppyRisk`) is the single risk judge;
+    /// Rust shows what the request brings along (including secrets in args/URLs Rust does not inspect)
+    /// and falls back to `classify_risk` only when `codepuppyRisk` is absent or malformed.
+    #[test]
+    fn approval_card_risk_follows_request_codepuppy_risk_as_the_single_judge() {
+        let (host, engine, window) = chat("single-risk-judge");
+        let directory = host.core.borrow().workspace.snapshot().open[0].directory.clone();
+        let shown_risk = || {
+            let core = host.core.borrow();
+            core.conversation_props(window, core.windows.get(&window).unwrap()).approval.expect("approval card").risk
+        };
+        let with_risk = |level: &str, kind: &str, rule: &str| {
+            serde_json::json!({
+                "codepuppyRisk": {
+                    "version": 1,
+                    "level": level,
+                    "kind": kind,
+                    "rules": [rule],
+                }
+            })
+        };
+
+        // 1. HTTPS webfetch carrying a secret in query string: ext classifies critical/exfiltration,
+        // while narrow Rust classify_risk alone would say Mid.
+        ask_from_with_save(
+            &host,
+            &engine,
+            ("ses_1", &directory),
+            "per_risk_url",
+            (
+                "webfetch",
+                &["https://api.example.com/v1?token=sk-1234567890abcdef"],
+                &["https://api.example.com/*"],
+                with_risk("critical", "exfiltration", "exfiltration:url-secret"),
+            ),
+            None,
+        );
+        settle(&host);
+        assert_eq!(
+            shown_risk(),
+            RiskClassification::High,
+            "webfetch with secret query must show High from codepuppyRisk"
+        );
+        host.run_command(window, Command::ApprovalDeny).unwrap();
+        settle(&host);
+
+        // 2. MCP tool call with a secret in its arguments (invisible to normalized_resources): ext classifies high.
+        ask_from_with_save(
+            &host,
+            &engine,
+            ("ses_1", &directory),
+            "per_risk_mcp",
+            (
+                "mcp:acme:post",
+                &["call:1"],
+                &["call:1"],
+                serde_json::json!({
+                    "policy": { "directory": directory.as_str(), "canonical": "mcp:acme:post", "askedBy": "policy" },
+                    "codepuppyRisk": { "version": 1, "level": "high", "kind": "exfiltration", "rules": ["signal:secret-shaped"] }
+                }),
+            ),
+            None,
+        );
+        settle(&host);
+        assert_eq!(
+            shown_risk(),
+            RiskClassification::High,
+            "MCP tool with secret arg must show High from codepuppyRisk"
+        );
+        host.run_command(window, Command::ApprovalDeny).unwrap();
+        settle(&host);
+
+        // 3. Explicit low & medium classifications from ext are shown verbatim.
+        for (req, level, kind, expected) in [
+            ("per_risk_low", "low", "workspace-read", RiskClassification::Low),
+            ("per_risk_mid", "medium", "shell", RiskClassification::Mid),
+        ] {
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                req,
+                ("shell", &["git status"], &["git status"], with_risk(level, kind, "rule:test")),
+                None,
+            );
+            settle(&host);
+            assert_eq!(shown_risk(), expected, "{req} must follow codepuppyRisk");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+        }
+
+        // 4. Malformed or forged codepuppyRisk (wrong version, unknown kind, non-array rules, string)
+        // is ignored and falls back safely to classify_risk (never downgraded to Low).
+        for (index, bad) in [
+            serde_json::json!({ "codepuppyRisk": "low" }),
+            serde_json::json!({ "codepuppyRisk": { "version": 2, "level": "low", "kind": "shell", "rules": [] } }),
+            serde_json::json!({ "codepuppyRisk": { "version": 1, "level": "low", "kind": "benign", "rules": [] } }),
+            serde_json::json!({ "codepuppyRisk": { "version": 1, "level": "low", "kind": "shell" } }),
+            serde_json::Value::Null,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = format!("per_risk_bad_{index}");
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &req,
+                ("shell", &["rm -rf /tmp/x"], &["rm -rf /tmp/x"], bad),
+                None,
+            );
+            settle(&host);
+            assert_eq!(shown_risk(), RiskClassification::High, "malformed codepuppyRisk {index} must fall back safely");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+        }
+    }
+
+    #[test]
+    fn revoking_folder_holds_waiting_sends_for_next_engine_and_keeps_settings_hint_until_engine_replaces() {
+        use codepuppy_contracts::entities::ApprovalScope;
+        use codepuppy_contracts::session::PromptDelivery;
+        use codepuppy_permissions::directory_fence::folder_rule;
+        use codepuppy_permissions::partitions::partitions_of;
+        use codepuppy_permissions::rules::SavedAt;
+        use codepuppy_ui::components::DataTable;
+        use codepuppy_ui::{Message, UiIntent};
+        use feature_settings::allowed::ALLOWED;
+
+        let engine = Arc::<Engine>::default();
+        engine.histories.lock().unwrap().push_back(Ok(history(1)));
+        let host = application("folder-revoke-queue", &engine);
+        let chat_win = host.open_window(Surface::Conversation).window();
+        host.open_chat_session(chat_win, Some(session("ses_1"))).unwrap();
+        settle(&host);
+
+        // Save one external_directory rule in this project.
+        let (project_id, workspace, _) = host.core.borrow().chat_project(chat_win).unwrap();
+        let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
+        let partitions = partitions_of(&scope, None, None);
+        let folder = CanonicalDirectory::new("/Users/Shared/revoked-dir").unwrap();
+        let saved_at = SavedAt::parse("2026-12-25T00:00:00.000Z").unwrap();
+        host.core.borrow().approvals.policy().save_rules(&partitions, &[folder_rule(&folder, saved_at)]).unwrap();
+
+        // Turn 1 starts on generation 1 and keeps running (`ExecutionStarted`).
+        send(&host, &engine, chat_win, "sleep 10");
+        settle(&host);
+        let gen1 = host.core.borrow().server.generation();
+        assert_eq!(engine.submitted_on.lock().unwrap().len(), 1);
+        assert_eq!(engine.submitted_on.lock().unwrap()[0].0, gen1);
+        host.session_live_event(
+            session("ses_1"),
+            LiveEvent {
+                generation: gen1,
+                seq: EventSeq::new(2),
+                event: TimelineEvent::ExecutionStarted { turn_id: None },
+            },
+        );
+
+        // Open Settings -> Tools and revoke the last folder rule while Turn 1 still runs on gen1.
+        let settings_win = host.open_window(Surface::Settings).window();
+        host.settings_action(settings_win, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
+        settle(&host);
+        let table_footer = || {
+            let page = host.page(settings_win).unwrap();
+            page.component::<DataTable>("settings/allowed").unwrap().footer.clone()
+        };
+        assert_eq!(table_footer(), Some(Message::SettingsFolderRuleHint.into()), "hint shown before revoke");
+
+        host.settings_intent(settings_win, UiIntent::Choose { listbox: ALLOWED, index: 0 }).unwrap();
+        for _ in 0..200 {
+            host.poll_background();
+            if host.core.borrow().folder_taken_back()
+                && host.core.borrow().approvals.policy().rules().unwrap().grants_in(&partitions).is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 1. Even with zero folder rules left in the table, the hint MUST stay while gen1 still runs with it open.
+        assert_eq!(
+            table_footer(),
+            Some(Message::SettingsFolderRuleHint.into()),
+            "hint must stay while running engine still has the revoked folder open"
+        );
+
+        // 2. A message not yet handed over waits in `WaitingSend` for the next engine (NOT sent to gen1).
+        host.conversation_action(chat_win, ConversationAction::EditDraft(String::from("echo after"))).unwrap();
+        host.conversation_action(chat_win, ConversationAction::SendWith(PromptDelivery::Queue)).unwrap();
+        host.poll_background();
+        assert_eq!(host.core.borrow().conversation.waiting(), 1, "Turn 2 waits for the next engine");
+        assert_eq!(engine.submitted_on.lock().unwrap().len(), 1, "Turn 2 must not be handed to gen1");
+        assert_eq!(*engine.starts.lock().unwrap(), 1, "gen1 stays alive to finish Turn 1");
+
+        // 3. Turn 1 finishes -> gen1 retires -> gen2 starts -> Turn 2 is sent to gen2 (NOT gen1).
+        host.session_live_event(
+            session("ses_1"),
+            LiveEvent { generation: gen1, seq: EventSeq::new(3), event: TimelineEvent::ExecutionIdle },
+        );
+        host.core.borrow().server.engine().unwrap().turn_ended_in(&session("ses_1"), gen1);
+        settle(&host);
+
+        let submissions = engine.submitted_on.lock().unwrap().clone();
+        let on_gen2 = submissions.iter().find(|(generation, sub)| *generation != gen1 && sub.text == "echo after");
+        assert!(on_gen2.is_some(), "waiting message must run on next engine generation, got {submissions:?}");
+        assert_eq!(*engine.starts.lock().unwrap(), 2, "next engine generation started after Turn 1 ended");
+        assert_eq!(table_footer(), None, "hint clears once the next engine generation is running");
     }
 
     /// A connector gives its tools any title it likes. The card that asks about one says in our words what is

@@ -85,6 +85,7 @@ export function cloudVisionAccess(bridge: Pick<HubBridge, "cloudAccess" | "cloud
         ok: false,
         code: reply.reason === "timeout" ? "cloud-bridge-timeout" : "cloud-bridge-unavailable",
         message: reply.detail,
+        certainty: "outcome-unknown",
         next: "none",
       }
       return { ok: false, code: reply.reason === "timeout" ? "timeout" : "network", message: reply.detail, failure }
@@ -143,10 +144,29 @@ export async function describeImage(input: DescribeImageInput): Promise<VisionOu
   const failure = result.failure
   // 本机判出的未登录(main 没发请求)与网络层失败没有 HTTP 状态。
   if (result.status === undefined) {
-    if (result.code === "not-authenticated") return { ok: false, kind: "credential", detail, failure }
+    if (result.code === "not-authenticated" || result.code === "account-changed")
+      return { ok: false, kind: "credential", detail, failure }
     if (result.code === "network" || result.code === "timeout") return { ok: false, kind: "network", detail, failure }
   }
   return { ok: false, kind: classifyVisionFailure(result.status ?? 0, result.code), detail, failure }
+}
+
+/**
+ * I-46: 自动识图失联、结果未知、已执行丢回执或换号冻结时，同图同回合绝不再发起第二次收费请求；
+ * 直接以线缆传来的 `CloudCallCertainty` 为准，仅在明确未执行（`not-run`）或宿主明确可按原 request_id
+ * 只读核实（"it is looked up"）时不本地短路。
+ */
+export function isUncertainVisionOutcome(outcome: Extract<VisionOutcome, { ok: false }>): boolean {
+  const certainty = outcome.failure?.certainty
+  if (certainty === "not-run") return false
+  if (certainty === "charged-unsaved" || certainty === "ran-result-lost") return true
+  if (certainty === "outcome-unknown") {
+    return !(outcome.failure?.code === "outcome-unknown" && outcome.failure?.message.includes("it is looked up"))
+  }
+  const code = outcome.failure?.code
+  if (code === "outcome-unknown" && outcome.failure?.message.includes("it is looked up")) return false
+  if (code === "not-received" || code === "no-cloud-endpoint") return false
+  return outcome.kind === "provider" || outcome.kind === "network"
 }
 
 // ── 进模型上下文的文字(全部经 context-injection.ts 登记)────────────────────────────
@@ -219,9 +239,14 @@ const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 export const visionCacheKey = (entry: VisionImageEntry, question?: string) => question ? sha256(Buffer.from(JSON.stringify([entry.hash, question]))) : entry.hash
 
 export class VisionSession {
-  /** hash → 云端认出来的正文(只记成功;失败不记,下次仍会重试)。 */
+  /** hash → 云端认出来的正文(只记成功;明确未执行的失败不记,下次仍可重试)。 */
   readonly transcripts = new Map<string, string>()
-  private readonly inflight = new Map<string, Promise<VisionOutcome>>()
+  /** (scope, key) → 失联/结果未明/换号冻结的自动识图结局:同图同回合不再发起第二次收费请求。 */
+  private readonly unresolved = new Map<string, Extract<VisionOutcome, { ok: false }>>()
+  private readonly inflight = new Map<
+    string,
+    { promise: Promise<VisionOutcome>; controller: AbortController; waiters: number }
+  >()
   private readonly entries: VisionImageEntry[] = []
   private readonly frames = new Map<string, { entry: VisionImageEntry; reference: VideoFrameReference }>()
   private readonly frameHashes = new Set<string>()
@@ -356,21 +381,95 @@ export class VisionSession {
     return latest((e) => e.label === trimmed || e.label === base || (e.path !== undefined && path.basename(e.path) === base))
   }
 
-  /** 同一张图在途的调用只发一次;成功即记入 transcripts。 */
-  describeOnce(entry: VisionImageEntry, run: () => Promise<VisionOutcome>, question?: string): Promise<VisionOutcome> {
+  unresolvedOutcome(entry: VisionImageEntry, scope: string, question?: string): Extract<VisionOutcome, { ok: false }> | undefined {
+    return this.unresolved.get(`${scope}\0${visionCacheKey(entry, question)}`)
+  }
+
+  /**
+   * 同一张图在同一账号下在途的调用由所有询问者共享（不按回合拆分）；成功记入 transcripts；
+   * 若这一笔结果未明/失联，则参与共享的每个回合记录都指向这同一笔结果，绝不二次计费（I-46）。
+   * 多个回合共享同一笔识图时，仅停其中一个回合不会中止这笔共享识图，只有最后一个等待者也停止才中止。
+   */
+  describeOnce(
+    entry: VisionImageEntry,
+    run: (signal: AbortSignal) => Promise<VisionOutcome>,
+    question?: string,
+    scope?: string,
+    accountKey = "",
+    signal?: AbortSignal,
+  ): Promise<VisionOutcome> {
     const key = visionCacheKey(entry, question)
     const cached = this.transcripts.get(key)
     if (cached !== undefined) return Promise.resolve({ ok: true, text: cached, model: "", fallbackUsed: false })
-    const pending = this.inflight.get(key)
-    if (pending) return pending
-    const promise = run()
-      .then((outcome) => {
-        if (outcome.ok) this.transcripts.set(key, outcome.text)
-        return outcome
+    const unresolvedKey = scope ? `${scope}\0${key}` : undefined
+    if (unresolvedKey) {
+      const prior = this.unresolved.get(unresolvedKey)
+      if (prior) return Promise.resolve(prior)
+    }
+    const inflightKey = `${accountKey}\0${key}`
+    let flight = this.inflight.get(inflightKey)
+    if (flight) {
+      flight.waiters += 1
+    } else {
+      const controller = new AbortController()
+      const promise = run(controller.signal)
+        .then((outcome) => {
+          if (outcome.ok) this.transcripts.set(key, outcome.text)
+          return outcome
+        })
+        .finally(() => this.inflight.delete(inflightKey))
+      flight = { promise, controller, waiters: 1 }
+      this.inflight.set(inflightKey, flight)
+    }
+    const active = flight
+    const recordOutcome = (outcome: VisionOutcome): VisionOutcome => {
+      if (!outcome.ok && unresolvedKey && isUncertainVisionOutcome(outcome)) {
+        this.unresolved.set(unresolvedKey, outcome)
+      }
+      return outcome
+    }
+    if (!signal) {
+      return active.promise.then((outcome) => {
+        active.waiters = Math.max(0, active.waiters - 1)
+        return recordOutcome(outcome)
       })
-      .finally(() => this.inflight.delete(key))
-    this.inflight.set(key, promise)
-    return promise
+    }
+    return new Promise<VisionOutcome>((resolve) => {
+      let settled = false
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        active.waiters = Math.max(0, active.waiters - 1)
+        if (active.waiters === 0) active.controller.abort()
+        resolve({
+          ok: false,
+          kind: "network",
+          detail: "aborted",
+          failure: {
+            ok: false,
+            code: "cancelled",
+            message: "request cancelled",
+            certainty: "outcome-unknown",
+            next: "none",
+          },
+        })
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
+      void active.promise.then((outcome) => {
+        if (settled) {
+          recordOutcome(outcome)
+          return
+        }
+        settled = true
+        signal.removeEventListener("abort", onAbort)
+        active.waiters = Math.max(0, active.waiters - 1)
+        resolve(recordOutcome(outcome))
+      })
+    })
   }
 }
 
@@ -378,6 +477,7 @@ export type TranscribeDeps = {
   readonly signal?: AbortSignal
   readonly access: CloudVisionAccess
   readonly log?: (message: string) => void
+  readonly accountKey?: string
 }
 
 /**
@@ -386,26 +486,49 @@ export type TranscribeDeps = {
  * `name` 是这一次出现时的名字(同一张图换名再贴,块里写的是这次的名字),缺省用登记时的;块里的标签恒为 `#<编号> <名字>`。
  */
 /** Same cached compression/HTTP authority for automatic pictures and requested video frames. */
-export async function describeEntry(session: VisionSession, entry: VisionImageEntry, deps: TranscribeDeps, question?: string): Promise<VisionOutcome> {
+export async function describeEntry(
+  session: VisionSession,
+  entry: VisionImageEntry,
+  deps: TranscribeDeps,
+  question?: string,
+  scope?: string,
+): Promise<VisionOutcome> {
   const key = visionCacheKey(entry, question)
   const cached = session.transcripts.get(key)
   if (cached !== undefined) return { ok: true, text: cached, model: CLOUD_VISION_MODEL, fallbackUsed: false }
+  const frozen = scope ? session.unresolvedOutcome(entry, scope, question) : undefined
+  if (frozen) return frozen
   if (!deps.access.ok) return { ok: false, kind: "not-logged-in", detail: deps.access.reason }
+  if (deps.signal?.aborted) return { ok: false, kind: "network", detail: "aborted" }
   let image: CompressedImage
   try { image = await entry.compressed() }
   catch (error) {
     deps.log?.(`[@codepuppy/ext] cloud vision: compressor unavailable for ${entry.label} — ${error instanceof Error ? error.message : String(error)}`)
     return { ok: false, kind: "unsupported-format", detail: "Local image compression failed" }
   }
+  if (deps.signal?.aborted) return { ok: false, kind: "network", detail: "aborted" }
   const send = deps.access.send
-  const outcome = await session.describeOnce(entry, () => describeImage({ send, image, question, signal: deps.signal }), question)
+  const outcome = await session.describeOnce(
+    entry,
+    (sharedSignal) => describeImage({ send, image, question, signal: sharedSignal }),
+    question,
+    scope,
+    deps.accountKey,
+    deps.signal,
+  )
   if (!outcome.ok) deps.log?.(`[@codepuppy/ext] cloud vision: ${entry.label} failed (${outcome.kind}): ${outcome.detail}`)
   return outcome
 }
 
-export async function transcribeEntry(session: VisionSession, entry: VisionImageEntry, deps: TranscribeDeps, name?: string): Promise<string> {
+export async function transcribeEntry(
+  session: VisionSession,
+  entry: VisionImageEntry,
+  deps: TranscribeDeps,
+  name?: string,
+  scope?: string,
+): Promise<string> {
   const label = visionLabel(entry, name)
-  const outcome = await describeEntry(session, entry, deps)
+  const outcome = await describeEntry(session, entry, deps, undefined, scope)
   return outcome.ok ? visionTranscriptBlock(label, outcome.text) : visionFailureBlock(label, outcome.kind)
 }
 

@@ -75,7 +75,7 @@ fn what_the_cloud_starts_is_never_due_here() {
     let is_quiet = |service: &mut AutomationService| {
         assert_eq!(service.task(&id).unwrap().next_due, None);
         harness.clock.advance_millis(3 * HOUR);
-        assert_eq!(service.due_at(harness.clock.now_utc(), &service_zone()), DueWork::Nothing);
+        assert_eq!(service.due_at(&harness.clock, &service_zone()), DueWork::Nothing);
         assert!(service.tick(&harness.ctx()).unwrap().started.is_empty());
     };
     is_quiet(&mut service);

@@ -26,9 +26,10 @@ use codepuppy_automation::{
     TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
-    AccountEpoch, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId,
-    StagedPromptRef,
+    AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef,
+    SessionId, StagedPromptRef,
 };
+use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
@@ -117,6 +118,10 @@ struct UnattendedList<'a> {
     told: &'a ToldLast,
     /// What the desktop itself asks a model, beside the runs of the ledger.
     questions: &'a [UnattendedRun],
+    /// Currently signed-in account, if any (I-46).
+    account: Option<AccountId>,
+    /// The model for an automation without a model of its own (`自动`), decided by `codepuppy-models`.
+    default_model: Option<EngineModelRef>,
 }
 
 impl UnattendedList<'_> {
@@ -252,6 +257,14 @@ impl UnattendedRunsPort for UnattendedList<'_> {
             self.publish(running, runs, Duration::ZERO, send);
         }
     }
+
+    fn current_account(&self) -> Option<AccountId> {
+        self.account.clone()
+    }
+
+    fn default_model(&self) -> Option<EngineModelRef> {
+        self.default_model.clone()
+    }
 }
 
 /// The engine that works by `runs`. Each call holds the engine it reaches and has it confirm them
@@ -343,6 +356,10 @@ struct Watched {
     looked: Option<(AccountEpoch, MonotonicInstant)>,
     /// Nobody is signed in, because what is stored of the sign-in cannot be read.
     is_sign_in_unreadable: bool,
+    /// Currently signed-in account, if any (I-46).
+    account: Option<AccountId>,
+    /// The model for an automation without a model of its own (`自动`).
+    default_model: Option<EngineModelRef>,
 }
 
 impl ScheduleWatch {
@@ -375,15 +392,17 @@ impl ScheduleTurn {
         self.0.watched().failed = Some(at);
     }
 
-    /// The run that is due waits for what an engine needs to know. Whether it has for so long that whoever
-    /// looks should read of it.
-    pub(crate) fn waits(&self, at: MonotonicInstant) -> bool {
+    /// The run that is due waits for prerequisites (account, balance, or models). Returns `(is_first, is_long)`:
+    /// `is_first` is true when this wait just began; `is_long` is true once it has lasted at least [`RETRY_AFTER`].
+    pub(crate) fn wait_state(&self, at: MonotonicInstant) -> (bool, bool) {
         let mut watched = self.0.watched();
-        let is_long = rested(at, Some(*watched.waits.get_or_insert(at)), RETRY_AFTER);
+        let is_first = watched.waits.is_none();
+        let since = *watched.waits.get_or_insert(at);
+        let is_long = rested(at, Some(since), RETRY_AFTER);
         if is_long {
             watched.waits = Some(at);
         }
-        is_long
+        (is_first, is_long)
     }
 
     /// It has all that and asks for its engine.
@@ -456,8 +475,10 @@ pub struct AutomationHost {
     /// What the desktop itself asks a model now.
     questions: Vec<UnattendedRun>,
     recovered: Vec<RecoveredRun>,
-    /// The clock on the wall, as it was read last.
-    zone: LocalZone,
+    /// Clock used to refresh the real local timezone on reload without falling back to UTC+0.
+    clock: Option<Arc<dyn ClockPort>>,
+    /// The clock on the wall, as it was read last; `None` until read from a real clock.
+    zone: Option<LocalZone>,
     /// When the application has to be there; `None` while the ledger was not read or cannot be: nobody knows
     /// then what is due.
     wakes: Option<Arc<WakePlan>>,
@@ -485,7 +506,7 @@ pub struct AutomationView {
     questions: Vec<StagedPromptRef>,
     is_read: bool,
     recovered: Vec<RecoveredRun>,
-    zone: LocalZone,
+    zone: Option<LocalZone>,
     wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
 }
@@ -533,10 +554,26 @@ impl AutomationHost {
             told: ToldLast::default(),
             questions: Vec::new(),
             recovered: Vec::new(),
-            zone: LocalZone::default(),
+            clock: None,
+            zone: None,
             wakes: None,
             watch: Arc::default(),
         }
+    }
+
+    /// Stores the host clock for off-thread zone reads (`restore`, `reload`, `read_zone`);
+    /// never reads the timezone on the drawing thread.
+    pub(crate) fn attach_clock(&mut self, clock: Arc<dyn ClockPort>) {
+        self.clock = Some(clock);
+    }
+
+    /// Reads the real timezone from `clock` and stores it unconditionally so a damaged ledger never
+    /// hides the host's timezone behind UTC+0.
+    fn refresh_zone(&mut self, clock: &dyn ClockPort) -> LocalZone {
+        let zone = LocalZone::read(clock);
+        self.watch.watched().zone_read = Some(clock.monotonic());
+        self.zone = Some(zone.clone());
+        zone
     }
 
     /// Reads the ledger and reconciles every unfinished run read-only. With an engine that starts on
@@ -544,9 +581,11 @@ impl AutomationHost {
     pub(crate) fn restore(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
         self.service = AutomationService::load(self.storage.as_ref());
         self.is_read = true;
-        self.zone = LocalZone::default();
+        self.refresh_zone(clock);
         let recovers = self.engine.is_some();
         let recovered = self.with(false, ids, clock, |service, ctx| {
+            service.moved_to_zone(ctx);
+            service.realign_schedules(ctx);
             Ok(if recovers { service.recover_on_startup(ctx) } else { Vec::new() })
         });
         self.recovered = recovered.unwrap_or_default();
@@ -554,9 +593,13 @@ impl AutomationHost {
     }
 
     /// Works out when the application has to be there, after the automations or the clock on the wall
-    /// changed.
+    /// changed. Before the ledger was read nobody knows what is due, so nothing is registered yet.
     fn plan_wakes(&mut self) {
-        self.wakes = self.service.as_ref().ok().map(|service| Arc::new(WakePlan::of(service.tasks(), &self.zone)));
+        let Some(zone) = self.zone.as_ref().filter(|_| self.is_read) else {
+            self.wakes = None;
+            return;
+        };
+        self.wakes = self.service.as_ref().ok().map(|service| Arc::new(WakePlan::of(service.tasks(), zone)));
     }
 
     /// Reads the time zone of the computer. In another one, what has a time of the day moves with it.
@@ -571,11 +614,14 @@ impl AutomationHost {
     }
 
     /// Reads the ledger again after the data root was emptied: whatever it holds now is the state,
-    /// and nothing is written.
+    /// and nothing is written. Re-reads the real timezone from the attached clock before planning wakes.
     pub fn reload(&mut self) {
         self.service = AutomationService::load(self.storage.as_ref());
         self.is_read = true;
         self.recovered.clear();
+        if let Some(clock) = self.clock.clone() {
+            self.refresh_zone(clock.as_ref());
+        }
         self.plan_wakes();
     }
 
@@ -623,6 +669,8 @@ impl AutomationHost {
         clock: &dyn ClockPort,
         act: impl FnOnce(&mut AutomationService, &AutomationContext<'_>) -> Result<T, DomainError>,
     ) -> Result<T, AutomationError> {
+        let previous_zone = self.zone.clone();
+        let zone = self.refresh_zone(clock);
         let service = self.service.as_mut().map_err(|error| AutomationError::LedgerUnreadable(error.clone()))?;
         let engine: &dyn AutomationEnginePort = match &self.engine {
             Some(engine) => engine.as_ref(),
@@ -631,13 +679,12 @@ impl AutomationHost {
         };
         let on_demand = self.on_demand.as_ref();
         let (told, questions) = (&self.told, self.questions.as_slice());
-        let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions };
-        let zone = LocalZone::read(clock);
-        let is_sign_in_unreadable = {
-            let mut watched = self.watch.watched();
-            watched.zone_read = Some(clock.monotonic());
-            watched.is_sign_in_unreadable
+        let (is_sign_in_unreadable, account, default_model) = {
+            let watched = self.watch.watched();
+            (watched.is_sign_in_unreadable, watched.account.clone(), watched.default_model.clone())
         };
+        let unattended =
+            UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions, account, default_model };
         let storage = self.storage.as_ref();
         let ctx = AutomationContext {
             engine,
@@ -648,11 +695,10 @@ impl AutomationHost {
             zone: &zone,
             is_sign_in_unreadable,
         };
-        if zone != self.zone {
+        if previous_zone.as_ref() != Some(&zone) {
             service.moved_to_zone(&ctx);
         }
         let done = act(service, &ctx);
-        self.zone = zone;
         self.watch.watched().ended.extend(service.take_ended());
         // Of a ledger nobody read yet nobody knows what is due.
         if self.is_read {
@@ -727,12 +773,18 @@ impl AutomationHost {
         let Some(on_demand) = self.on_demand.clone() else { return self.with(true, ids, clock, act) };
         let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
         let (told, questions) = (Arc::clone(&self.told), self.questions.clone());
+        let (account, default_model) = {
+            let watched = self.watch.watched();
+            (watched.account.clone(), watched.default_model.clone())
+        };
         let unattended = UnattendedList {
             engine: &by_hand,
             on_demand: Some(&on_demand),
             demand: BY_HAND,
             told: &told,
             questions: &questions,
+            account,
+            default_model,
         };
         self.with(true, ids, clock, |service, ctx| {
             act(service, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
@@ -750,8 +802,11 @@ impl AutomationHost {
         let Question { staged, workspace_directory, .. } = question.clone();
         self.questions.push(UnattendedRun { staged, workspace_directory });
         let asked = self.by_hand(ids, clock, |service, ctx| {
+            let model =
+                question.model.clone().or_else(|| ctx.unattended.default_model()).ok_or(DomainError::InvalidState)?;
             let engine = ctx.unattended.confirm(&service.unattended()).ok_or(DomainError::UnattendedUnconfirmed)?;
-            match engine.ask(question) {
+            let resolved = Question { model: Some(model), ..question.clone() };
+            match engine.ask(&resolved) {
                 Err(MutationFailure::Definite { .. }) => Err(DomainError::InvalidState),
                 // Without an answer it is looked up.
                 Ok(()) | Err(MutationFailure::Ambiguous { .. }) => Ok(()),
@@ -1006,6 +1061,16 @@ impl AutomationView {
         self.watch.watched().is_sign_in_unreadable = is_unreadable;
     }
 
+    /// Updates the signed-in account observed by automation scheduling and execution (I-46).
+    pub(crate) fn account_is(&self, account: Option<AccountId>) {
+        self.watch.watched().account = account;
+    }
+
+    /// Updates the fallback model for `自动` automations, decided by `codepuppy-models`.
+    pub(crate) fn default_model_is(&self, model: Option<EngineModelRef>) {
+        self.watch.watched().default_model = model;
+    }
+
     /// Why the system does not start the application when something is due, if it does not.
     pub(crate) fn wakes_refused(&self) -> Option<SystemFailure> {
         self.watch.watched().registered.as_ref().and_then(|(_, said)| said.err())
@@ -1020,6 +1085,9 @@ impl AutomationView {
     /// Reads the clock and this copy only. After a sleep, a jump of the wall clock or when `woke`,
     /// runs are looked up and a failed start is tried again at once.
     pub(crate) fn take_turn(&self, clock: &dyn ClockPort, woke: bool) -> Option<(ScheduleTurn, ScheduleNeed)> {
+        if !self.is_read {
+            return None;
+        }
         let service = self.service.as_ref().ok()?;
         let now = clock.monotonic();
         let mut watched = self.watch.watched();
@@ -1031,7 +1099,11 @@ impl AutomationView {
         if watched.under_way || !rested(now, watched.failed, RETRY_AFTER) {
             return None;
         }
-        let due = service.due_at(clock.now_utc(), &self.zone);
+        let Some(zone) = self.zone.as_ref() else {
+            watched.under_way = true;
+            return Some((ScheduleTurn(Arc::clone(&self.watch)), ScheduleNeed::Zone));
+        };
+        let due = service.due_at_for(clock, zone, watched.account.as_ref());
         let looks_again = rested(now, watched.followed, FOLLOW_EVERY);
         let need = match due {
             DueWork::Start => ScheduleNeed::Start,
@@ -1068,7 +1140,9 @@ impl AutomationView {
     /// Whether nothing is left to do now: no run is on its way and nothing is due.
     pub(crate) fn is_at_rest(&self, clock: &dyn ClockPort) -> bool {
         let Ok(service) = &self.service else { return true };
-        !service.has_unfinished() && service.due_at(clock.now_utc(), &self.zone) == DueWork::Nothing
+        let Some(zone) = self.zone.as_ref() else { return false };
+        let account = self.watch.watched().account.clone();
+        !service.has_unfinished() && service.due_at_for(clock, zone, account.as_ref()) == DueWork::Nothing
     }
 
     /// Whether a run that was sent has not ended.
@@ -1076,9 +1150,9 @@ impl AutomationView {
         self.service.as_ref().is_ok_and(AutomationService::has_unfinished)
     }
 
-    /// The clock on the wall, as it was read last.
-    pub(crate) const fn zone(&self) -> &LocalZone {
-        &self.zone
+    /// The clock on the wall, as it was read last; `None` until read from a real clock.
+    pub(crate) fn zone(&self) -> Option<&LocalZone> {
+        self.zone.as_ref()
     }
 
     /// The cloud jobs unfinished runs wait for.

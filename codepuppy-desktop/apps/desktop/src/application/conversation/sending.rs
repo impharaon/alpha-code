@@ -411,6 +411,7 @@ impl HostCore {
     fn go_on_with(&mut self, mut send: WaitingSend, heard: Option<EnginePoll>) -> Result<(), HostError> {
         let engine = self.server.engine().cloned();
         let mut hold = None;
+        let mut held_generation = None;
         if heard.is_none() && self.has_to_follow(&mut send) {
             self.conversation.waiting.push(send);
             return Ok(());
@@ -421,9 +422,16 @@ impl HostCore {
                 return Ok(());
             }
             (Some(EnginePoll::Ready(held)), Some(engine)) => {
-                hold = Some(EngineHold::new(Arc::clone(engine), held));
-                (send.starting, send.is_answered) = (None, true);
-                self.take_over_engine();
+                let generation = held.ports().generation;
+                if engine.keeps_out_of_the_fence_of(generation) {
+                    engine.give_back(held);
+                    send.starting = None;
+                } else {
+                    held_generation = Some(generation);
+                    hold = Some(EngineHold::new(Arc::clone(engine), held));
+                    (send.starting, send.is_answered) = (None, true);
+                    self.take_over_engine();
+                }
             }
             (Some(EnginePoll::Failed(error)), _) => {
                 self.come_back(send, engine_notice(&error));
@@ -469,15 +477,16 @@ impl HostCore {
                 }
             }
             if let (Some(hold), true) = (hold.take(), send.is_decided) {
-                if hold.is_outside_fence() {
-                    // A folder was taken back from this engine's fence before hand-over: wait for the next engine.
-                    continue;
+                let outdated = held_generation
+                    .take()
+                    .is_some_and(|generation| engine.as_ref().is_some_and(|e| e.keeps_out_of_the_fence_of(generation)));
+                if !outdated {
+                    if self.has_to_follow(&mut send) {
+                        self.conversation.waiting.push(send);
+                        return Ok(());
+                    }
+                    return self.hand_over(send, move |submission, earlier| hold.send(submission, earlier));
                 }
-                if self.has_to_follow(&mut send) {
-                    self.conversation.waiting.push(send);
-                    return Ok(());
-                }
-                return self.hand_over(send, move |submission, earlier| hold.send(submission, earlier));
             }
             let Some(engine) = &engine else {
                 let Some(prompts) = self.server.prompts().cloned() else {
@@ -501,6 +510,13 @@ impl HostCore {
             };
             match engine.request(owner, demand) {
                 Ok(EngineAnswer::Ready(held)) => {
+                    let generation = held.ports().generation;
+                    if send.is_decided && engine.keeps_out_of_the_fence_of(generation) {
+                        engine.give_back(held);
+                        self.conversation.waiting.push(send);
+                        return Ok(());
+                    }
+                    held_generation = Some(generation);
                     hold = Some(EngineHold::new(Arc::clone(engine), held));
                     send.is_answered = true;
                     self.take_over_engine();

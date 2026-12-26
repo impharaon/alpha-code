@@ -100,6 +100,7 @@ impl HostCore {
         let question = Question {
             staged: staged.clone(),
             workspace_directory: new.project.or_else(|| self.chat_folder(window).cloned()),
+            model: self.automation_model(),
             text: format!("{INSTRUCTION}{}", new.sentence),
         };
         let sentence = new.sentence;

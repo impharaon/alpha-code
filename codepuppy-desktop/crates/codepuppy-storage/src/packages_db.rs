@@ -43,7 +43,9 @@ use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 
-pub use files::{PackageCommitError, PackageTree, project_skills, write_tree};
+pub use files::{
+    MissingSkill, MissingSkillReason, PackageCommitError, PackageTree, SkillProjectionError, project_skills, write_tree,
+};
 pub use ledger::{
     CommittedLedgerRead, LedgerRecovery, LedgerStoreError, PackagesLedgerStore, PublishError, RecoveredLedger,
 };

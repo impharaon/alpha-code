@@ -255,7 +255,7 @@ impl From<PublishError> for CustomizationError {
     fn from(error: PublishError) -> Self {
         match error {
             PublishError::FilesUnwritten(failure) => Self::FilesUnwritten(failure),
-            PublishError::SnapshotUnpublished => Self::SnapshotUnpublished,
+            PublishError::SkillsUnreadable(_) | PublishError::SnapshotUnpublished => Self::SnapshotUnpublished,
         }
     }
 }

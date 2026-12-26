@@ -1754,6 +1754,134 @@ fn an_update_prunes_undeclared_secrets_and_sweeps_old_files_while_config_save_st
 }
 
 #[test]
+fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text() {
+    let (_root, layout, hardening, db) = open("db-skill-missing-v2");
+    drop(db);
+    let open_store = || {
+        let snapshot = crate::ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone());
+        let existing = PackagesDb::open_existing_with_sealer(&layout, hardening.clone(), test_sealer());
+        let layout_owned = layout.clone();
+        let hardening_owned = hardening.clone();
+        PackagesLedgerStore::open(
+            existing,
+            Box::new(move || PackagesDb::open_with_sealer(&layout_owned, hardening_owned.clone(), test_sealer())),
+            snapshot,
+            Some(layout.path(LayoutKey::Packages).to_path_buf()),
+        )
+    };
+    let skill_pkg = |manifest: u8| {
+        let mut pkg = install("pkg.skills", LedgerScope::Global, manifest);
+        pkg.manifest_json = serde_json::json!({
+            "id": "pkg.skills",
+            "provider": "acme",
+            "name": "Skills",
+            "entries": [{
+                "kind": "skill",
+                "id": "skill:greet",
+                "sourcePath": "skills/greet/SKILL.md",
+                "sourceName": "greet"
+            }],
+            "secrets": [],
+        })
+        .to_string();
+        pkg.components = vec![ComponentRecord {
+            kind: LedgerComponentKind::Skill,
+            name: String::from("greet"),
+            entry_id: String::from("skill:greet"),
+            component_digest: digest(manifest),
+            enabled: true,
+            policy_resources_json: None,
+            runtime: None,
+        }];
+        pkg
+    };
+
+    // 1. Install v1 with real skill text, publish and finish.
+    let v1 = skill_pkg(10);
+    let v1_root = layout.path(LayoutKey::Packages).join(digest(110).to_hex());
+    let v1_files = BTreeMap::from([(String::from("skills/greet/SKILL.md"), b"# greet v1\n".to_vec())]);
+    let v1_tree = PackageTree { root: v1_root, files: &v1_files, programs: BTreeSet::new() };
+    let mut store = open_store();
+    let _ = store.recover(AT, true, 1).unwrap();
+    let committed_v1 =
+        store.existing().unwrap().unwrap().commit_package_files(&v1, &[v1_tree], None, |_| Ok(()), AT).unwrap();
+    let read_v1 = store.read_committed(1).unwrap().unwrap();
+    store.publish(committed_v1.proof(), &read_v1.snapshot).unwrap();
+    store.existing().unwrap().unwrap().finish(committed_v1, AT).unwrap();
+    let projected_skill = PathBuf::from(&read_v1.snapshot.enabled_skill_dirs[0].dir).join("SKILL.md");
+    assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v1\n");
+    let snap_v1_bytes = fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap();
+
+    // 2. Update to v2, commit, then crash before publish.
+    let v2 = skill_pkg(20);
+    let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
+    let v2_source = v2_root.join("skills/greet/SKILL.md");
+    let v2_files = BTreeMap::from([(String::from("skills/greet/SKILL.md"), b"# greet v2\n".to_vec())]);
+    let v2_tree = PackageTree { root: v2_root.clone(), files: &v2_files, programs: BTreeSet::new() };
+    let committed_v2 =
+        store.existing().unwrap().unwrap().commit_package_files(&v2, &[v2_tree], None, |_| Ok(()), AT).unwrap();
+    let tx_v2 = committed_v2.tx_id().clone();
+    drop(committed_v2);
+    drop(store);
+
+    // 3a. Missing v2 skill file inside v2_root: publish returns typed MissingSkill and leaves v1 snapshot.
+    fs::remove_file(&v2_source).unwrap();
+    let mut store = open_store();
+    let recovered = store.recover(AT, true, 1).unwrap();
+    assert_eq!(recovered.pending.len(), 1);
+    assert_eq!(
+        store.publish(&recovered.proof, &recovered.read.snapshot),
+        Err(PublishError::SkillsUnreadable(vec![MissingSkill {
+            package_id: String::from("pkg.skills"),
+            entry_id: String::from("skill:greet"),
+            source: v2_source.clone(),
+            reason: MissingSkillReason::Missing,
+        }]))
+    );
+    assert_eq!(fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap(), snap_v1_bytes);
+    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(store.recovery().republished, 0);
+    assert_eq!(tx_state(store.existing().unwrap().unwrap(), &tx_v2), "committed");
+
+    // 3b. Unreadable v2 skill path (directory instead of file): typed Unreadable(NotAFile).
+    fs::create_dir_all(&v2_source).unwrap();
+    assert_eq!(
+        store.publish(&recovered.proof, &recovered.read.snapshot),
+        Err(PublishError::SkillsUnreadable(vec![MissingSkill {
+            package_id: String::from("pkg.skills"),
+            entry_id: String::from("skill:greet"),
+            source: v2_source.clone(),
+            reason: MissingSkillReason::Unreadable(StorageFailure::NotAFile),
+        }]))
+    );
+
+    // 3c. Entire v2_root missing while v1 projection exists on disk: still refused!
+    fs::remove_dir_all(&v2_root).unwrap();
+    assert_eq!(
+        store.publish(&recovered.proof, &recovered.read.snapshot),
+        Err(PublishError::SkillsUnreadable(vec![MissingSkill {
+            package_id: String::from("pkg.skills"),
+            entry_id: String::from("skill:greet"),
+            source: v2_source.clone(),
+            reason: MissingSkillReason::Missing,
+        }]))
+    );
+    assert_eq!(fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap(), snap_v1_bytes);
+
+    // 4. Once v2 skill source is restored, recovery publishes v2 text and finishes the committed tx.
+    fs::create_dir_all(v2_source.parent().unwrap()).unwrap();
+    fs::write(&v2_source, b"# greet v2\n").unwrap();
+    drop(store);
+    let mut store = open_store();
+    let recovered = store.recover(AT, true, 1).unwrap();
+    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(store.recovery().republished, 1);
+    assert_eq!(tx_state(store.existing().unwrap().unwrap(), &tx_v2), "done");
+    assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v2\n");
+    assert_ne!(fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap(), snap_v1_bytes);
+}
+
+#[test]
 fn ledger_consents_and_marks_implement_extension_ports_durably() {
     use codepuppy_extensions::catalog_trust::{CatalogStorePort, SignedDocument};
     use codepuppy_extensions::skill_consent::{SkillConsentLedger, SkillKey, SkillScope};

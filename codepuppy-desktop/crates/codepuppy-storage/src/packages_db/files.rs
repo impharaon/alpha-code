@@ -5,6 +5,7 @@
 //! trees on finish.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -53,33 +54,107 @@ pub fn write_tree(
     Ok(())
 }
 
+/// Why one live skill's source text could not be read for projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingSkillReason {
+    /// The skill entry carries no `sourcePath`.
+    NoSourcePath,
+    /// The source file is absent on disk while the package tree or an earlier projection exists.
+    Missing,
+    /// Reading the source file failed with a storage error.
+    Unreadable(StorageFailure),
+}
+
+/// One live skill whose source text could not be read when projecting a runtime snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingSkill {
+    pub package_id: String,
+    pub entry_id: String,
+    pub source: PathBuf,
+    pub reason: MissingSkillReason,
+}
+
+/// Why projecting live skills of a runtime snapshot did not succeed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SkillProjectionError {
+    #[error("one or more live skills could not be read from their package files")]
+    Missing(Vec<MissingSkill>),
+    #[error("the projected skill files could not be written")]
+    FilesUnwritten(MutationFailure<StorageFailure>),
+}
+
+fn exists_or_inaccessible(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
 /// Puts the text of every live skill where `snapshot` tells the engine to find it, before the engine
-/// is told. Files beside it stay in the package. A package whose files are not there contributes
-/// nothing to read and is left as it is.
+/// is told. Reads every live skill before writing anything: when a skill's source cannot be read
+/// while its package tree or an earlier projection exists (or on any read error), fails closed with
+/// [`SkillProjectionError::Missing`] naming each missing entry so stale skill text is never
+/// published as a new version.
 pub fn project_skills(
     snapshot: &ExtensionRuntimeSnapshotV1,
     hardening: &dyn WriteHardening,
-) -> Result<(), MutationFailure<StorageFailure>> {
+) -> Result<(), SkillProjectionError> {
     let text = |entry: &RuntimeEntry, field: &str| entry.entry.get(field).and_then(Value::as_str).map(str::to_owned);
-    let sources = snapshot.packages.iter().flat_map(|package| {
+    let skills = snapshot.packages.iter().flat_map(|package| {
         let live = package.entries.iter().filter(|entry| entry.live());
         let skills = live.filter(|entry| text(entry, "kind").as_deref() == Some("skill"));
-        skills.map(|entry| text(entry, "sourcePath").map(|path| Path::new(&package.package_root).join(path)))
+        skills.map(move |entry| (package, entry))
     });
+    let mut staged = Vec::new();
+    let mut missing = Vec::new();
     // The snapshot lists one directory for each live skill, in this same order.
-    for (source, projected) in sources.zip(&snapshot.enabled_skill_dirs) {
-        let Some(source) = source else { continue };
-        let Ok(RawReadOutcome::Bytes(content)) = read_raw(&source) else { continue };
+    for ((package, entry), projected) in skills.zip(&snapshot.enabled_skill_dirs) {
+        let package_root = Path::new(&package.package_root);
+        let projected_dir = PathBuf::from(&projected.dir);
+        let entry_id = text(entry, "id").unwrap_or_default();
+        let Some(source_path) = text(entry, "sourcePath") else {
+            missing.push(MissingSkill {
+                package_id: package.package_id.clone(),
+                entry_id,
+                source: package_root.to_path_buf(),
+                reason: MissingSkillReason::NoSourcePath,
+            });
+            continue;
+        };
+        let source = package_root.join(source_path);
+        match read_raw(&source) {
+            Ok(RawReadOutcome::Bytes(content)) => staged.push((projected_dir, content)),
+            Ok(RawReadOutcome::Missing) => {
+                if exists_or_inaccessible(&projected_dir) || exists_or_inaccessible(package_root) {
+                    missing.push(MissingSkill {
+                        package_id: package.package_id.clone(),
+                        entry_id,
+                        source,
+                        reason: MissingSkillReason::Missing,
+                    });
+                }
+            }
+            Err(failure) => {
+                missing.push(MissingSkill {
+                    package_id: package.package_id.clone(),
+                    entry_id,
+                    source,
+                    reason: MissingSkillReason::Unreadable(failure),
+                });
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(SkillProjectionError::Missing(missing));
+    }
+    for (projected_dir, content) in staged {
         let files = BTreeMap::from([(String::from("SKILL.md"), content)]);
-        let tree = PackageTree { root: PathBuf::from(&projected.dir), files: &files, programs: BTreeSet::new() };
-        write_tree(&tree, hardening, |_| Ok(()))?;
+        let tree = PackageTree { root: projected_dir, files: &files, programs: BTreeSet::new() };
+        write_tree(&tree, hardening, |_| Ok(())).map_err(SkillProjectionError::FilesUnwritten)?;
     }
     Ok(())
 }
 
 impl PackagesDb {
     /// Projects every live skill of `snapshot` using this ledger's write hardening.
-    pub fn project_skills(&self, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), MutationFailure<StorageFailure>> {
+    pub fn project_skills(&self, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), SkillProjectionError> {
         project_skills(snapshot, self.hardening.as_ref())
     }
 

@@ -13,8 +13,8 @@ use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
 
 use super::{
-    CommittedTx, ConnectionRecord, HostCodeAttemptRecord, LedgerCommit, LedgerPackage, PackagesDb, PackagesDbError,
-    QuarantinedPackage, RuntimeSnapshotInputs, TrustDecision,
+    CommittedTx, ConnectionRecord, HostCodeAttemptRecord, LedgerCommit, LedgerPackage, MissingSkill, PackagesDb,
+    PackagesDbError, QuarantinedPackage, RuntimeSnapshotInputs, SkillProjectionError, TrustDecision,
 };
 use crate::domain_stores::ExtensionRuntimeSnapshotStore;
 use crate::runtime_snapshot::ExtensionRuntimeSnapshotV1;
@@ -59,6 +59,7 @@ pub enum LedgerStoreError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishError {
     FilesUnwritten(MutationFailure<StorageFailure>),
+    SkillsUnreadable(Vec<MissingSkill>),
     SnapshotUnpublished,
 }
 
@@ -241,7 +242,10 @@ impl PackagesLedgerStore {
     /// Projects live skills, publishes the committed runtime snapshot, and sweeps stale skill dirs.
     pub fn publish(&self, proof: &LedgerCommit, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), PublishError> {
         let Ledger::Open(db) = &self.ledger else { return Err(PublishError::SnapshotUnpublished) };
-        db.project_skills(snapshot).map_err(PublishError::FilesUnwritten)?;
+        db.project_skills(snapshot).map_err(|error| match error {
+            SkillProjectionError::Missing(missing) => PublishError::SkillsUnreadable(missing),
+            SkillProjectionError::FilesUnwritten(failure) => PublishError::FilesUnwritten(failure),
+        })?;
         self.snapshot.publish_typed(proof, snapshot).map_err(|_| PublishError::SnapshotUnpublished)?;
         db.sweep_skills(snapshot);
         Ok(())

@@ -1988,6 +1988,7 @@ pub(super) mod tests {
     /// The line of a request and what it carried.
     type Sent = (String, Vec<u8>);
     type SiteFull = Arc<dyn Fn(&str) -> Result<(u16, Vec<(String, String)>, Vec<u8>), TransportFailure> + Send + Sync>;
+    type RecordedHeaders = Vec<(String, Vec<(String, String)>)>;
 
     /// A cloud in this process, reached over the port every cloud request leaves by. It answers with
     /// what `site` says to a request line.
@@ -1995,7 +1996,7 @@ pub(super) mod tests {
     struct Cloud {
         asked: Arc<Mutex<Vec<Asked>>>,
         bodies: Arc<Mutex<Vec<Sent>>>,
-        headers: Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>,
+        headers: Arc<Mutex<RecordedHeaders>>,
         /// The credential the next request was given. A request does not say it.
         credential: Arc<Mutex<String>>,
         site: SiteFull,
@@ -3704,7 +3705,7 @@ pub(super) mod tests {
                 return (404, Vec::new());
             }
             // Alternate definite 401 (0 effect) and 500/lost answer (1 effect).
-            if step_c.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+            if step_c.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
                 (401, Vec::new())
             } else {
                 effects_c.fetch_add(1, Ordering::SeqCst);

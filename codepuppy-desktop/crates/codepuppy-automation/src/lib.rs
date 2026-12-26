@@ -22,6 +22,7 @@
 pub mod cron;
 pub mod local_time;
 pub mod plan;
+pub mod reports;
 pub mod runner;
 pub mod schedule;
 pub mod summary;
@@ -30,6 +31,7 @@ pub mod words;
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
 pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
+pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
 pub use runner::{
     AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudOwner, CloudPass,
     CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun,
@@ -40,7 +42,7 @@ pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskSta
 pub use words::{Said, SaidTime, read_schedule};
 
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
+    AccountId, AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
@@ -201,6 +203,8 @@ pub struct Question {
     pub staged: StagedPromptRef,
     /// The project it is about; `None` for the engine's own folder.
     pub workspace_directory: Option<CanonicalDirectory>,
+    /// The model it asks; `None` only when no model is known for the account.
+    pub model: Option<EngineModelRef>,
     pub text: String,
 }
 
@@ -289,6 +293,13 @@ pub trait UnattendedRunsPort: Send + Sync {
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>>;
     /// The same without waiting, and only for an engine that runs.
     fn tell(&self, runs: &[UnattendedRun]);
+    /// Who is signed in right now, if anyone; runs claimed by another account stay frozen.
+    fn current_account(&self) -> Option<AccountId> {
+        None
+    }
+    /// The model for an automation without a model of its own (`自动`), resolved by `codepuppy-models`
+    /// so an engine fallback never crosses to another payer.
+    fn default_model(&self) -> Option<EngineModelRef>;
 }
 
 /// The automation state document. The storage adapter decides its file.

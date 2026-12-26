@@ -4,9 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::tools::{CloudToolCall, FirstPartyCloudTool};
+use crate::{AccountNow, DomainError};
 
 /// The ability that checks changes of code; it takes them from a project and not from a field.
 pub const CODE_REVIEW: &str = "code-review";
@@ -194,6 +197,60 @@ impl TaskForm {
             task["budget"] = budget.clone();
         }
         serde_json::to_vec(&task).ok()
+    }
+
+    /// Composes `values` into a [`PreparedTask`] bound to the sign-in `current` (`AccountId` and
+    /// `AccountEpoch`). Returns `None` when the form is incomplete or nobody is signed in.
+    pub fn prepare(&self, values: &BTreeMap<String, String>, current: &AccountNow) -> Option<PreparedTask> {
+        let account = current.id.clone()?;
+        let task = self.compose(values)?;
+        Some(PreparedTask { task, kind: self.kind.clone(), account, epoch: current.epoch })
+    }
+}
+
+/// A task composed for one sign-in, waiting for its result folder before dispatch (I-46).
+/// Any change of account or sign-in epoch freezes it with [`DomainError::StaleEpoch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedTask {
+    task: Vec<u8>,
+    kind: String,
+    account: AccountId,
+    epoch: AccountEpoch,
+}
+
+impl PreparedTask {
+    pub const fn account(&self) -> &AccountId {
+        &self.account
+    }
+
+    pub const fn epoch(&self) -> AccountEpoch {
+        self.epoch
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// Verifies that the exact sign-in (`AccountEpoch` and `AccountId`) that started this task is
+    /// still active.
+    pub fn check_current(&self, current: &AccountNow) -> Result<(), DomainError> {
+        if current.epoch == self.epoch && current.id.as_ref() == Some(&self.account) {
+            Ok(())
+        } else {
+            Err(DomainError::StaleEpoch)
+        }
+    }
+
+    /// Authorizes dispatch for `folder` only if the exact originating sign-in is still active.
+    pub fn authorize(
+        self,
+        current: &AccountNow,
+        folder: CanonicalDirectory,
+    ) -> Result<(AccountId, CloudToolCall), DomainError> {
+        self.check_current(current)?;
+        let order = TaskOrder { kind: Some(self.kind), folder, session: None };
+        let call = CloudToolCall { order: Some(order), ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, self.task) };
+        Ok((self.account, call))
     }
 }
 

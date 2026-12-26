@@ -463,7 +463,17 @@ impl SidecarAnswers {
     /// answer, the host is gone or its data root is being cleared. A cloud tool is answered once the
     /// cloud has.
     pub fn answer(&self, engine: &AskingEngine, asked: &SidecarInbound) -> Option<HostReply> {
-        self.answer_admitted(&self.admit()?, engine, asked)
+        self.answer_request(engine, 0, asked)
+    }
+
+    /// [`Self::answer`] carrying the wire frame id `request_id` so an in-flight cloud call can be
+    /// cancelled by `(engine.generation, request_id)`.
+    pub fn answer_request(&self, engine: &AskingEngine, request_id: u64, asked: &SidecarInbound) -> Option<HostReply> {
+        if let SidecarInbound::CloudCallCancelled { request } = asked {
+            self.cancel_cloud_call(engine.generation, *request);
+            return None;
+        }
+        self.answer_admitted_request(&self.admit()?, engine, request_id, asked)
     }
 
     /// [`Self::answer`] to a question that was admitted as it arrived.
@@ -471,6 +481,17 @@ impl SidecarAnswers {
         &self,
         admitted: &AdmittedAnswer,
         engine: &AskingEngine,
+        asked: &SidecarInbound,
+    ) -> Option<HostReply> {
+        self.answer_admitted_request(admitted, engine, 0, asked)
+    }
+
+    /// [`Self::answer_admitted`] carrying the wire frame id `request_id`.
+    pub fn answer_admitted_request(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: &AskingEngine,
+        request_id: u64,
         asked: &SidecarInbound,
     ) -> Option<HostReply> {
         let fence = engine.fence.as_ref();
@@ -503,7 +524,13 @@ impl SidecarAnswers {
                 HostReply::PackageSource(self.extensions(admitted, |host| host.package_source())?)
             }
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
-            SidecarInbound::CloudCall(request) => HostReply::CloudCall(self.cloud_call(admitted, engine, request)),
+            SidecarInbound::CloudCall(request) => {
+                HostReply::CloudCall(self.cloud_call(admitted, engine, request_id, request))
+            }
+            SidecarInbound::CloudCallCancelled { request } => {
+                self.cancel_cloud_call(engine.generation, *request);
+                return None;
+            }
             SidecarInbound::HubInstall(request) => {
                 HostReply::HubInstall(admitted.answering(|| self.delegated.install(engine, request))?)
             }
@@ -580,9 +607,20 @@ impl SidecarAnswers {
         self.packages.glance(|host| host.runs_code(generation))
     }
 
+    /// Stops waiting on retries and look-ups for one in-flight cloud call identified by `(generation, request_id)`.
+    pub fn cancel_cloud_call(&self, generation: EngineGeneration, request_id: u64) {
+        self.cloud.cancel_call(generation, request_id);
+    }
+
+    /// Stops waiting on retries and look-ups for every in-flight cloud call of `generation`.
+    pub fn cancel_engine_cloud_calls(&self, generation: EngineGeneration) {
+        self.cloud.cancel_engine(generation);
+    }
+
     /// The host has the engine of `generation` end. Whatever becomes of what it had loaded of the packages, none of
     /// them is to blame.
     pub fn engine_let_go(&self, generation: EngineGeneration) {
+        self.cloud.cancel_engine(generation);
         // A clear takes what is recorded about it along.
         if let Some(admitted) = self.admit() {
             self.extensions(&admitted, |host| host.host_code_let_go(generation));
@@ -592,6 +630,7 @@ impl SidecarAnswers {
     /// The engine of `generation` ended without being asked to, or nothing came from it any more. What it had loaded of
     /// the packages may have done that, and one that keeps doing so is not loaded again.
     pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
+        self.cloud.cancel_engine(generation);
         // While the data root is cleared there is nothing of a package left to find.
         let Some(admitted) = self.admit() else { return };
         let report = CrashReport { generation, attempt: None, reason };
@@ -629,10 +668,12 @@ impl SidecarAnswers {
         &self,
         admitted: &AdmittedAnswer,
         engine: &AskingEngine,
+        request_id: u64,
         request: &CloudCallRequest,
     ) -> CloudCallReply {
         // The cloud domain sends and records on this thread.
-        let called = admitted.answering(|| self.cloud.call(engine.account_epoch, request));
+        let called =
+            admitted.answering(|| self.cloud.call_for(engine.generation, request_id, engine.account_epoch, request));
         let EngineCloudCall { reply, news, credentials_moved } = called;
         if let Some(news) = news
             && admitted.is_current()
@@ -1008,7 +1049,12 @@ mod tests {
         };
         let unfence = |admitted: &AdmittedAnswer, generation: u64| {
             let mut sessions = EngineSessions::default();
-            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT), None);
+            sessions.prompted(
+                &chat,
+                Some(codepuppy_contracts::permissions::PermissionTier::FullUnsandboxed),
+                Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT),
+                None,
+            );
             let request: UnfenceRequest = serde_json::from_value(serde_json::json!({
                 "id": "u-1", "messageID": "msg_1", "callID": "call_1", "tool": "shell",
                 "session": { "generation": generation, "sessionID": "ses_1", "directory": "/work" },

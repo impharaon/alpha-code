@@ -51,6 +51,7 @@ const id = (value: unknown): value is number => typeof value === "number" && Num
 const only = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).every((key) => keys.includes(key))
 const STATES: readonly string[] = ["ready", "recovering", "logged-out"]
 const NEXT: readonly string[] = ["codepuppy_access", "cloud_account_status", "none"]
+const CERTAINTIES: readonly string[] = ["not-run", "charged-unsaved", "ran-result-lost", "outcome-unknown"]
 
 function callContext(value: unknown): value is CloudCallContext {
   return (
@@ -82,10 +83,11 @@ export function parseCloudInbound(value: unknown): CloudCallRequest | CloudCallC
 export function isCloudToolFailure(value: unknown): value is CloudToolFailureV1 {
   if (!record(value) || value.ok !== false || !text(value.code, 128) || typeof value.message !== "string") return false
   if (!NEXT.includes(String(value.next))) return false
+  if (value.certainty !== undefined && !CERTAINTIES.includes(String(value.certainty))) return false
   if (value.retryable !== undefined && typeof value.retryable !== "boolean") return false
   if (value.request_id !== undefined && !text(value.request_id, 256)) return false
   if (value.allowance !== undefined && !record(value.allowance)) return false
-  return only(value, ["ok", "code", "message", "retryable", "request_id", "allowance", "next"])
+  return only(value, ["ok", "code", "message", "certainty", "retryable", "request_id", "allowance", "next"])
 }
 
 /** ext 侧:main 发来的云消息;别的一律 undefined。 */

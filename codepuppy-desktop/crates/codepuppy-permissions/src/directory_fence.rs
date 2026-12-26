@@ -20,9 +20,10 @@ use codepuppy_contracts::storage::StorageFailure;
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
 pub use crate::protected::{ProtectedRoots, WriteStanding};
 use crate::rules::{
-    AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt,
+    AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION,
+    PolicyPartition, SavedAt,
 };
-use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
+use crate::{Admission, DecisionState, DomainError, PermissionsService, Ports, is_persistent};
 
 /// The directory a write targets, as identified when the card was shown. It may have to be made yet: then it is told
 /// by its path and by the folder it will be made in.
@@ -206,6 +207,23 @@ impl CapabilityRulesDocument {
         }
         folders
     }
+
+    /// The folders opened for good in `partitions` (under every known name of each project), deduplicated.
+    /// Used by per-project terminal fences so a folder granted to one project is not opened in another
+    /// project's terminal.
+    pub fn folders_in(&self, partitions: &[PolicyPartition]) -> Vec<CanonicalDirectory> {
+        let mut folders = Vec::new();
+        let rules = self
+            .grants_in(partitions)
+            .into_iter()
+            .filter(|rule| rule.action == EXTERNAL_DIRECTORY_ACTION && !rule.exact);
+        for folder in rules.filter_map(|rule| CanonicalDirectory::new(rule.resource.strip_suffix(BELOW)?).ok()) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
 }
 
 /// One user decision on a directory-write card.
@@ -307,27 +325,43 @@ impl PermissionsService {
         shown.iter().try_for_each(|target| verify_identity(target, protected, directory))?;
         let (candidate, replaying) = candidate;
         if !replaying {
+            // Write-ahead: the decision is durable before the fence opens or rules are saved.
+            if ports
+                .record_decision_state(decision.request, &DecisionState::AwaitingReconciliation(candidate.clone()))
+                .is_err()
+            {
+                return Err(DomainError::SaveFailed);
+            }
             let directories = shown.directories();
             match directory.grant_fence_directories(&directories, decision.fence) {
                 Ok(()) => {}
                 Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
+                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                     return Err(DomainError::NoFence);
                 }
                 Err(MutationFailure::Definite { error: FenceGrantFailure::Refused }) => {
+                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                     return Err(DomainError::FenceGrantFailed);
                 }
-                Err(MutationFailure::Ambiguous { .. }) => return Err(DomainError::FenceGrantUnconfirmed),
+                Err(MutationFailure::Ambiguous { .. }) => {
+                    // No reply reached the engine; clear the journal so Deny / Once stay accepted and a restart
+                    // never claims more than what reached the engine.
+                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
+                    return Err(DomainError::FenceGrantUnconfirmed);
+                }
             }
             if is_persistent(decision.scope) {
                 let saved_at = SavedAt::from_utc(clock.now_utc());
                 let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
                 if directory.persist_folder_rules(decision.scope, &rules).is_err() {
-                    // The fence grant cannot be withdrawn; a retry grants again and saves again first.
+                    // No reply reached the engine; clear the journal so Deny / Once stay accepted and a restart
+                    // never claims the unsaved decision.
+                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                     return Err(DomainError::SaveFailed);
                 }
             }
         }
-        self.reply_and_settle(decision.request, candidate, replaying, ports, clock)
+        self.reply_and_settle(decision.request, candidate, true, ports, clock)
     }
 }
 

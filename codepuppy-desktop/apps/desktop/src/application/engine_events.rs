@@ -2528,6 +2528,23 @@ mod tests {
         let (host, engine, window) = chat("subagent-found");
         let other = host.open_window(Surface::Conversation).window();
         let directory = host.chat(window).unwrap().directory;
+        // Third window in another project: must never see cards from `directory`.
+        let make_other = "cd \"$(mktemp -d ./cp-subagent-other.XXXXXX)\" && pwd -P";
+        let other_dir_str =
+            run_tool("/bin/sh", &["-c", make_other, "sh"], &std::env::temp_dir()).trim_end().to_owned();
+        struct CleanupDir(String);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                run_tool("/bin/rm", &["-rf", &self.0], &std::env::temp_dir());
+            }
+        }
+        let _cleanup = CleanupDir(other_dir_str.clone());
+        let elsewhere = host.open_window(Surface::Conversation).window();
+        host.workspace_action(elsewhere, feature_workspace::FeatureAction::OpenDirectory { path: other_dir_str })
+            .unwrap();
+        settle(&host);
+        assert_ne!(host.chat(elsewhere).unwrap().directory, directory);
+
         let asked = |from: &str, request: &str| {
             let about = ("shell", ["cargo test"].as_slice(), serde_json::Value::Null);
             ask_from(&host, &engine, (from, &directory), request, about, None);
@@ -2537,13 +2554,17 @@ mod tests {
             }
         };
         let named = |helper: &str| Some(Some(format!("子会话 · task of {helper}")));
+        let in_project = |helper: &str| Some(Some(format!("hello · 子会话 · task of {helper}")));
 
         // It asks, and only the engine knows whom it works for.
         engine.lines.lock().unwrap().push(line("ses_child", "ses_1", false));
         let of_the_child = asked("ses_child", "per_1");
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(of_the_child));
         settle(&host);
-        assert_eq!((whose_card(&host, window), whose_card(&host, other)), (named("ses_child"), None));
+        assert_eq!(
+            (whose_card(&host, window), whose_card(&host, other), whose_card(&host, elsewhere)),
+            (named("ses_child"), in_project("ses_child"), None)
+        );
         host.run_command(window, Command::ApprovalAllowOnce).unwrap();
         settle(&host);
         assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_1"), true)], Vec::new()));
@@ -2576,7 +2597,10 @@ mod tests {
             engine.says.lock().unwrap().push_back(said);
         }
         settle(&host);
-        assert_eq!((whose_card(&host, window), whose_card(&host, other)), (named("ses_late"), None));
+        assert_eq!(
+            (whose_card(&host, window), whose_card(&host, other), whose_card(&host, elsewhere)),
+            (named("ses_late"), in_project("ses_late"), None)
+        );
     }
 
     /// EB-4: nobody attends the run of an automation, nor what works for one. Neither gets a card, and no chat says

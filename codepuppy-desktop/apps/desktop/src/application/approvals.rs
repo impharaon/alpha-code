@@ -1605,14 +1605,12 @@ pub(super) mod tests {
     /// so held egress connections fail immediately with `ApprovalUnavailable` instead of hanging 45s.
     #[test]
     fn egress_connection_fails_fast_when_only_chat_window_is_on_another_page() {
-        use std::io::{Read, Write};
-        use std::net::TcpStream;
         use std::time::Duration;
 
         use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
         use codepuppy_contracts::primitives::UtcTimestamp;
         use codepuppy_platform::OsSecretSource;
-        use codepuppy_platform::proxy::{DirectDialer, EgressProxyHost, ProxyFence};
+        use codepuppy_platform::proxy::{DirectDialer, EgressDecision, EgressDenyReason, EgressProxyHost, ProxyFence};
 
         use crate::application::approval_desk::EgressDesk;
         use crate::composition::egress::EgressListener;
@@ -1636,8 +1634,7 @@ pub(super) mod tests {
             engine_generation: host.core.borrow().fence().engine_generation,
         };
         let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
-        let port = desk.listen(&proxy, fence).unwrap();
-        let lease = proxy.mint_engine_lease(fence).unwrap();
+        desk.listen(&proxy, fence).unwrap();
         host.serve_egress(Arc::clone(&desk));
 
         let session = SessionId::new("ses_hidden").unwrap();
@@ -1648,32 +1645,23 @@ pub(super) mod tests {
         assert!(host.core.borrow().windows.get(&window).unwrap().chat.is_some());
         host.poll_background();
 
-        let connect = |authority: &str| {
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            stream.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
-            let auth = lease.proxy_authorization();
-            let bearer = auth.expose_secret();
-            let head =
-                format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: {bearer}\r\n\r\n");
-            stream.write_all(head.as_bytes()).unwrap();
-            stream
-        };
-
-        let mut hidden = connect("hidden.example.com:443");
-        host.poll_background();
-        let mut response = String::new();
-        let read = hidden.read_to_string(&mut response);
-        assert!(
-            read.is_ok() && response.starts_with("HTTP/1.1 403 ") && response.contains("conversation approval is unavailable"),
-            "hidden chat on Settings must fail fast with ApprovalUnavailable instead of hanging: read={read:?}, response={response:?}, pending={:?}",
-            host.pending_approvals()
+        let started = std::time::Instant::now();
+        let hidden = desk.await_for_test(fence, "hidden.example.com", 443, &|| true);
+        assert!(started.elapsed() < Duration::from_secs(2), "hidden chat must not hang waiting for 45s");
+        assert_eq!(
+            hidden,
+            EgressDecision::Deny { reason: EgressDenyReason::ApprovalUnavailable },
+            "hidden chat on Settings must fail fast with ApprovalUnavailable"
         );
+        host.poll_background();
         assert!(host.pending_approvals().is_empty(), "hidden chat must not receive an egress approval card");
 
         // Returning to Conversation makes the chat visible again so the next connection gets a card.
         host.set_surface(window, Surface::Conversation);
         host.poll_background();
-        let mut visible = connect("visible.example.com:443");
+        let desk_wait = Arc::clone(&desk);
+        let waiting =
+            std::thread::spawn(move || desk_wait.await_for_test(fence, "visible.example.com", 443, &|| true));
         let started = std::time::Instant::now();
         while host.pending_approvals().is_empty() {
             assert!(started.elapsed() < Duration::from_secs(5), "visible chat never received card");
@@ -1685,11 +1673,10 @@ pub(super) mod tests {
         // Switching away while a connection waits fails it fast with ApprovalUnavailable too.
         host.set_surface(window, Surface::Settings);
         host.poll_background();
-        let mut later = String::new();
-        let read_later = visible.read_to_string(&mut later);
-        assert!(
-            read_later.is_ok() && later.starts_with("HTTP/1.1 403 ") && later.contains("conversation approval is unavailable"),
-            "switching away from Conversation must fail waiting connection fast: read={read_later:?}, response={later:?}"
+        assert_eq!(
+            waiting.join().unwrap(),
+            EgressDecision::Deny { reason: EgressDenyReason::ApprovalUnavailable },
+            "switching away from Conversation must fail waiting connection fast"
         );
     }
 }

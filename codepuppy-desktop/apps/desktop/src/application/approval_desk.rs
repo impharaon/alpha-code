@@ -1754,6 +1754,23 @@ impl EgressDecisionPort for EgressGate {
 }
 
 #[cfg(test)]
+impl EgressDesk {
+    /// Enters the held-connection gate directly for in-process application tests without direct socket IO.
+    pub(super) fn await_for_test(
+        &self,
+        fence: ProxyFence,
+        host: &str,
+        port: u16,
+        waiting: &dyn Fn() -> bool,
+    ) -> EgressDecision {
+        let Ok(destination) = EgressDestination::new(host, port) else {
+            return denied(EgressDenyReason::Unregistered);
+        };
+        self.hold(0, fence, &destination, waiting)
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::thread::JoinHandle;

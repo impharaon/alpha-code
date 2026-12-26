@@ -597,33 +597,43 @@ fn the_credentials_of_all_packages_go_together_and_their_options_stay() {
 
 #[test]
 fn a_configuration_that_was_not_saved_changes_nothing_and_leaves_no_credential() {
-    let (_root, layout, hardening, db) = open("db-config-refused");
+    const FIRST: &str = "FAKE-first-committed-1111";
+    const INTERRUPTED: &str = "FAKE-interrupted-save-2222";
+    let (root, layout, hardening, db) = open("db-config-refused");
     let alpha = key("pkg.alpha", &LedgerScope::Global);
-    let entered = config(&[("limit", "3")], &[("need_a", "one")]);
+    let entered = config(&[("limit", "3")], &[("need_a", FIRST)]);
     assert_eq!(db.save_package_config(&alpha, &entered, AT), Err(PackagesDbError::NotInstalled));
     assert_eq!(credential_files(&layout), 0);
     installed(&db, "pkg.alpha", &LedgerScope::Global);
-    let unreadable = config(&[("limit", "{")], &[("need_a", "one")]);
+    let unreadable = config(&[("limit", "{")], &[("need_a", FIRST)]);
     assert_eq!(db.save_package_config(&alpha, &unreadable, AT), Err(PackagesDbError::InvalidInput));
     db.finish(db.save_package_config(&alpha, &entered, AT).unwrap(), AT).unwrap();
 
-    // The process dies with a credential written and nothing committed.
+    // The process dies inside the REAL save path right after staging sealed files and before SQLite commits.
     let prepared = db.begin(TxOp::SaveConfig, AT).unwrap();
-    let folder = layout.path(LayoutKey::PackageSecrets).join(package_folder(None, "pkg.alpha"));
-    let staged = folder.join(prepared.tx_id().as_str());
-    std::fs::create_dir_all(&staged).unwrap();
-    std::fs::write(staged.join("need_a"), b"two").unwrap();
-    let dirs = serde_json::to_string(&[&staged, &folder]).unwrap();
-    db.with_connection(|connection| {
-        let named = "UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1";
-        connection.execute(named, params![prepared.tx_id().as_str(), dirs]).unwrap()
-    });
+    let staged_written =
+        db.stage_prepared_config(&prepared, &alpha, &config(&[("limit", "9")], &[("need_a", INTERRUPTED)])).unwrap();
+    assert_eq!(staged_written.len(), 1);
+    let staged_file = PathBuf::from(&staged_written[0].1);
+    let staged_dir = staged_file.parent().unwrap().to_path_buf();
+    assert!(staged_file.is_file(), "real staging path wrote the sealed file before crash");
+    for path in all_files_below(&root.0) {
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.windows(FIRST.len()).any(|w| w == FIRST.as_bytes()), "{}", path.display());
+        assert!(!bytes.windows(INTERRUPTED.len()).any(|w| w == INTERRUPTED.as_bytes()), "{}", path.display());
+    }
     drop(db);
+
     let db = reopen(&layout, &hardening);
     assert_eq!(db.recover_incomplete_transactions(AT).unwrap().aborted, vec![prepared.tx_id().clone()]);
-    assert!(!staged.exists());
+    assert!(!staged_dir.exists(), "interrupted staged secret dir removed on recovery");
+    for path in all_files_below(&root.0) {
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.windows(FIRST.len()).any(|w| w == FIRST.as_bytes()), "{}", path.display());
+        assert!(!bytes.windows(INTERRUPTED.len()).any(|w| w == INTERRUPTED.as_bytes()), "{}", path.display());
+    }
     let pair = |name: &str, value: &str| vec![(name.to_owned(), value.to_owned())];
-    assert_eq!(saved(&db), (pair("limit", "3"), pair("need_a", "one")), "what was saved before is still there");
+    assert_eq!(saved(&db), (pair("limit", "3"), pair("need_a", FIRST)), "what was saved before is still there");
 }
 
 #[test]
@@ -1170,4 +1180,25 @@ fn an_unsealed_plaintext_secret_file_is_refused_as_unreadable() {
         db.open_secret(&alpha, "token", br#"{"v":1,"purpose":"package-secret","enc":"not-valid-base64!!"}"#),
         Err(SealError::Unreadable)
     );
+}
+
+#[test]
+fn a_package_secret_limit_is_enforced_on_raw_bytes_at_save_time() {
+    let (_root, layout, hardening, db) = open("db-secret-size");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+
+    let exact_max = "a".repeat(MAX_PACKAGE_SECRET_BYTES);
+    let committed = db.save_package_config(&alpha, &config(&[], &[("token", &exact_max)]), AT).unwrap();
+    db.finish(committed, AT).unwrap();
+    assert_eq!(saved(&db).1, vec![(String::from("token"), exact_max.clone())]);
+
+    let too_large = "b".repeat(MAX_PACKAGE_SECRET_BYTES + 1);
+    assert_eq!(
+        db.save_package_config(&alpha, &config(&[], &[("token", &too_large)]), AT),
+        Err(PackagesDbError::InvalidInput)
+    );
+    assert_eq!(credential_files(&layout), 1);
+    assert_eq!(saved(&db).1, vec![(String::from("token"), exact_max)]);
+    drop(hardening);
 }

@@ -60,6 +60,8 @@ const MAX_TX_ID: usize = 64;
 const SECRET_ENVELOPE_VERSION: u64 = 1;
 /// Purpose tag binding sealed package credentials to the package-secret store.
 const SECRET_ENVELOPE_PURPOSE: &str = "package-secret";
+/// Largest raw package credential value accepted (64 KiB, counted before sealing).
+pub const MAX_PACKAGE_SECRET_BYTES: usize = 64 * 1024;
 
 /// Why a ledger operation did not happen. No variant carries a path, an SQL text or a stored value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -784,14 +786,23 @@ impl PackagesDb {
         saved
     }
 
+    /// The sealer protecting this ledger's package credentials.
+    pub fn sealer(&self) -> Arc<dyn CredentialSealer> {
+        Arc::clone(&self.sealer)
+    }
+
     /// Seals a package credential with its purpose, package, scope and entry authenticated inside
-    /// the envelope. Refuses when no key store is available; never falls back to plaintext.
+    /// the envelope. Refuses values over [`MAX_PACKAGE_SECRET_BYTES`] or when no key store is
+    /// available; never falls back to plaintext.
     fn seal_secret(
         &self,
         package: &PackageKey,
         secret_id: &str,
         value: &Redacted<String>,
     ) -> Result<Vec<u8>, PackagesDbError> {
+        if value.expose_secret().len() > MAX_PACKAGE_SECRET_BYTES {
+            return Err(PackagesDbError::InvalidInput);
+        }
         let (scope, scope_key) = scope_columns(&package.scope);
         let payload = serde_json::json!({
             "v": SECRET_ENVELOPE_VERSION,
@@ -823,38 +834,22 @@ impl PackagesDb {
         secret_id: &str,
         bytes: &[u8],
     ) -> Result<Redacted<String>, SealError> {
-        let envelope: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| SealError::Unreadable)?;
-        let is_ours = envelope.get("v").and_then(serde_json::Value::as_u64) == Some(SECRET_ENVELOPE_VERSION)
-            && envelope.get("purpose").and_then(serde_json::Value::as_str) == Some(SECRET_ENVELOPE_PURPOSE);
-        let sealed = envelope
-            .get("enc")
-            .filter(|_| is_ours)
-            .and_then(serde_json::Value::as_str)
-            .and_then(decode_base64)
-            .ok_or(SealError::Unreadable)?;
-        let plaintext = self.sealer.open(&sealed)?;
-        let payload: serde_json::Value = serde_json::from_slice(&plaintext).map_err(|_| SealError::Unreadable)?;
-        let (expected_scope, expected_scope_key) = scope_columns(&package.scope);
-        let matches_binding = payload.get("v").and_then(serde_json::Value::as_u64) == Some(SECRET_ENVELOPE_VERSION)
-            && payload.get("purpose").and_then(serde_json::Value::as_str) == Some(SECRET_ENVELOPE_PURPOSE)
-            && payload.get("package").and_then(serde_json::Value::as_str) == Some(package.id.as_str())
-            && payload.get("scope").and_then(serde_json::Value::as_str) == Some(expected_scope)
-            && payload.get("scope_key").and_then(serde_json::Value::as_str) == Some(expected_scope_key)
-            && payload.get("entry").and_then(serde_json::Value::as_str) == Some(secret_id);
-        if !matches_binding {
-            return Err(SealError::Unreadable);
-        }
-        let value = payload.get("value").and_then(serde_json::Value::as_str).ok_or(SealError::Unreadable)?;
-        Ok(Redacted::new(value.to_owned()))
+        open_secrets_with(self.sealer.as_ref(), &[(package, secret_id, bytes)])?
+            .into_iter()
+            .next()
+            .unwrap_or(Err(SealError::Unreadable))
     }
 
-    fn save_prepared_config(
+    /// Stages the sealed secret files of a prepared config save before the SQLite commit: checks
+    /// that the package is installed, seals every secret, journals the secret folder in `tx_log`,
+    /// and writes every sealed file durably. A crash after this step leaves only sealed bytes on
+    /// disk, which recovery cleans up without disturbing the earlier committed config.
+    fn stage_prepared_config(
         &self,
         prepared: &PreparedTx,
         package: &PackageKey,
         config: &PackageConfig,
-        at: UtcTimestamp,
-    ) -> Result<CommittedTx, PackagesDbError> {
+    ) -> Result<Vec<(String, String)>, PackagesDbError> {
         if package_row(&self.lock(), package)?.is_none() {
             return Err(PackagesDbError::NotInstalled);
         }
@@ -885,8 +880,20 @@ impl PackagesDb {
                     MutationFailure::Ambiguous { .. } => StorageFailure::Other,
                 })
             })?;
-            written.push((*id, path_text(file)?.to_owned()));
+            written.push(((*id).clone(), path_text(file)?.to_owned()));
         }
+        Ok(written)
+    }
+
+    fn save_prepared_config(
+        &self,
+        prepared: &PreparedTx,
+        package: &PackageKey,
+        config: &PackageConfig,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        let tx = prepared.tx_id.as_str();
+        let written = self.stage_prepared_config(prepared, package, config)?;
         let after = AfterCommit::PACKAGE_CHANGE;
         let after_json = after.encode()?;
         self.immediate(|transaction| {
@@ -1921,6 +1928,55 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Opens a batch of sealed package credential files with a single `sealer.open_many` pass,
+/// checking envelope shape before touching the key store and authenticating `(purpose, package,
+/// scope, scope_key, entry)` on each opened payload. Returns `Err(SealError::Unavailable)` when
+/// at least one well-formed sealed envelope requires a key store that is currently unavailable.
+pub fn open_secrets_with(
+    sealer: &dyn CredentialSealer,
+    entries: &[(&PackageKey, &str, &[u8])],
+) -> Result<Vec<Result<Redacted<String>, SealError>>, SealError> {
+    let mut results: Vec<Result<Redacted<String>, SealError>> = vec![Err(SealError::Unreadable); entries.len()];
+    let mut valid_indices = Vec::new();
+    let mut sealed_payloads = Vec::new();
+    for (index, (_, _, bytes)) in entries.iter().enumerate() {
+        let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(bytes) else { continue };
+        let is_ours = envelope.get("v").and_then(serde_json::Value::as_u64) == Some(SECRET_ENVELOPE_VERSION)
+            && envelope.get("purpose").and_then(serde_json::Value::as_str) == Some(SECRET_ENVELOPE_PURPOSE);
+        let Some(sealed) =
+            envelope.get("enc").filter(|_| is_ours).and_then(serde_json::Value::as_str).and_then(decode_base64)
+        else {
+            continue;
+        };
+        valid_indices.push(index);
+        sealed_payloads.push(sealed);
+    }
+    if sealed_payloads.is_empty() {
+        return Ok(results);
+    }
+    let opened = sealer.open_many(&sealed_payloads)?;
+    for (index, decrypted) in valid_indices.into_iter().zip(opened) {
+        let Ok(plaintext) = decrypted else { continue };
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&plaintext) else { continue };
+        let (package, secret_id, _) = entries[index];
+        let (expected_scope, expected_scope_key) = scope_columns(&package.scope);
+        let matches_binding = payload.get("v").and_then(serde_json::Value::as_u64) == Some(SECRET_ENVELOPE_VERSION)
+            && payload.get("purpose").and_then(serde_json::Value::as_str) == Some(SECRET_ENVELOPE_PURPOSE)
+            && payload.get("package").and_then(serde_json::Value::as_str) == Some(package.id.as_str())
+            && payload.get("scope").and_then(serde_json::Value::as_str) == Some(expected_scope)
+            && payload.get("scope_key").and_then(serde_json::Value::as_str) == Some(expected_scope_key)
+            && payload.get("entry").and_then(serde_json::Value::as_str) == Some(secret_id);
+        if !matches_binding {
+            continue;
+        }
+        let Some(value) = payload.get("value").and_then(serde_json::Value::as_str) else { continue };
+        if value.len() <= MAX_PACKAGE_SECRET_BYTES {
+            results[index] = Ok(Redacted::new(value.to_owned()));
+        }
+    }
+    Ok(results)
+}
 
 fn encode_base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

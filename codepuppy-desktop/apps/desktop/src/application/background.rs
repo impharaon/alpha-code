@@ -198,7 +198,13 @@ impl DesktopHost {
     /// What `window` has the system do now.
     pub(crate) fn take_asks(&self, window: WindowId) -> Vec<SystemAsk> {
         let mut core = self.core.borrow_mut();
-        core.windows.get_mut(&window).map(|state| std::mem::take(&mut state.asks)).unwrap_or_default()
+        let active = !core.kernel.is_ending && !core.kernel.has_ended;
+        let quit = active && core.own::<SystemScope>().take_quit_for(window);
+        let mut asks = core.windows.get_mut(&window).map(|state| std::mem::take(&mut state.asks)).unwrap_or_default();
+        if quit {
+            asks.push(SystemAsk::Quit);
+        }
+        asks
     }
 
     /// Keeps the host going without a window: every `every`, until [`Self::shutdown`], `wake` is called

@@ -272,7 +272,7 @@ mod tests {
             let (is_shell, agent) = work.key();
             let agent = if is_shell { "build" } else { agent };
             let lineage = vec![work.session.session.clone(), chat.clone()];
-            (agent != "nobody").then(|| WorkOrigin { lineage, agent: agent.to_owned(), is_driven: true })
+            (agent != "nobody").then(|| WorkOrigin { lineage, agent: agent.to_owned(), is_driven: true, prompt: None })
         };
         for ((first_tier, first), (then_tier, then)) in [
             ((PermissionTier::Ask, ASKS), (PermissionTier::Auto, None)),

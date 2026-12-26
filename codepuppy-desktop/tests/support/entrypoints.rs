@@ -247,6 +247,8 @@ pub struct PlatformState {
     pub refuse_together: Option<Arc<StepGate>>,
     /// While set, a dispatch waits here before it is answered.
     pub dispatches: Option<Arc<StepGate>>,
+    /// While set, an artifact content download waits here before its bytes are returned.
+    pub artifact_reads: Option<Arc<StepGate>>,
     pub wallets: BTreeMap<String, i64>,
     /// What the account service says of a plan and the usage; the balance is the wallet's.
     pub summary: Value,
@@ -633,6 +635,13 @@ impl Platform {
                 Some(0) => return Reply::Lost,
                 Some(status) => return Reply::Json(status, json!({ "error": "refused" })),
             }
+        }
+        if path.starts_with("/v1/cloud/artifacts/") {
+            let held = state.lock().unwrap().artifact_reads.clone();
+            if let Some(gate) = held {
+                gate.pass();
+            }
+            return state.lock().unwrap().schedules.content(path.rsplit('/').nth(1).unwrap());
         }
         let mut state = state.lock().unwrap();
         match asked.line.as_str() {

@@ -258,6 +258,14 @@ for (const [group, fields] of Object.entries(retired)) {
   }
   if (!Object.keys(defaults[group]).length) delete defaults[group]
 }
+// 正式版第一次启动时会把这几项写成与字面默认值不同的值，用户装好后看到的就是这里的值。原生端没有「先写字面值、
+// 启动后再改一遍」这一步，所以它的默认值直接等于改过之后的值。旧端不再这样写，或字面默认值已经相同，这里都会失败。
+const firstStart = read("packages/ui-mac/src/main/codepuppy-defaults.ts")
+for (const [group, field, value] of [["general", "showCustomAgents", true]]) {
+  assert(firstStart.includes(`next.${group}.${field} = ${value}\n`), "setting is not written at the first start: " + group + "." + field)
+  assert.notEqual(defaults[group][field], value, "first start writes the literal default: " + group + "." + field)
+  defaults[group][field] = value
+}
 assert.deepEqual(load(configuration.example), literal(document, defaults), "settings sample drift")
 
 // Full 88-entry authority registry verification + mandatory desktop Rust binding for every packages/ui-mac/ entry.

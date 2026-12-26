@@ -1,7 +1,7 @@
 {
   "version": 1,
   "source": "docs/specs/codepuppy-native-upgrade/plan.md",
-  "commit": "50b99b122d5ff92f1b21b192a0048e19ee952317",
+  "commit": "486a1cd6235fa54c9a1051659ce83e36ba0819ec",
   "sourceSha256": "77594ef5dddddf32d38be7f170a3b1102e3356a0ff75a9a57809f64d19a5992a",
   "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
   "designSha256": "86e7caa122df4068128903c2339b030d7566d73a8cf677dbbcf1ca78af22e773",

@@ -230,26 +230,21 @@ pub(crate) mod tests {
 
     #[test]
     fn a_missing_document_is_the_settings_example_byte_for_byte() {
-        let expected_example = EXAMPLE.replacen("\"showCustomAgents\": false", "\"showCustomAgents\": true", 1);
         let SettingsDocument::Missing { document, revision } = decode_settings_document(&RawReadOutcome::Missing)
         else {
             panic!("expected the missing state")
         };
         assert_eq!(document, UserSettingsV1::default());
         let encoded = encode_settings_document(UiPayload::Typed(&document.ui), &Sections::default()).unwrap();
-        assert_eq!(String::from_utf8(encoded).unwrap(), expected_example);
+        assert_eq!(String::from_utf8(encoded).unwrap(), EXAMPLE);
         let SettingsDocument::Valid { document: stored, revision: stored_revision } =
-            decode_settings_document(&bytes(&expected_example))
+            decode_settings_document(&bytes(EXAMPLE))
         else {
             panic!("the example must decode as valid")
         };
         assert_eq!(stored, document);
         assert_eq!(stored_revision, revision, "the revision depends on the ui value only");
         assert_eq!(revision, ui_revision(&CodePuppySettings::default()));
-        let SettingsDocument::Valid { document: legacy, .. } = decode_settings_document(&bytes(EXAMPLE)) else {
-            panic!("the baseline example must still decode as valid")
-        };
-        assert!(!legacy.ui.general.show_custom_agents);
     }
 
     #[test]

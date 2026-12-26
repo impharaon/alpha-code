@@ -717,7 +717,8 @@ export function collectG8Violations(
 
   // ── a text box to a screen reader ──
   const uiFile = ui?.root.file ?? "Cargo.toml"
-  for (const [kind, why] of textInputGaps(drawers, resolve)) {
+  const { gaps: textGaps, visits: textInputVisits } = textInputGaps(drawers, resolve)
+  for (const [kind, why] of textGaps) {
     const { offset, one, message } = why
     report("accessible-view", "codepuppy-ui/" + kind, one ? at(one.node.file, offset) : uiFile, message)
   }
@@ -839,7 +840,7 @@ export function collectG8Violations(
         + proof.asserts.filter(group => group.length).map(group => ", one on " + group.join(" or ")).join("") + ")")
     }
   }
-  return { violations, actions, tests: journeys.length }
+  return { violations, actions, tests: journeys.length, textInputVisits }
 }
 
 /** Whether an assertion names `word`, alone, as a part of a path or in a longer name such as `A11yRole::Alert`. */
@@ -963,8 +964,9 @@ function payloadOf(pattern: Pattern, name: string): string[] {
 type Gap = { one?: Func; offset?: number; message: string }
 /** Where a text box of codepuppy-ui is not a text input for a screen reader. Rune publishes `Role::TextInput` for its own
  *  `text_input` only; any other element is a group, whatever its `role` says. */
-function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>): Array<[string, Gap]> {
+function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>): { gaps: Array<[string, Gap]>; visits: number } {
   const gaps: Array<[string, Gap]> = []
+  let visits = 0
   const byName = Map.groupBy(drawers, one => one.name)
   const isTextbox = (expr: Expr | undefined): boolean => !!expr && [...below(expr)].some(part => (part.kind === "path" && part.segments.at(-1) === "Textbox") || (part.kind === "text" && part.value === "textbox"))
   /** The calls made on the element `expr` starts from, with that start. */
@@ -978,6 +980,7 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
    *  and the paths of calls between them have no end. */
   const published = new Set<Func>()
   const publishes = (one: Func, expr: Expr | undefined): boolean => {
+    visits += 1
     if (!expr) return false
     if (expr.kind === "if") return publishes(one, expr.then) && publishes(one, expr.otherwise)
     if (expr.kind === "match") return expr.arms.length > 0 && expr.arms.every(arm => publishes(one, arm.body))
@@ -1021,7 +1024,7 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
       }
     }
   }
-  return gaps
+  return { gaps, visits }
 }
 
 /** The key of the node literal whose brace is at `open`: its text, a word for one that is computed, `false` for none,

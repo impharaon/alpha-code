@@ -1816,6 +1816,7 @@ impl EgressDesk {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::path::PathBuf;
     use std::thread::JoinHandle;
 
     use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
@@ -1829,12 +1830,33 @@ mod tests {
     use codepuppy_platform::proxy::DirectDialer;
 
     use super::*;
+    use crate::application::input::tests::run_tool;
 
-    /// The documents of a data root that these tests never write.
-    fn documents() -> PolicyJsonStores {
-        let root = DataRoot::new(std::env::temp_dir().join("cp-desk")).unwrap();
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
-        crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().policy
+    /// An isolated temporary data root for one test desk, removed on drop so no persisted policy leaks
+    /// between tests (adapter-only file IO via system tools per G4 R5).
+    struct TestRoot {
+        path: PathBuf,
+        policy: PolicyJsonStores,
+        journal: ApprovalDecisionJournalStore,
+    }
+
+    impl TestRoot {
+        fn new(tag: &str) -> Self {
+            let make = "cd \"$(mktemp -d \"./cp-desk-$1.XXXXXX\")\" && pwd -P";
+            let made = run_tool("/bin/sh", &["-c", make, "sh", tag], &std::env::temp_dir());
+            let path = PathBuf::from(made.trim_end());
+            assert!(path.is_absolute(), "no temp folder made for {tag}");
+            let root = DataRoot::new(path.clone()).unwrap();
+            let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+            let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            Self { path, policy: composed.policy, journal: composed.approval_journal }
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            run_tool("/bin/rm", &["-rf", &self.path.to_string_lossy()], &std::env::temp_dir());
+        }
     }
 
     const T1: ProxyFence =
@@ -1863,6 +1885,7 @@ mod tests {
 
     /// An egress desk that serves one proxy, asked as the connections of one engine ask it.
     struct Egress {
+        _root: TestRoot,
         clock: Arc<ManualClock>,
         desk: Arc<EgressDesk>,
         proxy: Arc<EgressProxyHost>,
@@ -1871,14 +1894,16 @@ mod tests {
 
     impl Egress {
         fn new() -> Self {
+            let root = TestRoot::new("egress");
             let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
             let ids = Arc::new(SequentialIdMint::default());
-            let desk = EgressDesk::new(written("egress"), clock.clone(), ids, Arc::new(DirectDialer::default()), [7; 16]);
+            let desk =
+                EgressDesk::new(root.policy.clone(), clock.clone(), ids, Arc::new(DirectDialer::default()), [7; 16]);
             let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), T1));
             let port = desk.listen(&proxy, T1).unwrap();
             assert_eq!(desk.listen(&proxy, T1), Ok(port), "a served proxy keeps its port");
             let lease = proxy.mint_engine_lease(T1).unwrap().lease;
-            Self { clock, desk, proxy, lease }
+            Self { _root: root, clock, desk, proxy, lease }
         }
 
         fn gate(&self) -> EgressGate {
@@ -2192,7 +2217,8 @@ mod tests {
 
     #[test]
     fn computer_use_is_allowed_call_by_call_or_for_the_session_and_ends_at_once() {
-        let documents = documents();
+        let root = TestRoot::new("computer-use");
+        let documents = root.policy.clone();
         let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
         let replies = Arc::new(Replies::default());
         let port: Arc<dyn ApprovalReplyPort> = replies.clone();
@@ -2262,20 +2288,10 @@ mod tests {
         assert_eq!(driver.authorize(&own, &clock), NO_GRANT);
     }
 
-    /// A folder of its own for the documents `name` writes.
-    fn written(name: &str) -> PolicyJsonStores {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-desk-{started}-{n}-{name}"))).unwrap();
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
-        crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().policy
-    }
-
     #[test]
     fn a_call_is_not_answered_under_a_rule_that_was_taken_back_after_it_was_looked_up() {
-        let policy = written("late");
+        let root = TestRoot::new("late");
+        let policy = root.policy.clone();
         let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
         let replies = Arc::new(Replies::default());
         let port: Arc<dyn ApprovalReplyPort> = replies.clone();
@@ -2345,7 +2361,8 @@ mod tests {
             }
         }
 
-        let policy = written("tool-policy-always");
+        let root = TestRoot::new("tool-policy-always");
+        let policy = root.policy.clone();
         let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
         let replies = Arc::new(Replies::default());
         let port: Arc<dyn ApprovalReplyPort> = replies.clone();
@@ -2441,21 +2458,16 @@ mod tests {
 
     #[test]
     fn failed_folder_save_or_ambiguous_fence_still_accepts_deny_and_once_and_leaves_clean_journal() {
-        use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+        use std::sync::atomic::{AtomicU8, Ordering};
         use codepuppy_contracts::primitives::AmbiguousCause;
         use codepuppy_permissions::directory_fence::{
             DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets, FenceGrantFailure,
         };
         use codepuppy_permissions::rules::CapabilityRule;
 
-        static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
-        let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-desk-journal-{started}-{n}"))).unwrap();
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
-        let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-        let policy = composed.policy;
-        let journal = composed.approval_journal;
+        let root = TestRoot::new("journal");
+        let policy = root.policy.clone();
+        let journal = root.journal.clone();
 
         struct FaultyDir {
             /// 0 = ok, 1 = persist SaveFailed, 2 = grant Ambiguous

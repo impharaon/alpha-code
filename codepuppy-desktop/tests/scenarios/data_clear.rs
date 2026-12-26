@@ -556,6 +556,7 @@ fn what_is_typed_after_the_data_root_was_emptied_stays() {
 fn a_run_a_wake_was_starting_is_recorded_before_the_data_root_is_emptied_and_goes_with_it() {
     let root = TempRoot::new("clear-wake", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
+    outside.give_own_model();
     let (host, window, _rt) = start(&outside, &root, &Arc::default());
     host.upsert_automation(hourly_brief(&outside)).unwrap();
     host.flush_background();

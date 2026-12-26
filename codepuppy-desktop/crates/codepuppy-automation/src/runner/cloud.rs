@@ -231,7 +231,7 @@ impl AutomationService {
         place: Option<CloudPlace>,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
+        let (now, paused) = (ctx.clock.now_utc(), self.is_effectively_paused());
         let owner_account = place.as_ref().map(|place| place.owner.account.clone());
         let before_unheard = self.document.unheard_cloud_makes.clone();
         let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;

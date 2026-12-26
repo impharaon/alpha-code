@@ -21,15 +21,15 @@ use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, Question, Ran,
-    RecoveredRun, RunFailureReason, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, Summary, TaskEdit,
-    TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort,
+    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, ModelPayer, Question, Ran,
+    RecoveredRun, RunFailureReason, RunPhase, RunRecord, RunWaitReason, ScheduleDecision, Snapshot, StageRequest,
+    StagedProbe, StartFacts, Summary, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef,
     SessionId, StagedPromptRef,
 };
-use codepuppy_contracts::models::EngineModelRef;
+use codepuppy_contracts::models::{EngineModelRef, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
@@ -107,6 +107,13 @@ struct Told {
 
 type ToldLast = Arc<Mutex<Option<Told>>>;
 
+fn map_payer(provider: &ProviderId) -> ModelPayer {
+    match codepuppy_models::Payer::of(provider) {
+        codepuppy_models::Payer::Platform => ModelPayer::Platform,
+        codepuppy_models::Payer::User => ModelPayer::User,
+    }
+}
+
 /// Hands the engine the list of the runs nobody attends. It is the engine of the conversations too, so
 /// what the windows hear of it goes by the same list.
 struct UnattendedList<'a> {
@@ -118,13 +125,27 @@ struct UnattendedList<'a> {
     told: &'a ToldLast,
     /// What the desktop itself asks a model, beside the runs of the ledger.
     questions: &'a [UnattendedRun],
-    /// Currently signed-in account, if any (I-46).
-    account: Option<AccountId>,
-    /// The model for an automation without a model of its own (`自动`), decided by `codepuppy-models`.
-    default_model: Option<EngineModelRef>,
+    watch: &'a ScheduleWatch,
+    account_epoch: Option<AccountEpoch>,
+    facts: StartFacts,
 }
 
 impl UnattendedList<'_> {
+    /// Whether the signed-in account or its epoch moved since this operation was handed over.
+    fn account_changed(&self) -> bool {
+        let watched = self.watch.watched();
+        let watched_moved = (watched.account_epoch.is_some()
+            && self.account_epoch.is_some()
+            && watched.account_epoch != self.account_epoch)
+            || watched.facts.account != self.facts.account;
+        drop(watched);
+        watched_moved
+            || self
+                .on_demand
+                .zip(self.account_epoch)
+                .is_some_and(|(engine, expected)| engine.current_account_epoch() != expected)
+    }
+
     /// `runs` and the questions: nobody attends those either.
     fn with_questions(&self, runs: &[UnattendedRun]) -> Vec<UnattendedRun> {
         runs.iter().chain(self.questions).cloned().collect()
@@ -176,8 +197,14 @@ impl UnattendedList<'_> {
         runs: &[UnattendedRun],
         call: impl FnOnce(&EngineRuntimePorts) -> T,
     ) -> Option<T> {
-        let held = engine.request_blocking(LeaseOwner::Application, self.demand).ok()?;
-        let answer = self.on_held(engine, &held, runs, call);
+        if self.account_changed() {
+            return None;
+        }
+        let held = match self.account_epoch {
+            Some(epoch) => engine.request_blocking_for(LeaseOwner::Application, self.demand, epoch).ok()?,
+            None => engine.request_blocking(LeaseOwner::Application, self.demand).ok()?,
+        };
+        let answer = (!self.account_changed()).then(|| self.on_held(engine, &held, runs, call)).flatten();
         engine.give_back(held);
         answer
     }
@@ -191,6 +218,9 @@ impl UnattendedList<'_> {
     ) -> Option<T> {
         // The key is that of the account signed in now, so an engine of an earlier one is not in use.
         let in_use = || {
+            if self.account_changed() {
+                return None;
+            }
             let key = engine.key(self.demand.purpose).ok()?;
             let occupied = engine.registry().occupy_under(&key, held.lease(), IdleBlocker::InFlight)?;
             Some((key, occupied))
@@ -259,11 +289,15 @@ impl UnattendedRunsPort for UnattendedList<'_> {
     }
 
     fn current_account(&self) -> Option<AccountId> {
-        self.account.clone()
+        self.facts.account.clone()
     }
 
     fn default_model(&self) -> Option<EngineModelRef> {
-        self.default_model.clone()
+        self.facts.default_model.clone()
+    }
+
+    fn start_facts(&self) -> StartFacts {
+        StartFacts { engine_takes_runs: self.takes_runs(), payer_of: map_payer, ..self.facts.clone() }
     }
 }
 
@@ -276,6 +310,9 @@ struct ConfirmedEngine<'a> {
 
 impl AutomationEnginePort for ConfirmedEngine<'_> {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+        if self.list.account_changed() {
+            return Err(MutationFailure::definite(EngineRefusal::AccountChanged));
+        }
         let Some(engine) = self.list.on_demand else { return self.list.engine.stage(request) };
         let staged = self.list.on_confirmed(engine, &self.runs, |ports| {
             engine.prepare(ports, request.workspace_directory.as_ref());
@@ -286,7 +323,13 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
             }
             staged
         });
-        staged.unwrap_or_else(|| Err(unanswered()))
+        staged.unwrap_or_else(|| {
+            if self.list.account_changed() {
+                Err(MutationFailure::definite(EngineRefusal::AccountChanged))
+            } else {
+                Err(unanswered())
+            }
+        })
     }
 
     fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
@@ -356,29 +399,16 @@ struct Watched {
     looked: Option<(AccountEpoch, MonotonicInstant)>,
     /// Nobody is signed in, because what is stored of the sign-in cannot be read.
     is_sign_in_unreadable: bool,
-    /// Currently signed-in account, if any (I-46).
-    account: Option<AccountId>,
-    /// The model for an automation without a model of its own (`自动`).
-    default_model: Option<EngineModelRef>,
+    /// Account epoch under which `facts` were observed.
+    account_epoch: Option<AccountEpoch>,
+    /// Start-admissibility facts handed into `codepuppy-automation`.
+    facts: StartFacts,
 }
 
 impl ScheduleWatch {
     fn watched(&self) -> MutexGuard<'_, Watched> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// What a turn of the schedule needs the engine for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScheduleNeed {
-    /// Only a look at the time zone.
-    Zone,
-    /// Nothing: slots have passed that start no run.
-    Ledger,
-    /// Unfinished runs are looked up.
-    LookUp,
-    /// A run starts.
-    Start,
 }
 
 /// One turn of the schedule on its way. The next one waits until this is dropped, which also happens
@@ -678,13 +708,14 @@ impl AutomationHost {
             None => &NoEngine,
         };
         let on_demand = self.on_demand.as_ref();
-        let (told, questions) = (&self.told, self.questions.as_slice());
-        let (is_sign_in_unreadable, account, default_model) = {
+        let (told, questions, watch) = (&self.told, self.questions.as_slice(), self.watch.as_ref());
+        let (is_sign_in_unreadable, account_epoch, facts) = {
             let watched = self.watch.watched();
-            (watched.is_sign_in_unreadable, watched.account.clone(), watched.default_model.clone())
+            let epoch = watched.account_epoch.or_else(|| on_demand.map(|engine| engine.current_account_epoch()));
+            (watched.is_sign_in_unreadable, epoch, StartFacts { payer_of: map_payer, ..watched.facts.clone() })
         };
         let unattended =
-            UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions, account, default_model };
+            UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions, watch, account_epoch, facts };
         let storage = self.storage.as_ref();
         let ctx = AutomationContext {
             engine,
@@ -772,10 +803,11 @@ impl AutomationHost {
     ) -> Result<T, AutomationError> {
         let Some(on_demand) = self.on_demand.clone() else { return self.with(true, ids, clock, act) };
         let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
-        let (told, questions) = (Arc::clone(&self.told), self.questions.clone());
-        let (account, default_model) = {
+        let (told, questions, watch) = (Arc::clone(&self.told), self.questions.clone(), Arc::clone(&self.watch));
+        let (account_epoch, facts) = {
             let watched = self.watch.watched();
-            (watched.account.clone(), watched.default_model.clone())
+            let epoch = watched.account_epoch.or_else(|| Some(on_demand.current_account_epoch()));
+            (epoch, StartFacts { payer_of: map_payer, ..watched.facts.clone() })
         };
         let unattended = UnattendedList {
             engine: &by_hand,
@@ -783,8 +815,9 @@ impl AutomationHost {
             demand: BY_HAND,
             told: &told,
             questions: &questions,
-            account,
-            default_model,
+            watch: &watch,
+            account_epoch,
+            facts,
         };
         self.with(true, ids, clock, |service, ctx| {
             act(service, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
@@ -1055,20 +1088,24 @@ impl AutomationView {
         self.is_read
     }
 
-    /// Whether nobody is signed in because what is stored of the sign-in cannot be read. A run that fails
-    /// meanwhile says so.
-    pub(crate) fn sign_in_is_unreadable(&self, is_unreadable: bool) {
-        self.watch.watched().is_sign_in_unreadable = is_unreadable;
+    /// Updates the start-admissibility facts handed from the host into `codepuppy-automation`.
+    pub(crate) fn sync_context(&self, epoch: AccountEpoch, is_sign_in_unreadable: bool, facts: StartFacts) {
+        let mut watched = self.watch.watched();
+        watched.account_epoch = Some(epoch);
+        watched.is_sign_in_unreadable = is_sign_in_unreadable;
+        watched.facts = StartFacts { payer_of: map_payer, ..facts };
     }
 
-    /// Updates the signed-in account observed by automation scheduling and execution (I-46).
-    pub(crate) fn account_is(&self, account: Option<AccountId>) {
-        self.watch.watched().account = account;
-    }
-
-    /// Updates the fallback model for `自动` automations, decided by `codepuppy-models`.
-    pub(crate) fn default_model_is(&self, model: Option<EngineModelRef>) {
-        self.watch.watched().default_model = model;
+    /// Why `run` is waiting right now, decided by `codepuppy-automation` from the synced facts.
+    pub(crate) fn run_wait_reason(
+        &self,
+        service: &AutomationService,
+        run: &RunRecord,
+        now: UtcTimestamp,
+        instant: MonotonicInstant,
+    ) -> Option<RunWaitReason> {
+        let facts = StartFacts { payer_of: map_payer, ..self.watch.watched().facts.clone() };
+        service.run_wait_reason(run, now, instant, &facts)
     }
 
     /// Why the system does not start the application when something is due, if it does not.
@@ -1084,7 +1121,7 @@ impl AutomationView {
     /// The next turn of the schedule, when there is something to do now and no turn is under way.
     /// Reads the clock and this copy only. After a sleep, a jump of the wall clock or when `woke`,
     /// runs are looked up and a failed start is tried again at once.
-    pub(crate) fn take_turn(&self, clock: &dyn ClockPort, woke: bool) -> Option<(ScheduleTurn, ScheduleNeed)> {
+    pub(crate) fn take_turn(&self, clock: &dyn ClockPort, woke: bool) -> Option<(ScheduleTurn, ScheduleDecision)> {
         if !self.is_read {
             return None;
         }
@@ -1101,22 +1138,12 @@ impl AutomationView {
         }
         let Some(zone) = self.zone.as_ref() else {
             watched.under_way = true;
-            return Some((ScheduleTurn(Arc::clone(&self.watch)), ScheduleNeed::Zone));
+            return Some((ScheduleTurn(Arc::clone(&self.watch)), ScheduleDecision::Zone));
         };
-        let due = service.due_at_for(clock, zone, watched.account.as_ref());
+        let facts = StartFacts { payer_of: map_payer, ..watched.facts.clone() };
         let looks_again = rested(now, watched.followed, FOLLOW_EVERY);
-        let need = match due {
-            DueWork::Start => ScheduleNeed::Start,
-            DueWork::Waits if looks_again => ScheduleNeed::Start,
-            // A slot that finds a run active needs to know whether that run has ended meanwhile.
-            DueWork::Passed if service.has_unfinished() => ScheduleNeed::LookUp,
-            DueWork::Passed => ScheduleNeed::Ledger,
-            DueWork::Nothing if looks_again && service.has_unfinished() => ScheduleNeed::LookUp,
-            DueWork::Nothing if service.goes_by_the_wall() && rested(now, watched.zone_read, ZONE_EVERY) => {
-                ScheduleNeed::Zone
-            }
-            DueWork::Waits | DueWork::Nothing => return None,
-        };
+        let zone_rested = rested(now, watched.zone_read, ZONE_EVERY);
+        let need = service.decide_schedule(clock, zone, looks_again, zone_rested, &facts)?;
         watched.under_way = true;
         Some((ScheduleTurn(Arc::clone(&self.watch)), need))
     }
@@ -1141,7 +1168,7 @@ impl AutomationView {
     pub(crate) fn is_at_rest(&self, clock: &dyn ClockPort) -> bool {
         let Ok(service) = &self.service else { return true };
         let Some(zone) = self.zone.as_ref() else { return false };
-        let account = self.watch.watched().account.clone();
+        let account = self.watch.watched().facts.account.clone();
         !service.has_unfinished() && service.due_at_for(clock, zone, account.as_ref()) == DueWork::Nothing
     }
 

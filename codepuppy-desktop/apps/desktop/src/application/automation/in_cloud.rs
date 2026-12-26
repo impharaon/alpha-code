@@ -409,7 +409,8 @@ impl HostCore {
 
     /// Whether the cloud is to start an automation that is switched on or off.
     fn is_to_start(&self, enabled: bool) -> bool {
-        enabled && !self.automations().service().is_some_and(codepuppy_automation::AutomationService::paused)
+        enabled
+            && !self.automations().service().is_some_and(codepuppy_automation::AutomationService::is_effectively_paused)
     }
 
     /// Makes `task` in the cloud, and then here.
@@ -578,7 +579,8 @@ impl HostCore {
     }
 
     /// The same here and in the cloud, which switches all of its own or none. Those another account has there stay
-    /// as they are, which is said.
+    /// as they are, which is said. Persists the pause wish on disk first so nothing waiting starts while the cloud
+    /// request is in flight, and takes the wish back if the cloud refuses.
     pub(super) fn pause_on_both_sides(&mut self, window: WindowId, paused: bool) -> Result<(), HostError> {
         let asker = self.account.signed_in();
         let service = self.automations().service();
@@ -592,34 +594,79 @@ impl HostCore {
             job.settled = Box::new(move |_, _, result| failure_of(result).or(elsewhere.map(of_another)));
             return self.automation_job(job);
         }
-        let refused = Arc::new(Mutex::new(None));
-        let why = Arc::clone(&refused);
-        self.ask_cloud(Asked {
-            window,
-            press: Press::PauseAll,
-            makes: None,
-            work: Box::new(move |desk| {
-                let (stand, turned) = turn_all(desk, turns);
-                let is_done = turned.is_ok();
-                *refused.lock().unwrap_or_else(PoisonError::into_inner) = turned.err();
-                Ok((stand, is_done))
+        let epoch = self.automation.changes.asked_under(window, &Press::PauseAll).unwrap_or(self.account.epoch());
+        let desk = Arc::new(self.free_cloud_desk_of(epoch)?);
+        let owner = self.cloud_owner();
+        let pre_write = AutomationJob {
+            window: Some(window),
+            press: None,
+            change: Box::new(move |host, ids, clock| {
+                host.in_ledger(ids, clock, |service, ctx| service.begin_pause_wish(paused, ctx))
             }),
-            record: Box::new(move |(stand, is_done), owner| {
-                Box::new(move |host, ids, clock| {
-                    host.in_ledger(ids, clock, |service, ctx| {
-                        for (id, kept) in stand {
-                            service.move_task(&id, Some(place_of(&kept, &owner)), ctx)?;
-                        }
-                        if is_done { service.set_paused(paused, ctx) } else { Ok(()) }
+            settled: Box::new(move |own, effects, pre_result| {
+                if let Err(error) = pre_result {
+                    own.end_press(Some(window), Some(&Press::PauseAll));
+                    return Some(error.into());
+                }
+                let cloud_work = move || -> Settle<AutomationScope> {
+                    let (stand, turned) = turn_all(&desk, turns);
+                    Box::new(move |own, _, effects| {
+                        effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
+                        let is_current = desk.is_current();
+                        let refused_err = if is_current { turned.err() } else { Some(CloudError::StaleEpoch) };
+                        let succeeded = refused_err.is_none();
+                        let settle_elsewhere = elsewhere;
+                        let finish = AutomationJob {
+                            window: Some(window),
+                            press: Some(Press::PauseAll),
+                            change: Box::new(move |host, ids, clock| {
+                                host.in_ledger(ids, clock, |service, ctx| {
+                                    if is_current && let Some(owner) = &owner {
+                                        for (id, kept) in stand {
+                                            service.move_task(&id, Some(place_of(&kept, owner)), ctx)?;
+                                        }
+                                    }
+                                    service.finish_pause_wish(paused, succeeded, ctx)
+                                })
+                            }),
+                            settled: Box::new(move |_, _, result| {
+                                refused_err
+                                    .map(refusal)
+                                    .or_else(|| failure_of(result))
+                                    .or_else(|| settle_elsewhere.map(of_another))
+                            }),
+                        };
+                        let finish = own.job(finish, None).if_lost(move |own, _, effects| {
+                            let rollback = AutomationJob::unasked(move |host, ids, clock| {
+                                host.in_ledger(ids, clock, |service, ctx| service.finish_pause_wish(paused, false, ctx))
+                            });
+                            effects.go_on(own.job(rollback, None));
+                            own.end_press(Some(window), Some(&Press::PauseAll));
+                            effects.look_again(AutomationEffect::ReadBack);
+                        });
+                        effects.go_on(finish);
+                        None
                     })
-                })
+                };
+                let cloud_job = Job::on(LaneName::Cloud, cloud_work).asked_in(Some(window)).within(&[]).if_lost(
+                    move |own, _, effects| {
+                        let rollback = AutomationJob::unasked(move |host, ids, clock| {
+                            host.in_ledger(ids, clock, |service, ctx| service.finish_pause_wish(paused, false, ctx))
+                        });
+                        effects.go_on(own.job(rollback, None));
+                        own.end_press(Some(window), Some(&Press::PauseAll));
+                    },
+                );
+                effects.go_on(cloud_job);
+                None
             }),
-            undo: stays,
-            settled: Arc::new(move |_, result| {
-                let refused = why.lock().unwrap_or_else(PoisonError::into_inner).take();
-                refused.map(refusal).or(result.err()).or_else(|| elsewhere.clone().map(of_another))
-            }),
-        })
+        };
+        self.sync_automation_context();
+        let pre_write = self.automation.job(pre_write, None).if_lost(move |own, _, effects| {
+            own.end_press(Some(window), Some(&Press::PauseAll));
+            effects.look_again(AutomationEffect::ReadBack);
+        });
+        Ok(self.submit(pre_write)?)
     }
 
     /// Removes the automation `id`, from the cloud first when that keeps it: it would go on there.

@@ -4,8 +4,8 @@
 
 use codepuppy_automation::{
     AutomationService, CloudJobState, CloudPass, CloudRun, CronDays, EndedRun, GONE, Hindrance, LinkedCloudJob,
-    LocalTime, LocalZone, OpenRun, Plan, Ran, Repeat, RunFailureReason, RunPhase, RunRecord, RunState, SaidTime,
-    ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits, read_schedule, upcoming, upcoming_in_cloud,
+    LocalTime, LocalZone, OpenRun, Plan, Ran, Repeat, RunFailureReason, RunPhase, RunRecord, RunState, RunWaitReason,
+    SaidTime, ScheduleSpec, TaskOptions, TaskStanding, TaskSummary, limits, read_schedule, upcoming, upcoming_in_cloud,
 };
 use codepuppy_contracts::entities::{AccountId, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::models::EngineModelRef;
@@ -140,6 +140,16 @@ impl Settings {
             }
         }
         settings
+    }
+
+    pub(crate) fn with_effective_model(
+        mut self,
+        service: &AutomationService,
+        id: &AutomationId,
+        default_model: Option<&EngineModelRef>,
+    ) -> Self {
+        self.model = service.effective_model(id, default_model);
+        self
     }
 
     fn view(&self, rows: Vec<RowState>, is_signed_in: bool, locale: Locale) -> SettingsView {
@@ -416,7 +426,8 @@ impl Shown<'_> {
                 _ => None,
             },
         });
-        let settings = Settings::of(service, id, page, self.instant);
+        let settings =
+            Settings::of(service, id, page, self.instant).with_effective_model(service, id, self.model.as_ref());
         let typed = |typed: Option<&String>, saved: &str| typed.cloned().unwrap_or_else(|| saved.to_owned());
         Some(TaskView {
             id: id.clone(),
@@ -526,6 +537,10 @@ impl Shown<'_> {
             Ran::Here(run) => {
                 let is_running = !run.phase.is_terminal();
                 let is_stopping = is_running && (run.stop_wanted || self.is_being_stopped(&run.run_id));
+                let wait_reason = self
+                    .view
+                    .service()
+                    .and_then(|service| self.view.run_wait_reason(service, run, self.now, self.instant));
                 RunView {
                     run: Some(RunRef::Here(run.run_id.clone())),
                     started,
@@ -539,7 +554,11 @@ impl Shown<'_> {
                     } else {
                         run.took_millis().map(clock_text).unwrap_or_default()
                     },
-                    result: match result_label(run, self.locale) {
+                    result: match wait_reason
+                        .as_ref()
+                        .map(|reason| wait_label(reason, self.locale))
+                        .or_else(|| result_label(run, self.locale))
+                    {
                         Some(said) => said,
                         None if is_stopping => {
                             self.said("正在停止，等待原运行确认结束", "Stopping. Waiting for the run to end")
@@ -671,6 +690,22 @@ pub fn notice(EndedRun { run, name, .. }: &EndedRun, locale: Locale) -> Notice {
         group: Some(run.automation.as_str().to_owned()),
         sound: true,
         target,
+    }
+}
+
+/// Why a waiting run waits, in words of the page, from the domain's [`RunWaitReason`].
+fn wait_label(reason: &RunWaitReason, locale: Locale) -> String {
+    let said = |zh: &str, en: &str| String::from(if locale == Locale::ZhCn { zh } else { en });
+    match reason {
+        RunWaitReason::ForAccount(Some(_)) => {
+            said("等待原账号重新登录后再运行", "Waiting for the account that claimed this run")
+        }
+        RunWaitReason::ForAccount(None) => {
+            said("等待切回未登录状态后再运行", "Waiting to return to the signed-out state")
+        }
+        RunWaitReason::ForBalance => said("等待核实账户余额", "Waiting to check the account balance"),
+        RunWaitReason::BehindAnotherRun => said("等前面的任务结束", "Waiting for the run before it to end"),
+        RunWaitReason::ForEngine => said("等改过的设置生效", "Waiting for the changed settings"),
     }
 }
 
@@ -819,5 +854,29 @@ fn schedule_label(schedule: &ScheduleSpec, zone: Option<&LocalZone>, locale: Loc
                 None => once.to_owned(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_labels_distinguish_account_balance_engine_and_queue_in_both_locales() {
+        let acct = AccountId::new("acct_a").unwrap();
+        assert_eq!(
+            wait_label(&RunWaitReason::ForAccount(Some(acct.clone())), Locale::ZhCn),
+            "等待原账号重新登录后再运行"
+        );
+        assert_eq!(
+            wait_label(&RunWaitReason::ForAccount(Some(acct)), Locale::EnUs),
+            "Waiting for the account that claimed this run"
+        );
+        assert_eq!(wait_label(&RunWaitReason::ForAccount(None), Locale::ZhCn), "等待切回未登录状态后再运行");
+        assert_eq!(wait_label(&RunWaitReason::ForBalance, Locale::ZhCn), "等待核实账户余额");
+        assert_eq!(wait_label(&RunWaitReason::ForBalance, Locale::EnUs), "Waiting to check the account balance");
+        assert_eq!(wait_label(&RunWaitReason::BehindAnotherRun, Locale::ZhCn), "等前面的任务结束");
+        assert_eq!(wait_label(&RunWaitReason::ForEngine, Locale::ZhCn), "等改过的设置生效");
     }
 }

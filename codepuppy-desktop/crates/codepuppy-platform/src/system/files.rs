@@ -231,10 +231,7 @@ pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> io::Result<()> {
 fn put_at(to: &CopyPlace, write: impl Fn(&Path, File) -> io::Result<()>) -> io::Result<()> {
     let CopyPlace { path: to, was_taken } = to;
     if !was_taken {
-        return match put_where_free(to, &write) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => put_straight_to(to, false, write),
-            written => written,
-        };
+        return put_where_free(to, &write);
     }
     let there = fs::canonicalize(to).ok();
     let to = there.as_deref().unwrap_or(to);

@@ -11,8 +11,9 @@ use super::{Harness, account, epoch, job};
 use crate::DomainError;
 use crate::activity::{JobPhase, RunPhase};
 use crate::delivery::{
-    Attempt, Delivery, DeliveryOrder, FileBytes, FileDeliveryAction, FileDeliveryState, FileSpec, FileStep, MarkResult,
-    ObservedFile, PlaceResult, RunFolderPort, TrackedFile, decide_file_delivery, deliver_file,
+    AdoptResult, Attempt, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction, FileDeliveryState,
+    FileSpec, FileStep, LocalIoFailure, MarkResult, ObservedFile, PlaceResult, RunFolderPort, TrackedFile,
+    decide_file_delivery, deliver_answer, deliver_file,
 };
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
@@ -236,7 +237,7 @@ fn file_delivery_decisions_protect_user_edits_adopt_killed_writes_and_refuse_con
         ),
         FileDeliveryAction::AdoptLanded { saved_path: String::from("artifacts/report.md"), sha256: h1, bytes: 5 }
     );
-    // Planned path occupied by different content -> refuse conflict, never overwrite.
+    // Planned path occupied by different content -> save cloud version beside it under a free name.
     assert_eq!(
         decide_file_delivery(
             Some(&planned),
@@ -247,7 +248,24 @@ fn file_delivery_decisions_protect_user_edits_adopt_killed_writes_and_refuse_con
                 bytes: 9,
             }
         ),
-        FileDeliveryAction::Conflict { saved_path: String::from("artifacts/report.md") }
+        FileDeliveryAction::FetchAndPlace { planned_path: None }
+    );
+    // Unplanned + unannounced sha256 with a file already at natural path -> fetch & verify before adopting or saving beside.
+    assert_eq!(
+        decide_file_delivery(
+            None,
+            None,
+            &ObservedFile::PlannedPresent {
+                saved_path: String::from("artifacts/report.md"),
+                actual_sha256: h2,
+                bytes: 9,
+            }
+        ),
+        FileDeliveryAction::FetchAndAdoptOrPlaceAside {
+            planned_path: String::from("artifacts/report.md"),
+            disk_sha256: h2,
+            disk_bytes: 9,
+        }
     );
     // Kill before file landed -> keep planned path and place once.
     assert_eq!(
@@ -285,8 +303,19 @@ fn file_delivery_decisions_protect_user_edits_adopt_killed_writes_and_refuse_con
         FileDeliveryAction::FetchAndPlace { planned_path: None }
     );
     assert_eq!(
-        decide_file_delivery(None, Some(h1), &ObservedFile::Unusable { saved_path: String::from("artifacts/x") }),
-        FileDeliveryAction::Conflict { saved_path: String::from("artifacts/x") }
+        decide_file_delivery(None, Some(h1), &ObservedFile::Occupied { saved_path: String::from("artifacts/x") }),
+        FileDeliveryAction::FetchAndPlace { planned_path: None }
+    );
+    assert_eq!(
+        decide_file_delivery(
+            None,
+            Some(h1),
+            &ObservedFile::ReadFailed {
+                saved_path: String::from("artifacts/x"),
+                failure: DiskFailure::PermissionDenied,
+            }
+        ),
+        FileDeliveryAction::ReadFailed { failure: DiskFailure::PermissionDenied }
     );
 }
 
@@ -386,7 +415,9 @@ struct FakeFolder {
     manifest: std::collections::BTreeMap<String, (String, Sha256Digest, u64)>,
     marked_modified: Vec<String>,
     events: Vec<String>,
-    fail_conflict_on_place: bool,
+    fail_occupied_once: bool,
+    adopt_override: Option<AdoptResult>,
+    write_failure: Option<DiskFailure>,
     on_before_place: Option<BeforePlace>,
 }
 
@@ -397,6 +428,10 @@ impl FakeFolder {
 }
 
 impl RunFolderPort for FakeFolder {
+    fn natural_path(&self, _id: &str, name: &str) -> String {
+        format!("artifacts/{name}")
+    }
+
     fn full_path(&self, saved_path: &str) -> String {
         Self::full(saved_path)
     }
@@ -420,6 +455,9 @@ impl RunFolderPort for FakeFolder {
             };
         }
         if let Some(saved_path) = planned_path {
+            if self.manifest.iter().any(|(other_id, (path, _, _))| other_id != id && path == saved_path) {
+                return ObservedFile::Occupied { saved_path: saved_path.to_owned() };
+            }
             return match self.disk.get(saved_path) {
                 None => ObservedFile::PlannedAbsent { saved_path: saved_path.to_owned() },
                 Some(bytes) => ObservedFile::PlannedPresent {
@@ -432,12 +470,19 @@ impl RunFolderPort for FakeFolder {
         ObservedFile::Absent
     }
 
-    fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Option<String> {
+    fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, DiskFailure> {
         let candidate = format!("artifacts/{name}");
         if !self.disk.contains_key(&candidate) && !reserved.contains(&candidate) {
-            Some(candidate)
-        } else {
-            Some(format!("artifacts/{id}-{name}"))
+            return Ok(candidate);
+        }
+        let mut attempt = 1usize;
+        loop {
+            let suffix = if attempt == 1 { String::new() } else { format!("{attempt}-") };
+            let next = format!("artifacts/{id}-{suffix}{name}");
+            if !self.disk.contains_key(&next) && !reserved.contains(&next) {
+                return Ok(next);
+            }
+            attempt += 1;
         }
     }
 
@@ -446,8 +491,15 @@ impl RunFolderPort for FakeFolder {
             hook(saved_path);
         }
         self.events.push(format!("place:{saved_path}"));
-        if self.fail_conflict_on_place || self.disk.contains_key(saved_path) {
-            return PlaceResult::Conflict;
+        if let Some(failure) = self.write_failure {
+            return PlaceResult::WriteFailed(failure);
+        }
+        if self.fail_occupied_once {
+            self.fail_occupied_once = false;
+            return PlaceResult::Occupied;
+        }
+        if self.disk.contains_key(saved_path) {
+            return PlaceResult::Occupied;
         }
         let sha = Sha256Digest::hash_bytes(bytes);
         self.disk.insert(saved_path.to_owned(), bytes.to_vec());
@@ -461,24 +513,38 @@ impl RunFolderPort for FakeFolder {
         spec: FileSpec<'_>,
         expected_sha256: Sha256Digest,
         expected_bytes: u64,
-    ) -> Option<String> {
+    ) -> AdoptResult {
         self.events.push(format!("adopt:{saved_path}"));
-        let bytes = self.disk.get(saved_path)?;
+        if let Some(result) = self.adopt_override.take() {
+            return result;
+        }
+        let Some(bytes) = self.disk.get(saved_path) else {
+            return AdoptResult::OtherContent;
+        };
         if bytes.len() as u64 != expected_bytes || Sha256Digest::hash_bytes(bytes) != expected_sha256 {
-            return None;
+            return AdoptResult::OtherContent;
+        }
+        if let Some(failure) = self.write_failure {
+            return AdoptResult::WriteFailed(failure);
         }
         self.manifest.insert(spec.id.to_owned(), (saved_path.to_owned(), expected_sha256, expected_bytes));
-        Some(Self::full(saved_path))
+        AdoptResult::Adopted(Self::full(saved_path))
     }
 
     fn mark_modified(&mut self, id: &str) -> MarkResult {
         self.events.push(format!("modified:{id}"));
+        if let Some(failure) = self.write_failure {
+            return MarkResult::WriteFailed(failure);
+        }
         self.marked_modified.push(id.to_owned());
         MarkResult::Marked(self.manifest.get(id).map(|(path, _, _)| Self::full(path)))
     }
 
-    fn close(&mut self) -> bool {
-        true
+    fn close(&mut self) -> Result<(), DiskFailure> {
+        match self.write_failure {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
     }
 }
 
@@ -587,13 +653,13 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
         (0, 1, &["adopt:artifacts/report.md".to_owned()][..])
     );
 
-    // 4. Conflicting file at planned path -> returns FileStep::Conflict (not Missing), never overwrites,
-    // and settling Attempt::Conflict records Delivery::Conflict (retryable via hurry).
-    let mut conflict_folder = FakeFolder::default();
-    conflict_folder.disk.insert(String::from("artifacts/report.md"), b"someone else".to_vec());
-    let h_conf = Harness::new(1);
-    let svc_conf = ended(&h_conf, "completed", &Value::Null);
-    svc_conf
+    // 4. Other content at planned path -> leaves existing file alone, saves cloud version beside it
+    // under a free name, updates plan before writing, and delivers cleanly.
+    let mut aside_folder = FakeFolder::default();
+    aside_folder.disk.insert(String::from("artifacts/report.md"), b"someone else".to_vec());
+    let h_aside = Harness::new(1);
+    let svc_aside = ended(&h_aside, "completed", &Value::Null);
+    svc_aside
         .plan_file_delivery(
             &job_id,
             epoch(1),
@@ -604,32 +670,21 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
                 size: Some(bytes.len() as u64),
                 state: FileDeliveryState::Planned,
             },
-            h_conf.account.as_ref(),
-            h_conf.storage.as_ref(),
+            h_aside.account.as_ref(),
+            h_aside.storage.as_ref(),
         )
         .unwrap();
-    let conf_order = DeliveryOrder::Tracked {
-        jobs: &svc_conf,
+    let aside_order = DeliveryOrder::Tracked {
+        jobs: &svc_aside,
         job: &job_id,
         origin_epoch: epoch(1),
-        account: h_conf.account.as_ref(),
-        storage: h_conf.storage.as_ref(),
+        account: h_aside.account.as_ref(),
+        storage: h_aside.storage.as_ref(),
     };
-    let step = deliver_file(&conf_order, &mut conflict_folder, spec, FileBytes::Inline(bytes));
-    assert_eq!(step, FileStep::Conflict(String::from("artifacts/report.md")));
-    assert_eq!(conflict_folder.disk["artifacts/report.md"], b"someone else");
-    svc_conf
-        .attempted(
-            &job_id,
-            epoch(1),
-            Attempt::Conflict,
-            h_conf.clock.monotonic(),
-            h_conf.account.as_ref(),
-            h_conf.storage.as_ref(),
-        )
-        .unwrap();
-    assert_eq!(svc_conf.activity(&account(1))[0].delivery, Some(Delivery::Conflict));
-    assert!(svc_conf.hurry(&job_id), "conflict delivery stays retryable via hurry");
+    let step = deliver_file(&aside_order, &mut aside_folder, spec, FileBytes::Inline(bytes));
+    assert_eq!(step, FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/art_1-report.md")));
+    assert_eq!(aside_folder.disk["artifacts/report.md"], b"someone else");
+    assert_eq!(aside_folder.disk["artifacts/art_1-report.md"], bytes);
 
     // 5. Account switches mid-fetch even when read returns Ok(bytes) -> freezes BEFORE place_new!
     let h_sw = Harness::new(1);
@@ -652,7 +707,7 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
     assert_eq!(step, FileStep::Frozen);
     assert!(sw_folder.disk.is_empty() && sw_folder.events.is_empty(), "must never write after account switch");
 
-    // 6. Concurrent creator takes target path right before put_where_free -> FileStep::Conflict.
+    // 6. Concurrent creator takes target path right before put_where_free -> retries next free name and succeeds.
     let h_race = Harness::new(1);
     let svc_race = ended(&h_race, "completed", &Value::Null);
     let race_order = DeliveryOrder::Tracked {
@@ -662,7 +717,149 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
         account: h_race.account.as_ref(),
         storage: h_race.storage.as_ref(),
     };
-    let mut race_folder = FakeFolder { fail_conflict_on_place: true, ..FakeFolder::default() };
+    let mut race_folder = FakeFolder { fail_occupied_once: true, ..FakeFolder::default() };
     let step = deliver_file(&race_order, &mut race_folder, spec, FileBytes::Inline(b"cloud"));
-    assert_eq!(step, FileStep::Conflict(String::from("artifacts/report.md")));
+    assert_eq!(step, FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/art_1-report.md")));
+    assert_eq!(race_folder.events, ["place:artifacts/report.md", "place:artifacts/art_1-report.md"]);
+
+    // 7. Three distinct adopt outcomes (OtherContent vs ReadFailed vs WriteFailed) + domain retry & hurry.
+    let h_io = Harness::new(1);
+    let svc_io = ended(&h_io, "completed", &Value::Null);
+    let io_order = DeliveryOrder::Tracked {
+        jobs: &svc_io,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h_io.account.as_ref(),
+        storage: h_io.storage.as_ref(),
+    };
+    let mut read_err_folder = FakeFolder {
+        adopt_override: Some(AdoptResult::ReadFailed(DiskFailure::PermissionDenied)),
+        ..FakeFolder::default()
+    };
+    read_err_folder.disk.insert(String::from("artifacts/report.md"), bytes.to_vec());
+    assert_eq!(
+        deliver_file(&io_order, &mut read_err_folder, spec, FileBytes::Inline(bytes)),
+        FileStep::IoFailed(LocalIoFailure::Read(DiskFailure::PermissionDenied))
+    );
+    let mut write_err_folder =
+        FakeFolder { adopt_override: Some(AdoptResult::WriteFailed(DiskFailure::NoSpace)), ..FakeFolder::default() };
+    write_err_folder.disk.insert(String::from("artifacts/report.md"), bytes.to_vec());
+    assert_eq!(
+        deliver_file(&io_order, &mut write_err_folder, spec, FileBytes::Inline(bytes)),
+        FileStep::IoFailed(LocalIoFailure::Write(DiskFailure::NoSpace))
+    );
+    svc_io
+        .attempted(
+            &job_id,
+            epoch(1),
+            Attempt::LocalFailed(LocalIoFailure::Write(DiskFailure::NoSpace)),
+            h_io.clock.monotonic(),
+            h_io.account.as_ref(),
+            h_io.storage.as_ref(),
+        )
+        .unwrap();
+    assert_eq!(
+        svc_io.activity(&account(1))[0].delivery,
+        Some(Delivery::LocalBlocked(LocalIoFailure::Write(DiskFailure::NoSpace)))
+    );
+    assert!(svc_io.due(&account(1), h_io.clock.monotonic()).is_empty(), "waits for domain retry pause");
+    assert!(svc_io.hurry(&job_id), "hurry clears local-failure pause immediately");
+    assert_eq!(svc_io.due(&account(1), h_io.clock.monotonic()).len(), 1);
+    assert_eq!(svc_io.activity(&account(1))[0].delivery, Some(Delivery::Fetching));
+}
+
+#[test]
+fn automation_crash_before_manifest_commit_adopts_natural_path_without_duplicating() {
+    let h = Harness::new(1);
+    let order = DeliveryOrder::Account { origin_epoch: epoch(1), account: h.account.as_ref() };
+    let answer_bytes = b"Three things.";
+    let report_bytes = b"report bytes";
+    let report_sha = Sha256Digest::hash_bytes(report_bytes);
+    let mut folder = FakeFolder::default();
+    folder.disk.insert(String::from("artifacts/answer.md"), answer_bytes.to_vec());
+    folder.disk.insert(String::from("artifacts/report.md"), report_bytes.to_vec());
+
+    let answer_path = deliver_answer(&order, &mut folder, Some("Three things."));
+    assert_eq!(
+        answer_path.as_deref(),
+        Some(".codepuppy/runs/job_1/artifacts/answer.md"),
+        "crashed answer.md with matching content must be adopted, not saved as answer-answer.md"
+    );
+
+    let desc = json!({ "id": "art_1", "name": "report.md", "sha256": report_sha.to_hex() });
+    let spec = FileSpec { id: "art_1", name: "report.md", descriptor: &desc };
+    let fetches = std::cell::Cell::new(0usize);
+    let read = || {
+        fetches.set(fetches.get() + 1);
+        Ok(report_bytes.to_vec())
+    };
+    let step =
+        deliver_file(&order, &mut folder, spec, FileBytes::Fetch { announced_sha256: Some(report_sha), read: &read });
+    assert_eq!(step, FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/report.md")));
+    assert_eq!(fetches.get(), 0, "matching crashed file must be adopted without re-downloading");
+    assert_eq!(
+        folder.disk.keys().cloned().collect::<Vec<_>>(),
+        ["artifacts/answer.md", "artifacts/report.md"],
+        "automation crash recovery must never duplicate answer or artifact files"
+    );
+
+    // Account switch freezes deliver_answer as well.
+    h.account.switch_to(2);
+    let mut other_folder = FakeFolder::default();
+    assert_eq!(deliver_answer(&order, &mut other_folder, Some("secret")), None);
+    assert!(other_folder.disk.is_empty());
+}
+
+#[test]
+fn user_changed_planned_file_before_restart_keeps_user_file_and_saves_cloud_version_beside_it() {
+    let h = Harness::new(1);
+    let service = ended(&h, "completed", &Value::Null);
+    let job_id = job("job_1");
+    let report_bytes = b"cloud report";
+    let report_sha = Sha256Digest::hash_bytes(report_bytes);
+    service
+        .plan_file_delivery(
+            &job_id,
+            epoch(1),
+            TrackedFile {
+                id: String::from("art_report"),
+                saved_path: String::from("artifacts/report.md"),
+                sha256: Some(report_sha),
+                size: Some(report_bytes.len() as u64),
+                state: FileDeliveryState::Planned,
+            },
+            h.account.as_ref(),
+            h.storage.as_ref(),
+        )
+        .unwrap();
+
+    let mut folder = FakeFolder::default();
+    folder.disk.insert(String::from("artifacts/report.md"), b"user edited before restart".to_vec());
+    let order = DeliveryOrder::Tracked {
+        jobs: &service,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h.account.as_ref(),
+        storage: h.storage.as_ref(),
+    };
+    let desc = json!({
+        "schemaVersion": 1, "id": "art_report", "source": "cloud", "name": "report.md",
+        "size": report_bytes.len(), "sha256": report_sha.to_hex(),
+        "contentRef": { "kind": "http-stream", "auth": "bearer", "url": "/v1/cloud/artifacts/art_report/content" }
+    });
+    let listed = vec![crate::delivery::MadeFile {
+        name: String::from("report.md"),
+        descriptor: desc.clone(),
+        artifact: crate::ArtifactRef::decode(&desc),
+    }];
+    let done = crate::delivery::deliver_run_files(&order, &mut folder, Some("Three things."), &listed, &|_| {
+        Ok(report_bytes.to_vec())
+    });
+    assert_eq!(done.attempt, Attempt::Saved, "task must succeed by saving cloud version beside user file");
+    assert_eq!(folder.disk["artifacts/report.md"], b"user edited before restart");
+    assert_eq!(folder.disk["artifacts/art_report-report.md"], report_bytes);
+    assert_eq!(
+        done.paths,
+        [".codepuppy/runs/job_1/artifacts/answer.md", ".codepuppy/runs/job_1/artifacts/art_report-report.md"]
+    );
 }

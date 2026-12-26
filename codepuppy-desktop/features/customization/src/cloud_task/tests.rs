@@ -134,9 +134,22 @@ fn what_the_platform_says_before_the_task_gives_way_to_what_became_of_it() {
     assert!(words(&drawn(vec![taken])).contains("现在可以发起"));
 
     let failure = CloudTaskFailure { words: Message::CloudTaskSignInFirst.into(), way: Some(CloudTaskWay::SignIn) };
-    let mut rt = drawn(vec![CloudTaskView { verdict: None, failure: Some(failure), ..task }]);
+    let mut rt = drawn(vec![CloudTaskView { verdict: None, failure: Some(failure), ..task.clone() }]);
     let way = CloudTaskAction::GoOn { task: 0, way: CloudTaskWay::SignIn };
     assert_eq!(press(&mut rt, "cloud-task/0:failure-way"), Some(way));
+
+    let disk_full = CloudTaskFailure { words: Message::WorkspaceDiskFull.into(), way: Some(CloudTaskWay::Retry) };
+    let mut rt = drawn(vec![CloudTaskView {
+        step: CloudTaskStep::Running { said: Message::CloudTaskCompleted, cancel: CloudTaskCancel::Over },
+        verdict: None,
+        failure: Some(disk_full),
+        ..task
+    }]);
+    assert!(words(&rt).contains("磁盘空间不足") && words(&rt).contains("重试"));
+    assert_eq!(
+        press(&mut rt, "cloud-task/0:failure-way"),
+        Some(CloudTaskAction::GoOn { task: 0, way: CloudTaskWay::Retry })
+    );
 
     for (gate, said) in [(CloudTaskGate::SignedOut, "请先登录平台账号"), (CloudTaskGate::Recovering, "正在恢复")]
     {

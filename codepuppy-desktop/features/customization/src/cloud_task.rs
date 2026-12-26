@@ -90,6 +90,8 @@ pub enum CloudTaskWay {
     TopUp,
     /// Lets the wallet pay once the plan is used up.
     PayOver,
+    /// Retries fetching or saving the files of a completed task without resending it.
+    Retry,
 }
 
 impl CloudTaskWay {
@@ -98,6 +100,7 @@ impl CloudTaskWay {
             Self::SignIn => Message::CloudTaskSignIn,
             Self::TopUp => Message::CloudTaskTopUp,
             Self::PayOver => Message::CloudTaskOverflow,
+            Self::Retry => Message::CommonRetry,
         }
     }
 }

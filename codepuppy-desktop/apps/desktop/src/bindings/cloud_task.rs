@@ -1,13 +1,14 @@
 //! The form of a cloud task: what the ability asks for, what the platform says before the task is sent and
 //! how far it is after that, as [`feature_customization::cloud_task`] draws it.
 
+use codepuppy_cloud::delivery::DiskFailure;
 use codepuppy_cloud::{
     Delivery, JobPhase, Lacks, RunActivity, RunPhase, TaskAdmission, TaskControl, TaskField, TaskForm, Verdict,
 };
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, grouped};
 use feature_customization::cloud_task::{
     CloudTaskCancel, CloudTaskControl, CloudTaskFailure, CloudTaskField, CloudTaskGate, CloudTaskStep,
-    CloudTaskVerdict, CloudTaskView,
+    CloudTaskVerdict, CloudTaskView, CloudTaskWay,
 };
 
 use crate::application::cloud::runs::Made;
@@ -52,9 +53,7 @@ pub(crate) fn kind_name(kind: Option<&str>) -> Message {
 /// Whether nothing more comes of `run`.
 pub(crate) fn is_over(run: &RunActivity) -> bool {
     match run.phase {
-        RunPhase::Job(JobPhase::Completed) => {
-            matches!(run.delivery, Some(Delivery::Saved | Delivery::Conflict | Delivery::Failed))
-        }
+        RunPhase::Job(JobPhase::Completed) => matches!(run.delivery, Some(Delivery::Saved | Delivery::Failed)),
         RunPhase::Job(phase) => phase.is_terminal(),
         RunPhase::NotReceived => true,
         RunPhase::Unconfirmed | RunPhase::Accepted => false,
@@ -169,12 +168,21 @@ fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
             };
             (done, None)
         }
-        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Conflict)) => {
-            (CloudTaskStep::Open, failed(Message::WorkspaceFileCopyTaken))
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::LocalBlocked(failure))) => {
+            let words = match failure.disk() {
+                DiskFailure::NoSpace => Message::WorkspaceDiskFull,
+                DiskFailure::PermissionDenied => Message::WorkspaceFileNoPermission,
+                DiskFailure::Other => Message::WorkspaceDiskFailed,
+            };
+            (
+                CloudTaskStep::Running { said: Message::CloudTaskCompleted, cancel: CloudTaskCancel::Over },
+                Some(CloudTaskFailure { words: words.into(), way: Some(CloudTaskWay::Retry) }),
+            )
         }
-        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed)) => {
-            (CloudTaskStep::Open, failed(Message::CloudTaskSaveFailed))
-        }
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed)) => (
+            CloudTaskStep::Open,
+            Some(CloudTaskFailure { words: Message::CloudTaskSaveFailed.into(), way: Some(CloudTaskWay::Retry) }),
+        ),
         (RunPhase::Job(JobPhase::Completed), _) => running(Message::CloudTaskCompleted, CloudTaskCancel::Over),
         (RunPhase::Job(JobPhase::Failed | JobPhase::Cancelled), _) => {
             let known = run.failure.as_deref().and_then(trouble_of);

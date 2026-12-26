@@ -381,11 +381,9 @@ impl Ledger {
         }
     }
 
-    /// Takes the run of `job` out, whose files were not to be had or hit a name conflict.
+    /// Takes the run of `job` out, whose files were not to be had.
     pub(crate) fn take_undelivered(&mut self, job: &CloudJobId) -> Option<RunActivity> {
-        let is_it = |run: &RunActivity| {
-            run.job.as_ref() == Some(job) && matches!(run.delivery, Some(Delivery::Failed | Delivery::Conflict))
-        };
+        let is_it = |run: &RunActivity| run.job.as_ref() == Some(job) && run.delivery == Some(Delivery::Failed);
         self.recent.iter().position(is_it).and_then(|at| self.recent.remove(at))
     }
 

@@ -4,17 +4,20 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::Path;
+use std::sync::Arc;
 
-use codepuppy_cloud::delivery::{FileSpec, MarkResult, ObservedFile, PlaceResult, RunFolderPort};
+use codepuppy_cloud::delivery::{
+    AdoptResult, DiskFailure, FileSpec, MarkResult, ObservedFile, PlaceResult, RunFolderPort,
+};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::output::{OutputRefusal, ProjectFolder};
 use crate::release_manifest::parse_rfc3339;
-use crate::system::new_file::put_where_free;
+use crate::system::new_file::{FreeLinkPort, SystemFreeLink, put_where_free_via};
 
 const RUNS: &str = ".codepuppy/runs";
 const RECORD: &str = "artifacts.json";
@@ -129,13 +132,40 @@ pub struct NewFile<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Classifies an [`io::ErrorKind`] into a domain [`DiskFailure`].
+fn disk_failure_of_kind(kind: ErrorKind) -> DiskFailure {
+    match kind {
+        ErrorKind::StorageFull => DiskFailure::NoSpace,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => DiskFailure::PermissionDenied,
+        _ => DiskFailure::Other,
+    }
+}
+
+/// Classifies an [`io::Error`] (including POSIX `ENOSPC`/`EDQUOT` raw errnos) into a domain [`DiskFailure`].
+fn disk_failure_of_io(error: &io::Error) -> DiskFailure {
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(28 | 69 | 122)) {
+        return DiskFailure::NoSpace;
+    }
+    disk_failure_of_kind(error.kind())
+}
+
+/// Maps an [`OutputRefusal`] to a retryable [`DiskFailure`], returning `None` for non-disk refusals
+/// (corrupt/foreign records, symlinks, non-files or paths outside the project).
+pub fn disk_failure(error: &OutputRefusal) -> Option<DiskFailure> {
+    match error {
+        OutputRefusal::Io(ErrorKind::InvalidData) | OutputRefusal::Outside | OutputRefusal::NotAFile => None,
+        OutputRefusal::Io(kind) => Some(disk_failure_of_kind(*kind)),
+    }
+}
+
 /// Outcome of placing a new run artifact file via `put_where_free` without overwriting existing files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaceOutcome {
-    /// Placed atomically at a free path and committed to `artifacts.json`. Returns project-relative path.
+    /// Placed at a free path and committed to `artifacts.json`. Returns project-relative path.
     Saved(String),
-    /// A file already existed at the target path and was left untouched.
-    Conflict,
+    /// Another file, symlink, directory or artifact already occupies the path ("other content").
+    Occupied,
 }
 
 /// The folder of one run, open for what the run made.
@@ -146,6 +176,7 @@ pub struct RunFolder {
     record: RecordWire,
     /// Now, as the record writes a time.
     now: String,
+    links: Arc<dyn FreeLinkPort>,
 }
 
 impl RunFolder {
@@ -165,9 +196,16 @@ impl RunFolder {
                 origin: None,
                 artifacts: Vec::new(),
             },
-            Err(_) => return Err(OutputRefusal::Io(io::ErrorKind::InvalidData)),
+            Err(RecordReadError::Io(kind)) => return Err(OutputRefusal::Io(kind)),
+            Err(RecordReadError::Unreadable) => return Err(OutputRefusal::Io(ErrorKind::InvalidData)),
         };
-        Ok(Self { project, below, record, now })
+        Ok(Self { project, below, record, now, links: Arc::new(SystemFreeLink) })
+    }
+
+    #[cfg(test)]
+    fn with_links(mut self, links: Arc<dyn FreeLinkPort>) -> Self {
+        self.links = links;
+        self
     }
 
     /// Ensures `.codepuppy/.gitignore` exists before any authorized write lands in the project.
@@ -179,12 +217,16 @@ impl RunFolder {
         let parent = ignored.path().parent().ok_or(OutputRefusal::Outside)?;
         fs::create_dir_all(parent)?;
         let ignored = self.project.output(".codepuppy/.gitignore")?;
-        match put_where_free(ignored.path(), |_, mut file| {
-            file.write_all(b"*\n")?;
-            file.sync_all()
-        }) {
+        match put_where_free_via(
+            ignored.path(),
+            |_, mut file| {
+                file.write_all(b"*\n")?;
+                file.sync_all()
+            },
+            self.links.as_ref(),
+        ) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -194,6 +236,12 @@ impl RunFolder {
         let recorded_at = self.now.clone();
         let origin = OriginWire { session: session.to_owned(), message: None, part: None, recorded_at };
         self.record.origin.get_or_insert(origin);
+    }
+
+    /// Natural run-relative path for `(id, name)` before disambiguation.
+    pub fn natural_path(&self, id: &str, name: &str) -> String {
+        let named = file_name(name).unwrap_or_else(|| format!("artifact-{id}"));
+        format!("{FILES}/{named}")
     }
 
     /// Project-relative path for a run-relative `saved_path`.
@@ -210,17 +258,25 @@ impl RunFolder {
     }
 
     /// Read-only inspection of `id` comparing what `artifacts.json` recorded and what is actually on
-    /// disk (by content digest and byte length), plus an optional planned path from `codepuppy-cloud`.
+    /// disk (by content digest and byte length), plus an optional planned/natural path from `codepuppy-cloud`.
+    /// Distinguishes "other content" (`Occupied`) from local read failures (`ReadFailed`).
     pub fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile {
         if let Some(entry) = self.record.artifacts.iter().find(|entry| entry.id() == Some(id)) {
             let saved_path = entry.local.saved_path.clone();
             let full = self.full_path(&saved_path);
-            let Ok(output) = self.project.output(&full) else {
-                return ObservedFile::Unusable { saved_path };
+            let output = match self.project.output(&full) {
+                Ok(output) => output,
+                Err(OutputRefusal::Outside | OutputRefusal::NotAFile) => {
+                    return ObservedFile::Occupied { saved_path };
+                }
+                Err(OutputRefusal::Io(kind)) => {
+                    return ObservedFile::ReadFailed { saved_path, failure: disk_failure_of_kind(kind) };
+                }
             };
             return match fs::read(output.path()) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => ObservedFile::RecordedMissing { saved_path },
-                Err(_) => ObservedFile::Unusable { saved_path },
+                Err(error) if error.kind() == ErrorKind::NotFound => ObservedFile::RecordedMissing { saved_path },
+                Err(error) if error.kind() == ErrorKind::IsADirectory => ObservedFile::Occupied { saved_path },
+                Err(error) => ObservedFile::ReadFailed { saved_path, failure: disk_failure_of_io(&error) },
                 Ok(bytes) => {
                     let actual_sha256 = Sha256Digest::hash_bytes(&bytes);
                     let actual_len = bytes.len() as u64;
@@ -238,17 +294,31 @@ impl RunFolder {
         }
         if let Some(saved_path) = planned_path {
             if !is_saved_path(saved_path) || self.owned_by_other(id, saved_path) {
-                return ObservedFile::Unusable { saved_path: saved_path.to_owned() };
+                return ObservedFile::Occupied { saved_path: saved_path.to_owned() };
             }
             let full = self.full_path(saved_path);
-            let Ok(output) = self.project.output(&full) else {
-                return ObservedFile::Unusable { saved_path: saved_path.to_owned() };
+            let output = match self.project.output(&full) {
+                Ok(output) => output,
+                Err(OutputRefusal::Outside | OutputRefusal::NotAFile) => {
+                    return ObservedFile::Occupied { saved_path: saved_path.to_owned() };
+                }
+                Err(OutputRefusal::Io(kind)) => {
+                    return ObservedFile::ReadFailed {
+                        saved_path: saved_path.to_owned(),
+                        failure: disk_failure_of_kind(kind),
+                    };
+                }
             };
             return match fs::read(output.path()) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
                     ObservedFile::PlannedAbsent { saved_path: saved_path.to_owned() }
                 }
-                Err(_) => ObservedFile::Unusable { saved_path: saved_path.to_owned() },
+                Err(error) if error.kind() == ErrorKind::IsADirectory => {
+                    ObservedFile::Occupied { saved_path: saved_path.to_owned() }
+                }
+                Err(error) => {
+                    ObservedFile::ReadFailed { saved_path: saved_path.to_owned(), failure: disk_failure_of_io(&error) }
+                }
                 Ok(bytes) => ObservedFile::PlannedPresent {
                     saved_path: saved_path.to_owned(),
                     actual_sha256: Sha256Digest::hash_bytes(&bytes),
@@ -329,37 +399,52 @@ impl RunFolder {
         }
     }
 
-    /// Places `file` at `saved_path` ONLY when that path is free (`put_where_free`), never overwriting
-    /// an existing file, and commits the manifest immediately after.
+    /// Places `file` at `saved_path` ONLY when that path is free (`put_where_free_via`), never
+    /// overwriting an existing file, and commits the manifest immediately after.
     pub fn place_new(&mut self, saved_path: &str, file: NewFile<'_>) -> Result<PlaceOutcome, OutputRefusal> {
         if !is_saved_path(saved_path) {
             return Err(OutputRefusal::Outside);
         }
         if self.owned_by_other(file.id, saved_path) {
-            return Ok(PlaceOutcome::Conflict);
+            return Ok(PlaceOutcome::Occupied);
         }
         let path = self.full_path(saved_path);
-        let output = self.project.output(&path)?;
+        let output = match self.project.output(&path) {
+            Ok(output) => output,
+            Err(OutputRefusal::Outside | OutputRefusal::NotAFile) => return Ok(PlaceOutcome::Occupied),
+            Err(error) => return Err(error),
+        };
         self.ensure_ignored()?;
         let parent = output.path().parent().ok_or(OutputRefusal::Outside)?;
         fs::create_dir_all(parent)?;
-        let output = self.project.output(&path)?;
+        let output = match self.project.output(&path) {
+            Ok(output) => output,
+            Err(OutputRefusal::Outside | OutputRefusal::NotAFile) => return Ok(PlaceOutcome::Occupied),
+            Err(error) => return Err(error),
+        };
         let mut refusal: Option<OutputRefusal> = None;
-        let placed = put_where_free(output.path(), |_, mut handle| {
-            handle.write_all(file.bytes)?;
-            handle.sync_all()?;
-            if let Err(err) = self.project.output(&path) {
-                refusal = Some(err);
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-            }
-            Ok(())
-        });
+        let placed = put_where_free_via(
+            output.path(),
+            |_, mut handle| {
+                handle.write_all(file.bytes)?;
+                handle.sync_all()?;
+                if let Err(err) = self.project.output(&path) {
+                    refusal = Some(err);
+                    return Err(io::Error::from(ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            },
+            self.links.as_ref(),
+        );
         if let Some(err) = refusal {
-            return Err(err);
+            return match err {
+                OutputRefusal::Outside | OutputRefusal::NotAFile => Ok(PlaceOutcome::Occupied),
+                other => Err(other),
+            };
         }
         match placed {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(PlaceOutcome::Conflict),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(PlaceOutcome::Occupied),
             Err(error) => return Err(error.into()),
         }
         let digest = Sha256Digest::hash_bytes(file.bytes);
@@ -372,6 +457,7 @@ impl RunFolder {
 
     /// Registers an already-landed file at `saved_path` into `artifacts.json` after verifying its bytes
     /// on disk still match `expected_sha256` and `expected_bytes` (kill recovery before manifest commit).
+    /// Distinguishes "other content", "could not read" and "could not write".
     pub fn adopt_existing(
         &mut self,
         saved_path: &str,
@@ -379,27 +465,32 @@ impl RunFolder {
         descriptor: &Value,
         expected_sha256: Sha256Digest,
         expected_bytes: u64,
-    ) -> Result<Option<String>, OutputRefusal> {
-        if !is_saved_path(saved_path) {
-            return Err(OutputRefusal::Outside);
-        }
-        if self.owned_by_other(id, saved_path) {
-            return Ok(None);
+    ) -> AdoptResult {
+        if !is_saved_path(saved_path) || self.owned_by_other(id, saved_path) {
+            return AdoptResult::OtherContent;
         }
         let path = self.full_path(saved_path);
-        let output = self.project.output(&path)?;
+        let output = match self.project.output(&path) {
+            Ok(output) => output,
+            Err(OutputRefusal::Outside | OutputRefusal::NotAFile) => return AdoptResult::OtherContent,
+            Err(OutputRefusal::Io(kind)) => return AdoptResult::ReadFailed(disk_failure_of_kind(kind)),
+        };
         let bytes = match fs::read(output.path()) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => {
+                return AdoptResult::OtherContent;
+            }
+            Err(error) => return AdoptResult::ReadFailed(disk_failure_of_io(&error)),
         };
         if bytes.len() as u64 != expected_bytes || Sha256Digest::hash_bytes(&bytes) != expected_sha256 {
-            return Ok(None);
+            return AdoptResult::OtherContent;
         }
         let entry = self.entry_wire(saved_path.to_owned(), descriptor, expected_sha256, expected_bytes);
         self.upsert_entry(id, entry);
-        self.close()?;
-        Ok(Some(path))
+        if let Err(error) = self.close() {
+            return AdoptResult::WriteFailed(disk_failure(&error).unwrap_or(DiskFailure::Other));
+        }
+        AdoptResult::Adopted(path)
     }
 
     /// Marks an already-recorded artifact whose disk file the user modified as `FileState::Mismatch` in
@@ -416,30 +507,6 @@ impl RunFolder {
         Ok(Some(path))
     }
 
-    /// Saves `file`, whose bytes were checked before, and puts it on record. Returns its path in the project.
-    /// Never overwrites an existing file with different or user-modified content.
-    pub fn save(&mut self, file: NewFile<'_>) -> Result<String, OutputRefusal> {
-        let digest = Sha256Digest::hash_bytes(file.bytes);
-        let saved_path = match self.inspect(file.id, None) {
-            ObservedFile::RecordedIntact { saved_path, sha256, .. } if sha256 == digest => {
-                return Ok(self.full_path(&saved_path));
-            }
-            ObservedFile::RecordedIntact { .. }
-            | ObservedFile::RecordedModified { .. }
-            | ObservedFile::Unusable { .. } => {
-                return Err(OutputRefusal::Io(io::ErrorKind::AlreadyExists));
-            }
-            ObservedFile::RecordedMissing { saved_path } => saved_path,
-            ObservedFile::Absent | ObservedFile::PlannedAbsent { .. } | ObservedFile::PlannedPresent { .. } => {
-                self.choose_free_path(file.id, file.name, &[])?
-            }
-        };
-        match self.place_new(&saved_path, file)? {
-            PlaceOutcome::Saved(path) => Ok(path),
-            PlaceOutcome::Conflict => Err(OutputRefusal::Io(io::ErrorKind::AlreadyExists)),
-        }
-    }
-
     /// Writes the record.
     pub fn close(&mut self) -> Result<(), OutputRefusal> {
         self.record.updated_at.clone_from(&self.now);
@@ -449,6 +516,10 @@ impl RunFolder {
 }
 
 impl RunFolderPort for RunFolder {
+    fn natural_path(&self, id: &str, name: &str) -> String {
+        Self::natural_path(self, id, name)
+    }
+
     fn full_path(&self, saved_path: &str) -> String {
         Self::full_path(self, saved_path)
     }
@@ -457,16 +528,17 @@ impl RunFolderPort for RunFolder {
         Self::inspect(self, id, planned_path)
     }
 
-    fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Option<String> {
-        Self::choose_free_path(self, id, name, reserved).ok()
+    fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, DiskFailure> {
+        Self::choose_free_path(self, id, name, reserved)
+            .map_err(|error| disk_failure(&error).unwrap_or(DiskFailure::Other))
     }
 
     fn place_new(&mut self, saved_path: &str, spec: FileSpec<'_>, bytes: &[u8]) -> PlaceResult {
         let file = NewFile { name: spec.name, id: spec.id, descriptor: spec.descriptor, bytes };
         match Self::place_new(self, saved_path, file) {
             Ok(PlaceOutcome::Saved(path)) => PlaceResult::Saved(path),
-            Ok(PlaceOutcome::Conflict) => PlaceResult::Conflict,
-            Err(_) => PlaceResult::Failed,
+            Ok(PlaceOutcome::Occupied) => PlaceResult::Occupied,
+            Err(error) => PlaceResult::WriteFailed(disk_failure(&error).unwrap_or(DiskFailure::Other)),
         }
     }
 
@@ -476,40 +548,47 @@ impl RunFolderPort for RunFolder {
         spec: FileSpec<'_>,
         expected_sha256: Sha256Digest,
         expected_bytes: u64,
-    ) -> Option<String> {
-        Self::adopt_existing(self, saved_path, spec.id, spec.descriptor, expected_sha256, expected_bytes).ok().flatten()
+    ) -> AdoptResult {
+        Self::adopt_existing(self, saved_path, spec.id, spec.descriptor, expected_sha256, expected_bytes)
     }
 
     fn mark_modified(&mut self, id: &str) -> MarkResult {
         match Self::mark_modified(self, id) {
             Ok(path) => MarkResult::Marked(path),
-            Err(_) => MarkResult::Failed,
+            Err(error) => MarkResult::WriteFailed(disk_failure(&error).unwrap_or(DiskFailure::Other)),
         }
     }
 
-    fn close(&mut self) -> bool {
-        Self::close(self).is_ok()
+    fn close(&mut self) -> Result<(), DiskFailure> {
+        Self::close(self).map_err(|error| disk_failure(&error).unwrap_or(DiskFailure::Other))
     }
 }
 
 /// Why the record of a run is not used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Unreadable;
+enum RecordReadError {
+    Io(ErrorKind),
+    Unreadable,
+}
 
 /// The record of `run`; `None` when it has none. A folder that was copied from another run has none of its own.
-fn read_record(project: &ProjectFolder, run: &str) -> Result<Option<RecordWire>, Unreadable> {
-    let output = project.output(&format!("{RUNS}/{run}/{RECORD}")).map_err(|_| Unreadable)?;
+fn read_record(project: &ProjectFolder, run: &str) -> Result<Option<RecordWire>, RecordReadError> {
+    let output = project.output(&format!("{RUNS}/{run}/{RECORD}")).map_err(|err| match err {
+        OutputRefusal::Io(kind) => RecordReadError::Io(kind),
+        OutputRefusal::Outside | OutputRefusal::NotAFile => RecordReadError::Unreadable,
+    })?;
     match fs::metadata(output.path()) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(RecordReadError::Io(error.kind())),
         Ok(found) if found.len() <= MAX_RECORD_BYTES => {}
-        _ => return Err(Unreadable),
+        Ok(_) => return Err(RecordReadError::Unreadable),
     }
-    let bytes = fs::read(output.path()).map_err(|_| Unreadable)?;
-    let record: RecordWire = serde_json::from_slice(&bytes).map_err(|_| Unreadable)?;
+    let bytes = fs::read(output.path()).map_err(|error| RecordReadError::Io(error.kind()))?;
+    let record: RecordWire = serde_json::from_slice(&bytes).map_err(|_| RecordReadError::Unreadable)?;
     let is_sound = record.schema_version == RECORD_VERSION
         && record.run_id == run
         && record.artifacts.iter().all(|entry| entry.id().is_some() && is_saved_path(&entry.local.saved_path));
-    if is_sound { Ok(Some(record)) } else { Err(Unreadable) }
+    if is_sound { Ok(Some(record)) } else { Err(RecordReadError::Unreadable) }
 }
 
 /// A file of a run, as it is now.
@@ -660,8 +739,19 @@ mod tests {
     }
 
     fn save(folder: &mut RunFolder, id: &str, name: &str, bytes: &[u8], announced: bool) -> String {
+        use codepuppy_cloud::delivery::{DeliveryOrder, FileBytes, FileSpec, FileStep, deliver_file};
+
         let descriptor = descriptor(id, name, announced.then_some(bytes));
-        folder.save(NewFile { name, id, descriptor: &descriptor, bytes }).unwrap()
+        let spec = FileSpec { id, name, descriptor: &descriptor };
+        let source = if announced {
+            FileBytes::Inline(bytes)
+        } else {
+            FileBytes::Fetch { announced_sha256: None, read: &|| Ok(bytes.to_vec()) }
+        };
+        match deliver_file(&DeliveryOrder::Local, folder, spec, source) {
+            FileStep::Done(path) => path,
+            other => panic!("deliver_file failed unexpectedly for {id}/{name}: {other:?}"),
+        }
     }
 
     #[test]
@@ -682,11 +772,10 @@ mod tests {
             save(&mut folder, "art_a", "report.md", b"first", true),
             ".codepuppy/runs/job_1/artifacts/report.md"
         );
-        // Different content for an already-saved file refuses instead of overwriting.
-        let different = descriptor("art_a", "report.md", Some(b"again"));
+        // Already delivered intact -> delivering again with different cloud bytes never overwrites what landed.
         assert_eq!(
-            folder.save(NewFile { name: "report.md", id: "art_a", descriptor: &different, bytes: b"again" }),
-            Err(OutputRefusal::Io(io::ErrorKind::AlreadyExists))
+            save(&mut folder, "art_a", "report.md", b"again", true),
+            ".codepuppy/runs/job_1/artifacts/report.md"
         );
         assert_eq!(fs::read(place.path(".codepuppy/runs/job_1/artifacts/report.md")).unwrap(), b"first");
         assert!(folder.saved("art_a").is_some() && folder.saved("art_c").is_none());
@@ -787,6 +876,8 @@ mod tests {
 
     #[test]
     fn a_modified_file_is_never_overwritten_when_saved_again() {
+        use codepuppy_cloud::delivery::{DeliveryOrder, FileBytes, FileSpec, FileStep, deliver_file};
+
         let place = Place::new("no-overwrite");
         let mut folder = place.run("job_1", EARLY);
         let saved = save(&mut folder, "art_a", "report.md", b"first", true);
@@ -799,16 +890,20 @@ mod tests {
             ObservedFile::RecordedModified { saved_path: String::from("artifacts/report.md") }
         );
         let desc = descriptor("art_a", "report.md", Some(b"first"));
-        let again = folder.save(NewFile { name: "report.md", id: "art_a", descriptor: &desc, bytes: b"first" });
-        assert_eq!(
-            again,
-            Err(OutputRefusal::Io(io::ErrorKind::AlreadyExists)),
-            "saving an already-delivered modified file must refuse instead of overwriting"
+        let fetches = std::cell::Cell::new(0usize);
+        let read = || {
+            fetches.set(fetches.get() + 1);
+            Ok(b"first".to_vec())
+        };
+        let step = deliver_file(
+            &DeliveryOrder::Local,
+            &mut folder,
+            FileSpec { id: "art_a", name: "report.md", descriptor: &desc },
+            FileBytes::Fetch { announced_sha256: Some(Sha256Digest::hash_bytes(b"first")), read: &read },
         );
+        assert_eq!(step, FileStep::Done(saved.clone()));
+        assert_eq!(fetches.get(), 0, "already-delivered modified file must not be re-fetched");
         assert_eq!(fs::read(&on_disk).unwrap(), b"edits", "user edits must stay untouched");
-
-        assert_eq!(folder.mark_modified("art_a").unwrap().as_deref(), Some(saved.as_str()));
-        assert_eq!(fs::read(&on_disk).unwrap(), b"edits");
         let listed = saved_runs(&place.0).unwrap();
         assert_eq!(listed[0].files[0].state, Some(FileState::Mismatch));
     }
@@ -835,12 +930,12 @@ mod tests {
             }
         );
         let desc = descriptor("art_a", "report.md", Some(b"first"));
-        let adopted = folder.adopt_existing("artifacts/report.md", "art_a", &desc, digest, 5).unwrap();
-        assert_eq!(adopted.as_deref(), Some(".codepuppy/runs/job_1/artifacts/report.md"));
+        let adopted = folder.adopt_existing("artifacts/report.md", "art_a", &desc, digest, 5);
+        assert_eq!(adopted, AdoptResult::Adopted(String::from(".codepuppy/runs/job_1/artifacts/report.md")));
         let entries: Vec<_> = fs::read_dir(landed.parent().unwrap()).unwrap().collect();
         assert_eq!(entries.len(), 1, "adopting must never create a duplicate file");
 
-        // Concurrent/existing file at target path: place_new uses put_where_free and reports Conflict without overwriting.
+        // Concurrent/existing file at target path: place_new uses put_where_free and reports Occupied without overwriting.
         let occupied = place.path(".codepuppy/runs/job_1/artifacts/other.md");
         fs::write(&occupied, b"user concurrent file").unwrap();
         let other_desc = descriptor("art_b", "other.md", Some(b"cloud"));
@@ -850,7 +945,223 @@ mod tests {
                 NewFile { name: "other.md", id: "art_b", descriptor: &other_desc, bytes: b"cloud" },
             )
             .unwrap();
-        assert_eq!(outcome, PlaceOutcome::Conflict);
+        assert_eq!(outcome, PlaceOutcome::Occupied);
         assert_eq!(fs::read(&occupied).unwrap(), b"user concurrent file");
+    }
+
+    #[derive(Debug)]
+    struct RefusesHardLink;
+
+    impl FreeLinkPort for RefusesHardLink {
+        fn hard_link(&self, _: &Path, _: &Path) -> io::Result<()> {
+            Err(io::Error::from(ErrorKind::Unsupported))
+        }
+    }
+
+    #[test]
+    fn volume_refusing_hard_links_saves_status_artifacts_and_never_overwrites_or_adopts_partials() {
+        use codepuppy_cloud::delivery::{DeliveryOrder, FileBytes, FileSpec, FileStep, deliver_file};
+
+        let place = Place::new("no-hardlinks-port");
+        let mut folder = place.run("job_nolink", EARLY).with_links(Arc::new(RefusesHardLink));
+        folder.write("status.json", &json!({ "job_id": "job_nolink", "status": "completed" })).unwrap();
+        assert_eq!(fs::read(place.path(".codepuppy/.gitignore")).unwrap(), b"*\n");
+        assert!(place.path(".codepuppy/runs/job_nolink/status.json").exists());
+
+        let desc = descriptor("art_1", "report.md", Some(b"first"));
+        let step = deliver_file(
+            &DeliveryOrder::Local,
+            &mut folder,
+            FileSpec { id: "art_1", name: "report.md", descriptor: &desc },
+            FileBytes::Inline(b"first"),
+        );
+        assert_eq!(step, FileStep::Done(String::from(".codepuppy/runs/job_nolink/artifacts/report.md")));
+        assert_eq!(fs::read(place.path(".codepuppy/runs/job_nolink/artifacts/report.md")).unwrap(), b"first");
+
+        // Existing file at target on a non-hardlink volume is never overwritten.
+        let occupied = place.path(".codepuppy/runs/job_nolink/artifacts/taken.md");
+        fs::write(&occupied, b"keep").unwrap();
+        let taken_desc = descriptor("art_taken", "taken.md", Some(b"cloud"));
+        let outcome = folder
+            .place_new(
+                "artifacts/taken.md",
+                NewFile { name: "taken.md", id: "art_taken", descriptor: &taken_desc, bytes: b"cloud" },
+            )
+            .unwrap();
+        assert_eq!(outcome, PlaceOutcome::Occupied);
+        assert_eq!(fs::read(&occupied).unwrap(), b"keep");
+
+        // Crash partial left on disk is recognized by content mismatch and never taken as the result.
+        let partial = place.path(".codepuppy/runs/job_nolink/artifacts/second.md");
+        fs::write(&partial, b"pa").unwrap();
+        let desc2 = descriptor("art_2", "second.md", Some(b"parts"));
+        let step2 = deliver_file(
+            &DeliveryOrder::Local,
+            &mut folder,
+            FileSpec { id: "art_2", name: "second.md", descriptor: &desc2 },
+            FileBytes::Inline(b"parts"),
+        );
+        assert_eq!(step2, FileStep::Done(String::from(".codepuppy/runs/job_nolink/artifacts/art_2-second.md")));
+        assert_eq!(fs::read(&partial).unwrap(), b"pa");
+        assert_eq!(fs::read(place.path(".codepuppy/runs/job_nolink/artifacts/art_2-second.md")).unwrap(), b"parts");
+    }
+
+    #[test]
+    fn crash_partial_file_at_planned_path_is_never_taken_as_result_and_cloud_file_is_saved_beside_it() {
+        use codepuppy_cloud::delivery::{DeliveryOrder, FileBytes, FileSpec, FileStep, deliver_file};
+
+        let place = Place::new("crash-partial");
+        let partial = place.path(".codepuppy/runs/job_1/artifacts/report.md");
+        fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        // Truncated prefix left behind by a kill mid-write on a volume without hard links.
+        fs::write(&partial, b"fir").unwrap();
+
+        let mut folder = place.run("job_1", EARLY);
+        let desc = descriptor("art_a", "report.md", Some(b"first"));
+        let spec = FileSpec { id: "art_a", name: "report.md", descriptor: &desc };
+        let step = deliver_file(&DeliveryOrder::Local, &mut folder, spec, FileBytes::Inline(b"first"));
+        assert_eq!(
+            step,
+            FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/art_a-report.md")),
+            "partial file must never be adopted as the result; full cloud bytes must land beside it"
+        );
+        assert_eq!(fs::read(&partial).unwrap(), b"fir");
+        assert_eq!(fs::read(place.path(".codepuppy/runs/job_1/artifacts/art_a-report.md")).unwrap(), b"first");
+        assert_eq!(folder.saved("art_a").as_deref(), Some(".codepuppy/runs/job_1/artifacts/art_a-report.md"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_and_write_permission_failures_are_distinguished_from_other_content() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use codepuppy_cloud::delivery::{DeliveryOrder, FileBytes, FileSpec, FileStep, LocalIoFailure, deliver_file};
+
+        let place = Place::new("perm-distinguish");
+        let run_dir = place.path(".codepuppy/runs/job_1");
+        let artifacts_dir = run_dir.join("artifacts");
+        fs::create_dir_all(&artifacts_dir).unwrap();
+        fs::write(place.path(".codepuppy/.gitignore"), b"*\n").unwrap();
+        let report = artifacts_dir.join("report.md");
+        fs::write(&report, b"first").unwrap();
+        let digest = Sha256Digest::hash_bytes(b"first");
+        let desc = descriptor("art_a", "report.md", Some(b"first"));
+
+        // 1. Unreadable file at planned path is reported as ReadFailed(PermissionDenied), not Occupied.
+        fs::set_permissions(&report, fs::Permissions::from_mode(0o000)).unwrap();
+        let folder = place.run("job_1", EARLY);
+        let observed = folder.inspect("art_a", Some("artifacts/report.md"));
+        fs::set_permissions(&report, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            observed,
+            ObservedFile::ReadFailed {
+                saved_path: String::from("artifacts/report.md"),
+                failure: DiskFailure::PermissionDenied,
+            }
+        );
+
+        // 2. Unwritable run dir during adopt_existing manifest commit is WriteFailed(PermissionDenied).
+        let mut folder = place.run("job_1", EARLY);
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let spec = FileSpec { id: "art_a", name: "report.md", descriptor: &desc };
+        let step = deliver_file(
+            &DeliveryOrder::Local,
+            &mut folder,
+            spec,
+            FileBytes::Fetch { announced_sha256: Some(digest), read: &|| Ok(b"first".to_vec()) },
+        );
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(step, FileStep::IoFailed(LocalIoFailure::Write(DiskFailure::PermissionDenied)));
+
+        // 3. Other content (different bytes) produces AdoptResult::OtherContent, distinct from I/O failures.
+        fs::write(&report, b"other").unwrap();
+        assert_eq!(folder.adopt_existing("artifacts/report.md", "art_a", &desc, digest, 5), AdoptResult::OtherContent);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exfat_real_disk_image_saves_status_and_artifacts_without_hard_links() {
+        use std::process::{Command, Stdio};
+
+        use codepuppy_cloud::delivery::{DeliveryOrder, FileBytes, FileSpec, FileStep, deliver_file};
+
+        struct ExfatMount {
+            base: std::path::PathBuf,
+            mount: std::path::PathBuf,
+            attached: bool,
+        }
+
+        impl Drop for ExfatMount {
+            fn drop(&mut self) {
+                if self.attached {
+                    let _ = Command::new("/usr/bin/hdiutil")
+                        .args(["detach", "-force"])
+                        .arg(&self.mount)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                fs::remove_dir_all(&self.base).ok();
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("cp-exfat-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        let mount = base.join("mnt");
+        fs::create_dir_all(&mount).unwrap();
+        let dmg = base.join("disk.dmg");
+        let mut guard = ExfatMount { base: base.clone(), mount: mount.clone(), attached: false };
+
+        let created = Command::new("/usr/bin/hdiutil")
+            .args(["create", "-size", "8m", "-fs", "ExFAT", "-volname", "CpExfat", "-ov"])
+            .arg(&dmg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(created.success(), "hdiutil create ExFAT failed");
+
+        let attached = Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-mountpoint"])
+            .arg(&mount)
+            .arg(&dmg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(attached.success(), "hdiutil attach ExFAT failed");
+        guard.attached = true;
+
+        // Confirm this volume truly refuses hard links.
+        let probe_a = mount.join("probe-a");
+        let probe_b = mount.join("probe-b");
+        fs::write(&probe_a, b"probe").unwrap();
+        assert!(fs::hard_link(&probe_a, &probe_b).is_err(), "exFAT image must refuse hard_link");
+
+        let project = ProjectFolder::open(&mount).unwrap();
+        let mut folder = RunFolder::open(project, "job_exfat", EARLY.to_owned()).unwrap();
+        folder.write("status.json", &json!({ "job_id": "job_exfat", "status": "completed" })).unwrap();
+        assert!(mount.join(".codepuppy/.gitignore").exists());
+        assert!(mount.join(".codepuppy/runs/job_exfat/status.json").exists());
+
+        let desc = descriptor("art_1", "report.md", Some(b"first"));
+        let spec = FileSpec { id: "art_1", name: "report.md", descriptor: &desc };
+        let step = deliver_file(&DeliveryOrder::Local, &mut folder, spec, FileBytes::Inline(b"first"));
+        assert_eq!(step, FileStep::Done(String::from(".codepuppy/runs/job_exfat/artifacts/report.md")));
+        assert_eq!(fs::read(mount.join(".codepuppy/runs/job_exfat/artifacts/report.md")).unwrap(), b"first");
+
+        // Crash partial left on exFAT must never be taken as the result.
+        let partial = mount.join(".codepuppy/runs/job_exfat/artifacts/second.md");
+        fs::write(&partial, b"pa").unwrap();
+        let desc2 = descriptor("art_2", "second.md", Some(b"parts"));
+        let spec2 = FileSpec { id: "art_2", name: "second.md", descriptor: &desc2 };
+        let step2 = deliver_file(&DeliveryOrder::Local, &mut folder, spec2, FileBytes::Inline(b"parts"));
+        assert_eq!(step2, FileStep::Done(String::from(".codepuppy/runs/job_exfat/artifacts/art_2-second.md")));
+        assert_eq!(fs::read(&partial).unwrap(), b"pa");
+        assert_eq!(fs::read(mount.join(".codepuppy/runs/job_exfat/artifacts/art_2-second.md")).unwrap(), b"parts");
+        drop(guard);
     }
 }

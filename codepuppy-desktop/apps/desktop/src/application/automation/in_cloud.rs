@@ -180,7 +180,7 @@ fn save_made(desk: &CloudDesk, run: CloudRun, says: Option<String>) -> CloudRun 
     let project = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
     let now = format_iso_utc(desk.clock.now_utc());
     let mut folder = project.and_then(|project| RunFolder::open(project, run.job.as_str(), now).ok());
-    let saved = save_answer(folder.as_mut(), says.as_deref());
+    let saved = save_answer(desk, folder.as_mut(), says.as_deref());
     let answer = says.and_then(|says| CloudAnswer::new(says, saved.is_some())).or(run.answer);
     let run = CloudRun { state: CloudJobState::Completed, answer, files: saved.into_iter().collect(), ..run };
     let listed = match desk.run(|jobs, plan, ctx| jobs.made(&run.job, plan, ctx)) {

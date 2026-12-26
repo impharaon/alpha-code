@@ -6,9 +6,7 @@
 
 use std::path::PathBuf;
 
-use codepuppy_cloud::{
-    EnvelopeRefusal, PreparedTask, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm,
-};
+use codepuppy_cloud::{EnvelopeRefusal, PreparedTask, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::directory_identity;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message};
@@ -504,6 +502,18 @@ impl HostCore {
         self.stop_job(Some(window), job)
     }
 
+    /// Asks the domain to deliver the files of the task at `index` immediately without resending it.
+    fn retry_task_files(&mut self, window: WindowId, index: usize) {
+        let Some((key, run)) = self.task_run(window, index) else { return };
+        let Some(job) = run.job else { return };
+        self.on_task(window, &key, |page| page.failure = None);
+        if let Some(jobs) = self.cloud.host.read()
+            && jobs.hurry(&job)
+        {
+            self.follow_cloud_tasks();
+        }
+    }
+
     /// What the task of the form at `index` made, as long as it is there.
     fn task_made(&self, window: WindowId, index: usize) -> Option<(TaskKey, &Made)> {
         let (key, run) = self.task_run(window, index)?;
@@ -558,6 +568,10 @@ impl DesktopHost {
                 Ok(())
             }
             CloudTaskAction::OpenFile { task, file } => core.open_task_file(window, task, file),
+            CloudTaskAction::GoOn { task, way: CloudTaskWay::Retry } => {
+                core.retry_task_files(window, task);
+                Ok(())
+            }
             CloudTaskAction::GoOn { way: CloudTaskWay::TopUp, .. } => core.open_web(window, WebPage::TopUp),
             CloudTaskAction::GoOn { .. } => core.open_web(window, WebPage::Account),
         }

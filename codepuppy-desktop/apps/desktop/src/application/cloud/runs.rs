@@ -4,10 +4,10 @@
 
 use std::path::Path;
 
-use codepuppy_cloud::delivery::{DeliveryOrder, deliver_answer, deliver_run_files};
+use codepuppy_cloud::delivery::{DeliveryOrder, LocalIoFailure, deliver_answer, deliver_run_files};
 use codepuppy_cloud::{Attempt, DueRun, JobPhase, MadeFile, PendingRun, Stopping};
 use codepuppy_extensions::encoding::format_iso_utc;
-use codepuppy_platform::network::cloud::runs::RunFolder;
+use codepuppy_platform::network::cloud::runs::{RunFolder, disk_failure};
 
 use super::*;
 
@@ -74,15 +74,28 @@ pub(in crate::application) fn save_listed(
     let done = deliver_run_files(&order, folder, None, listed, &|artifact| desk.file(artifact));
     SavedFiles {
         paths: done.paths,
-        missing: done.missing + u32::from(done.conflict),
-        awaits: matches!(done.attempt, Attempt::Unanswered | Attempt::Frozen),
+        missing: done.missing,
+        awaits: matches!(done.attempt, Attempt::Unanswered | Attempt::LocalFailed(_) | Attempt::Frozen),
     }
 }
 
-/// Saves what a run `says` in `folder`, where it stays to be read. `None` when it cannot be saved there.
-/// Once saved (even if modified by the user meanwhile), it is kept without being overwritten.
-pub(in crate::application) fn save_answer(folder: Option<&mut RunFolder>, says: Option<&str>) -> Option<String> {
-    deliver_answer(folder?, says)
+/// Saves what a run `says` in `folder`, under the same account check as the files. `None` when it
+/// cannot be saved there or the account changed.
+pub(in crate::application) fn save_answer(
+    desk: &CloudDesk,
+    folder: Option<&mut RunFolder>,
+    says: Option<&str>,
+) -> Option<String> {
+    let order = DeliveryOrder::Account { origin_epoch: desk.line.epoch, account: &desk.live };
+    deliver_answer(&order, folder?, says)
+}
+
+fn local_attempt(error: &OutputRefusal, is_write: bool) -> Attempt {
+    match disk_failure(error) {
+        Some(disk) if is_write => Attempt::LocalFailed(LocalIoFailure::Write(disk)),
+        Some(disk) => Attempt::LocalFailed(LocalIoFailure::Read(disk)),
+        None => Attempt::Failed,
+    }
 }
 
 /// Fetches what the task `due` made and saves it with what the cloud says of its end.
@@ -97,10 +110,12 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
     if let Err(error) = order.authorize() {
         return (Attempt::of_error(&error), None);
     }
-    let folder = ProjectFolder::open(Path::new(due.order.folder.as_str())).ok();
     let now = format_iso_utc(desk.clock.now_utc());
-    let Some(mut folder) = folder.and_then(|folder| RunFolder::open(folder, due.job.as_str(), now).ok()) else {
-        return (Attempt::Failed, None);
+    let mut folder = match ProjectFolder::open(Path::new(due.order.folder.as_str()))
+        .and_then(|folder| RunFolder::open(folder, due.job.as_str(), now))
+    {
+        Ok(folder) => folder,
+        Err(error) => return (local_attempt(&error, false), None),
     };
     if let Some(session) = &due.order.session {
         folder.ordered_by(session.as_str());
@@ -120,8 +135,8 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
     if let Err(error) = order.authorize() {
         return (Attempt::of_error(&error), None);
     }
-    if folder.write("status.json", &document).is_err() {
-        return (Attempt::Failed, None);
+    if let Err(error) = folder.write("status.json", &document) {
+        return (local_attempt(&error, true), None);
     }
     let mut made = Made { folder: due.order.folder.clone(), files: Vec::new(), answer: None };
     if due.phase != JobPhase::Completed {
@@ -133,7 +148,7 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
     };
     let done =
         deliver_run_files(&order, &mut folder, status.document().as_deref(), &listed, &|artifact| desk.file(artifact));
-    if matches!(done.attempt, Attempt::Unanswered | Attempt::Frozen) {
+    if matches!(done.attempt, Attempt::Unanswered | Attempt::LocalFailed(_) | Attempt::Frozen) {
         return (done.attempt, None);
     }
     (made.files, made.answer) = (done.paths, status.answer());
@@ -550,6 +565,52 @@ mod tests {
             service.due(&AccountId::new("acct_a").unwrap(), clock.monotonic()).len(),
             1,
             "due job of account A must stay immediately due without backoff penalty after sign-out"
+        );
+    }
+
+    #[test]
+    fn stale_account_save_answer_must_not_write_to_disk() {
+        let dir = TempDir::new("stale-answer");
+        let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
+        let clock = Arc::new(ManualClock::starting_at(now));
+        let ids = Arc::new(SequentialIdMint::default());
+        let storage = Arc::new(MemCloudStorage(Mutex::default()));
+        let account = Arc::new(AccountService::new(
+            Box::new(ForgetsAccount),
+            Box::new(ManualClock::starting_at(now)),
+            EnvironmentsV1::locked().unwrap(),
+            EnvironmentTier::Dev,
+            AccountEpoch::new(1),
+        ));
+        account.complete_sign_in(AccountEpoch::new(1), grant(now)).unwrap();
+        let origin_epoch = account.current_epoch();
+        let desk = CloudDesk {
+            jobs: CloudJobService::default(),
+            line: AccountLine {
+                transport: Arc::new(StaticTransport),
+                account: Some((Arc::clone(&account), Arc::new(codepuppy_account::UnavailableAccountGateway))),
+                epoch: origin_epoch,
+                last_generation: std::sync::atomic::AtomicU64::new(0),
+                cancel: codepuppy_cloud::CancelSignal::default(),
+            },
+            storage: storage as Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+            limits: codepuppy_cloud::CheckedLimits::locked().unwrap(),
+            consents: UploadConsentLedger::new(),
+            ids,
+            clock: clock as Arc<dyn ClockPort>,
+            account: Some(AccountId::new("acct_a").unwrap()),
+            live: LiveEpoch::Account(Arc::clone(&account)),
+            credentials: None,
+        };
+        let project = ProjectFolder::open(&dir.0).unwrap();
+        let mut folder = RunFolder::open(project, "job_auto_1", format_iso_utc(now)).unwrap();
+
+        let _ = account.sign_out();
+        let saved = save_answer(&desk, Some(&mut folder), Some("secret of account A"));
+        assert!(saved.is_none(), "save_answer must check account and refuse after sign-out");
+        assert!(
+            !dir.0.join(".codepuppy").exists(),
+            "save_answer must not create .codepuppy or write answer.md after account left"
         );
     }
 }

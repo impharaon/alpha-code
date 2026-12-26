@@ -38,9 +38,8 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
-    EnginePurpose, InstallScope, McpAppViewId, PackageId, PreviewResourceRef, ProjectId, SessionId, ToolOrigin,
-    WebSurfaceProfile, WindowId,
+    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope,
+    McpAppViewId, PackageId, PreviewResourceRef, ProjectId, SessionId, WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
@@ -72,7 +71,6 @@ use codepuppy_engine::{
 use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
-use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, McpAppBinding, OffscreenCaptureSpec, SurfaceBounds, SurfacePlacement,
@@ -317,7 +315,7 @@ fn conversation_approval(run: &Run) -> Acquired {
         generation: EngineGeneration::new(2),
         seq: EventSeq::new(1),
         messages: Vec::new(),
-        execution: HistoryExecution::Running,
+        execution: HistoryExecution::Running { turn_id: None },
         inbox: Vec::new(),
         checkpoint: None,
         last_agent: None,

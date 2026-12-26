@@ -306,7 +306,7 @@ describe("generate_image payer isolation", () => {
       yield* addModel(PLATFORM, "deepseek-v4-flash")
       yield* addModel(PLATFORM, "director", { type: "video", released: 200 })
       yield* setDefaultModel(PLATFORM, "deepseek-v4-flash")
-      const { runVideo, waitTool, startStep, directory } = yield* setup()
+      const { runVideo, waitTool, startStep } = yield* setup()
       yield* waitTool(VideoGenerateTool.name)
       const stepID = yield* startStep("lab", "own-large")
 
@@ -325,7 +325,22 @@ describe("generate_image payer isolation", () => {
       expect(picked.error).toBeUndefined()
       expect(picked.metadata).toMatchObject({ model: "openai-byok/veo-byok" })
 
-      // User's own experimental.video_generate.model setting overrides payer isolation (even after live config reload).
+    }),
+  )
+
+  // Apart from the case above: a video that was started is followed in the background by the services of its folder,
+  // which here are a second set with a configuration of their own.
+  it.live("the user's own video model overrides payer isolation, also when it is set while the engine runs", () =>
+    Effect.gen(function* () {
+      yield* addModel("lab", "own-large")
+      yield* addModel(PLATFORM, "deepseek-v4-flash")
+      yield* addModel(PLATFORM, "director", { type: "video", released: 200 })
+      yield* addModel("openai-byok", "veo-byok", { type: "video", released: 100 })
+      yield* setDefaultModel(PLATFORM, "deepseek-v4-flash")
+      const { runVideo, waitTool, startStep, directory } = yield* setup()
+      yield* waitTool(VideoGenerateTool.name)
+      const stepID = yield* startStep("lab", "own-large")
+
       yield* configure({
         experimental: new ConfigExperimental.Info({
           video_generate: { model: { providerID: Provider.ID.make(PLATFORM), model: Model.ID.make("director") } },

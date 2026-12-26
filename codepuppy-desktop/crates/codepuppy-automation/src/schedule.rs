@@ -61,8 +61,9 @@ impl ScheduleSpec {
     /// The first slot strictly after `after`. `anchor` aligns intervals (the task's creation
     /// instant). `None` when the schedule never fires again.
     ///
-    /// A time of the day that `zone` skips when the clock is put forward does not come that day, and one
-    /// it has twice when the clock is put back comes twice.
+    /// Each matching wall-clock time comes once per calendar day: on fall-back a folded hour runs
+    /// once at its first occurrence, and on spring-forward a skipped hour runs once as soon as the
+    /// clock jumps past it.
     pub fn next_after(&self, after: UtcTimestamp, anchor: UtcTimestamp, zone: &LocalZone) -> Option<UtcTimestamp> {
         let after_ms = after.epoch_millis();
         match self {
@@ -118,18 +119,65 @@ impl ScheduleSpec {
     }
 }
 
-/// The first whole minute after `after_ms` at which the clock on the wall shows a time of `cron`. Between
-/// two changes of the zone's offset, that clock runs as UTC does.
+/// The first whole minute after `after_ms` at which the clock on the wall reaches a time of `cron`.
+///
+/// Expressions with one fixed time of day (`Cron::time().is_some()`) fire once per calendar day across
+/// DST transitions: repeated fall-back wall times below the high-water mark are skipped, and a time
+/// inside a spring-forward gap fires once at the transition instant. Every other expression follows
+/// the wall clock span by span: a repeated hour counts twice and a skipped hour is left out.
 fn next_on_the_wall(cron: &Cron, after_ms: i64, zone: &LocalZone) -> Option<i64> {
-    let mut from = after_ms.div_euclid(MINUTE_MS).checked_add(1)?.checked_mul(MINUTE_MS)?;
-    let limit = from.checked_add(SEARCH_LIMIT_MS)?;
-    while from < limit {
-        let (offset, changes) = zone.span(from);
-        let until = changes.map_or(limit, |changes| changes.min(limit));
-        if let Some(local) = cron.first_within(from.checked_add(offset)?, until.checked_add(offset)?) {
-            return Some(local - offset);
+    let mut cursor = after_ms.div_euclid(MINUTE_MS).checked_add(1)?.checked_mul(MINUTE_MS)?;
+    let limit = cursor.checked_add(SEARCH_LIMIT_MS)?;
+    if cron.time().is_none() {
+        while cursor < limit {
+            let (offset, until) = zone.span(cursor);
+            let end = until.map_or(limit, |until| until.min(limit));
+            if cursor < end {
+                let local_from = cursor.checked_add(offset)?;
+                let local_until = end.checked_add(offset)?;
+                if let Some(local) = cron.first_within(local_from, local_until) {
+                    return Some(local - offset);
+                }
+            }
+            let Some(next) = until.filter(|next| *next < limit) else {
+                break;
+            };
+            cursor = next;
         }
-        from = until;
+        return None;
+    }
+    let mut span_index = zone.transition_index_from(cursor);
+    let mut seen_wall = zone.seen_wall_before(span_index);
+    while cursor < limit {
+        let offset = zone.offset_at_span(span_index);
+        let next_transition = zone.transition(span_index);
+        let until = next_transition.map_or(limit, |(at, _)| at.min(limit));
+        if cursor < until {
+            let local_from = cursor.checked_add(offset)?;
+            let local_until = until.checked_add(offset)?;
+            let wall_from = seen_wall.map_or(local_from, |seen| seen.max(local_from));
+            if wall_from < local_until
+                && let Some(local) = cron.first_within(wall_from, local_until)
+            {
+                return Some(local - offset);
+            }
+            seen_wall = Some(seen_wall.map_or(local_until, |seen| seen.max(local_until)));
+        } else if let Some((at, _)) = next_transition.filter(|(at, _)| *at == cursor) {
+            let wall_before = at.checked_add(offset)?;
+            seen_wall = Some(seen_wall.map_or(wall_before, |seen| seen.max(wall_before)));
+        }
+        let Some((transition_at, next_offset)) = next_transition.filter(|(at, _)| *at < limit) else {
+            break;
+        };
+        let wall_after = transition_at.checked_add(next_offset)?;
+        if let Some(gap_start) = seen_wall.filter(|seen| *seen < wall_after)
+            && cron.first_within(gap_start, wall_after).is_some()
+        {
+            return Some(transition_at);
+        }
+        seen_wall = Some(seen_wall.map_or(wall_after, |seen| seen.max(wall_after)));
+        cursor = transition_at;
+        span_index += 1;
     }
     None
 }
@@ -193,7 +241,14 @@ pub fn evaluate(state: &ScheduleState<'_>, now: UtcTimestamp, zone: &LocalZone) 
         return DueDecision { action: DueAction::Wait, next_due: state.next_due };
     };
     if due > now {
-        return DueDecision { action: DueAction::Wait, next_due: Some(due) };
+        // After a wall-clock setback, a future `next_due` beyond the next slot from `now` pulls back
+        // immediately so plans do not stand still until the old clock time comes around again.
+        let anchor = match state.spec {
+            ScheduleSpec::Interval { .. } if state.anchor > now => now,
+            _ => state.anchor,
+        };
+        let next_due = state.spec.next_after(now, anchor, zone).map_or(due, |earlier| earlier.min(due));
+        return DueDecision { action: DueAction::Wait, next_due: Some(next_due) };
     }
     let next_due = state.spec.next_after(now, state.anchor, zone);
     let (count, latest) = state.spec.slots_within(due, now, state.anchor, zone);

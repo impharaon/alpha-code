@@ -369,6 +369,9 @@ pub struct CloudToolCall {
     pub save_to: Option<String>,
     /// Where what a dispatched task makes belongs. It is not sent: the ledger keeps it with the run.
     pub order: Option<TaskOrder>,
+    /// Stable digest identifying the caller's operation scope (e.g. automatic vision turn + picture),
+    /// so repeating the same unresolved paid call reconciles or stays unknown instead of paying twice.
+    pub caller: Option<Sha256Digest>,
 }
 
 impl CloudToolCall {
@@ -386,6 +389,7 @@ impl CloudToolCall {
             task: None,
             save_to: None,
             order: None,
+            caller: None,
         }
     }
 

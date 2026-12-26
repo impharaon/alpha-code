@@ -1269,6 +1269,11 @@ mod approvals {
         world.clock.advance_millis(45_000);
         assert!(refusal(client).starts_with("HTTP/1.1 403 "));
         assert_eq!(said(), [word(EgressWord::TimedOut, SITE)]);
+        // SPEC-tool-network-egress BR-11 / AC-07: after the 45 s connection timeout the unanswered card
+        // stays visible so the user's answer still counts for the next try; dismissing it clears the card.
+        refresh(&mut rt);
+        assert_eq!(drawn(&rt).as_deref(), Some(SITE));
+        press(&mut rt, &card("deny"));
         poll_until(&host, "the end of the card", |host| pending(host).is_empty());
         let client = asked(&mut rt, LEADS_HERE);
         press(&mut rt, &card("allow-once"));
@@ -1373,16 +1378,22 @@ mod approvals {
         assert_eq!(drawn(&rt).as_deref(), Some(SITE));
 
         world.clock.advance_millis(45_000);
-        answer_drawn(&rt, ApprovalAnswer::AllowAlways).unwrap();
-        refresh(&mut rt);
         let refused = refusal(client);
         assert!(
             refused.starts_with("HTTP/1.1 403 ") && refused.contains("nobody decided before the approval deadline"),
             "{refused}"
         );
-        assert_eq!((host.job_error(rt.state.window()), drawn(&rt)), (GONE, None));
-        assert!(engine.dialled().is_empty() && engine.desk.sites().unwrap().is_empty());
-        assert!(host.permissions_snapshot().receipts.is_empty());
+        // SPEC-tool-network-egress BR-11 / AC-07: the timed-out connection itself is refused, while the
+        // unanswered card stays so answering it remembers the site for the next try.
+        refresh(&mut rt);
+        assert_eq!(drawn(&rt).as_deref(), Some(SITE));
+        answer_drawn(&rt, ApprovalAnswer::AllowAlways).unwrap();
+        refresh(&mut rt);
+        assert_eq!((host.job_error(rt.state.window()), drawn(&rt)), (None, None));
+        assert!(engine.dialled().is_empty());
+        assert_eq!(names(&engine), ["example.com"]);
+        assert_eq!(host.permissions_snapshot().receipts.len(), 1);
+        engine.tunnelled(&mut engine.connect(SITE));
     }
 
     fn names(engine: &Engine) -> Vec<String> {

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_permissions::write_locations::WriteLocations;
 
@@ -48,6 +49,28 @@ impl WriteLocationsStore {
         let mut locations = before.clone();
         let said = change(&mut locations);
         Ok((said, locations == before || self.commit(&locations)))
+    }
+
+    /// Has `change` change what is on record, returning the write failure if the updated record could not be
+    /// confirmed on disk. Nothing is written when `change` changes nothing.
+    pub fn update<T>(
+        &self,
+        change: impl FnOnce(&mut WriteLocations) -> T,
+    ) -> Result<T, MutationFailure<StorageFailure>> {
+        let _changing = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = self.read().map_err(MutationFailure::definite)?;
+        let mut locations = before.clone();
+        let said = change(&mut locations);
+        if locations == before {
+            return Ok(said);
+        }
+        let bytes = serde_json::to_vec(&locations).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        let written = write_durable(&self.path, &bytes, Confidentiality::Ordinary, self.hardening.as_ref());
+        match self.read() {
+            Ok(kept) if kept == locations => Ok(said),
+            Ok(_) => Err(written.err().unwrap_or_else(|| MutationFailure::definite(StorageFailure::Other))),
+            Err(unread) => Err(written.err().unwrap_or_else(|| MutationFailure::definite(unread))),
+        }
     }
 
     fn commit(&self, locations: &WriteLocations) -> bool {

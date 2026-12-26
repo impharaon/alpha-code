@@ -168,8 +168,11 @@ const START_WAIT_MS: u32 = 30_000;
 /// connectors run from (`packages/ui-mac/src/main/connector-launchers.ts`).
 const VIDEO_CUTS: &str = "first-party-cache/video";
 
-/// The largest file read as the credential of a package.
-const CREDENTIAL_CAP: u64 = 64 * 1024;
+/// Largest raw package credential value accepted (64 KiB, counted before sealing).
+const MAX_SECRET_BYTES: usize = codepuppy_storage::packages_db::MAX_PACKAGE_SECRET_BYTES;
+/// Largest sealed credential file read from disk: accommodates a 64 KiB raw secret even under
+/// worst-case JSON escaping plus authenticated envelope and base64 overhead.
+const CREDENTIAL_CAP: u64 = 576 * 1024;
 
 /// Why a Customization Center action did not take effect. Every case leaves the ledger as it was.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -324,6 +327,8 @@ pub struct ExtensionsView {
     pub is_not_loaded: bool,
     /// The ledger cannot be read: the packages are those read last, or none.
     pub is_unreadable: bool,
+    /// The operating-system key store did not answer when reading one or more sealed package keys.
+    pub key_store_unavailable: bool,
     /// The engine that ran as this was read: what it said of the packages is what counts here.
     pub engine: Option<EngineGeneration>,
 }
@@ -1037,20 +1042,13 @@ impl PackageCredentials {
     }
 }
 
-/// Reads and opens the sealed credential `reference` names for `secret_id` of the package `key`,
-/// whose credentials are below `store`.
+/// Reads the raw sealed bytes `reference` names for the package `key`, whose credentials live
+/// below `store`.
 ///
-/// Only the package's own file counts, spelled as it is there: a path that leaves the folder and comes
-/// back, one that is relative or has something to expand, one through a link and one in other letters
-/// name nothing here, and what they lead to is not opened. An unsealed, tampered or foreign file
-/// fails closed and counts as missing.
-fn own_credential(
-    db: &PackagesDb,
-    store: &Path,
-    key: &PackageKey,
-    secret_id: &str,
-    reference: &str,
-) -> Option<PackageCredential> {
+/// Only the package's own file counts, spelled as it is there: a path that leaves the folder and
+/// comes back, one that is relative or has something to expand, one through a link and one in
+/// other letters name nothing here, and what they lead to is not opened.
+fn own_credential_bytes(store: &Path, key: &PackageKey, reference: &str) -> Option<(String, String, Vec<u8>)> {
     let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
     let package = package_folder(key.project(), key.id.as_str());
     let own = store.join(&package);
@@ -1067,8 +1065,86 @@ fn own_credential(
         return None;
     }
     let bytes = project_clip(store, inside.to_str()?, CREDENTIAL_CAP).ok()??;
-    let value = db.open_secret(key, secret_id, &bytes).ok()?;
-    Some(PackageCredential { path: path.to_owned(), package, value })
+    Some((path.to_owned(), package, bytes))
+}
+
+/// One enabled package's secret reference waiting to be opened from disk outside the host lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSecret {
+    key: PackageKey,
+    secret_id: String,
+    reference: String,
+}
+
+/// A batch of pending secret opens prepared under the host lock and executed without holding it.
+pub(super) struct SecretOpenPlan {
+    sealer: Arc<dyn codepuppy_storage::CredentialSealer>,
+    store: PathBuf,
+    items: Vec<PendingSecret>,
+}
+
+/// Outcome of running a [`SecretOpenPlan`] outside the host lock.
+pub(super) enum SecretOpenOutcome {
+    /// Key store answered (or no well-formed sealed files needed it): each item is either opened
+    /// and authenticated, or missing/unreadable/unsealed.
+    Completed {
+        opened: Vec<(PackageKey, String, String, PackageCredential)>,
+        unreadable: Vec<(PackageKey, String, String)>,
+    },
+    /// Key store returned [`codepuppy_storage::SealError::Unavailable`]: previously opened keys
+    /// for unchanged references stay in use while `waiting` entries wait for the next look; items
+    /// whose files failed path checks before touching the key store are in `unreadable`.
+    Unavailable { waiting: Vec<(PackageKey, String, String)>, unreadable: Vec<(PackageKey, String, String)> },
+}
+
+impl SecretOpenPlan {
+    /// Reads files and opens every valid sealed envelope in one `open_secrets_with` call (at most
+    /// one master-key read per reload), with no lock on [`ExtensionsHost`] held.
+    pub(super) fn run(self) -> SecretOpenOutcome {
+        let mut unreadable = Vec::new();
+        let mut candidates = Vec::new();
+        for item in self.items {
+            match own_credential_bytes(&self.store, &item.key, &item.reference) {
+                Some((path, package, bytes)) => candidates.push((item, path, package, bytes)),
+                None => unreadable.push((item.key, item.secret_id, item.reference)),
+            }
+        }
+        if candidates.is_empty() {
+            return SecretOpenOutcome::Completed { opened: Vec::new(), unreadable };
+        }
+        let inputs: Vec<(&PackageKey, &str, &[u8])> = candidates
+            .iter()
+            .map(|(item, _, _, bytes)| (&item.key, item.secret_id.as_str(), bytes.as_slice()))
+            .collect();
+        match codepuppy_storage::packages_db::open_secrets_with(self.sealer.as_ref(), &inputs) {
+            Ok(results) => {
+                let mut opened = Vec::new();
+                for ((item, path, package, _), outcome) in candidates.into_iter().zip(results) {
+                    match outcome {
+                        Ok(value) => opened.push((
+                            item.key,
+                            item.secret_id,
+                            item.reference,
+                            PackageCredential { path, package, value },
+                        )),
+                        Err(_) => unreadable.push((item.key, item.secret_id, item.reference)),
+                    }
+                }
+                SecretOpenOutcome::Completed { opened, unreadable }
+            }
+            Err(codepuppy_storage::SealError::Unavailable) => {
+                let waiting =
+                    candidates.into_iter().map(|(item, _, _, _)| (item.key, item.secret_id, item.reference)).collect();
+                SecretOpenOutcome::Unavailable { waiting, unreadable }
+            }
+            Err(codepuppy_storage::SealError::Unreadable) => {
+                for (item, _, _, _) in candidates {
+                    unreadable.push((item.key, item.secret_id, item.reference));
+                }
+                SecretOpenOutcome::Completed { opened: Vec::new(), unreadable }
+            }
+        }
+    }
 }
 
 // ── the host ─────────────────────────────────────────────────────────────────────────────────
@@ -1211,6 +1287,11 @@ struct Committed {
     /// secret id. Unsealed or unreadable files are omitted so they are neither handed to the engine
     /// nor treated as present on the page.
     readable_secrets: HashMap<PackageKey, BTreeMap<String, PackageCredential>>,
+    /// Enabled package secret references whose key store returned `Unavailable`; kept separate from
+    /// missing/unsealed entries so the page reports the key-store outage and retries on the next look.
+    unavailable_secrets: HashMap<PackageKey, BTreeMap<String, String>>,
+    /// Enabled package secret references that still need opening from disk/key store.
+    pending_secrets: Vec<PendingSecret>,
     builtin: BuiltinPolicy,
 }
 
@@ -1218,6 +1299,11 @@ impl Committed {
     /// The credentials of `key` that opened cleanly under this data root's package sealer.
     pub(super) fn readable_secrets_of(&self, key: &PackageKey) -> Option<&BTreeMap<String, PackageCredential>> {
         self.readable_secrets.get(key)
+    }
+
+    /// The secret references of `key` currently waiting on an unavailable key store.
+    fn unavailable_secrets_of(&self, key: &PackageKey) -> Option<&BTreeMap<String, String>> {
+        self.unavailable_secrets.get(key)
     }
 
     /// The package of `key` as the engine sees it.
@@ -1326,12 +1412,25 @@ fn turned_on(package: &RuntimePackage, connector: &ConnectorDefinition) -> Optio
 
 /// What the user can set for `package`, each as the engine reads it: what the user set, or else the
 /// package's default. The value of a sensitive one stays where it is; an unsealed or unreadable
-/// credential file counts as unset so the page shows which key is missing.
-fn options_of(package: &RuntimePackage, readable: Option<&BTreeMap<String, PackageCredential>>) -> Vec<OptionRow> {
+/// credential file counts as unset so the page shows which key is missing, while a key waiting on an
+/// unavailable key store (or on a package that is switched off and unopened) stays marked hidden.
+fn options_of(
+    package: &RuntimePackage,
+    is_enabled: bool,
+    readable: Option<&BTreeMap<String, PackageCredential>>,
+    unavailable: Option<&BTreeMap<String, String>>,
+) -> Vec<OptionRow> {
     let default = |key: &str| package.option_defs.as_ref()?.get(key)?.get("default");
     let row = |setting: Setting| {
         let value = if setting.is_sensitive() {
-            let is_set = setting.secret().is_some_and(|id| readable.is_some_and(|held| held.contains_key(id)));
+            let is_set = setting.secret().is_some_and(|id| {
+                if !is_enabled {
+                    package.secret_refs.contains_key(id)
+                } else {
+                    readable.is_some_and(|held| held.contains_key(id))
+                        || unavailable.is_some_and(|held| held.contains_key(id))
+                }
+            });
             if is_set { OptionValue::Hidden } else { OptionValue::Unset }
         } else {
             match setting.option().and_then(|key| package.options.get(key).or_else(|| default(key))) {
@@ -1560,19 +1659,51 @@ impl ExtensionsHost {
         let builtin = db.builtin_policy()?.and_then(|document| serde_json::from_str(&document).ok());
         let builtin = builtin.unwrap_or_default();
         let mut readable_secrets = HashMap::new();
-        if let Some(roots) = &self.roots {
+        let mut unavailable_secrets = HashMap::new();
+        let mut pending_secrets = Vec::new();
+        let enabled_keys: HashSet<PackageKey> = packages
+            .iter()
+            .filter(|pkg| pkg.enabled && (pkg.components.is_empty() || pkg.components.iter().any(|c| c.enabled)))
+            .map(|pkg| pkg.key.clone())
+            .collect();
+        if self.roots.is_some() {
             for package in &snapshot.packages {
                 let Some(key) = key_of(package) else { continue };
-                let opened: BTreeMap<String, PackageCredential> = package
-                    .secret_refs
-                    .iter()
-                    .filter_map(|(id, reference)| {
-                        let held = own_credential(db, &roots.credentials, &key, id, reference)?;
-                        Some((id.clone(), held))
-                    })
-                    .collect();
+                // Packages that are switched off are never opened on reload.
+                if !enabled_keys.contains(&key) {
+                    continue;
+                }
+                let mut opened = BTreeMap::new();
+                let mut waiting = BTreeMap::new();
+                for (id, reference) in &package.secret_refs {
+                    let ref_path = reference.strip_prefix("{file:").and_then(|s| s.strip_suffix('}'));
+                    let reused = ref_path.and_then(|path| {
+                        self.committed.readable_secrets.get(&key)?.get(id).filter(|held| held.path == path).cloned()
+                    });
+                    if let Some(held) = reused {
+                        opened.insert(id.clone(), held);
+                    } else {
+                        if self
+                            .committed
+                            .unavailable_secrets
+                            .get(&key)
+                            .and_then(|held| held.get(id))
+                            .is_some_and(|prev| prev == reference)
+                        {
+                            waiting.insert(id.clone(), reference.clone());
+                        }
+                        pending_secrets.push(PendingSecret {
+                            key: key.clone(),
+                            secret_id: id.clone(),
+                            reference: reference.clone(),
+                        });
+                    }
+                }
                 if !opened.is_empty() {
-                    readable_secrets.insert(key, opened);
+                    readable_secrets.insert(key.clone(), opened);
+                }
+                if !waiting.is_empty() {
+                    unavailable_secrets.insert(key, waiting);
                 }
             }
         }
@@ -1583,8 +1714,78 @@ impl ExtensionsHost {
             connections,
             snapshot: Some(snapshot),
             readable_secrets,
+            unavailable_secrets,
+            pending_secrets,
             builtin,
         })
+    }
+
+    /// Prepares a lock-free batch for any enabled package credentials that have not been opened yet
+    /// (including entries that previously hit an unavailable key store). Returns `None` when every
+    /// enabled package's current references are already opened.
+    pub(super) fn plan_secret_opens(&self) -> Option<SecretOpenPlan> {
+        if self.committed.pending_secrets.is_empty() {
+            return None;
+        }
+        let Ledger::Open(db) = &self.ledger else { return None };
+        let roots = self.roots.as_ref()?;
+        Some(SecretOpenPlan {
+            sealer: db.sealer(),
+            store: roots.credentials.clone(),
+            items: self.committed.pending_secrets.clone(),
+        })
+    }
+
+    /// Applies the results of a [`SecretOpenPlan`] run outside the host lock, updating only entries
+    /// whose committed reference has not changed meanwhile.
+    pub(super) fn apply_secret_opens(&mut self, outcome: SecretOpenOutcome) {
+        let is_current = |committed: &Committed, key: &PackageKey, secret_id: &str, reference: &str| {
+            committed
+                .runtime(key)
+                .and_then(|pkg| pkg.secret_refs.get(secret_id))
+                .is_some_and(|current| current == reference)
+        };
+        let drop_pending = |pending: &mut Vec<PendingSecret>, key: &PackageKey, secret_id: &str, reference: &str| {
+            pending.retain(|item| !(item.key == *key && item.secret_id == secret_id && item.reference == reference));
+        };
+        let drop_unavailable =
+            |unavailable: &mut HashMap<PackageKey, BTreeMap<String, String>>, key: &PackageKey, secret_id: &str| {
+                if let Some(entries) = unavailable.get_mut(key) {
+                    entries.remove(secret_id);
+                    if entries.is_empty() {
+                        unavailable.remove(key);
+                    }
+                }
+            };
+        match outcome {
+            SecretOpenOutcome::Completed { opened, unreadable } => {
+                for (key, secret_id, reference, credential) in opened {
+                    drop_pending(&mut self.committed.pending_secrets, &key, &secret_id, &reference);
+                    drop_unavailable(&mut self.committed.unavailable_secrets, &key, &secret_id);
+                    if is_current(&self.committed, &key, &secret_id, &reference) {
+                        self.committed.readable_secrets.entry(key).or_default().insert(secret_id, credential);
+                    }
+                }
+                for (key, secret_id, reference) in unreadable {
+                    drop_pending(&mut self.committed.pending_secrets, &key, &secret_id, &reference);
+                    drop_unavailable(&mut self.committed.unavailable_secrets, &key, &secret_id);
+                }
+            }
+            SecretOpenOutcome::Unavailable { waiting, unreadable } => {
+                for (key, secret_id, reference) in unreadable {
+                    drop_pending(&mut self.committed.pending_secrets, &key, &secret_id, &reference);
+                    drop_unavailable(&mut self.committed.unavailable_secrets, &key, &secret_id);
+                }
+                for (key, secret_id, reference) in waiting {
+                    if is_current(&self.committed, &key, &secret_id, &reference) {
+                        self.committed.unavailable_secrets.entry(key).or_default().insert(secret_id, reference);
+                    } else {
+                        drop_pending(&mut self.committed.pending_secrets, &key, &secret_id, &reference);
+                    }
+                }
+            }
+        }
+        self.note_turned();
     }
 
     /// Reads the committed rows again. A ledger that cannot be read is reported and the rows read
@@ -1885,6 +2086,12 @@ impl ExtensionsHost {
         };
         self.committed = committed;
         if startup {
+            // Startup runs before this host enters the shared mutex, so opening pending sealed
+            // package secrets here takes the master key once without holding the host lock.
+            if let Some(plan) = self.plan_secret_opens() {
+                let opened = plan.run();
+                self.apply_secret_opens(opened);
+            }
             let restored = quarantined.into_iter().map(|quarantined| {
                 let state = QuarantineState::Tripped {
                     reason: plugin_code::supervisor_reason(quarantined.reason),
@@ -1971,7 +2178,16 @@ impl ExtensionsHost {
                 cloud: runtime.map(cloud_of).unwrap_or_default(),
                 awaits_code_consent: self.awaits_code_consent(package),
                 options: runtime
-                    .map(|runtime| options_of(runtime, self.committed.readable_secrets_of(&package.key)))
+                    .map(|runtime| {
+                        let is_enabled = package.enabled
+                            && (package.components.is_empty() || package.components.iter().any(|c| c.enabled));
+                        options_of(
+                            runtime,
+                            is_enabled,
+                            self.committed.readable_secrets_of(&package.key),
+                            self.committed.unavailable_secrets_of(&package.key),
+                        )
+                    })
                     .unwrap_or_default(),
                 update: self.update_of(package),
                 is_withdrawn: self.is_withdrawn(package),
@@ -2004,6 +2220,7 @@ impl ExtensionsHost {
             builtin: self.committed.builtin.clone(),
             is_not_loaded: self.loads.is_behind(),
             is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
+            key_store_unavailable: !self.committed.unavailable_secrets.is_empty(),
             engine: self.present(),
         }
     }
@@ -2145,6 +2362,16 @@ impl ExtensionsHost {
         let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
         let offered = settings(package.option_defs.as_ref(), &package.secrets);
         let entered = read_entered(&offered, typed).map_err(CustomizationError::Setting)?;
+        for (id, value) in &entered.secrets {
+            if value.expose_secret().len() > MAX_SECRET_BYTES {
+                let title = offered
+                    .iter()
+                    .find(|setting| setting.secret() == Some(id.as_str()))
+                    .map(|setting| setting.title.clone())
+                    .unwrap_or_else(|| id.clone());
+                return Err(CustomizationError::Setting(SettingRefusal::Invalid(title)));
+            }
+        }
         let options = entered.options.into_iter().map(|(option, value)| (option, value.to_string())).collect();
         let config = PackageConfig { options, secrets: entered.secrets };
         let committed = self.db(at)?.save_package_config(key, &config, at)?;

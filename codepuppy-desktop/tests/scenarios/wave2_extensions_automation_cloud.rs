@@ -1402,31 +1402,28 @@ mod on_a_managed_engine {
     }
 
     /// EP-07, on the table this app makes: the samples of `packages/util/src/codepuppy-credentials.test.ts`.
+    /// Each forbidden spelling, link, foreign folder, case variant and unsealed copy is tested IN TURN
+    /// as the reference of `token` itself with sealed bytes that WOULD open if read, so disabling either
+    /// the spelling check or the link/case check turns this test red.
     #[test]
     fn a_credential_is_followed_by_its_one_exact_name_and_given_to_nobody_but_its_owner() {
         let (bench, outside) = (Bench::new("w2-aliases"), Outside::new(CountingEngine::managed()));
-        let ids = [
-            "token",
-            "relative",
-            "dotted",
-            "outside",
-            "link",
-            "folder-link",
-            "tilde",
-            "variable",
-            "case",
-            "other",
-            "unsealed",
-        ];
-        let (host, _) = signed_in(&bench, &outside, &ids);
+        let (host, _) = signed_in(&bench, &outside, &["token"]);
         let folder = bench.credentials_of("acme:notes");
         let own = save_notes_token(&host, &bench, "FAKE-own");
         assert_no_plaintext_below(&bench.root.path, "FAKE-own");
         let own_path = PathBuf::from(&own);
+        let sealed_bytes = fs::read(&own_path).unwrap();
         let tx_dir = own_path.parent().unwrap().to_path_buf();
         let rel_inside = own_path.strip_prefix(&folder).unwrap().to_str().unwrap().to_owned();
-        let other = put(&bench.credentials_of("acme:other").join("tx-1/TOKEN"), "FAKE-other");
-        let elsewhere = put(&bench.app.join("elsewhere"), "FAKE-elsewhere");
+        let write_bytes = |path: &Path, bytes: &[u8]| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        // Copies of the validly sealed `token` bytes placed outside the package's own folder.
+        let other = write_bytes(&bench.credentials_of("acme:other").join("tx-1/TOKEN"), &sealed_bytes);
+        let elsewhere = write_bytes(&bench.app.join("elsewhere"), &sealed_bytes);
         let unsealed = put(&tx_dir.join("unsealed"), "FAKE-unsealed");
         let (link, folder_link) = (tx_dir.join("LINK"), folder.join("linked"));
         #[cfg(unix)]
@@ -1436,22 +1433,32 @@ mod on_a_managed_engine {
         }
         let name = folder.file_name().unwrap().to_str().unwrap();
         let below = own.trim_start_matches('/').to_owned();
-        let paths = [
-            own.clone(),
-            below.clone(),
-            format!("{}/../{name}/{rel_inside}", folder.display()),
-            elsewhere,
-            link.to_str().unwrap().to_owned(),
-            folder_link.join("token").to_str().unwrap().to_owned(),
-            format!("~/{below}"),
-            format!("$HOME/{below}"),
-            own.replace("/token", "/TOKEN"),
-            other,
-            unsealed,
+        let forbidden = [
+            ("relative", below.clone()),
+            ("dotted-up", format!("{}/../{name}/{rel_inside}", folder.display())),
+            ("dotted-same", own.replace("/token", "/./token")),
+            ("outside", elsewhere),
+            ("link", link.to_str().unwrap().to_owned()),
+            ("folder-link", folder_link.join("token").to_str().unwrap().to_owned()),
+            ("tilde", format!("~/{below}")),
+            ("variable", format!("$HOME/{below}")),
+            ("case", own.replace("/token", "/TOKEN")),
+            ("other", other),
+            ("unsealed", unsealed),
         ];
-        let secrets: Vec<(&str, &str)> = ids.into_iter().zip(paths.iter().map(String::as_str)).collect();
-        bench.record("acme:notes", &secrets);
-        change_something(&host, "first");
+        for (index, (label, candidate)) in forbidden.iter().enumerate() {
+            // Keep `own` referenced under an undeclared secret id so `collect_garbage` does not
+            // delete `tx_dir` while testing each forbidden spelling of `token`.
+            bench.record("acme:notes", &[("token", candidate.as_str()), ("_keep", own.as_str())]);
+            change_something(&host, &format!("probe-{index}"));
+            assert!(own_path.is_file(), "own sealed file must remain on disk while probing {label}");
+            let held = host.sidecar_answers().package_credentials().unwrap();
+            assert!(held.is_empty(), "forbidden spelling {label:?} ({candidate}) must not open `token`, got {held:?}");
+        }
+
+        // Restore the one exact canonical reference: it opens cleanly and reaches the engine alone.
+        bench.record("acme:notes", &[("token", own.as_str())]);
+        change_something(&host, "canonical");
         let engine = bench.run(&host);
         let table = bench.table();
         let given = table.as_object().unwrap();

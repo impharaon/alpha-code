@@ -13,6 +13,7 @@ use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTie
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, Held, PackageRuntimeState, Unagreed, Works};
 use codepuppy_storage::packages_db::LedgerPackage;
+use codepuppy_ui::components::ToastLook;
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
@@ -348,7 +349,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     });
 
     let say = I18nCatalog::new(*locale);
-    let notice = window.notice().map(|said| NoticeView {
+    let window_notice = window.notice().map(|said| NoticeView {
         look: said.look,
         words: match said.about {
             Some(ChoiceLabel::Message(about)) => say.filled(said.message, say.text_or_key(about)).into(),
@@ -356,6 +357,13 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
             None => said.message.into(),
         },
     });
+    let notice = match window_notice {
+        Some(notice) if notice.look == ToastLook::Busy => Some(notice),
+        _ if view.key_store_unavailable => {
+            Some(NoticeView { look: ToastLook::Warning, words: Message::AppKeychainUnavailable.into() })
+        }
+        other => other,
+    };
     let consent = known.asked.map(|asked| {
         let text = asked.definition.text(language);
         ConsentPrompt {

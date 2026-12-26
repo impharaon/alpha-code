@@ -5547,6 +5547,9 @@ mod tests {
         assert!(host(&rt).handle_ime(window, &Ime::Commit(too_large), Some(option_input(0))));
         host(&rt).customization_action(window, CustomizationAction::SaveOptions(item)).unwrap();
         host(&rt).flush_background();
+        let saved_err = error(&rt).expect("oversized secret must be refused on save");
+        assert_eq!(crate::bindings::status::window_error(&saved_err), Message::SettingsErrorInvalidInput);
+        host(&rt).present(window, Env::new(false, 2.0), 960.0);
         assert_eq!(failure(&rt), Some(Message::SettingsErrorInvalidInput.key()));
         let kept = host(&rt).core.borrow().extensions_host().package_credentials().held();
         assert_eq!(kept.len(), 1);

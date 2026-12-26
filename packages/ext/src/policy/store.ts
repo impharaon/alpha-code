@@ -14,7 +14,7 @@
 // · SPEC-engine-config-fence BR-03 (DESIGN §4.5, CF-11): the directory is protected configuration, so in the app the writers run in
 //   main only — main receives the extension's request over the narrow channel (`receiveToolPolicyWrite`, below) and calls them.
 //   The store's default writer still calls them in-process for the CLI and unit tests (resolver.ts).
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
 import { canonicalJsonDigest } from "../../../util/src/codepuppy-hash"
 export { canonicalJson, canonicalJsonDigest } from "../../../util/src/codepuppy-hash"
 import path from "node:path"
@@ -181,10 +181,31 @@ function normalizeFolderRulePath(raw: string, stripTrailingWildcard: boolean): s
   return hasPath ? normalized : undefined
 }
 
+function realFolderRulePath(normalized: string): string {
+  if (!normalized.startsWith("/") && !/^[A-Za-z]:\//.test(normalized)) return normalized
+  const rest: string[] = []
+  let current = normalized
+  while (current) {
+    try {
+      const resolved = realpathSync(current).replaceAll("\\", "/").replace(/\/+$/, "") || "/"
+      return rest.length ? `${resolved === "/" ? "" : resolved}/${rest.reverse().join("/")}` : resolved
+    } catch {
+      const slash = current.lastIndexOf("/")
+      if (slash < 0) break
+      const leaf = current.slice(slash + 1)
+      if (leaf) rest.push(leaf)
+      current = slash === 0 ? (current === "/" ? "" : "/") : current.slice(0, slash)
+    }
+  }
+  return normalized
+}
+
 function folderRuleCovers(rule: CapabilityRule, resource: string): boolean {
-  const ruleFolder = normalizeFolderRulePath(rule.resource, rule.match !== "exact")
-  const target = normalizeFolderRulePath(resource, true)
-  if (!ruleFolder || !target) return false
+  const rawRule = normalizeFolderRulePath(rule.resource, rule.match !== "exact")
+  const rawTarget = normalizeFolderRulePath(resource, true)
+  if (!rawRule || !rawTarget) return false
+  const ruleFolder = realFolderRulePath(rawRule)
+  const target = realFolderRulePath(rawTarget)
   const ruleParts = ruleFolder.split("/")
   const targetParts = target.split("/")
   return ruleParts.length <= targetParts.length && ruleParts.every((part, index) => targetParts[index] === part)

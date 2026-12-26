@@ -12,10 +12,8 @@ use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
-use codepuppy_permissions::partitions::{partition_of, partitions_of};
-use codepuppy_permissions::rules::{
-    CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition, SavedAt,
-};
+use codepuppy_permissions::partitions::{RulePartitions, partition_of, partitions_of};
+use codepuppy_permissions::rules::{CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt};
 use codepuppy_permissions::tool_policy::ToolPolicyRecord;
 use codepuppy_platform::plan_directory;
 use codepuppy_session::projects::folder_name;
@@ -235,6 +233,18 @@ impl ApprovalsWindow {
     pub(super) const fn saved_rules(&self) -> Option<&SavedRules> {
         self.saved_rules.as_ref()
     }
+
+    /// Shows the waiting requests this window had collapsed again.
+    pub(super) fn unfold(&mut self) {
+        self.collapsed.clear();
+    }
+
+    /// Cached rules read for `(account_epoch, workspace)`, or `None` when stale.
+    fn read_for(&self, account_epoch: AccountEpoch, workspace: Option<&WorkspaceId>) -> Option<&SavedRules> {
+        self.saved_rules
+            .as_ref()
+            .filter(|saved| saved.account_epoch == account_epoch && saved.workspace.as_ref() == workspace)
+    }
 }
 
 /// What the user allowed for good, as a window last read it: by the account signed in then, in the
@@ -248,29 +258,17 @@ pub(crate) struct SavedRules {
     rules: Option<Vec<(SavedRuleView, SavedAt)>>,
 }
 
-/// Where the rules a window lists are saved.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct RulePartitions {
-    /// Those of its project, under every name of it.
-    of_project: Vec<PolicyPartition>,
-    everywhere: Vec<PolicyPartition>,
-}
-
-impl RulePartitions {
-    fn of(&self, rule: &SavedRuleView) -> &[PolicyPartition] {
-        if rule.is_everywhere { &self.everywhere } else { &self.of_project }
-    }
-
-    /// What `document` allows here: in the project first, then everywhere.
-    fn listed(&self, document: &CapabilityRulesDocument) -> Vec<(SavedRuleView, SavedAt)> {
-        let of = |partitions, is_everywhere| {
-            document.grants_in(partitions).into_iter().map(move |grant| {
-                let (action, resource) = (grant.action.clone(), grant.resource.clone());
-                (SavedRuleView { action, resource, is_everywhere }, grant.saved_at.clone())
-            })
-        };
-        of(&self.of_project, false).chain(of(&self.everywhere, true)).collect()
-    }
+fn listed_rules(partitions: &RulePartitions, document: &CapabilityRulesDocument) -> Vec<(SavedRuleView, SavedAt)> {
+    partitions
+        .listed(document)
+        .into_iter()
+        .map(|grant| {
+            (
+                SavedRuleView { action: grant.action, resource: grant.resource, is_everywhere: grant.is_everywhere },
+                grant.saved_at,
+            )
+        })
+        .collect()
 }
 
 /// What the approvals do for their own receipts.
@@ -374,6 +372,14 @@ impl ApprovalHost {
 
     pub(super) fn lock(&self) -> MutexGuard<'_, ApprovalDesk> {
         self.desk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the approval desk after the data root was cleared.
+    pub(super) fn cleared(&mut self, desk: ApprovalDesk) {
+        self.view = ApprovalsView::of(&desk);
+        self.answered.clear();
+        self.desk = Arc::new(Mutex::new(desk));
+        self.fence_due = false;
     }
 
     /// Publishes what the desk holds now.
@@ -483,6 +489,18 @@ impl DirectoryApprovalPorts for LookedAt<'_> {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         self.project.persist_folder_rules(scope, rules)
     }
+
+    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
+        self.project.folder_rules_are_persisted(scope, rules)
+    }
+
+    fn rollback_folder_rules(
+        &self,
+        scope: &ApprovalScope,
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.project.rollback_folder_rules(scope, rules)
+    }
 }
 
 /// Where a card that waits for the user stands.
@@ -529,16 +547,13 @@ impl HostCore {
 
     /// The data root was emptied: no pending request or receipt survives, and `desk` takes over.
     pub(super) fn approvals_cleared(&mut self, desk: ApprovalDesk) {
-        self.approvals.view = ApprovalsView::of(&desk);
-        self.approvals.answered.clear();
-        self.approvals.desk = Arc::new(Mutex::new(desk));
-        self.approvals.fence_due = false;
+        self.approvals.cleared(desk);
     }
 
     /// `window` shows the requests it collapsed again.
     pub(super) fn unfold_approvals(&mut self, window: WindowId) {
         if let Some(part) = self.own::<ApprovalHost>().window(window) {
-            part.collapsed.clear();
+            part.unfold();
         }
     }
 
@@ -657,8 +672,7 @@ impl HostCore {
     /// project.
     fn read_rules<'a>(&self, state: &'a WindowState) -> Option<&'a SavedRules> {
         let (account_epoch, workspace) = self.rules_wanted(state);
-        let read = state.parts.approvals().saved_rules.as_ref();
-        read.filter(|saved| (saved.account_epoch, &saved.workspace) == (account_epoch, &workspace))
+        state.parts.approvals().read_for(account_epoch, workspace.as_ref())
     }
 
     /// The saved rules as the settings page of `state` lists them; those of its project only while
@@ -700,7 +714,7 @@ impl HostCore {
         let (look_up, policy) = (self.rule_partitions(window), self.approvals.policy.clone());
         let read = move || -> Settle<ApprovalHost> {
             let partitions = look_up();
-            let rules = policy.rules().ok().map(|document| partitions.listed(&document));
+            let rules = policy.rules().ok().map(|document| listed_rules(&partitions, &document));
             let (account_epoch, workspace) = of;
             let read = SavedRules { account_epoch, workspace, partitions, rules };
             Box::new(move |own, standing, _| {
@@ -754,14 +768,14 @@ impl HostCore {
         let (going, lost) = (rule.clone(), rule.clone());
         let (policy, engine) = (self.approvals.policy.clone(), self.server.engine().cloned());
         let work = move || -> Settle<ApprovalHost> {
-            let left = policy.take_back_rule(partitions.of(&rule), &rule.action, &rule.resource);
+            let left = policy.take_back_rule(partitions.of(rule.is_everywhere), &rule.action, &rule.resource);
             // Also when it is not known to be gone: an engine started anew goes by what the disk says.
             if rule.action == EXTERNAL_DIRECTORY_ACTION
                 && let Some(engine) = engine
             {
                 engine.folder_taken_back();
             }
-            let left = left.map(|document| partitions.listed(&document));
+            let left = left.map(|document| listed_rules(&partitions, &document));
             Box::new(move |own, standing, effects| {
                 effects.look_again(ApprovalsEffect::RulesChanged);
                 let part = own.window(window)?;
@@ -1228,7 +1242,7 @@ pub(super) mod tests {
     use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::storage::RawReadOutcome;
-    use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRule, SavedAt};
+    use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRule, PolicyPartition, SavedAt};
     use codepuppy_storage::PolicyDocument;
     use codepuppy_ui::host::{Mods, Runtime};
     use codepuppy_ui::list_item_key;

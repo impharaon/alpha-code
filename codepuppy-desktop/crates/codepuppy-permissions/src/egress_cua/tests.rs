@@ -260,3 +260,39 @@ fn revocation_is_immediate_and_grants_never_survive_a_restart() {
     let mut restarted = restarted;
     assert_eq!(restarted.authorize(lease(7), &moved, &clock), Err(ComputerUseError::NoGrant));
 }
+
+#[test]
+fn session_indexed_computer_use_grants_isolate_chats_prefer_session_scope_and_revoke_cleanly() {
+    let clock = clock();
+    let mut grants = ComputerUseGrants::new(fence(1));
+    let (ses_a, ses_b) = (SessionId::new("ses_a").unwrap(), SessionId::new("ses_b").unwrap());
+
+    assert_eq!(grants.authorize(&ses_a, &clock), Err(ComputerUseError::NoGrant));
+    let once_lease = grants.grant(&ses_a, &ApprovalScope::Once, confirmation("d1"), &fence(1), &clock).unwrap();
+    assert!(once_lease.is_some());
+    assert!(!grants.session_allowed(&ses_a, &clock));
+    assert_eq!(grants.authorize(&ses_b, &clock), Err(ComputerUseError::NoGrant), "isolated per chat");
+    assert_eq!(grants.authorize(&ses_a, &clock), Ok(()));
+    assert_eq!(grants.authorize(&ses_a, &clock), Err(ComputerUseError::NoGrant), "once is consumed");
+
+    // Session grant takes precedence over an unconsumed Once grant and deduplicates repeated grants.
+    grants.grant(&ses_a, &ApprovalScope::Once, confirmation("d2"), &fence(1), &clock).unwrap();
+    let ses_lease = grants.grant(&ses_a, &ApprovalScope::Session, confirmation("d3"), &fence(1), &clock).unwrap();
+    assert!(ses_lease.is_some() && grants.session_allowed(&ses_a, &clock));
+    assert_eq!(grants.grant(&ses_a, &ApprovalScope::Session, confirmation("d4"), &fence(1), &clock), Ok(None));
+    assert_eq!((grants.authorize(&ses_a, &clock), grants.authorize(&ses_a, &clock)), (Ok(()), Ok(())));
+
+    // Explicit lease rollback, emergency stop, screen lock and fence advance end grants immediately.
+    let rolled_back =
+        grants.grant(&ses_b, &ApprovalScope::Session, confirmation("d5"), &fence(1), &clock).unwrap().unwrap();
+    assert!(grants.revoke(rolled_back) && !grants.session_allowed(&ses_b, &clock));
+    assert_eq!(grants.stop(), 2);
+    assert!(!grants.session_allowed(&ses_a, &clock));
+
+    grants.grant(&ses_a, &ApprovalScope::Session, confirmation("d6"), &fence(1), &clock).unwrap();
+    assert_eq!(grants.screen(ScreenSignal::Locked), 1);
+    assert_eq!(grants.screen(ScreenSignal::Visible), 0);
+    grants.grant(&ses_a, &ApprovalScope::Session, confirmation("d7"), &fence(1), &clock).unwrap();
+    assert_eq!(grants.fence_changed(&fence(2)), 1);
+    assert_eq!(grants.authorize(&ses_a, &clock), Err(ComputerUseError::NoGrant));
+}

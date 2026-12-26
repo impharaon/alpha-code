@@ -1088,3 +1088,24 @@ fn repro_gap_2_stage_respects_core_filemode_false() {
     assert_eq!(git.run(&["show", ":plain.sh"], GIT_READ_TIMEOUT).unwrap().1, b"two\n");
     assert_eq!(git.run(&["show", ":exec.sh"], GIT_READ_TIMEOUT).unwrap().1, b"exec2\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn planned_path_resolves_symlinks_preserves_new_plain_leaves_and_refuses_relative_or_parent_hops_in_missing_tail() {
+    let (scratch, target) = (Scratch::new("planned-src"), Scratch::new("planned-dst"));
+    let real_dst = std::fs::canonicalize(target.path()).unwrap().to_str().unwrap().to_owned();
+    let real_src = std::fs::canonicalize(scratch.path()).unwrap().to_str().unwrap().to_owned();
+    std::fs::write(target.path().join("known.txt"), b"ok").unwrap();
+    std::os::unix::fs::symlink(target.path(), scratch.path().join("way")).unwrap();
+
+    assert_eq!(planned_path("relative/a.txt"), None);
+    assert_eq!(
+        planned_path(&format!("{real_src}/way/known.txt")).as_deref(),
+        Some(format!("{real_dst}/known.txt").as_str())
+    );
+    assert_eq!(
+        planned_path(&format!("{real_src}/way/new/deep.txt")).as_deref(),
+        Some(format!("{real_dst}/new/deep.txt").as_str())
+    );
+    assert_eq!(planned_path(&format!("{real_src}/missing/../escape.txt")), None);
+}

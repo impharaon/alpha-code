@@ -8,7 +8,7 @@
 use codepuppy_contracts::entities::ApprovalScope;
 use codepuppy_engine::{EngineConnectionHandle, ToolRulesError, ToolRulesOf};
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
-use codepuppy_permissions::tool_inventory::ToolInventory;
+use codepuppy_permissions::tool_inventory::{ToolInventory, ToolRuleDecision};
 use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 use codepuppy_session::projects::folder_name;
 use codepuppy_ui::I18nCatalog;
@@ -95,6 +95,10 @@ impl WindowPart for ToolRulesWindow {
 impl ToolRulesWindow {
     pub(crate) fn query(&self) -> &str {
         &self.query
+    }
+
+    pub(super) fn set_query(&mut self, query: String) {
+        self.query = query;
     }
 
     /// Whose rules it shows, or is reading.
@@ -337,7 +341,7 @@ impl HostCore {
     /// `window` typed `query` into the search of the tools.
     pub(super) fn type_tool_search(&mut self, window: WindowId, query: String) {
         if let Some(part) = self.own::<ToolRulesScope>().window(window) {
-            part.query = query;
+            part.set_query(query);
         }
     }
 
@@ -423,25 +427,21 @@ impl HostCore {
 }
 
 impl ToolRulesWindow {
-    /// What the user chose in the row about `rule`, which showed the tools as `digest` says. All of a kind or of
-    /// a service is let through only after the user was asked.
+    /// Applies [`ToolInventory::decide_choice`] to `rule` at `digest`, storing confirmation prompts in `self.asked`.
     fn choose(&mut self, rule: &str, digest: Option<String>, choice: ToolChoice) -> Option<RuleChange> {
-        let selector = ToolPolicySelector::of_rule(rule)?;
-        let record = self.inventory()?.record_of(&selector);
-        let ToolChoice::State(state) = choice else {
-            return record.map(|_| RuleChange::TakeBack(selector));
+        let desired = match choice {
+            ToolChoice::State(state) => Some(binding::chosen(state)),
+            ToolChoice::Inherit => None,
         };
-        let state = binding::chosen(state);
-        if record.is_some_and(|record| record.state() == state) {
-            return None;
+        match self.inventory()?.decide_choice(rule, digest, desired) {
+            ToolRuleDecision::NoChange => None,
+            ToolRuleDecision::ConfirmAll(record) => {
+                self.asked = Some(record);
+                None
+            }
+            ToolRuleDecision::Set(record) => Some(RuleChange::Set(record)),
+            ToolRuleDecision::TakeBack(selector) => Some(RuleChange::TakeBack(selector)),
         }
-        let is_all = !matches!(selector, ToolPolicySelector::Tool { .. });
-        let record = ToolPolicyRecord::new(selector, state, digest).ok()?;
-        if is_all && state == ToolPolicyState::Enabled {
-            self.asked = Some(record);
-            return None;
-        }
-        Some(RuleChange::Set(record))
     }
 }
 

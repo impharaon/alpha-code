@@ -38,9 +38,8 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
-    EnginePurpose, InstallScope, McpAppViewId, PackageId, PreviewResourceRef, ProjectId, SessionId, ToolOrigin,
-    WebSurfaceProfile, WindowId,
+    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope,
+    McpAppViewId, PackageId, PreviewResourceRef, ProjectId, SessionId, WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
@@ -72,7 +71,6 @@ use codepuppy_engine::{
 use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
-use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, McpAppBinding, OffscreenCaptureSpec, SurfaceBounds, SurfacePlacement,
@@ -304,38 +302,55 @@ fn conversation_send(run: &Run) -> Acquired {
 }
 
 fn conversation_approval(run: &Run) -> Acquired {
+    use codepuppy_contracts::primitives::EpochFence;
+    use codepuppy_desktop::Place;
+    use codepuppy_engine::{EngineApproval, EngineLiveNotification};
+    use codepuppy_ui::components::ApprovalTarget;
+
     let host = &run.host;
+    ensure(run.outside.engine.start_count() == 0, "the engine ran before anyone needed it")?;
     let session = SessionId::new("ses_g6").unwrap();
-    // A chat this host shows already: opening it reads nothing, so only the answer needs the engine.
+    // Opening the chat starts the interactive engine, and the approval request comes from that running engine.
     let history = HistorySnapshot {
-        generation: EngineGeneration::new(1),
+        generation: EngineGeneration::new(2),
         seq: EventSeq::new(1),
         messages: Vec::new(),
-        execution: HistoryExecution::Idle,
+        execution: HistoryExecution::Running { turn_id: None },
         inbox: Vec::new(),
         checkpoint: None,
         last_agent: None,
         last_model: None,
     };
-    host.session_history(session.clone(), history).map_err(failed("the history was refused"))?;
+    run.outside.engine.live.histories.lock().unwrap().insert(session.clone(), history);
     host.open_chat_session(run.window, Some(session.clone())).map_err(failed("no chat"))?;
-    let directory = host.chat(run.window).ok_or("no chat")?.directory;
-    let facts = ApprovalFacts {
-        canonical_tool_id: CanonicalToolId::new("builtin:shell").unwrap(),
-        origin: ToolOrigin::Builtin,
-        namespace: None,
-        action: ApprovalAction::Shell { program: String::from("cargo") },
-        normalized_resources: vec![String::from("cargo test")],
-        binding_evidence_digest: None,
-        workspace_directory: Some(directory),
-        target_identity: None,
-    };
-    let request = ApprovalRequestId::new("apr_g6").unwrap();
-    host.approval_asked(request.clone(), session, facts, "cargo test").map_err(failed("no card"))?;
     host.flush_background();
-    ensure(run.outside.engine.start_count() == 0, "the engine ran before the answer needed it")?;
-    // The user answers the card the window shows.
+    let start = run.outside.engine.started().into_iter().next().ok_or("no engine started for the chat")?;
+    let directory = host.chat(run.window).ok_or("no chat")?.directory;
+    let request = ApprovalRequestId::new("apr_g6").unwrap();
+    run.outside.engine.live.report(EngineLiveNotification::ApprovalAsked(EngineApproval {
+        request: request.clone(),
+        session,
+        fence: EpochFence {
+            account_epoch: start.account_epoch,
+            engine_generation: start.generation,
+            workspace_id: None,
+        },
+        directory: Ok(directory),
+        action: String::from("shell"),
+        resources: vec![String::from("cargo test")],
+        save: vec![String::from("cargo test")],
+        source: None,
+        metadata: json!({}),
+        message: None,
+    }));
+    poll_until(host, "the engine's approval card", |host| !host.pending_approvals().is_empty());
+    host.flush_background();
+    // The user sees and answers the card the window shows.
     run.redraw();
+    let shown = host.place(run.window, Place::Approval).and_then(|node| {
+        node.component::<ApprovalTarget>("conversation/approval:target").and_then(|asked| asked.target.clone())
+    });
+    ensure(shown.as_deref() == Some("cargo test"), format!("the card was not shown: {shown:?}"))?;
     let decided = host.answer_approval(run.window, ApprovalAnswer::AllowAlways);
     decided.map_err(failed("the decision failed"))?.ok_or("nothing was decided")?;
     ensure(*run.outside.engine.approvals.0.lock().unwrap() == [(request, true)], "the engine received no reply")?;
@@ -344,7 +359,7 @@ fn conversation_approval(run: &Run) -> Acquired {
         text.contains("cargo test") && text.contains("allow")
     });
     ensure(policy, "the rule was not saved")?;
-    run.engine_started_for(EnginePurpose::Interactive, "conversation.approval")
+    run.engine_started_for(EnginePurpose::Interactive, "conversation.open")
 }
 
 fn workspace_files(run: &Run) -> Acquired {

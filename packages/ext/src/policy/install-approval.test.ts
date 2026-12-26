@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { approvedBefore as tries, type CommandEnd, recordInstallApproval, recordInstallOutcome, settleInstall, takeInstallApproval, installedProgramFolders } from "./install-approval"
@@ -195,6 +195,24 @@ test("a compound install saved per command in capability-rules.json is read by l
     ] as const) {
       expect(capabilityRulesAllow(readSaved(), action, [probe])).toBe(expected)
     }
+
+    // P0 Finding 3: a folder rule saved under its canonical path covers writes/reads requested through a symlink to it,
+    // while a symlink inside an allowed folder pointing outside stays closed.
+    const realAllowed = realpathSync(mkdtempSync(path.join(dir, "real-private-")))
+    const otherReal = realpathSync(mkdtempSync(path.join(dir, "other-secret-")))
+    const linkToAllowed = path.join(dir, "work-out-link")
+    const escapeInsideAllowed = path.join(realAllowed, "escape-link")
+    symlinkSync(realAllowed, linkToAllowed)
+    symlinkSync(otherReal, escapeInsideAllowed)
+    writeDoc([
+      { action: "external_directory", resource: `${realAllowed}/*`, effect: "allow", at },
+      { action: "external_directory_read", resource: realAllowed, effect: "allow", match: "exact", at },
+    ])
+    expect(capabilityRulesAllow(readSaved(), "external_directory", [`${linkToAllowed}/*`])).toBe(true)
+    expect(capabilityRulesAllow(readSaved(), "external_directory", [`${linkToAllowed}/new-sub/a.txt`])).toBe(true)
+    expect(capabilityRulesAllow(readSaved(), "external_directory_read", [`${linkToAllowed}/*`])).toBe(true)
+    expect(capabilityRulesAllow(readSaved(), "external_directory", [`${escapeInsideAllowed}/*`])).toBe(false)
+    expect(capabilityRulesAllow(readSaved(), "external_directory_read", [`${escapeInsideAllowed}/secret.txt`])).toBe(false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

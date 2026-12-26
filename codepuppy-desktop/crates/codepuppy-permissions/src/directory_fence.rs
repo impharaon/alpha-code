@@ -10,6 +10,8 @@
 //! Protected locations ([`crate::protected`]) are refused whatever the scope; a folder that only holds
 //! one may be granted, and the fence keeps what is protected in it closed.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::{
     ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId,
 };
@@ -91,6 +93,12 @@ impl DirectoryTargets {
         }
         directories
     }
+
+    /// The canonical `<canonical_dir>/*` resources shown on the card, matching what the fence opens
+    /// and what [`folder_rule`] persists.
+    pub fn card_resources(&self) -> Vec<String> {
+        self.0.iter().map(|target| folder_card_resource(&target.canonical_dir)).collect()
+    }
 }
 
 impl From<DirectoryTargetIdentity> for DirectoryTargets {
@@ -167,6 +175,21 @@ pub trait DirectoryApprovalPorts: Send + Sync {
         rules: &[CapabilityRule],
     ) -> Result<(), MutationFailure<StorageFailure>>;
 
+    /// Reads back whether `rules` for `scope` actually landed on disk after an ambiguous write.
+    fn folder_rules_are_persisted(&self, _scope: &ApprovalScope, _rules: &[CapabilityRule]) -> Option<bool> {
+        None
+    }
+
+    /// Takes back `rules` for `scope` that may have landed on disk during an earlier unconfirmed write
+    /// before settling a subsequent rejection.
+    fn rollback_folder_rules(
+        &self,
+        _scope: &ApprovalScope,
+        _rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        Ok(())
+    }
+
     /// [`Self::grant_fence_directories`] for one directory.
     fn grant_fence_directory(
         &self,
@@ -225,13 +248,241 @@ pub fn push_uncovered_directory(folders: &mut Vec<CanonicalDirectory>, candidate
     folders.push(candidate);
 }
 
+/// How the running engine answered a live fence revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FenceRevisionOutcome {
+    /// The engine restarted its fenced worker under the revised profile.
+    Applied,
+    /// The engine refused the revision; the previous profile stays in force.
+    Refused,
+    /// No answer arrived (or delivery was lost); whether the new profile took hold is unknown.
+    Unconfirmed,
+}
+
+/// What [`OpenedDirectories::plan_open`] asks the live fence carrier to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenFencePlan {
+    /// Every requested folder is already open in the active fence; existing counts were updated.
+    AlreadyOpen,
+    /// Compile and send a revised fence opening `minimal`.
+    Revise(PendingFenceOpen),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingFenceOpen {
+    directories: Vec<CanonicalDirectory>,
+    tracked: Vec<CanonicalDirectory>,
+    minimal: Vec<CanonicalDirectory>,
+}
+
+impl PendingFenceOpen {
+    pub fn minimal(&self) -> &[CanonicalDirectory] {
+        &self.minimal
+    }
+}
+
+/// What [`OpenedDirectories::plan_close`] asks the live fence carrier to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseFencePlan {
+    /// Nothing tracked changed and no unconfirmed revision stands.
+    AlreadyClosed,
+    /// Compile and send a narrower fence opening only `minimal`.
+    Revise(PendingFenceClose),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingFenceClose {
+    directories: Vec<CanonicalDirectory>,
+    counts: BTreeMap<CanonicalDirectory, usize>,
+    minimal: Vec<CanonicalDirectory>,
+}
+
+impl PendingFenceClose {
+    pub fn minimal(&self) -> &[CanonicalDirectory] {
+        &self.minimal
+    }
+}
+
+/// Live-fence directory state machine for one running engine generation.
+///
+/// A directory counts as opened or closed only when the engine confirms [`FenceRevisionOutcome::Applied`].
+/// When closing is [`FenceRevisionOutcome::Refused`] or [`FenceRevisionOutcome::Unconfirmed`], its count
+/// and directory entry remain open so the desk never claims it closed and the next press asks again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenedDirectories {
+    revision: u64,
+    directories: Vec<CanonicalDirectory>,
+    counts: BTreeMap<CanonicalDirectory, usize>,
+    unconfirmed: bool,
+}
+
+impl OpenedDirectories {
+    pub fn directories(&self) -> &[CanonicalDirectory] {
+        &self.directories
+    }
+
+    /// Currently opened directories plus any missing `wanted`, for pre-checking profile compilation.
+    pub fn candidate_open(&self, wanted: &[CanonicalDirectory]) -> Vec<CanonicalDirectory> {
+        let mut check = self.directories.clone();
+        for directory in wanted {
+            if !check.contains(directory) {
+                check.push(directory.clone());
+            }
+        }
+        check
+    }
+
+    /// Mints the next monotonic fence revision number before sending a compiled profile.
+    pub fn next_revision(&mut self) -> u64 {
+        self.revision = self.revision.saturating_add(1);
+        self.revision
+    }
+
+    /// Plans opening `wanted` against `is_open_in_force` and `is_writable`.
+    pub fn plan_open(
+        &mut self,
+        wanted: &[CanonicalDirectory],
+        is_open_in_force: impl Fn(&[CanonicalDirectory]) -> bool,
+        is_writable: impl Fn(&CanonicalDirectory) -> bool,
+    ) -> OpenFencePlan {
+        let mut unique = Vec::new();
+        for directory in wanted {
+            if !unique.contains(directory) {
+                unique.push(directory.clone());
+            }
+        }
+        if is_open_in_force(&unique) {
+            for directory in unique {
+                if let Some(count) = self.counts.get_mut(&directory) {
+                    *count += 1;
+                }
+            }
+            return OpenFencePlan::AlreadyOpen;
+        }
+        let mut directories = self.directories.clone();
+        let mut tracked = Vec::new();
+        for directory in &unique {
+            if is_open_in_force(std::slice::from_ref(directory)) {
+                if self.counts.contains_key(directory) {
+                    tracked.push(directory.clone());
+                }
+                continue;
+            }
+            if directories.iter().any(|existing| is_writable(existing) && directory_covers(existing, directory)) {
+                continue;
+            }
+            directories.retain(|existing| self.counts.contains_key(existing) || !directory_covers(directory, existing));
+            directories.push(directory.clone());
+            tracked.push(directory.clone());
+        }
+        let mut minimal = Vec::new();
+        for directory in &directories {
+            if is_writable(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        OpenFencePlan::Revise(PendingFenceOpen { directories, tracked, minimal })
+    }
+
+    /// Applies the engine's answer to a planned fence opening.
+    pub fn finish_open(&mut self, pending: PendingFenceOpen, outcome: FenceRevisionOutcome) {
+        match outcome {
+            FenceRevisionOutcome::Applied => {
+                for directory in pending.tracked {
+                    *self.counts.entry(directory).or_insert(0) += 1;
+                }
+                self.directories = pending.directories;
+                self.unconfirmed = false;
+            }
+            FenceRevisionOutcome::Refused => {}
+            FenceRevisionOutcome::Unconfirmed => {
+                self.unconfirmed = true;
+            }
+        }
+    }
+
+    /// Plans closing `unwanted` without mutating `directories` or `counts` until the engine confirms
+    /// [`FenceRevisionOutcome::Applied`].
+    pub fn plan_close(
+        &self,
+        unwanted: &[CanonicalDirectory],
+        is_writable: impl Fn(&CanonicalDirectory) -> bool,
+    ) -> CloseFencePlan {
+        let mut unique = Vec::new();
+        for directory in unwanted {
+            if !unique.contains(directory) {
+                unique.push(directory.clone());
+            }
+        }
+        let mut counts = self.counts.clone();
+        let mut directories = self.directories.clone();
+        let mut changed = false;
+        for directory in &unique {
+            if let Some(count) = counts.get_mut(directory) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(directory);
+                    directories.retain(|kept| kept != directory);
+                    changed = true;
+                }
+            }
+        }
+        if !changed && !self.unconfirmed {
+            return CloseFencePlan::AlreadyClosed;
+        }
+        let mut minimal = Vec::new();
+        for directory in &directories {
+            if is_writable(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        CloseFencePlan::Revise(PendingFenceClose { directories, counts, minimal })
+    }
+
+    /// Applies the engine's answer to a planned fence narrowing.
+    pub fn finish_close(&mut self, pending: PendingFenceClose, outcome: FenceRevisionOutcome) {
+        match outcome {
+            FenceRevisionOutcome::Applied => {
+                self.directories = pending.directories;
+                self.counts = pending.counts;
+                self.unconfirmed = false;
+            }
+            FenceRevisionOutcome::Refused => {}
+            FenceRevisionOutcome::Unconfirmed => {
+                self.unconfirmed = true;
+            }
+        }
+    }
+}
+
+fn folder_card_resource(directory: &CanonicalDirectory) -> String {
+    format!("{}{BELOW}", directory.as_str().trim_end_matches(['/', '\\']))
+}
+
+/// Resolves `<folder>/*` resources of an external-directory request to their canonical target
+/// `<canonical_dir>/*` so the card, the saved rule and later lookups name one real folder.
+pub fn canonical_folder_resources(
+    resources: &[String],
+    resolve: impl Fn(&str) -> Option<CanonicalDirectory>,
+) -> Vec<String> {
+    resources
+        .iter()
+        .map(|resource| {
+            resource
+                .strip_suffix(BELOW)
+                .and_then(&resolve)
+                .map_or_else(|| resource.clone(), |canonical| folder_card_resource(&canonical))
+        })
+        .collect()
+}
+
 /// The rule that remembers a folder grant, as V1 saves it: the engine's `external_directory`
 /// action for the directory and everything below it (`<directory>/*`). It is the one record of the grant:
 /// the fences to come are made from it too ([`CapabilityRulesDocument::folders_of`]).
 pub fn folder_rule(directory: &CanonicalDirectory, saved_at: SavedAt) -> CapabilityRule {
     CapabilityRule::from(CapabilityGrant {
         action: EXTERNAL_DIRECTORY_ACTION.to_owned(),
-        resource: format!("{}{BELOW}", directory.as_str().trim_end_matches('/')),
+        resource: folder_card_resource(directory),
         exact: false,
         saved_at,
     })
@@ -400,7 +651,21 @@ impl PermissionsService {
             if is_persistent(decision.scope) {
                 let saved_at = SavedAt::from_utc(clock.now_utc());
                 let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
-                if directory.persist_folder_rules(decision.scope, &rules).is_err() {
+                let saved = match directory.persist_folder_rules(decision.scope, &rules) {
+                    Ok(()) => Ok(()),
+                    Err(MutationFailure::Ambiguous { .. })
+                        if directory.folder_rules_are_persisted(decision.scope, &rules) == Some(true) =>
+                    {
+                        Ok(())
+                    }
+                    Err(failure) => Err(failure),
+                };
+                if let Err(failure) = saved {
+                    if matches!(failure, MutationFailure::Ambiguous { .. }) {
+                        self.snapshot
+                            .unsettled_folder_rules
+                            .insert(decision.request.clone(), (decision.scope.clone(), rules));
+                    }
                     // Close the opened folder in the live fence before clearing the decision record so the
                     // answer that counts and the fence that stands remain the same.
                     match directory.revoke_fence_directories(&directories, decision.fence) {
@@ -414,6 +679,7 @@ impl PermissionsService {
                     }
                     return Err(DomainError::SaveFailed);
                 }
+                self.snapshot.unsettled_folder_rules.remove(decision.request);
             }
             self.snapshot.open_unsettled_fences.remove(decision.request);
         }
@@ -447,6 +713,10 @@ impl PermissionsService {
                     return Err(DomainError::FenceGrantUnconfirmed);
                 }
             }
+        }
+        if let Some((scope, rules)) = self.snapshot.unsettled_folder_rules.get(request).cloned() {
+            directory.rollback_folder_rules(&scope, &rules).map_err(|_| DomainError::SaveFailed)?;
+            self.snapshot.unsettled_folder_rules.remove(request);
         }
         self.reject(request, fence, ports)
     }

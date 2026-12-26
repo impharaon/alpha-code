@@ -326,6 +326,45 @@ impl ToolInventory {
     pub fn is_of_a_project(&self) -> bool {
         self.partition.workspace() != crate::tool_policy::EVERYWHERE
     }
+
+    /// Decides what choosing `desired` (`None` = inherit what is above it) for `rule` at `digest`
+    /// does against this inventory. Enabling an entire class or service requires user confirmation.
+    pub fn decide_choice(
+        &self,
+        rule: &str,
+        digest: Option<String>,
+        desired: Option<ToolPolicyState>,
+    ) -> ToolRuleDecision {
+        let Some(selector) = ToolPolicySelector::of_rule(rule) else {
+            return ToolRuleDecision::NoChange;
+        };
+        let record = self.record_of(&selector);
+        let Some(state) = desired else {
+            return record.map_or(ToolRuleDecision::NoChange, |_| ToolRuleDecision::TakeBack(selector));
+        };
+        if record.is_some_and(|record| record.state() == state) {
+            return ToolRuleDecision::NoChange;
+        }
+        let is_all = !matches!(selector, ToolPolicySelector::Tool { .. });
+        let Ok(record) = ToolPolicyRecord::new(selector, state, digest) else {
+            return ToolRuleDecision::NoChange;
+        };
+        if is_all && state == ToolPolicyState::Enabled {
+            ToolRuleDecision::ConfirmAll(record)
+        } else {
+            ToolRuleDecision::Set(record)
+        }
+    }
+}
+
+/// Domain outcome of a user's rule choice on a tool, service or class row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolRuleDecision {
+    NoChange,
+    /// Enabling all tools of a class or service requires confirmation first.
+    ConfirmAll(ToolPolicyRecord),
+    Set(ToolPolicyRecord),
+    TakeBack(ToolPolicySelector),
 }
 
 #[cfg(test)]
@@ -479,5 +518,32 @@ mod tests {
         assert!(of(json!({ "kind": "binding-changed", "level": "class" })).is_err());
         assert!(answer(|answer| answer["version"] = json!(2)).is_err());
         assert!(answer(|answer| drop(answer.as_object_mut().unwrap().remove("managed"))).is_err());
+    }
+
+    #[test]
+    fn decide_choice_deduplicates_current_state_inherits_when_cleared_and_requires_confirmation_for_class_or_service_enable()
+     {
+        let digest = Some(format!("sha256:{}", "ab".repeat(32)));
+        let inv = answer(|_| {}).unwrap();
+        // Inherit with no own record is a no-op; setting Disabled on a tool applies immediately.
+        assert_eq!(inv.decide_choice("tool:mcp:notes:read", digest.clone(), None), ToolRuleDecision::NoChange);
+        assert!(matches!(
+            inv.decide_choice("tool:mcp:notes:read", digest.clone(), Some(ToolPolicyState::Disabled)),
+            ToolRuleDecision::Set(r) if r.state() == ToolPolicyState::Disabled
+        ));
+        // Plugin class already has `Ask` -> choosing `Ask` again is a no-op; `Inherit` takes it back; `Enabled` asks confirmation.
+        assert_eq!(inv.decide_choice("class:plugin", None, Some(ToolPolicyState::Ask)), ToolRuleDecision::NoChange);
+        assert_eq!(
+            inv.decide_choice("class:plugin", None, None),
+            ToolRuleDecision::TakeBack(ToolPolicySelector::Class { class: ToolClass::Plugin })
+        );
+        assert!(matches!(
+            inv.decide_choice("class:plugin", None, Some(ToolPolicyState::Enabled)),
+            ToolRuleDecision::ConfirmAll(_)
+        ));
+        assert!(matches!(
+            inv.decide_choice("service:mcp:notes", digest, Some(ToolPolicyState::Enabled)),
+            ToolRuleDecision::ConfirmAll(_)
+        ));
     }
 }

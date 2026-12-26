@@ -15,7 +15,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::PackageId;
-use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
+use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Number, Value, json};
 
 use crate::admission::canonical_json;
@@ -27,39 +27,94 @@ use crate::conversion::local::{
 pub use crate::conversion::local::{ExtractedSecret, SecretValue};
 use crate::conversion::{ConversionRefusal, ConvertedPlugin};
 use crate::decoder::Provider;
+pub use crate::foreign_import::{
+    FOREIGN_FINGERPRINT_OPTION, FOREIGN_TOOL_FILTER_OPTION, content_fingerprint_of, secret_digest,
+};
 use crate::package_validator::check_kernel_path;
 
 /// Largest `~/.claude.json` file read into memory (16 MiB).
 pub const MAX_CLAUDE_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 /// Largest `.mcp.json`, `config.toml`, agent, command, or prompt file read into memory (4 MiB).
 pub const MAX_DEFINITION_BYTES: usize = 4 * 1024 * 1024;
-/// Package option key used to remember a foreign entry's content fingerprint when its secrets are
-/// not currently opened (for example, while disabled or when the key store is locked).
-pub const FOREIGN_FINGERPRINT_OPTION: &str = "_codepuppy_foreign_fingerprint";
-const OWN_COMMANDS: [&str; 3] = ["init", "review", "customize-opencode"];
 
-/// One-way SHA-256 digest of a redacted secret value, matching [`SecretValue::digest`].
-pub fn secret_digest(value: &Redacted<String>) -> Sha256Digest {
-    Sha256Digest::hash_bytes(value.expose_secret().as_bytes())
+/// Tool allow/deny restriction declared on a foreign MCP server (for example Codex `enabled_tools`
+/// / `disabled_tools`), translated into CodePuppy's existing tool policy rules on import.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceToolFilter {
+    /// When `Some`, only these tool names are allowed on the server (every other tool is disabled).
+    pub enabled_tools: Option<Vec<String>>,
+    /// Tool names explicitly disabled on the server (overrides `enabled_tools` when both list a tool).
+    pub disabled_tools: Vec<String>,
 }
 
-/// Content fingerprint covering a foreign package's canonical manifest digest and every extracted
-/// credential digest (by sorted `need_id`). Used by both [`scan`] and the ledger projection so
-/// unchanged / changed detection stays identical across restarts and secret rotations.
-pub fn content_fingerprint_of(manifest_digest: Sha256Digest, need_digests: &[(&str, Sha256Digest)]) -> Sha256Digest {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(b"codepuppy.foreign.content.v2\0");
-    hasher.update(manifest_digest.as_bytes());
-    hasher.update(b"\0secrets\0");
-    let mut ordered: Vec<(&str, Sha256Digest)> = need_digests.to_vec();
-    ordered.sort_by(|a, b| a.0.cmp(b.0));
-    for (need_id, digest) in ordered {
-        hasher.update(need_id.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(digest.as_bytes());
-        hasher.update(b"\0");
+/// One domain-level MCP tool rule derived from [`SourceToolFilter`] for a concrete installed server name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpToolRule {
+    pub server: String,
+    /// `None` targets the whole MCP service; `Some(name)` targets a single tool on that service.
+    pub tool: Option<String>,
+    /// `false` disables the target; `true` keeps it available under the standard `ask` rule.
+    pub allow: bool,
+}
+
+impl SourceToolFilter {
+    pub fn is_empty(&self) -> bool {
+        self.enabled_tools.is_none() && self.disabled_tools.is_empty()
     }
-    hasher.finalize()
+
+    /// Canonical JSON representation when non-empty, for content fingerprinting and ledger storage.
+    pub fn canonical_json_opt(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut obj = Map::new();
+        if let Some(enabled) = &self.enabled_tools {
+            obj.insert(String::from("enabled_tools"), json!(enabled));
+        }
+        if !self.disabled_tools.is_empty() {
+            obj.insert(String::from("disabled_tools"), json!(&self.disabled_tools));
+        }
+        Some(canonical_json(&Value::Object(obj)))
+    }
+
+    /// Parses back a stored canonical JSON filter from `package_options`.
+    pub fn from_json_str(raw: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(raw).ok()?;
+        let obj = value.as_object()?;
+        let enabled_tools = obj.get("enabled_tools").and_then(|v| {
+            v.as_array().map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        });
+        let disabled_tools = obj
+            .get("disabled_tools")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        let filter = Self { enabled_tools, disabled_tools };
+        (!filter.is_empty()).then_some(filter)
+    }
+
+    /// Translates this filter into the ordered MCP tool rules for `server_name`.
+    pub fn mcp_tool_rules(&self, server_name: &str) -> Vec<McpToolRule> {
+        let mut rules = Vec::new();
+        let disabled: BTreeSet<&str> = self.disabled_tools.iter().map(String::as_str).collect();
+        if let Some(enabled) = &self.enabled_tools {
+            rules.push(McpToolRule { server: server_name.to_owned(), tool: None, allow: false });
+            let mut seen = BTreeSet::new();
+            for tool in enabled {
+                if !disabled.contains(tool.as_str()) && seen.insert(tool.as_str()) {
+                    rules.push(McpToolRule { server: server_name.to_owned(), tool: Some(tool.clone()), allow: true });
+                }
+            }
+        } else {
+            let mut seen = BTreeSet::new();
+            for tool in &self.disabled_tools {
+                if seen.insert(tool.as_str()) {
+                    rules.push(McpToolRule { server: server_name.to_owned(), tool: Some(tool.clone()), allow: false });
+                }
+            }
+        }
+        rules
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -306,6 +361,10 @@ pub struct ImportableItem {
     pub unmapped_fields: Vec<UnmappedField>,
     /// True when the item was switched off (`enabled = false`) in its original tool.
     pub disabled_in_source: bool,
+    /// Per-server tool allow/deny filter from the source configuration (e.g. Codex `enabled_tools`).
+    pub tool_filter: SourceToolFilter,
+    /// Rewritten `invocation.agent` when a command targets an agent renamed in the same batch.
+    pub resolved_agent: Option<String>,
     pub content_fingerprint: Sha256Digest,
 }
 
@@ -408,10 +467,12 @@ impl ForeignEntry {
     }
 
     /// Returns the converted plugin ready to install under [`Self::install_name`], preserving the
-    /// stable `id`, files, and extracted secrets while applying any disambiguated `sourceName`.
+    /// stable `id`, files, and extracted secrets while applying any disambiguated `sourceName` and
+    /// batch-resolved agent reference.
     pub fn plugin_for_install(&self) -> Result<Option<ConvertedPlugin>, UnimportableReason> {
-        let EntryOutcome::Importable(item) = &self.outcome else { return Ok(None) };
-        let plugin = apply_install_name(&item.plugin, &self.install_name);
+        let Some(plugin) = crate::foreign_import::plugin_for_install(self, &self.install_name) else {
+            return Ok(None);
+        };
         plugin.clone().accept().map_err(UnimportableReason::RejectedPackage)?;
         Ok(Some(plugin))
     }
@@ -480,7 +541,7 @@ pub fn scan(input: &ScanInput) -> ScanReport {
             _ => {}
         }
     }
-    reconcile_existing_and_conflicts(&mut out.entries, &input.existing);
+    crate::foreign_import::settle_batch(&mut out.entries, &input.existing);
     ScanReport { entries: out.entries }
 }
 
@@ -491,17 +552,29 @@ struct Collector {
     entries: Vec<ForeignEntry>,
 }
 
+fn is_valid_source_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
+}
+
+fn role_locator(path: &str, role: Option<&str>) -> String {
+    match role {
+        Some(role) => format!("{path}#role:{role}"),
+        None => path.to_owned(),
+    }
+}
+
 impl Collector {
-    fn add(
+    fn add_with_locator(
         &mut self,
         f: &SourceFile,
+        locator: &str,
         scope: ForeignScope,
         project: Option<&str>,
         kind: ForeignKind,
         name: &str,
         outcome: EntryOutcome,
     ) {
-        let identity = ForeignIdentity::of(scope, f.place, &f.path, project, kind, name);
+        let identity = ForeignIdentity::of(scope, f.place, locator, project, kind, name);
         self.entries.push(ForeignEntry {
             identity,
             tool: f.place.spec().tool,
@@ -515,6 +588,18 @@ impl Collector {
             existing: ExistingMatch::New,
             conflicts: Vec::new(),
         });
+    }
+
+    fn add(
+        &mut self,
+        f: &SourceFile,
+        scope: ForeignScope,
+        project: Option<&str>,
+        kind: ForeignKind,
+        name: &str,
+        outcome: EntryOutcome,
+    ) {
+        self.add_with_locator(f, &f.path, scope, project, kind, name, outcome);
     }
 
     fn fail(&mut self, f: &SourceFile, scope: ForeignScope, kind: ForeignKind, name: &str, r: UnimportableReason) {
@@ -585,8 +670,12 @@ impl Collector {
         for name in names {
             let Some(server) = map.get(name) else { continue };
             let id = ForeignIdentity::of(scope, f.place, &f.path, project, ForeignKind::McpServer, name);
-            let outcome = convert_server_entry(&id, tool, &f.path, &format!("{prefix}:{name}"), name, server)
-                .map_or_else(EntryOutcome::Unimportable, |item| EntryOutcome::Importable(Box::new(item)));
+            let outcome = if !is_valid_source_name(name) {
+                EntryOutcome::Unimportable(UnimportableReason::InvalidField { field: "name" })
+            } else {
+                convert_server_entry(&id, tool, &f.path, &format!("{prefix}:{name}"), name, server)
+                    .map_or_else(EntryOutcome::Unimportable, |item| EntryOutcome::Importable(Box::new(item)))
+            };
             self.add(f, scope, project, ForeignKind::McpServer, name, outcome);
         }
     }
@@ -623,7 +712,7 @@ impl Collector {
             let Some(tbl) = val.as_table() else { continue };
             let desc = tbl.get("description").and_then(toml::Value::as_str);
             let Some(cfg_val) = tbl.get("config_file") else {
-                self.codex_agent_table(f, scope, role, None, tbl);
+                self.codex_agent_table(f, scope, Some(role), role, None, tbl);
                 continue;
             };
             let Some(cfg) = cfg_val.as_str().filter(|p| !p.trim().is_empty()) else {
@@ -653,8 +742,11 @@ impl Collector {
         let stem = stem_of(&f.relative_path, &f.path, ".toml");
         let fallback_name = role_override.unwrap_or(&stem);
         match read_toml_table(f) {
-            Ok(tbl) => self.codex_agent_table(f, scope, fallback_name, fallback_desc, &tbl),
-            Err(r) => self.fail(f, scope, ForeignKind::Agent, fallback_name, r),
+            Ok(tbl) => self.codex_agent_table(f, scope, role_override, fallback_name, fallback_desc, &tbl),
+            Err(r) => {
+                let locator = role_locator(&f.path, role_override);
+                self.add_with_locator(f, &locator, scope, None, ForeignKind::Agent, fallback_name, EntryOutcome::Unimportable(r));
+            }
         }
     }
 
@@ -662,6 +754,7 @@ impl Collector {
         &mut self,
         f: &SourceFile,
         scope: ForeignScope,
+        role_override: Option<&str>,
         fallback: &str,
         desc: Option<&str>,
         root: &toml::Table,
@@ -675,7 +768,8 @@ impl Collector {
         };
         let declared =
             tbl.get("name").and_then(toml::Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(fallback);
-        let id = ForeignIdentity::of(scope, f.place, &f.path, None, ForeignKind::Agent, declared);
+        let locator = role_locator(&f.path, role_override);
+        let id = ForeignIdentity::of(scope, f.place, &locator, None, ForeignKind::Agent, declared);
         let key = format!("{}:agent:{declared}", if scope == ForeignScope::User { "user" } else { "project" });
         let outcome = build_codex_agent_markdown(tbl, fallback, desc)
             .and_then(|(name, md, unmapped)| {
@@ -685,10 +779,10 @@ impl Collector {
                 converted.plugin.definition["provider"] = json!(Provider::Codex);
                 converted.plugin.definition["ownership"]["authored"] = Value::String(f.path.clone());
                 converted.plugin.definition["source"]["locator"] = Value::String(f.path.clone());
-                finalize_entry(converted, &id, &name, &key, false, unmapped)
+                finalize_entry(converted, &id, &name, &key, false, SourceToolFilter::default(), unmapped)
             })
             .map_or_else(EntryOutcome::Unimportable, |item| EntryOutcome::Importable(Box::new(item)));
-        self.add(f, scope, None, ForeignKind::Agent, declared, outcome);
+        self.add_with_locator(f, &locator, scope, None, ForeignKind::Agent, declared, outcome);
     }
 
     fn markdown(&mut self, f: &SourceFile, kind: ForeignKind) {
@@ -734,13 +828,16 @@ fn convert_markdown_file(
     };
     let converted = convert_with_secrets(&f.path, local_file).map_err(|_| UnimportableReason::InvalidFrontmatter)?;
     let carried = converted.plugin.definition["entries"][0]["sourceName"].as_str().unwrap_or(fallback_name).to_owned();
+    if !is_valid_source_name(&carried) {
+        return Err(UnimportableReason::InvalidField { field: "name" });
+    }
     let id = ForeignIdentity::of(spec.scope, f.place, &f.path, None, kind, &carried);
     let key = format!(
         "{}:{}:{carried}",
         if spec.scope == ForeignScope::User { "user" } else { "project" },
         if kind == ForeignKind::Agent { "agent" } else { "command" }
     );
-    let item = finalize_entry(converted, &id, &carried, &key, false, unmapped)?;
+    let item = finalize_entry(converted, &id, &carried, &key, false, SourceToolFilter::default(), unmapped)?;
     Ok((carried, item))
 }
 
@@ -785,6 +882,20 @@ fn resolve_codex_agent_ref(
     by_rel.get(&(scope, stripped.to_owned())).copied()
 }
 
+fn parse_tool_list(obj: &Map<String, Value>, field: &'static str) -> Result<Option<Vec<String>>, UnimportableReason> {
+    let Some(val) = obj.get(field) else { return Ok(None) };
+    let arr = val.as_array().ok_or(UnimportableReason::InvalidField { field })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+            .ok_or(UnimportableReason::InvalidField { field })?;
+        out.push(name.to_owned());
+    }
+    Ok(Some(out))
+}
+
 fn convert_server_entry(
     identity: &ForeignIdentity,
     tool: ForeignTool,
@@ -800,6 +911,14 @@ fn convert_server_entry(
         Some(Value::Bool(enabled)) => !enabled,
         Some(_) => return Err(UnimportableReason::InvalidField { field: "enabled" }),
     };
+    let tool_filter = if tool == ForeignTool::Codex {
+        SourceToolFilter {
+            enabled_tools: parse_tool_list(obj, "enabled_tools")?,
+            disabled_tools: parse_tool_list(obj, "disabled_tools")?.unwrap_or_default(),
+        }
+    } else {
+        SourceToolFilter::default()
+    };
     let converted =
         convert_server_with_secrets(source_file, json!({ field: { name: server } }), field).map_err(|r| match r {
             ServerRefusal::UnsupportedTransport(transport) => UnimportableReason::UnsupportedTransport { transport },
@@ -810,7 +929,7 @@ fn convert_server_entry(
     let is_stdio = converted.plugin.definition["entries"][0]["transport"] == "stdio";
     let has_headers = obj.contains_key("headers");
     let unmapped = collect_unmapped(obj.keys(), |k| classify_mcp_field(tool, is_stdio, has_headers, k));
-    finalize_entry(converted, identity, name, entry_key, disabled_in_source, unmapped)
+    finalize_entry(converted, identity, name, entry_key, disabled_in_source, tool_filter, unmapped)
 }
 
 fn build_codex_agent_markdown(
@@ -825,10 +944,13 @@ fn build_codex_agent_markdown(
         None => fallback_name.to_owned(),
         Some(v) => v
             .as_str()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| is_valid_source_name(s))
             .ok_or(UnimportableReason::InvalidField { field: "name" })?
             .to_owned(),
     };
+    if !is_valid_source_name(&name) {
+        return Err(UnimportableReason::InvalidField { field: "name" });
+    }
     let desc = opt_str("description")?.or(fallback_desc);
     let instructions = opt_str("developer_instructions")?
         .filter(|t| !t.trim().is_empty())
@@ -866,6 +988,7 @@ fn finalize_entry(
     entry_name: &str,
     entry_key: &str,
     disabled_in_source: bool,
+    tool_filter: SourceToolFilter,
     unmapped_fields: Vec<UnmappedField>,
 ) -> Result<ImportableItem, UnimportableReason> {
     let ConvertedLocal { mut plugin, secrets } = converted;
@@ -874,8 +997,18 @@ fn finalize_entry(
     plugin.definition["source"]["entryName"] = Value::String(entry_key.to_owned());
     let env_references = collect_env_references(&plugin.definition["entries"][0]);
     plugin.clone().accept().map_err(UnimportableReason::RejectedPackage)?;
-    let content_fingerprint = compute_content_fingerprint(&plugin.definition, &secrets);
-    Ok(ImportableItem { plugin, secrets, env_references, unmapped_fields, disabled_in_source, content_fingerprint })
+    let content_fingerprint =
+        crate::foreign_import::compute_entry_fingerprint(&plugin.definition, &secrets, &tool_filter);
+    Ok(ImportableItem {
+        plugin,
+        secrets,
+        env_references,
+        unmapped_fields,
+        disabled_in_source,
+        tool_filter,
+        resolved_agent: None,
+        content_fingerprint,
+    })
 }
 
 fn collect_env_references(entry: &Value) -> Vec<EnvReference> {
@@ -888,7 +1021,7 @@ fn collect_env_references(entry: &Value) -> Vec<EnvReference> {
                 {
                     let def = env.get("default");
                     let slot = refs.entry(name.to_owned()).or_insert(def.is_some());
-                    *slot = *slot || def.is_some();
+                    *slot = *slot && def.is_some();
                     if let Some(def) = def {
                         walk(def, refs);
                     }
@@ -897,7 +1030,7 @@ fn collect_env_references(entry: &Value) -> Vec<EnvReference> {
                 for (key, val) in map {
                     if key == "forwardEnvironment" {
                         for name in val.as_array().into_iter().flatten().filter_map(|i| i.get("name")?.as_str()) {
-                            refs.entry(name.to_owned()).or_insert(false);
+                            refs.insert(name.to_owned(), false);
                         }
                     } else {
                         walk(val, refs);
@@ -926,7 +1059,7 @@ fn has_word(list: &str, key: &str) -> bool {
 fn classify_mcp_field(tool: ForeignTool, is_stdio: bool, has_headers: bool, key: &str) -> Option<UnmappedFieldKind> {
     let codex = tool == ForeignTool::Codex;
     let common = has_word("type timeout title description note enabled", key)
-        || (codex && has_word("transport startup_timeout_sec startup_timeout_ms tool_timeout_sec", key));
+        || (codex && has_word("transport startup_timeout_sec startup_timeout_ms tool_timeout_sec enabled_tools disabled_tools", key));
     if common {
         return None;
     }
@@ -947,7 +1080,7 @@ fn classify_mcp_field(tool: ForeignTool, is_stdio: bool, has_headers: bool, key:
     } else {
         (key == "http_headers" && has_headers) || has_word("command args env environment env_vars cwd", key)
     };
-    if unsupported || (codex && has_word("required enabled_tools disabled_tools", key)) {
+    if unsupported || (codex && key == "required") {
         Some(UnmappedFieldKind::UnsupportedSetting)
     } else {
         Some(UnmappedFieldKind::UnknownField)
@@ -993,183 +1126,6 @@ fn toml_to_json(value: &toml::Value) -> Value {
         toml::Value::Array(arr) => Value::Array(arr.iter().map(toml_to_json).collect()),
         toml::Value::Table(tbl) => Value::Object(tbl.iter().map(|(k, v)| (k.clone(), toml_to_json(v))).collect()),
     }
-}
-
-// ── Existing-item & conflict reconciliation ──────────────────────────────────────────────
-
-fn apply_install_name(plugin: &ConvertedPlugin, install_name: &str) -> ConvertedPlugin {
-    let pkg_name = package_name(install_name);
-    let current_source = plugin.definition["entries"][0]["sourceName"].as_str();
-    let current_pkg = plugin.definition["name"].as_str();
-    if current_source == Some(install_name) && current_pkg == Some(pkg_name.as_str()) {
-        return plugin.clone();
-    }
-    let mut updated = plugin.clone();
-    updated.definition["name"] = Value::String(pkg_name);
-    if let Some(entry) = updated.definition["entries"].as_array_mut().and_then(|arr| arr.first_mut()) {
-        entry["sourceName"] = Value::String(install_name.to_owned());
-    }
-    updated
-}
-
-fn is_valid_install_name(kind: ForeignKind, name: &str, taken: &BTreeSet<(ForeignKind, String)>) -> bool {
-    !name.trim().is_empty()
-        && !name.chars().any(char::is_control)
-        && !(kind == ForeignKind::Command && OWN_COMMANDS.contains(&name))
-        && !taken.contains(&(kind, name.to_owned()))
-}
-
-fn disambiguate_name(
-    base: &str,
-    tool: ForeignTool,
-    scope: ForeignScope,
-    kind: ForeignKind,
-    taken: &BTreeSet<(ForeignKind, String)>,
-) -> String {
-    let tool_tag = match tool {
-        ForeignTool::ClaudeCode => "claude",
-        ForeignTool::Codex => "codex",
-    };
-    let scope_tag = match scope {
-        ForeignScope::User => "user",
-        ForeignScope::Project => "project",
-    };
-    let candidates = match scope {
-        ForeignScope::Project => {
-            [format!("{base}-{scope_tag}"), format!("{base}-{tool_tag}-{scope_tag}"), format!("{base}-{tool_tag}")]
-        }
-        ForeignScope::User => {
-            [format!("{base}-{tool_tag}"), format!("{base}-{tool_tag}-{scope_tag}"), format!("{base}-{scope_tag}")]
-        }
-    };
-    for candidate in candidates {
-        if is_valid_install_name(kind, &candidate, taken) {
-            return candidate;
-        }
-    }
-    let mut n = 2usize;
-    loop {
-        let candidate = format!("{base}-{tool_tag}-{n}");
-        if is_valid_install_name(kind, &candidate, taken) {
-            return candidate;
-        }
-        n = n.saturating_add(1);
-    }
-}
-
-fn reconcile_existing_and_conflicts(entries: &mut [ForeignEntry], existing: &[ExistingEntry]) {
-    let mut taken_install: BTreeSet<(ForeignKind, String)> = BTreeSet::new();
-    let mut matched_existing: Vec<Option<usize>> = vec![None; entries.len()];
-    let mut matched_known_indices: BTreeSet<usize> = BTreeSet::new();
-
-    // Pass 1: match already-imported entries by stable `package_id` first so they retain their
-    // previously installed name (or pick the same deterministic disambiguated name on synthetic scans).
-    for (idx, entry) in entries.iter_mut().enumerate() {
-        let Some((known_idx, known)) = existing
-            .iter()
-            .enumerate()
-            .find(|(_, k)| k.package_id.as_ref().map(PackageId::as_str) == Some(entry.identity.package_id_str()))
-        else {
-            continue;
-        };
-        matched_existing[idx] = Some(known_idx);
-        matched_known_indices.insert(known_idx);
-        if matches!(entry.outcome, EntryOutcome::Importable(_)) {
-            let chosen = if is_valid_install_name(entry.kind, &known.name, &taken_install) {
-                known.name.clone()
-            } else {
-                disambiguate_name(&entry.name, entry.tool, entry.scope, entry.kind, &taken_install)
-            };
-            taken_install.insert((entry.kind, chosen.clone()));
-            entry.install_name = chosen;
-        }
-    }
-
-    // Reserve every unrelated already-installed component name so new imports never overwrite them.
-    for (known_idx, known) in existing.iter().enumerate() {
-        if !matched_known_indices.contains(&known_idx) {
-            taken_install.insert((known.kind, known.name.clone()));
-        }
-    }
-
-    // Pass 2: assign install names for new importable entries, disambiguating conflicts deterministically.
-    for (idx, entry) in entries.iter_mut().enumerate() {
-        if matched_existing[idx].is_some() || !matches!(entry.outcome, EntryOutcome::Importable(_)) {
-            continue;
-        }
-        let chosen = if is_valid_install_name(entry.kind, &entry.name, &taken_install) {
-            entry.name.clone()
-        } else {
-            disambiguate_name(&entry.name, entry.tool, entry.scope, entry.kind, &taken_install)
-        };
-        taken_install.insert((entry.kind, chosen.clone()));
-        entry.install_name = chosen;
-    }
-
-    // Pass 3: recompute content fingerprints against the effective installed definition (with `install_name`).
-    for entry in entries.iter_mut() {
-        let install_name = entry.install_name.clone();
-        if let EntryOutcome::Importable(item) = &mut entry.outcome {
-            let installed = apply_install_name(&item.plugin, &install_name);
-            item.content_fingerprint = compute_content_fingerprint(&installed.definition, &item.secrets);
-        }
-    }
-
-    // Pass 4: classify `existing` match and `conflicts`.
-    let peers: Vec<_> = entries
-        .iter()
-        .map(|e| (e.kind, e.name.clone(), e.tool, e.scope, e.place, e.source_file.clone(), e.identity.clone()))
-        .collect();
-    for (idx, entry) in entries.iter_mut().enumerate() {
-        let current_fp = match &entry.outcome {
-            EntryOutcome::Importable(item) => Some(item.content_fingerprint),
-            EntryOutcome::Unimportable(_) => None,
-        };
-        for known in existing {
-            if known.package_id.as_ref().map(PackageId::as_str) == Some(entry.identity.package_id_str()) {
-                entry.existing = match (known.fingerprint, current_fp) {
-                    (Some(prev), Some(fp)) if prev == fp => ExistingMatch::Unchanged,
-                    (Some(prev), Some(_)) => ExistingMatch::Changed { previous: prev },
-                    _ => ExistingMatch::SameIdentity,
-                };
-            } else if known.kind == entry.kind && known.name == entry.name {
-                entry
-                    .conflicts
-                    .push(NameConflict::AlreadyInstalled { scope: known.scope, package_id: known.package_id.clone() });
-            }
-        }
-        if entry.kind == ForeignKind::Command && OWN_COMMANDS.contains(&entry.name.as_str()) {
-            entry.conflicts.push(NameConflict::BuiltinCommand);
-        }
-        for (other_idx, (kind, name, tool, scope, place, source_file, identity)) in peers.iter().enumerate() {
-            if other_idx == idx || *kind != entry.kind || *name != entry.name {
-                continue;
-            }
-            entry.conflicts.push(if *scope != entry.scope {
-                NameConflict::UserAndProject {
-                    tool: *tool,
-                    scope: *scope,
-                    place: *place,
-                    source_file: source_file.clone(),
-                    identity: identity.clone(),
-                }
-            } else {
-                NameConflict::OtherSource {
-                    tool: *tool,
-                    place: *place,
-                    source_file: source_file.clone(),
-                    identity: identity.clone(),
-                }
-            });
-        }
-    }
-}
-
-fn compute_content_fingerprint(definition: &Value, secrets: &[ExtractedSecret]) -> Sha256Digest {
-    let manifest_digest = Sha256Digest::hash_bytes(canonical_json(definition).as_bytes());
-    let need_digests: Vec<(&str, Sha256Digest)> =
-        secrets.iter().map(|secret| (secret.need_id.as_str(), secret.value.digest())).collect();
-    content_fingerprint_of(manifest_digest, &need_digests)
 }
 
 fn normalize_path_key(path: &str) -> String {

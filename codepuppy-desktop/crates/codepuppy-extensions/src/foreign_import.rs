@@ -13,22 +13,24 @@ use codepuppy_contracts::entities::{InstallScope, PackageId};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
 use serde_json::Value;
 
-use crate::admission::LedgerEntryKind;
+use crate::admission::{LedgerEntryKind, canonical_json};
 use crate::conversion::ConvertedPlugin;
 use crate::conversion::local::package_name;
+use crate::definition::is_builtin_command;
 use crate::foreign::{
     EntryOutcome, ExistingEntry, ExistingMatch, ExtractedSecret, ForeignEntry, ForeignIdentity, ForeignKind,
-    ForeignScope, ForeignTool, ScanReport,
+    ForeignScope, ForeignTool, NameConflict, ScanReport, SourceToolFilter,
 };
 use crate::key::PackageKey;
-use crate::secrets::{MAX_SECRET_BYTES, PackageSecretView};
+use crate::secrets::{MAX_SECRET_BYTES, PackageSecretView, SecretState};
 use crate::settings::SettingRefusal;
 
 /// Package option key storing a foreign entry's content fingerprint as a fallback when its secrets
 /// are not currently opened (disabled package or locked key store).
 pub const FOREIGN_FINGERPRINT_OPTION: &str = "_codepuppy_foreign_fingerprint";
 
-const OWN_COMMANDS: [&str; 3] = ["init", "review", "customize-opencode"];
+/// Package option key storing a foreign MCP server's canonical [`SourceToolFilter`] when present.
+pub const FOREIGN_TOOL_FILTER_OPTION: &str = "_codepuppy_foreign_tool_filter";
 
 /// One-way SHA-256 digest of a redacted secret value, matching [`crate::foreign::SecretValue::digest`].
 pub fn secret_digest(value: &Redacted<String>) -> Sha256Digest {
@@ -38,6 +40,16 @@ pub fn secret_digest(value: &Redacted<String>) -> Sha256Digest {
 /// Content fingerprint covering a foreign package's canonical manifest digest and every extracted
 /// credential digest (by sorted entry id).
 pub fn content_fingerprint_of(manifest_digest: Sha256Digest, need_digests: &[(&str, Sha256Digest)]) -> Sha256Digest {
+    content_fingerprint_of_with_filter(manifest_digest, need_digests, None)
+}
+
+/// [`content_fingerprint_of`] extended with an optional canonical [`SourceToolFilter`] JSON document.
+/// When `tool_filter_json` is `None`, the digest is byte-for-byte identical to [`content_fingerprint_of`].
+pub fn content_fingerprint_of_with_filter(
+    manifest_digest: Sha256Digest,
+    need_digests: &[(&str, Sha256Digest)],
+    tool_filter_json: Option<&str>,
+) -> Sha256Digest {
     let mut hasher = Sha256Hasher::new();
     hasher.update(b"codepuppy.foreign.content.v2\0");
     hasher.update(manifest_digest.as_bytes());
@@ -50,7 +62,23 @@ pub fn content_fingerprint_of(manifest_digest: Sha256Digest, need_digests: &[(&s
         hasher.update(digest.as_bytes());
         hasher.update(b"\0");
     }
+    if let Some(filter) = tool_filter_json.filter(|text| !text.is_empty()) {
+        hasher.update(b"\0tool_filter\0");
+        hasher.update(filter.as_bytes());
+    }
     hasher.finalize()
+}
+
+pub(crate) fn compute_entry_fingerprint(
+    definition: &Value,
+    extracted: &[ExtractedSecret],
+    tool_filter: &SourceToolFilter,
+) -> Sha256Digest {
+    let manifest_digest = Sha256Digest::hash_bytes(canonical_json(definition).as_bytes());
+    let need_digests: Vec<(&str, Sha256Digest)> =
+        extracted.iter().map(|item| (item.need_id.as_str(), item.value.digest())).collect();
+    let filter_json = tool_filter.canonical_json_opt();
+    content_fingerprint_of_with_filter(manifest_digest, &need_digests, filter_json.as_deref())
 }
 
 /// Whether `entry` is currently importable (new, changed, or same-identity — never unchanged or unimportable).
@@ -61,8 +89,14 @@ pub const fn can_import_entry(entry: &ForeignEntry) -> bool {
 fn is_valid_install_name(kind: ForeignKind, name: &str, taken: &BTreeSet<(ForeignKind, String)>) -> bool {
     !name.trim().is_empty()
         && !name.chars().any(char::is_control)
-        && !(kind == ForeignKind::Command && OWN_COMMANDS.contains(&name))
+        && !(kind == ForeignKind::Command && is_builtin_command(name))
         && !taken.contains(&(kind, name.to_owned()))
+}
+
+fn sanitize_base_name(base: &str) -> String {
+    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() { String::from("entry") } else { trimmed.to_owned() }
 }
 
 fn disambiguate_name(
@@ -72,6 +106,7 @@ fn disambiguate_name(
     kind: ForeignKind,
     taken: &BTreeSet<(ForeignKind, String)>,
 ) -> String {
+    let base = sanitize_base_name(base);
     let tool_tag = match tool {
         ForeignTool::ClaudeCode => "claude",
         ForeignTool::Codex => "codex",
@@ -104,7 +139,8 @@ fn disambiguate_name(
 }
 
 /// Decides which install name each discovered importable entry receives, preserving previously
-/// imported names for matching `package_id`s, reserving unrelated installed names and built-in
+/// imported names for matching `package_id`s (even when a previously installed source is now
+/// broken so another entry cannot steal its name), reserving unrelated installed names and built-in
 /// commands, and deterministically disambiguating collisions.
 pub fn assign_install_names(entries: &[ForeignEntry], existing: &[ExistingEntry]) -> BTreeMap<ForeignIdentity, String> {
     let mut taken: BTreeSet<(ForeignKind, String)> = BTreeSet::new();
@@ -112,7 +148,8 @@ pub fn assign_install_names(entries: &[ForeignEntry], existing: &[ExistingEntry]
     let mut matched_existing: BTreeSet<usize> = BTreeSet::new();
     let mut matched_entries: BTreeSet<usize> = BTreeSet::new();
 
-    // Pass 1: already-imported entries matched by stable `package_id` keep their installed name.
+    // Pass 1: already-imported entries matched by stable `package_id` keep their installed name;
+    // if the source is now broken, its installed name STILL stays reserved in `taken`.
     for (entry_idx, entry) in entries.iter().enumerate() {
         let Some((known_idx, known)) = existing
             .iter()
@@ -131,6 +168,8 @@ pub fn assign_install_names(entries: &[ForeignEntry], existing: &[ExistingEntry]
             };
             taken.insert((entry.kind, chosen.clone()));
             assigned.insert(entry.identity.clone(), chosen);
+        } else {
+            taken.insert((known.kind, known.name.clone()));
         }
     }
 
@@ -158,29 +197,164 @@ pub fn assign_install_names(entries: &[ForeignEntry], existing: &[ExistingEntry]
     assigned
 }
 
+/// Resolves `invocation.agent` references across the batch so a command referencing an agent that
+/// was renamed during conflict disambiguation follows that agent's new installed name.
+fn resolve_agent_references(
+    entries: &[ForeignEntry],
+    assigned: &BTreeMap<ForeignIdentity, String>,
+) -> BTreeMap<ForeignIdentity, String> {
+    let renamed_agents: Vec<(&ForeignEntry, &str)> = entries
+        .iter()
+        .filter(|entry| entry.kind == ForeignKind::Agent && matches!(entry.outcome, EntryOutcome::Importable(_)))
+        .filter_map(|entry| {
+            let install_name = assigned.get(&entry.identity).map(String::as_str)?;
+            (install_name != entry.name).then_some((entry, install_name))
+        })
+        .collect();
+    if renamed_agents.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        if entry.kind != ForeignKind::Command {
+            continue;
+        }
+        let EntryOutcome::Importable(item) = &entry.outcome else { continue };
+        let Some(target) = item.plugin.definition["entries"][0]["invocation"]["agent"].as_str() else {
+            continue;
+        };
+        let matching = |pred: &dyn Fn(&ForeignEntry) -> bool| {
+            renamed_agents.iter().find(|(agent, _)| agent.name == target && pred(agent)).map(|(_, name)| *name)
+        };
+        let resolved = matching(&|agent| agent.tool == entry.tool && agent.scope == entry.scope)
+            .or_else(|| matching(&|agent| agent.scope == entry.scope))
+            .or_else(|| {
+                (entry.scope == ForeignScope::Project)
+                    .then(|| {
+                        matching(&|agent| agent.tool == entry.tool && agent.scope == ForeignScope::User)
+                            .or_else(|| matching(&|agent| agent.scope == ForeignScope::User))
+                    })
+                    .flatten()
+            });
+        if let Some(new_agent) = resolved {
+            out.insert(entry.identity.clone(), new_agent.to_owned());
+        }
+    }
+    out
+}
+
 /// Applies the chosen `install_name` to a converted plugin's package display name and primary entry.
 pub fn apply_install_name(plugin: &ConvertedPlugin, install_name: &str) -> ConvertedPlugin {
+    apply_install_plan(plugin, install_name, None)
+}
+
+fn apply_install_plan(
+    plugin: &ConvertedPlugin,
+    install_name: &str,
+    resolved_agent: Option<&str>,
+) -> ConvertedPlugin {
     let pkg_name = package_name(install_name);
     let current_source = plugin.definition["entries"][0]["sourceName"].as_str();
     let current_pkg = plugin.definition["name"].as_str();
-    if current_source == Some(install_name) && current_pkg == Some(pkg_name.as_str()) {
+    let current_agent = plugin.definition["entries"][0]["invocation"]["agent"].as_str();
+    let agent_unchanged = resolved_agent.is_none_or(|target| current_agent == Some(target));
+    if current_source == Some(install_name) && current_pkg == Some(pkg_name.as_str()) && agent_unchanged {
         return plugin.clone();
     }
     let mut updated = plugin.clone();
     updated.definition["name"] = Value::String(pkg_name);
     if let Some(entry) = updated.definition["entries"].as_array_mut().and_then(|arr| arr.first_mut()) {
         entry["sourceName"] = Value::String(install_name.to_owned());
+        if let Some(target) = resolved_agent
+            && let Some(inv) = entry.get_mut("invocation").and_then(Value::as_object_mut)
+        {
+            inv.insert(String::from("agent"), Value::String(target.to_owned()));
+        }
     }
     updated
 }
 
 /// Produces the ready-to-install [`ConvertedPlugin`] for `entry` under `install_name`, stamping its
-/// stable `local:` package id from `entry.identity`.
+/// stable `local:` package id from `entry.identity` and applying any batch-resolved agent reference.
 pub fn plugin_for_install(entry: &ForeignEntry, install_name: &str) -> Option<ConvertedPlugin> {
     let EntryOutcome::Importable(item) = &entry.outcome else { return None };
-    let mut plugin = apply_install_name(&item.plugin, install_name);
+    let mut plugin = apply_install_plan(&item.plugin, install_name, item.resolved_agent.as_deref());
     plugin.definition["id"] = Value::String(entry.identity.package_id_str().to_owned());
     Some(plugin)
+}
+
+/// Settles a whole discovered batch against `existing` in one pass: assigns every install name,
+/// rewrites command-to-agent references to follow renamed agents, recomputes every content
+/// fingerprint against the final installed definition, and classifies `existing` match & conflicts.
+pub fn settle_batch(entries: &mut [ForeignEntry], existing: &[ExistingEntry]) {
+    let assigned = assign_install_names(entries, existing);
+    let resolved_agents = resolve_agent_references(entries, &assigned);
+
+    for entry in entries.iter_mut() {
+        if let Some(chosen) = assigned.get(&entry.identity) {
+            entry.install_name = chosen.clone();
+        }
+        let install_name = entry.install_name.clone();
+        let resolved_agent = resolved_agents.get(&entry.identity).cloned();
+        let package_id = entry.identity.package_id_str().to_owned();
+        if let EntryOutcome::Importable(item) = &mut entry.outcome {
+            item.resolved_agent = resolved_agent;
+            let mut installed = apply_install_plan(&item.plugin, &install_name, item.resolved_agent.as_deref());
+            installed.definition["id"] = Value::String(package_id);
+            item.content_fingerprint =
+                compute_entry_fingerprint(&installed.definition, &item.secrets, &item.tool_filter);
+        }
+    }
+
+    let peers: Vec<_> = entries
+        .iter()
+        .map(|e| (e.kind, e.name.clone(), e.tool, e.scope, e.place, e.source_file.clone(), e.identity.clone()))
+        .collect();
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        entry.existing = ExistingMatch::New;
+        entry.conflicts.clear();
+        let current_fp = match &entry.outcome {
+            EntryOutcome::Importable(item) => Some(item.content_fingerprint),
+            EntryOutcome::Unimportable(_) => None,
+        };
+        for known in existing {
+            if known.package_id.as_ref().map(PackageId::as_str) == Some(entry.identity.package_id_str()) {
+                entry.existing = match (known.fingerprint, current_fp) {
+                    (Some(prev), Some(fp)) if prev == fp => ExistingMatch::Unchanged,
+                    (Some(prev), Some(_)) => ExistingMatch::Changed { previous: prev },
+                    _ => ExistingMatch::SameIdentity,
+                };
+            } else if known.kind == entry.kind && known.name == entry.name {
+                entry
+                    .conflicts
+                    .push(NameConflict::AlreadyInstalled { scope: known.scope, package_id: known.package_id.clone() });
+            }
+        }
+        if entry.kind == ForeignKind::Command && is_builtin_command(&entry.name) {
+            entry.conflicts.push(NameConflict::BuiltinCommand);
+        }
+        for (other_idx, (kind, name, tool, scope, place, source_file, identity)) in peers.iter().enumerate() {
+            if other_idx == idx || *kind != entry.kind || *name != entry.name {
+                continue;
+            }
+            entry.conflicts.push(if *scope != entry.scope {
+                NameConflict::UserAndProject {
+                    tool: *tool,
+                    scope: *scope,
+                    place: *place,
+                    source_file: source_file.clone(),
+                    identity: identity.clone(),
+                }
+            } else {
+                NameConflict::OtherSource {
+                    tool: *tool,
+                    place: *place,
+                    source_file: source_file.clone(),
+                    identity: identity.clone(),
+                }
+            });
+        }
+    }
 }
 
 /// One committed package projected from the ledger for [`project_existing_entries`].
@@ -189,13 +363,19 @@ pub struct CommittedForeignPackage<'a> {
     pub manifest_digest: Sha256Digest,
     pub components: &'a [(LedgerEntryKind, String)],
     pub declared_need_ids: &'a [&'a str],
+    /// Stored secret references currently committed in `package_secrets`.
+    pub stored_secret_refs: &'a BTreeMap<String, String>,
     pub held_credentials: PackageSecretView<'a>,
     pub stored_fingerprint_hex: Option<&'a str>,
+    pub stored_tool_filter_json: Option<&'a str>,
+    /// False while a committed transaction for this package has not yet published its runtime snapshot.
+    pub is_published: bool,
 }
 
 /// Projects committed ledger packages into [`ExistingEntry`] rows for [`crate::foreign::scan`],
 /// recomputing each `local:` foreign package's fingerprint from its opened credentials (or falling
-/// back to its stored fingerprint option when disabled or while the key store is unavailable).
+/// back to its stored fingerprint option ONLY when every declared reference still exists in
+/// `package_secrets` and is waiting rather than cleared or unreadable).
 pub fn project_existing_entries(packages: &[CommittedForeignPackage<'_>]) -> Vec<ExistingEntry> {
     let mut out = Vec::new();
     for package in packages {
@@ -224,26 +404,40 @@ pub fn project_existing_entries(packages: &[CommittedForeignPackage<'_>]) -> Vec
 }
 
 fn committed_fingerprint(package: &CommittedForeignPackage<'_>) -> Option<Sha256Digest> {
-    if !package.key.id.as_str().starts_with("local:") {
+    if !package.is_published || !package.key.id.as_str().starts_with("local:") {
         return None;
     }
     if package.declared_need_ids.is_empty() {
-        return Some(content_fingerprint_of(package.manifest_digest, &[]));
+        return Some(content_fingerprint_of_with_filter(
+            package.manifest_digest,
+            &[],
+            package.stored_tool_filter_json,
+        ));
+    }
+    // Every declared secret must still have a live reference in `package_secrets`; clearing
+    // credentials removes references while leaving options untouched, so never mask that with fallback.
+    if !package.declared_need_ids.iter().all(|need_id| package.stored_secret_refs.contains_key(*need_id)) {
+        return None;
     }
     let mut digests = Vec::with_capacity(package.declared_need_ids.len());
+    let mut any_unopened = false;
     for need_id in package.declared_need_ids {
         match package.held_credentials.state(need_id) {
-            Some(crate::secrets::SecretState::Open(cred)) => {
+            Some(SecretState::Open(cred)) => {
                 digests.push((*need_id, secret_digest(&cred.value)));
             }
-            _ => {
-                digests.clear();
-                break;
+            Some(SecretState::Unreadable) => return None,
+            Some(SecretState::ToOpen | SecretState::WaitingForKeyStore) | None => {
+                any_unopened = true;
             }
         }
     }
-    if digests.len() == package.declared_need_ids.len() {
-        return Some(content_fingerprint_of(package.manifest_digest, &digests));
+    if !any_unopened && digests.len() == package.declared_need_ids.len() {
+        return Some(content_fingerprint_of_with_filter(
+            package.manifest_digest,
+            &digests,
+            package.stored_tool_filter_json,
+        ));
     }
     package.stored_fingerprint_hex.and_then(|hex| Sha256Digest::parse_hex(hex).ok())
 }
@@ -320,6 +514,7 @@ pub struct ForeignBatchItem {
     pub plugin: Result<ConvertedPlugin, ForeignFailure>,
     pub extracted: Vec<ExtractedSecret>,
     pub enabled_in_source: bool,
+    pub tool_filter: SourceToolFilter,
     pub content_fingerprint: Sha256Digest,
 }
 
@@ -346,6 +541,7 @@ pub enum ForeignBatchProgress {
 pub struct ForeignBatchRunner {
     remaining: VecDeque<ForeignBatchItem>,
     imported: usize,
+    succeeded: BTreeSet<ForeignIdentity>,
     failures: BTreeMap<ForeignIdentity, ForeignFailure>,
 }
 
@@ -363,8 +559,13 @@ impl ForeignBatchRunner {
         outcome: Result<bool, ForeignFailure>,
     ) -> ForeignBatchProgress {
         match outcome {
-            Ok(true) => self.imported += 1,
-            Ok(false) => {}
+            Ok(true) => {
+                self.imported += 1;
+                self.succeeded.insert(identity);
+            }
+            Ok(false) => {
+                self.succeeded.insert(identity);
+            }
             Err(reason) => {
                 self.failures.insert(identity, reason);
             }
@@ -382,6 +583,10 @@ impl ForeignBatchRunner {
         ForeignBatchProgress::Finished(outcome)
     }
 
+    pub fn succeeded(&self) -> &BTreeSet<ForeignIdentity> {
+        &self.succeeded
+    }
+
     pub fn failures(&self) -> &BTreeMap<ForeignIdentity, ForeignFailure> {
         &self.failures
     }
@@ -389,10 +594,14 @@ impl ForeignBatchRunner {
     pub fn into_failures(self) -> BTreeMap<ForeignIdentity, ForeignFailure> {
         self.failures
     }
+
+    pub fn into_settlement(self) -> (BTreeSet<ForeignIdentity>, BTreeMap<ForeignIdentity, ForeignFailure>) {
+        (self.succeeded, self.failures)
+    }
 }
 
 /// Pure domain state machine for one window's foreign-import dialog: selection defaults, rescan
-/// reconciliation, double-press suppression while importing, and retrying only failed entries.
+/// reconciliation, double-press suppression while importing or loading, and retrying only failed entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForeignImportSession {
     phase: ForeignImportPhase,
@@ -433,11 +642,25 @@ impl ForeignImportSession {
         true
     }
 
-    /// Applies a fresh [`ScanReport`], assigns deterministic install names, reconciles selection
-    /// (preserving choices on rescan and re-selecting failed entries that are still importable so
-    /// the user's next press retries only what failed), and moves to [`ForeignImportPhase::Ready`].
-    pub fn apply_scan(&mut self, report: ScanReport, existing: &[ExistingEntry], preserve_selection: bool) {
-        let install_names = assign_install_names(&report.entries, existing);
+    /// Rolls back a scan whose background job could not be queued.
+    pub fn cancel_scan(&mut self) {
+        if self.phase == ForeignImportPhase::Loading {
+            self.phase = if self.report.is_some() { ForeignImportPhase::Ready } else { ForeignImportPhase::Idle };
+        }
+    }
+
+    /// Applies a fresh [`ScanReport`], settles install names, agent references and fingerprints
+    /// against `existing`, reconciles selection (preserving choices on rescan and re-selecting
+    /// failed entries that are still importable so the user's next press retries only what failed),
+    /// and moves to [`ForeignImportPhase::Ready`].
+    pub fn apply_scan(&mut self, mut report: ScanReport, existing: &[ExistingEntry], preserve_selection: bool) {
+        settle_batch(&mut report.entries, existing);
+        let install_names: BTreeMap<ForeignIdentity, String> = report
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.outcome, EntryOutcome::Importable(_)))
+            .map(|entry| (entry.identity.clone(), entry.install_name.clone()))
+            .collect();
         let had_entries = self.report.as_ref().is_some_and(|prev| !prev.entries.is_empty());
         let mut selected: BTreeSet<ForeignIdentity> = if preserve_selection && had_entries {
             report
@@ -462,9 +685,9 @@ impl ForeignImportSession {
         self.phase = ForeignImportPhase::Ready;
     }
 
-    /// Toggles selection of the entry at `index`; ignored while importing or if not importable.
+    /// Toggles selection of the entry at `index`; ignored unless [`ForeignImportPhase::Ready`] or if not importable.
     pub fn toggle(&mut self, index: usize) {
-        if self.phase == ForeignImportPhase::Importing {
+        if self.phase != ForeignImportPhase::Ready {
             return;
         }
         let Some(entry) = self.report.as_ref().and_then(|report| report.entries.get(index)) else { return };
@@ -476,10 +699,11 @@ impl ForeignImportSession {
         }
     }
 
-    /// Starts an import batch over every selected, importable entry. A second press while already
-    /// importing (or when nothing is selected) returns `None`.
+    /// Starts an import batch over every selected, importable entry. Only allowed in
+    /// [`ForeignImportPhase::Ready`]; a second press while importing or while a rescan is loading
+    /// returns `None`.
     pub fn take_batch(&mut self) -> Option<ForeignBatchRunner> {
-        if self.phase == ForeignImportPhase::Importing {
+        if self.phase != ForeignImportPhase::Ready {
             return None;
         }
         let report = self.report.as_ref()?;
@@ -489,7 +713,7 @@ impl ForeignImportSession {
                 continue;
             }
             let EntryOutcome::Importable(item) = &entry.outcome else { continue };
-            let install_name = self.install_names.get(&entry.identity).cloned().unwrap_or_else(|| entry.name.clone());
+            let install_name = self.install_names.get(&entry.identity).cloned().unwrap_or_else(|| entry.install_name.clone());
             let plugin = plugin_for_install(entry, &install_name).ok_or(ForeignFailure::InvalidDefinition);
             remaining.push_back(ForeignBatchItem {
                 identity: entry.identity.clone(),
@@ -498,6 +722,7 @@ impl ForeignImportSession {
                 plugin,
                 extracted: item.secrets.clone(),
                 enabled_in_source: !item.disabled_in_source,
+                tool_filter: item.tool_filter.clone(),
                 content_fingerprint: item.content_fingerprint,
             });
         }
@@ -506,16 +731,19 @@ impl ForeignImportSession {
         }
         self.failures.clear();
         self.phase = ForeignImportPhase::Importing;
-        Some(ForeignBatchRunner { remaining, imported: 0, failures: BTreeMap::new() })
+        Some(ForeignBatchRunner { remaining, imported: 0, succeeded: BTreeSet::new(), failures: BTreeMap::new() })
     }
 
-    /// Settles a finished batch. Returns `true` when the caller should rescan so failed entries
-    /// stay visible and selected while succeeded entries become settled.
+    /// Settles a finished batch, immediately removing succeeded entries from the selection so they
+    /// cannot be re-taken before a rescan settles. Returns `true` when the caller should rescan so
+    /// failed entries stay visible and selected while succeeded entries become settled.
     pub fn finish_batch(
         &mut self,
         outcome: ForeignBatchOutcome,
+        succeeded: &BTreeSet<ForeignIdentity>,
         failures: BTreeMap<ForeignIdentity, ForeignFailure>,
     ) -> bool {
+        self.selected.retain(|id| !succeeded.contains(id));
         self.failures = failures;
         match outcome {
             ForeignBatchOutcome::AllSucceeded { .. } => {
@@ -529,7 +757,8 @@ impl ForeignImportSession {
         }
     }
 
-    /// Aborts an in-flight batch (for example after an account switch or lost task) back to Ready.
+    /// Aborts an in-flight batch (for example when the queue refuses the job, after an account
+    /// switch, or after a lost task) back to Ready.
     pub fn abort_batch(&mut self) {
         if self.phase == ForeignImportPhase::Importing {
             self.phase = ForeignImportPhase::Ready;
@@ -639,8 +868,11 @@ mod tests {
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
+            stored_secret_refs: &refs,
             held_credentials: secrets.of(&key),
             stored_fingerprint_hex: None,
+            stored_tool_filter_json: None,
+            is_published: true,
         }]);
         let expected_fp = content_fingerprint_of(
             manifest_digest,
@@ -661,7 +893,7 @@ mod tests {
             ForeignInstallDecision::Commit
         );
 
-        // When the package is off (no opened secret), projection falls back to the stored option hex.
+        // When the package is off (no opened secret) but refs are still intact, projection falls back to the stored option hex.
         let empty = PackageSecrets::default();
         let fallback_hex = expected_fp.to_hex();
         let projected_off = project_existing_entries(&[CommittedForeignPackage {
@@ -669,10 +901,28 @@ mod tests {
             manifest_digest,
             components: &components,
             declared_need_ids: &["token"],
+            stored_secret_refs: &refs,
             held_credentials: empty.of(&key),
             stored_fingerprint_hex: Some(&fallback_hex),
+            stored_tool_filter_json: None,
+            is_published: true,
         }]);
         assert_eq!(projected_off[0].fingerprint, Some(expected_fp));
+
+        // When credentials were cleared (`stored_secret_refs` is empty), fallback is NOT used so re-import is allowed.
+        let cleared_refs = BTreeMap::new();
+        let projected_cleared = project_existing_entries(&[CommittedForeignPackage {
+            key: &key,
+            manifest_digest,
+            components: &components,
+            declared_need_ids: &["token"],
+            stored_secret_refs: &cleared_refs,
+            held_credentials: empty.of(&key),
+            stored_fingerprint_hex: Some(&fallback_hex),
+            stored_tool_filter_json: None,
+            is_published: true,
+        }]);
+        assert_eq!(projected_cleared[0].fingerprint, None);
     }
 
     #[test]
@@ -734,20 +984,31 @@ mod tests {
             runner.record_step(second.identity.clone(), Ok(true)),
             ForeignBatchProgress::Finished(ForeignBatchOutcome::Partial { imported: 1, failed: 1 })
         );
+        let (succeeded, failures) = runner.into_settlement();
         let should_rescan =
-            session.finish_batch(ForeignBatchOutcome::Partial { imported: 1, failed: 1 }, runner.into_failures());
+            session.finish_batch(ForeignBatchOutcome::Partial { imported: 1, failed: 1 }, &succeeded, failures);
         assert!(should_rescan);
         assert_eq!(session.phase(), ForeignImportPhase::Loading);
 
         // Rescan sees second entry already committed (Unchanged) and first entry still New.
-        let second_fp = second.content_fingerprint;
-        let existing_after = vec![ExistingEntry {
-            kind: ForeignKind::McpServer,
-            name: second.install_name.clone(),
-            scope: second.scope,
-            package_id: second.identity.package_id(),
-            fingerprint: Some(second_fp),
-        }];
+        let second_accepted = second.plugin.unwrap().accept().unwrap();
+        let second_key = PackageKey {
+            id: second_accepted.definition.id.clone(),
+            scope: InstallScope::Project { project_id: codepuppy_contracts::entities::ProjectId::new("proj").unwrap() },
+        };
+        let empty_refs = BTreeMap::new();
+        let empty_secrets = PackageSecrets::default();
+        let existing_after = project_existing_entries(&[CommittedForeignPackage {
+            key: &second_key,
+            manifest_digest: second_accepted.definition.digest,
+            components: &[(LedgerEntryKind::Mcp, second.install_name.clone())],
+            declared_need_ids: &[],
+            stored_secret_refs: &empty_refs,
+            held_credentials: empty_secrets.of(&second_key),
+            stored_fingerprint_hex: None,
+            stored_tool_filter_json: None,
+            is_published: true,
+        }]);
         let report_2 = scan(&ScanInput {
             open_project: Some(String::from("/proj")),
             files: vec![file],
@@ -762,5 +1023,114 @@ mod tests {
         let retried = retry_runner.next_item().unwrap();
         assert_eq!(retried.identity, first.identity);
         assert!(retry_runner.next_item().is_none());
+    }
+
+    #[test]
+    fn unreadable_secret_is_not_masked_by_stored_fingerprint() {
+        let key = PackageKey { id: PackageId::new("local:0123456789abcdef").unwrap(), scope: InstallScope::Global };
+        let manifest_digest = Sha256Digest::hash_bytes(b"manifest-v1");
+        let mut secrets = PackageSecrets::default();
+        let refs = BTreeMap::from([(String::from("token"), String::from("{file:/store/p/tx1/token}"))]);
+        secrets.follow([crate::secrets::CommittedSecrets { key: key.clone(), is_on: true, refs: &refs }]);
+        let need = SecretNeed {
+            key: key.clone(),
+            entry: String::from("token"),
+            reference: String::from("{file:/store/p/tx1/token}"),
+        };
+        secrets.settle(SecretOutcome::Completed { opened: Vec::new(), unreadable: vec![need] });
+        let stored_fp = content_fingerprint_of(manifest_digest, &[("token", Sha256Digest::hash_bytes(b"old"))]).to_hex();
+        let components = [(LedgerEntryKind::Mcp, String::from("notes"))];
+        let projected = project_existing_entries(&[CommittedForeignPackage {
+            key: &key,
+            manifest_digest,
+            components: &components,
+            declared_need_ids: &["token"],
+            stored_secret_refs: &refs,
+            held_credentials: secrets.of(&key),
+            stored_fingerprint_hex: Some(&stored_fp),
+            stored_tool_filter_json: None,
+            is_published: true,
+        }]);
+        assert_eq!(projected[0].fingerprint, None, "unreadable secret must not be treated as still present");
+    }
+
+    #[test]
+    fn finish_batch_drops_succeeded_and_loading_blocks_take_batch() {
+        let file = mcp_source(
+            PlaceId::ClaudeProjectMcp,
+            "/proj/.mcp.json",
+            r#"{"mcpServers":{"alpha":{"command":"npx","args":["-y","@a/alpha"]},"beta":{"command":"npx","args":["-y","@a/beta"]}}}"#,
+        );
+        let report = scan(&ScanInput {
+            open_project: Some(String::from("/proj")),
+            files: vec![file],
+            existing: Vec::new(),
+        });
+        let mut session = ForeignImportSession::default();
+        assert!(session.begin_scan());
+        session.apply_scan(report, &[], false);
+        let mut runner = session.take_batch().unwrap();
+        let first = runner.next_item().unwrap();
+        assert_eq!(
+            runner.record_step(first.identity.clone(), Err(ForeignFailure::WriteFailed)),
+            ForeignBatchProgress::Continue
+        );
+        let second = runner.next_item().unwrap();
+        assert_eq!(
+            runner.record_step(second.identity.clone(), Ok(true)),
+            ForeignBatchProgress::Finished(ForeignBatchOutcome::Partial { imported: 1, failed: 1 })
+        );
+        let (succeeded, failures) = runner.into_settlement();
+        assert!(session.finish_batch(ForeignBatchOutcome::Partial { imported: 1, failed: 1 }, &succeeded, failures));
+        assert_eq!(session.phase(), ForeignImportPhase::Loading);
+        assert!(!session.selected().contains(&second.identity), "succeeded item must leave selection on settle");
+        assert!(session.take_batch().is_none(), "must not build a batch from stale report while Loading");
+    }
+
+    #[test]
+    fn apply_scan_fingerprint_matches_projected_renamed_entry() {
+        let file = mcp_source(
+            PlaceId::ClaudeProjectMcp,
+            "/proj/.mcp.json",
+            r#"{"mcpServers":{"docs":{"command":"npx","args":["-y","@a/docs"]}}}"#,
+        );
+        let report = scan(&ScanInput {
+            open_project: Some(String::from("/proj")),
+            files: vec![file],
+            existing: Vec::new(),
+        });
+        let existing = vec![ExistingEntry {
+            kind: ForeignKind::McpServer,
+            name: String::from("docs"),
+            scope: ForeignScope::User,
+            package_id: Some(PackageId::new("acme:docs").unwrap()),
+            fingerprint: None,
+        }];
+        let mut session = ForeignImportSession::default();
+        session.apply_scan(report, &existing, false);
+        let mut runner = session.take_batch().unwrap();
+        let item = runner.next_item().unwrap();
+        assert_eq!(item.install_name, "docs-project");
+        let accepted = item.plugin.unwrap().accept().unwrap();
+        let key = PackageKey {
+            id: accepted.definition.id.clone(),
+            scope: InstallScope::Project { project_id: codepuppy_contracts::entities::ProjectId::new("proj").unwrap() },
+        };
+        let empty_refs = BTreeMap::new();
+        let projected = project_existing_entries(&[CommittedForeignPackage {
+            key: &key,
+            manifest_digest: accepted.definition.digest,
+            components: &[(LedgerEntryKind::Mcp, item.install_name.clone())],
+            declared_need_ids: &[],
+            stored_secret_refs: &empty_refs,
+            held_credentials: PackageSecrets::default().of(&key),
+            stored_fingerprint_hex: None,
+            stored_tool_filter_json: None,
+            is_published: true,
+        }]);
+        assert_eq!(
+            decide_foreign_install(&projected, ForeignScope::Project, &accepted.definition.id, item.content_fingerprint),
+            ForeignInstallDecision::AlreadyCommitted
+        );
     }
 }

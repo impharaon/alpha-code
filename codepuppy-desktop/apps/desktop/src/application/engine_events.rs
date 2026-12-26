@@ -465,6 +465,8 @@ impl HostCore {
             let news = &mut self.server.news;
             news.left_open.extend(news.histories.forget_all());
             news.left_open.extend(news.opened.keys().cloned());
+        }
+        if is_lost || is_gone {
             self.end_unanswered();
             for request in self.approvals.view().asked_by_engine(None) {
                 self.approval_over(request);
@@ -809,7 +811,7 @@ impl HostCore {
         match listed {
             Some(Ok(listing)) => {
                 self.server.news.chats_failed = false;
-                self.chats_heard(listing);
+                self.conversation.chats_heard(listing);
             }
             Some(Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) | None => self.chats_unlisted(None),
             Some(Err(_)) => {

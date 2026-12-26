@@ -961,9 +961,15 @@ impl SessionService {
         if was_on_its_way {
             self.comes_back(&message_id);
         }
-        // One that was not the last has nothing left to reconcile and is dropped; the caller still learns of the
-        // refusal.
-        if self.snapshot.latest.get(&key) != Some(&message_id) {
+        // One that was not the last (or whose window already closed) has nothing left to reconcile on a page and is
+        // dropped; the caller still learns of the refusal and parks it for the chat.
+        let landed_key = self.snapshot.submissions.get(&message_id).map(|record| record.key.clone()).unwrap_or(key);
+        if self.closed.contains(&landed_key.window) {
+            if self.snapshot.latest.get(&landed_key) == Some(&message_id) {
+                self.snapshot.latest.remove(&landed_key);
+            }
+            self.snapshot.submissions.remove(&message_id);
+        } else if self.snapshot.latest.get(&landed_key) != Some(&message_id) {
             self.snapshot.submissions.remove(&message_id);
         }
         Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
@@ -1855,7 +1861,8 @@ impl SessionService {
                 self.go_on_with(session, last);
             }
         }
-        let admitted_tier = PermissionTier::from_agent_name(submission.agent.as_deref());
+        let admitted_tier = tier_of_submission(submission)
+            .unwrap_or_else(|| PermissionTier::from_agent_name(submission.agent.as_deref()));
         let tier_still_current = submission
             .session_id
             .as_ref()

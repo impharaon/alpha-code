@@ -853,10 +853,8 @@ impl CloudJobService {
                     cause: AmbiguousCause::Transport,
                 });
             }
-            let (next, _) = flight
-                .done
-                .wait_timeout(guard, Duration::from_millis(10))
-                .unwrap_or_else(PoisonError::into_inner);
+            let (next, _) =
+                flight.done.wait_timeout(guard, Duration::from_millis(10)).unwrap_or_else(PoisonError::into_inner);
             guard = next;
         }
     }
@@ -971,11 +969,7 @@ impl CloudJobService {
     /// Reads the raw bytes of `artifact` for the current account (free read). On a definite 401,
     /// renews once while the epoch is still current. Freezes with [`DomainError::StaleEpoch`] if
     /// the account changed while the download was in flight.
-    pub fn read_artifact_bytes(
-        &self,
-        artifact: &ArtifactRef,
-        ctx: &CloudContext<'_>,
-    ) -> Result<Vec<u8>, DomainError> {
+    pub fn read_artifact_bytes(&self, artifact: &ArtifactRef, ctx: &CloudContext<'_>) -> Result<Vec<u8>, DomainError> {
         let epoch = ctx.account.current_epoch();
         let mut read = ctx.transport.read_artifact(epoch, artifact);
         if read == Err(MutationFailure::definite(CloudFailure::Unauthorized))
@@ -1012,8 +1006,7 @@ impl CloudJobService {
     ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
         let abandoned = || ctx.transport.is_cancelled() && !shared_flight.is_some_and(VisionFlight::has_waiters);
         let request_id = request.request_id();
-        let is_known_by_key =
-            request.route() == CloudRoute::JobDispatch && !ctx.transport.looks_up_requests();
+        let is_known_by_key = request.route() == CloudRoute::JobDispatch && !ctx.transport.looks_up_requests();
         let prior_attempts = self.run(request_id).map_or(0, |run| run.attempts);
         if !is_known_by_key {
             let obs = ctx.transport.send_observed(request);
@@ -1038,11 +1031,8 @@ impl CloudJobService {
             }
             return obs.answer;
         }
-        let local_limit = if prior_attempts >= DISPATCH_MAX_ATTEMPTS {
-            1
-        } else {
-            DISPATCH_MAX_ATTEMPTS - prior_attempts
-        };
+        let local_limit =
+            if prior_attempts >= DISPATCH_MAX_ATTEMPTS { 1 } else { DISPATCH_MAX_ATTEMPTS - prior_attempts };
         let mut local_tries: u32 = 0;
         let mut paid_attempts = prior_attempts;
         let mut renewed_once = false;
@@ -1069,9 +1059,7 @@ impl CloudJobService {
                         renewed_once = true;
                         continue;
                     }
-                    return Err(
-                        last_ambiguous.unwrap_or_else(|| MutationFailure::definite(CloudFailure::Unauthorized))
-                    );
+                    return Err(last_ambiguous.unwrap_or_else(|| MutationFailure::definite(CloudFailure::Unauthorized)));
                 }
                 Err(MutationFailure::Definite { error }) => {
                     if let Some(ambiguous) = last_ambiguous
@@ -1468,7 +1456,11 @@ impl CloudJobService {
         match answer {
             Ok(CloudAnswer::Accepted { job }) => {
                 let accepted_at = ctx.clock.now_utc();
-                self.set_state_post_answer(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage);
+                self.set_state_post_answer(
+                    &request_id,
+                    PendingState::Accepted { job: job.clone(), accepted_at },
+                    ctx.storage,
+                );
                 Ok(DispatchOutcome::Accepted { request_id, job })
             }
             Ok(CloudAnswer::Body(body)) => {
@@ -1485,8 +1477,7 @@ impl CloudJobService {
                     return Ok(DispatchOutcome::Unconfirmed { request_id, cause });
                 }
                 let is_here = ctx.account.current_epoch() == request.epoch();
-                let abandoned =
-                    ctx.transport.is_cancelled() && !shared_flight.is_some_and(VisionFlight::has_waiters);
+                let abandoned = ctx.transport.is_cancelled() && !shared_flight.is_some_and(VisionFlight::has_waiters);
                 let finding = if is_here && !abandoned && ctx.transport.looks_up_requests() {
                     ctx.transport.reconcile_by_request_id(request.epoch(), &request_id)
                 } else {

@@ -539,13 +539,8 @@ impl HostCore {
     fn has_to_follow(&self, send: &mut WaitingSend) -> bool {
         let submission = send.prepared.submission();
         let before = submission.session_id.as_ref().and_then(|chat| self.conversation.snapshot().call_in(chat));
-        send.follows = before.is_some() || may_call(submission) && self.free_command_lane().is_none();
+        send.follows = before.is_some() || may_call(submission) && self.kernel.lanes.free_command().is_none();
         send.follows
-    }
-
-    fn free_command_lane(&self) -> Option<LaneName> {
-        let lanes = LaneName::COMMANDS.into_iter().zip(&self.kernel.lanes.command);
-        lanes.into_iter().find(|(_, lane)| lane.pending() == 0).map(|(name, _)| name)
     }
 
     /// The lane `submission` goes out on, and what one that may be a command waits for there: what the prompt lane
@@ -554,7 +549,7 @@ impl HostCore {
         &mut self,
         submission: &PromptSubmissionSnapshot,
     ) -> Result<(LaneName, Option<Receiver<()>>), HostError> {
-        let Some(lane) = self.free_command_lane().filter(|_| may_call(submission)) else {
+        let Some(lane) = self.kernel.lanes.free_command().filter(|_| may_call(submission)) else {
             return Ok((LaneName::Prompt, None));
         };
         let (passed, turn) = mpsc::channel();

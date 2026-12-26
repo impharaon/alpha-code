@@ -415,6 +415,42 @@ impl ConversationScope {
         let waits = self.session.snapshot().elicitations.contains_key(&id);
         result.err().filter(|failure| waits && *failure == ControlFailure::EngineOffline).map(HostError::from)
     }
+
+    /// Replaces the text of the draft of `key`.
+    pub(super) fn write_draft(&mut self, key: DraftKey, text: String) -> Result<(), HostError> {
+        self.session.apply(codepuppy_session::Command::EditDraft { key, text })?;
+        Ok(())
+    }
+
+    /// Adds `typed` to the draft of `key`.
+    pub(super) fn append_draft(&mut self, key: &DraftKey, typed: &str) -> Result<(), HostError> {
+        self.session.apply(codepuppy_session::Command::AppendToDraft { key: key.clone(), typed: typed.to_owned() })?;
+        Ok(())
+    }
+
+    pub(super) fn delete_backward(&mut self, key: &DraftKey) -> Result<(), HostError> {
+        self.session.apply(codepuppy_session::Command::DeleteBackward { key: key.clone() })?;
+        Ok(())
+    }
+
+    /// The chat of `key` goes on with `pick`.
+    pub(super) fn pick_for_chat(&mut self, key: DraftKey, pick: codepuppy_session::ModelPick) {
+        // A pick only replaces the one before; it cannot fail.
+        self.session.apply(codepuppy_session::Command::PickModel { key, pick }).ok();
+    }
+
+    /// Throws away every draft `window` composed.
+    pub(super) fn discard_drafts(&mut self, window: WindowId) {
+        // Discarding drafts cannot fail.
+        self.session.apply(codepuppy_session::Command::WindowClosed { window }).ok();
+        self.unsent.retain(|key, _| key.window != window);
+    }
+
+    /// The engine listed its projects and chats.
+    pub(super) fn chats_heard(&mut self, listing: codepuppy_session::ChatListing) {
+        // Hearing of them cannot fail.
+        self.session.apply(codepuppy_session::Command::ChatsListed(listing)).ok();
+    }
 }
 
 impl Own<'_, ConversationScope> {
@@ -529,37 +565,6 @@ impl HostCore {
         self.conversation.snapshot().drafts.get(key).map_or("", |draft| draft.text.as_str())
     }
 
-    /// Replaces the text of the draft of `key`.
-    pub(super) fn write_draft(&mut self, key: DraftKey, text: String) -> Result<(), HostError> {
-        self.conversation.session.apply(codepuppy_session::Command::EditDraft { key, text })?;
-        Ok(())
-    }
-
-    /// Adds `typed` to the draft of `key`.
-    pub(super) fn append_draft(&mut self, key: &DraftKey, typed: &str) -> Result<(), HostError> {
-        let (key, typed) = (key.clone(), typed.to_owned());
-        self.conversation.session.apply(codepuppy_session::Command::AppendToDraft { key, typed })?;
-        Ok(())
-    }
-
-    pub(super) fn delete_backward(&mut self, key: &DraftKey) -> Result<(), HostError> {
-        self.conversation.session.apply(codepuppy_session::Command::DeleteBackward { key: key.clone() })?;
-        Ok(())
-    }
-
-    /// The chat of `key` goes on with `pick`.
-    pub(super) fn pick_for_chat(&mut self, key: DraftKey, pick: codepuppy_session::ModelPick) {
-        // A pick only replaces the one before; it cannot fail.
-        self.conversation.session.apply(codepuppy_session::Command::PickModel { key, pick }).ok();
-    }
-
-    /// Throws away every draft `window` composed.
-    pub(super) fn discard_drafts(&mut self, window: WindowId) {
-        // Discarding drafts cannot fail.
-        self.conversation.session.apply(codepuppy_session::Command::WindowClosed { window }).ok();
-        self.conversation.unsent.retain(|key, _| key.window != window);
-    }
-
     /// `window` typed `text` as the path of a file to attach.
     pub(super) fn type_attachment(&mut self, window: WindowId, text: String) {
         if let Some(part) = self.own::<ConversationScope>().window(window) {
@@ -643,12 +648,6 @@ impl HostCore {
         let timelines = &self.conversation.snapshot().timelines;
         let waiting = timelines.iter().filter(|(_, timeline)| timeline.awaiting_snapshot());
         waiting.map(|(session, _)| session.clone()).collect()
-    }
-
-    /// The engine listed its projects and chats.
-    pub(super) fn chats_heard(&mut self, listing: codepuppy_session::ChatListing) {
-        // Hearing of them cannot fail.
-        self.conversation.session.apply(codepuppy_session::Command::ChatsListed(listing)).ok();
     }
 
     /// The chat `session` is called `name` from now on.
@@ -1406,7 +1405,7 @@ impl DesktopHost {
         let composed = core.own::<ConversationScope>().window(window).and_then(|part| part.composing.take());
         if let Some(key) = composed.and_then(|composed| composed.of).or_else(|| core.draft_key(window)) {
             // A refused edit leaves the draft as it was.
-            core.append_draft(&key, text).ok();
+            core.conversation.append_draft(&key, text).ok();
         }
     }
 
@@ -1459,7 +1458,7 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
                 core.windows.redraw(window);
-                core.write_draft(key, text)?;
+                core.conversation.write_draft(key, text)?;
                 core.composer_typed(window);
                 return Ok(());
             }

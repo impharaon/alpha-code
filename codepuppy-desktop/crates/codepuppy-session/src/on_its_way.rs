@@ -553,6 +553,12 @@ impl SessionService {
         if comments.is_sure {
             self.snapshot.comments_back(&to, &comments);
         }
+        if let Some(tier) = prepared.submission.tier
+            && !self.snapshot.chosen_tiers.contains_key(&to)
+            && self.snapshot.tier(&to) != Some(tier)
+        {
+            self.snapshot.chosen_tiers.insert(to.clone(), tier);
+        }
         self.snapshot.keep_unsent(&to, &mut self.typed);
         self.let_go(key);
         to

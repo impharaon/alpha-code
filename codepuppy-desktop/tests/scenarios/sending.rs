@@ -1474,3 +1474,280 @@ fn relocated_queued_message_still_in_inbox_retries_withdraw_once_then_stays_in_o
     );
     setup.end();
 }
+
+/// Joints a + b: `keeps_out_of_the_fence_of` is asked again for the next engine after a move (so a second
+/// folder takeback while `gen2` starts skips `gen2` and sends once on `gen3`), and the message carries its
+/// submitted tier across the move, an app restart, and a going back (`EditMessage` / `Revert`).
+#[test]
+fn relocated_queued_message_rechecks_fence_on_second_takeback_and_preserves_tier_across_restart_and_revert() {
+    use codepuppy_contracts::entities::PartId;
+    use codepuppy_contracts::permissions::{ASK_AGENT, READONLY_AGENT};
+    use codepuppy_session::composer::ENGINE_AGENT;
+    use codepuppy_session::dock::InboxEvent;
+    use codepuppy_session::timeline::{
+        HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, TextPart, TimelineEvent,
+    };
+    use codepuppy_session::{LastAgent, ReconcileOutcome};
+    use codepuppy_ui::host::Env;
+
+    let root = TempRoot::new("send-second-takeback-and-tier", BuildChannel::Dev);
+    let setup = RetiringSetup::start(&root, true, false);
+    setup.outside.engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent, ReconcileOutcome::Absent]);
+    setup.outside.engine.take_folder_back();
+    poll_until(&setup.host, "withdrawn and probed absent on gen 1", |host| {
+        setup.outside.engine.probed_by_generation.lock().unwrap().len() == 2
+            && host.page(setup.w1).unwrap().find(HELD).is_some()
+    });
+
+    // Hold gen 2 start so gen 2 captures taken_back == 1, then take a folder back AGAIN before releasing gen 2.
+    let starts_gate = setup.outside.engine.hold_starts();
+    let _open_starts = OpenOnDrop(Arc::clone(&starts_gate));
+    setup.report_gen1(
+        &setup.ses_a,
+        &setup.dir_a,
+        3,
+        TimelineEvent::Inbox(InboxEvent::Cancelled { id: setup.item_a.clone() }),
+    );
+    setup.report_gen1(
+        &setup.ses_b,
+        &setup.dir_b,
+        3,
+        TimelineEvent::Inbox(InboxEvent::Cancelled { id: setup.item_b.clone() }),
+    );
+    setup.report_gen1(&setup.ses_a, &setup.dir_a, 4, TimelineEvent::ExecutionIdle);
+    setup.report_gen1(&setup.ses_b, &setup.dir_b, 4, TimelineEvent::ExecutionIdle);
+    poll_until(&setup.host, "gen 2 entered start gate", |_| starts_gate.entered() >= 1);
+
+    // Second takeback makes gen 2 outdated too; `keeps_out_of_the_fence_of(gen2)` must reject gen 2 and land on gen 3.
+    setup.outside.engine.take_folder_back();
+    starts_gate.open();
+
+    poll_until(&setup.host, "both queued messages sent on gen 3", |_| {
+        setup.outside.engine.submitted_by_generation.lock().unwrap().iter().filter(|(g, _)| *g != setup.gen1).count()
+            == 2
+    });
+    setup.host.flush_background();
+
+    let later_gens: Vec<_> =
+        setup.outside.engine.started().into_iter().map(|s| s.generation).filter(|g| *g > setup.gen1).collect();
+    assert!(
+        later_gens.len() >= 2,
+        "outdated gen 2 and gen 3 must both have started after {:?}: {later_gens:?}",
+        setup.gen1
+    );
+    let (gen2, gen3) = (later_gens[0], later_gens[1]);
+    assert!(gen3 > gen2, "gen 3 ({gen3:?}) must follow outdated gen 2 ({gen2:?})");
+    let after_gen1: Vec<_> = setup
+        .outside
+        .engine
+        .submitted_by_generation
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(g, _)| *g != setup.gen1)
+        .cloned()
+        .collect();
+    assert!(
+        after_gen1.iter().all(|(g, _)| *g != gen2 && *g == gen3),
+        "nothing may be sent to outdated gen 2 ({gen2:?}); both land once on gen 3 ({gen3:?}): {after_gen1:?}"
+    );
+    let moved_a = after_gen1.iter().find(|(_, s)| s.session_id == Some(setup.ses_a.clone())).map(|(_, s)| s).unwrap();
+    let moved_b = after_gen1.iter().find(|(_, s)| s.session_id == Some(setup.ses_b.clone())).map(|(_, s)| s).unwrap();
+    assert_eq!((moved_a.tier, moved_a.agent.as_deref()), (Some(PermissionTier::Ask), Some(ASK_AGENT)));
+    assert_eq!((moved_b.tier, moved_b.agent.as_deref()), (Some(PermissionTier::ReadOnly), Some(READONLY_AGENT)));
+    let key_a = setup.host.draft_key(setup.w1).unwrap();
+    assert_eq!(setup.host.session_snapshot().submitted_tier(&key_a), Some(PermissionTier::Ask));
+    assert_eq!(setup.host.session_snapshot().tier(&key_a), Some(PermissionTier::Ask));
+
+    let msg_a_id = moved_a.message_id.clone();
+    let dir_a = setup.dir_a.clone();
+    let ses_a = setup.ses_a.clone();
+    setup.end();
+
+    // Restart over the same data root: history restores the last submitted tier (`Ask`), and going back (`EditMessage`)
+    // then sending in `Auto` switches the engine explicitly to `Auto` (`build`) and shows `Auto`.
+    let outside2 = computer(&[CHAT, REASONER]);
+    run_with_a_key(&outside2, &root);
+    let host2 = outside2.compose(&root, CompositionProfile::Production).unwrap().desktop_host(config(&outside2));
+    let shell_a = host2.open_window_in(dir_a);
+    let wa = shell_a.window();
+    let mut rta = Box::new(shell_a.headless(VIEWPORT, Env::new(false, 2.0)));
+    rta.frame(0.0);
+    poll_until(&host2, "restart ready", |host| {
+        host.chat(wa).is_some() && host.schedule_l2_restore() && host.pending_background_jobs() == 0
+    });
+    host2.open_chat_session(wa, Some(ses_a.clone())).unwrap();
+    host2.flush_background();
+    let restart_gen = outside2
+        .engine
+        .starts
+        .lock()
+        .unwrap()
+        .first()
+        .map(|s| s.generation)
+        .unwrap_or_else(|| codepuppy_contracts::entities::EngineGeneration::new(1));
+    host2
+        .session_history(
+            ses_a.clone(),
+            HistorySnapshot {
+                generation: restart_gen,
+                seq: EventSeq::new(5),
+                messages: vec![HistoryMessage {
+                    id: msg_a_id.clone(),
+                    role: MessageRole::User,
+                    turn_id: None,
+                    facts: MessageFacts::default(),
+                    parts: vec![HistoryPart {
+                        id: PartId::new("prt_a1").unwrap(),
+                        payload: PartPayload::Text(TextPart { text: String::from("queued for a") }),
+                    }],
+                }],
+                execution: HistoryExecution::Idle,
+                inbox: Vec::new(),
+                checkpoint: None,
+                last_agent: Some(LastAgent { message_id: msg_a_id.clone(), agent: Some(ASK_AGENT.to_owned()) }),
+                last_model: Some(LastModel {
+                    message_id: msg_a_id.clone(),
+                    model: model_ref(BYOK, CHAT),
+                    variant: None,
+                }),
+            },
+        )
+        .unwrap();
+    host2.flush_background();
+
+    let key_wa = host2.draft_key(wa).unwrap();
+    assert_eq!(host2.session_snapshot().submitted_tier(&key_wa), Some(PermissionTier::Ask), "tier after restart");
+    assert_eq!(host2.session_snapshot().tier(&key_wa), Some(PermissionTier::Ask));
+
+    // Go back (`EditMessage` -> `Revert`), switch tier to `Auto`, and send again: shown tier and run tier are both `Auto`.
+    host2.conversation_action(wa, ConversationAction::EditMessage(msg_a_id)).unwrap();
+    poll_until(&host2, "revert restored text to draft", |host| host.draft(wa) == "queued for a");
+    assert_eq!(host2.session_snapshot().tier(&key_wa), Some(PermissionTier::Ask), "tier preserved on revert");
+
+    host2.conversation_action(wa, ConversationAction::SelectTier(PermissionTier::Auto)).unwrap();
+    host2.conversation_action(wa, ConversationAction::Send).unwrap();
+    poll_until(&host2, "edited message sent after revert", |_| outside2.engine.prompts.submitted().len() == 1);
+    host2.flush_background();
+
+    let sent_after_revert = &outside2.engine.prompts.submitted()[0];
+    assert_eq!(
+        (sent_after_revert.tier, sent_after_revert.agent.as_deref()),
+        (Some(PermissionTier::Auto), Some(ENGINE_AGENT))
+    );
+    assert_eq!(host2.session_snapshot().submitted_tier(&key_wa), Some(PermissionTier::Auto));
+    assert_eq!(host2.session_snapshot().tier(&key_wa), Some(PermissionTier::Auto));
+
+    drop(rta);
+    host2.shutdown(Duration::from_secs(5));
+}
+
+/// Joint c: an approval card waiting for the old engine is ended when that engine retires (even before `gen2`
+/// starts), and when permissions (`ProtectedRoots` credential store) refuse an attachment of the withdrawn
+/// message, it comes back by the single `come_back` rule in both open and windowless chats.
+#[cfg(unix)]
+#[test]
+fn relocated_queued_message_refused_by_permissions_comes_back_and_ends_old_engine_approval_card() {
+    use codepuppy_contracts::entities::{AccountEpoch, ApprovalRequestId};
+    use codepuppy_contracts::primitives::EpochFence;
+    use codepuppy_engine::{EngineApproval, EngineLiveNotification};
+    use codepuppy_session::ReconcileOutcome;
+    use codepuppy_session::dock::InboxEvent;
+    use codepuppy_session::timeline::TimelineEvent;
+    use codepuppy_ui::host::Env;
+
+    let root = TempRoot::new("send-relocate-perm-refused", BuildChannel::Dev);
+    let setup = RetiringSetup::start(&root, true, false);
+
+    // Gen 1 asks an approval card in ses_a while its turn runs.
+    setup.outside.engine.live.report(EngineLiveNotification::ApprovalAsked(EngineApproval {
+        request: ApprovalRequestId::new("per_old_gen1").unwrap(),
+        session: setup.ses_a.clone(),
+        fence: EpochFence { account_epoch: AccountEpoch::new(0), engine_generation: setup.gen1, workspace_id: None },
+        directory: Ok(setup.dir_a.clone()),
+        action: String::from("edit"),
+        resources: vec![String::from("spec_a.md")],
+        save: vec![String::from("spec_a.md")],
+        source: None,
+        metadata: serde_json::Value::Null,
+        message: None,
+    }));
+    poll_until(&setup.host, "old engine approval card shown", |host| host.pending_approvals().len() == 1);
+
+    // Point both attached files at a protected credential file so permissions (`FileCheck::holds_back`) refuse them.
+    let creds_dir = root.compose().layout.path(LayoutKey::Credentials).to_path_buf();
+    std::fs::create_dir_all(&creds_dir).unwrap();
+    let secret = creds_dir.join("kept.json");
+    std::fs::write(&secret, "{}").unwrap();
+    for (dir, name) in [(setup.dir_a.as_str(), "spec_a.md"), (setup.dir_b.as_str(), "notes_b.md")] {
+        let link = Path::new(dir).join(name);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+    }
+
+    setup.outside.engine.prompts.probes.lock().unwrap().extend([ReconcileOutcome::Absent, ReconcileOutcome::Absent]);
+    setup.outside.engine.take_folder_back();
+    poll_until(&setup.host, "withdrawn and probed absent", |host| {
+        setup.outside.engine.probed_by_generation.lock().unwrap().len() == 2
+            && host.page(setup.w1).unwrap().find(HELD).is_some()
+    });
+
+    // Hold gen 2 start while gen 1 finishes its turns and retires: the card waiting for gen 1 must end WITH gen 1.
+    let starts_gate = setup.outside.engine.hold_starts();
+    let _open_starts = OpenOnDrop(Arc::clone(&starts_gate));
+    setup.report_gen1(
+        &setup.ses_a,
+        &setup.dir_a,
+        3,
+        TimelineEvent::Inbox(InboxEvent::Cancelled { id: setup.item_a.clone() }),
+    );
+    setup.report_gen1(
+        &setup.ses_b,
+        &setup.dir_b,
+        3,
+        TimelineEvent::Inbox(InboxEvent::Cancelled { id: setup.item_b.clone() }),
+    );
+    setup.report_gen1(&setup.ses_a, &setup.dir_a, 4, TimelineEvent::ExecutionIdle);
+    setup.report_gen1(&setup.ses_b, &setup.dir_b, 4, TimelineEvent::ExecutionIdle);
+    poll_until(&setup.host, "gen 1 retired and old approval card ended before gen 2 starts", |host| {
+        starts_gate.entered() >= 1 && host.pending_approvals().is_empty()
+    });
+
+    // Let gen 2 become ready: permissions refuse both credential-linked attachments and return both messages intact.
+    starts_gate.open();
+    poll_until(&setup.host, "permissions refused relocated sends and returned drafts", |host| {
+        host.pending_background_jobs() == 0 && host.page(setup.w1).unwrap().find(HELD).is_none()
+    });
+
+    assert!(
+        setup.outside.engine.submitted_by_generation.lock().unwrap().iter().all(|(g, _)| *g == setup.gen1),
+        "permissions refusal must prevent any prompt submission on gen 2"
+    );
+    let tells_credentials = |host: &DesktopHost, window: WindowId, name: &str| {
+        let shown = host.place(window, Place::Notices).map(|node| format!("{node:?}")).unwrap_or_default();
+        let ok = [codepuppy_ui::Locale::ZhCn, codepuppy_ui::Locale::EnUs].into_iter().any(|locale| {
+            let expected = codepuppy_ui::I18nCatalog::new(locale).filled(Message::ConversationFileCredentials, name);
+            shown.contains(&expected)
+        });
+        assert!(ok, "expected credential refusal for {name}, got: {shown}");
+    };
+    assert!(setup.host.pending_approvals().is_empty(), "old engine approval card stays ended");
+    assert_eq!(setup.host.draft(setup.w1), "queued for a");
+    assert_eq!(draft_attachment_names(&setup.host, setup.w1), ["spec_a.md"]);
+    tells_credentials(&setup.host, setup.w1, "spec_a.md");
+
+    // Windowless chat B also got its message, attachment, tier and credential refusal back.
+    let shell3 = setup.host.open_window_in(setup.dir_b.clone());
+    let w3 = shell3.window();
+    let mut rt3 = Box::new(shell3.headless(VIEWPORT, Env::new(false, 2.0)));
+    rt3.frame(0.0);
+    poll_until(&setup.host, "w3 ready", |host| host.chat(w3).is_some());
+    setup.host.open_chat_session(w3, Some(setup.ses_b.clone())).unwrap();
+    let key_w3 = setup.host.draft_key(w3).unwrap();
+    assert_eq!(setup.host.draft(w3), "queued for b");
+    assert_eq!(draft_attachment_names(&setup.host, w3), ["notes_b.md"]);
+    assert_eq!(setup.host.session_snapshot().tier(&key_w3), Some(PermissionTier::ReadOnly));
+    tells_credentials(&setup.host, w3, "notes_b.md");
+    drop(rt3);
+    setup.end();
+}

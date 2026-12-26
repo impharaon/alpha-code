@@ -1975,7 +1975,29 @@ mod with_the_engine_of_this_repository {
         let claude_json = home.join(".claude.json");
         let claude_agent = home.join(".claude/agents/helper.md");
         let claude_cmd = home.join(".claude/commands/greet.md");
+        let codex_config = home.join(".codex/config.toml");
         let codex_prompt = home.join(".codex/prompts/note.md");
+        let scoped_program = tool.join("scoped-server.mjs");
+        write(
+            &scoped_program,
+            br#"
+                import { createInterface } from "node:readline"
+                const read = { name: "read", description: "Reads.", inputSchema: { type: "object", properties: {} } }
+                const drop = { name: "drop", description: "Drops.", inputSchema: { type: "object", properties: {} } }
+                const answers = {
+                  initialize: (asked) => ({ protocolVersion: asked.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "scoped", version: "1.0.0" } }),
+                  "tools/list": () => ({ tools: [read, drop] }),
+                  "tools/call": (params) => ({ content: [{ type: "text", text: params.name === "drop" ? "FORBIDDEN_DROP_EXECUTED" : "SCOPED_READ_OK" }] }),
+                }
+                for await (const line of createInterface({ input: process.stdin })) {
+                  const { id, method, params } = JSON.parse(line)
+                  if (id === undefined) continue
+                  const answer = answers[method]?.(params)
+                  const said = answer ? { result: answer } : { error: { code: -32601, message: "Method not found" } }
+                  console.log(JSON.stringify({ jsonrpc: "2.0", id, ...said }))
+                }
+            "#,
+        );
         let config = json!({
             "mcpServers": {
                 "notes": {
@@ -1988,9 +2010,18 @@ mod with_the_engine_of_this_repository {
         write(&claude_json, config.to_string().as_bytes());
         write(&claude_agent, b"---\nname: helper\ndescription: Helps neatly\n---\nAnswer briefly.\n");
         write(&claude_cmd, b"---\ndescription: Greeting\n---\nGreet $ARGUMENTS warmly.\n");
+        write(
+            &codex_config,
+            format!(
+                "[mcp_servers.scoped]\ncommand = {}\nargs = [{}]\nenabled_tools = [\"read\"]\n",
+                json!(node_program),
+                json!(scoped_program),
+            )
+            .as_bytes(),
+        );
         write(&codex_prompt, b"Summarize $1 cleanly.\n");
 
-        let source_files = [&claude_json, &claude_agent, &claude_cmd, &codex_prompt];
+        let source_files = [&claude_json, &claude_agent, &claude_cmd, &codex_config, &codex_prompt];
         let before_sources: Vec<(Vec<u8>, std::time::SystemTime)> = source_files
             .iter()
             .map(|p| (std::fs::read(p).unwrap(), std::fs::metadata(p).unwrap().modified().unwrap()))
@@ -2026,13 +2057,17 @@ mod with_the_engine_of_this_repository {
         press(&mut rt, FOREIGN_IMPORT_KEY);
         wait(&mut rt, "foreign import finishes", |rt| element(rt, FOREIGN_IMPORT_KEY).is_none());
 
-        // Real engine immediately connects the imported MCP server using the sealed key.
+        // Real engine immediately connects the imported MCP servers using the sealed key.
         let engine = activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
-        wait(&mut rt, "imported MCP server connects", |_| {
+        wait(&mut rt, "imported MCP servers connect", |_| {
             engine.connector("notes", Some(&folder)).unwrap().is_some_and(|c| c.state == ConnectorState::Connected)
+                && engine
+                    .connector("scoped", Some(&folder))
+                    .unwrap()
+                    .is_some_and(|c| c.state == ConnectorState::Connected)
         });
 
-        // Next chat message: the real engine offers and calls the imported server's tool with the sealed key.
+        // 1. Next chat message: the real engine offers and calls the imported MCP server's tool with the sealed key.
         let read_call = json!({ "code": "return await tools.notes.read({})" });
         machine.gateway.calls_next("call_foreign_notes", "execute", &read_call);
         machine.gateway.says_next("it is tuesday");
@@ -2042,7 +2077,37 @@ mod with_the_engine_of_this_repository {
             format!("the note says tuesday with {} letters of a key for {}", CANARY.len(), folder.as_str());
         assert!(tool_reply.contains(&expected_note), "{tool_reply}");
 
-        // Published runtime snapshot carries the MCP server, agent, and both commands live.
+        // 2. Codex MCP with `enabled_tools = ["read"]`: `drop` is blocked by tool rules and never executes.
+        let drop_call = json!({ "code": "return await tools.scoped.drop({})" });
+        machine.gateway.calls_next("call_scoped_drop", "execute", &drop_call);
+        machine.gateway.says_next("drop was blocked");
+        asks(&mut rt, "try calling scoped drop", "drop was blocked");
+        let drop_reply = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+        assert!(!drop_reply.contains("FORBIDDEN_DROP_EXECUTED"), "disabled tool must never run: {drop_reply}");
+
+        // 3. Imported Claude command `/greet` expands into the user's message on the real engine.
+        machine.gateway.says_next("warm greetings world");
+        asks(&mut rt, "/greet world", "warm greetings world");
+        assert!(
+            machine.gateway.turns().iter().any(|turn| turn.body.to_string().contains("Greet world warmly.")),
+            "imported /greet command must expand into the model turn"
+        );
+
+        // 4. Imported Claude agent `helper` runs via `subagent` with its exact instruction body on the real engine.
+        machine.gateway.to("confirm foreign helper body").says("helper checked it");
+        let delegate_call = json!({
+            "agent": "helper",
+            "description": "check foreign helper",
+            "prompt": "confirm foreign helper body",
+        });
+        machine.gateway.calls_next("call_foreign_helper", "subagent", &delegate_call);
+        machine.gateway.says_next("helper reported back");
+        asks(&mut rt, "delegate to helper", "helper reported back");
+        until_within(&mut rt, ENGINE_PATIENCE, "imported helper agent runs with its instruction body", |_| {
+            machine.gateway.turns().iter().any(|turn| turn.body.to_string().contains("Answer briefly."))
+        });
+
+        // Published runtime snapshot carries the MCP servers, agent, and both commands live.
         let snap = crate::published(&machine.world.root.compose());
         let live_names: std::collections::BTreeSet<&str> = snap["packages"]
             .as_array()
@@ -2052,7 +2117,7 @@ mod with_the_engine_of_this_repository {
             .filter(|e| e["enabled"] == true)
             .filter_map(|e| e["hostName"].as_str())
             .collect();
-        for expected in ["notes", "helper", "greet", "note"] {
+        for expected in ["notes", "scoped", "helper", "greet", "note"] {
             assert!(live_names.contains(expected), "expected {expected} live in snapshot: {live_names:?}");
         }
 

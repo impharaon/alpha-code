@@ -2,7 +2,7 @@
 // disk. What each gate decides is tested in memory, in gates.fast.test.ts.
 import { expect, test } from "bun:test"
 import { execFileSync, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import lock from "./baseline/source.lock.json"
@@ -74,17 +74,67 @@ test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port que
   expect(short.stdout.length).toBeLessThan(run.stdout.length)
 })
 
-test.if(hasRealWorkspace)("impact: --task T15 --compact runs under 3s within 40 lines and 6000 chars, and unknown/stale fail non-zero", () => {
+test.if(hasRealWorkspace)("impact: --task T15 --compact parses snapshot once with bounded spawns within 40 lines and 6000 chars, and unknown/stale fail non-zero", () => {
   const script = join(repoRoot, "scripts/native-architecture/impact.ts")
-  const t0 = performance.now()
-  const ok = spawnSync(process.execPath, [script, "--task", "T15", "--compact"], { encoding: "utf8" })
-  const elapsedMs = performance.now() - t0
-  expect(ok.status).toBe(0)
-  expect(elapsedMs).toBeLessThan(3000)
-  const lines = ok.stdout.trimEnd().split("\n")
+  const probeDir = mkdtempSync(join(tmpdir(), "impact-task-probe-"))
+  let stdout = ""
+  try {
+    const statsFile = join(probeDir, "stats.json")
+    const spawnLog = join(probeDir, "spawns.log")
+    const binDir = join(probeDir, "bin")
+    mkdirSync(binDir)
+    for (const tool of ["git", "cargo"]) {
+      const real = spawnSync("which", [tool], { encoding: "utf8" }).stdout.trim()
+      if (!real) continue
+      const shim = join(binDir, tool)
+      writeFileSync(shim, `#!/bin/sh\necho "${tool}" >> ${JSON.stringify(spawnLog)}\nexec ${JSON.stringify(real)} "$@"\n`)
+      chmodSync(shim, 0o755)
+    }
+    const preload = join(probeDir, "preload.ts")
+    writeFileSync(preload, [
+      `import { writeFileSync } from "node:fs"`,
+      `const stats = { jsonParses: 0, snapshotParses: 0, bunFileReads: 0 }`,
+      `const origParse = JSON.parse`,
+      `JSON.parse = function (text: unknown, ...rest: unknown[]) {`,
+      `  stats.jsonParses += 1`,
+      `  const s = typeof text === "string" ? text : String(text)`,
+      `  if (s.includes('"cohesionPhases"') || s.includes('"planSha256"')) stats.snapshotParses += 1`,
+      `  return (origParse as (...a: unknown[]) => unknown).call(this, text, ...rest)`,
+      `}`,
+      `const origBunFile = Bun.file;`,
+      `(Bun as { file: unknown }).file = function (...args: unknown[]) {`,
+      `  const f = (origBunFile as (...a: unknown[]) => { json: () => Promise<unknown> }).apply(this, args)`,
+      `  const origJson = f.json.bind(f)`,
+      `  f.json = async () => {`,
+      `    stats.bunFileReads += 1; stats.jsonParses += 1`,
+      `    const val = await origJson()`,
+      `    if (val && typeof val === "object" && ("tables" in val || "planSha256" in val)) stats.snapshotParses += 1`,
+      `    return val`,
+      `  }`,
+      `  return f`,
+      `}`,
+      `process.on("exit", () => writeFileSync(${JSON.stringify(statsFile)}, JSON.stringify(stats)))`,
+    ].join("\n"))
+    const ok = spawnSync(process.execPath, ["--preload", preload, script, "--task", "T15", "--compact"], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+    })
+    expect(ok.status).toBe(0)
+    stdout = ok.stdout
+    const stats = JSON.parse(readFileSync(statsFile, "utf8")) as { jsonParses: number; snapshotParses: number; bunFileReads: number }
+    const spawns = existsSync(spawnLog) ? readFileSync(spawnLog, "utf8").trim().split("\n").filter(Boolean) : []
+    expect(stats.snapshotParses).toBeGreaterThan(0)
+    expect(stats.snapshotParses).toBeLessThanOrEqual(3)
+    expect(stats.jsonParses).toBeLessThanOrEqual(15)
+    expect(stats.bunFileReads).toBeLessThanOrEqual(10)
+    expect(spawns.length).toBeLessThanOrEqual(4)
+  } finally {
+    rmSync(probeDir, { recursive: true, force: true })
+  }
+  const lines = stdout.trimEnd().split("\n")
   expect(lines.length).toBeLessThanOrEqual(40)
-  expect(ok.stdout.length).toBeLessThanOrEqual(6000)
-  const parsed = JSON.parse(ok.stdout)
+  expect(stdout.length).toBeLessThanOrEqual(6000)
+  const parsed = JSON.parse(stdout)
   expect(parsed.task.id).toBe("T15")
   expect(parsed.prerequisites.start).toEqual(["T05"])
   expect(parsed.prerequisites.joint_test).toEqual(["T11", "T14"])

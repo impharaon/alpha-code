@@ -1,6 +1,6 @@
 // 定制中心各页要的数据:装了哪几个包、各自什么状态、技能与助手的正文。包的内容取自随应用带的那份目录,与原生端截图
 // (codepuppy-desktop/tests/scenarios/native_page.rs 的 `installs`)装的是同一份。
-import snapshot from "../../resources/catalog-v2/snapshot.json"
+import snapshot from "../../../ext/resources/catalog-v2/snapshot.json"
 import type { ExtensionDisplayState, ExtensionStatusProjectionV1 } from "../../../ext/host/shared/extension-status-projection"
 import type { PackageUpdateCheckV1 } from "../../../ext/host/shared/plugin-install"
 import type { InstalledPackageV1 } from "../../src/preload/types"

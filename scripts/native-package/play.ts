@@ -3,6 +3,7 @@
 // `verify-permissions.ts`).
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { homeVariables } from "../test-isolation/home"
 import { detachedEnvironment, developerFolders, place } from "./detached"
 import { expect, foreign, watch } from "./verify-candidate"
 
@@ -14,7 +15,7 @@ export async function inAHomeOfItsOwn<T>(evidence: string, play: (variables: Rec
   mkdirSync(resolve(evidence), { recursive: true })
   const home = mkdtempSync(join(resolve(evidence), "home-"))
   try {
-    return await play({ HOME: home, CFFIXED_USER_HOME: home })
+    return await play(homeVariables(home))
   } finally {
     rmSync(home, { recursive: true, force: true })
   }

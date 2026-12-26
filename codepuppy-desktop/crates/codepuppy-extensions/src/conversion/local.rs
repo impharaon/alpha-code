@@ -1745,4 +1745,30 @@ mod tests {
             cmd.plugin.accept().unwrap();
         }
     }
+
+    #[test]
+    fn short_auth_header_value_is_extracted_as_secret() {
+        let doc = json!({
+            "mcpServers": {
+                "short_auth": {
+                    "url": "https://auth.example.invalid/mcp",
+                    "headers": {
+                        "X-Auth": "canaryAuth42",
+                        "Authentication": "shortKey7",
+                        "X-Custom-Header": "plain-value",
+                    },
+                }
+            }
+        });
+        let converted = convert_with_secrets("/home/me/auth.json", LocalFile::Servers(doc)).unwrap();
+        let def_str = converted.plugin.definition.to_string();
+        let dbg_str = format!("{converted:?}");
+        for secret in ["canaryAuth42", "shortKey7"] {
+            assert!(!def_str.contains(secret), "plaintext auth header leaked into definition: {def_str}");
+            assert!(!dbg_str.contains(secret), "plaintext auth header leaked into Debug: {dbg_str}");
+        }
+        let values: BTreeSet<&str> = converted.secrets.iter().map(|s| s.value.expose_secret()).collect();
+        assert_eq!(values, BTreeSet::from(["canaryAuth42", "shortKey7"]));
+        converted.plugin.accept().unwrap();
+    }
 }

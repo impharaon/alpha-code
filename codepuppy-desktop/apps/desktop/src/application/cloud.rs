@@ -12,18 +12,19 @@ use std::time::Duration;
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime, MAX_CLIP_BYTES};
 use codepuppy_cloud::{
-    AccountNow, ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, ChatArchiveCoordinator, ChatArchiveTurn,
-    CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner,
-    CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError,
-    FirstPartyCloudTool, GeneratedImage, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding,
-    RenewTarget, UploadIntent, VideoAction, VideoAnswer, VideoFailure, VideoStanding, VideoState, VideoTranscript,
+    AccountNow, ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, CallCertainty, ChatArchiveCoordinator,
+    ChatArchiveTurn, CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext, CloudFailure, CloudJobService,
+    CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome,
+    DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, JobStatus, ModerationRefresh, ModerationVerdict,
+    ReconcileFinding, RenewTarget, SendObservation, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
+    VideoStanding, VideoState, VideoTranscript,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool,
-    CloudFailureNext, CloudToolFailure, JsonDocument,
+    CloudAccessReply, CloudAccessState, CloudCallCertainty, CloudCallContext, CloudCallReply, CloudCallRequest,
+    CloudCallTool, CloudFailureNext, CloudToolFailure, JsonDocument,
 };
 
 use codepuppy_platform::ContainmentError;
@@ -75,6 +76,8 @@ pub(super) struct CloudHeld {
     due: VecDeque<FinishedTurn>,
     /// The transcripts of attached videos that are not finished.
     transcripts: BTreeMap<PrefetchKey, Transcript>,
+    /// Active engine cloud calls keyed by caller digest so cancelling or switching accounts wakes retry waits at once.
+    active_calls: BTreeMap<Sha256Digest, Vec<(AccountEpoch, CancelSignal)>>,
 }
 
 /// How long a job that makes a transcript is left alone before it is asked about again.
@@ -239,6 +242,42 @@ pub(super) fn renewed(
     !never_held && service.renew(gateway, epoch, used).is_ok() && service.current_epoch() == epoch
 }
 
+/// Shared cancellation handle that interrupts retry waits immediately without polling sleep.
+#[derive(Clone, Default)]
+struct CancelSignal(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl CancelSignal {
+    fn cancel(&self) {
+        let (lock, cv) = &*self.0;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_unless(&self, duration: Duration, mut keep_going: impl FnMut() -> bool) -> bool {
+        let (lock, cv) = &*self.0;
+        let mut cancelled = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if *cancelled || !keep_going() {
+                return false;
+            }
+            let slice = remaining.min(WAIT_SLICE);
+            let started = std::time::Instant::now();
+            let (guard, _) = cv.wait_timeout(cancelled, slice).unwrap_or_else(PoisonError::into_inner);
+            cancelled = guard;
+            if *cancelled || !keep_going() {
+                return false;
+            }
+            remaining = remaining.saturating_sub(started.elapsed().max(Duration::from_nanos(1)));
+        }
+        !*cancelled && keep_going()
+    }
+}
+
 /// The cloud connection of one account (I-46). Executes ONE attempt and reports raw facts;
 /// `codepuppy-cloud` alone decides every retry, budget, renewal-followup and wait. Never sends
 /// across an account switch or with stale kept credentials.
@@ -249,6 +288,8 @@ struct AccountLine {
     /// Credential generation observed right before the latest attempt, so `renew` deduplicates
     /// concurrent 401 renewals for that generation.
     last_generation: AtomicU64,
+    /// Interrupts retry waits immediately when the operation is cancelled or the account switches.
+    cancel: CancelSignal,
 }
 
 /// What an account has to hold for a renewal to be of use to `route`. The platform's credentials come together.
@@ -290,22 +331,31 @@ const WAIT_SLICE: Duration = Duration::from_millis(25);
 
 impl CloudTransportPort for AccountLine {
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-        self.send_observing_retry_after(request).0
+        self.send_observed(request).answer
     }
 
     fn send_observing_retry_after(
         &self,
         request: &DirectCloudHttpRequest,
     ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
-        if !self.is_current(request.epoch()) {
-            return (Err(MutationFailure::definite(CloudFailure::Unauthorized)), None);
+        let obs = self.send_observed(request);
+        (obs.answer, obs.retry_after_s)
+    }
+
+    fn send_observed(&self, request: &DirectCloudHttpRequest) -> SendObservation {
+        if !self.is_current(request.epoch()) || self.cancel.is_cancelled() {
+            return SendObservation {
+                answer: Err(MutationFailure::definite(CloudFailure::Unauthorized)),
+                retry_after_s: None,
+                never_sent: true,
+            };
         }
         self.note_generation();
-        self.transport.send_observing_retry_after(request)
+        self.transport.send_observed(request)
     }
 
     fn renew(&self, epoch: AccountEpoch, target: RenewTarget) -> bool {
-        if !self.is_current(epoch) {
+        if !self.is_current(epoch) || self.cancel.is_cancelled() {
             return false;
         }
         let Some((service, gateway)) = &self.account else { return false };
@@ -318,16 +368,7 @@ impl CloudTransportPort for AccountLine {
     }
 
     fn wait(&self, epoch: AccountEpoch, duration: Duration) -> bool {
-        let mut remaining = duration;
-        while !remaining.is_zero() {
-            if !self.is_current(epoch) {
-                return false;
-            }
-            let slice = remaining.min(WAIT_SLICE);
-            std::thread::sleep(slice);
-            remaining = remaining.saturating_sub(slice);
-        }
-        self.is_current(epoch)
+        self.cancel.wait_unless(duration, || self.is_current(epoch))
     }
 
     fn looks_up_requests(&self) -> bool {
@@ -477,32 +518,43 @@ impl CloudDesk {
         }
     }
 
-    /// Uploads the turns that wait in `cloud` for the archive, oldest first, until one is not taken:
-    /// that one and those after it wait for the next turn that ends.
+    /// Uploads the turns that wait in `cloud` for the archive, oldest first within each chat.
+    /// When a turn waits (unreachable, unclear or rate-limited), ONLY its chat pauses for this
+    /// pass: other chats continue and nothing waiting is dropped (I-46).
     fn archive_due(&self, cloud: &CloudHost) {
         let Some(account) = self.line.archive_account() else { return };
-        // The host's thread adds to the queue meanwhile, so it is not kept while one is sent.
-        let next = || cloud.held().due.front().filter(|turn| turn.epoch == self.line.epoch).cloned();
-        while let Some(turn) = next() {
+        let mut blocked: BTreeSet<SessionId> = BTreeSet::new();
+        loop {
+            let turn = {
+                let held = cloud.held();
+                held.due
+                    .iter()
+                    .find(|turn| turn.epoch == self.line.epoch && !blocked.contains(&turn.session))
+                    .cloned()
+            };
+            let Some(turn) = turn else { return };
             let (upload, files) = turn.upload(&self.limits.table().archive);
             let _uploads = Arc::clone(&cloud.uploads).hold(files);
             let archived =
                 self.run(|jobs, planner, ctx| jobs.archive_turn(&account, &upload, turn.completed_at, planner, ctx));
-            let settled = match archived {
-                Ok(ArchiveTurnOutcome::NotDue) => true,
-                Ok(ArchiveTurnOutcome::Sent(class)) => {
-                    matches!(class, ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. })
+            match archived {
+                Ok(ArchiveTurnOutcome::NotDue)
+                | Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. }))
+                | Err(CloudError::Payload(_)) => {
+                    let mut held = cloud.held();
+                    if let Some(index) = held.due.iter().position(|queued| {
+                        queued.session == turn.session && queued.assistant.message_id == turn.assistant.message_id
+                    }) {
+                        held.due.remove(index);
+                    }
                 }
-                // It never fits, so it holds up no other.
-                Err(error) => matches!(error, CloudError::Payload(_)),
-            };
-            if !settled {
-                return;
-            }
-            let mut held = cloud.held();
-            // The account may have changed meanwhile, and the queue with it.
-            if held.due.front().is_some_and(|front| front.assistant.message_id == turn.assistant.message_id) {
-                held.due.pop_front();
+                Err(CloudError::StaleEpoch) => return,
+                Ok(ArchiveTurnOutcome::Sent(
+                    ArchiveResponseClass::RetryLater { .. } | ArchiveResponseClass::StopUntilIdle,
+                ))
+                | Err(_) => {
+                    blocked.insert(turn.session);
+                }
             }
         }
     }
@@ -653,19 +705,37 @@ impl CloudHost {
         held.recovery = recovery;
     }
 
-    /// Reads the (now empty) ledger of a cleared data root again. No consent survives.
+    /// Reads the (now empty) ledger of a cleared data root again. No consent survives and any
+    /// in-flight retry waits are woken immediately.
     pub(super) fn reset(&self) {
         let service = Some(CloudJobService::load(self.storage.as_ref()));
-        *self.held() = CloudHeld { service, ..CloudHeld::default() };
+        let mut held = self.held();
+        for entries in held.active_calls.values() {
+            for (_, signal) in entries {
+                signal.cancel();
+            }
+        }
+        *held = CloudHeld { service, ..CloudHeld::default() };
     }
 
     /// An upload consent belongs to the account that gave it, and so does what it asked and was
-    /// answered.
+    /// answered. Any active retry waits of earlier accounts are woken immediately.
     pub(super) fn retain_consents(&self, epoch: AccountEpoch) {
         let mut held = self.held();
         held.consents.retain_epoch(epoch);
         held.sent.retain(|_, (sent_by, _)| *sent_by == epoch);
         held.due.retain(|turn| turn.epoch == epoch);
+        held.active_calls.retain(|_, entries| {
+            entries.retain(|(call_epoch, signal)| {
+                if *call_epoch == epoch {
+                    true
+                } else {
+                    signal.cancel();
+                    false
+                }
+            });
+            !entries.is_empty()
+        });
     }
 
     /// The user agreed to send tasks of `project` to the cloud under the account `epoch`.
@@ -715,6 +785,7 @@ impl CloudHost {
                 account: self.account.clone(),
                 epoch,
                 last_generation: AtomicU64::new(0),
+                cancel: CancelSignal::default(),
             },
             storage: Arc::clone(&self.storage),
             limits: self.limits.map_err(CloudError::from)?,
@@ -765,6 +836,17 @@ impl CloudHost {
         )
     }
 
+    /// Cancels an in-flight cloud call identified by `call`, ending any retry wait at once.
+    pub(super) fn cancel_call(&self, call: &CloudCallContext) {
+        let key = asking(call);
+        let held = self.held();
+        if let Some(entries) = held.active_calls.get(&key) {
+            for (_, signal) in entries {
+                signal.cancel();
+            }
+        }
+    }
+
     /// Runs `tool` with the `input` a model wrote, for its session in `directory`.
     fn call_tool(
         &self,
@@ -790,6 +872,27 @@ impl CloudHost {
             Ok(desk) => desk,
             Err(error) => return refused(sidecar_reply(tool, Err(error), false)),
         };
+        struct ActiveCallGuard<'a> {
+            host: &'a CloudHost,
+            key: Sha256Digest,
+            signal: CancelSignal,
+        }
+        impl Drop for ActiveCallGuard<'_> {
+            fn drop(&mut self) {
+                let mut held = self.host.held();
+                if let Some(entries) = held.active_calls.get_mut(&self.key) {
+                    entries.retain(|(_, existing)| !Arc::ptr_eq(&existing.0, &self.signal.0));
+                    if entries.is_empty() {
+                        held.active_calls.remove(&self.key);
+                    }
+                }
+            }
+        }
+        let _active_guard = caller.map(|key| {
+            let signal = desk.line.cancel.clone();
+            self.held().active_calls.entry(key).or_default().push((epoch, signal.clone()));
+            ActiveCallGuard { host: self, key, signal }
+        });
         if let Some(asked) = &call.clip {
             let (clip, duration_ms) = match read_clip(directory, &asked.path) {
                 Ok(clip) => clip,
@@ -1568,6 +1671,12 @@ impl DesktopHost {
         self.cloud_wait(|desk| desk.send(call))
     }
 
+    /// Cancels an in-flight engine cloud call, interrupting any retry wait at once so no further
+    /// attempt goes out.
+    pub fn cancel_cloud_call(&self, call: &CloudCallContext) {
+        self.core.borrow().cloud.host.cancel_call(call);
+    }
+
     /// Looks up an unconfirmed cloud run by its request id and waits; nothing is sent again.
     pub fn cloud_reconcile(&self, request: &RequestId) -> Result<DispatchOutcome, HostError> {
         self.cloud_wait(|desk| desk.run(|jobs, _, ctx| jobs.reconcile(request, ctx)))
@@ -1629,7 +1738,9 @@ const fn first_party(tool: CloudCallTool) -> FirstPartyCloudTool {
 }
 
 fn failed(code: &str, message: impl Into<String>, next: CloudFailureNext) -> CloudCallReply {
-    CloudCallReply::failed(CloudToolFailure::new(code, message, next), None)
+    let mut failure = CloudToolFailure::new(code, message, next);
+    failure.certainty = Some(CloudCallCertainty::NotRun);
+    CloudCallReply::failed(failure, None)
 }
 
 fn signed_out() -> CloudCallReply {
@@ -1714,7 +1825,14 @@ fn cloud_failure_reply(classified: CloudCallFailure) -> CloudCallReply {
         CloudCallNext::CodepuppyAccess => CloudFailureNext::CodepuppyAccess,
         CloudCallNext::CloudAccountStatus => CloudFailureNext::CloudAccountStatus,
     };
+    let certainty = match classified.certainty {
+        CallCertainty::NotRun => CloudCallCertainty::NotRun,
+        CallCertainty::ChargedUnsaved => CloudCallCertainty::ChargedUnsaved,
+        CallCertainty::RanResultLost => CloudCallCertainty::RanResultLost,
+        CallCertainty::OutcomeUnknown => CloudCallCertainty::OutcomeUnknown,
+    };
     let mut failure = CloudToolFailure::new(classified.code, classified.message, next);
+    failure.certainty = Some(certainty);
     failure.request_id = classified.request_id.map(|id| id.as_str().to_owned());
     failure.retryable = Some(classified.retryable);
     CloudCallReply::failed(failure, classified.status)
@@ -1722,7 +1840,7 @@ fn cloud_failure_reply(classified: CloudCallFailure) -> CloudCallReply {
 
 /// Reads the image the cloud generated and puts it where it belongs; the model gets the path of the
 /// file. An image that cannot be saved stays in the cloud and is never generated a second time here;
-/// if the account changes before saving, writing is frozen (I-46).
+/// if the account changes before saving, writing is frozen and reported as paid with its artifact id (I-46).
 fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]) -> CloudCallReply {
     let unusable = || cloud_failure_reply(CloudCallFailure::unusable_image_answer(id));
     let Ok(GeneratedImage { width, height, artifact }) = GeneratedImage::decode(body) else { return unusable() };
@@ -1739,7 +1857,9 @@ fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]
     };
     let bytes = match desk.read_artifact_raw(&artifact) {
         Ok(bytes) => bytes,
-        Err(CloudError::StaleEpoch) => return cloud_failure_reply(CloudCallFailure::account_changed(Some(id))),
+        Err(CloudError::StaleEpoch) => {
+            return cloud_failure_reply(CloudCallFailure::unsaved_image_account_changed(artifact.id(), id));
+        }
         Err(CloudError::Refused(CloudFailure::Unauthorized)) => {
             return unsaved("not-authenticated", CloudFailure::Unauthorized.to_string());
         }
@@ -1750,7 +1870,7 @@ fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]
         return unsaved(refusal.code(), refusal.to_string());
     }
     if !desk.is_current() {
-        return cloud_failure_reply(CloudCallFailure::account_changed(Some(id)));
+        return cloud_failure_reply(CloudCallFailure::unsaved_image_account_changed(artifact.id(), id));
     }
     if let Err(refusal) = output.write(&bytes) {
         return misplaced(refusal);
@@ -1769,8 +1889,12 @@ fn sidecar_reply(
     looked_up: bool,
 ) -> CloudCallReply {
     match outcome {
-        Ok(DispatchOutcome::Answered { body, .. }) => JsonDocument::from_json_text(&String::from_utf8_lossy(&body))
-            .map_or_else(|_| mismatched(), CloudCallReply::succeeded),
+        Ok(DispatchOutcome::Answered { request_id, body }) => {
+            JsonDocument::from_json_text(&String::from_utf8_lossy(&body)).map_or_else(
+                |_| cloud_failure_reply(CloudCallFailure::unreadable_answer(tool, &request_id)),
+                CloudCallReply::succeeded,
+            )
+        }
         Ok(DispatchOutcome::Accepted { job, .. }) => accepted(&job),
         Ok(other) => CloudCallFailure::from_dispatch(tool, &other, looked_up)
             .map_or_else(mismatched, cloud_failure_reply),
@@ -1837,7 +1961,7 @@ pub(super) mod tests {
     type Asked = (String, String);
     /// The line of a request and what it carried.
     type Sent = (String, Vec<u8>);
-    type SiteFull = Arc<dyn Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync>;
+    type SiteFull = Arc<dyn Fn(&str) -> Result<(u16, Vec<(String, String)>, Vec<u8>), TransportFailure> + Send + Sync>;
 
     /// A cloud in this process, reached over the port every cloud request leaves by. It answers with
     /// what `site` says to a request line.
@@ -1864,6 +1988,12 @@ pub(super) mod tests {
 
         fn start_with_headers(
             site: impl Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+        ) -> Self {
+            Self::start_exchange(move |line| Ok(site(line)))
+        }
+
+        fn start_exchange(
+            site: impl Fn(&str) -> Result<(u16, Vec<(String, String)>, Vec<u8>), TransportFailure> + Send + Sync + 'static,
         ) -> Self {
             Self {
                 asked: Arc::default(),
@@ -1909,7 +2039,7 @@ pub(super) mod tests {
             self.bodies.lock().unwrap().push((line.clone(), request.body_bytes().to_vec()));
             self.headers.lock().unwrap().push((line.clone(), request.headers().to_vec()));
             self.asked.lock().unwrap().push((line.clone(), bearer));
-            let (status, headers, body) = (self.site)(&line);
+            let (status, headers, body) = (self.site)(&line)?;
             Ok(HttpResponse { status, headers, body })
         }
     }
@@ -1930,6 +2060,10 @@ pub(super) mod tests {
             request: &DirectCloudHttpRequest,
         ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
             self.transport.send_observing_retry_after(request)
+        }
+
+        fn send_observed(&self, request: &DirectCloudHttpRequest) -> SendObservation {
+            self.transport.send_observed(request)
         }
 
         fn looks_up_requests(&self) -> bool {
@@ -2593,7 +2727,13 @@ pub(super) mod tests {
             }
         }
         let (finds, epoch) = (Arc::new(Finds(Mutex::default())), AccountEpoch::new(2));
-        let line = AccountLine { transport: finds.clone(), account: None, epoch, last_generation: AtomicU64::new(0) };
+        let line = AccountLine {
+            transport: finds.clone(),
+            account: None,
+            epoch,
+            last_generation: AtomicU64::new(0),
+            cancel: CancelSignal::default(),
+        };
         let request = RequestId::new("req_1").unwrap();
         let found = line.reconcile_by_request_id(AccountEpoch::new(1), &request);
         assert!(matches!(found, ReconcileFinding::Unreachable { .. }), "{found:?}: it could be sent again");
@@ -3273,18 +3413,12 @@ pub(super) mod tests {
 
     #[test]
     fn a_finished_turn_is_archived_once_with_its_files_and_later_when_the_website_did_not_take_it() {
-        let answers = Arc::new(Mutex::new(VecDeque::from([
-            (200, Vec::new()),
-            (429, vec![(String::from("Retry-After"), String::from("0"))]),
-        ])));
+        let answers = Arc::new(Mutex::new(VecDeque::from([200, 500])));
         let next = Arc::clone(&answers);
-        let cloud = Cloud::start_with_headers(move |line| match line {
-            TURNS => {
-                let (status, headers) = next.lock().unwrap().pop_front().unwrap_or((200, Vec::new()));
-                (status, headers, b"{}".to_vec())
-            }
-            KEYWORDS => (200, Vec::new(), br#"{"keywords":[]}"#.to_vec()),
-            _ => (404, Vec::new(), Vec::new()),
+        let cloud = Cloud::start(move |line| match line {
+            TURNS => (next.lock().unwrap().pop_front().unwrap_or(200), b"{}".to_vec()),
+            KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
+            _ => (404, Vec::new()),
         });
         let clock = clock();
         let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
@@ -3341,6 +3475,10 @@ pub(super) mod tests {
         let sent: Vec<_> =
             cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0]["text"].clone()).collect();
         assert_eq!(sent, ["look", "again", "again", "more"], "each turn until it was taken, in order");
+        let req_ids = cloud.header_values(TURNS, "X-Request-Id");
+        let idem_keys = cloud.header_values(TURNS, "Idempotency-Key");
+        assert_eq!(req_ids[1], req_ids[2], "unclear archive retry must reuse the SAME X-Request-Id");
+        assert_eq!(idem_keys[1], idem_keys[2], "unclear archive retry must reuse the SAME Idempotency-Key");
     }
 
     /// One look of the host may hand over a message that waited and hear that the engine has it.
@@ -3606,20 +3744,357 @@ pub(super) mod tests {
             "old account's image must not be written after account switch"
         );
         let reply = failure(raw_reply);
-        assert_eq!(reply.code, "account-changed");
+        assert_eq!((reply.code.as_str(), reply.certainty), ("account-changed", Some(CloudCallCertainty::ChargedUnsaved)));
+        assert!(
+            reply.message.contains(ARTIFACT) && reply.message.contains("not saved here"),
+            "paid image switched during download must report paid + artifact id + not saved here; got: {}",
+            reply.message
+        );
+    }
+
+    #[test]
+    fn i46_unreadable_2xx_billable_body_reports_ran_result_lost() {
+        const SEARCH: &str = "POST /v1/tools/web_search";
+        let effects = Arc::new(AtomicUsize::new(0));
+        let effects_c = Arc::clone(&effects);
+        let cloud = Cloud::start(move |line| {
+            if line == SEARCH {
+                effects_c.fetch_add(1, Ordering::SeqCst);
+                // 200 OK (billed!) but unreadable body.
+                (200, b"<<<not json>>>".to_vec())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let (connected, project) = (connected(&cloud), Folder::new("unreadable-2xx-i46"));
+        let reply = failure(called(&connected, &project.0, CloudCallTool::CloudWebSearch, r#"{"query":"test"}"#));
+        assert_eq!((cloud.bodies(SEARCH).len(), effects.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!((reply.certainty, reply.retryable), (Some(CloudCallCertainty::RanResultLost), Some(false)));
+        assert!(reply.request_id.is_some(), "must preserve request_id on paid 2xx unreadable body");
+        assert!(
+            reply.message.contains("charged") || reply.message.contains("lost"),
+            "2xx unreadable billable body must report done/paid result lost, not contract mismatch: {}",
+            reply.message
+        );
+    }
+
+    #[test]
+    fn i46_concurrent_vision_same_picture_across_turns_shares_one_reading() {
+        const VISION: &str = "POST /v1/tools/vision";
+        let arrived = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let effects = Arc::new(AtomicUsize::new(0));
+        let arrived_c = Arc::clone(&arrived);
+        let release_c = Arc::clone(&release);
+        let effects_c = Arc::clone(&effects);
+        let cloud = Cloud::start(move |line| {
+            if line == VISION {
+                let n = effects_c.fetch_add(1, Ordering::SeqCst);
+                {
+                    let (lock, cv) = &*arrived_c;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                }
+                if n == 0 {
+                    let (lock, cv) = &*release_c;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                }
+                (200, br#"{"text":"shared reading","model":"qwen","fallback_used":false}"#.to_vec())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let (host, epoch) = connected(&cloud);
+        let host = Arc::new(host);
+        let project = Folder::new("vision-concurrent-i46");
+        let input = JsonDocument::from_json_text(
+            r#"{"image":"QUJD","mime":"image/jpeg","model":"qwen","fallback_on_refusal":false}"#,
+        )
+        .unwrap();
+        let make_req = |turn: usize| CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.0.to_str().unwrap().to_owned(),
+                session_id: String::from("ses_shared"),
+                agent: String::from("codepuppy-auto-vision"),
+                call_id: format!("auto-vision:{turn}:deadbeef00001111"),
+                message_id: format!("turn-{turn}"),
+            },
+            tool: CloudCallTool::CloudVision,
+            input: input.clone(),
+        };
+
+        let h1 = Arc::clone(&host);
+        let req1 = make_req(1);
+        let t1 = std::thread::spawn(move || h1.call(epoch, &req1).reply);
+
+        // Wait until Turn 1 is definitely in flight inside the server.
+        {
+            let (lock, cv) = &*arrived;
+            let mut count = lock.lock().unwrap();
+            while *count == 0 {
+                count = cv.wait(count).unwrap();
+            }
+        }
+
+        // Launch Turn 2 for the SAME picture while Turn 1 is in flight.
+        let h2 = Arc::clone(&host);
+        let req2 = make_req(2);
+        let t2 = std::thread::spawn(move || h2.call(epoch, &req2).reply);
+
+        // Give Turn 2 a brief moment to either join Turn 1 or erroneously hit the server, then release Turn 1.
+        std::thread::sleep(Duration::from_millis(60));
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert!(matches!(r1, CloudCallReply::Succeeded { .. }), "turn 1: {r1:?}");
+        assert!(matches!(r2, CloudCallReply::Succeeded { .. }), "turn 2: {r2:?}");
+        assert_eq!(
+            (cloud.bodies(VISION).len(), effects.load(Ordering::SeqCst)),
+            (1, 1),
+            "concurrent same picture across two turns must share ONE host reading"
+        );
+
+        // If the one shared in-flight reading loses its answer (500), BOTH Turn 1 and Turn 2 point to
+        // that one run so subsequent calls for either turn make 0 extra POSTs!
+        let arrived2 = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let release2 = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let effects2 = Arc::new(AtomicUsize::new(0));
+        let arrived2_c = Arc::clone(&arrived2);
+        let release2_c = Arc::clone(&release2);
+        let effects2_c = Arc::clone(&effects2);
+        let cloud2 = Cloud::start(move |line| {
+            if line == VISION {
+                let n = effects2_c.fetch_add(1, Ordering::SeqCst);
+                {
+                    let (lock, cv) = &*arrived2_c;
+                    *lock.lock().unwrap() += 1;
+                    cv.notify_all();
+                }
+                if n == 0 {
+                    let (lock, cv) = &*release2_c;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                    (500, Vec::new())
+                } else {
+                    (200, br#"{"text":"unexpected second","model":"qwen","fallback_used":false}"#.to_vec())
+                }
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let (host2, epoch2) = connected(&cloud2);
+        let host2 = Arc::new(host2);
+        let req_a = make_req(1);
+        let req_b = make_req(2);
+        let h_a = Arc::clone(&host2);
+        let req_a_c = req_a.clone();
+        let ta = std::thread::spawn(move || h_a.call(epoch2, &req_a_c).reply);
+        {
+            let (lock, cv) = &*arrived2;
+            let mut count = lock.lock().unwrap();
+            while *count == 0 {
+                count = cv.wait(count).unwrap();
+            }
+        }
+        let h_b = Arc::clone(&host2);
+        let req_b_c = req_b.clone();
+        let tb = std::thread::spawn(move || h_b.call(epoch2, &req_b_c).reply);
+        std::thread::sleep(Duration::from_millis(60));
+        {
+            let (lock, cv) = &*release2;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let fa = failure(ta.join().unwrap());
+        let fb = failure(tb.join().unwrap());
+        assert_eq!((fa.code.as_str(), fb.code.as_str()), ("outcome-unknown", "outcome-unknown"));
+        assert_eq!(fa.request_id, fb.request_id, "both turns point to the SAME reading's request_id");
+        // Re-asking either Turn 1 or Turn 2 makes 0 extra POSTs!
+        let _ = failure(host2.call(epoch2, &req_a).reply);
+        let _ = failure(host2.call(epoch2, &req_b).reply);
+        assert_eq!(
+            (cloud2.bodies(VISION).len(), effects2.load(Ordering::SeqCst)),
+            (1, 1),
+            "both turns point to the lost shared reading and never pay a second time"
+        );
+    }
+
+    #[test]
+    fn i46_cancel_during_dispatch_wait_stops_immediately_without_second_post() {
+        let arrived = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let effects = Arc::new(AtomicUsize::new(0));
+        let arrived_c = Arc::clone(&arrived);
+        let effects_c = Arc::clone(&effects);
+        let cloud = Cloud::start(move |line| {
+            if line == DISPATCH {
+                effects_c.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*arrived_c;
+                *lock.lock().unwrap() += 1;
+                cv.notify_all();
+                // Attempt 1 loses answer -> domain enters 250ms retry pause before attempt 2.
+                (500, Vec::new())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let (host, epoch) = connected(&cloud);
+        let host = Arc::new(host);
+        let project = Folder::new("cancel-dispatch-wait-i46");
+        let call_ctx = CloudCallContext {
+            directory: project.0.to_str().unwrap().to_owned(),
+            session_id: String::from("ses_cancel"),
+            agent: String::from("build"),
+            call_id: String::from("call_cancel_1"),
+            message_id: String::from("msg_cancel_1"),
+        };
+        let req = CloudCallRequest {
+            call: call_ctx.clone(),
+            tool: CloudCallTool::CloudDispatch,
+            input: JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap(),
+        };
+
+        let started = std::time::Instant::now();
+        let h1 = Arc::clone(&host);
+        let handle = std::thread::spawn(move || h1.call(epoch, &req).reply);
+
+        // Wait until attempt 1 has arrived at the server and entered the 250ms wait.
+        {
+            let (lock, cv) = &*arrived;
+            let mut count = lock.lock().unwrap();
+            while *count == 0 {
+                count = cv.wait(count).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let cancel_at = std::time::Instant::now();
+        host.cancel_call(&call_ctx);
+
+        let reply = failure(handle.join().unwrap());
+        let after_cancel = cancel_at.elapsed();
+        assert_eq!(
+            (cloud.bodies(DISPATCH).len(), effects.load(Ordering::SeqCst)),
+            (1, 1),
+            "cancelling during dispatch wait must send zero further POSTs (elapsed={:?})",
+            started.elapsed()
+        );
+        assert!(
+            after_cancel < Duration::from_millis(150),
+            "cancelling must end the 250ms wait at once, took {after_cancel:?}"
+        );
+        assert_eq!((reply.code.as_str(), reply.certainty), ("outcome-unknown", Some(CloudCallCertainty::OutcomeUnknown)));
+        assert_eq!(host.read().unwrap().runs().len(), 1, "original unconfirmed run stays in ledger");
+    }
+
+    #[test]
+    fn i46_archive_three_cases_and_per_chat_isolation() {
+        // Case (b) Unclear (500) on Chat A must NOT block Chat B; nothing waiting in Chat A is dropped;
+        // when Chat A retries on recovery, it resends with the SAME X-Request-Id & Idempotency-Key so a
+        // server deduplicating by (engine_session_id, engine_message_id) records 1 effect, not 2.
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_c = Arc::clone(&step);
+        let cloud = Cloud::start_exchange(move |line| match line {
+            TURNS => match step_c.fetch_add(1, Ordering::SeqCst) {
+                // 0: Chat A turn 1 -> 500 (unclear)
+                0 => Ok((500, Vec::new(), Vec::new())),
+                // 1: Chat A turn 1 retry (still failing) -> Unreachable (case (a) certainly not arrived)
+                1 => Err(TransportFailure::Unreachable),
+                // 2+: Chat B turn 1, then Chat A turn 1 recovery, then Chat A turn 2 -> 200
+                _ => Ok((200, Vec::new(), b"{}".to_vec())),
+            },
+            KEYWORDS => Ok((200, Vec::new(), br#"{"keywords":[]}"#.to_vec())),
+            _ => Ok((404, Vec::new(), Vec::new())),
+        });
+        let clock1 = clock();
+        let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock1));
+        let (host, engine) = application("archive-per-chat-i46", connected);
+        let chat_a = host.open_window(Surface::Conversation).window();
+        let chat_b = host.open_window(Surface::Conversation).window();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
+        host.flush_background();
+        clock1.advance_millis(1_000);
+
+        // Chat A turn 1 -> 500 (unclear).
+        send(&host, chat_a, "chat-a-1").unwrap();
+        let a1 = engine.0.lock().unwrap()[0].clone();
+        said(&host, &a1, "msg_a1", 1, &[]);
+        assert_eq!(cloud.bodies(TURNS).len(), 1);
+
+        // Chat B turn 1 completes while Chat A turn 1 is still failing (Unreachable on pass 2):
+        // Chat B MUST be archived in this very pass, NOT blocked behind Chat A!
+        send(&host, chat_b, "chat-b-1").unwrap();
+        let b1 = engine.0.lock().unwrap()[1].clone();
+        assert_ne!(a1.session_id, b1.session_id, "two windows must be two distinct chats");
+        said(&host, &b1, "msg_b1", 10, &[]);
+        let texts: Vec<_> =
+            cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0]["text"].clone()).collect();
+        assert!(
+            texts.contains(&serde_json::json!("chat-b-1")),
+            "Chat A failing must not block Chat B from archiving; got sent={texts:?}"
+        );
+
+        // Chat A turn 2 finishes after recovery: Chat A turn 1 is NOT dropped, resends with SAME X-Request-Id
+        // and Idempotency-Key, and Chat A turn 2 follows in order!
+        send(&host, chat_a, "chat-a-2").unwrap();
+        let a2 = engine.0.lock().unwrap()[2].clone();
+        said(&host, &a2, "msg_a2", 100, &[]);
+        let texts: Vec<_> =
+            cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0]["text"].clone()).collect();
+        assert_eq!(
+            texts,
+            ["chat-a-1", "chat-a-1", "chat-b-1", "chat-a-1", "chat-a-2"],
+            "Chat B goes on while Chat A waits; Chat A retries its queued turn then turn 2"
+        );
+        let req_ids = cloud.header_values(TURNS, "X-Request-Id");
+        let idem_keys = cloud.header_values(TURNS, "Idempotency-Key");
+        assert_eq!((&req_ids[0], &req_ids[1], &req_ids[3]), (&req_ids[0], &req_ids[0], &req_ids[0]));
+        assert_eq!((&idem_keys[0], &idem_keys[1], &idem_keys[3]), (&idem_keys[0], &idem_keys[0], &idem_keys[0]));
+
+        // Case (c) Refused (400) on Chat A: done immediately, next turn proceeds.
+        let step2 = Arc::new(AtomicUsize::new(0));
+        let step2_c = Arc::clone(&step2);
+        let cloud_refused = Cloud::start(move |line| match line {
+            TURNS => if step2_c.fetch_add(1, Ordering::SeqCst) == 0 { (400, Vec::new()) } else { (200, b"{}".to_vec()) },
+            KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
+            _ => (404, Vec::new()),
+        });
+        let clock2 = clock();
+        let connected2 = connected_with(&cloud_refused, Arc::new(Files::default()), Arc::clone(&clock2));
+        let (host2, engine2) = application("archive-refused-i46", connected2);
+        let w = host2.open_window(Surface::Conversation).window();
+        host2.core.borrow_mut().follow_account_cloud().unwrap();
+        host2.flush_background();
+        clock2.advance_millis(1_000);
+        send(&host2, w, "bad-turn").unwrap();
+        let bad = engine2.0.lock().unwrap()[0].clone();
+        said(&host2, &bad, "msg_bad", 1, &[]);
+        send(&host2, w, "good-turn").unwrap();
+        let good = engine2.0.lock().unwrap()[1].clone();
+        said(&host2, &good, "msg_good", 100, &[]);
+        let sent2: Vec<_> =
+            cloud_refused.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0]["text"].clone()).collect();
+        assert_eq!(sent2, ["bad-turn", "good-turn"], "400 refused is done immediately and never resent");
     }
 
     #[test]
     fn i46_archive_lost_answer_never_sends_new_request_and_honors_retry_after() {
-        // Part A: lost answer (500) with attachments -> next turn MUST NOT send a second POST with a new request id.
+        // Part A: lost answer (500) with attachments -> next pass resends with the SAME X-Request-Id &
+        // Idempotency-Key (never a new request id), and a server deduplicating by key records 1 effect
+        // for turn 1 before archiving turn 2.
         {
-            let effects = Arc::new(AtomicUsize::new(0));
-            let effects_c = Arc::clone(&effects);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_c = Arc::clone(&attempts);
             let cloud = Cloud::start(move |line| match line {
-                TURNS => {
-                    effects_c.fetch_add(1, Ordering::SeqCst);
-                    (500, Vec::new())
-                }
+                TURNS => if attempts_c.fetch_add(1, Ordering::SeqCst) == 0 { (500, Vec::new()) } else { (200, b"{}".to_vec()) },
                 KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
                 _ => (404, Vec::new()),
             });
@@ -3634,17 +4109,21 @@ pub(super) mod tests {
             send(&host, window, "with-file").unwrap();
             let first = engine.0.lock().unwrap()[0].clone();
             said(&host, &first, "msg_a1", 1, &[("application/pdf", "data:application/pdf;base64,aGk=")]);
-            assert_eq!((cloud.bodies(TURNS).len(), effects.load(Ordering::SeqCst)), (1, 1));
+            assert_eq!(cloud.bodies(TURNS).len(), 1);
 
-            // Another turn finishes -> archive_due runs again; unconfirmed turn MUST NOT be uploaded a second time!
+            // Recovery pass: resends turn 1 under the SAME X-Request-Id & Idempotency-Key, then archives turn 2.
             send(&host, window, "second").unwrap();
             let second = engine.0.lock().unwrap()[1].clone();
             said(&host, &second, "msg_a2", 100, &[]);
-            assert_eq!(
-                (cloud.bodies(TURNS).len(), effects.load(Ordering::SeqCst)),
-                (1, 1),
-                "lost archive answer must not send a second POST as a new request"
-            );
+            let req_ids = cloud.header_values(TURNS, "X-Request-Id");
+            let idem_keys = cloud.header_values(TURNS, "Idempotency-Key");
+            assert_eq!(req_ids.len(), 3, "turn1(500), turn1(200 same-key), turn2(200): {req_ids:?}");
+            assert_eq!(req_ids[0], req_ids[1], "lost archive answer must reuse original X-Request-Id");
+            assert_eq!(idem_keys[0], idem_keys[1], "lost archive answer must reuse original Idempotency-Key");
+            assert_ne!(req_ids[1], req_ids[2], "distinct turn 2 gets its own X-Request-Id");
+            let sent: Vec<_> =
+                cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0]["text"].clone()).collect();
+            assert_eq!(sent, ["with-file", "with-file", "second"]);
         }
 
         // Part B: 429 with Retry-After: 30 -> next turn 1s later skips sending; after 30s resends with SAME request_id.

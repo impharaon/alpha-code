@@ -218,6 +218,16 @@ pub enum RenewTarget {
     Artifact,
 }
 
+/// Raw facts reported by one single HTTP send attempt (no domain decision).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendObservation {
+    pub answer: Result<CloudAnswer, MutationFailure<CloudFailure>>,
+    pub retry_after_s: Option<u64>,
+    /// True when the transport proved the request never reached the server
+    /// (e.g. DNS failure or TCP connection refused before bytes were sent).
+    pub never_sent: bool,
+}
+
 /// Sends direct HTTP cloud requests. Only [`DirectCloudHttpRequest`]s cross this port.
 /// Adapters execute one attempt and report facts; `codepuppy-cloud` owns every retry, budget,
 /// renewal-followup and backoff decision (I-46).
@@ -230,6 +240,12 @@ pub trait CloudTransportPort: Send + Sync {
         request: &DirectCloudHttpRequest,
     ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
         (self.send(request), None)
+    }
+    /// Sends `request` once and reports raw transport facts (`Retry-After` on 429 and whether the
+    /// transport proved the request never reached the server).
+    fn send_observed(&self, request: &DirectCloudHttpRequest) -> SendObservation {
+        let (answer, retry_after_s) = self.send_observing_retry_after(request);
+        SendObservation { answer, retry_after_s, never_sent: false }
     }
     /// The computer the requests go to, by its name. `None` while there is none to send to.
     fn host(&self) -> Option<String> {

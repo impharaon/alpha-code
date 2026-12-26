@@ -139,6 +139,31 @@ impl CloudCallFailure {
         }
     }
 
+    /// A billable synchronous call answered 2xx, but its response body could not be decoded.
+    pub fn unreadable_answer(tool: FirstPartyCloudTool, id: &RequestId) -> Self {
+        if tool.is_billable() {
+            Self {
+                certainty: CallCertainty::RanResultLost,
+                code: String::from("contract-incompatible"),
+                status: None,
+                message: String::from("the cloud ran and charged this call, but its answer could not be read"),
+                retryable: false,
+                request_id: Some(id.clone()),
+                next: CloudCallNext::None,
+            }
+        } else {
+            Self {
+                certainty: CallCertainty::NotRun,
+                code: String::from("contract-incompatible"),
+                status: None,
+                message: String::from("the cloud answer does not match its contract"),
+                retryable: false,
+                request_id: Some(id.clone()),
+                next: CloudCallNext::None,
+            }
+        }
+    }
+
     /// A paid image was generated and charged, but saving it locally failed.
     pub fn unsaved_image(code: &str, why: &str, artifact_id: &str, id: &RequestId) -> Self {
         Self {
@@ -152,13 +177,28 @@ impl CloudCallFailure {
         }
     }
 
+    /// A paid image was generated and charged, but the account changed before it could be saved here.
+    pub fn unsaved_image_account_changed(artifact_id: &str, id: &RequestId) -> Self {
+        Self {
+            certainty: CallCertainty::ChargedUnsaved,
+            code: String::from("account-changed"),
+            status: None,
+            message: format!(
+                "the image was generated and charged, but not saved here because the account changed; the cloud keeps it as {artifact_id}"
+            ),
+            retryable: false,
+            request_id: Some(id.clone()),
+            next: CloudCallNext::CodepuppyAccess,
+        }
+    }
+
     /// A paid image call answered 2xx, but the answer could not be decoded.
     pub fn unusable_image_answer(id: &RequestId) -> Self {
         Self {
-            certainty: CallCertainty::ChargedUnsaved,
+            certainty: CallCertainty::RanResultLost,
             code: String::from("contract-incompatible"),
             status: None,
-            message: String::from("the image was generated and charged, but not saved: the cloud answer does not match its contract"),
+            message: String::from("the image was generated and charged, but its answer could not be read"),
             retryable: false,
             request_id: Some(id.clone()),
             next: CloudCallNext::None,
@@ -242,5 +282,17 @@ mod tests {
             (stale.certainty, stale.code.as_str(), stale.next, stale.retryable),
             (CallCertainty::OutcomeUnknown, "account-changed", CloudCallNext::CodepuppyAccess, false)
         );
+
+        let unreadable_paid = CloudCallFailure::unreadable_answer(FirstPartyCloudTool::WebSearch, &req());
+        assert_eq!((unreadable_paid.certainty, unreadable_paid.retryable), (CallCertainty::RanResultLost, false));
+        let unreadable_free = CloudCallFailure::unreadable_answer(FirstPartyCloudTool::AccountStatus, &req());
+        assert_eq!(unreadable_free.certainty, CallCertainty::NotRun);
+
+        let paid_switched = CloudCallFailure::unsaved_image_account_changed("art_99", &req());
+        assert_eq!(
+            (paid_switched.certainty, paid_switched.code.as_str(), paid_switched.next, paid_switched.retryable),
+            (CallCertainty::ChargedUnsaved, "account-changed", CloudCallNext::CodepuppyAccess, false)
+        );
+        assert!(paid_switched.message.contains("art_99") && paid_switched.message.contains("not saved here"));
     }
 }

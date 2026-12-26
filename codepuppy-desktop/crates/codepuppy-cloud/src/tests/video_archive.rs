@@ -207,6 +207,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             order: None,
             stop_wanted: false,
             caller: None,
+            extra_callers: Vec::new(),
             attempts: 0,
         }],
         ..PendingRunsDocument::default()
@@ -761,6 +762,65 @@ fn i46_archive_turn_unconfirmed_reconciles_read_only_and_never_mints_new_request
         "must reconcile by original request_id"
     );
     assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::NotDue));
+}
+
+#[test]
+fn i46_archive_distinguishes_not_received_unclear_and_per_session_backoff() {
+    use crate::jobs::CloudFailure;
+    use crate::video_archive::{ArchiveTurnOutcome, PendingArchiveState};
+    use codepuppy_contracts::entities::SessionId;
+    use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+
+    let h = Harness::new(1);
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let account = account(1);
+    let enabled = h.clock.now_utc();
+    let later = UtcTimestamp::from_epoch_millis(enabled.epoch_millis() + 1);
+
+    let mut turn_a = turn("chat a");
+    turn_a.session = SessionId::new("ses_a").unwrap();
+    let mut turn_b = turn("chat b");
+    turn_b.session = SessionId::new("ses_b").unwrap();
+
+    // Case (a): transport proves never_sent (e.g. connection refused) -> recorded as NotReceived with 0 lookups.
+    h.transport.answer_observed(crate::SendObservation {
+        answer: Err(MutationFailure::Ambiguous {
+            correlation_id: String::from("req_000000000001"),
+            cause: AmbiguousCause::Transport,
+        }),
+        retry_after_s: None,
+        never_sent: true,
+    });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn_a, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }))
+    );
+    assert_eq!(h.transport.lookup_count(), 0, "never_sent needs no lookup");
+    let cursor = ChatArchiveCoordinator::open(h.storage.as_ref(), Some(&account), &h.clock).unwrap();
+    assert_eq!(cursor.cursor().pending[&turn_a.session].state, PendingArchiveState::NotReceived);
+    let req_a = h.transport.sent(0).request_id().clone();
+
+    // Case (a) 429 Retry-After on session A must NOT block session B!
+    h.transport.answer_observed(crate::SendObservation {
+        answer: Err(MutationFailure::definite(CloudFailure::RateLimited)),
+        retry_after_s: Some(30),
+        never_sent: false,
+    });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn_a, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: Some(30_000) }))
+    );
+    assert_eq!(h.transport.sent(1).request_id(), &req_a, "reuses original request id after NotReceived");
+
+    // Session B uploads immediately while Session A waits for its 30s Retry-After!
+    h.transport.answer(Ok(CloudAnswer::Body(b"{}".to_vec())));
+    assert_eq!(
+        jobs.archive_turn(&account, &turn_b, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived))
+    );
+    assert_eq!(h.transport.send_count(), 3, "session B is not blocked by session A's backoff");
 }
 
 /// A question about the clip, whose bytes are `clip.mp4`, that the user agreed to.

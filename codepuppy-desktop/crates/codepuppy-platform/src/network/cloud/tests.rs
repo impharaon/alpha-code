@@ -667,4 +667,27 @@ fn i46_platform_reports_retry_after_header_on_429_and_handles_bad_input_safely()
         transport.send_observing_retry_after(&search("req_ra_3")),
         (Ok(CloudAnswer::Body(br#"{"results":[]}"#.to_vec())), None)
     );
+
+    // `send_observed` distinguishes certainly-not-arrived (`Unreachable`) from sent-then-lost (`ConnectionLost`/`Timeout`).
+    struct FailingHttp(Mutex<std::collections::VecDeque<TransportFailure>>);
+    impl HttpExchangePort for FailingHttp {
+        fn exchange(&self, _: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+            Err(self.0.lock().unwrap().pop_front().unwrap())
+        }
+    }
+    let fail_http = Arc::new(FailingHttp(Mutex::new(std::collections::VecDeque::from([
+        TransportFailure::Unreachable,
+        TransportFailure::ConnectionLost,
+        TransportFailure::Timeout,
+    ]))));
+    let fail_transport = PlatformCloudTransport::new(
+        fail_http,
+        Arc::new(Endpoints(String::from("http://127.0.0.1:9"))),
+        Arc::new(Credentials { token: TOKEN.to_owned(), asked: Mutex::default() }),
+        CloudRouteTable::desktop_baseline(),
+        Arc::new(Files::default()),
+    );
+    assert!(fail_transport.send_observed(&search("req_unreach")).never_sent);
+    assert!(!fail_transport.send_observed(&search("req_lost")).never_sent);
+    assert!(!fail_transport.send_observed(&search("req_timeout")).never_sent);
 }

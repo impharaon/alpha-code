@@ -476,6 +476,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         order: None,
         stop_wanted: false,
         caller: None,
+        extra_callers: Vec::new(),
         attempts: 0,
     };
     let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
@@ -609,4 +610,45 @@ fn i46_scoped_vision_call_reconciles_or_reports_lost_result_without_second_paid_
     let b = reloaded.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
     assert!(matches!(b, DispatchOutcome::Answered { .. }));
     assert_eq!(h.transport.send_count(), 2);
+}
+
+#[test]
+fn i46_recorded_not_received_scoped_call_sends_again_and_does_not_count_as_paid_try() {
+    use codepuppy_contracts::primitives::Sha256Digest;
+
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let scope = Sha256Digest::hash_bytes(b"ses_1:auto-vision:1:img_not_rcvd");
+    let mut call = CloudToolCall::new(FirstPartyCloudTool::Vision, br#"{"image":"QUJD"}"#.to_vec());
+    call.caller = Some(scope);
+
+    // 1st attempt loses answer; read-only lookup confirms the server NEVER received it (0 effects).
+    h.transport.answer(ambiguous(AmbiguousCause::Timeout));
+    h.transport.find(ReconcileFinding::NotReceived);
+    let first = service.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
+    let req_id = h.transport.sent(0).request_id().clone();
+    assert_eq!(first, DispatchOutcome::NotReceived { request_id: req_id.clone() });
+    assert_eq!(
+        service.run(&req_id).unwrap().attempts,
+        0,
+        "a recorded NotReceived try never arrived and must not count as a paid attempt"
+    );
+
+    // 2nd call with same scope MUST actually send (not return NotReceived forever) under the SAME request_id.
+    h.transport.answer(Ok(CloudAnswer::Body(br#"{"text":"ok","model":"qwen","fallback_used":false}"#.to_vec())));
+    let second = service.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
+    assert_eq!(h.transport.send_count(), 2, "recorded NotReceived scoped call must be sent on retry");
+    assert_eq!(h.transport.sent(1).request_id(), &req_id, "must reuse original request_id");
+    assert!(matches!(second, DispatchOutcome::Answered { .. }), "expected Answered, got {second:?}");
+    assert!(service.runs().is_empty());
+
+    // Same for JobDispatch: a recorded NotReceived attempt resets attempts to 0 so it never consumes budget.
+    let dispatch = dispatch_call();
+    h.transport.answer(ambiguous(AmbiguousCause::Timeout));
+    h.transport.find(ReconcileFinding::NotReceived);
+    let d1 = service.dispatch(&dispatch, &fixture.planner(), &h.ctx()).unwrap();
+    let d_req = h.transport.sent(2).request_id().clone();
+    assert_eq!(d1, DispatchOutcome::NotReceived { request_id: d_req.clone() });
+    assert_eq!(service.run(&d_req).unwrap().attempts, 0, "NotReceived dispatch try must not count against budget");
 }

@@ -1304,12 +1304,24 @@ pub enum CloudFailureNext {
     None,
 }
 
+/// Whether the cloud ran and charged a failed tool call (`codepuppy-cloud` decision, I-46).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloudCallCertainty {
+    NotRun,
+    ChargedUnsaved,
+    RanResultLost,
+    OutcomeUnknown,
+}
+
 /// A cloud tool failure as the platform returned it (`CloudToolFailureV1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CloudToolFailure {
     ok: bool,
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certainty: Option<CloudCallCertainty>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1325,6 +1337,7 @@ impl CloudToolFailure {
             ok: false,
             code: code.into(),
             message: message.into(),
+            certainty: None,
             retryable: None,
             request_id: None,
             allowance: None,

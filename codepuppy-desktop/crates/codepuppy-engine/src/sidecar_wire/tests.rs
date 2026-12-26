@@ -804,8 +804,9 @@ fn write_scope_and_cloud_call_round_trip_through_typed_bodies() {
         matches!(&video.message, SidecarInbound::CloudCall(request) if request.input.to_json_text().contains("a.mp4"))
     );
     let ticket = ledger.admit(&call).unwrap();
-    let failure =
+    let mut failure =
         CloudToolFailure::new("account_allowance_exhausted", "no allowance", CloudFailureNext::CloudAccountStatus);
+    failure.certainty = Some(CloudCallCertainty::NotRun);
     let sent = body(
         &send_reply(&mut mux, &mut ledger, ticket, &HostReply::CloudCall(CloudCallReply::failed(failure, Some(402))))
             .unwrap(),
@@ -813,6 +814,7 @@ fn write_scope_and_cloud_call_round_trip_through_typed_bodies() {
     assert_eq!((sent["ok"].as_bool(), sent["status"].as_u64()), (Some(false), Some(402)));
     assert_eq!(sent["failure"]["code"], "account_allowance_exhausted");
     assert_eq!(sent["failure"]["next"], "cloud_account_status");
+    assert_eq!(sent["failure"]["certainty"], "not-run");
 }
 
 #[test]

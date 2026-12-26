@@ -198,9 +198,32 @@ fn baseline_layout_has_68_keys_matching_policy_typescript_and_storage() {
         LayoutKey::ALL.iter().map(|key| serde_json::to_value(key).unwrap().as_str().unwrap().to_owned()).collect();
 
     let policy = architecture();
-    let owners: BTreeSet<String> =
-        policy["configuration"]["layoutOwners"].as_object().unwrap().keys().cloned().collect();
-    assert_eq!(names.iter().cloned().collect::<BTreeSet<_>>(), owners, "layoutOwners");
+    let layout_owners = policy["configuration"]["layoutOwners"].as_object().unwrap();
+    let owners: BTreeSet<String> = layout_owners
+        .iter()
+        .filter(|(_, entry)| !entry["nativeOnly"].as_bool().unwrap_or(false))
+        .map(|(key, _)| key.clone())
+        .collect();
+    assert_eq!(names.iter().cloned().collect::<BTreeSet<_>>(), owners, "shared layoutOwners");
+
+    let native_only: BTreeSet<&str> = layout_owners
+        .iter()
+        .filter(|(_, entry)| entry["nativeOnly"].as_bool().unwrap_or(false))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let checked_by_rules_ts = BTreeSet::from([
+        "approvalDecisions",
+        "cloudPendingRuns",
+        "cloudState",
+        "drafts",
+        "fileCommits",
+        "memory",
+        "signedOut",
+        "unsavedFiles",
+    ]);
+    assert_eq!(native_only, checked_by_rules_ts, "nativeOnly layoutOwners");
+    let rules_ts = fs::read_to_string(repo_root().join("scripts/native-architecture/rules.ts")).unwrap();
+    assert!(rules_ts.contains("export function checkNativeLayoutOwners"), "rules.ts checks nativeOnly layoutOwners");
 
     let electron = electron_layer_layout();
     assert_eq!(electron.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(), names, "LAYER_LAYOUT order");

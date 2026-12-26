@@ -271,7 +271,7 @@ test.if(hasRealWorkspace)("impact --port sample 2: Ports::persist_policy truth (
   expect(impact.verdict.status).toBe("unknown")
   expect(impact.verdict.unknown).toEqual([expect.objectContaining({
     kind: "opaque-delegation",
-    at: placeOf("apps/desktop/src/application/approvals.rs", "engine.on_connection(demand, |connection| connection.set_tool_rule(directory, of, record))"),
+    at: placeOf("apps/desktop/src/application/approvals.rs", ".map(|engine| engine.save_tool_rule(demand, directory, of, record))"),
   })])
   expect(impact.verdict.provenWrong).toEqual([])
   const compact = compactReport(impact)

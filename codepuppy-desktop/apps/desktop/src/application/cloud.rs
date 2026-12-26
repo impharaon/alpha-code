@@ -2277,6 +2277,12 @@ pub(super) mod tests {
         }
     }
 
+    /// Where the disk of one case keeps its record of files being replaced: cases run side by side and share none.
+    fn record_file() -> PathBuf {
+        let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        std::env::temp_dir().join(format!("cp-cloud-record-{}", own.as_str()))
+    }
+
     /// A folder of its own under the system's temporary folder, emptied with the test.
     struct Folder(PathBuf);
 
@@ -2362,10 +2368,7 @@ pub(super) mod tests {
             account: Some((account, Arc::new(UnavailableAccountGateway))),
             ids: Arc::new(SequentialIdMint::default()),
             clock,
-            file_store: crate::composition::test_system_disk(
-                std::env::temp_dir().join(format!("cp-cloud-host-test-{}", std::process::id())),
-            )
-            .store,
+            file_store: crate::composition::test_system_disk(record_file()).store,
             held: Mutex::default(),
         };
         host.restored(host.restore(epoch)());
@@ -3799,10 +3802,7 @@ pub(super) mod tests {
             account: Some((account, Arc::new(RenewingGateway(Arc::clone(&clock))))),
             ids: Arc::new(SequentialIdMint::default()),
             clock,
-            file_store: crate::composition::test_system_disk(
-                std::env::temp_dir().join(format!("cp-cloud-budget-test-{}", std::process::id())),
-            )
-            .store,
+            file_store: crate::composition::test_system_disk(record_file()).store,
             held: Mutex::default(),
         };
         host.restored(host.restore(epoch)());

@@ -17,7 +17,7 @@ use codepuppy_contracts::session::{
 use codepuppy_models::{ModelChoice, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::can_remember_request;
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
-use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, effective_risk};
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
     AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
@@ -686,7 +686,7 @@ pub fn props(
         title: pending.title.clone(),
         scope_detail: String::new(),
         source: None,
-        risk: classify_risk(&pending.facts),
+        risk: effective_risk(&pending.facts, pending.declared_risk),
         // "Always" is offered only where it can be remembered without widening it.
         allow_always: can_remember_request(&pending.facts, pending.remember.as_ref()),
     });

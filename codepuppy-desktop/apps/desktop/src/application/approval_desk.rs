@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, CanonicalToolId, DecisionId,
-    EngineGeneration, IdError, PartId, PermissionFingerprint, ProjectId, SessionId, ToolOrigin, WorkspaceId,
+    EngineGeneration, IdError, PartId, PermissionFingerprint, ProjectId, RiskClassification, SessionId, ToolOrigin,
+    WorkspaceId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, MutationFailure};
@@ -115,6 +116,8 @@ pub struct PendingApproval {
     pub asker: ApprovalAsker,
     /// What the request itself carries (`save` and `metadata.policy`) so "always" remembers only what it names.
     pub remember: Option<RememberBasis>,
+    /// The risk declared by the engine extension in `metadata.codepuppyRisk`; `None` when absent.
+    pub declared_risk: Option<RiskClassification>,
     /// The user allowed this very call for good, in the project it came from.
     pub remembered: bool,
 }
@@ -392,6 +395,7 @@ impl ApprovalDesk {
             installs: Vec::new(),
             asker: ApprovalAsker::Engine,
             remember: None,
+            declared_risk: None,
             remembered: false,
         });
         Ok(())
@@ -446,6 +450,7 @@ impl ApprovalDesk {
                     installs: Vec::new(),
                     asker: ApprovalAsker::Egress,
                     remember: None,
+                    declared_risk: None,
                     remembered: false,
                 });
             }
@@ -498,6 +503,13 @@ impl ApprovalDesk {
     pub fn bind_remember(&mut self, request: &ApprovalRequestId, remember: Option<RememberBasis>) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
             pending.remember = remember;
+        }
+    }
+
+    /// Records the engine extension's `metadata.codepuppyRisk` classification for the pending `request`.
+    pub fn bind_risk(&mut self, request: &ApprovalRequestId, risk: Option<RiskClassification>) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.declared_risk = risk;
         }
     }
 

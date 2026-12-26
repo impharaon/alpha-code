@@ -14,7 +14,7 @@ use codepuppy_engine::{
 };
 use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
-use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport, risk_from_metadata};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_permissions::{PolicyBasis, RememberBasis};
 use codepuppy_platform::package_managers::Destination;
@@ -1029,12 +1029,14 @@ impl HostCore {
         let policy = self.approvals.policy().clone();
         let call = asked.source.as_ref().and_then(ApprovalSource::part);
         let remember = remember_basis(asked);
+        let declared_risk = risk_from_metadata(&asked.metadata);
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
             desk.bind_call(&request, call);
             desk.bind_installs(&request, installs);
             desk.bind_remember(&request, Some(remember));
+            desk.bind_risk(&request, declared_risk);
             desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())
         }))
@@ -2931,6 +2933,120 @@ mod tests {
             (String::from("task"), String::from("reviewer"), false),
         ] {
             assert!(saved.contains(&expected), "missing saved rule {expected:?} in {saved:?}");
+        }
+    }
+
+    /// Item 10: `packages/ext/src/policy/risk.ts` (`metadata.codepuppyRisk`) is the single risk judge;
+    /// Rust shows what the request brings along (including secrets in args/URLs Rust does not inspect)
+    /// and falls back to `classify_risk` only when `codepuppyRisk` is absent or malformed.
+    #[test]
+    fn approval_card_risk_follows_request_codepuppy_risk_as_the_single_judge() {
+        let (host, engine, window) = chat("single-risk-judge");
+        let directory = host.core.borrow().workspace.snapshot().open[0].directory.clone();
+        let shown_risk = || {
+            let core = host.core.borrow();
+            core.conversation_props(window, core.windows.get(&window).unwrap())
+                .approval
+                .expect("approval card")
+                .risk
+        };
+        let with_risk = |level: &str, kind: &str, rule: &str| {
+            serde_json::json!({
+                "codepuppyRisk": {
+                    "version": 1,
+                    "level": level,
+                    "kind": kind,
+                    "rules": [rule],
+                }
+            })
+        };
+
+        // 1. HTTPS webfetch carrying a secret in query string: ext classifies critical/exfiltration,
+        // while narrow Rust classify_risk alone would say Mid.
+        ask_from_with_save(
+            &host,
+            &engine,
+            ("ses_1", &directory),
+            "per_risk_url",
+            (
+                "webfetch",
+                &["https://api.example.com/v1?token=sk-1234567890abcdef"],
+                &["https://api.example.com/*"],
+                with_risk("critical", "exfiltration", "exfiltration:url-secret"),
+            ),
+            None,
+        );
+        settle(&host);
+        assert_eq!(shown_risk(), RiskClassification::High, "webfetch with secret query must show High from codepuppyRisk");
+        host.run_command(window, Command::ApprovalDeny).unwrap();
+        settle(&host);
+
+        // 2. MCP tool call with a secret in its arguments (invisible to normalized_resources): ext classifies high.
+        ask_from_with_save(
+            &host,
+            &engine,
+            ("ses_1", &directory),
+            "per_risk_mcp",
+            (
+                "mcp:acme:post",
+                &["call:1"],
+                &["call:1"],
+                serde_json::json!({
+                    "policy": { "directory": directory.as_str(), "canonical": "mcp:acme:post", "askedBy": "policy" },
+                    "codepuppyRisk": { "version": 1, "level": "high", "kind": "exfiltration", "rules": ["signal:secret-shaped"] }
+                }),
+            ),
+            None,
+        );
+        settle(&host);
+        assert_eq!(shown_risk(), RiskClassification::High, "MCP tool with secret arg must show High from codepuppyRisk");
+        host.run_command(window, Command::ApprovalDeny).unwrap();
+        settle(&host);
+
+        // 3. Explicit low & medium classifications from ext are shown verbatim.
+        for (req, level, kind, expected) in [
+            ("per_risk_low", "low", "workspace-read", RiskClassification::Low),
+            ("per_risk_mid", "medium", "shell", RiskClassification::Mid),
+        ] {
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                req,
+                ("shell", &["git status"], &["git status"], with_risk(level, kind, "rule:test")),
+                None,
+            );
+            settle(&host);
+            assert_eq!(shown_risk(), expected, "{req} must follow codepuppyRisk");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+        }
+
+        // 4. Malformed or forged codepuppyRisk (wrong version, unknown kind, non-array rules, string)
+        // is ignored and falls back safely to classify_risk (never downgraded to Low).
+        for (index, bad) in [
+            serde_json::json!({ "codepuppyRisk": "low" }),
+            serde_json::json!({ "codepuppyRisk": { "version": 2, "level": "low", "kind": "shell", "rules": [] } }),
+            serde_json::json!({ "codepuppyRisk": { "version": 1, "level": "low", "kind": "benign", "rules": [] } }),
+            serde_json::json!({ "codepuppyRisk": { "version": 1, "level": "low", "kind": "shell" } }),
+            serde_json::Value::Null,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = format!("per_risk_bad_{index}");
+            ask_from_with_save(
+                &host,
+                &engine,
+                ("ses_1", &directory),
+                &req,
+                ("shell", &["rm -rf /tmp/x"], &["rm -rf /tmp/x"], bad),
+                None,
+            );
+            settle(&host);
+            assert_eq!(shown_risk(), RiskClassification::High, "malformed codepuppyRisk {index} must fall back safely");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
         }
     }
 

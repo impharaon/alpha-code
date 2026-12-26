@@ -632,10 +632,13 @@ impl HostCore {
         let service = self.automations().service().ok_or_else(no_report)?;
         let run = service.cloud_run(job).ok_or_else(no_report)?;
         if let Some(text) = run.answer.as_ref().and_then(|answer| answer.text.clone()) {
+            let automation = run.automation.clone();
             let artifact_id = ArtifactId::new("answer").map_err(|_| no_report())?;
             let report = PreviewResourceRef::RunArtifact { job_id: job.clone(), artifact_id };
             if self.automation.report(&report).is_none() {
-                self.automation.reports.push((report.clone(), text));
+                self.own::<AutomationScope>().keep_report(window, automation, report.clone(), text);
+            } else {
+                self.own::<AutomationScope>().attach_report(window, &report);
             }
             return self.show_report(window, report);
         }

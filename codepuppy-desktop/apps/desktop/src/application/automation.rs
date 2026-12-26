@@ -8,15 +8,17 @@
 //! window a run was started from changes nothing.
 
 use std::collections::BTreeSet;
+use std::sync::Weak;
 use std::time::Duration;
 
-use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, RunFailureReason, RunPhase};
+use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase};
 use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{
     AccountId, AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef,
 };
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
+use codepuppy_models::ChatChoice;
 use codepuppy_session::timeline::PartPayload;
 use feature_automation::{Row, RunRef, SideView, TaskFilter};
 
@@ -149,6 +151,7 @@ fn failure_of(result: Result<(), AutomationError>) -> Option<HostError> {
 /// The report of a run that a window wants to see, and where it can be read.
 struct ReportAsked {
     window: WindowId,
+    automation: AutomationId,
     engine: Arc<LazyEngine>,
     session: SessionId,
     report: PreviewResourceRef,
@@ -173,8 +176,8 @@ pub(super) struct AutomationScope {
     host: Arc<Mutex<AutomationHost>>,
     /// The automation state after its last change, for pages and readers.
     view: AutomationView,
-    /// The reports of runs that were read from the engine, so opening one again asks it nothing.
-    reports: Vec<(PreviewResourceRef, String)>,
+    /// The reports of runs that were read from the engine, freed with their window, task or run.
+    reports: ReportCache,
     /// What starts the application when something is due while it is closed; `None` for one nobody starts.
     wakes: Option<ScheduledWakes>,
     /// What starts it when the user logs in; `None` for a program that is not installed.
@@ -206,6 +209,8 @@ pub(crate) struct AutomationWindow {
     asks_folder: Option<Option<AutomationId>>,
     /// The second its last frame counted, while a run goes on.
     counted: Option<i64>,
+    /// Strong leases for opened automation reports; dropped automatically when this window closes.
+    opened_reports: Vec<(PreviewResourceRef, Arc<()>)>,
 }
 
 impl WindowPart for AutomationWindow {
@@ -226,6 +231,16 @@ impl AutomationWindow {
     fn new_task(&mut self) -> &mut NewTask {
         self.new.get_or_insert_default()
     }
+
+    fn report_token(&mut self, resource: &PreviewResourceRef) -> Weak<()> {
+        if let Some((_, token)) = self.opened_reports.iter().find(|(kept, _)| kept == resource) {
+            return Arc::downgrade(token);
+        }
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        self.opened_reports.push((resource.clone(), token));
+        weak
+    }
 }
 
 /// What the automations do for others, and for their own receipts.
@@ -243,15 +258,18 @@ pub(super) enum AutomationEffect {
     EndSchedule(Arc<CloudDesk>, CloudScheduleId),
     /// Put on record that what was due then got no engine, and why.
     NotStarted(UtcTimestamp, RunFailureReason),
+    /// An engine started for an automation: read its registered models before the job runs.
+    EngineReady,
 }
 
 impl AutomationScope {
-    pub(super) fn start(host: AutomationHost, ids: Arc<dyn IdMintPort>, clock: Arc<dyn ClockPort>) -> Self {
+    pub(super) fn start(mut host: AutomationHost, ids: Arc<dyn IdMintPort>, clock: Arc<dyn ClockPort>) -> Self {
+        host.attach_clock(Arc::clone(&clock));
         let view = host.view();
         Self {
             host: Arc::new(Mutex::new(host)),
             view,
-            reports: Vec::new(),
+            reports: ReportCache::default(),
             wakes: None,
             login: None,
             ending: Vec::new(),
@@ -267,9 +285,9 @@ impl AutomationScope {
         &self.host
     }
 
-    /// The text of the report `resource`, when it was read from the engine.
+    /// The text of the report `resource`, while at least one window and its task and run still keep it.
     pub(super) fn report(&self, resource: &PreviewResourceRef) -> Option<&str> {
-        self.reports.iter().find(|(report, _)| report == resource).map(|(_, text)| text.as_str())
+        self.reports.get(resource, self.view.service())
     }
 
     fn lock(&self) -> MutexGuard<'_, AutomationHost> {
@@ -280,6 +298,11 @@ impl AutomationScope {
     fn read_back(&mut self) {
         let view = self.lock().view();
         self.view = view;
+        self.prune_cached_reports();
+    }
+
+    pub(super) fn prune_cached_reports(&mut self) {
+        self.reports.prune(self.view.service());
     }
 
     /// Follows `change` of the ledger right here.
@@ -312,6 +335,7 @@ impl AutomationScope {
                 // Under a later fence the state is published by the look at the ledger queued behind this.
                 if standing.is_current() {
                     own.view = view;
+                    own.prune_reports();
                     effects.look_again(CloudEffect::EndWithRuns);
                 }
                 let failure = settled(own, effects, result);
@@ -337,7 +361,10 @@ impl AutomationScope {
                     return None;
                 }
                 match step {
-                    EngineStep::Held(held) => effects.go_on(own.job(job, Some(held))),
+                    EngineStep::Held(held) => {
+                        effects.raise(AutomationEffect::EngineReady);
+                        effects.go_on(own.job(job, Some(held)));
+                    }
                     EngineStep::Waiting(wait) => {
                         effects.go_on(Self::engine_step(job, Box::new(|| EngineStep::wait(wait))));
                     }
@@ -376,13 +403,15 @@ impl AutomationScope {
                 }
             };
             Box::new(move |own, standing, effects| {
-                let ReportAsked { window, report, .. } = asked;
+                let ReportAsked { window, automation, report, .. } = asked;
                 if !standing.is_current() {
                     return None;
                 }
                 let Some(text) = read else { return Some(AutomationError::EngineOffline.into()) };
                 // Without its text the pane says that the report cannot be shown.
-                own.reports.extend(text.map(|text| (report.clone(), text)));
+                if let Some(text) = text {
+                    own.keep_report(window, automation, report.clone(), text);
+                }
                 effects.raise(AutomationEffect::ShowReport { window, report });
                 None
             })
@@ -401,6 +430,10 @@ impl HostCore {
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
             AutomationEffect::EndSchedule(desk, schedule) => self.end_schedule(desk, schedule),
             AutomationEffect::NotStarted(at, reason) => self.record_unstarted(at, reason),
+            AutomationEffect::EngineReady => {
+                self.engine_registered();
+                self.sync_automation_context();
+            }
             // One without a report is on the page as it ended.
             AutomationEffect::ShowRun { window, run } => {
                 if self.automation.view.open_report(&run).is_ok() {
@@ -482,7 +515,7 @@ impl HostCore {
         &mut self,
         act: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<T, AutomationError>,
     ) -> Result<T, AutomationError> {
-        self.automation.view.account_is(self.account.signed_in());
+        self.sync_automation_context();
         self.finish_jobs();
         self.kernel.redraw();
         let writes = Arc::clone(&self.kernel.writes);
@@ -492,7 +525,7 @@ impl HostCore {
 
     /// Queues an automation change on its lane; a lane that cannot take it refuses it by name.
     pub(super) fn automation_job(&mut self, job: AutomationJob) -> Result<(), HostError> {
-        self.automation.view.account_is(self.account.signed_in());
+        self.sync_automation_context();
         let job = self.automation.job(job, None);
         Ok(self.submit(job)?)
     }
@@ -506,7 +539,7 @@ impl HostCore {
     /// [`Self::automation_job`] for a change that needs the engine. One that has to start is waited
     /// for first; when it does not, the change is never made and nothing is recorded.
     pub(super) fn automation_engine_job(&mut self, job: AutomationJob, ask: EngineAsk) -> Result<(), HostError> {
-        self.automation.view.account_is(self.account.signed_in());
+        self.sync_automation_context();
         if matches!(ask, EngineAsk::Start(..)) {
             // One that read the services of the user before they changed goes once it has no work.
             self.retire_outdated_engine();
@@ -519,6 +552,21 @@ impl HostCore {
             }
             None => self.automation_job(job),
         }
+    }
+
+    /// Keeps the automation host informed of the current account and `自动` model resolved by `codepuppy-models`.
+    fn sync_automation_context(&self) {
+        self.automation.view.account_is(self.account.signed_in());
+        self.automation.view.default_model_is(self.automation_model());
+    }
+
+    /// The model `codepuppy-models` resolves for a new plan or parsing question: an explicit saved default
+    /// always counts; on `自动`, asks `codepuppy-models` so an account running on the user's own key never
+    /// leaves `None` for an engine fallback to bill another payer.
+    pub(super) fn automation_model(&self) -> Option<EngineModelRef> {
+        let saved = saved_default(&self.settings.shared_snapshot());
+        let models = self.models.resolved_for(&ChatChoice { saved: Some(saved), ..ChatChoice::default() });
+        models.chat_model().map(ModelKey::engine_ref)
     }
 
     /// Starts a run of the automation `id` by hand.
@@ -542,17 +590,20 @@ impl HostCore {
     fn open_run_report(&mut self, window: WindowId, run: &AutomationRunId) -> Result<(), HostError> {
         let report = self.automation.view.open_report(run)?;
         let record = self.automation.view.service().and_then(|service| service.run(run));
-        let session = record.map(|record| record.staged.session_id.clone());
+        let source = record.map(|record| (record.automation.clone(), record.staged.session_id.clone()));
         let in_a_message = matches!(report, PreviewResourceRef::RichBlock { .. });
-        match (self.server.engine().cloned(), session) {
-            (Some(engine), Some(session)) if in_a_message && self.message_text(&report).is_none() => {
+        match (self.server.engine().cloned(), source) {
+            (Some(engine), Some((automation, session))) if in_a_message && self.message_text(&report).is_none() => {
                 let demand =
                     EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction).demand(&engine);
-                let asked = ReportAsked { window, engine: Arc::clone(&engine), session, report };
+                let asked = ReportAsked { window, automation, engine: Arc::clone(&engine), session, report };
                 let step = Box::new(move || demand.map(|demand| EngineStep::ask(engine, demand)));
                 Ok(self.submit(AutomationScope::report_step(asked, step))?)
             }
-            _ => self.show_report(window, report),
+            _ => {
+                self.own::<AutomationScope>().attach_report(window, &report);
+                self.show_report(window, report)
+            }
         }
     }
 
@@ -755,7 +806,9 @@ impl HostCore {
         state: &WindowState,
         settings: &SettingsSnapshot,
     ) -> feature_automation::ViewProps {
-        self.shown_automations(state, saved_default(settings), automation_binding::props)
+        let saved = saved_default(settings);
+        let models = self.models.resolved_for(&ChatChoice { saved: Some(saved), ..ChatChoice::default() });
+        self.shown_automations(state, models.chat_model().map(ModelKey::engine_ref), automation_binding::props)
     }
 
     /// The automations as the sidebar of `state` lists them.
@@ -963,9 +1016,9 @@ mod tests {
     use std::time::Instant;
 
     use codepuppy_automation::{
-        AutomationEnginePort, AutomationStoragePort, AutomationTask, CatchUpPolicy, CloudJobState, CloudJobSteps,
-        EndedRun, EngineRefusal, LocalZone, Question, RunPhase, RunRecord, ScheduleSpec, StageRequest, StagedProbe,
-        TaskEdit, TurnOutcome,
+        AutomationEnginePort, AutomationStoragePort, AutomationTask, BeginOutcome, CatchUpPolicy, CloudJobState,
+        CloudJobSteps, EndedRun, EngineRefusal, LocalZone, Question, RunPhase, RunRecord, ScheduleSpec, StageRequest,
+        StagedProbe, TaskEdit, TurnOutcome,
     };
     use codepuppy_cloud::{
         CloudAnswer, CloudFailure, CloudRoute, CloudStoragePorts, CloudToolCall, CloudTransportPort,
@@ -987,7 +1040,8 @@ mod tests {
     use codepuppy_contracts::system::SystemFailure;
     use codepuppy_engine::sidecar_wire::UnattendedSession;
     use codepuppy_engine::{
-        EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, UnattendedDelivery,
+        EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, FileRegistrationSource,
+        UnattendedDelivery,
     };
     use codepuppy_models::catalog_wire::ProviderProtocol;
     use codepuppy_models::custom_providers::{CustomModelEntryV1, CustomProviderEntryV1};
@@ -1012,7 +1066,7 @@ mod tests {
     use crate::composition::StartOrder;
     use crate::composition::engine::{
         Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher,
-        EngineRuntimePorts, EngineSite, EngineStart,
+        EngineRuntimePorts, EngineSite, EngineStart, LazyRegistration,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -1107,6 +1161,14 @@ mod tests {
         prompts: Mutex<Vec<String>>,
         /// The projects they were staged in.
         projects: Mutex<Vec<Option<CanonicalDirectory>>>,
+        /// The models they were staged with.
+        models: Mutex<Vec<Option<EngineModelRef>>>,
+        /// The models parsing questions were asked with.
+        asked_models: Mutex<Vec<Option<EngineModelRef>>>,
+        /// Models reported by this engine's `RegistrationSource`.
+        registered_models: Mutex<Vec<EngineModelRef>>,
+        /// Session histories for reading engine-side run reports.
+        histories: Mutex<BTreeMap<SessionId, HistorySnapshot>>,
         loss: Mutex<Option<Loss>>,
         /// Lookups still to go unanswered.
         unreachable: AtomicUsize,
@@ -1219,6 +1281,7 @@ mod tests {
             }
             self.prompts.lock().unwrap().push(request.prompt.clone());
             self.projects.lock().unwrap().push(request.workspace_directory.clone());
+            self.models.lock().unwrap().push(request.model.clone());
             self.items.lock().unwrap().insert(request.staged.message_id.clone(), Item::Waiting);
             if self.lost(Loss::StageReceipt) { Err(unanswered()) } else { Ok(()) }
         }
@@ -1243,6 +1306,7 @@ mod tests {
             }
             self.prompts.lock().unwrap().push(question.text.clone());
             self.projects.lock().unwrap().push(question.workspace_directory.clone());
+            self.asked_models.lock().unwrap().push(question.model.clone());
             self.asked.lock().unwrap().push(question.staged.clone());
             self.items.lock().unwrap().insert(question.staged.message_id.clone(), Item::Running);
             self.executions.fetch_add(1, Ordering::SeqCst);
@@ -1386,7 +1450,8 @@ mod tests {
 
     impl RegistrationSource for Chat {
         fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
-            Ok(EngineModelsSnapshot { generation: self.0.generation, facts: EngineModelFacts::Ready(Vec::new()) })
+            let facts = EngineModelFacts::Ready(self.0.inbox.registered_models.lock().unwrap().clone());
+            Ok(EngineModelsSnapshot { generation: self.0.generation, facts })
         }
     }
 
@@ -1395,8 +1460,8 @@ mod tests {
             self.0.inbox.says.lock().unwrap().pop_front()
         }
 
-        fn history(&self, _: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
-            Err(EngineReadError::SessionNotFound)
+        fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+            self.0.inbox.histories.lock().unwrap().get(session).cloned().ok_or(EngineReadError::SessionNotFound)
         }
 
         fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
@@ -1649,6 +1714,10 @@ mod tests {
         fn sleep_millis(&self, millis: u32) {
             self.slept_millis.fetch_add(i64::from(millis), Ordering::SeqCst);
         }
+
+        fn adjust_wall_millis(&self, delta_ms: i64) {
+            self.slept_millis.fetch_add(delta_ms, Ordering::SeqCst);
+        }
     }
 
     impl ClockPort for Clock {
@@ -1712,6 +1781,18 @@ mod tests {
         }
     }
 
+    struct Reversible;
+
+    impl codepuppy_account::CredentialSealer for Reversible {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, codepuppy_account::SealError> {
+            Ok(plaintext.iter().map(|byte| byte ^ 0x5a).collect())
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, codepuppy_account::SealError> {
+            self.seal(sealed)
+        }
+    }
+
     /// What outlives the desktop.
     struct World {
         name: String,
@@ -1766,7 +1847,9 @@ mod tests {
             let root = std::env::temp_dir().join(&self.name);
             let data_root = DataRootKey::of_path(&root);
             let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
-            let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let composition =
+                crate::compose_with_sealer(&layout, &EngineStorageRoots::IsolatedUnderDataRoot, Arc::new(Reversible))
+                    .unwrap();
             self.engines.services.get_or_init(|| composition.layout.path(LayoutKey::CustomProviders).to_path_buf());
             let mut environment = HostEnvironment::system(|_| None);
             environment.clock = self.clock.clone();
@@ -1783,6 +1866,8 @@ mod tests {
             let (clock, ids) = (environment.clock.clone(), environment.ids.clone());
             let diagnostics = environment.diagnostics.clone();
             let engine = Arc::new(LazyEngine::new(self.engines.clone(), site, clock, ids, diagnostics));
+            let at_rest = FileRegistrationSource::new(&composition.layout, EngineGeneration::new(1));
+            environment.registration = Some(Box::new(LazyRegistration::new(Arc::clone(&engine), Box::new(at_rest))));
             environment.engine = Some(engine.clone());
             let config = crate::bootstrap::launch_config(self.workspace).unwrap();
             let host = composition.desktop_host(config, environment);
@@ -4607,5 +4692,332 @@ mod tests {
         world.pass(FOLLOW_EVERY);
         drive(&host, "the end", has_ended);
         assert!(!has(&mut rt, "automation/run-0-cloud-0-status"));
+    }
+
+    #[test]
+    fn a_wall_clock_setback_realigns_plans_and_runs_on_time() {
+        const DAY_MS: i64 = 24 * 3_600_000;
+        // 2026-12-25 09:00 UTC+8 = 2026-12-25 01:00 UTC.
+        const DEC25_0900_CST_UTC: i64 = 1_798_160_400_000;
+        const DEC25_1000_CST_UTC: i64 = DEC25_0900_CST_UTC + 3_600_000;
+        const DEC26_0900_CST_UTC: i64 = DEC25_0900_CST_UTC + DAY_MS;
+        const DEC27_1000_CST_UTC: i64 = DEC25_1000_CST_UTC + 2 * DAY_MS;
+        const DEC28_0900_CST_UTC: i64 = DEC25_0900_CST_UTC + 3 * DAY_MS;
+
+        let mut world = World::new("clock-setback");
+        world.clock = Arc::new(Clock {
+            awake: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(DEC27_1000_CST_UTC)),
+            slept_millis: AtomicI64::new(0),
+            wall: AtomicI32::new(480),
+        });
+        let world = world.with(ScheduleSpec::cron("0 9 * * *").unwrap());
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        assert_eq!(tasks(&host)[0].next_due, Some(UtcTimestamp::from_epoch_millis(DEC28_0900_CST_UTC)));
+        // Establish WakeDetector baseline.
+        rest(&host);
+
+        // Set system wall clock back 2 days to 2026-12-25 10:00 UTC+8 while monotonic advances slightly.
+        world.clock.adjust_wall_millis(-2 * DAY_MS);
+        world.clock.advance_millis(1_000);
+        rest(&host);
+        assert_eq!(
+            tasks(&host)[0].next_due,
+            Some(UtcTimestamp::from_epoch_millis(DEC26_0900_CST_UTC)),
+            "daily plan must realign to Dec 26 09:00 instead of standing still until Dec 28"
+        );
+        assert_eq!(drawn(&mut rt, "automation/next-run").as_deref(), Some("明天 09:00"));
+
+        // Advance to Dec 26 09:00 UTC+8 and verify it runs on time.
+        world.clock.advance_millis(23 * HOUR);
+        drive(&host, "the run after clock setback", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    #[test]
+    fn zone_is_never_hidden_as_utc_by_a_damaged_ledger_or_reload() {
+        let world = World::new("damaged-zone");
+        world.clock.wall.store(480, Ordering::SeqCst);
+        *world.disk.automations.lock().unwrap() = Some(b"{ torn ledger".to_vec());
+        let host = world.start();
+        let (_, _rt) = open(&host);
+        rest(&host);
+        let now = world.clock.now_utc();
+        assert_eq!(
+            host.core.borrow().automations().zone().offset_minutes(now),
+            480,
+            "a damaged ledger must not leave the host zone at UTC+0"
+        );
+
+        // Clear the damaged file, switch wall timezone to UTC-5, and reload (as ClearedRoot::read does).
+        *world.disk.automations.lock().unwrap() = None;
+        world.clock.wall.store(-300, Ordering::SeqCst);
+        {
+            let mut core = host.core.borrow_mut();
+            let view = {
+                let mut automation_host = core.automation.shared().lock().unwrap();
+                automation_host.reload();
+                automation_host.view()
+            };
+            core.automations_cleared(view);
+        }
+        assert_eq!(
+            host.core.borrow().automations().zone().offset_minutes(now),
+            -300,
+            "reload must refresh the real timezone instead of keeping UTC+0 or a stale offset"
+        );
+    }
+
+    #[test]
+    fn opened_reports_go_with_the_window_the_task_or_the_run() {
+        use codepuppy_contracts::entities::PartId;
+        use codepuppy_session::timeline::{
+            HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, TextPart,
+        };
+
+        let make_rich = |msg: &str, part: &str| PreviewResourceRef::RichBlock {
+            message_id: MessageId::new(msg).unwrap(),
+            part_id: PartId::new(part).unwrap(),
+        };
+        let put_history = |world: &World, session: &SessionId, msg: &str, part: &str, body: &str| {
+            let history = HistorySnapshot {
+                generation: EngineGeneration::new(1),
+                seq: EventSeq::new(1),
+                messages: vec![HistoryMessage {
+                    id: MessageId::new(msg).unwrap(),
+                    role: MessageRole::Assistant,
+                    turn_id: None,
+                    facts: MessageFacts::default(),
+                    parts: vec![HistoryPart {
+                        id: PartId::new(part).unwrap(),
+                        payload: PartPayload::Text(TextPart { text: body.to_owned() }),
+                    }],
+                }],
+                execution: HistoryExecution::Idle,
+                inbox: Vec::new(),
+                checkpoint: None,
+                last_agent: None,
+                last_model: None,
+            };
+            world.inbox().histories.lock().unwrap().insert(session.clone(), history);
+        };
+
+        // 1. Report goes with the window(s) that opened it.
+        {
+            let world = World::new("report-window").with_hourly();
+            let host = world.start();
+            let (w1, mut rt1) = open(&host);
+            let (w2, mut rt2) = open(&host);
+            press(&mut rt1, "automation/run-now");
+            drive(&host, "run", runs_now);
+            let run = only_run(&host);
+            let rich = make_rich("msg_win", "msg_win:text:0");
+            put_history(&world, &run.staged.session_id, "msg_win", "msg_win:text:0", "report text window");
+            world.inbox().finish(&run, TurnOutcome::Completed { report: rich.clone() });
+            world.pass(FOLLOW_EVERY);
+            drive(&host, "end", has_ended);
+            press(&mut rt1, "automation/result#0");
+            drive(&host, "w1 report cached", |host| host.core.borrow().automation.report(&rich).is_some());
+            press(&mut rt2, "automation/result#0");
+            rest(&host);
+            assert_eq!(host.core.borrow().automation.report(&rich), Some("report text window"));
+
+            host.close_window(w1);
+            rest(&host);
+            assert_eq!(
+                host.core.borrow().automation.report(&rich),
+                Some("report text window"),
+                "second window still holds the opened report"
+            );
+            host.close_window(w2);
+            rest(&host);
+            assert_eq!(
+                host.core.borrow().automation.report(&rich),
+                None,
+                "report must be released once every window that opened it has closed"
+            );
+            host.shutdown(PATIENCE);
+        }
+
+        // 2. Report goes with the task when the task is deleted.
+        {
+            let world = World::new("report-task").with_hourly();
+            let host = world.start();
+            let (w1, mut rt1) = open(&host);
+            press(&mut rt1, "automation/run-now");
+            drive(&host, "run", runs_now);
+            let run = only_run(&host);
+            let rich = make_rich("msg_task", "msg_task:text:0");
+            put_history(&world, &run.staged.session_id, "msg_task", "msg_task:text:0", "report text task");
+            world.inbox().finish(&run, TurnOutcome::Completed { report: rich.clone() });
+            world.pass(FOLLOW_EVERY);
+            drive(&host, "end", has_ended);
+            press(&mut rt1, "automation/result#0");
+            drive(&host, "report cached", |host| host.core.borrow().automation.report(&rich).is_some());
+
+            host.set_surface(w1, Surface::Automations);
+            choose(&mut rt1, "automation/more", 0);
+            drive(&host, "task deleted", |host| tasks(host).is_empty());
+            rest(&host);
+            assert_eq!(
+                host.core.borrow().automation.report(&rich),
+                None,
+                "report must be released when its task is deleted"
+            );
+            host.shutdown(PATIENCE);
+        }
+
+        // 3. Report goes with the run when the run is pruned out of history.
+        {
+            let world = World::new("report-run").with_hourly();
+            let host = world.start();
+            let (_, mut rt1) = open(&host);
+            press(&mut rt1, "automation/run-now");
+            drive(&host, "first run", runs_now);
+            let first = only_run(&host);
+            let rich = make_rich("msg_run0", "msg_run0:text:0");
+            put_history(&world, &first.staged.session_id, "msg_run0", "msg_run0:text:0", "report text run 0");
+            world.inbox().finish(&first, TurnOutcome::Completed { report: rich.clone() });
+            world.pass(FOLLOW_EVERY);
+            drive(&host, "first end", has_ended);
+            press(&mut rt1, "automation/result#0");
+            drive(&host, "first report cached", |host| host.core.borrow().automation.report(&rich).is_some());
+
+            // Run MAX_HISTORY_PER_AUTOMATION more runs inline so the first run is pruned out of the ledger.
+            for idx in 1..=codepuppy_automation::runner::MAX_HISTORY_PER_AUTOMATION {
+                world.clock.advance_millis(1_000);
+                let begun =
+                    host.core.borrow_mut().automation_inline(|h, ids, clock| h.run_now(&hourly(), ids, clock)).unwrap();
+                let BeginOutcome::Started { run_id, .. } = begun else { panic!("expected start {idx}") };
+                host.settle_automation(&run_id, completed()).unwrap();
+            }
+            rest(&host);
+            assert_eq!(
+                host.core.borrow().automation.report(&rich),
+                None,
+                "report must be released when its run is pruned from history"
+            );
+            host.shutdown(PATIENCE);
+        }
+    }
+
+    #[test]
+    fn a_plan_on_automatic_with_user_own_key_never_lands_on_platform_model() {
+        use codepuppy_models::Payer;
+
+        let own_model =
+            EngineModelRef { provider_id: ProviderId::new("lab").unwrap(), model_id: ModelId::new("lab-1").unwrap() };
+        let own_second =
+            EngineModelRef { provider_id: ProviderId::new("lab").unwrap(), model_id: ModelId::new("lab-2").unwrap() };
+        let platform_model = EngineModelRef {
+            provider_id: ProviderId::new("codepuppy").unwrap(),
+            model_id: ModelId::new("deepseek-v4-flash").unwrap(),
+        };
+        let world = World::new("auto-payer");
+        *world.inbox().registered_models.lock().unwrap() =
+            vec![platform_model.clone(), own_model.clone(), own_second.clone()];
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        // Configure an account running on the user's own endpoint/key (signed out / no platform credit)
+        // while settings.ui.models.new_chat stays "" (自动).
+        host.account_service()
+            .unwrap()
+            .apply(codepuppy_account::Command::SetServiceKey {
+                service: codepuppy_account::ServiceAt {
+                    provider: own_model.provider_id.clone(),
+                    address: String::from("https://lab.example.test/v1"),
+                },
+                api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-lab-user")),
+            })
+            .unwrap();
+        host.account_changed();
+        host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
+            provider_id: own_model.provider_id.clone(),
+            display_name: String::from("Lab"),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: String::from("https://lab.example.test/v1"),
+            models: vec![
+                CustomModelEntryV1 { id: own_model.model_id.clone(), image_input: false },
+                CustomModelEntryV1 { id: own_second.model_id.clone(), image_input: false },
+            ],
+            enabled: true,
+            has_credential: true,
+        }))
+        .unwrap();
+        rest(&host);
+        assert!(host.settings_snapshot().ui.as_ref().is_none_or(|ui| ui.value.models.new_chat.is_empty()));
+
+        // Cold-start natural-language parsing on 自动 starts the engine and still carries the user's own-key model.
+        let (_, mut rt_ask) = unclear(&host);
+        press(&mut rt_ask, ASK);
+        rest(&host);
+        let asked_models = world.inbox().asked_models.lock().unwrap().clone();
+        assert_eq!(asked_models, [Some(own_model.clone())]);
+        assert_eq!(asked_models[0].as_ref().map(|m| Payer::of(&m.provider_id)), Some(Payer::User));
+        world
+            .engines
+            .inbox
+            .say("{\"name\":\"检查\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"0 9 * * *\"},\"prompt\":\"检查\"}");
+        answers(&world, &host, done());
+
+        // Create a plan on 自动: it must resolve to the user's own-key model, never None or Platform.
+        type_into(&mut rt, SENTENCE, "每天早上 9 点，整理今日笔记");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !tasks(host).is_empty());
+        let task_id = tasks(&host)[0].id.clone();
+        let stored_model = host.core.borrow().automations().service().unwrap().options(&task_id).model;
+        assert_eq!(
+            stored_model.as_ref().map(|m| Payer::of(&m.provider_id)),
+            Some(Payer::User),
+            "plan created on 自动 with user's own key must not leave model None or bill Platform: {stored_model:?}"
+        );
+        assert_eq!(stored_model, Some(own_model.clone()));
+
+        // Run the plan and check what reached the engine.
+        press(&mut rt, "automation/run-now");
+        drive(&host, "the run", runs_now);
+        let staged = world.inbox().models.lock().unwrap().clone();
+        assert_eq!(staged, [Some(own_model.clone())]);
+        let run = only_run(&host);
+        world.inbox().finish(&run, completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+
+        // Even a pre-existing stored plan with options.model = None (自动) must not stage None or Platform.
+        host.upsert_automation(world.hourly()).unwrap();
+        assert_eq!(host.core.borrow().automations().service().unwrap().options(&hourly()).model, None);
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "second run", |host| runs(host).len() == 2 && runs_now(host));
+        let staged = world.inbox().models.lock().unwrap().clone();
+        assert_eq!(staged.last().cloned().flatten(), Some(own_model.clone()));
+        assert_eq!(staged.last().unwrap().as_ref().map(|m| Payer::of(&m.provider_id)), Some(Payer::User));
+        let second = runs(&host).last().unwrap().clone();
+        world.inbox().finish(&second, completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "second end", has_ended);
+
+        // Signed-in account without platform credit still resolves to the user's own key on 自动.
+        somebody_is_in(&host);
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "third run signed in", |host| runs(host).len() == 3 && runs_now(host));
+        let staged = world.inbox().models.lock().unwrap().clone();
+        assert_eq!(staged.last().cloned().flatten(), Some(own_model));
+        assert_eq!(staged.last().unwrap().as_ref().map(|m| Payer::of(&m.provider_id)), Some(Payer::User));
+        let third = runs(&host).last().unwrap().clone();
+        world.inbox().finish(&third, completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "third end", has_ended);
+
+        // The user's own explicit saved default always counts.
+        host.providers_action(
+            window,
+            feature_models::providers::ProvidersAction::SetNewChatModel(String::from("lab/lab-2")),
+        )
+        .unwrap();
+        drive(&host, "saved default", |host| {
+            host.settings_snapshot().ui.is_some_and(|ui| ui.value.models.new_chat == "lab/lab-2")
+        });
+        assert_eq!(host.core.borrow().automation_model(), Some(own_second));
+        host.shutdown(PATIENCE);
     }
 }

@@ -1205,8 +1205,12 @@ fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
         _ => admitted(request),
     });
     let project = CanonicalDirectory::new("/work/project-b").unwrap();
-    let question =
-        Question { staged: staged(), workspace_directory: Some(project), text: String::from("when is that?") };
+    let question = Question {
+        staged: staged(),
+        workspace_directory: Some(project.clone()),
+        model: None,
+        text: String::from("when is that?"),
+    };
     let engine = external(&server);
     assert_eq!(engine.ask(&question), Ok(()));
     assert!(engine.remove(&question.staged));
@@ -1221,6 +1225,22 @@ fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
             "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
         })
     );
+    // When a model is named for the question, the session carries it so the engine cannot fall back to another payer.
+    let keyed_server = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session" => ok(json!({ "id": "ses_1" })),
+        _ => admitted(request),
+    });
+    let keyed = Question {
+        staged: staged(),
+        workspace_directory: Some(project),
+        model: Some(codepuppy_contracts::models::EngineModelRef {
+            provider_id: codepuppy_contracts::models::ProviderId::new("lab").unwrap(),
+            model_id: codepuppy_contracts::models::ModelId::new("lab-1").unwrap(),
+        }),
+        text: String::from("when is that?"),
+    };
+    assert_eq!(external(&keyed_server).ask(&keyed), Ok(()));
+    assert_eq!(keyed_server.requests()[0].json()["model"], json!({ "providerID": "lab", "id": "lab-1" }));
     // It starts at once, as what a person sends does.
     assert_eq!(
         requests[1].json(),

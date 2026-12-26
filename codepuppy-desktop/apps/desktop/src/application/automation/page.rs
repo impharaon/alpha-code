@@ -16,7 +16,6 @@ use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInpu
 
 use super::changes::{Making, Wish};
 use super::*;
-use crate::application::models::saved_default;
 use crate::windows::PageTextField;
 
 /// How long a row says that it was saved.
@@ -461,6 +460,34 @@ impl Own<'_, AutomationScope> {
         None
     }
 
+    /// Keeps the opened report text `text` of `automation` while `window` (or another opener) stays open.
+    pub(super) fn keep_report(
+        &mut self,
+        window: WindowId,
+        automation: AutomationId,
+        resource: PreviewResourceRef,
+        text: String,
+    ) {
+        let Some(token) = self.window(window).map(|part| part.report_token(&resource)) else { return };
+        self.reports.insert(resource, automation, token, text);
+    }
+
+    /// Records `window` as an additional holder of an already-cached report.
+    pub(super) fn attach_report(&mut self, window: WindowId, resource: &PreviewResourceRef) {
+        if let Some(token) = self.window(window).map(|part| part.report_token(resource)) {
+            self.reports.attach(resource, token);
+        }
+    }
+
+    /// Drops cached reports whose window closed, whose task was deleted, or whose run was pruned.
+    pub(super) fn prune_reports(&mut self) {
+        self.prune_cached_reports();
+        for window in self.windows() {
+            let Some((scope, part)) = self.both(window) else { continue };
+            part.opened_reports.retain(|(resource, _)| scope.reports.contains_live(resource));
+        }
+    }
+
     /// No window shows the automation `id` any more.
     pub(super) fn left_by_all(&mut self, id: &AutomationId) {
         for window in self.windows() {
@@ -471,6 +498,7 @@ impl Own<'_, AutomationScope> {
                 }
             }
         }
+        self.prune_reports();
     }
 }
 
@@ -654,7 +682,7 @@ impl HostCore {
         };
         let project = new.project_in(self.chat_folder(window));
         // Its runs stay with the model that new chats have now, whichever is chosen later.
-        let model = saved_default(&self.settings.shared_snapshot());
+        let model = self.automation_model();
         let options = TaskOptions { notify: new.notify, model, ..TaskOptions::default() };
         self.on_automation_page(window, |part| part.new_task().failure = None);
         if !self.begins(window, &Press::Make)? {
@@ -839,15 +867,19 @@ impl HostCore {
     }
 
     /// Has the windows that show automations drawn again when a run went on for another second or a row was
-    /// saved a while ago.
+    /// saved a while ago. Also drops cached reports whose windows, tasks or runs are gone.
     pub(super) fn keep_automations_current(&mut self) {
+        self.automation.prune_cached_reports();
         let (now, utc) = (self.kernel.clock.monotonic(), self.kernel.clock.now_utc());
         let counts = self.automations().has_unfinished().then(|| utc.epoch_millis() / 1000);
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let is_shown = state.shows(Surface::Automations);
             let mut own = self.own::<AutomationScope>();
-            let Some(part) = own.window(window) else { continue };
+            let Some((scope, part)) = own.both(window) else { continue };
+            if !part.opened_reports.is_empty() {
+                part.opened_reports.retain(|(resource, _)| scope.reports.contains_live(resource));
+            }
             let rows = part.page.rows.len();
             part.page.rows.retain(|_, edit| !edit.is_over(now));
             let counted = std::mem::replace(&mut part.counted, counts);

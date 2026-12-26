@@ -10,6 +10,7 @@
 
 mod files;
 mod ledger;
+mod ports;
 mod records;
 mod schema;
 mod skills;
@@ -45,6 +46,7 @@ pub use files::{PackageCommitError, PackageTree, project_skills, write_tree};
 pub use ledger::{
     CommittedLedgerRead, LedgerRecovery, LedgerStoreError, PackagesLedgerStore, PublishError, RecoveredLedger,
 };
+pub use ports::{LedgerConsents, LedgerMarks};
 pub use records::{
     ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
     GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponent,

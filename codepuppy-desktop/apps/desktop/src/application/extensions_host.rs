@@ -68,8 +68,8 @@ use codepuppy_extensions::archive::{ArchiveRefusal, read_package_archive};
 use codepuppy_extensions::builtin::{BuiltinEdit, BuiltinPolicy};
 use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
 use codepuppy_extensions::catalog_trust::{
-    BUILTIN_CATALOG_KEY, CatalogAdvisoriesV1, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState,
-    CatalogTrustV1, CoherentCatalogSet, SignatureVerifierPort, SignedDocument, TrustRoot, version_less,
+    BUILTIN_CATALOG_KEY, CatalogAdvisoriesV1, CatalogCandidate, CatalogTrustError, CatalogTrustState,
+    CoherentCatalogSet, SignatureVerifierPort, SignedDocument, TrustRoot, version_less,
 };
 pub use codepuppy_extensions::change::ConnectorTurn;
 use codepuppy_extensions::change::{Asks, Loads, Row, Turns};
@@ -100,8 +100,7 @@ use codepuppy_extensions::secrets::{CommittedSecrets, PackageSecretView, Package
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
 pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
-    AnswerRefused, SeenSkill, SkillConsent, SkillConsentLedger, SkillConsents, SkillContent, SkillFile, SkillKey,
-    SkillScope,
+    AnswerRefused, SeenSkill, SkillConsent, SkillConsents, SkillContent, SkillFile, SkillKey, SkillScope,
 };
 use codepuppy_extensions::standing::{
     ConnectorWait, Held, PackageRuntimeState, Seen, Standing, Unagreed, Works, allowed,
@@ -118,11 +117,11 @@ use codepuppy_platform::{
 use codepuppy_preview::PreviewReadError;
 pub use codepuppy_storage::packages_db::LedgerRecovery;
 use codepuppy_storage::packages_db::{
-    ChannelStateRecord, ChannelTarget, CommittedLedgerRead, ComponentRecord, ConnectionRecord, ConsentScope,
-    DesiredState, GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason,
-    LedgerComponentKind, LedgerPackage, LedgerScope, LedgerStoreError, Materialization, PackageCommitError,
-    PackageConfig, PackageInstall, PackageKey, PackageTree, PackagesLedgerStore, ProjectTrustRecord, PublishError,
-    RecoveredLedger, SecretOpenPlan, SkillConsentKey, TrustDecision, content_of, write_tree,
+    CommittedLedgerRead, ComponentRecord, ConnectionRecord, DesiredState, GrantRecord, HostCodeAttemptRecord,
+    HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerConsents, LedgerMarks,
+    LedgerPackage, LedgerScope, LedgerStoreError, Materialization, PackageCommitError, PackageConfig, PackageInstall,
+    PackageKey, PackageTree, PackagesLedgerStore, ProjectTrustRecord, PublishError, RecoveredLedger, SecretOpenPlan,
+    TrustDecision, content_of, write_tree,
 };
 use codepuppy_storage::{
     CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding,
@@ -2164,9 +2163,9 @@ impl ExtensionsHost {
         let (Some(source), Some(mut trust)) = (self.services.catalog.clone(), self.shelf.trust.clone()) else {
             return Err(CustomizationError::NotConnected("plugin catalog"));
         };
-        let marks = LedgerMarks { db: self.db(at)?, at, refused: Mutex::new(None) };
+        let marks = LedgerMarks::new(self.db(at)?, at);
         let set = trust.advance(candidate, clock, source.verifier.as_ref(), &marks);
-        let refused = *lock(&marks.refused);
+        let refused = marks.refused();
         let anchor = trust.anchor().cloned();
         self.shelf.trust = Some(trust);
         if self.shelf.set.as_ref().is_some_and(|set| self.is_taken_back(set, at)) {
@@ -2684,7 +2683,7 @@ impl ExtensionsHost {
         work: impl FnOnce(&mut SkillConsents, &LedgerConsents<'_>) -> T,
     ) -> Result<T, CustomizationError> {
         let mut skills = std::mem::take(&mut self.skills);
-        let done = self.existing().map(|db| work(&mut skills, &LedgerConsents { db, at }));
+        let done = self.existing().map(|db| work(&mut skills, &LedgerConsents::new(db, at)));
         self.skills = skills;
         done
     }
@@ -2727,104 +2726,6 @@ fn seen_skill(key: &SkillKey, server_name: &str, entry: &RemoteSkill, root: Opti
         name: entry.frontmatter.name.clone(),
         description: entry.frontmatter.description.clone(),
         content,
-    }
-}
-
-/// The consents to skills in the ledger; `None` while there is no ledger, and then nothing was agreed to.
-struct LedgerConsents<'a> {
-    db: Option<&'a PackagesDb>,
-    at: UtcTimestamp,
-}
-
-impl LedgerConsents<'_> {
-    /// Stands for a consent that was withdrawn: the ledger only replaces a consent, and no skill has this
-    /// for its digest, which is always one of a JSON array.
-    fn withdrawn() -> Sha256Digest {
-        Sha256Digest::hash_bytes(b"codepuppy.skill-consent.withdrawn")
-    }
-
-    fn row(key: &SkillKey) -> SkillConsentKey {
-        let scope = match &key.scope {
-            SkillScope::Global => ConsentScope::Global,
-            SkillScope::Project(project) => ConsentScope::Project(project.clone()),
-        };
-        SkillConsentKey { scope, server_key: key.server.clone(), skill_id: key.uri.clone() }
-    }
-}
-
-impl SkillConsentLedger for LedgerConsents<'_> {
-    type Error = PackagesDbError;
-
-    fn consented(&self, key: &SkillKey) -> Result<Option<Sha256Digest>, PackagesDbError> {
-        let held = self.db.map(|db| db.mcp_skill_consent(&Self::row(key))).transpose()?.flatten();
-        Ok(held.filter(|content| *content != Self::withdrawn()))
-    }
-
-    fn record(&self, key: &SkillKey, content: &Sha256Digest) -> Result<(), PackagesDbError> {
-        let db = self.db.ok_or(PackagesDbError::InvalidInput)?;
-        db.record_mcp_skill_consent_tx(&Self::row(key), content, self.at)
-    }
-
-    fn withdraw(&self, key: &SkillKey) -> Result<(), PackagesDbError> {
-        match (self.db, self.consented(key)?) {
-            (Some(db), Some(_)) => db.record_mcp_skill_consent_tx(&Self::row(key), &Self::withdrawn(), self.at),
-            _ => Ok(()),
-        }
-    }
-}
-
-/// Keeps the durable high-water marks of verified catalog documents in the ledger, so an older
-/// publication is refused after a restart too.
-struct LedgerMarks<'a> {
-    db: &'a PackagesDb,
-    at: UtcTimestamp,
-    /// Why the ledger took no mark, in its own words.
-    refused: Mutex<Option<PackagesDbError>>,
-}
-
-impl LedgerMarks<'_> {
-    fn mark(
-        &self,
-        document: &str,
-        signed: &SignedDocument,
-        (sequence, expires): (u64, UtcTimestamp),
-        target: Option<ChannelTarget>,
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        let record = ChannelStateRecord {
-            document: document.to_owned(),
-            sequence,
-            sha256: signed.digest(),
-            expires,
-            verified_at: self.at,
-            target,
-        };
-        self.db.update_channel_state_tx(&record).map(|_| ()).map_err(|error| {
-            *lock(&self.refused) = Some(error);
-            MutationFailure::definite(StorageFailure::Other)
-        })
-    }
-}
-
-impl CatalogStorePort for LedgerMarks<'_> {
-    fn persist_trust(&self, trust: &SignedDocument) -> Result<(), MutationFailure<StorageFailure>> {
-        let document: CatalogTrustV1 =
-            serde_json::from_slice(&trust.body).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        self.mark("trust", trust, (document.sequence, document.expires_at), None)
-    }
-
-    fn persist_advisories(&self, advisories: &SignedDocument) -> Result<(), MutationFailure<StorageFailure>> {
-        let document: CatalogAdvisoriesV1 =
-            serde_json::from_slice(&advisories.body).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        self.mark("advisories", advisories, (document.sequence, document.expires_at), None)
-    }
-
-    fn persist_coherent_set(&self, set: &CoherentCatalogSet) -> Result<(), MutationFailure<StorageFailure>> {
-        let (snapshot, metadata) = (&set.snapshot, &set.metadata);
-        self.mark("snapshot", &set.snapshot_signed, (snapshot.sequence, snapshot.expires_at), None)?;
-        let target =
-            ChannelTarget { catalog_version: metadata.target.catalog_version.clone(), sha256: metadata.target.sha256 };
-        // Only the stable channel is ever asked for.
-        self.mark("channel:stable", &set.metadata_signed, (metadata.sequence, metadata.expires_at), Some(target))
     }
 }
 

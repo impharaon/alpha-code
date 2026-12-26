@@ -1645,3 +1645,34 @@ fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_
     assert_eq!(db.installed_packages().unwrap()[0].generation, 1);
     assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-files-secret"))]);
 }
+
+#[test]
+fn ledger_consents_and_marks_implement_extension_ports_durably() {
+    use codepuppy_extensions::catalog_trust::{CatalogStorePort, SignedDocument};
+    use codepuppy_extensions::skill_consent::{SkillConsentLedger, SkillKey, SkillScope};
+
+    let (_root, _layout, _hardening, db) = open("db-ports");
+    let key = SkillKey { scope: SkillScope::Global, server: String::from("docs"), uri: String::from("skill://a") };
+    let empty = LedgerConsents::new(None, AT);
+    assert_eq!(empty.consented(&key), Ok(None));
+    assert_eq!(empty.record(&key, &digest(9)), Err(PackagesDbError::InvalidInput));
+
+    let consents = LedgerConsents::new(Some(&db), AT);
+    assert_eq!(consents.consented(&key), Ok(None));
+    consents.record(&key, &digest(9)).unwrap();
+    assert_eq!(consents.consented(&key), Ok(Some(digest(9))));
+    consents.withdraw(&key).unwrap();
+    assert_eq!(consents.consented(&key), Ok(None));
+
+    let marks = LedgerMarks::new(&db, AT);
+    let trust_doc = |seq: u64| {
+        let body = format!(
+            r#"{{"schema":"codepuppy.catalog.trust.v1","sequence":{seq},"publishedAt":"2025-12-21T00:00:00.000Z","expires":"2026-12-21T00:00:00.000Z","keyId":"key-1","keys":[],"revokedTargets":[]}}"#
+        );
+        SignedDocument { body: body.into_bytes(), signature_hex: String::from("00") }
+    };
+    marks.persist_trust(&trust_doc(2)).unwrap();
+    assert_eq!(marks.refused(), None);
+    assert!(marks.persist_trust(&trust_doc(1)).is_err());
+    assert_eq!(marks.refused(), Some(PackagesDbError::ChannelRollback));
+}

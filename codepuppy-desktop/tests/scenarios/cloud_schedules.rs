@@ -199,13 +199,27 @@ fn a_change_whose_answer_got_lost_is_looked_up_and_stands_on_both_sides() {
 }
 
 /// Nobody would know of a schedule whose automation could not be written.
+/// Under Ruling #8, an unwritable ledger before creation prevents sending POST; if the ledger becomes
+/// unwritable only after the pre-write succeeded, the created schedule is taken back immediately.
 #[test]
 fn a_schedule_whose_automation_cannot_be_written_is_ended_again() {
     let world = World::new("cloud-unwritten");
     let (host, mut rt) = opened_on(&world);
-    // A folder in its place takes no ledger.
-    std::fs::create_dir_all(ledger(&world).join("in the way")).unwrap();
+    let obstacle = ledger(&world).join("in the way");
+    std::fs::create_dir_all(&obstacle).unwrap();
     make(&mut rt, DAILY, true);
+    assert_eq!(changes(&world), Vec::<String>::new(), "Ruling #8: no POST leaves when pre-write fails");
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 0), "{:?}", page(&rt));
+    assert!(element(&rt, "automation/new-failure").is_some(), "{:?}", page(&rt));
+
+    std::fs::remove_dir_all(ledger(&world)).unwrap();
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/new-create");
+    wait_cloud(&mut rt, &gate);
+    std::fs::remove_file(ledger(&world)).unwrap();
+    std::fs::create_dir_all(&obstacle).unwrap();
+    gate.open();
+    settled(&mut rt);
     assert_eq!(changes(&world), ["POST /v1/cloud/schedules", "DELETE /v1/cloud/schedules/sch_1"]);
     assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 0), "{:?}", page(&rt));
     assert!(element(&rt, "automation/new-failure").is_some(), "{:?}", page(&rt));
@@ -549,6 +563,11 @@ fn holds_changes(world: &World) -> Arc<StepGate> {
     gate
 }
 
+/// Pumps background receipts until the pre-write receipt sets the cloud call off and it reaches `gate`.
+fn wait_cloud(rt: &mut Runtime<WindowShell>, gate: &StepGate) {
+    until(rt, "the cloud change", |_| gate.entered() >= 1);
+}
+
 /// A schedule more would go on in the cloud with nobody here who knows of it.
 #[test]
 fn two_windows_that_move_one_automation_make_one_schedule() {
@@ -559,7 +578,7 @@ fn two_windows_that_move_one_automation_make_one_schedule() {
     let mut other = another_window(&host);
     let gate = holds_changes(&world);
     press_only(&mut rt, PLACE_CLOUD);
-    gate.wait_entered(1);
+    wait_cloud(&mut rt, &gate);
     press_only(&mut other, PLACE_CLOUD);
     gate.open();
     settled(&mut rt);
@@ -584,7 +603,7 @@ fn what_is_changed_while_an_automation_moves_reaches_the_cloud() {
     let mut other = another_window(&host);
     let gate = holds_changes(&world);
     press_only(&mut rt, PLACE_CLOUD);
-    gate.wait_entered(1);
+    wait_cloud(&mut rt, &gate);
     press_only(&mut other, "automation/repeat");
     press_only(&mut other, "automation/repeat#1");
     press_only(&mut other, "automation/enabled");
@@ -606,7 +625,7 @@ fn what_is_changed_while_an_automation_moves_reaches_the_cloud() {
     press(&mut other, PLACE_CLOUD);
     let gate = holds_changes(&world);
     press_only(&mut other, "automation/new-create");
-    gate.wait_entered(1);
+    wait_cloud(&mut other, &gate);
     press_only(&mut rt, PAUSE_KEY);
     gate.open();
     settled(&mut rt);
@@ -620,7 +639,7 @@ fn what_is_changed_while_an_automation_moves_reaches_the_cloud() {
     let gate = holds_changes(&world);
     press_only(&mut other, "automation/repeat");
     press_only(&mut other, "automation/repeat#1");
-    gate.wait_entered(1);
+    wait_cloud(&mut other, &gate);
     press_only(&mut rt, PAUSE_KEY);
     host.close_window(id_of(&other));
     gate.open();
@@ -663,7 +682,7 @@ fn what_an_account_asked_for_is_made_for_nobody_else_and_does_not_go_on_without_
     // It waits for another change while the account leaves: the next one did not ask for it.
     let gate = holds_changes(&world);
     press_only(&mut other, PAUSE_KEY);
-    gate.wait_entered(1);
+    wait_cloud(&mut other, &gate);
     press_only(&mut rt, "automation/new-create");
     account_becomes(&world, &mut rt, "acct_b");
     gate.open();
@@ -676,7 +695,7 @@ fn what_an_account_asked_for_is_made_for_nobody_else_and_does_not_go_on_without_
     // with ZERO stale-credential DELETEs and does not attach the old schedule to the new account.
     let gate = holds_changes(&world);
     press_only(&mut rt, "automation/new-create");
-    gate.wait_entered(1);
+    wait_cloud(&mut rt, &gate);
     account_becomes(&world, &mut rt, "acct_c");
     gate.open();
     assert_eq!(gate.overstayed(), 0);
@@ -713,7 +732,7 @@ fn unheard_schedule_runs_are_tidied_or_shown_when_account_returns() {
     press(&mut rt, PLACE_CLOUD);
     let gate = holds_changes(&world);
     press_only(&mut rt, "automation/new-create");
-    gate.wait_entered(1);
+    wait_cloud(&mut rt, &gate);
     account_becomes(&world, &mut rt, "acct_c");
     gate.open();
     assert_eq!(gate.overstayed(), 0);
@@ -726,7 +745,7 @@ fn unheard_schedule_runs_are_tidied_or_shown_when_account_returns() {
         state.jobs.insert(String::from("job_orphan_1"), json!("running"));
     }
 
-    // acct_b returns -> look() stops the running orphan job AND deletes the orphan schedule.
+    // acct_b returns -> look() stops the running orphan job, waits for it to end, AND then deletes the orphan schedule.
     account_becomes(&world, &mut rt, "acct_b");
     settled(&mut rt);
     assert_eq!(
@@ -734,10 +753,12 @@ fn unheard_schedule_runs_are_tidied_or_shown_when_account_returns() {
         vec![String::from("acct_b")],
         "running job of an unknown/orphan schedule must be cancelled instead of dropped"
     );
+    world.platform.state().jobs.insert(String::from("job_orphan_1"), json!("cancelled"));
+    pass(&world, &mut rt, 120_000);
     assert_eq!(
         asked_by(&world, &format!("DELETE /v1/cloud/schedules/{orphan_schedule}")),
         vec![String::from("acct_b")],
-        "orphan schedule must be deleted when its account returns"
+        "orphan schedule must be deleted once its cancelled job has ended"
     );
     assert_eq!(kept(&world).len(), 0, "{:?}", changes(&world));
 
@@ -747,7 +768,7 @@ fn unheard_schedule_runs_are_tidied_or_shown_when_account_returns() {
     press(&mut rt, "automation/tab#2");
     let gate = holds_changes(&world);
     press_only(&mut rt, PLACE_CLOUD);
-    gate.wait_entered(1);
+    wait_cloud(&mut rt, &gate);
     account_becomes(&world, &mut rt, "acct_c");
     gate.open();
     assert_eq!(gate.overstayed(), 0);
@@ -1132,4 +1153,233 @@ fn what_comes_next_is_what_the_cloud_goes_by() {
     press(&mut rt, "automation/new-create");
     settled(&mut rt);
     assert_eq!(kept(&world)[0]["cron"], json!("0 9 * * *"), "{:?}", page(&rt));
+}
+
+struct ShutdownOnDrop(Option<DesktopHost>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        if let Some(host) = self.0.take() {
+            host.shutdown(PATIENCE);
+        }
+    }
+}
+
+fn cancels_sent(world: &World) -> usize {
+    let asked = world.platform.state().asked.clone();
+    asked.into_iter().filter(|(line, _)| line.ends_with("/cancel")).count()
+}
+
+fn deletes_sent(world: &World) -> usize {
+    let asked = world.platform.state().asked.clone();
+    asked.into_iter().filter(|(line, _)| line.starts_with("DELETE /v1/cloud/schedules/")).count()
+}
+
+#[test]
+fn c3_8_pre_recorded_entry_blocks_post_when_unwritable_and_recovers_orphan_across_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::new("c3-8-pre-write-restart");
+    let (host, mut rt) = opened_on(&world);
+    let mut guard = ShutdownOnDrop(Some(host.clone()));
+
+    // 1. If the ledger directory cannot write the pending entry first, NO POST may leave to the cloud.
+    let ledger_dir = ledger(&world).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    make(&mut rt, DAILY, true);
+    std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let first_counts =
+        (world.engine.state().posted.len(), asked_by(&world, "POST /v1/cloud/schedules").len(), kept(&world).len());
+    assert_eq!(first_counts, (0, 0, 0), "failed pre-write on disk must prevent sending POST /v1/cloud/schedules");
+
+    // 2. When pre-write succeeds and POST is accepted in cloud while answer + follow-up list are lost,
+    //    shutting down and starting a new DesktopHost process on the same folder recovers and deletes the orphan.
+    unheard(&world);
+    make(&mut rt, DAILY, true);
+    assert_eq!((asked_by(&world, "POST /v1/cloud/schedules").len(), kept(&world).len(), tasks(&host).len()), (1, 1, 0));
+    world.platform.state().next.clear();
+    drop(guard.0.take());
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let (restarted, mut rt2) = opened_on(&world);
+    let _guard2 = ShutdownOnDrop(Some(restarted.clone()));
+    pass(&world, &mut rt2, 120_000);
+    let (runs_started, posts, jobs_stopped, plans_left) = (
+        world.engine.state().posted.len(),
+        asked_by(&world, "POST /v1/cloud/schedules").len(),
+        cancels_sent(&world),
+        kept(&world).len(),
+    );
+    assert_eq!(
+        (runs_started, posts, jobs_stopped, plans_left, tasks(&restarted).len()),
+        (0, 1, 0, 0, 0),
+        "restarted process on the same folder must clean up the pre-recorded orphan schedule"
+    );
+}
+
+#[test]
+fn c3_9_refused_lookup_after_lost_create_keeps_pending_entry_and_cleans_up_later() {
+    let world = World::new("c3-9-lookup-refused");
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host.clone()));
+    fates(&world, &[Fate::AnswerLost]);
+    world.platform.state().next.insert(
+        LIST.to_owned(),
+        [Fate::Done, Fate::Refused(429, "rate_limited"), Fate::Refused(429, "rate_limited")].into(),
+    );
+    make(&mut rt, DAILY, true);
+    assert_eq!((asked_by(&world, "POST /v1/cloud/schedules").len(), kept(&world).len(), tasks(&host).len()), (1, 1, 0));
+
+    // Once 429 clears, polling must still have the pending entry and delete sch_1.
+    world.platform.state().next.clear();
+    pass(&world, &mut rt, 120_000);
+    let (runs_started, posts, jobs_stopped, plans_left) = (
+        world.engine.state().posted.len(),
+        asked_by(&world, "POST /v1/cloud/schedules").len(),
+        cancels_sent(&world),
+        kept(&world).len(),
+    );
+    assert_eq!(
+        (runs_started, posts, jobs_stopped, plans_left),
+        (0, 1, 0, 0),
+        "429 refusal while looking up an unclear creation must NOT clear the pending entry"
+    );
+}
+
+#[test]
+fn c3_10_orphan_waits_for_accepted_cancel_and_terminal_job_before_deleting_schedule() {
+    const CANCEL: &str = "POST /v1/cloud/jobs/job_orphan_10/cancel";
+    const DELETE: &str = "DELETE /v1/cloud/schedules/sch_1";
+    let world = World::new("c3-10-orphan-order");
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host));
+    unheard(&world);
+    make(&mut rt, DAILY, true);
+    assert_eq!(kept(&world).len(), 1);
+    {
+        let mut state = world.platform.state();
+        state.next.clear();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_orphan_10"), NOW + 60_000));
+        state.jobs.insert(String::from("job_orphan_10"), json!("running"));
+        state.next.insert(CANCEL.to_owned(), [Fate::Refused(429, "rate_limited")].into());
+    }
+
+    // 1. Cancel is refused with 429 -> schedule MUST NOT be deleted and entry must stay.
+    pass(&world, &mut rt, 120_000);
+    assert_eq!(
+        (asked_by(&world, CANCEL).len(), asked_by(&world, DELETE).len(), kept(&world).len()),
+        (1, 0, 1),
+        "refused stop must keep the orphan schedule and pending entry"
+    );
+
+    // 2. Cancel is accepted (status becomes "cancelling", still non-terminal) -> still wait before DELETE.
+    pass(&world, &mut rt, 120_000);
+    assert_eq!(
+        (asked_by(&world, CANCEL).len(), asked_by(&world, DELETE).len(), kept(&world).len()),
+        (2, 0, 1),
+        "schedule must not be deleted while cancelled orphan job is still cancelling"
+    );
+
+    // 3. Job reaches terminal "cancelled" -> now DELETE runs without sending a redundant cancel.
+    world.platform.state().jobs.insert(String::from("job_orphan_10"), json!("cancelled"));
+    pass(&world, &mut rt, 120_000);
+    let (runs_started, posts, jobs_stopped, plans_left) = (
+        world.engine.state().posted.len(),
+        asked_by(&world, "POST /v1/cloud/schedules").len(),
+        asked_by(&world, CANCEL).len(),
+        kept(&world).len(),
+    );
+    assert_eq!(
+        (runs_started, posts, jobs_stopped, plans_left, asked_by(&world, DELETE).len()),
+        (0, 1, 2, 0, 1),
+        "orphan schedule is deleted only after all its jobs have ended"
+    );
+}
+
+#[test]
+fn c3_11_orphan_beyond_first_page_of_fired_jobs_is_stopped_before_schedule_is_deleted() {
+    const CANCEL: &str = "POST /v1/cloud/jobs/job_orphan_106/cancel";
+    let world = World::new("c3-11-orphan-pagination");
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host));
+    make(&mut rt, DAILY, true);
+    press(&mut rt, NEW_KEY);
+    unheard(&world);
+    make(&mut rt, "每天 20 点检查备份", true);
+    assert_eq!(kept(&world).len(), 2);
+    {
+        let mut state = world.platform.state();
+        state.next.clear();
+        for idx in 1..=105 {
+            let job_id = format!("job_early_{idx}");
+            state.schedules.fired.push((String::from("sch_1"), job_id.clone(), NOW + idx * 1_000));
+            state.jobs.insert(job_id, json!("completed"));
+        }
+        state.schedules.fired.push((String::from("sch_2"), String::from("job_orphan_106"), NOW + 106_000));
+        state.jobs.insert(String::from("job_orphan_106"), json!("running"));
+    }
+
+    pass(&world, &mut rt, 120_000);
+    assert_eq!(asked_by(&world, CANCEL).len(), 1, "must paginate past first 100 fired jobs to stop job_orphan_106");
+    assert_eq!(kept(&world).len(), 2, "sch_2 stays until job_orphan_106 finishes cancelling");
+
+    world.platform.state().jobs.insert(String::from("job_orphan_106"), json!("cancelled"));
+    pass(&world, &mut rt, 120_000);
+    let (runs_started, posts, jobs_stopped, plans_left) = (
+        world.engine.state().posted.len(),
+        asked_by(&world, "POST /v1/cloud/schedules").len(),
+        asked_by(&world, CANCEL).len(),
+        kept(&world).len(),
+    );
+    assert_eq!((runs_started, posts, jobs_stopped, plans_left), (0, 2, 1, 1));
+}
+
+#[test]
+fn c3_12_schedule_and_running_job_created_on_another_machine_are_left_alone() {
+    let world = World::new("c3-12-other-machine");
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host));
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.kept.push(json!({
+            "id": "sch_other_mac",
+            "name": "另一台电脑的计划",
+            "cron": "0 8 * * *",
+            "tz": "Asia/Shanghai",
+            "envelope": {
+                "schema_version": 1,
+                "idempotency_key": "cp-auto_other_mac",
+                "autonomy": "pipeline",
+                "kind": "research",
+                "input": { "question": "整理另一台电脑的报告" }
+            },
+            "enabled": true,
+            "next_fire_at": NOW + 3_600_000,
+            "last_job_id": "job_other_mac",
+            "consecutive_failures": 0,
+            "disabled_reason": null,
+            "created_at": NOW,
+            "updated_at": NOW,
+            OWNER: "acct_a",
+        }));
+        state.schedules.fired.push((String::from("sch_other_mac"), String::from("job_other_mac"), NOW + 60_000));
+        state.jobs.insert(String::from("job_other_mac"), json!("running"));
+    }
+
+    pass(&world, &mut rt, 120_000);
+    let (runs_started, posts, jobs_stopped, plans_left, deletes) = (
+        world.engine.state().posted.len(),
+        asked_by(&world, "POST /v1/cloud/schedules").len(),
+        cancels_sent(&world),
+        kept(&world).len(),
+        deletes_sent(&world),
+    );
+    assert_eq!(
+        (runs_started, posts, jobs_stopped, plans_left, deletes),
+        (0, 1, 0, 2, 0),
+        "another machine's schedule and running job under the same account must never be stopped or deleted"
+    );
 }

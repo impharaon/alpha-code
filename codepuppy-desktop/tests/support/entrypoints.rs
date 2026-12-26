@@ -321,6 +321,8 @@ pub struct Schedules {
     pub passed_over: Vec<(String, i64, &'static str)>,
     /// The files of the jobs.
     pub files: BTreeMap<String, Vec<MadeFile>>,
+    /// Tenant owner remembered for jobs whose schedule row was deleted (mirroring `jobs.tenant_id` in production).
+    pub job_owners: BTreeMap<String, String>,
     made: usize,
 }
 
@@ -385,7 +387,16 @@ impl Schedules {
             }
             (_, None) => Reply::Json(404, json!({ "error": "schedule not found" })),
             ("DELETE", Some(at)) => {
-                self.kept.remove(at);
+                let removed = self.kept.remove(at);
+                let deleted_id = removed["id"].as_str().unwrap().to_owned();
+                let owner = removed[OWNER].as_str().unwrap().to_owned();
+                for (of, job, _) in &self.fired {
+                    if of == &deleted_id {
+                        self.job_owners.insert(job.clone(), owner.clone());
+                    }
+                }
+                self.fired.retain(|(of, ..)| of != &deleted_id);
+                self.passed_over.retain(|(of, ..)| of != &deleted_id);
                 Reply::Json(200, json!({ "ok": true }))
             }
             (_, Some(at)) => {
@@ -403,15 +414,21 @@ impl Schedules {
         if fate == Fate::AnswerLost { Reply::Lost } else { answer }
     }
 
-    /// The jobs of `subject` since the time the query names.
+    /// The jobs of `subject` since the time the query names, oldest first, cut to `limit` (default 50, max 100)
+    /// and joined against existing `schedules` as `routes/cloud-schedules.ts` does in production.
     fn since(&self, query: &str, subject: &str) -> Value {
         let named = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
         assert_eq!(named("origin"), Some("schedule"));
         let since: i64 = named("since").unwrap().parse().unwrap();
-        let is_anothers =
-            |id: &String| self.kept.iter().any(|kept| kept["id"] == json!(id) && !Self::is_of(kept, subject));
-        let jobs = self.fired.iter().filter(|(of, _, at)| *at >= since && !is_anothers(of));
-        let jobs = jobs.map(|(schedule, job, at)| json!({ "schedule_id": schedule, "job_id": job, "fired_at": at }));
+        let limit: usize = named("limit").map_or(50, |raw| raw.parse().unwrap());
+        assert!((1..=100).contains(&limit), "limit out of production bounds: {limit}");
+        let is_mine = |id: &String| self.kept.iter().any(|kept| kept["id"] == json!(id) && Self::is_of(kept, subject));
+        let mut rows: Vec<_> = self.fired.iter().filter(|(of, _, at)| *at >= since && is_mine(of)).collect();
+        rows.sort_by_key(|(_, _, at)| *at);
+        let jobs = rows
+            .into_iter()
+            .take(limit)
+            .map(|(schedule, job, at)| json!({ "schedule_id": schedule, "job_id": job, "fired_at": at }));
         json!({ "jobs": jobs.collect::<Vec<_>>() })
     }
 
@@ -508,6 +525,9 @@ impl PlatformState {
     /// is none (`packages/gateway/src/bounded-agent.ts` of alpha-platform).
     fn is_anothers(&self, path: &str, subject: &str) -> bool {
         let job = path.split('/').next().unwrap();
+        if let Some(owner) = self.schedules.job_owners.get(job) {
+            return owner != subject;
+        }
         let schedule = self.schedules.fired.iter().find(|(_, fired, _)| fired == job).map(|(of, ..)| json!(of));
         let kept = self.schedules.kept.iter().find(|kept| schedule.as_ref() == Some(&kept["id"]));
         kept.is_some_and(|kept| !Schedules::is_of(kept, subject))

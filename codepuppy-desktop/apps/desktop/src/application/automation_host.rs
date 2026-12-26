@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+pub(crate) use codepuppy_automation::QuestionAnswer as Answer;
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
     BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, ModelPayer, Question, Ran,
@@ -130,7 +131,23 @@ struct UnattendedList<'a> {
     facts: StartFacts,
 }
 
-impl UnattendedList<'_> {
+impl<'a> UnattendedList<'a> {
+    fn of(
+        engine: &'a dyn AutomationEnginePort,
+        on_demand: Option<&'a Arc<LazyEngine>>,
+        demand: EngineDemand,
+        told: &'a ToldLast,
+        questions: &'a [UnattendedRun],
+        watch: &'a ScheduleWatch,
+    ) -> (Self, bool) {
+        let watched = watch.watched();
+        let account_epoch = watched.account_epoch.or_else(|| on_demand.map(|e| e.current_account_epoch()));
+        let is_sign_in_unreadable = watched.is_sign_in_unreadable;
+        let facts = StartFacts { payer_of: map_payer, ..watched.facts.clone() };
+        drop(watched);
+        (Self { engine, on_demand, demand, told, questions, watch, account_epoch, facts }, is_sign_in_unreadable)
+    }
+
     /// Whether the signed-in account or its epoch moved since this operation was handed over.
     fn account_changed(&self) -> bool {
         let watched = self.watch.watched();
@@ -541,19 +558,6 @@ pub struct AutomationView {
     watch: Arc<ScheduleWatch>,
 }
 
-/// What became of a question to a model.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Answer {
-    Said(String),
-    /// Its provider ended the turn because of what it is about.
-    Blocked,
-    Failed,
-    /// The model is at it.
-    Pending,
-    /// Nobody can tell.
-    Unheard,
-}
-
 impl AutomationHost {
     /// Reads the ledger and, with an engine connected, reconciles every unfinished run read-only.
     /// An unreadable ledger is reported and never replaced.
@@ -707,15 +711,14 @@ impl AutomationHost {
             None if needs_engine => return Err(AutomationError::EngineOffline),
             None => &NoEngine,
         };
-        let on_demand = self.on_demand.as_ref();
-        let (told, questions, watch) = (&self.told, self.questions.as_slice(), self.watch.as_ref());
-        let (is_sign_in_unreadable, account_epoch, facts) = {
-            let watched = self.watch.watched();
-            let epoch = watched.account_epoch.or_else(|| on_demand.map(|engine| engine.current_account_epoch()));
-            (watched.is_sign_in_unreadable, epoch, StartFacts { payer_of: map_payer, ..watched.facts.clone() })
-        };
-        let unattended =
-            UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions, watch, account_epoch, facts };
+        let (unattended, is_sign_in_unreadable) = UnattendedList::of(
+            engine,
+            self.on_demand.as_ref(),
+            SCHEDULED,
+            &self.told,
+            self.questions.as_slice(),
+            self.watch.as_ref(),
+        );
         let storage = self.storage.as_ref();
         let ctx = AutomationContext {
             engine,
@@ -804,21 +807,7 @@ impl AutomationHost {
         let Some(on_demand) = self.on_demand.clone() else { return self.with(true, ids, clock, act) };
         let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
         let (told, questions, watch) = (Arc::clone(&self.told), self.questions.clone(), Arc::clone(&self.watch));
-        let (account_epoch, facts) = {
-            let watched = self.watch.watched();
-            let epoch = watched.account_epoch.or_else(|| Some(on_demand.current_account_epoch()));
-            (epoch, StartFacts { payer_of: map_payer, ..watched.facts.clone() })
-        };
-        let unattended = UnattendedList {
-            engine: &by_hand,
-            on_demand: Some(&on_demand),
-            demand: BY_HAND,
-            told: &told,
-            questions: &questions,
-            watch: &watch,
-            account_epoch,
-            facts,
-        };
+        let (unattended, _) = UnattendedList::of(&by_hand, Some(&on_demand), BY_HAND, &told, &questions, &watch);
         self.with(true, ids, clock, |service, ctx| {
             act(service, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
         })
@@ -834,17 +823,7 @@ impl AutomationHost {
     ) -> Result<(), AutomationError> {
         let Question { staged, workspace_directory, .. } = question.clone();
         self.questions.push(UnattendedRun { staged, workspace_directory });
-        let asked = self.by_hand(ids, clock, |service, ctx| {
-            let model =
-                question.model.clone().or_else(|| ctx.unattended.default_model()).ok_or(DomainError::InvalidState)?;
-            let engine = ctx.unattended.confirm(&service.unattended()).ok_or(DomainError::UnattendedUnconfirmed)?;
-            let resolved = Question { model: Some(model), ..question.clone() };
-            match engine.ask(&resolved) {
-                Err(MutationFailure::Definite { .. }) => Err(DomainError::InvalidState),
-                // Without an answer it is looked up.
-                Ok(()) | Err(MutationFailure::Ambiguous { .. }) => Ok(()),
-            }
-        });
+        let asked = self.by_hand(ids, clock, |service, ctx| service.ask_question(question, ctx));
         if asked.is_err() {
             self.end_question(&question.staged, ids, clock);
         }
@@ -853,16 +832,7 @@ impl AutomationHost {
 
     /// What became of the question `staged`.
     pub(crate) fn answer(&self, staged: &StagedPromptRef) -> Answer {
-        let Some(engine) = &self.engine else { return Answer::Failed };
-        match engine.probe(staged) {
-            StagedProbe::Pending { .. } | StagedProbe::Running { .. } => Answer::Pending,
-            StagedProbe::Unreachable { .. } => Answer::Unheard,
-            StagedProbe::Finished { outcome: TurnOutcome::Completed { report }, .. } => {
-                engine.report_text(staged, &report).map_or(Answer::Failed, Answer::Said)
-            }
-            StagedProbe::Finished { outcome: TurnOutcome::BlockedByModeration, .. } => Answer::Blocked,
-            StagedProbe::Absent | StagedProbe::Finished { .. } => Answer::Failed,
-        }
+        AutomationService::question_answer(self.engine.as_deref(), staged)
     }
 
     /// Ends the question `staged`, answered or not, and takes its session away.
@@ -953,15 +923,7 @@ impl AutomationHost {
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
-        self.with(false, ids, clock, |service, ctx| {
-            for run in service.snapshot().runs {
-                let Some(linked) = run.cloud_jobs.iter().find(|linked| linked.job == report.job) else { continue };
-                // A report that does not count the steps leaves those counted before.
-                let report = LinkedCloudJob { steps: report.steps.or(linked.steps), ..report.clone() };
-                service.record_cloud_job(&run.staged.session_id, report, ctx)?;
-            }
-            Ok(())
-        })
+        self.with(false, ids, clock, |service, ctx| service.record_cloud_progress(report, ctx))
     }
 
     /// The engine a run held may be reclaimed once the run is over, however it ended. Only then does the

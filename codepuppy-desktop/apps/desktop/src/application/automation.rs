@@ -16,9 +16,7 @@ use codepuppy_automation::{
     StartFacts,
 };
 use codepuppy_cloud::{CloudJobService, JobStatus};
-use codepuppy_contracts::entities::{
-    AccountId, AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef,
-};
+use codepuppy_contracts::entities::{AccountId, AutomationId, CloudJobId, EnginePurpose, StagedPromptRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_models::ChatChoice;
@@ -188,9 +186,6 @@ pub(super) struct AutomationScope {
     ending: Vec<StagedPromptRef>,
     /// What the user changes of them, one at a time for each.
     changes: Changes,
-    /// Those the cloud was asked to start for an account, without a confirmed outcome yet: recorded BEFORE
-    /// sending and kept across unclear ends so the originating account can look them up on return.
-    unheard: Vec<(AccountId, AutomationId)>,
     /// Cloud schedule creations currently in flight on `LaneName::Cloud`, excluded from background tidy-up
     /// until they settle or are lost.
     in_flight_cloud_makes: Vec<(AccountId, AutomationId)>,
@@ -258,9 +253,6 @@ pub(super) enum AutomationEffect {
     ShowReport { window: WindowId, report: PreviewResourceRef },
     /// Show what became of a run in a window that was asked for it.
     ShowRun { window: WindowId, run: AutomationRunId },
-    /// End a schedule of the cloud that no automation has, at the desk it was made at while that account is
-    /// still current.
-    EndSchedule(Arc<CloudDesk>, CloudScheduleId),
     /// Put on record that what was due then got no engine, and why.
     NotStarted(UtcTimestamp, RunFailureReason),
     /// An engine started for an automation: read its registered models before the job runs.
@@ -279,16 +271,9 @@ impl AutomationScope {
             login: None,
             ending: Vec::new(),
             changes: Changes::default(),
-            unheard: Vec::new(),
             in_flight_cloud_makes: Vec::new(),
             ids,
             clock,
-        }
-    }
-
-    pub(super) fn note_unheard(&mut self, entry: (AccountId, AutomationId)) {
-        if !self.unheard.contains(&entry) {
-            self.unheard.push(entry);
         }
     }
 
@@ -297,25 +282,6 @@ impl AutomationScope {
             && let Some(pos) = self.in_flight_cloud_makes.iter().position(|kept| kept == entry)
         {
             self.in_flight_cloud_makes.remove(pos);
-        }
-    }
-
-    pub(super) fn forget_unheard(&mut self, entry: &(AccountId, AutomationId), effects: &mut Effects) {
-        self.unheard.retain(|kept| kept != entry);
-        let (acc, id) = entry.clone();
-        let job = AutomationJob::unasked(move |host, ids, clock| {
-            host.in_ledger(ids, clock, |service, ctx| service.clear_unheard_cloud_makes(&acc, &[id], ctx))
-        });
-        effects.go_on(self.job(job, None));
-    }
-
-    fn merge_persisted_unheard(&mut self) {
-        if let Some(service) = self.view.service() {
-            for entry in service.unheard_cloud_makes() {
-                if !self.unheard.contains(entry) {
-                    self.unheard.push(entry.clone());
-                }
-            }
         }
     }
 
@@ -337,7 +303,6 @@ impl AutomationScope {
     fn read_back(&mut self) {
         let view = self.lock().view();
         self.view = view;
-        self.merge_persisted_unheard();
         self.prune_cached_reports();
     }
 
@@ -468,7 +433,6 @@ impl HostCore {
             AutomationEffect::JobsHeard(heard) => self.cloud_jobs_heard(heard),
             AutomationEffect::ReadBack => self.automation.read_back(),
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
-            AutomationEffect::EndSchedule(desk, schedule) => self.end_schedule(desk, schedule),
             AutomationEffect::NotStarted(at, reason) => self.record_unstarted(at, reason),
             AutomationEffect::EngineReady => {
                 self.engine_registered();
@@ -495,7 +459,6 @@ impl HostCore {
             let settle: Settle<AutomationScope> = Box::new(move |own, standing, effects| {
                 if standing.is_current() {
                     own.view = view;
-                    own.merge_persisted_unheard();
                 }
                 for window in own.windows() {
                     if let Some(run) = own.window(window).and_then(|part| part.awaited_run.take()) {

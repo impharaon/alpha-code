@@ -33,13 +33,17 @@ pub use local_time::{LocalTime, LocalZone};
 pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
 pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudOwner, CloudPass,
-    CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun,
-    RunFailureReason, RunPhase, RunRecord, TaskEdit, TaskOptions, TickReport, run_id_for,
+    AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudLedgerRecord,
+    CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES,
+    OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, RecoveredRun, RunFailureReason, RunPhase, RunRecord,
+    TaskEdit, TaskOptions, TickReport, run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
 pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
-pub use words::{Said, SaidTime, read_schedule};
+pub use words::{
+    ModelSaid, Said, SaidTime, derive_task_text, hear_schedule_sentence, model_schedule_prompt, parse_model_schedule,
+    read_schedule,
+};
 
 use codepuppy_contracts::entities::{
     AccountId, AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
@@ -289,6 +293,33 @@ pub struct Question {
     /// The model it asks; `None` only when no model is known for the account.
     pub model: Option<EngineModelRef>,
     pub text: String,
+}
+
+impl Question {
+    /// Mints a new schedule-parsing question for `sentence`.
+    pub fn mint_for_schedule(
+        ids: &dyn IdMintPort,
+        workspace_directory: Option<CanonicalDirectory>,
+        model: Option<EngineModelRef>,
+        sentence: &str,
+    ) -> Result<Self, IdError> {
+        let staged = StagedPromptRef {
+            run_id: AutomationRunId::new(format!("ask_{}", ids.mint_request_id()?.as_str()))?,
+            session_id: ids.mint_session_id()?,
+            message_id: ids.mint_message_id()?,
+        };
+        Ok(Self { staged, workspace_directory, model, text: model_schedule_prompt(sentence) })
+    }
+}
+
+/// What became of a question asked of a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    Said(String),
+    Blocked,
+    Failed,
+    Pending,
+    Unheard,
 }
 
 /// What a read-only probe of a staged item found.

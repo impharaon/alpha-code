@@ -1006,18 +1006,38 @@ mod tests {
 
     /// The cloud: it keeps schedules, and hears whose credential each request came with.
     #[derive(Default)]
-    struct Cloud(Mutex<Vec<(CloudRoute, String)>>);
+    struct Cloud {
+        asked: Mutex<Vec<(CloudRoute, String)>>,
+        kept: Mutex<Vec<serde_json::Value>>,
+    }
 
     impl Cloud {
-        fn answer(&self, route: CloudRoute, by: String) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-            self.0.lock().unwrap().push((route, by));
+        fn answer(
+            &self,
+            request: &DirectCloudHttpRequest,
+            by: String,
+        ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            let route = request.route();
+            self.asked.lock().unwrap().push((route, by));
             let body = match route {
-                CloudRoute::ScheduleMake => serde_json::json!({
-                    "id": "sch_1", "enabled": true, "next_fire_at": null, "disabled_reason": null, "envelope": null,
-                }),
-                CloudRoute::Schedules => serde_json::json!({ "schedules": [] }),
+                CloudRoute::ScheduleMake => {
+                    let sent: serde_json::Value = serde_json::from_slice(request.body()).unwrap_or_default();
+                    let created = serde_json::json!({
+                        "id": "sch_1",
+                        "enabled": true,
+                        "next_fire_at": null,
+                        "disabled_reason": null,
+                        "envelope": sent.get("envelope").cloned().unwrap_or(serde_json::Value::Null),
+                    });
+                    self.kept.lock().unwrap().push(created.clone());
+                    created
+                }
+                CloudRoute::Schedules => serde_json::json!({ "schedules": self.kept.lock().unwrap().clone() }),
                 CloudRoute::FiredJobs => serde_json::json!({ "jobs": [] }),
-                CloudRoute::ScheduleEnd => serde_json::json!({ "ok": true }),
+                CloudRoute::ScheduleEnd => {
+                    self.kept.lock().unwrap().clear();
+                    serde_json::json!({ "ok": true })
+                }
                 _ => return Err(MutationFailure::definite(CloudFailure::NotFound)),
             };
             Ok(CloudAnswer::Body(body.to_string().into_bytes()))
@@ -1025,14 +1045,14 @@ mod tests {
 
         /// Who asked for `route`.
         fn asked(&self, route: CloudRoute) -> Vec<String> {
-            let asked = self.0.lock().unwrap();
+            let asked = self.asked.lock().unwrap();
             asked.iter().filter(|(known, _)| *known == route).map(|(_, by)| by.clone()).collect()
         }
     }
 
     impl CloudTransportPort for Cloud {
         fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-            self.answer(request.route(), String::from("whoever is signed in"))
+            self.answer(request, String::from("whoever is signed in"))
         }
 
         fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
@@ -1316,15 +1336,28 @@ mod tests {
                 String::from("每天 9 点总结昨天的新闻"),
             );
             press(FeatureAction::Set { id: None, setting: Setting::InCloud(true) });
-            let release = desktop.host.core.borrow_mut().hold_lane(LaneName::Automation);
+            let release_pre = desktop.host.core.borrow_mut().hold_lane(LaneName::Automation);
             press(FeatureAction::Create);
             {
                 let core = desktop.host.core.borrow();
                 let new = core.windows.get(&desktop.window).unwrap().parts.automation().new_automation().unwrap();
                 assert!(new.failure.is_none(), "{:?} {:?}", new.failure, desktop.host.job_error(desktop.window));
             }
-            // The answer is there either way, and here it is known only once the lane is looked at.
+            let cloud_ended = desktop.host.core.borrow_mut().kernel.lane(LaneName::Cloud).finish();
+            desktop.host.core.borrow_mut().absorb_jobs(cloud_ended);
+            assert_eq!(
+                cloud.asked(CloudRoute::ScheduleMake).len(),
+                0,
+                "POST must not leave before the pre-send ledger write completes on Automation lane"
+            );
+            release_pre.send(()).unwrap();
+            ends(LaneName::Automation);
+            let release_post = desktop.host.core.borrow_mut().hold_lane(LaneName::Automation);
+            desktop.host.poll_background();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
             while cloud.asked(CloudRoute::ScheduleMake).is_empty() {
+                assert!(Instant::now() < deadline, "ScheduleMake did not leave within 5s after pre-write receipt");
+                desktop.host.poll_background();
                 std::thread::yield_now();
             }
             if !signs_out_first {
@@ -1333,7 +1366,7 @@ mod tests {
             desktop.host.account_action(desktop.window, AccountAction::SignOut { epoch: asked }).unwrap();
             ends(LaneName::Account);
             assert_ne!(desktop.epoch(), asked);
-            release.send(()).unwrap();
+            release_post.send(()).unwrap();
             desktop.settle();
             assert_eq!(cloud.asked(CloudRoute::ScheduleMake).len(), 1);
             assert_eq!(
@@ -1342,6 +1375,23 @@ mod tests {
                 "signed out first: {signs_out_first}"
             );
             assert_eq!(desktop.host.automation_snapshot().unwrap().tasks, []);
+
+            // Proof over a process restart on the same data root folder: when ada signs back in on a
+            // newly opened Desktop, the pre-recorded pending entry is read from disk and cleans up the orphan.
+            drop(desktop);
+            let restarted = Desktop::with(&root, Some(cloud.clone()));
+            restarted.sign_in("ada");
+            restarted.host.poll_automation_schedule();
+            restarted.settle();
+            assert_eq!(
+                (
+                    cloud.asked(CloudRoute::ScheduleMake).len(),
+                    cloud.asked(CloudRoute::ScheduleEnd).len(),
+                    restarted.host.automation_snapshot().unwrap().tasks.len(),
+                ),
+                (1, 1, 0),
+                "restarted process must recover pre-recorded orphan and delete it once (signed_out_first={signs_out_first})"
+            );
         }
     }
 }

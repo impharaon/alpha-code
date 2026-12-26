@@ -25,6 +25,26 @@ use crate::application::HostError;
 use crate::application::automation::AutomationWindow;
 use crate::application::automation::page::{Change, NewTask, Page, Press, Saving, TaskPage};
 use crate::application::automation_host::{AutomationError, AutomationView};
+use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
+
+/// Translates a cloud schedule domain error into the user-facing `HostError` shown on the automations page.
+pub(crate) fn cloud_schedule_refusal(error: CloudError) -> HostError {
+    let words = match &error {
+        CloudError::Refused(CloudFailure::InvalidRequest { code }) => match code.as_deref() {
+            Some("schedule_limit_reached") => Message::AutomationCloudLimit,
+            Some("schedule_name_invalid") => Message::AutomationCloudName,
+            Some("schedule_cron_invalid") => Message::AutomationCloudCron,
+            Some("schedule_interval_too_tight") => Message::AutomationCloudTooTight,
+            Some("control_envelope_too_large") => Message::AutomationCloudTooLong,
+            _ => Message::AutomationCloudRefused,
+        },
+        CloudError::Refused(CloudFailure::NotFound) => Message::AutomationCloudGone,
+        CloudError::Refused(CloudFailure::RateLimited) => Message::AutomationCloudRateLimited,
+        CloudError::Unreachable => Message::AutomationCloudNoAnswer,
+        _ => return error.into(),
+    };
+    HostError::OperationRefused(words)
+}
 
 /// How many runs a page lists until the user wants all.
 const RECENT: usize = 10;

@@ -221,7 +221,10 @@ fn what_ran_since_is_listed_with_the_files_it_made() {
     let fired = ask(&harness, |jobs, planner, ctx| jobs.fired_jobs(since, planner, ctx)).unwrap();
     assert_eq!((&fired[0].schedule, &fired[0].job), (&schedule("sch_1"), &job("job_1")));
     let asked = harness.transport.sent(0);
-    assert_eq!(asked.query(), [("since", String::from("5")), ("origin", String::from("schedule"))]);
+    assert_eq!(
+        asked.query(),
+        [("since", String::from("5")), ("origin", String::from("schedule")), ("limit", String::from("100"))]
+    );
 
     let file = |id: &str, name: &str| {
         json!({ "schemaVersion": 1, "id": id, "name": name, "size": 3,
@@ -273,4 +276,65 @@ fn i46_schedule_account_change_freezes_without_deleting_under_stale_credentials(
             "account switch freezes old schedule operation with 0 stale-credential DELETEs (heard: {is_heard})"
         );
     }
+}
+
+#[test]
+fn c3_9_lost_create_followed_by_refused_lookup_stays_unclear() {
+    let harness = Harness::new(1);
+    harness.clock.move_to_zone("Asia/Shanghai", 480);
+    has(&harness, json!([]));
+    harness.transport.answer(lost());
+    harness.transport.answer(Err(MutationFailure::definite(CloudFailure::RateLimited)));
+    let made = ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&weekly(), &form(), true, planner, ctx));
+    assert_eq!(
+        made,
+        Err(DomainError::Unreachable),
+        "a 429 refusal on the post-POST lookup must keep the outcome unclear (Unreachable), never Refused"
+    );
+    assert_eq!(
+        (harness.transport.sent_on(CloudRoute::ScheduleMake), harness.transport.sent_on(CloudRoute::ScheduleEnd),),
+        (1, 0)
+    );
+}
+
+#[test]
+fn c3_11_fired_jobs_paginates_oldest_first_with_limit_100_without_duplicates() {
+    let harness = Harness::new(1);
+    let page1: Vec<Value> = (0..100)
+        .map(|idx| {
+            json!({
+                "schedule_id": "sch_1",
+                "job_id": format!("job_{idx}"),
+                "fired_at": 1_000 + i64::from(idx),
+                "outcome": "dispatched",
+            })
+        })
+        .collect();
+    let mut page2 = vec![json!({
+        "schedule_id": "sch_1",
+        "job_id": "job_99",
+        "fired_at": 1_099_i64,
+        "outcome": "dispatched",
+    })];
+    for idx in 100..105 {
+        page2.push(json!({
+            "schedule_id": "sch_1",
+            "job_id": format!("job_{idx}"),
+            "fired_at": 1_000 + i64::from(idx),
+            "outcome": "dispatched",
+        }));
+    }
+    harness.transport.answer(body(&json!({ "jobs": page1 })));
+    harness.transport.answer(body(&json!({ "jobs": page2 })));
+
+    let fired =
+        ask(&harness, |jobs, planner, ctx| jobs.fired_jobs(UtcTimestamp::from_epoch_millis(1_000), planner, ctx))
+            .unwrap();
+    assert_eq!(harness.transport.sent_on(CloudRoute::FiredJobs), 2, "must paginate until < 100 rows come back");
+    assert!(
+        harness.transport.sent(0).query().contains(&("limit", String::from("100"))),
+        "fired_jobs must ask with limit=100"
+    );
+    assert_eq!(fired.len(), 105, "each of the 105 jobs must be returned once without duplicate job_99");
+    assert_eq!((fired.first().unwrap().job.as_str(), fired.last().unwrap().job.as_str()), ("job_0", "job_104"));
 }

@@ -37,12 +37,16 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
-pub use self::cloud::{CloudAnswer, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, GONE};
+pub use self::cloud::{
+    CloudAnswer, CloudLedgerRecord, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, GONE, OrphanRemaining,
+    PendingCloudSchedule, RecordedCloudTask,
+};
 use crate::local_time::LocalZone;
 use crate::schedule::{CatchUpPolicy, DueAction, DueSlot, ScheduleSpec, ScheduleState, evaluate};
 use crate::{
-    AutomationContext, AutomationStoragePort, Command, DomainError, EngineRefusal, ModelPayer, RunWaitReason,
-    ScheduleDecision, Snapshot, StageRequest, StagedProbe, StartFacts, StartVerdict, TurnOutcome, UnattendedRun,
+    AutomationContext, AutomationEnginePort, AutomationStoragePort, Command, DomainError, EngineRefusal, ModelPayer,
+    Question, QuestionAnswer, RunWaitReason, ScheduleDecision, Snapshot, StageRequest, StagedProbe, StartFacts,
+    StartVerdict, TurnOutcome, UnattendedRun,
 };
 
 mod cloud;
@@ -437,10 +441,9 @@ pub struct AutomationsDocument {
     /// The runs the cloud made by itself, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cloud_runs: Vec<CloudRun>,
-    /// Cloud schedule creations started without a confirmed outcome yet, so the originating account
-    /// can look them up and take them back or keep them when it returns.
+    /// Cloud schedule creations started by this machine whose outcome or orphan teardown is not yet settled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unheard_cloud_makes: Vec<(AccountId, AutomationId)>,
+    pub pending_cloud_schedules: Vec<PendingCloudSchedule>,
 }
 
 impl Default for AutomationsDocument {
@@ -452,7 +455,7 @@ impl Default for AutomationsDocument {
             tasks: Vec::new(),
             runs: Vec::new(),
             cloud_runs: Vec::new(),
-            unheard_cloud_makes: Vec::new(),
+            pending_cloud_schedules: Vec::new(),
         }
     }
 }
@@ -1666,6 +1669,57 @@ impl AutomationService {
         run.updated_at = ctx.clock.now_utc();
         self.persist(ctx)?;
         Ok(true)
+    }
+
+    /// Updates cloud job progress across every run that started `report.job`, preserving step counts
+    /// when a follow-up status omits them.
+    pub fn record_cloud_progress(
+        &mut self,
+        report: &LinkedCloudJob,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let updates: Vec<_> = self
+            .document
+            .runs
+            .iter()
+            .filter_map(|run| {
+                let linked = run.cloud_jobs.iter().find(|linked| linked.job == report.job)?;
+                Some((
+                    run.staged.session_id.clone(),
+                    LinkedCloudJob { steps: report.steps.or(linked.steps), ..report.clone() },
+                ))
+            })
+            .collect();
+        for (session, next) in updates {
+            self.record_cloud_job(&session, next, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Asks a model `question` on a confirmed unattended engine, requiring a model resolved by `codepuppy-models`.
+    pub fn ask_question(&self, question: &Question, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
+        let model =
+            question.model.clone().or_else(|| ctx.unattended.default_model()).ok_or(DomainError::InvalidState)?;
+        let engine = ctx.unattended.confirm(&self.unattended()).ok_or(DomainError::UnattendedUnconfirmed)?;
+        let resolved = Question { model: Some(model), ..question.clone() };
+        match engine.ask(&resolved) {
+            Err(MutationFailure::Definite { .. }) => Err(DomainError::InvalidState),
+            Ok(()) | Err(MutationFailure::Ambiguous { .. }) => Ok(()),
+        }
+    }
+
+    /// Classifies the current probe state of a model question `staged`.
+    pub fn question_answer(engine: Option<&dyn AutomationEnginePort>, staged: &StagedPromptRef) -> QuestionAnswer {
+        let Some(engine) = engine else { return QuestionAnswer::Failed };
+        match engine.probe(staged) {
+            StagedProbe::Pending { .. } | StagedProbe::Running { .. } => QuestionAnswer::Pending,
+            StagedProbe::Unreachable { .. } => QuestionAnswer::Unheard,
+            StagedProbe::Finished { outcome: TurnOutcome::Completed { report }, .. } => {
+                engine.report_text(staged, &report).map_or(QuestionAnswer::Failed, QuestionAnswer::Said)
+            }
+            StagedProbe::Finished { outcome: TurnOutcome::BlockedByModeration, .. } => QuestionAnswer::Blocked,
+            StagedProbe::Absent | StagedProbe::Finished { .. } => QuestionAnswer::Failed,
+        }
     }
 
     /// Probes every unfinished sent run read-only regardless of sign-in state, and says what this probe found.

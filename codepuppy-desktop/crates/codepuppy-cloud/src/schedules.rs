@@ -4,6 +4,8 @@
 //! A schedule goes on by itself once it is made. So it is made under the key of its automation, and looked for
 //! by that before anyone makes another: whoever asked last may never have heard that it is there.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{AutomationId, CloudAuthMode, CloudJobId, CloudScheduleId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
@@ -11,8 +13,41 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::DomainError;
-use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
+use crate::activity::JobPhase;
+use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::tools::{CloudRequestPlanner, CloudRoute, IdempotencyKey, RequestSpec};
+
+const FIRED_JOBS_LIMIT: usize = 100;
+const SCHEDULE_NAME_CHARS: usize = 64;
+
+/// What became of asking the cloud to create a schedule for an automation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScheduleCreation {
+    /// The schedule exists in the cloud as [`KeptSchedule`].
+    Made(KeptSchedule),
+    /// No schedule existed before and the creation request itself was definitely refused.
+    CertainlyNotMade(DomainError),
+    /// The outcome is uncertain (`Unreachable`, `StaleEpoch`, or looking up an ambiguous creation failed):
+    /// keep the pending ledger entry until the account reconciles it.
+    Unclear(DomainError),
+}
+
+/// A cloud schedule this machine asked to create or take back whose removal is not yet confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrphanSchedule {
+    pub automation: AutomationId,
+    pub schedule: Option<CloudScheduleId>,
+    pub jobs: Vec<CloudJobId>,
+}
+
+/// Where ending an [`OrphanSchedule`] stands after one reconciliation pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrphanProgress {
+    /// Every job it started has ended and the schedule is deleted from the cloud.
+    Gone,
+    /// At least one job is still active/cancelling/unconfirmed or schedule deletion has not succeeded yet.
+    Remaining { schedule: Option<CloudScheduleId>, jobs: Vec<CloudJobId> },
+}
 
 /// What the cloud does by itself, and when.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +56,13 @@ pub struct ScheduleForm {
     /// A cron expression of five fields, for the clock on the wall of whoever made it.
     pub cron: String,
     pub question: String,
+}
+
+impl ScheduleForm {
+    /// Builds the cloud schedule form for a task, trimming and bounding `name` to cloud limits.
+    pub fn for_task(name: &str, cron: String, prompt: &str) -> Self {
+        Self { name: name.trim().chars().take(SCHEDULE_NAME_CHARS).collect(), cron, question: prompt.to_owned() }
+    }
 }
 
 /// The zone of the clock on the wall here, as the cloud takes it: by its IANA name, or else as far ahead of UTC as
@@ -218,32 +260,60 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<KeptSchedule, DomainError> {
-        self.make(automation, form, enabled, planner, ctx)
+        match self.create_schedule(automation, form, enabled, planner, ctx) {
+            ScheduleCreation::Made(kept) => Ok(kept),
+            ScheduleCreation::CertainlyNotMade(error) | ScheduleCreation::Unclear(error) => Err(error),
+        }
     }
 
-    /// One that an earlier attempt left there is made to do as `form` says, and stays the only one.
-    fn make(
+    /// Creates or reconciles the cloud schedule of `automation`, classifying the result into
+    /// [`ScheduleCreation::Made`], [`ScheduleCreation::CertainlyNotMade`] (only when `ScheduleMake` itself
+    /// was definitely refused while none existed), or [`ScheduleCreation::Unclear`].
+    pub fn create_schedule(
         &self,
         automation: &AutomationId,
         form: &ScheduleForm,
         enabled: bool,
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
-    ) -> Result<KeptSchedule, DomainError> {
+    ) -> ScheduleCreation {
         let zone = zone_here(ctx.clock);
         let mut body = document(form, Some(&zone), &IdempotencyKey::for_automation(automation));
         body["enabled"] = json!(enabled);
-        let there = self.schedules(planner, ctx)?.into_iter().find(|kept| kept.is_of(automation));
-        let Some(there) = there else {
+        let listed = match self.schedules(planner, ctx) {
+            Ok(listed) => listed,
+            Err(error) => return ScheduleCreation::Unclear(error),
+        };
+        let Some(there) = listed.into_iter().find(|kept| kept.is_of(automation)) else {
             let about = About { body: Some(body), ..About::default() };
-            return self.have_kept(CloudRoute::ScheduleMake, about, |kept| kept.is_of(automation), planner, ctx);
+            return match self.ask_free(CloudRoute::ScheduleMake, about, planner, ctx) {
+                Ok(bytes) => match read::<ScheduleWire>(&bytes).and_then(ScheduleWire::kept) {
+                    Ok(kept) => ScheduleCreation::Made(kept),
+                    Err(error) => ScheduleCreation::Unclear(error),
+                },
+                Err(DomainError::Unreachable) => match self.schedules(planner, ctx) {
+                    Ok(kept) => kept
+                        .into_iter()
+                        .find(|item| item.is_of(automation))
+                        .map_or(ScheduleCreation::Unclear(DomainError::Unreachable), ScheduleCreation::Made),
+                    Err(DomainError::StaleEpoch) => ScheduleCreation::Unclear(DomainError::StaleEpoch),
+                    Err(_) => ScheduleCreation::Unclear(DomainError::Unreachable),
+                },
+                Err(error @ (DomainError::StaleEpoch | DomainError::ContractIncompatible)) => {
+                    ScheduleCreation::Unclear(error)
+                }
+                Err(definite) => ScheduleCreation::CertainlyNotMade(definite),
+            };
         };
         if there.is_as(form, &zone, enabled) {
-            return Ok(there);
+            return ScheduleCreation::Made(there);
         }
         let about = About { schedule: Some(&there.id), body: Some(body), ..About::default() };
         let is_it = |kept: &KeptSchedule| kept.id == there.id && kept.is_as(form, &zone, enabled);
-        self.have_kept(CloudRoute::ScheduleChange, about, is_it, planner, ctx)
+        match self.have_kept(CloudRoute::ScheduleChange, about, is_it, planner, ctx) {
+            Ok(kept) => ScheduleCreation::Made(kept),
+            Err(error) => ScheduleCreation::Unclear(error),
+        }
     }
 
     /// Has the cloud keep a schedule as `about` says. When nobody hears the answer it may do so by now, and
@@ -257,9 +327,11 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<KeptSchedule, DomainError> {
         match self.ask_free(route, about, planner, ctx) {
-            Err(DomainError::Unreachable) => {
-                self.schedules(planner, ctx)?.into_iter().find(is_it).ok_or(DomainError::Unreachable)
-            }
+            Err(DomainError::Unreachable) => match self.schedules(planner, ctx) {
+                Ok(kept) => kept.into_iter().find(is_it).ok_or(DomainError::Unreachable),
+                Err(DomainError::StaleEpoch) => Err(DomainError::StaleEpoch),
+                Err(_) => Err(DomainError::Unreachable),
+            },
             answer => read::<ScheduleWire>(&answer?)?.kept(),
         }
     }
@@ -279,6 +351,35 @@ impl CloudJobService {
         let about = About { schedule: Some(id), body: Some(document(form, zone.as_deref(), &key)), ..About::default() };
         let is_it = |kept: &KeptSchedule| kept.id == *id && kept.key.as_deref() == Some(key.as_str());
         self.have_kept(CloudRoute::ScheduleChange, about, is_it, planner, ctx)
+    }
+
+    /// Switches all of `turns` on or off, rolling back any already-switched schedules if one fails.
+    /// Returns the resulting state of every schedule whose state changed or could not be rolled back.
+    pub fn turn_schedules(
+        &self,
+        turns: &[(AutomationId, CloudScheduleId, bool)],
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> (Vec<(AutomationId, KeptSchedule)>, Result<(), DomainError>) {
+        let mut turned: Vec<(AutomationId, CloudScheduleId, bool, KeptSchedule)> = Vec::new();
+        let mut failure = None;
+        for (id, schedule, on) in turns {
+            match self.turn_schedule(schedule, *on, planner, ctx) {
+                Ok(kept) => turned.push((id.clone(), schedule.clone(), *on, kept)),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        let Some(error) = failure else {
+            return (turned.into_iter().map(|(id, _, _, kept)| (id, kept)).collect(), Ok(()));
+        };
+        let stand = turned
+            .into_iter()
+            .map(|(id, schedule, on, kept)| (id, self.turn_schedule(&schedule, !on, planner, ctx).unwrap_or(kept)))
+            .collect();
+        (stand, Err(error))
     }
 
     /// Switches the schedule `id` on or off. On also clears why the cloud had switched it off.
@@ -337,22 +438,116 @@ impl CloudJobService {
         Ok(passed.collect())
     }
 
-    /// The jobs schedules started from `since` on, oldest first.
+    /// The jobs schedules started from `since` on, oldest first, paginating with `limit=100`
+    /// from the latest observed `fired_at` until fewer than 100 rows arrive, deduplicating each job.
     pub fn fired_jobs(
         &self,
         since: UtcTimestamp,
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<Vec<FiredJob>, DomainError> {
-        let query = vec![("since", since.epoch_millis().to_string()), ("origin", String::from("schedule"))];
-        let body = self.ask_free(CloudRoute::FiredJobs, About { query, ..About::default() }, planner, ctx)?;
-        let fired = |wire: FiredJobWire| {
-            Ok(FiredJob {
-                schedule: CloudScheduleId::new(wire.schedule_id)?,
-                job: CloudJobId::new(wire.job_id)?,
-                at: UtcTimestamp::from_epoch_millis(wire.fired_at),
-            })
-        };
-        read::<FiredWire>(&body)?.jobs.into_iter().map(fired).collect()
+        let mut cursor_ms = since.epoch_millis();
+        let mut seen = BTreeSet::new();
+        let mut all = Vec::new();
+        loop {
+            let query = vec![
+                ("since", cursor_ms.to_string()),
+                ("origin", String::from("schedule")),
+                ("limit", FIRED_JOBS_LIMIT.to_string()),
+            ];
+            let body = self.ask_free(CloudRoute::FiredJobs, About { query, ..About::default() }, planner, ctx)?;
+            let wires = read::<FiredWire>(&body)?.jobs;
+            let page_len = wires.len();
+            let mut max_at = cursor_ms;
+            let mut added = 0usize;
+            for wire in wires {
+                max_at = max_at.max(wire.fired_at);
+                let item = FiredJob {
+                    schedule: CloudScheduleId::new(wire.schedule_id)?,
+                    job: CloudJobId::new(wire.job_id)?,
+                    at: UtcTimestamp::from_epoch_millis(wire.fired_at),
+                };
+                if seen.insert(item.job.clone()) {
+                    all.push(item);
+                    added += 1;
+                }
+            }
+            if page_len < FIRED_JOBS_LIMIT {
+                break;
+            }
+            if max_at > cursor_ms {
+                cursor_ms = max_at;
+            } else if added == 0 {
+                break;
+            } else {
+                cursor_ms = cursor_ms.saturating_add(1);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Reconciles one orphan cloud schedule owned by this machine in strict teardown order:
+    /// gather all its jobs, stop each active one, verify each has reached a terminal state, and only
+    /// then delete the schedule. A refused or unconfirmed stop keeps the entry and its job list.
+    pub fn reconcile_orphan(
+        &self,
+        orphan: &OrphanSchedule,
+        kept: &[KeptSchedule],
+        fired: &[FiredJob],
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> OrphanProgress {
+        let schedule_id = orphan
+            .schedule
+            .clone()
+            .or_else(|| kept.iter().find(|item| item.is_of(&orphan.automation)).map(|item| item.id.clone()));
+        let mut candidate_jobs = orphan.jobs.clone();
+        if let Some(sid) = &schedule_id {
+            for item in fired.iter().filter(|item| &item.schedule == sid) {
+                if !candidate_jobs.contains(&item.job) {
+                    candidate_jobs.push(item.job.clone());
+                }
+            }
+        }
+        let mut remaining_jobs = Vec::new();
+        for job in candidate_jobs {
+            let status = match self.query(&job, planner, ctx) {
+                Ok(status) => status,
+                Err(DomainError::Refused(CloudFailure::NotFound)) => continue,
+                Err(_) => {
+                    remaining_jobs.push(job);
+                    continue;
+                }
+            };
+            if status.phase.is_terminal() {
+                continue;
+            }
+            if status.phase == JobPhase::Cancelling {
+                remaining_jobs.push(job);
+                continue;
+            }
+            match self.stop(&job, planner, ctx) {
+                Ok(DispatchOutcome::Refused { failure: CloudFailure::NotFound, .. })
+                | Err(DomainError::Refused(CloudFailure::NotFound)) => continue,
+                Ok(DispatchOutcome::Refused { .. } | DispatchOutcome::Unconfirmed { .. }) | Err(_) => {
+                    remaining_jobs.push(job);
+                }
+                Ok(_) => match self.query(&job, planner, ctx) {
+                    Ok(after) if after.phase.is_terminal() => {}
+                    Err(DomainError::Refused(CloudFailure::NotFound)) => {}
+                    _ => remaining_jobs.push(job),
+                },
+            }
+        }
+        if !remaining_jobs.is_empty() {
+            return OrphanProgress::Remaining { schedule: schedule_id, jobs: remaining_jobs };
+        }
+        if let Some(id) = &schedule_id {
+            let exists_in_kept = kept.iter().any(|item| &item.id == id);
+            if (exists_in_kept || orphan.schedule.is_some()) && self.end_schedule(id, planner, ctx).is_err() {
+                return OrphanProgress::Remaining { schedule: schedule_id, jobs: Vec::new() };
+            }
+        }
+        OrphanProgress::Gone
     }
 }

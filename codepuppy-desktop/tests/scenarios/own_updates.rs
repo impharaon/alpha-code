@@ -576,7 +576,6 @@ fn closing_another_window_does_not_lose_the_quit_to_update_or_relaunch() {
         host.update_state() == UpdateState::Installing { version: String::from("0.5.0") }
             && host.pending_background_jobs() == 0
     });
-    assert!(host.wants_to_quit(), "application quit must hold even with zero windows open");
     let (_, mut rt3) = open_drawn(&host, Surface::Settings);
     assert!(quits(&mut rt3), "application quit must survive zero open windows");
 }

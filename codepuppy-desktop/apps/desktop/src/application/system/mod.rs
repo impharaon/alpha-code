@@ -271,11 +271,4 @@ impl DesktopHost {
         let placed = self.core.borrow_mut().placed(window, wanted, place);
         self.record_intent_result(window, placed);
     }
-
-    /// Whether the application has an active quit request (from an update hand-over or relaunch), also when no
-    /// window is currently open.
-    pub fn wants_to_quit(&self) -> bool {
-        let core = self.core.borrow();
-        core.system.wants_to_quit && !core.kernel.is_ending && !core.kernel.has_ended
-    }
 }

@@ -100,6 +100,12 @@ impl PolicyJsonStores {
     pub fn folders_of(&self, account: &AccountPartition) -> Vec<CanonicalDirectory> {
         self.rules().map(|document| document.folders_of(account)).unwrap_or_default()
     }
+
+    /// The folders opened for good in `partitions` (e.g. one terminal's project plus user-global).
+    /// Rules that cannot be read open none.
+    pub fn folders_in(&self, partitions: &[PolicyPartition]) -> Vec<CanonicalDirectory> {
+        self.rules().map(|document| document.folders_in(partitions)).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

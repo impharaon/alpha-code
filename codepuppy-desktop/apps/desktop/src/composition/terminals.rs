@@ -10,8 +10,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, ServerOwner};
 use codepuppy_contracts::layout::ResolvedDataLayout;
+use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, WorkspacePartition};
 use codepuppy_platform::proxy::proxy_variables;
 use codepuppy_platform::pty::{SessionTerms, SystemPtySupervisor};
 use codepuppy_platform::{
@@ -19,11 +20,12 @@ use codepuppy_platform::{
     user_home,
 };
 use codepuppy_storage::{PolicyJsonStores, ProjectsFileStore};
+use codepuppy_workspace::{DirectoryRequest, IdentityOptions, resolve_location};
 
 use super::account_link::AccountLink;
 use super::egress::{EngineEgress, WayOut};
 use super::free_places::tool_variables;
-use super::local::{FOLDERS_ANSWER, data_root_fence};
+use super::local::{FOLDERS_ANSWER, LexicalWorkspaces, data_root_fence};
 
 /// What zsh, the system's login shell, writes of its history: the file, the one it replaces it with
 /// and the lock of both (row W8 of `packages/ext/host/main/process-fence-profile.ts`).
@@ -73,8 +75,34 @@ fn terms(
     Ok(SessionTerms { fence: Some(fence), env })
 }
 
-/// The terminals of this data root, each with the folders of the account that is signed in as it opens and the
-/// projects of the user. Nothing is looked at before the first one does.
+/// The policy partitions a terminal in `folder` takes granted folders from: user-global grants and
+/// grants for its own project (both desktop and engine project identities), never another project's.
+fn terminal_partitions(account: &AccountPartition, folder: &CanonicalDirectory) -> Vec<PolicyPartition> {
+    let mut partitions = vec![PolicyPartition { account: account.clone(), workspace: WorkspacePartition::UserGlobal }];
+    let request = DirectoryRequest { owner: ServerOwner::Managed, endpoint: None, raw: folder.as_str().to_owned() };
+    if let Ok(location) = resolve_location(&LexicalWorkspaces, &request, IdentityOptions::default())
+        && let Ok(project_id) = location.project_id()
+    {
+        partitions.push(PolicyPartition {
+            account: account.clone(),
+            workspace: WorkspacePartition::Project { project_id },
+        });
+    }
+    if let Some(project_id) = codepuppy_engine::project_of(folder) {
+        let engine = PolicyPartition {
+            account: account.clone(),
+            workspace: WorkspacePartition::Project { project_id },
+        };
+        if !partitions.contains(&engine) {
+            partitions.push(engine);
+        }
+    }
+    partitions
+}
+
+/// The terminals of this data root, each with the folders granted to its own project (and user-global)
+/// for the account that is signed in as it opens, plus the projects of the user. Nothing is looked at
+/// before the first one does.
 pub(super) fn terminals(
     layout: ResolvedDataLayout,
     policy: PolicyJsonStores,
@@ -86,7 +114,8 @@ pub(super) fn terminals(
         let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
         let home = user_home().ok();
         terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
-            let folders = [policy.folders_of(&account.policy_partition()), projects.folders()].concat();
+            let partitions = terminal_partitions(&account.policy_partition(), &scratch);
+            let folders = [policy.folders_in(&partitions), projects.folders()].concat();
             data_root_fence(&layout, &folders, real(layout.root()).ok()?, scratch)
         })
     })
@@ -305,5 +334,95 @@ pub(super) mod tests {
         assert_eq!(sh("cat \"$1\"", &own), "kept");
         assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
         sh("rm -rf \"$1\"", &base);
+    }
+
+    /// Item 9: a folder granted to Project A must open only in Project A's terminal, never in Project B's;
+    /// a user-global grant opens in both.
+    #[test]
+    fn a_folder_granted_to_one_project_is_not_open_in_another_projects_terminal() {
+        use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+        use codepuppy_platform::OsSecretSource;
+        use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
+
+        if host_target() != HostTarget::MacOs {
+            return;
+        }
+        let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let make =
+            "cd \"$1\" && cd \"$(mktemp -d ./cp-term-scope.XXXXXX)\" && mkdir data project_a project_b granted_a granted_user && pwd -P";
+        let base = PathBuf::from(sh(make, &beside).trim_end());
+        assert!(base.is_absolute() && base != beside);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                sh("rm -rf \"$1\"", &self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let [data, project_a, project_b, granted_a, granted_user] =
+            ["data", "project_a", "project_b", "granted_a", "granted_user"].map(|name| base.join(name));
+
+        let root = DataRoot::new(data).unwrap();
+        let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root }).unwrap();
+        let hardening = Arc::new(PlatformWriteHardening);
+        let policy = PolicyJsonStores::new(&layout, hardening.clone());
+        let projects = ProjectsFileStore::new(&layout, hardening);
+        let account = Arc::<AccountLink>::default();
+        let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+        let egress = Arc::new(EngineEgress::new(Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence)), None));
+
+        let dir_a = real(&project_a).unwrap();
+        let project_a_id = resolve_location(
+            &LexicalWorkspaces,
+            &DirectoryRequest { owner: ServerOwner::Managed, endpoint: None, raw: dir_a.as_str().to_owned() },
+            IdentityOptions::default(),
+        )
+        .unwrap()
+        .project_id()
+        .unwrap();
+        let grant = LocalDirectoryApprovals { stores: &policy, account: None };
+        let at = SavedAt::parse("2026-12-25").unwrap();
+        grant
+            .persist_folder_rule(
+                &ApprovalScope::Project { project_id: project_a_id, workspace_key: String::from("wsp_a") },
+                &folder_rule(&real(&granted_a).unwrap(), at.clone()),
+            )
+            .unwrap();
+        grant.persist_folder_rule(&ApprovalScope::User, &folder_rule(&real(&granted_user).unwrap(), at)).unwrap();
+
+        let supervisor = terminals(layout, policy, projects, account, egress);
+        let open = |id: u64, dir: &Path| {
+            let lease = ResourceLease {
+                lease_id: LeaseId::new(id),
+                owner: LeaseOwner::Application,
+                generation: LeaseGeneration::new(1),
+            };
+            let spec = PtySessionSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: Vec::new(),
+                working_dir: dir.to_path_buf(),
+                env: vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+                size: PtySize { columns: 240, rows: 30 },
+            };
+            supervisor.open(&lease, &spec).unwrap()
+        };
+        let writes = |session, file: &Path| {
+            let line =
+                format!("(echo x >>'{}') 2>/dev/null && echo wrote=$((0+1)). || echo kept=$((0+1)).", file.display());
+            ask(&supervisor, session, &line, "=1.").contains("wrote=1.")
+        };
+
+        let term_a = open(1, &project_a);
+        let term_b = open(2, &project_b);
+        let a_writes_own = writes(term_a, &granted_a.join("ok"));
+        let b_writes_a = writes(term_b, &granted_a.join("leak"));
+        let a_writes_user = writes(term_a, &granted_user.join("ok-a"));
+        let b_writes_user = writes(term_b, &granted_user.join("ok-b"));
+        assert_eq!(supervisor.shutdown(Instant::now() + LONG), 0);
+
+        assert!(a_writes_own, "project A terminal must write its own granted folder");
+        assert!(!b_writes_a, "project B terminal must not write a folder granted only to project A");
+        assert!(a_writes_user, "project A terminal must write user-global granted folder");
+        assert!(b_writes_user, "project B terminal must write user-global granted folder");
     }
 }

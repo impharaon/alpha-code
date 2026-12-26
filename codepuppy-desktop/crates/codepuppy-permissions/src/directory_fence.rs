@@ -20,7 +20,8 @@ use codepuppy_contracts::storage::StorageFailure;
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
 pub use crate::protected::{ProtectedRoots, WriteStanding};
 use crate::rules::{
-    AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt,
+    AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION,
+    PolicyPartition, SavedAt,
 };
 use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
 
@@ -199,6 +200,23 @@ impl CapabilityRulesDocument {
     pub fn folders_of(&self, account: &AccountPartition) -> Vec<CanonicalDirectory> {
         let mut folders = Vec::new();
         let rules = self.grants_of(account).filter(|rule| rule.action == EXTERNAL_DIRECTORY_ACTION && !rule.exact);
+        for folder in rules.filter_map(|rule| CanonicalDirectory::new(rule.resource.strip_suffix(BELOW)?).ok()) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+
+    /// The folders opened for good in `partitions` (under every known name of each project), deduplicated.
+    /// Used by per-project terminal fences so a folder granted to one project is not opened in another
+    /// project's terminal.
+    pub fn folders_in(&self, partitions: &[PolicyPartition]) -> Vec<CanonicalDirectory> {
+        let mut folders = Vec::new();
+        let rules = self
+            .grants_in(partitions)
+            .into_iter()
+            .filter(|rule| rule.action == EXTERNAL_DIRECTORY_ACTION && !rule.exact);
         for folder in rules.filter_map(|rule| CanonicalDirectory::new(rule.resource.strip_suffix(BELOW)?).ok()) {
             if !folders.contains(&folder) {
                 folders.push(folder);

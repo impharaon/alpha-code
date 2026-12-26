@@ -449,3 +449,72 @@ fn a_generic_request_is_not_decided_as_a_directory_write_and_rejects_drop_the_ta
     service.handle(Command::FenceAdvanced(fence(2)), &world.engine, &clock()).unwrap();
     assert!(service.snapshot().directory_writes.is_empty() && service.snapshot().pending.is_empty());
 }
+
+/// Item 9: per-project terminal fences use `folders_in` (only own project + user-global), while the
+/// shared engine keeps `folders_of` and pre-call tool approval (`remembers_in` / `evaluate`) stays per project.
+#[test]
+fn folder_grants_stay_per_project_for_terminals_and_pre_call_tool_approval() {
+    use codepuppy_contracts::entities::ProjectId;
+
+    use crate::partitions::{partition_of, partitions_of};
+    use crate::rules::{
+        ExecutionContext, GovernanceMaterialized, LayerView, PolicyInputs, PolicyVerdict, TierMode, evaluate,
+    };
+
+    let mut document = CapabilityRulesDocument::default();
+    let at = SavedAt::parse("2026-12-25").unwrap();
+    let scope_a = ApprovalScope::Project {
+        project_id: ProjectId::new("prj_a").unwrap(),
+        workspace_key: String::from("wsp_a"),
+    };
+    let scope_b = ApprovalScope::Project {
+        project_id: ProjectId::new("prj_b").unwrap(),
+        workspace_key: String::from("wsp_b"),
+    };
+    let parts_a = partitions_of(&scope_a, None, Some(ProjectId::new("eng_a").unwrap()));
+    let parts_b = partitions_of(&scope_b, None, Some(ProjectId::new("eng_b").unwrap()));
+    let user = partition_of(&ApprovalScope::User, None).unwrap();
+
+    let granted_a = dir("/Users/Shared/secret-a");
+    let granted_user = dir("/Users/Shared/for-all");
+    document.save(&parts_a, &[folder_rule(&granted_a, at.clone())]).unwrap();
+    document.save(std::slice::from_ref(&user), &[folder_rule(&granted_user, at)]).unwrap();
+
+    let mut term_a = vec![user.clone()];
+    term_a.extend(parts_a.clone());
+    let mut term_b = vec![user.clone()];
+    term_b.extend(parts_b.clone());
+    assert_eq!(document.folders_in(&term_a), vec![granted_user.clone(), granted_a.clone()]);
+    assert_eq!(document.folders_in(&term_b), vec![granted_user.clone()]);
+    assert_eq!(
+        document.folders_of(&AccountPartition::Anonymous),
+        vec![granted_a.clone(), granted_user],
+        "shared engine fence still carries all projects of the account"
+    );
+
+    // Pre-call tool approval stays per project: Project A's grant never answers Project B's external write.
+    let target_file = vec![String::from("/Users/Shared/secret-a/file.txt")];
+    assert!(document.remembers_action_in(&parts_a, EXTERNAL_DIRECTORY_ACTION, &target_file));
+    assert!(!document.remembers_action_in(&parts_b, EXTERNAL_DIRECTORY_ACTION, &target_file));
+    let write_to_a = write_facts(target("/Users/Shared/secret-a/file.txt", "/Users/Shared/secret-a", 1, 7));
+
+    let governance = GovernanceMaterialized::default();
+    let rules_a: Vec<CapabilityRule> = document.grants_in(&parts_a).into_iter().cloned().map(Into::into).collect();
+    let rules_b: Vec<CapabilityRule> = document.grants_in(&parts_b).into_iter().cloned().map(Into::into).collect();
+    let eval_for = |rules: &[CapabilityRule]| {
+        evaluate(
+            &write_to_a,
+            &PolicyInputs {
+                governance: &governance,
+                session: &[],
+                project: LayerView::Rules(rules),
+                user: LayerView::Absent,
+                tier: TierMode::RequestApproval,
+                context: ExecutionContext::Interactive,
+            },
+        )
+        .verdict
+    };
+    assert!(matches!(eval_for(&rules_a), PolicyVerdict::Allow(_)), "project A pre-call write is allowed");
+    assert!(matches!(eval_for(&rules_b), PolicyVerdict::Ask(_)), "project B pre-call write must still ask");
+}

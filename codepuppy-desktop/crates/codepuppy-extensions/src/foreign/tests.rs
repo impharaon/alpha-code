@@ -1840,8 +1840,10 @@ fn required_env_reference_alongside_defaulted_reference_stays_missing() {
         ],
         existing: Vec::new(),
     });
-    let order_a = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "order_a");
-    let order_b = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "order_b");
+    let order_a =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "order_a");
+    let order_b =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "order_b");
     let fwd = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "fwd");
     assert_eq!(expect_importable(order_a).missing_env_vars(|_| false), vec![String::from("HOST")]);
     assert_eq!(expect_importable(order_b).missing_env_vars(|_| false), vec![String::from("PORT")]);
@@ -1857,13 +1859,17 @@ fn command_follows_renamed_agent_within_same_batch() {
                 place: PlaceId::ClaudeUserAgents,
                 relative_path: String::from("reviewer.md"),
                 path: format!("{HOME}/.claude/agents/reviewer.md"),
-                content: FileContent::Bytes(b"---\nname: reviewer\ndescription: Imported reviewer\n---\nCheck carefully.\n".to_vec()),
+                content: FileContent::Bytes(
+                    b"---\nname: reviewer\ndescription: Imported reviewer\n---\nCheck carefully.\n".to_vec(),
+                ),
             },
             SourceFile {
                 place: PlaceId::ClaudeUserCommands,
                 relative_path: String::from("audit.md"),
                 path: format!("{HOME}/.claude/commands/audit.md"),
-                content: FileContent::Bytes(b"---\ndescription: Run audit\nagent: reviewer\n---\nAudit $ARGUMENTS\n".to_vec()),
+                content: FileContent::Bytes(
+                    b"---\ndescription: Run audit\nagent: reviewer\n---\nAudit $ARGUMENTS\n".to_vec(),
+                ),
             },
         ],
         existing: vec![ExistingEntry {

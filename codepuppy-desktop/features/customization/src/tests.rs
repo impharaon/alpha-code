@@ -1151,10 +1151,7 @@ fn the_foreign_import_list_shows_sources_conflicts_reasons_and_toggles_selection
             says(&rt, &format!("{}:status", foreign_row_key(1))).1,
             say.text(Message::CustomizationForeignStatusChanged)
         );
-        assert_eq!(
-            says(&rt, &format!("{}:live", foreign_row_key(1))).1,
-            say.text(Message::CustomizationStatusEnabled)
-        );
+        assert_eq!(says(&rt, &format!("{}:live", foreign_row_key(1))).1, say.text(Message::CustomizationStatusEnabled));
     }
 
     // While importing, double press and toggle are refused.

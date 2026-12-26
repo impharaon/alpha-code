@@ -9,8 +9,11 @@ use codepuppy_contracts::entities::{
     CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ProjectId,
 };
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
+/// `components.kind`: the closed set the schema accepts.
+pub use codepuppy_extensions::admission::LedgerEntryKind as LedgerComponentKind;
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
+pub use codepuppy_extensions::key::PackageKey;
 
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -85,56 +88,6 @@ impl DesiredState {
     }
 }
 
-/// `components.kind`: the closed set the schema accepts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LedgerComponentKind {
-    Skill,
-    Agent,
-    Command,
-    Mcp,
-    Hook,
-    Lsp,
-    Monitor,
-    OutputStyle,
-    /// Host code that runs inside the engine process (needs `policy_resources_json`).
-    HostPlugin,
-    Cloud,
-}
-
-impl LedgerComponentKind {
-    pub const ALL: [LedgerComponentKind; 10] = [
-        Self::Skill,
-        Self::Agent,
-        Self::Command,
-        Self::Mcp,
-        Self::Hook,
-        Self::Lsp,
-        Self::Monitor,
-        Self::OutputStyle,
-        Self::HostPlugin,
-        Self::Cloud,
-    ];
-
-    pub(super) const fn column(self) -> &'static str {
-        match self {
-            Self::Skill => "skill",
-            Self::Agent => "agent",
-            Self::Command => "command",
-            Self::Mcp => "mcp",
-            Self::Hook => "hook",
-            Self::Lsp => "lsp",
-            Self::Monitor => "monitor",
-            Self::OutputStyle => "output-style",
-            Self::HostPlugin => "opencode-plugin",
-            Self::Cloud => "cloud",
-        }
-    }
-
-    pub(super) fn from_column(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.column() == text)
-    }
-}
-
 /// One component a package contributes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentRecord {
@@ -181,13 +134,6 @@ pub struct PackageInstall {
     pub preinstalled: bool,
     pub components: Vec<ComponentRecord>,
     pub grants: Vec<GrantRecord>,
-}
-
-/// A package row's identity: its id in a scope.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PackageKey {
-    pub id: PackageId,
-    pub scope: InstallScope,
 }
 
 /// A committed component as read back.

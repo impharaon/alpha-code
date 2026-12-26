@@ -992,6 +992,7 @@ mod tests {
     use codepuppy_platform::system::scheduled_wake::{WakeTime, WakeTimes};
     use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+    use codepuppy_storage::FileMark;
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use codepuppy_ui::system::{LoginItemPort, LoginItemState, PowerChange};
 
@@ -1439,7 +1440,7 @@ mod tests {
         inbox: Arc<Inbox>,
         state: Mutex<EnginesState>,
         changed: Condvar,
-        /// The document of the user's services, which each of them reads as it starts.
+        /// The document of the user's services. Each of them marks as it starts what stands there, like the real one.
         services: OnceLock<PathBuf>,
     }
 
@@ -1455,16 +1456,18 @@ mod tests {
         taken_back_from: usize,
         /// How many had started when the user last replaced or removed a key.
         other_keys_from: usize,
-        /// What each read of the services of the user.
-        services: BTreeMap<EngineInstanceId, Option<Vec<u8>>>,
+        /// The mark of the user's services as each of them started.
+        services: BTreeMap<EngineInstanceId, Option<FileMark>>,
         /// The engine that started last.
         latest: Option<Running>,
+        /// How often it gave a sign of life. `None` for one that gives none.
+        signs: Option<u64>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
     }
 
     impl Engines {
-        fn services(&self) -> Option<Vec<u8>> {
-            self.services.get().and_then(|document| std::fs::read(document).ok())
+        fn services(&self) -> Option<FileMark> {
+            self.services.get().map(|document| FileMark::of(document))
         }
 
         /// The engine that runs ends by itself.
@@ -1540,6 +1543,10 @@ mod tests {
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+        fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+            self.state.lock().unwrap().signs
+        }
 
         fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
             self.state.lock().unwrap().watcher = Some(watcher);
@@ -2138,6 +2145,31 @@ mod tests {
         assert!(!host.on_system_wake(), "it is on its way already");
         drive(&host, "the run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// While it sleeps the computer lets its programs run for a moment now and then. An engine that says nothing in all
+    /// that time is not taken for one nothing comes from any more, and has some time to find its feet after that.
+    #[test]
+    fn an_engine_is_not_held_to_the_time_the_computer_sleeps() {
+        let world = World::new("engine-sleeps").with_hourly();
+        let host = world.start_for_schedule();
+        world.engines.state.lock().unwrap().signs = Some(1);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        let passes = |seconds: u64| {
+            for _ in 0..seconds / 5 {
+                world.pass(Duration::from_secs(5));
+                turn(&host);
+            }
+        };
+        host.power_changed(PowerChange::WillSleep);
+        passes(600);
+        host.power_changed(PowerChange::Woke { for_user: true });
+        passes(145);
+        rest(&host);
+        assert_eq!(world.engines.stops(), 0);
+        passes(5);
+        drive(&host, "the end of the engine", |_| world.engines.stops() == 1);
     }
 
     #[test]
@@ -3395,6 +3427,23 @@ mod tests {
             for by_hand in [false, true] {
                 waits_for_the_engine_that_has_it(name, change, by_hand);
             }
+        }
+    }
+
+    /// Nobody was given that one yet, so the start goes on with another, and what waited for it goes out once.
+    #[test]
+    fn an_engine_that_lacks_what_the_user_changed_as_it_started_is_given_to_nobody() {
+        for (name, change) in CHANGES {
+            let world = World::new(&format!("{name}-starting")).with_hourly();
+            let host = world.start_for_schedule();
+            world.engines.hold(true);
+            world.clock.advance_millis(HOUR);
+            drive(&host, "the start", |_| !world.engines.starts().is_empty());
+            change(&world.engines);
+            world.engines.hold(false);
+            drive(&host, "the run", runs_now);
+            assert_eq!((world.engines.starts().len(), world.engines.stops()), (2, 1), "{name}");
+            assert_eq!(world.inbox().counts(), (1, 1, 1), "{name}");
         }
     }
 

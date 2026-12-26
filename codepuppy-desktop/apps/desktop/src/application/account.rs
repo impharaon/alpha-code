@@ -182,6 +182,11 @@ impl AccountScope {
         self.host.as_ref().map(|account| &account.service)
     }
 
+    /// Whether the turns on models of the platform wait for new credentials that do not come.
+    pub(super) fn waits_for_credentials(&self) -> bool {
+        self.service().is_some_and(|service| service.waits_for_credentials())
+    }
+
     /// The account domain with what renews its credentials.
     pub(super) fn connection(&self) -> Option<(Arc<AccountService>, Arc<dyn AccountGateway>)> {
         self.host.as_ref().map(|account| (Arc::clone(&account.service), Arc::clone(&account.gateway)))
@@ -382,6 +387,9 @@ impl HostCore {
         let now = account.service.snapshot();
         if now.epoch != self.account.published_epoch || Some(now.credential_generation) != held {
             self.publish_account();
+        } else if account.service.waits_for_credentials() {
+            // The turns that wait for them say so.
+            self.kernel.redraw();
         }
     }
 

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "github": {
+      "type": "streamable-http",
+      "url": "${API_BASE_URL:-https://api.example.invalid}/mcp",
+      "headers": {
+        "Authorization": "Bearer CANARY_CLAUDE_PROJECT_BEARER_007"
+      }
+    },
+    "events": {
+      "type": "sse",
+      "url": "https://events.example.invalid/sse",
+      "oauth": false
+    }
+  }
+}

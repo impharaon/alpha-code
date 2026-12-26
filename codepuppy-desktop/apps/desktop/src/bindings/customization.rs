@@ -10,18 +10,18 @@ use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS
 use codepuppy_extensions::connector_failure::{ConnectorFailure, NetLayer};
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
-use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
-use codepuppy_storage::packages_db::{LedgerComponentKind, LedgerPackage};
+use codepuppy_extensions::standing::{ConnectorWait, Held, PackageRuntimeState, Unagreed, Works};
+use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
-    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorView, ConsentPrompt, CustomizationChannel,
-    InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading,
-    RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Standing, Support, ToolRule, ViewProps,
+    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
+    CustomizationChannel, InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView,
+    Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
-use crate::application::extensions_host::{ConnectorWait, ConsentView, ExtensionsView, HeldConnector, PackageView};
+use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
 use crate::application::{CustomizationWindow, language};
 use crate::windows::dots;
 
@@ -33,31 +33,20 @@ pub fn name_of(package: &LedgerPackage, language: &str) -> String {
     named.filter(|name| !name.is_empty()).unwrap_or(bare).to_owned()
 }
 
-/// Whether `package` is there where the project `project` is open: for all projects, or for this one.
-pub(super) fn is_here(package: &LedgerPackage, project: Option<&ProjectId>) -> bool {
-    match &package.key.scope {
-        InstallScope::Global => true,
-        InstallScope::Project { project_id } => Some(project_id) == project,
-    }
-}
-
-/// How `package` stands.
-pub(super) const fn status_of(package: &PackageView) -> RuntimeStatus {
-    match package.state {
-        PackageRuntimeState::PendingReload if package.failed_to_load => RuntimeStatus::NotLoaded,
-        state => status(state, package.awaits_project_trust),
-    }
-}
-
-const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
+/// The status of a package or a connector on the page, for the word the domain has for it.
+pub(super) const fn status(state: PackageRuntimeState) -> RuntimeStatus {
     match state {
         PackageRuntimeState::Active => RuntimeStatus::Enabled,
+        PackageRuntimeState::Works => RuntimeStatus::Ready,
+        PackageRuntimeState::Failed => RuntimeStatus::Failed,
         PackageRuntimeState::Disabled => RuntimeStatus::Disabled,
-        PackageRuntimeState::NeedsAuth => RuntimeStatus::NeedsAuth,
-        PackageRuntimeState::NeedsConsent if awaits_project_trust => RuntimeStatus::NeedsProjectTrust,
-        PackageRuntimeState::NeedsConsent => RuntimeStatus::NeedsConsent,
+        PackageRuntimeState::NeedsAuth(ConnectorWait::Key) => RuntimeStatus::NeedsKey,
+        PackageRuntimeState::NeedsAuth(ConnectorWait::SignIn) => RuntimeStatus::NeedsAuth,
+        PackageRuntimeState::NeedsConsent(Unagreed::Project) => RuntimeStatus::NeedsProjectTrust,
+        PackageRuntimeState::NeedsConsent(Unagreed::ProjectDenied | Unagreed::Code) => RuntimeStatus::NeedsConsent,
         PackageRuntimeState::Quarantined(_) => RuntimeStatus::Quarantined,
         PackageRuntimeState::PendingReload => RuntimeStatus::PendingReload,
+        PackageRuntimeState::NotLoaded => RuntimeStatus::NotLoaded,
     }
 }
 
@@ -82,9 +71,9 @@ pub fn skill_ref(asked: &AskedSkill) -> Option<SkillRef> {
 pub fn channel_of(package: &LedgerPackage) -> CustomizationChannel {
     let has = |kind| package.components.iter().any(|component| component.kind == kind);
     let pages = [
-        (LedgerComponentKind::Mcp, CustomizationChannel::Connectors),
-        (LedgerComponentKind::Skill, CustomizationChannel::Skills),
-        (LedgerComponentKind::Agent, CustomizationChannel::Agents),
+        (LedgerEntryKind::Mcp, CustomizationChannel::Connectors),
+        (LedgerEntryKind::Skill, CustomizationChannel::Skills),
+        (LedgerEntryKind::Agent, CustomizationChannel::Agents),
     ];
     let page = pages.into_iter().find(|(kind, _)| has(*kind));
     page.map_or(CustomizationChannel::Packages, |(_, channel)| channel)
@@ -93,9 +82,9 @@ pub fn channel_of(package: &LedgerPackage) -> CustomizationChannel {
 /// Whether the page `channel` lists `package`.
 pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
     let kind = match channel {
-        CustomizationChannel::Skills => LedgerComponentKind::Skill,
-        CustomizationChannel::Agents => LedgerComponentKind::Agent,
-        CustomizationChannel::Connectors => LedgerComponentKind::Mcp,
+        CustomizationChannel::Skills => LedgerEntryKind::Skill,
+        CustomizationChannel::Agents => LedgerEntryKind::Agent,
+        CustomizationChannel::Connectors => LedgerEntryKind::Mcp,
         CustomizationChannel::Packages => return true,
     };
     package.components.iter().any(|component| component.kind == kind)
@@ -205,13 +194,18 @@ pub const fn failure_words(failure: ConnectorFailure) -> Option<Message> {
 }
 
 fn connector(held: &HeldConnector) -> ConnectorView {
-    let standing = match (held.waits, held.health) {
-        (Some(ConnectorWait::Key), _) => Standing::NeedsKey,
-        (Some(ConnectorWait::SignIn), _) | (None, Some(ConnectorHealth::NeedsAuth)) => Standing::NeedsSignIn,
-        (None, Some(ConnectorHealth::Failed)) => Standing::Failed(held.failure.and_then(failure_words)),
-        (None, _) => Standing::Fine,
-    };
-    ConnectorView { transport: held.transport, standing }
+    ConnectorView {
+        transport: held.transport,
+        status: status(held.standing.state()),
+        needs: held.standing.needs().map(|needs| match needs {
+            ConnectorWait::Key => ConnectorNeed::Key,
+            ConnectorWait::SignIn => ConnectorNeed::SignIn,
+        }),
+        failed_at: match held.standing.works {
+            Works::Failed(Some(failure)) => failure_words(failure),
+            _ => None,
+        },
+    }
 }
 
 fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&str) -> bool) -> AboutPackage {
@@ -249,13 +243,12 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
     InstalledPackage {
         item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
         about,
-        status: status_of(row),
-        needs_key: row.needs_key(),
+        status: status(row.standing.state()),
         has_options: !row.options.is_empty(),
         update: row.update.clone(),
         is_from_catalog: package.is_from_catalog,
         is_withdrawn: row.is_withdrawn,
-        runs_code: package.components.iter().any(|part| part.kind == LedgerComponentKind::HostPlugin),
+        runs_code: package.components.iter().any(|part| part.kind == LedgerEntryKind::HostPlugin),
         place: shelf.position(|id| *id == package.key.id),
         is_busy: window.waits_for(&package.key.id),
     }
@@ -324,11 +317,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     let Known { view, locale, .. } = known;
     let language = language(*locale);
     let project = known.project.as_ref().map(|(project, _)| project);
-    let is_here = |scope: &InstallScope| match scope {
-        InstallScope::Global => true,
-        InstallScope::Project { project_id } => Some(project_id) == project,
-    };
-    let rows = || view.packages.iter().filter(|row| is_here(&row.package.key.scope));
+    let rows = || view.packages.iter().filter(|row| row.package.key.counts_with(project));
     let mut packages: Vec<_> = rows().map(|row| installed(row, known, window)).collect();
     packages.sort_by_cached_key(|package| package.about.name.to_lowercase());
 
@@ -393,10 +382,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         Some(SkillPrompt { skill: skill_ref(asked)?, name, server_name, description })
     };
     let awaits_trust = |project: &&ProjectId| {
-        view.packages.iter().any(|row| {
-            matches!(&row.package.key.scope, InstallScope::Project { project_id } if project_id == *project)
-                && row.awaits_project_trust
-        })
+        let mut own = rows().filter(|row| row.package.key.project() == Some(project.as_str()));
+        own.any(|row| row.standing.allowed == Err(Held::Unagreed(Unagreed::Project)))
     };
     ViewProps {
         locale: *locale,
@@ -436,7 +423,8 @@ mod tests {
 
     #[test]
     fn needs_consent_distinguishes_project_trust_from_permission_consent() {
-        assert_eq!(status(PackageRuntimeState::NeedsConsent, true), RuntimeStatus::NeedsProjectTrust);
-        assert_eq!(status(PackageRuntimeState::NeedsConsent, false), RuntimeStatus::NeedsConsent);
+        let of = |what| status(PackageRuntimeState::NeedsConsent(what));
+        assert_eq!(of(Unagreed::Project), RuntimeStatus::NeedsProjectTrust);
+        assert_eq!([of(Unagreed::Code), of(Unagreed::ProjectDenied)], [RuntimeStatus::NeedsConsent; 2]);
     }
 }

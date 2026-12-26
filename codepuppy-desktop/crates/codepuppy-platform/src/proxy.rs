@@ -698,6 +698,10 @@ pub trait EgressDecisionPort: Send + Sync {
 
     /// What became of a connection that was let through.
     fn dialled(&self, _connection: u64, _result: Result<(), DialFailure>) {}
+
+    /// A connection of an engine is refused for where `target` leads, whoever allowed it:
+    /// [`DialFailure::NonPublic`] or [`DialFailure::ThisComputer`]. Called before its client hears of it.
+    fn leads_astray(&self, _context: &EgressRequestContext, _target: &EgressTarget, _failure: DialFailure) {}
 }
 
 /// Whether the policy still admits what was admitted as `scope`. A destination whose own
@@ -1050,14 +1054,18 @@ impl EgressProxyHost {
                 GateVerdict::Refuse(GateRefusal::MethodNotConnect)
             }
             (LeaseScope::Engine, ProxyRequestForm::Connect) => {
-                if target.host.is_this_computer() {
-                    return GateVerdict::Refuse(GateRefusal::NonPublicDestination);
-                }
                 let context = EgressRequestContext { lease, fence: record.fence };
+                let astray = |failure| {
+                    decisions.leads_astray(&context, &target, failure);
+                    GateVerdict::Refuse(GateRefusal::NonPublicDestination)
+                };
+                if target.host.is_this_computer() {
+                    return astray(DialFailure::ThisComputer);
+                }
                 let decision = decisions.decide(&context, &target);
                 let is_named = matches!(decision, EgressDecision::Allow | EgressDecision::Approved);
                 if target.host.is_non_public() && !is_named {
-                    return GateVerdict::Refuse(GateRefusal::NonPublicDestination);
+                    return astray(DialFailure::NonPublic);
                 }
                 Self::decided(lease, target, decision)
             }
@@ -1705,6 +1713,10 @@ impl ServerState {
             Ok(dialled) => dialled,
             Err(DialRefusal::Revoked) => return refuse(client, &authority, GateRefusal::LeaseRevoked),
             Err(DialRefusal::Dial(failure)) => {
+                let is_astray = matches!(failure, DialFailure::NonPublic | DialFailure::ThisComputer);
+                if is_astray && scope != DialScope::OwnLoopback {
+                    self.decisions.leads_astray(&context, target, failure);
+                }
                 return refuse_dial(client, &authority, failure, "");
             }
         };

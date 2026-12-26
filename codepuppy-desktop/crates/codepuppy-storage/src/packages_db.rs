@@ -22,12 +22,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, InstallScope, PackageId, ProjectId};
+use codepuppy_contracts::entities::{
+    CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ProjectId,
+};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
+use codepuppy_extensions::key::package_folder;
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -760,8 +763,7 @@ impl PackagesDb {
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
         let tx = prepared.tx_id.as_str();
-        let (scope, scope_key) = scope_columns(&package.scope);
-        let own = self.package_secrets.join(snapshot::package_key(scope, scope_key, package.id.as_str())).join(tx);
+        let own = self.package_secrets.join(package_folder(package.project(), package.id.as_str())).join(tx);
         if !config.secrets.is_empty() {
             let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
             self.immediate(|transaction| {
@@ -1115,6 +1117,46 @@ impl PackagesDb {
         })
     }
 
+    /// The host-code attempts the ledger has under way: still importing, or active and not healthy yet. Those of an
+    /// engine that was to end are not among them.
+    pub fn host_code_attempts_under_way(&self) -> Result<Vec<HostCodeAttemptRecord>, PackagesDbError> {
+        type Package = (String, String, String);
+        type Row = (String, Package, String, String, i64, String, String);
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT a.attempt_id, p.package_id, p.scope, p.scope_key, a.entry_id, a.directory, a.engine_generation,
+               a.runtime_digest, a.started_at
+             FROM host_code_attempts a JOIN packages p ON p.pkg = a.pkg
+             WHERE a.phase = ?1 ORDER BY a.started_at, a.attempt_id",
+        )?;
+        let mut under_way = Vec::new();
+        for phase in [HostCodePhase::Importing, HostCodePhase::Active] {
+            let rows: Vec<Row> = statement
+                .query_map(params![phase.column()], |row| {
+                    let package = (row.get(1)?, row.get(2)?, row.get(3)?);
+                    Ok((row.get(0)?, package, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            for (attempt, (id, scope, scope_key), entry_id, directory, generation, runtime, started_at) in rows {
+                let generation = u64::try_from(generation).map_err(|_| PackagesDbError::Integrity)?;
+                under_way.push(HostCodeAttemptRecord {
+                    attempt: HostCodeAttemptId::new(attempt).map_err(|_| PackagesDbError::Integrity)?,
+                    package: PackageKey {
+                        id: PackageId::new(id).map_err(|_| PackagesDbError::Integrity)?,
+                        scope: install_scope(&scope, scope_key)?,
+                    },
+                    entry_id,
+                    directory: CanonicalDirectory::new(directory).map_err(|_| PackagesDbError::Integrity)?,
+                    generation: EngineGeneration::new(generation),
+                    runtime: ContentDigest::new(parse_digest(&runtime)?),
+                    started_at: parse_iso_utc(&started_at).ok_or(PackagesDbError::Integrity)?,
+                    phase,
+                });
+            }
+        }
+        Ok(under_way)
+    }
+
     /// Quarantines a package's host code durably, mirroring the published supervisor: its host plugin
     /// components are tripped (reason, time, one more counted crash) and disabled, and the named attempts
     /// still live are marked `failed`. A component already tripped keeps its first trip. The runtime
@@ -1124,7 +1166,7 @@ impl PackagesDb {
         &self,
         quarantine: &HostCodeQuarantine,
     ) -> Result<CommittedTx, PackagesDbError> {
-        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        let host_plugin = LedgerComponentKind::HostPlugin.word();
         self.commit_with_projection(
             TxOp::HostCodeQuarantine,
             AfterCommit::SNAPSHOT_ONLY,
@@ -1163,7 +1205,7 @@ impl PackagesDb {
         package: &PackageKey,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
-        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        let host_plugin = LedgerComponentKind::HostPlugin.word();
         self.commit_with_projection(TxOp::HostCodeRetry, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
             let pkg = require_package(transaction, package)?;
             transaction.execute(
@@ -1191,7 +1233,7 @@ impl PackagesDb {
         )?;
         type Row = (String, String, String, String, String, i64);
         let rows: Vec<Row> = statement
-            .query_map(params![LedgerComponentKind::HostPlugin.column()], |row| {
+            .query_map(params![LedgerComponentKind::HostPlugin.word()], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
             })?
             .collect::<Result<_, _>>()?;
@@ -1653,7 +1695,7 @@ fn write_components(
                 pkg,
                 scope.kind(),
                 scope.key(),
-                component.kind.column(),
+                component.kind.word(),
                 component.name,
                 component.entry_id,
                 digest_text(&component.component_digest),
@@ -1739,7 +1781,7 @@ fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, Packages
                     .into_iter()
                     .map(|(kind, name, entry_id, enabled)| {
                         Ok(LedgerComponent {
-                            kind: LedgerComponentKind::from_column(&kind).ok_or(PackagesDbError::Integrity)?,
+                            kind: LedgerComponentKind::of_word(&kind).ok_or(PackagesDbError::Integrity)?,
                             name,
                             entry_id,
                             enabled: enabled == 1,

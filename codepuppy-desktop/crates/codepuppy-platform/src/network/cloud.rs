@@ -391,6 +391,11 @@ impl CloudTransportPort for PlatformCloudTransport {
         self.exchange(request, self.credentials.bearer(request.epoch(), request.auth(), request.route()))
     }
 
+    fn host(&self) -> Option<String> {
+        let endpoints = self.endpoints.endpoints(None)?;
+        HttpUrl::parse(endpoints.get(EndpointKey::Cloud).as_str()).ok().map(|url| url.host().to_owned())
+    }
+
     fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
         self.credentials.bearer(epoch, route.required_auth(), route)
     }

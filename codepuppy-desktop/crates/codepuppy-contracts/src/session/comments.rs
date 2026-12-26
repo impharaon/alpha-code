@@ -33,6 +33,19 @@ pub struct CommentedLine {
     pub patch: Sha256Digest,
 }
 
+/// A comment that went with a message, as the message says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentComment {
+    /// The file, by the path the changes named it with.
+    pub path: String,
+    pub line: u32,
+    /// What stood on the line.
+    pub text: String,
+    pub note: String,
+    /// It was about a turn or a file as they were not any more.
+    pub is_outdated: bool,
+}
+
 /// One comment, for as long as it is there. No other one gets its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CommentId(pub u64);

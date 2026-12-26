@@ -52,6 +52,8 @@ pub struct SystemPorts {
     pub licences: Option<PathBuf>,
     /// The command in a terminal, on a system that has one.
     pub command_line: Option<Arc<dyn CommandLinePort>>,
+    /// The tools that come with it. Without them every tool but the engine's own is shown as someone else's.
+    pub own_tools: TrustedBindingSet,
 }
 
 impl Default for SystemPorts {
@@ -66,6 +68,7 @@ impl Default for SystemPorts {
             relaunch: None,
             licences: None,
             command_line: None,
+            own_tools: TrustedBindingSet::default(),
         }
     }
 }
@@ -168,7 +171,8 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line } = ports;
+        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line, own_tools: _ } =
+            ports;
         Self {
             updates: Updates::new(updates),
             alerts: Alerts::default(),

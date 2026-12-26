@@ -835,9 +835,32 @@ fn family_one_sidecar_messages_decode_and_fatal_errors_are_scrubbed() {
     let said = EngineRuntime { node: "24.1.0".into(), program: "/app/node".into(), build: Some(build) };
     assert_eq!((engine_version.as_str(), runtime), ("2.2.6", &said));
     assert_eq!(ready.message.method(), None);
-    let heartbeat =
-        decode_inbound(&inbound(1, 2, "engine.heartbeat", json!({ "monotonicMs": 10, "activeTurns": 2 }))).unwrap();
-    assert_eq!(heartbeat.message, SidecarInbound::Heartbeat(EngineHeartbeat { monotonic_ms: 10, active_turns: 2 }));
+    let refusals = json!([
+        { "packageId": "com.example.notes", "scopeKey": "global", "entryId": "main", "directory": "/work/repo", "code": "policy-denied" },
+        { "packageId": "com.example.notes", "code": "a reason of a later engine" },
+        7,
+    ]);
+    let refused = PluginRefusal {
+        package_id: PackageId::new("com.example.notes").unwrap(),
+        scope_key: "global".into(),
+        entry_id: "main".into(),
+        directory: "/work/repo".into(),
+        code: HostCodeError::PolicyDenied,
+    };
+    // It is a sign of life whatever it says of the plugins, and whether it says anything of them.
+    for (refusals, refused) in [(refusals, vec![refused]), (json!({}), vec![]), (json!(null), vec![])] {
+        let said = json!({ "monotonicMs": 10, "activeTurns": 2, "refusals": refusals, "revision": 7 });
+        let heartbeat = decode_inbound(&inbound(1, 2, "engine.heartbeat", said)).unwrap().message;
+        let expected = EngineHeartbeat { monotonic_ms: 10, active_turns: 2, refusals: refused, revision: Some(7) };
+        assert_eq!(heartbeat, SidecarInbound::Heartbeat(expected));
+    }
+    for list in [json!({}), json!({ "revision": null }), json!({ "revision": -1 }), json!({ "revision": "7" })] {
+        let mut said = json!({ "monotonicMs": 10, "activeTurns": 2 });
+        said.as_object_mut().unwrap().extend(list.as_object().unwrap().clone());
+        let beat = decode_inbound(&inbound(1, 2, "engine.heartbeat", said)).unwrap().message;
+        let expected = EngineHeartbeat { monotonic_ms: 10, active_turns: 2, refusals: vec![], revision: None };
+        assert_eq!(beat, SidecarInbound::Heartbeat(expected), "{list}");
+    }
     let fatal = decode_inbound(&inbound(
         1,
         3,
@@ -1013,6 +1036,24 @@ fn a_model_step_the_engine_measured_is_taken_by_its_bare_name_and_nothing_beside
     // It is a message of none of the three families.
     let unknown = Err(WireError::UnknownKind(kind.into()));
     assert_eq!(decode_inbound(&inbound(1, 7, kind, whole)), unknown);
+}
+
+/// `buildModelSuggestionRequest` of `packages/ext/host/main/codepuppy-sidecar-messages.ts`.
+#[test]
+fn a_suggested_model_is_judged_by_who_pays_for_it() {
+    let asks = |chat: &str, named: &str| {
+        let kind = "codepuppy.model.suggestion.request";
+        inbound(1, 7, kind, json!({ "type": kind, "id": 7, "chat": chat, "named": named }))
+    };
+    for (chat, named, counts) in [("lab", "codepuppy", false), ("codepuppy", "lab", false), ("lab", "openai", true)] {
+        let reply = answer_model_suggestion(&mut mux(), &asks(chat, named)).unwrap();
+        assert_eq!(
+            ts_body(&reply),
+            json!({ "type": "codepuppy.model.suggestion.reply", "id": 7, "counts": counts }),
+            "{chat} {named}"
+        );
+    }
+    assert!(matches!(answer_model_suggestion(&mut mux(), &asks("", "lab")), Err(WireError::MalformedBody { .. })));
 }
 
 /// `buildPackageLocationReady` of `packages/ext/host/main/codepuppy-sidecar-messages.ts`.

@@ -12,7 +12,6 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 
 use crate::Snapshot;
 use crate::chats::{ChatEntry, KnownChat, ListedChat};
-use crate::timeline::SessionTimeline;
 
 /// What the default folder is called, whatever its name on the disk is.
 const DEFAULT_FOLDER_NAME: &str = "Code Puppy";
@@ -222,11 +221,10 @@ impl Snapshot {
 
     fn project_chat(&self, session: &SessionId) -> Option<ProjectChat> {
         let chat = self.chats.get(session)?;
-        let is_in_turn = self.timeline(session).is_some_and(SessionTimeline::is_at_work);
         Some(ProjectChat {
             chat: ChatEntry { session: session.clone(), title: self.chat_name(session) },
             updated: chat.updated(),
-            is_running: is_in_turn || self.call_in(session).is_some(),
+            is_running: self.is_at_work(session) || self.call_in(session).is_some(),
         })
     }
 }

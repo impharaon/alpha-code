@@ -19,10 +19,12 @@ use std::time::{Duration, Instant};
 use codepuppy_account::ProcessEndpointOverrides;
 use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+use codepuppy_desktop::composition::own_tools::own_tools;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
@@ -38,6 +40,8 @@ use crate::support::write;
 
 /// Names the application whose packaged engine a run uses.
 pub const CANDIDATE_APP: &str = "CODEPUPPY_CANDIDATE_APP";
+/// Names the extension's own tools, beside it (`packages/ext/scripts/build.ts`).
+const OWN_TOOLS: &str = "bundled-tools.json";
 /// Longer than an engine needs to start from its sources on a busy computer.
 pub const ENGINE_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -189,7 +193,8 @@ impl HeldAnswer {
 struct Serving {
     port: u16,
     calls: Mutex<Vec<ModelCall>>,
-    answers: Mutex<VecDeque<Answer>>,
+    /// Each with the words that say whose request it is for, where that is not whichever comes next.
+    answers: Mutex<VecDeque<(Option<String>, Answer)>>,
     /// The other ends of the answers given piece by piece, until they are complete.
     held: Mutex<Vec<Option<Sender<String>>>>,
     /// What a session is called when the engine asks for its name.
@@ -297,23 +302,26 @@ impl Serving {
             body: asked.body.clone(),
             at: Instant::now(),
         };
-        let title = call.names_the_session();
         let has_ended =
             call.bearer.as_ref().is_some_and(|bearer| self.platform.lock().unwrap().expired.contains(bearer));
-        let told = call.is_told_to_do();
-        let number = self.requests.load(Ordering::SeqCst);
-        self.calls.lock().unwrap().push(call);
         if has_ended {
+            self.calls.lock().unwrap().push(call);
             // As alpha-platform `packages/gateway/src/lib/api-error.ts` has it.
             return Reply::Json(401, json!({ "error": { "message": "unauthorized", "code": "unauthorized" } }));
         }
-        let answer = if title {
+        let answer = if call.names_the_session() {
             let title = says(&self.title.lock().unwrap());
             Some(Answer::Events([title].into_iter().chain(ends("stop")).collect()))
         } else {
-            let prepared = self.answers.lock().unwrap().pop_front();
+            let prepared = {
+                let (mut answers, asked) = (self.answers.lock().unwrap(), call.texts("user"));
+                let is_for =
+                    |to: &Option<String>| to.as_ref().is_none_or(|to| asked.iter().any(|text| text.contains(to)));
+                let next = answers.iter().position(|(to, _)| is_for(to));
+                next.and_then(|next| answers.remove(next)).map(|(_, answer)| answer)
+            };
             prepared.or_else(|| {
-                let (at, calls) = told?;
+                let ((at, calls), number) = (call.is_told_to_do()?, self.requests.load(Ordering::SeqCst));
                 let said = [says("done")].into_iter().chain(ends("stop")).collect();
                 Some(Answer::Events(if calls.is_empty() {
                     said
@@ -322,6 +330,7 @@ impl Serving {
                 }))
             })
         };
+        self.calls.lock().unwrap().push(call);
         match answer {
             // One turn too many cannot pass unseen.
             None => Reply::Json(400, json!({ "error": { "message": "nobody scripted an answer" } })),
@@ -339,17 +348,18 @@ impl Serving {
     /// Does one thing a test asks for. What it says comes back.
     fn perform(&self, what: &str, with: &Value) -> Value {
         let held = || usize::try_from(with["held"].as_u64().unwrap()).unwrap();
+        let to = || with["to"].as_str().map(str::to_owned);
         match what {
             "answer" => {
                 let events = with["events"].as_array().unwrap().iter().map(|event| event.as_str().unwrap().to_owned());
-                self.answers.lock().unwrap().push_back(Answer::Events(events.collect()));
+                self.answers.lock().unwrap().push_back((to(), Answer::Events(events.collect())));
                 Value::Null
             }
             "hold" => {
                 let (send, receive) = channel();
                 let mut held = self.held.lock().unwrap();
                 held.push(Some(send));
-                self.answers.lock().unwrap().push_back(Answer::Held(receive));
+                self.answers.lock().unwrap().push_back((to(), Answer::Held(receive)));
                 json!(held.len() - 1)
             }
             "say" => {
@@ -480,13 +490,29 @@ impl Gateway {
         self.reach.ask("answer", json!({ "events": events }));
     }
 
+    /// The answers to whoever was told `words`: chats that work beside each other ask in no order.
+    pub fn to<'a>(&'a self, words: &'a str) -> AnswersTo<'a> {
+        AnswersTo { gateway: self, words }
+    }
+
+    /// The model asks for all of `calls` in one message: the call id, the tool and what goes in.
+    pub fn calls_next_together(&self, calls: &[(&str, &str, Value)]) {
+        let calls = calls.iter().enumerate().map(|(index, (id, tool, input))| {
+            let function = json!({ "name": tool, "arguments": input.to_string() });
+            json!({ "index": index, "id": id, "type": "function", "function": function })
+        });
+        let calls = json!({ "tool_calls": calls.collect::<Vec<_>>() });
+        let events: Vec<_> = [chunk(&calls, &Value::Null)].into_iter().chain(ends("tool_calls")).collect();
+        self.reach.ask("answer", json!({ "events": events }));
+    }
+
     pub fn holds_next(&self) -> HeldAnswer {
         let id = usize::try_from(self.reach.ask("hold", Value::Null).as_u64().unwrap()).unwrap();
         HeldAnswer { reach: self.reach.clone(), id }
     }
 
     /// Every request to a model, in order, the ones that name a session included.
-    fn all_calls(&self) -> Vec<ModelCall> {
+    pub fn all_calls(&self) -> Vec<ModelCall> {
         let Reach::Here(serving) = &self.reach else {
             let said = self.reach.ask("calls", Value::Null);
             let text = |call: &Value, name: &str| call[name].as_str().map(str::to_owned);
@@ -524,6 +550,33 @@ impl Gateway {
         // What explains a connection is read first, so one that is just accepted is never missed.
         let (requests, tunnels) = (now(&serving.requests), now(&serving.tunnels));
         GatewayTraffic { accepted: now(&serving.accepted), requests, tunnels }
+    }
+}
+
+/// What the model says to those that were told some words, in this order.
+pub struct AnswersTo<'a> {
+    gateway: &'a Gateway,
+    words: &'a str,
+}
+
+impl AnswersTo<'_> {
+    fn answer(&self, events: Vec<String>) -> &Self {
+        self.gateway.reach.ask("answer", json!({ "to": self.words, "events": events }));
+        self
+    }
+
+    pub fn says(&self, text: &str) -> &Self {
+        self.answer([says(text)].into_iter().chain(ends("stop")).collect())
+    }
+
+    /// See [`Gateway::calls_next`].
+    pub fn calls(&self, id: &str, tool: &str, input: &Value) -> &Self {
+        self.answer([calls(id, tool, input)].into_iter().chain(ends("tool_calls")).collect())
+    }
+
+    pub fn holds(&self) -> HeldAnswer {
+        let id = self.gateway.reach.ask("hold", json!({ "to": self.words })).as_u64().unwrap();
+        HeldAnswer { reach: self.gateway.reach.clone(), id: usize::try_from(id).unwrap() }
     }
 }
 
@@ -691,6 +744,25 @@ impl Machine {
         }
     }
 
+    /// The computer with the list of the tools that are the extension's own, as a build of it writes one. The
+    /// extension vouches only for what that names, and only when it is the very module the list was made for: from
+    /// the sources that is the file that asks. A packaged one has its list.
+    pub fn with_the_own_tools_listed(self) -> Self {
+        if self.source == "repository" {
+            let sources = repo().canonicalize().unwrap().join("packages/ext");
+            let built = self.install.entry.with_file_name("ext-built");
+            let mut build = Command::new(runtime_of(&self.install));
+            build.arg(sources.join("scripts/build.ts")).arg("--out").arg(&built);
+            let ended = build.output().unwrap();
+            assert!(ended.status.success(), "{}", String::from_utf8_lossy(&ended.stderr));
+            let mut list: Value = serde_json::from_slice(&std::fs::read(built.join(OWN_TOOLS)).unwrap()).unwrap();
+            let module = std::fs::read(sources.join("src/policy/index.ts")).unwrap();
+            list["moduleSha256"] = json!(Sha256Digest::hash_bytes(&module).to_hex());
+            write(&self.install.ext_plugin.as_ref().unwrap().join(OWN_TOOLS), list.to_string().as_bytes());
+        }
+        self
+    }
+
     /// The Production host as the application starts it, with the activator it starts engines with. No
     /// window is open yet, and no project chosen.
     pub fn start(&self) -> (DesktopHost, Arc<ManagedEngineActivator>) {
@@ -731,7 +803,7 @@ impl Machine {
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);
         let seams = HostSeams {
-            system: SystemPorts::default(),
+            system: SystemPorts { own_tools: own_tools(&self.install), ..SystemPorts::default() },
             clock: Arc::clone(&self.clock),
             // The engine takes the ids as they are.
             ids: Arc::new(TimestampedIdMint::new(NOW, boot)),
@@ -764,6 +836,18 @@ impl Machine {
     pub fn engine_processes(&self) -> Vec<String> {
         let mark = self.mark.get().expect("the application was started");
         processes_of(&self.install).into_iter().filter(|line| line.contains(mark)).collect()
+    }
+
+    /// Ends the engine of this data root from outside, as a crash does.
+    pub fn engine_crashes(&self) {
+        let mark = self.mark.get().expect("the application was started");
+        let listed = Command::new("/bin/ps").args(["-Awwo", "pid=,command="]).output().unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let entry = self.install.entry.to_str().unwrap();
+        let own = listed.lines().filter(|line| line.contains(mark) && line.contains(entry));
+        let pids: Vec<_> = own.filter_map(|line| line.split_whitespace().next()).collect();
+        assert!(!pids.is_empty(), "no engine runs");
+        assert!(Command::new("/bin/kill").arg("-9").args(&pids).status().unwrap().success());
     }
 }
 

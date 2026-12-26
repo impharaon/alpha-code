@@ -3,7 +3,7 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_extensions::definition::PackageTexts;
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::standing::{ConnectorWait, Standing, Works};
 use codepuppy_session::ChatEntry;
 use codepuppy_storage::packages_db::{LedgerPackage, PackageKey};
 use codepuppy_ui::components::{MenuEntry, Status, Switch, Trigger};
@@ -195,7 +195,7 @@ fn every_state_of_the_list_can_be_drawn_and_leads_somewhere() {
 }
 
 /// The package `id` of `scope`, which its definition calls `name`.
-fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRuntimeState) -> PackageView {
+fn package(id: &str, name: Option<&str>, scope: InstallScope, standing: Standing) -> PackageView {
     let named = |name| {
         let locales = json!({ "zh": { "displayName": name } });
         PackageTexts::of(&json!({ "name": id, "presentation": { "displayName": "own", "locales": locales } }))
@@ -215,15 +215,10 @@ fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRunt
         components: Vec::new(),
     };
     PackageView {
-        trouble: None,
         package,
-        state,
-        connector: None,
+        standing,
         connectors: Vec::new(),
         cloud: Vec::new(),
-        failed_to_load: false,
-        quarantined: false,
-        awaits_project_trust: false,
         awaits_code_consent: false,
         options: Vec::new(),
         update: None,
@@ -237,11 +232,18 @@ fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRunt
 fn the_center_lists_its_parts_and_the_packages_of_the_project_by_their_names() {
     let project = |name: &str| ProjectId::new(name).unwrap();
     let of = |name: &str| InstallScope::Project { project_id: project(name) };
+    let on = Standing { is_on: true, allowed: Ok(()), waits: None, is_signed_in: false, works: Works::Unseen };
+    let off = Standing { is_on: false, ..on };
     let packages = [
-        package("package:video", Some("音视频"), InstallScope::Global, PackageRuntimeState::Active),
-        package("package:github", Some("GitHub"), InstallScope::Global, PackageRuntimeState::NeedsAuth),
-        package("acme:audit", None, of("shop"), PackageRuntimeState::Disabled),
-        package("acme:audit", None, of("notes"), PackageRuntimeState::Active),
+        package("package:video", Some("音视频"), InstallScope::Global, on),
+        package(
+            "package:github",
+            Some("GitHub"),
+            InstallScope::Global,
+            Standing { waits: Some(ConnectorWait::SignIn), ..on },
+        ),
+        package("acme:audit", None, of("shop"), off),
+        package("acme:audit", None, of("notes"), on),
     ];
     let shown = CustomizationChannel::Connectors;
     let sidebar = customization(shown, PackageList::Known(&packages), Some(&project("shop")), "zh");

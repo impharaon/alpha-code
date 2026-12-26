@@ -538,7 +538,7 @@ fn a_configuration_that_was_not_saved_changes_nothing_and_leaves_no_credential()
 
     // The process dies with a credential written and nothing committed.
     let prepared = db.begin(TxOp::SaveConfig, AT).unwrap();
-    let folder = layout.path(LayoutKey::PackageSecrets).join(snapshot::package_key("global", "", "pkg.alpha"));
+    let folder = layout.path(LayoutKey::PackageSecrets).join(package_folder(None, "pkg.alpha"));
     let staged = folder.join(prepared.tx_id().as_str());
     std::fs::create_dir_all(&staged).unwrap();
     std::fs::write(staged.join("need_a"), b"two").unwrap();
@@ -668,9 +668,19 @@ fn trust_consents_connections_and_attempts_round_trip() {
         started_at: AT,
         phase: HostCodePhase::Importing,
     };
-    db.record_host_code_attempt_tx(&attempt).unwrap();
-    attempt.phase = HostCodePhase::Failed;
-    db.record_host_code_attempt_tx(&attempt).unwrap();
+    // Only what is still importing or not healthy yet is under way.
+    for (phase, is_under_way) in [
+        (HostCodePhase::Importing, true),
+        (HostCodePhase::Active, true),
+        (HostCodePhase::Healthy, false),
+        (HostCodePhase::PlannedStop, false),
+        (HostCodePhase::Failed, false),
+    ] {
+        attempt.phase = phase;
+        db.record_host_code_attempt_tx(&attempt).unwrap();
+        let under_way = if is_under_way { vec![attempt.clone()] } else { Vec::new() };
+        assert_eq!(db.host_code_attempts_under_way(), Ok(under_way));
+    }
     let phase: String = db.with_connection(|connection| {
         connection.query_row("SELECT phase FROM host_code_attempts", [], |row| row.get(0)).unwrap()
     });

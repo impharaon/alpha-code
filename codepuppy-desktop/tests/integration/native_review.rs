@@ -416,6 +416,17 @@ fn what_is_written_on_a_line_goes_with_the_next_message() {
     ];
     assert_eq!(posted(&world), block.join("\n"));
     assert!(!texts(&rt).iter().any(|text| text.contains("zwei？")));
+
+    // In the chat each stands as it was written, not as the model reads it.
+    let notes = |rt: &Runtime<WindowShell>| -> Vec<String> {
+        let elements = rt.elements();
+        let is_note = |key: &str| key.contains(":comment-") && key.ends_with(":note");
+        let notes = elements.iter().filter(|info| info.key.as_deref().is_some_and(is_note));
+        notes.filter_map(|info| info.text.as_deref().map(str::to_owned)).collect()
+    };
+    until(&mut rt, "the comments in the chat", |rt| !notes(rt).is_empty());
+    assert_eq!(notes(&rt), ["为什么是 zwei？\n还要 drei 吗", "two 还在用"]);
+    assert!(!rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|text| text.contains("<review-"))));
 }
 
 /// A comment leads back to its line, however far down it is and whatever the rail shows. When its file changed

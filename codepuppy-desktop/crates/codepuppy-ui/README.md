@@ -224,7 +224,8 @@ It is given the turns around those in sight, not a whole long chat: `.more(befor
 
 | Component | Use |
 | --- | --- |
-| `QuestionBubble::new(key, text)` | What the user wrote: `.files(..) .edit(key, label, press)`, and under it as what, with which model and when: `.meta(..) .dot(ModeDot::Tier(look))`. |
+| `QuestionBubble::new(key, text)` | What the user wrote: `.files(..) .comments(label, cards) .edit(key, label, press)`, and under it as what, with which model and when: `.meta(..) .dot(ModeDot::Tier(look))`. |
+| `CommentCard::new(key, comment)` | A comment on a line of the changes that went with a message: its place, the line, all of what was written. |
 | `TurnSteps::new(key, words)` | What was done for an answer, folded behind one line: `.failed(..) .took(..)`, and while it goes on `.running(StepsNow::Doing { .. }, status) .answering(is_answering) .since(began)`. |
 | `TurnStep::new(key)` | One of them: `.icon(StepIcon::Read) .verb(..) .object(..) .code(..) .state(..) .since(began) .end(..) .detail(vec![StepDetail::Command { line, wrote }]) .steps(..)`. |
 | `AnswerFoot::new(key, answer)` | The line under a finished answer, with the button that copies it: `.provider(..) .agent(..) .model(..) .kept((level, words)) .used(..)`. |

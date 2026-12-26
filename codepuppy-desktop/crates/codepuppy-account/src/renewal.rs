@@ -24,6 +24,8 @@ pub(crate) struct RenewalPlan {
     /// They are of an earlier run, and nobody can tell how old they are.
     is_of_unknown_age: bool,
     tried: Option<Tried>,
+    /// The issuer was asked for the ones after them, and gave none.
+    was_in_vain: bool,
 }
 
 impl RenewalPlan {
@@ -34,6 +36,7 @@ impl RenewalPlan {
         let lifetime_ms = ends_at.saturating_sub(now);
         self.lifetime_ms = Some(lifetime_ms);
         self.is_of_unknown_age = false;
+        self.was_in_vain = false;
         if lifetime_ms < PAUSE_MS {
             // Their end is no reason to ask at once again: the next ones would be like them.
             self.tried = Some(Tried { at: now.max(ends_at), was_useless: true });
@@ -51,8 +54,19 @@ impl RenewalPlan {
         self.tried = Some(Tried { at: now.epoch_millis(), was_useless: false });
     }
 
+    /// Nothing came of that. It is asked again.
+    pub(crate) fn failed(&mut self) {
+        self.was_in_vain = true;
+    }
+
+    /// Whether the issuer was asked for new credentials and gave none so far.
+    pub(crate) const fn was_in_vain(&self) -> bool {
+        self.was_in_vain
+    }
+
     /// It answered with something of no use.
     pub(crate) fn was_useless(&mut self) {
+        self.was_in_vain = true;
         if let Some(tried) = &mut self.tried {
             tried.was_useless = true;
         }

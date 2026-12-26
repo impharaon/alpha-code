@@ -31,6 +31,7 @@ use codepuppy_contracts::pipe_frame::{PipeFrame, StreamCloseReason};
 use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_engine::life::{Fact, Life, Need, Next};
 use codepuppy_engine::multiplexer::{NoBody, Settlement, encode_control};
 use codepuppy_engine::sidecar_wire::{CredentialsTable, ProcessFence, StartCommandInput, StartRefusal};
 use codepuppy_engine::{MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome, SettleReason, StartCommand};
@@ -406,7 +407,7 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
         };
     // Two post-activation crashes inside the window trip the threshold.
     for (index, generation) in [G1, G2].into_iter().enumerate() {
-        supervisor.engine_started(generation, &clock);
+        supervisor.engine_started(generation);
         let attempt = format!("att-{index}");
         begin(&mut supervisor, &attempt, generation, &clock).unwrap();
         supervisor.import_settled(&HostCodeAttemptId::new(attempt.as_str()).unwrap(), &clock).unwrap();
@@ -422,34 +423,26 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
     assert!(matches!(supervisor.quarantine_state(&package("flaky")), QuarantineState::Tripped { .. }));
     assert!(supervisor.excluded_packages().contains(&package("flaky")));
     let g3 = EngineGeneration::new(3);
-    supervisor.engine_started(g3, &clock);
+    supervisor.engine_started(g3);
     assert!(begin(&mut supervisor, "att-3", g3, &clock).is_err(), "a quarantined package does not run again");
     supervisor.reenable(&package("flaky")).unwrap();
     assert_eq!(supervisor.quarantine_state(&package("flaky")), QuarantineState::Clear);
 
-    // Sleep: an active package without heartbeats for longer than the stall limit is fine.
-    let mut supervisor = HostCodeSupervisor::default();
-    supervisor.engine_started(G1, &clock);
-    begin(&mut supervisor, "steady", G1, &clock).unwrap();
-    supervisor.import_settled(&HostCodeAttemptId::new("steady").unwrap(), &clock).unwrap();
-    supervisor.notify_system_sleep();
+    // Sleep: an engine with such code in it that gives no sign of life for longer than it may is fine.
+    let mut life = Life::default();
+    let looked = Fact::Looked { engine: G1, runs_code: Some(true) };
+    for fact in [Fact::Starts(G1), Fact::Heard(G1), Fact::Started(G1), looked, Fact::Slept] {
+        life.take(fact, clock.monotonic());
+    }
     clock.advance_millis(10 * 60_000);
-    assert_eq!(supervisor.tick(&clock), [], "nothing is judged while asleep");
-    supervisor.notify_system_wake(&clock);
+    assert_eq!(life.next(Need::Nobody, clock.monotonic()), Next::Keep, "nothing is judged while asleep");
+    life.take(Fact::Woke, clock.monotonic());
     clock.advance_millis(20_000);
-    assert!(
-        !supervisor.tick(&clock).iter().any(|event| matches!(event, SupervisorEvent::GenerationFailed { .. })),
-        "the grace window covers the first heartbeat after wake"
-    );
+    let next = life.next(Need::Nobody, clock.monotonic());
+    assert_eq!(next, Next::Keep, "the grace window covers the first sign of life after wake");
     // Past the grace window, silence is a stall again.
     clock.advance_millis(60_000);
-    let stalled = supervisor.tick(&clock);
-    assert!(
-        stalled
-            .iter()
-            .any(|event| matches!(event, SupervisorEvent::GenerationFailed { reason: TripReason::HeartbeatStall, .. })),
-        "{stalled:?}"
-    );
+    assert_eq!(life.next(Need::Nobody, clock.monotonic()), Next::Now);
 }
 
 /// The conversation page over a real data root: files, history and approvals as a window has them.
@@ -706,8 +699,10 @@ mod approvals {
     use codepuppy_permissions::egress_documents::{
         EgressPassBasis, EgressPassRecord, EgressPassSession, EgressPassTier, EgressSessionRef, read_passes,
     };
+    use codepuppy_permissions::egress_notice::{EgressNotice, EgressWord};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_permissions::free_writes::OpenPlace;
+    use codepuppy_permissions::network_activity::{RunningWork, WorkKind};
     use codepuppy_platform::proxy::{
         DialFailure, DialScope, DirectDialer, EgressDialer, EgressProxyHost, EgressTarget, FarEnd, MintedLease, Names,
         ProxyFence, Way as NetworkWay,
@@ -1221,6 +1216,83 @@ mod approvals {
             }
         }
         assert!(engine.desk.held().is_empty(), "and asked about once");
+    }
+
+    /// `deny`, `timeout`, `private` and `loopback` of the permission acceptance (BR-09, AC-18). The program that opened
+    /// the connection may keep the reason to itself, as `curl` does: everything that runs has it by then.
+    #[test]
+    fn what_runs_is_told_why_a_connection_is_refused_before_its_program_hears_of_it() {
+        fn find(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+            let address = match name.split('.').next() {
+                Some("git") => [10, 0, 0, 8],
+                Some("here") => [127, 0, 0, 1],
+                _ => [8, 8, 8, 8],
+            };
+            Ok(vec![SocketAddr::from((address, port))])
+        }
+        const LEADS_HERE: &str = "here.example.net:443";
+        let root = TempRoot::new("c5-told", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let world = World::new(clock());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let engine = Engine::dialling(&composition, world.clock.clone(), |server| LeadsTo::by(find, server));
+        host.serve_egress(Arc::clone(&engine.desk));
+        let mut rt = chat(&host, "ses_told");
+        let heard: Arc<Mutex<Vec<EgressNotice>>> = Arc::default();
+        let (now, hears) = (EngineGeneration::new(1), Arc::clone(&heard));
+        engine.desk.speak_to(&engine.proxy, now, Arc::new(move |notice| hears.lock().unwrap().push(notice)));
+        let of = EgressSessionRef { generation: 1, session: session("ses_told"), directory: workspace() };
+        engine.desk.set_running(now, vec![RunningWork::new(WorkKind::Shell("sh_1".to_owned()), of.clone())]);
+        let said = || {
+            let heard = std::mem::take(&mut *heard.lock().unwrap());
+            let word = |notice: EgressNotice| {
+                let to = notice.destination;
+                (notice.word, format!("{}:{}", to.host(), to.port()))
+            };
+            heard.into_iter().map(word).collect::<Vec<_>>()
+        };
+        let word = |word: EgressWord, site: &str| (word, site.to_owned());
+
+        let asked = |rt: &mut Runtime<WindowShell>, site: &str| {
+            let client = engine.connect(site);
+            poll_until(&host, "the card", |host| !pending(host).is_empty());
+            assert_eq!(said(), [word(EgressWord::Waiting, site)]);
+            refresh(rt);
+            client
+        };
+        let client = asked(&mut rt, SITE);
+        press(&mut rt, &card("deny"));
+        assert!(refusal(client).starts_with("HTTP/1.1 403 "));
+        assert_eq!(said(), [word(EgressWord::UserDenied, SITE)]);
+        assert!(pending(&host).is_empty(), "nobody is asked a second time");
+        let client = asked(&mut rt, SITE);
+        world.clock.advance_millis(45_000);
+        assert!(refusal(client).starts_with("HTTP/1.1 403 "));
+        assert_eq!(said(), [word(EgressWord::TimedOut, SITE)]);
+        poll_until(&host, "the end of the card", |host| pending(host).is_empty());
+        let client = asked(&mut rt, LEADS_HERE);
+        press(&mut rt, &card("allow-once"));
+        assert!(refusal(client).starts_with("HTTP/1.1 403 "));
+        assert_eq!(said(), [word(EgressWord::Allowed, LEADS_HERE), word(EgressWord::ThisComputer, LEADS_HERE)]);
+
+        // What the permission mode lets through by itself leads to the internet only.
+        let sessions = vec![EgressPassSession { session: of, tier: EgressPassTier::Allow }];
+        engine.desk.set_pass_basis(now, EgressPassBasis::new(sessions, 4));
+        engine.tunnelled(&mut engine.connect(SITE));
+        assert_eq!(said(), []);
+        for (site, why) in [
+            (OFFICE, EgressWord::NonPublic),
+            ("10.0.0.1:443", EgressWord::NonPublic),
+            ("127.0.0.1:443", EgressWord::ThisComputer),
+            ("localhost:443", EgressWord::ThisComputer),
+        ] {
+            assert!(refusal(engine.connect(site)).starts_with("HTTP/1.1 403 "), "{site}");
+            assert_eq!(said(), [word(why, site)]);
+        }
+        assert!(engine.desk.held().is_empty(), "and nobody is asked");
+        engine.desk.set_running(now, Vec::new());
+        refusal(engine.connect(OFFICE));
+        assert_eq!(said(), [], "nothing runs that could pass it on");
     }
 
     /// Allowed on a card, once or for good, a site of a company is reached wherever it leads, and nobody is asked
@@ -2538,7 +2610,8 @@ mod launch_inputs {
     /// What a running engine asks its host about the fence, the credentials and the tool settings, and
     /// what the host tells it without being asked.
     mod at_work {
-        use std::cell::Cell;
+        use std::cell::{Cell, RefCell};
+        use std::collections::BTreeMap;
 
         use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId, MessageId, WindowId, WorkspaceId};
         use codepuppy_contracts::permissions::PermissionTier;
@@ -2624,6 +2697,8 @@ mod launch_inputs {
         struct Extension<'a> {
             app: &'a Path,
             asked: Cell<u32>,
+            /// The step each session is at, as far as the test had it begin one.
+            steps: RefCell<BTreeMap<String, String>>,
         }
 
         impl<'a> Extension<'a> {
@@ -2631,17 +2706,19 @@ mod launch_inputs {
                 let entry = bench.app.join("engine.mjs");
                 let engine = std::fs::read_to_string(&entry).unwrap();
                 std::fs::write(&entry, format!("{engine}\n{EXTENSION}")).unwrap();
-                Self { app: &bench.app, asked: Cell::new(0) }
+                Self { app: &bench.app, asked: Cell::new(0), steps: RefCell::default() }
+            }
+
+            /// Everything its engines were told so far.
+            fn heard_all(&self) -> Vec<Value> {
+                let heard = std::fs::read_to_string(self.app.join("heard")).unwrap_or_default();
+                let lines = heard.split_inclusive('\n').filter(|line| line.ends_with('\n'));
+                lines.map(|line| serde_json::from_str(line).unwrap()).collect()
             }
 
             /// Everything of `kind` it was told so far.
             fn heard(&self, kind: &str) -> Vec<Value> {
-                let heard = std::fs::read_to_string(self.app.join("heard")).unwrap_or_default();
-                let lines = heard.split_inclusive('\n').filter(|line| line.ends_with('\n'));
-                lines
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .filter(|heard: &Value| heard["type"] == kind)
-                    .collect()
+                self.heard_all().into_iter().filter(|heard| heard["type"] == kind).collect()
             }
 
             /// The first of `kind` that `wanted` takes, once it was told so.
@@ -2677,7 +2754,8 @@ mod launch_inputs {
                 let body = (!body.is_null()).then(|| body.to_string());
                 self.say(&json!({ "method": method, "path": path, "body": body }));
                 self.hears("answered", |answer| {
-                    self.heard("answered").len() > before && answer["path"] == path && answer["status"] == 200
+                    let is_done = matches!(answer["status"].as_u64(), Some(200 | 204));
+                    self.heard("answered").len() > before && answer["path"] == path && is_done
                 });
             }
 
@@ -2691,26 +2769,58 @@ mod launch_inputs {
                 std::fs::write(self.app.join("verdict"), verdict).unwrap();
             }
 
-            /// Whether the call of `tool` in `session` may leave the fence, and why not.
+            /// Has `session` begin its next step, which sends out the subagents `sent_out`. Returns its message.
+            fn steps(&self, session: &str, sent_out: &[&str]) -> String {
+                let step = format!("msg_step_{}", self.asked.get());
+                // Whatever is asked for next is later by the clock of the engine too.
+                std::thread::sleep(Duration::from_millis(3));
+                self.request("POST", "/test/step", json!({ "session": session, "id": step, "sentOut": sent_out }));
+                std::thread::sleep(Duration::from_millis(3));
+                self.steps.borrow_mut().insert(session.to_owned(), step.clone());
+                step
+            }
+
+            /// Whether the call of `tool` in the step `session` is at may leave the fence, and why not.
             fn unfence(&self, generation: u64, session: &str, directory: &str, tool: &str) -> (bool, Option<String>) {
+                let step = self.steps.borrow().get(session).cloned();
+                self.unfence_in(&step.unwrap_or_else(|| "msg_1".to_owned()), generation, session, directory, tool)
+            }
+
+            /// The same for a call of its step `step`.
+            fn unfence_in(
+                &self,
+                step: &str,
+                generation: u64,
+                session: &str,
+                directory: &str,
+                tool: &str,
+            ) -> (bool, Option<String>) {
                 let id = format!("6f1c1c1e-0000-4000-8000-{:012}", self.asked.get());
                 self.say(&json!({
-                    "type": "codepuppy.execution.unfence", "id": id, "messageID": "msg_1", "callID": "call_1", "tool": tool,
+                    "type": "codepuppy.execution.unfence", "id": id, "messageID": step, "callID": "call_1", "tool": tool,
                     "session": { "generation": generation, "sessionID": session, "directory": directory },
                 }));
                 let answer = self.hears("codepuppy.execution.unfence.reply", |answer| answer["id"] == *id);
                 (answer["granted"].as_bool().unwrap(), answer["reason"].as_str().map(str::to_owned))
             }
 
-            /// Says that a command of each of `sessions` is all that runs in the engine of `generation`.
+            /// Says that a command of a new step of each of `sessions` is all that runs in the engine of `generation`.
             #[cfg(target_os = "macos")]
             fn runs(&self, generation: u64, sessions: &[(&str, &str)]) {
-                let runs = |(session, directory): &(&str, &str)| {
+                let begun: Vec<_> = sessions.iter().map(|(session, _)| self.steps(session, &[])).collect();
+                let steps = sessions.iter().zip(&begun).map(|((session, folder), step)| (*session, *folder, &**step));
+                self.runs_in(generation, &steps.collect::<Vec<_>>());
+            }
+
+            /// The same for a command of each of `steps`, of which it names the session, the folder and the message.
+            #[cfg(target_os = "macos")]
+            fn runs_in(&self, generation: u64, steps: &[(&str, &str, &str)]) {
+                let runs = |(session, directory, step): &(&str, &str, &str)| {
                     let call = json!({ "generation": generation, "sessionID": session, "directory": directory,
-                        "messageID": "msg_1", "callID": "call_1" });
-                    json!({ "kind": "tool", "invocationID": session, "ref": call, "tool": "shell" })
+                        "messageID": step, "callID": "call_1" });
+                    json!({ "kind": "tool", "invocationID": step, "ref": call, "tool": "shell" })
                 };
-                let activities: Vec<_> = sessions.iter().map(runs).collect();
+                let activities: Vec<_> = steps.iter().map(runs).collect();
                 let seq = self.asked.get() + 1;
                 let all = json!({ "type": "codepuppy.network.snapshot", "generation": generation, "seq": seq,
                     "activities": activities });
@@ -2782,6 +2892,11 @@ mod launch_inputs {
                 let body = json!({ "id": child, "parentID": parent, "location": at_work });
                 extension.request("POST", "/api/session", body);
             }
+            extension.steps("ses_open", &["ses_child"]);
+            extension.steps("ses_fenced", &["ses_other"]);
+            for child in ["ses_child", "ses_other", "ses_lost"] {
+                extension.steps(child, &[]);
+            }
             let now = engine.generation.get();
             let asks = |session: &str, tool: &str| extension.unfence(now, session, "/work/repo", tool);
             for tool in ["shell", "read", "write", "edit", "patch", "glob", "grep"] {
@@ -2805,16 +2920,36 @@ mod launch_inputs {
             assert_eq!(extension.unfence(now, "ses_open", "/work/other", "shell"), no("unknown-session"));
 
             // `restore` (AC-12): this engine took the place of another one, and what waits in a chat goes out without
-            // a prompt of the user once it is summed up. The tier it was sent in is told before that.
+            // a prompt of the user once it is sent at once, or once the chat is summed up. The tier it was sent in is
+            // told before that.
             for (session, tier, answer) in [
                 ("ses_waiting", PermissionTier::FullUnsandboxed, YES),
                 ("ses_asking", PermissionTier::Ask, no("undeclared")),
             ] {
-                extension.request("POST", "/api/session", json!({ "id": session, "location": at_work }));
-                assert_eq!(asks(session, "shell"), no("undeclared"), "{session}: nobody said anything of it");
-                let compact = EngineControl::Compact { session: SessionId::new(session).unwrap(), tier: Some(tier) };
-                assert_eq!(engine.control.control(&compact), Ok(()));
-                assert_eq!(asks(session, "shell"), answer, "{session}");
+                for (is_summed_up, session) in [(false, format!("{session}_now")), (true, session.to_owned())] {
+                    extension.request("POST", "/api/session", json!({ "id": session, "location": at_work }));
+                    // As the engine before this one left it.
+                    let agent = json!({ "agent": tier.agent_name() });
+                    extension.request("POST", &format!("/api/session/{session}/agent"), agent);
+                    extension.steps(&session, &[]);
+                    assert_eq!(asks(&session, "shell"), no("undeclared"), "{session}: nobody said anything of it");
+                    let control = if is_summed_up {
+                        let directory = CanonicalDirectory::new("/work/repo").unwrap();
+                        EngineControl::Compact {
+                            session: SessionId::new(&*session).unwrap(),
+                            directory,
+                            tier: Some(tier),
+                        }
+                    } else {
+                        let item = format!("msg_{session}");
+                        let waits = json!({ "id": item, "text": "next", "delivery": "queue", "resume": false });
+                        extension.request("POST", &format!("/api/session/{session}/prompt"), waits);
+                        sent_at_once(&session, &item, tier, false)
+                    };
+                    assert_eq!(engine.control.control(&control), Ok(()));
+                    extension.steps(&session, &[]);
+                    assert_eq!(asks(&session, "shell"), answer, "{session}");
+                }
             }
 
             // The same chat once nobody watches it, and once somebody does again.
@@ -2848,18 +2983,32 @@ mod launch_inputs {
             sends(1, Some(UNSANDBOXED_AGENT));
             let child = json!({ "id": "ses_child", "parentID": "ses_chat", "location": { "directory": "/work/repo" } });
             extension.request("POST", "/api/session", child);
+            extension.steps("ses_chat", &["ses_child"]);
+            extension.steps("ses_child", &[]);
             let now = engine.generation.get();
             let asks = |session: &str| extension.unfence(now, session, "/work/repo", "shell");
             assert_eq!((asks("ses_chat"), asks("ses_child")), (YES, YES));
 
             for (number, agent) in [(2, Some("codepuppy-readonly")), (4, Some("codepuppy-ask")), (6, None)] {
                 sends(number, agent);
+                extension.steps("ses_chat", &[]);
                 let refused = no("undeclared");
                 assert_eq!((asks("ses_chat"), asks("ses_child")), (refused.clone(), refused), "{agent:?}");
                 sends(number + 1, Some(UNSANDBOXED_AGENT));
+                extension.steps("ses_chat", &[]);
                 assert_eq!(asks("ses_chat"), YES, "the user may take it out again");
             }
             bench.stop(&engine);
+        }
+
+        /// `item`, which waits in `session`, is sent at once in `tier`, which the user chose since the message before
+        /// if it `is_chosen`.
+        fn sent_at_once(session: &str, item: &str, tier: PermissionTier, is_chosen: bool) -> EngineControl {
+            let session = SessionId::new(session).unwrap();
+            let workspace = WorkspaceId::new("ws_1").unwrap();
+            let key = DraftKey { window: WindowId::new(1), workspace, session: Some(session.clone()) };
+            let (directory, item) = (CanonicalDirectory::new("/work/repo").unwrap(), InboxItemId::new(item).unwrap());
+            EngineControl::SendNow(SendNow { key, session, directory, item, tier: Some(tier), is_chosen })
         }
 
         /// The same for a message that waited and is sent at once, in the tier the chat shows by then.
@@ -2873,7 +3022,10 @@ mod launch_inputs {
             let declared = prompt("ses_chat", Some(UNSANDBOXED_AGENT));
             assert_eq!(engine.prompts.submit(&declared), PromptAdmission::Admitted);
             turn_ends(&engine);
-            let asks = || extension.unfence(engine.generation.get(), "ses_chat", "/work/repo", "shell");
+            let asks = || {
+                extension.steps("ses_chat", &[]);
+                extension.unfence(engine.generation.get(), "ses_chat", "/work/repo", "shell")
+            };
             assert_eq!(asks(), YES);
             for (item, tier, answer) in [
                 ("msg_1", PermissionTier::ReadOnly, no("undeclared")),
@@ -2882,15 +3034,49 @@ mod launch_inputs {
             ] {
                 let waits = json!({ "id": item, "text": "next", "delivery": "queue", "resume": false });
                 extension.request("POST", "/api/session/ses_chat/prompt", waits);
-                let session = SessionId::new("ses_chat").unwrap();
-                let workspace = WorkspaceId::new("ws_1").unwrap();
-                let key = DraftKey { window: WindowId::new(1), workspace, session: Some(session.clone()) };
-                let item = InboxItemId::new(item).unwrap();
-                let now = EngineControl::SendNow(SendNow { key, session, item, tier: Some(tier) });
-                assert_eq!(engine.control.control(&now), Ok(()));
+                assert_eq!(engine.control.control(&sent_at_once("ses_chat", item, tier, true)), Ok(()));
                 turn_ends(&engine);
                 assert_eq!(asks(), answer, "{tier:?}");
             }
+            bench.stop(&engine);
+        }
+
+        /// `steps`, `sameRoot`, `driven` and `staleChild` of the permission acceptance: the user takes the chat out of
+        /// the fence while a step of it and a subagent that step sent out are at work. Those stay in it.
+        #[test]
+        fn a_call_leaves_the_fence_by_the_step_it_is_of_and_not_by_what_the_chat_is_now() {
+            let (bench, outside) = (Bench::new("s3a1-steps"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            let host = bench.host(&outside);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            extension.hears("codepuppy.network.attached", |_| true);
+            let sends = |turn: &str, agent: &str| {
+                let message_id = MessageId::new(turn).unwrap();
+                let turn = PromptSubmissionSnapshot { message_id, ..prompt("ses_chat", Some(agent)) };
+                assert_eq!(engine.prompts.submit(&turn), PromptAdmission::Admitted);
+            };
+            let child = |id: &str| {
+                let body = json!({ "id": id, "parentID": "ses_chat", "location": { "directory": "/work/repo" } });
+                extension.request("POST", "/api/session", body);
+                extension.steps(id, &[])
+            };
+            sends("msg_turn_1", "codepuppy-ask");
+            let (asked, left) = (extension.steps("ses_chat", &["ses_left"]), child("ses_left"));
+            let by_command = child("ses_command");
+            sends("msg_turn_2", UNSANDBOXED_AGENT);
+            let (out, new) = (extension.steps("ses_chat", &["ses_new"]), child("ses_new"));
+
+            let now = engine.generation.get();
+            let asks = |session: &str, step: &str| extension.unfence_in(step, now, session, "/work/repo", "shell");
+            assert_eq!((asks("ses_chat", &out), asks("ses_new", &new)), (YES, YES));
+            for (session, step) in [("ses_chat", &asked), ("ses_left", &left), ("ses_command", &by_command)] {
+                assert_eq!(asks(session, step), no("undeclared"), "{session}");
+            }
+            assert_eq!(asks("ses_chat", "msg_nobody_has"), no("unknown-session"));
+            // The later step has the subagent go on: what it does from then on it does for that one.
+            extension.steps("ses_chat", &["ses_left"]);
+            let goes_on = extension.steps("ses_left", &[]);
+            assert_eq!((asks("ses_left", &goes_on), asks("ses_left", &left)), (YES, no("undeclared")));
             bench.stop(&engine);
         }
 
@@ -2945,7 +3131,15 @@ mod launch_inputs {
             let [_, platform] = started.as_slice() else { panic!("{} entries", started.len()) };
             let with = |connector: &str| vec![connector.to_owned(), platform.clone()];
             assert!(started == with("one") && !platform.is_empty());
-            let pushed = || extension.heard("credentials").iter().filter(|told| told.get("revision").is_some()).count();
+            // Before the sign-in the host may have warmed up an engine for nobody, which was told as the user came.
+            let pushes = |told: &[Value]| {
+                let of_it = told.iter().filter(|told| told["type"] == "credentials" && told.get("revision").is_some());
+                of_it.map(|told| told["credentials"].clone()).collect::<Vec<_>>()
+            };
+            let told = extension.heard_all();
+            let start = told.iter().rposition(|told| told["type"] == "start").unwrap();
+            assert!(pushes(&told[..start]).iter().all(|given| *given == json!({})), "{told:?}");
+            let pushed = || pushes(&extension.heard_all()[start..]).len();
 
             connectors.have(Some("two"));
             assert!(extension.pull() == Some(with("two")), "nobody told the engine before it asked");
@@ -3032,6 +3226,40 @@ mod launch_inputs {
             assert_eq!(pushed().len(), 4);
             assert!(extension.heard("codepuppy.reload.request").is_empty(), "nothing is loaded again for that");
             bench.stop(&engine);
+        }
+
+        /// The engine of somebody who signed out may go on for some seconds. It asks for the credentials that count
+        /// before each request to the platform, and goes on with those it has when it is told of none.
+        #[test]
+        fn an_engine_whose_user_signed_out_finds_no_credential_any_more() {
+            let (bench, outside) = (Bench::new("s3a1-signed-out"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            bench.activator.connect_with(Connectors::new(Some("one")));
+            let host = bench.host(&outside);
+            let (window, _rt) = open_drawn(&host, Surface::Settings);
+            poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+            sign_in(&host, &outside, window, "user-7");
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            assert_eq!(extension.pull().map(|given| given.len()), Some(2), "of the platform and of the connector");
+            sign_out(&host, window);
+            assert_eq!(extension.pull(), Some(Vec::new()));
+            bench.stop(&engine);
+        }
+
+        /// The same as the user does it: it is told at once, whatever runs in it, before it is asked to end.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_turn_whose_user_signs_out_goes_on_without_credentials_until_its_engine_has_ended() {
+            let (bench, outside) = (Bench::new("s3a1-signs-out"), Outside::new(CountingEngine::managed()));
+            let chat = Asking::new(&bench, &outside);
+            sign_in(&chat.host, &outside, chat.window, "user-7");
+            chat.sends_to_engine(1);
+            let starts = chat.extension.heard("start");
+            assert_eq!(values(&starts.last().unwrap()["credentials"]).len(), 2, "of the platform and of the user");
+            chat.turn_starts();
+            sign_out(&chat.host, chat.window);
+            let told = chat.extension.hears("credentials", |told| told.get("revision").is_some());
+            assert_eq!(told["credentials"], json!({}));
         }
 
         #[test]
@@ -3655,6 +3883,56 @@ mod launch_inputs {
             runs(&["ses_run", "ses_ask"]);
             let _client = out.connect(SITE);
             poll_until(&host, "the question", |_| !out.desk.held().is_empty());
+            bench.stop(&engine);
+        }
+
+        /// AC-15 and BR-09 (`sameRoot`, `private`): the user has a chat work by itself while a step that asks is at
+        /// work in it. That step's connections are asked about as before. The assistant reads why one was refused.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_step_that_asks_still_does_when_its_chat_works_by_itself_and_the_engine_hears_of_refusals() {
+            let (bench, outside) = (Bench::new("s3a1-same-root"), Outside::new(CountingEngine::managed()));
+            let (extension, composition) = (Extension::of(&bench), bench.root.compose());
+            let way = Way::new(&composition, outside.clock.clone(), LeadsTo::the_test_server);
+            let seams = HostSeams { egress_listener: Some(way.desk.clone()), ..outside.seams() };
+            let (host, egress) = bench.host_with(seams, outside.config());
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            extension.hears("codepuppy.network.attached", |_| true);
+            let out = way.engine(Arc::clone(egress.proxy()));
+            let sends = |turn: &str, agent: Option<&str>| {
+                let message_id = MessageId::new(turn).unwrap();
+                let tier = Some(PermissionTier::from_agent_name(agent));
+                let turn = PromptSubmissionSnapshot { message_id, tier, ..prompt("ses_chat", agent) };
+                assert_eq!(engine.prompts.submit(&turn), PromptAdmission::Admitted);
+            };
+            let now = engine.generation.get();
+            let runs = |steps: &[&str]| {
+                let steps: Vec<_> = steps.iter().map(|step| ("ses_chat", "/work/repo", *step)).collect();
+                extension.runs_in(now, &steps);
+            };
+            sends("msg_turn_1", Some("codepuppy-ask"));
+            let asks = extension.steps("ses_chat", &[]);
+            runs(&[&asks]);
+            sends("msg_turn_2", None);
+            let by_itself = extension.steps("ses_chat", &[]);
+            let mut waiting = out.connect(SITE);
+            poll_until(&host, "the question", |_| !out.desk.held().is_empty());
+            let told = |state: &str| extension.hears("codepuppy.network.notice", |notice| notice["state"] == state);
+            assert_eq!(told("waiting")["activities"][0]["ref"]["messageID"], json!(asks));
+            runs(&[&asks, &by_itself]);
+            assert_eq!(out.desk.held().len(), 1, "one of the two asks, and nobody knows whose connection it is");
+            runs(&[&by_itself]);
+            out.tunnelled(&mut waiting);
+            assert_eq!(told("allowed")["requestID"], told("waiting")["requestID"]);
+
+            refusal(out.connect(OFFICE));
+            let refused = told("denied");
+            assert_eq!(
+                (&refused["detail"], refused["activities"].as_array().unwrap().len()),
+                (&json!("non-public"), 1)
+            );
+            assert_eq!(refused["sessions"][0]["sessionID"], "ses_chat");
+            assert!(out.desk.held().is_empty() && host.pending_approvals().is_empty());
             bench.stop(&engine);
         }
 

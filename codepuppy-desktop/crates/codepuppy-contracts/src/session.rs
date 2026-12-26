@@ -12,7 +12,7 @@ use crate::primitives::{AmbiguousCause, MutationFailure};
 mod comments;
 mod elicitation;
 
-pub use comments::{ChangeSide, CommentId, CommentedLine};
+pub use comments::{ChangeSide, CommentId, CommentedLine, SentComment};
 pub use elicitation::{
     ElicitationAnswer, ElicitationCondition, ElicitationField, ElicitationFieldKind, ElicitationNumber,
     ElicitationOperator, ElicitationOption, ElicitationOwner, ElicitationPrompt, ElicitationResolution,

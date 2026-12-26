@@ -288,13 +288,15 @@ fn keeps_rules(kind: &ElicitationFieldKind, value: &ElicitationValue) -> bool {
 
 impl Snapshot {
     /// The question a window shows in the chat `session` (`None` for a new one): the oldest that waits,
-    /// else one that waited too long. One that belongs to no chat somebody used here is shown in every chat,
-    /// or nobody could answer it and its turn would wait for ever.
+    /// else one that waited too long. What a subagent asks belongs to the chat it works for. One that belongs to
+    /// no chat somebody used here is shown in every chat, or nobody could answer it and its turn would wait for
+    /// ever.
     pub fn elicitation_in(&self, session: Option<&SessionId>) -> Option<&Elicitation> {
         let here = |asked: &&Elicitation| match &asked.prompt.owner {
             ElicitationOwner::Global => true,
             ElicitationOwner::Session(owner) => {
-                session == Some(owner) || !self.chats.get(owner).is_some_and(KnownChat::was_used)
+                session.is_some_and(|chat| self.is_in_chat(owner, chat))
+                    || !self.chats.get(self.chat_of(owner)).is_some_and(KnownChat::was_used)
             }
         };
         let mut asked = self.elicitations.values().filter(here);
@@ -326,9 +328,17 @@ impl Snapshot {
         self.elicitations.retain(|_, asked| asked.generation == generation);
     }
 
-    /// `owner` goes on, so that an earlier question of it was not answered is no news any more.
+    /// `owner` goes on, so that an earlier question of it, or of a subagent of it, was not answered is no news
+    /// any more.
     pub(crate) fn forget_timed_out(&mut self, owner: &ElicitationOwner) {
-        self.elicitations.retain(|_, asked| asked.state != ElicitationState::TimedOut || &asked.prompt.owner != owner);
+        let is_of = |asked: &ElicitationOwner| match (asked, owner) {
+            (ElicitationOwner::Session(asked), ElicitationOwner::Session(owner)) => self.is_in_chat(asked, owner),
+            (asked, owner) => asked == owner,
+        };
+        let is_over = |asked: &Elicitation| asked.state == ElicitationState::TimedOut && is_of(&asked.prompt.owner);
+        let over: Vec<_> = self.elicitations.iter().filter(|(_, asked)| is_over(asked)).collect();
+        let over: Vec<_> = over.into_iter().map(|(id, _)| id.clone()).collect();
+        over.iter().for_each(|id| drop(self.elicitations.remove(id)));
     }
 
     /// What the engine is told about the question `id`, which then is on its way. `None` when there is

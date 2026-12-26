@@ -3,14 +3,15 @@
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use codepuppy_contracts::session::SentComment;
 use codepuppy_ui::components::{
     AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalTarget, AttachmentChip, AttachmentState, Button, ChatNotice,
-    ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CompactionNote, ComposerChip, ComposerFold, ComposerIcon,
-    ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown, MenuItem, ModeDot,
-    NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide, ProducedFile,
-    QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField, SendButton, SendState,
-    Stack, StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep, TurnStepState,
-    TurnSteps, offer_row_key,
+    ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow, CommentCard, CompactionNote, ComposerChip, ComposerFold,
+    ComposerIcon, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, DockLine, Item, Mark, Markdown,
+    MenuItem, ModeDot, NoticeLook, OfferGroup, OfferIcon, OfferList, OfferLook, OfferRow, OptionPills, PanelSide,
+    ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInput, QueuedInputsBar, Risk, SearchField,
+    SendButton, SendState, Stack, StepDetail, StepIcon, StepsNow, TextField, TierLook, TurnEnd, TurnNotice, TurnStep,
+    TurnStepState, TurnSteps, offer_row_key,
 };
 use codepuppy_ui::{IconName, Message, Node, nodes};
 
@@ -245,6 +246,20 @@ fn question(key: &'static str, text: &str) -> QuestionBubble {
     question.dot(Some(ModeDot::Tier(TierLook::Auto))).edit("gallery/edit", say("编辑重发"), GO)
 }
 
+/// What was written on two lines of the changes, one of them an older version of its file.
+fn comments() -> Vec<Node> {
+    let card = |line: u32, text: &str, note: &str| {
+        let path = "src/billing/PlanTable.tsx".to_owned();
+        let (text, note) = (text.to_owned(), note.to_owned());
+        let comment = SentComment { path, line, text, note, is_outdated: line == 7 };
+        CommentCard::new(format!("gallery/comment-{line}"), comment)
+    };
+    nodes![
+        card(42, "  <StatusPill tone=\"neutral\" />", "进行中的用绿色，\n和列表页一致"),
+        card(7, "import { plans } from \"./plans\"", "这一行还需要吗？"),
+    ]
+}
+
 fn turn(key: &'static str, nodes: Vec<Node>) -> Node {
     Stack::column(key).gap(16).children(nodes).into()
 }
@@ -266,7 +281,9 @@ pub fn over(chosen: usize) -> Node {
     let files = nodes![AttachmentChip::new("gallery/sent", "需求说明.docx").detail(say("48 KB")).sent()];
     let answer = "计划表现在有**状态胶囊**了：\n\n- `PlanTable.tsx` 新增一列\n- 进行中的计划标成绿色";
     let whole = nodes![
-        question("gallery/question", "把计划表加上状态胶囊，进行中的标绿").files(files),
+        question("gallery/question", "把计划表加上状态胶囊，进行中的标绿")
+            .files(files)
+            .comments(say("2 条审查评论"), comments()),
         TurnSteps::new("gallery/steps", say("已处理 6 步"))
             .failed(say("1 步没成功"))
             .took(say("1 分 12 秒"))

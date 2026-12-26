@@ -183,8 +183,15 @@ impl HostCore {
         let system = self.workspace.folders.files.system.clone();
         let hand = move || -> Settle<WorkspaceScope> {
             // The page says what is wrong with a file that is not there; whether another program may have it
-            // is asked where it is handed over.
-            let done = real_file(&disk, &file).and_then(|_| {
+            // is asked where it is handed over, and editor choice follows the real resolved target name.
+            let done = real_file(&disk, &file).and_then(|real| {
+                let to = match to {
+                    HandOn::Open { editor: Some(editor) } => {
+                        let target_name = real.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+                        HandOn::Open { editor: opens_in_editor(&target_name).then_some(editor) }
+                    }
+                    other => other,
+                };
                 let of = Handed::OfWorkspace { workspace: Path::new(file.directory.as_str()), file: &file.path };
                 let done = system.map_or(Err(SystemFailure::Unsupported), |system| to.run(system.as_ref(), of));
                 done.map_err(|failure| HostError::OperationRefused(to.refusal(failure)))
@@ -213,7 +220,7 @@ impl HostCore {
         path: String,
     ) -> Result<(), HostError> {
         let editor = ui_value(&self.settings.shared_snapshot()).general.open_files_with;
-        let editor = Some(editor).filter(|editor| !editor.is_empty() && opens_in_editor(&path));
+        let editor = Some(editor).filter(|editor| !editor.is_empty());
         self.hand_on(DraftKey { directory, path }, window, HandOn::Open { editor })
     }
 

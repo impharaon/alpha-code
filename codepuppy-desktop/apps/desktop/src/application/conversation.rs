@@ -3,19 +3,19 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use codepuppy_cloud::video_archive::MAX_CLIP_BYTES;
 use codepuppy_contracts::entities::{ElicitationRequestId, PartId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationFieldKind, ElicitationPrompt, ElicitationResolution};
 use codepuppy_permissions::fingerprint::ApprovalAction;
-use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
+use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, file_revision, resolve_contained_file};
 use codepuppy_platform::package_managers::Work;
-use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
-    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, SendNow, StartedChat,
-    SubmissionRecord, UnsentTexts, classify_attachment,
+    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, MAX_ATTACHMENT_BYTES, RefusedFile,
+    SendNow, StartedChat, SubmissionRecord, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
 use feature_account::AccountRead;
@@ -189,15 +189,17 @@ struct ReadingFile {
     added: bool,
 }
 
-/// Reads the file at `path`: a digest for an audio or video file, nothing more for any other file or
-/// a folder. An error when what is there does not go along with a message.
+/// Reads the revision of the file at `path`: its content digest when the application reads it
+/// anyway, otherwise length + modification time + file identity; `None` for a folder. An error
+/// when what is there does not go along with a message.
 fn read_attachment(check: &FileCheck, path: &Path, media: bool) -> Result<Option<Sha256Digest>, FileRefusal> {
     check.look_at(path, !media)?;
-    if !media || directory_identity(path).is_ok() {
+    if directory_identity(path).is_ok() {
         return Ok(None);
     }
-    let read = observe_file(path).map_err(|_| FileRefusal::Unread)?;
-    Ok(Some(read.digest))
+    let digest_up_to = if media { MAX_CLIP_BYTES } else { MAX_ATTACHMENT_BYTES };
+    let digest = file_revision(path, digest_up_to).map_err(|_| FileRefusal::Unread)?;
+    Ok(Some(digest))
 }
 
 impl ConversationScope {
@@ -347,7 +349,10 @@ impl ConversationScope {
             | EngineControl::Unrevert { session },
         ) = (result, &control)
         {
-            effects.raise(EngineEffect::ReadAgain(session.clone()));
+            let helpers = self.session.snapshot().helpers_at_work(session).map(|helper| &helper.session);
+            for session in helpers.chain([session]) {
+                effects.raise(EngineEffect::ReadAgain(session.clone()));
+            }
         }
         let told = match (&control, result) {
             // The attachment itself says that it has no transcript; it can be sent all the same.
@@ -607,6 +612,12 @@ impl HostCore {
         self.conversation.session.apply(codepuppy_session::Command::ChatRenamed { session, name }).ok();
     }
 
+    /// The engine has a session that works for another one: what it does and asks for is that one's.
+    pub(super) fn helper_found(&mut self, helper: codepuppy_session::Helper) {
+        self.kernel.redraw();
+        self.conversation.session.apply(codepuppy_session::Command::HelperFound(helper)).ok();
+    }
+
     /// The engine does not have the chat `session` any more, or the user put it away. A window that shows it
     /// begins a new one, and what was typed in it goes when it is deleted.
     pub(super) fn chat_gone(&mut self, session: SessionId, is_deleted: bool) {
@@ -690,6 +701,8 @@ impl HostCore {
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
             self.follow_turn(&session, turn);
+            // The chat a subagent works for shows that it is at work.
+            self.windows.redraw_chat(self.conversation.snapshot().chat_of(&session));
             // It went on just now, which decides where it stands among the others.
             self.server.chats_changed();
             if matches!(turn, TurnChange::Ended(_)) {
@@ -737,6 +750,7 @@ impl HostCore {
             }
             _ => {}
         }
+        self.windows.redraw_chat(self.conversation.snapshot().chat_of(&session));
         self.usage_due(&session);
         if report.has_ended {
             // As much news as the event would have been that nobody heard.
@@ -795,16 +809,13 @@ impl HostCore {
         Ok(result?)
     }
 
-    /// Whether the engine can be asked about a running turn now. The session domain asks once per
-    /// turn, so it is only told when the question can leave. One that `stops` a turn finds a place even
-    /// while the lane is full of others.
-    fn control_ready(&self, stops: bool) -> Result<(), HostError> {
+    /// Whether the engine can be told to stop a turn now. The session domain asks once per turn, so it is only told
+    /// when the question can leave. That finds a place even while the lane is full of others.
+    fn stop_ready(&self) -> Result<(), HostError> {
         if !self.engine_reachable() {
             return Err(ControlFailure::EngineOffline.into());
         }
-        if self.server.engine().is_some() {
-            if stops { self.kernel.lanes.control.has_kept_room() } else { self.kernel.lanes.control.has_room() }?;
-        }
+        self.server.engine().map(|_| self.kernel.lanes.control.has_kept_room()).transpose()?;
         Ok(())
     }
 
@@ -870,7 +881,8 @@ impl HostCore {
     /// Attaches the picture `png` that was pasted into the composer of `window`.
     pub(super) fn attach_picture(&mut self, window: WindowId, png: &[u8]) -> Result<(), HostError> {
         let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
-        let name = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ComposerCopyImage);
+        let locale = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
+        let name = codepuppy_ui::I18nCatalog::new(locale).text(Message::ComposerCopyImage);
         let attachment = conversation_binding::pasted_picture(png, name);
         self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::AttachToDraft {
@@ -1024,57 +1036,84 @@ impl HostCore {
         self.start_engine_for(window, owner, "conversation.open", Wanted::History(session.clone()))
     }
 
+    /// The pending approval card `state` should display (via [`ApprovalsView::shown_in`] ->
+    /// [`ApprovalsView::of_chat`]), shared by the conversation dock and the cross-page overlay.
+    pub(super) fn pending_approval_card(
+        &self,
+        state: &WindowState,
+    ) -> Option<(feature_conversation::InlineApprovalView, feature_conversation::ApprovalSubjectView)> {
+        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+        let asked = self.shown_approval(state)?;
+        let chat = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
+        let (mut card, subject) =
+            conversation_binding::approval_view(self.conversation.snapshot(), chat, asked, &catalog);
+        if !asked.installs.is_empty() {
+            // What is allowed: which folder is written, and by whom.
+            let goes = asked.installs.iter().map(|to| {
+                let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
+                let is_new = to.work == Work::Installs;
+                catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs)
+            });
+            let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
+            card.scope_detail = lines.join("\n").trim().to_owned();
+        }
+        match &asked.facts.action {
+            ApprovalAction::ComputerUse { .. } => {
+                // It is allowed for the session at most, which the card says next to the button.
+                let [always, session] =
+                    [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
+                card.allow_always = true;
+                card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+            }
+            ApprovalAction::NetworkTunnel { destination } => {
+                card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
+            }
+            _ => {}
+        }
+        Some((card, subject))
+    }
+
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
+        self.conversation_props_with(window, state, self.models.snapshot())
+    }
+
+    pub(super) fn conversation_props_with(
+        &self,
+        window: WindowId,
+        state: &WindowState,
+        models: &ModelsSnapshot,
+    ) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
+        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let approval = self.approvals.view().shown_in(state);
         let snapshot = self.conversation.snapshot();
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
-        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit);
+        let mut props = conversation_binding::props(snapshot, key.as_ref(), preedit);
+        conversation_binding::show_helpers(&mut props, snapshot, &catalog);
+        if let Some((card, subject)) = self.pending_approval_card(state) {
+            props.approval = Some(card);
+            props.approval_subject = Some(subject);
+        } else {
+            // What the engine waits for comes first.
+            props.approval = self.upload_card(window).map(|(_, card)| card);
+        }
         match self.waiting_send(window) {
             Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
             None => {}
+        }
+        let bound = key.as_ref().and_then(|key| snapshot.bound_model(key));
+        if bound.is_some_and(|(model, _)| self.models.is_of_the_platform(model)) && self.account.waits_for_credentials()
+        {
+            props.held_up_by = Some(Message::AccountUnreachable);
         }
         if let feature_conversation::ExecutionView::Disconnected { pending_reconcile } = &mut props.execution {
             *pending_reconcile &= !session.is_some_and(|session| self.server.is_out_of_reach(session));
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
-        if let Some((card, asked)) = props.approval.as_mut().zip(approval) {
-            if !asked.installs.is_empty() {
-                // What is allowed: which folder is written, and by whom.
-                let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
-                let goes = asked.installs.iter().map(|to| {
-                    let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
-                    let is_new = to.work == Work::Installs;
-                    catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs)
-                });
-                let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
-                card.scope_detail = lines.join("\n").trim().to_owned();
-            }
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
-            match &asked.facts.action {
-                ApprovalAction::ComputerUse { .. } => {
-                    // It is allowed for the session at most, which the card says next to the button.
-                    let [always, session] = [Message::ApprovalAllowAlways, Message::ApprovalAllowSession]
-                        .map(|message| catalog.text(message));
-                    card.allow_always = true;
-                    card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
-                }
-                ApprovalAction::NetworkTunnel { destination } => {
-                    card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
-                }
-                _ => {}
-            }
-        }
-        if props.approval.is_none() {
-            // What the engine waits for comes first.
-            props.approval = self.upload_card(window).map(|(_, card)| card);
-        }
         if let Some(checkpoint) = props.checkpoint.as_mut() {
             let discards = checkpoint.discards.filter(|discards| *discards > 0);
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
             checkpoint.detail = discards.map(|discards| catalog.discarded_messages(discards));
         }
         props.attachment_input.clone_from(&part.attachment_input);
@@ -1083,7 +1122,6 @@ impl HostCore {
         props.offers = self.open_offers(window).map(|open| {
             let tier = props.tier.unwrap_or_default();
             let query = Asked::of(&props.draft).map(|asked| asked.query()).unwrap_or_default();
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
             conversation_binding::offers_view(&open.groups, open.marked, query, tier, &catalog)
         });
         props.chats = self.past_chats(state);
@@ -1092,7 +1130,14 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            conversation_binding::show_rows(&mut props, snapshot, &viewport, &part.opened_cards);
+            let approvals = self.approvals.view();
+            let asked = &approvals.calls_in(session);
+            let child_waits = |child: &SessionId| {
+                snapshot.is_in_chat(child, session) && approvals.waits_for(child, snapshot).is_some()
+            };
+            let calls =
+                conversation_binding::Calls { opened: &part.opened_cards, asked, models, child_waits: &child_waits };
+            conversation_binding::show_rows(&mut props, snapshot, &viewport, calls);
         }
         props
     }
@@ -1102,10 +1147,10 @@ impl HostCore {
     pub(super) fn has_to_stop(&self, window: WindowId) -> bool {
         let is_shown = |state: &WindowState| state.summary.surface == Surface::Conversation;
         let session = self.chat_session(window);
-        let timeline = session.and_then(|session| self.conversation.snapshot().timeline(&session));
+        let runs = session.is_some_and(|session| self.conversation.snapshot().can_be_stopped(&session));
         self.windows.get(&window).is_some_and(is_shown)
             && (self.waiting_send(window).is_some()
-                || timeline.is_some_and(SessionTimeline::is_running)
+                || runs
                 || self.call_of(window).is_some_and(|call| !call.is_stopped))
     }
 
@@ -1126,7 +1171,7 @@ impl HostCore {
     /// while it lists none.
     pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
         let query = state.parts.conversation().chat_search()?;
-        let untitled = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationUntitled);
+        let untitled = codepuppy_ui::I18nCatalog::new(state.summary.locale).text(Message::ConversationUntitled);
         let listed = |chat: &ChatSlot| {
             conversation_binding::past_chats(self.conversation.snapshot(), &chat.directory, query, untitled)
         };
@@ -1242,11 +1287,12 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
     let (lane, stops) = match control {
         EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => (LaneName::Prompt, false),
         // The next prompt of the chat goes out behind it.
-        EngineControl::Revert { .. } | EngineControl::Unrevert { .. } | EngineControl::Compact { .. } => {
-            (LaneName::Prompt, false)
-        }
+        EngineControl::Revert { .. }
+        | EngineControl::Unrevert { .. }
+        | EngineControl::Compact { .. }
+        | EngineControl::SendNow(_) => (LaneName::Prompt, false),
         EngineControl::Interrupt { .. } | EngineControl::StopCommand { .. } => (LaneName::Control, true),
-        EngineControl::SendNow(_) | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
+        EngineControl::CancelQueued { .. } => (LaneName::Control, false),
         // They may start the engine first, which no stop waits for.
         EngineControl::Rename { .. } | EngineControl::Delete { .. } => (LaneName::Engine, false),
     };
@@ -1338,13 +1384,11 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window);
                 let is_taken_back = core.take_back_sends(|of| Some(of) == key.as_ref());
-                let running = |session: &SessionId| {
-                    core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running)
-                };
+                let running = |session: &SessionId| core.conversation.snapshot().can_be_stopped(session);
                 let session = core.chat_session(window);
                 let is_running = session.as_ref().is_some_and(running);
                 if core.call_of(window).is_some() {
-                    core.control_ready(true)?;
+                    core.stop_ready()?;
                     core.mark(StartupMilestone::InputReady);
                     core.stop_call(window)?;
                     if !is_running {
@@ -1357,7 +1401,7 @@ impl DesktopHost {
                 let session = session.ok_or(HostError::NoChatSession)?;
                 // Whether or not an engine still answers.
                 core.stop_computer_use();
-                core.control_ready(true)?;
+                core.stop_ready()?;
                 core.mark(StartupMilestone::InputReady);
                 core.kernel.redraw();
                 core.conversation.session.apply(codepuppy_session::Command::RequestStop { session })?;
@@ -1366,9 +1410,9 @@ impl DesktopHost {
             ConversationAction::SteerQueued(item) => {
                 let mut core = self.core.borrow_mut();
                 let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
-                core.control_ready(false)?;
+                let directory = core.chat_folder(window).cloned().ok_or(HostError::NoChatSession)?;
                 core.kernel.redraw();
-                core.conversation.session.apply(codepuppy_session::Command::SendNow { key, item })?;
+                core.conversation.session.apply(codepuppy_session::Command::SendNow { key, directory, item })?;
                 return core.drain_session_effects(Some(window));
             }
             ConversationAction::CancelQueued(item) => {
@@ -1470,9 +1514,7 @@ impl DesktopHost {
     fn edit_message(&self, window: WindowId, message: &MessageId) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
-        let is_running =
-            |session| core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running);
-        let stops = key.session.as_ref().is_some_and(is_running);
+        let stops = key.session.as_ref().is_some_and(|chat| core.conversation.snapshot().can_be_stopped(chat));
         let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
         let address = |path: &str| conversation_binding::address_in(&folder, path);
         let Some(control) = core.conversation.session.edit_message(&key, message, address) else { return Ok(()) };
@@ -1606,5 +1648,155 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.kernel.redraw();
         core.transcript_progressed(prefetch, state)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod read_attachment_tests {
+    use std::sync::Mutex;
+
+    use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId, WorkspaceId};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::permissions::PermissionTier;
+    use codepuppy_contracts::ports::SequentialIdMint;
+    use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
+    use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
+    use codepuppy_platform::own_files;
+    use codepuppy_session::{
+        AttachmentRef, Command as SessionCommand, DraftKey, PromptOrigin, PromptReconcilePort, PromptTransportPort,
+        ReconcileOutcome, SessionService, SubmitOutcome,
+    };
+
+    use super::*;
+
+    struct TestFolder(PathBuf);
+
+    impl TestFolder {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("cp-read-attachment-{name}"));
+            let _ = own_files::remove_folder(&root);
+            own_files::make_folder(&root).unwrap();
+            Self(own_files::real(&root).unwrap())
+        }
+    }
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            let _ = own_files::remove_folder(&self.0);
+        }
+    }
+
+    struct LoseFirstEngine {
+        lose_next: std::sync::atomic::AtomicBool,
+        sent: Mutex<Vec<PromptSubmissionSnapshot>>,
+    }
+
+    impl PromptTransportPort for LoseFirstEngine {
+        fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+            self.sent.lock().unwrap().push(submission.clone());
+            if self.lose_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                PromptAdmission::Rejected {
+                    failure: SendFailure::Ambiguous {
+                        correlation_id: submission.message_id.as_str().to_owned(),
+                        cause: AmbiguousCause::Timeout,
+                    },
+                }
+            } else {
+                PromptAdmission::Admitted
+            }
+        }
+    }
+
+    impl PromptReconcilePort for LoseFirstEngine {
+        fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+            ReconcileOutcome::StillUnknown
+        }
+    }
+
+    fn file_check(root: &Path) -> FileCheck {
+        let layout =
+            DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.join("data-root")).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        host.core.borrow().file_check()
+    }
+
+    #[test]
+    fn non_media_table_text_and_image_revisions_come_from_read_attachment_and_change_message_id() {
+        let folder = TestFolder::new("ordinary");
+        let check = file_check(&folder.0);
+        let dir = CanonicalDirectory::new(folder.0.to_str().unwrap()).unwrap();
+        let ids = SequentialIdMint::default();
+
+        // A table (.csv), a text file (.txt), and an image (.png) attached by path.
+        let samples: [(&str, &[u8], &[u8]); 3] = [
+            ("notes.csv", b"a,b\n1,2\n", b"a,b\n1,3\n"),
+            ("notes.txt", b"first version\n", b"second version\n"),
+            ("shot.png", b"\x89PNG\r\n\x1a\nv1", b"\x89PNG\r\n\x1a\nv2"),
+        ];
+
+        for (index, (name, v1, v2)) in samples.into_iter().enumerate() {
+            own_files::put(&folder.0, name, v1).unwrap();
+            let path = folder.0.join(name);
+            let rev1 = read_attachment(&check, &path, false).unwrap();
+            assert_eq!(rev1, Some(Sha256Digest::hash_bytes(v1)), "{name}: must carry content digest");
+
+            let mut sessions = SessionService::new();
+            let key = DraftKey {
+                window: WindowId::new((index + 1) as u64),
+                workspace: WorkspaceId::new("ws_1").unwrap(),
+                session: Some(SessionId::new(format!("ses_{index}")).unwrap()),
+            };
+            let attachment = AttachmentRef {
+                mime: String::new(),
+                url: format!("file://{}", path.display()),
+                filename: Some(name.to_owned()),
+            };
+            let engine =
+                LoseFirstEngine { lose_next: std::sync::atomic::AtomicBool::new(true), sent: Mutex::new(Vec::new()) };
+
+            sessions.apply(SessionCommand::SelectTier { key: key.clone(), tier: PermissionTier::Auto }).unwrap();
+            sessions.apply(SessionCommand::EditDraft { key: key.clone(), text: String::from("甲") }).unwrap();
+            sessions
+                .apply(SessionCommand::AttachToDraft {
+                    key: key.clone(),
+                    attachment: attachment.clone(),
+                    content: rev1,
+                })
+                .unwrap();
+            let SubmitOutcome::Unconfirmed { message_id: first_id, .. } =
+                sessions.submit_prompt(&key, dir.clone(), PromptOrigin::Composer, &engine, &ids).unwrap()
+            else {
+                panic!("{name}: expected unconfirmed");
+            };
+
+            // Edit the file on disk, remove and re-attach using `read_attachment`.
+            own_files::put(&folder.0, name, v2).unwrap();
+            let rev2 = read_attachment(&check, &path, false).unwrap();
+            assert_eq!(rev2, Some(Sha256Digest::hash_bytes(v2)), "{name}: updated content digest");
+            assert_ne!(rev2, rev1, "{name}: digest must change when file changes");
+
+            sessions
+                .apply(SessionCommand::RemoveDraftAttachment { key: key.clone(), url: attachment.url.clone() })
+                .unwrap();
+            sessions.apply(SessionCommand::AttachToDraft { key: key.clone(), attachment, content: rev2 }).unwrap();
+            let SubmitOutcome::Admitted { message_id: second_id, .. } =
+                sessions.submit_prompt(&key, dir.clone(), PromptOrigin::Composer, &engine, &ids).unwrap()
+            else {
+                panic!("{name}: expected admitted");
+            };
+            assert_ne!(second_id, first_id, "{name}: edited file must mint a new message id");
+        }
+
+        // Media clip within the read-whole limit also carries its content digest; folders carry none.
+        own_files::put(&folder.0, "clip.mp4", b"video-bytes").unwrap();
+        assert_eq!(
+            read_attachment(&check, &folder.0.join("clip.mp4"), true).unwrap(),
+            Some(Sha256Digest::hash_bytes(b"video-bytes"))
+        );
+        let sub = folder.0.join("subdir");
+        own_files::make_folder(&sub).unwrap();
+        assert_eq!(read_attachment(&check, &sub, false).unwrap(), None);
     }
 }

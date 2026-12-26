@@ -89,7 +89,13 @@ impl HostCore {
         let ui = settings.ui.as_ref().map(|ui| &ui.value);
         let sounds = ui.map(|ui| &ui.sounds).filter(|sounds| kind.sound_enabled(sounds));
         let sound = sounds.map(|sounds| kind.sound(sounds).to_owned());
-        let is_wanted = || ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !self.is_seen(&notice.target);
+        let is_seen = match kind {
+            AlertKind::Permissions => ApprovalRequestId::new(&notice.id)
+                .ok()
+                .map_or_else(|| self.is_seen(&notice.target), |request| self.is_approval_seen(&request)),
+            _ => self.is_seen(&notice.target),
+        };
+        let is_wanted = || ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !is_seen;
         let is_shown = is_always_shown || is_wanted();
         notice.sound = sound.is_some() && self.system.alerts.sounds.is_none();
         let played = self.system.alerts.sounds.clone().zip(sound);
@@ -110,8 +116,20 @@ impl HostCore {
         self.submit(Job::on(LaneName::Host, tell)).is_ok()
     }
 
-    /// Whether the user looks at a window that has what `target` is about. Of what no window had, as of a chat that
-    /// works for another one, any window may.
+    /// Whether a focused window currently shows (or queues right behind its open card) the approval request `request`
+    /// via [`crate::application::approvals::ApprovalsView::shown_in`].
+    fn is_approval_seen(&self, request: &ApprovalRequestId) -> bool {
+        let chats = self.conversation.snapshot();
+        let approvals = self.approvals.view();
+        self.windows.values().any(|state| {
+            state.parts.system().is_in_front
+                && approvals
+                    .shown_in(chats, state)
+                    .is_some_and(|shown| &shown.request == request || approvals.is_visible_in(chats, state, request))
+        })
+    }
+
+    /// Whether the user looks at a window that has what `target` is about. Of what no window had any window may.
     fn is_seen(&self, target: &NotificationTarget) -> bool {
         let has_it = match target {
             NotificationTarget::Chat { session, .. } => self.windows_with(session),
@@ -145,6 +163,8 @@ impl HostCore {
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
         let chats = self.conversation.snapshot();
         let Some(folder) = chats.own_chat_folder(session).cloned() else { return };
+        // Its subagents go on, and wake it with what they found: the answer is not there yet.
+        let goes_on = chats.helpers_at_work(session).next().is_some();
         let timeline = chats.timeline(session);
         let is_cut_off = timeline.is_some_and(|timeline| *timeline.status() == ExecutionStatus::CutOff);
         let last = timeline.and_then(|timeline| timeline.messages().last()).filter(|_| !is_cut_off);
@@ -157,6 +177,7 @@ impl HostCore {
         let failure = is_cut_off.then(|| self.said(Message::ConversationCutOff)).or(failure);
         let (kind, title) = match failure {
             Some(_) => (AlertKind::Errors, Message::AlertFailed),
+            None if goes_on => return,
             None => (AlertKind::Agent, Message::AlertAnswered),
         };
         let notice = Notice {
@@ -187,14 +208,17 @@ impl HostCore {
         self.system.alerts.approvals.retain(|request| !server.is_settled(request));
         for card in waiting.into_iter().filter(|card| !answered.contains(&card.request)) {
             self.system.alerts.approvals.insert(card.request.clone());
-            let folder = self.conversation.snapshot().chat_folder(&card.session).cloned();
+            // What a subagent waits for is answered in the chat it works for.
+            let chats = self.conversation.snapshot();
+            let chat = chats.chat_of(&card.session).clone();
+            let folder = chats.chat_folder(&chat).cloned();
             let notice = Notice {
                 id: card.request.as_str().to_owned(),
                 title: self.said(Message::AlertWaits),
                 body: self.said(asks_to(&card.facts.action)),
-                group: Some(card.session.as_str().to_owned()),
+                group: Some(chat.as_str().to_owned()),
                 sound: false,
-                target: NotificationTarget::Chat { session: card.session, folder },
+                target: NotificationTarget::Chat { session: chat, folder },
             };
             self.tell_user(Alert { kind: AlertKind::Permissions, notice, is_always_shown: false });
         }

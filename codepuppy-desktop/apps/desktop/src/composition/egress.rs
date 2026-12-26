@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use codepuppy_contracts::entities::AccountEpoch;
+use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_models::classify_base_url;
 use codepuppy_permissions::egress_cua::EgressDestination;
@@ -24,7 +24,7 @@ use codepuppy_storage::CustomProvidersFileStore;
 use super::account_link::AccountLink;
 use super::connectors::EngineConnectors;
 use super::engine::EngineStart;
-use crate::application::approval_desk::EgressDesk;
+use crate::application::approval_desk::{EgressDesk, TellEngine};
 use crate::runtime::StartFailure;
 
 /// The loopback proxy could not be opened.
@@ -115,6 +115,13 @@ impl EngineEgress {
     /// What asks the user about the connections of the engine.
     pub fn desk(&self) -> Option<Arc<EgressDesk>> {
         self.listener.as_ref()?.desk()
+    }
+
+    /// The engine of `generation` hears by `tell` what becomes of the connections nobody had allowed.
+    pub fn speak_to(&self, generation: EngineGeneration, tell: TellEngine) {
+        if let Some(desk) = self.desk() {
+            desk.speak_to(&self.engine, generation, tell);
+        }
     }
 
     /// What the shells of the engines may have run outside their fence, reached over the proxy they leave through.

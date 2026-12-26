@@ -177,19 +177,16 @@ impl Changeable<'_> {
     }
 }
 
-/// The commands the connectors that are on install an add-on with, word for word, by the `snapshot` of what is
-/// installed (`declaredAddonCommands`). They run outside of the fence beside those the engine names.
-pub fn declared_commands(snapshot: &Value) -> Vec<Vec<String>> {
-    let packages = snapshot.get("packages").and_then(Value::as_array).into_iter().flatten();
-    let entries = packages.filter_map(|package| package.get("entries")?.as_array()).flatten();
-    entries.filter_map(declared_command).collect()
+/// The commands those of `connectors` install an add-on with, word for word, that are a program of this computer
+/// (`declaredAddonCommands`). `connectors` are those that are on, each as its package declares it. They run outside of
+/// the fence beside those the engine names.
+pub fn declared_commands<'a>(connectors: impl IntoIterator<Item = &'a Value>) -> Vec<Vec<String>> {
+    connectors.into_iter().filter_map(declared_command).collect()
 }
 
-fn declared_command(of: &Value) -> Option<Vec<String>> {
-    let entry = of.get("entry")?;
-    let is_on = of.get("enabled")?.as_bool()? && !of.get("tripped")?.as_bool()?;
-    let is_local = entry.get("kind")? == "mcp" && entry.get("transport")? == "stdio";
-    let words = entry.pointer("/setup/addon/command")?.as_array().filter(|_| is_on && is_local)?;
+fn declared_command(connector: &Value) -> Option<Vec<String>> {
+    let is_local = connector.get("transport")? == "stdio";
+    let words = connector.pointer("/setup/addon/command")?.as_array().filter(|_| is_local)?;
     let words: Option<Vec<_>> = words.iter().map(|word| word.as_str().map(str::to_owned)).collect();
     words.filter(|words| !words.is_empty())
 }
@@ -264,7 +261,11 @@ mod tests {
             let expected = if opens { places.clone() } else { Vec::new() };
             assert_eq!(opened_for_run(places.clone(), &agreed, fence), expected, "{places:?} {agreed:?}");
         }
-        assert_eq!(opened_for_run(vec![own.clone()], &[own.clone()], None), [own], "nobody knows the fence");
+        assert_eq!(
+            opened_for_run(vec![own.clone()], std::slice::from_ref(&own), None),
+            [own],
+            "nobody knows the fence"
+        );
     }
 
     #[test]
@@ -341,18 +342,13 @@ mod tests {
     }
 
     #[test]
-    fn an_extension_declares_a_command_only_while_its_connector_is_on() {
+    fn a_connector_declares_a_command_only_where_it_is_a_program_of_this_computer() {
         let entry = |transport: &str, words: Value| json!({ "kind": "mcp", "transport": transport, "setup": { "addon": { "command": words } } });
-        let row = |entry: Value, enabled: bool, tripped: bool| {
-            let entry = json!({ "entry": entry, "enabled": enabled, "tripped": tripped });
-            declared_commands(&json!({ "packages": [{ "entries": [entry] }] })).pop()
-        };
+        let row = |connector: Value| declared_commands([&connector]).pop();
         let words = vec![String::from("uvx"), String::from("a b")];
-        assert_eq!(row(entry("stdio", json!(["uvx", "a b"])), true, false), Some(words));
-        assert_eq!(row(entry("stdio", json!(["uvx"])), false, false), None);
-        assert_eq!(row(entry("stdio", json!(["uvx"])), true, true), None);
-        assert_eq!(row(entry("http", json!(["uvx"])), true, false), None);
-        assert_eq!(row(entry("stdio", json!([])), true, false), None);
-        assert_eq!(row(json!({ "kind": "mcp", "transport": "stdio" }), true, false), None);
+        assert_eq!(row(entry("stdio", json!(["uvx", "a b"]))), Some(words));
+        assert_eq!(row(entry("http", json!(["uvx"]))), None);
+        assert_eq!(row(entry("stdio", json!([]))), None);
+        assert_eq!(row(json!({ "kind": "mcp", "transport": "stdio" })), None);
     }
 }

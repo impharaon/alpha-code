@@ -595,3 +595,101 @@ fn an_automation_keeps_the_model_that_was_the_default_as_it_was_made() {
     assert_eq!(runs_on(&mut rt, &by_itself), json!(null), "the engine chooses, as for every chat without one");
     assert_eq!(runs_on(&mut rt, &on_pro)["id"], json!(PRO));
 }
+
+/// Clicking a model in the picker while the host lane queue is full keeps the choice for this run and
+/// surfaces the refusal notice without the click itself wiping it.
+#[test]
+fn picking_a_model_while_the_host_queue_is_full_shows_the_refusal_after_the_click() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use codepuppy_contracts::primitives::MutationFailure;
+    use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+    use codepuppy_desktop::runtime::DEFAULT_CAPACITY;
+    use feature_settings::FeatureAction as SettingsAction;
+
+    struct ArmedGate {
+        state: Mutex<(bool, bool, bool)>, // (armed, entered, open)
+        changed: Condvar,
+    }
+
+    impl ArmedGate {
+        fn new() -> Self {
+            Self { state: Mutex::new((false, false, false)), changed: Condvar::new() }
+        }
+
+        fn arm(&self) {
+            self.state.lock().unwrap().0 = true;
+        }
+
+        fn pass(&self) {
+            let mut state = self.state.lock().unwrap();
+            if !state.0 {
+                return;
+            }
+            state.1 = true;
+            self.changed.notify_all();
+            let (guard, _) = self.changed.wait_timeout_while(state, Duration::from_secs(10), |s| !s.2).unwrap();
+            assert!(guard.2, "gate timed out");
+        }
+
+        fn wait_entered(&self) {
+            let state = self.state.lock().unwrap();
+            let (guard, _) = self.changed.wait_timeout_while(state, Duration::from_secs(10), |s| !s.1).unwrap();
+            assert!(guard.1, "worker never entered commit");
+        }
+
+        fn open(&self) {
+            self.state.lock().unwrap().2 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    struct ArmedSettings {
+        inner: MemorySettings,
+        gate: Arc<ArmedGate>,
+    }
+
+    impl codepuppy_settings::Ports for ArmedSettings {
+        fn read_document(&self) -> Result<RawReadOutcome, StorageFailure> {
+            codepuppy_settings::Ports::read_document(&self.inner)
+        }
+
+        fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            self.gate.pass();
+            codepuppy_settings::Ports::commit_document(&self.inner, bytes)
+        }
+    }
+
+    let world = World::new("choice-queue-full");
+    let gate = Arc::new(ArmedGate::new());
+    let mut composed = world.compose();
+    composed.environment.settings =
+        Some(Box::new(ArmedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) }));
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut rt, "acct_a");
+
+    go(&mut rt, Surface::Models);
+    press(&mut rt, "models/picker");
+    let pro_option = offers(&rt, "models/picker-option-platform", PRO_NAME).expect("pro option drawn");
+
+    host.poll_background();
+    gate.arm();
+    host.settings_action(id_of(&rt), SettingsAction::SetFontSize(15)).unwrap();
+    gate.wait_entered();
+    for index in 0..DEFAULT_CAPACITY {
+        let locale = if index % 2 == 0 { Locale::ZhCn } else { Locale::EnUs };
+        host.settings_action(id_of(&rt), SettingsAction::SetLanguage(locale)).unwrap();
+    }
+    let load = host.runtime_diagnostics().lane_loads()["host"];
+    assert_eq!(load.running + load.waiting + load.unread, DEFAULT_CAPACITY, "host lane must be full: {load:?}");
+
+    press_only(&mut rt, &pro_option);
+    let shown_error = failure(&rt);
+    let selected = host.window_models(id_of(&rt)).selected.map(|key| key.model_id.as_str().to_owned());
+    gate.open();
+    host.flush_background();
+
+    assert_eq!(shown_error, Some(Message::AppBusy.key()), "full-queue refusal must survive the click");
+    assert_eq!(selected.as_deref(), Some(PRO), "the model choice still holds in this run");
+}

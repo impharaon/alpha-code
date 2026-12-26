@@ -24,13 +24,13 @@ use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
-    CloudCallReply, CloudCallRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
-    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest,
-    UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
+    CloudCallReply, CloudCallRequest, EngineHeartbeat, HubInstallRefusal, HubInstallReply, HubInstallRequest,
+    JsonDocument, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
+    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
-use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
@@ -232,6 +232,12 @@ impl InstalledPackages {
         self.restore.run(&host);
         let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
         Some(ask(&mut host))
+    }
+
+    /// The same without a wait. `None` while somebody else asks.
+    fn glance<T>(&self, ask: impl FnOnce(&ExtensionsHost) -> T) -> Option<T> {
+        let host = self.host.upgrade()?;
+        host.try_lock().ok().map(|host| ask(&host))
     }
 }
 
@@ -440,16 +446,12 @@ impl SidecarAnswers {
 
     /// Every engine that runs works by the packages as they were with `change`, or none runs.
     pub fn packages_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
-        if self.extensions(admitted, |host| host.engine_loaded(change)) == Some(true) {
-            self.notes.extensions.store(true, Ordering::SeqCst);
-        }
+        self.take_in(admitted, |host| host.engine_loaded(change));
     }
 
     /// An engine that runs could not load the packages as they were with `change`.
     pub fn packages_not_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
-        if self.extensions(admitted, |host| host.engine_failed(change)) == Some(true) {
-            self.notes.extensions.store(true, Ordering::SeqCst);
-        }
+        self.take_in(admitted, |host| host.engine_failed(change));
     }
 
     /// The leave to answer a question that arrives now; `None` while the data root is cleared.
@@ -539,20 +541,20 @@ impl SidecarAnswers {
         })
     }
 
-    /// Whether the one call `request` asks about leaves the fence of `engine`. `lineage` is the session
-    /// that makes the call and the ones it works for, as the engine itself names them, or `None` when it
-    /// does not; `sessions` is what the host knows of them by the time they are known.
+    /// Whether the one call `request` asks about leaves the fence of `engine`. `origin` is the step it goes back to as
+    /// the engine itself names it, or `None` when it does not; `sessions` is what the host knows of its chat by then.
     pub fn unfence(
         &self,
         admitted: &AdmittedAnswer,
         engine: &AskingEngine,
         request: &UnfenceRequest,
-        lineage: impl FnOnce() -> Option<Vec<SessionId>>,
+        origin: impl FnOnce() -> Option<WorkOrigin>,
         sessions: impl FnOnce() -> EngineSessions,
     ) -> UnfenceReply {
-        let registered = request.session.generation == engine.generation.get();
-        let lineage = if registered { lineage() } else { None };
-        let decided = sessions().may_leave_fence(&request.tool, &lineage.unwrap_or_default());
+        let is_its_own = request.session.generation == engine.generation.get();
+        let origin = is_its_own.then(origin).flatten().ok_or(UnfenceRefusal::UnknownSession);
+        // What the host knows of the chat is looked at last: the user may have taken it back meanwhile.
+        let decided = origin.and_then(|origin| sessions().may_step_leave_fence(&request.tool, &origin));
         // The data root may have been emptied, and every choice with it.
         UnfenceReply(decided.and(if admitted.is_current() { Ok(()) } else { Err(UnfenceRefusal::UnknownSession) }))
     }
@@ -572,21 +574,51 @@ impl SidecarAnswers {
         written
     }
 
-    /// The engine of `generation` ended without being asked to. What it had loaded of the packages
-    /// may have brought it down, and one that keeps doing so is not loaded again.
-    pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
-        // While the data root is cleared there is nothing of a package left to find.
+    /// Whether the engine of `generation` has code of a package in it. Waits for nothing: `None` when that cannot be told
+    /// at this moment.
+    pub fn runs_code(&self, generation: EngineGeneration) -> Option<bool> {
+        self.packages.glance(|host| host.runs_code(generation))
+    }
+
+    /// The host has the engine of `generation` end. Whatever becomes of what it had loaded of the packages, none of
+    /// them is to blame.
+    pub fn engine_let_go(&self, generation: EngineGeneration) {
+        // A clear takes what is recorded about it along.
         if let Some(admitted) = self.admit() {
-            self.engine_broke_admitted(&admitted, generation, reason);
+            self.extensions(&admitted, |host| host.host_code_let_go(generation));
         }
     }
 
-    /// [`Self::engine_broke`] for an end that was admitted as it was heard of.
-    pub fn engine_broke_admitted(&self, admitted: &AdmittedAnswer, generation: EngineGeneration, reason: TripReason) {
+    /// The engine of `generation` ended without being asked to, or nothing came from it any more. What it had loaded of
+    /// the packages may have done that, and one that keeps doing so is not loaded again.
+    pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
+        // While the data root is cleared there is nothing of a package left to find.
+        let Some(admitted) = self.admit() else { return };
         let report = CrashReport { generation, attempt: None, reason };
-        if self.extensions(admitted, |host| host.host_code_crashed(&report, self.clock.as_ref())).is_some() {
+        if self.extensions(&admitted, |host| host.host_code_crashed(&report, self.clock.as_ref())).is_some() {
             self.notes.extensions.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// `engine` says with a sign of life which published list of the packages it goes by and which plugins it did not
+    /// run. Returns whether the host could take it in.
+    pub fn engine_says(&self, admitted: &AdmittedAnswer, engine: EngineGeneration, beat: &EngineHeartbeat) -> bool {
+        self.take_in(admitted, |host| {
+            beat.refusals.iter().fold(host.list_read(engine, beat.revision), |is_news, one| {
+                let code = (&one.package_id, one.scope_key.as_str(), one.entry_id.as_str());
+                host.code_refused(engine, code, one.code) || is_news
+            })
+        })
+    }
+
+    /// Has the packages `take` in what an engine says of them. The pages hear of it when it is news. Returns whether
+    /// they could.
+    fn take_in(&self, admitted: &AdmittedAnswer, take: impl FnOnce(&mut ExtensionsHost) -> bool) -> bool {
+        let is_news = self.extensions(admitted, take);
+        if is_news == Some(true) {
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
+        is_news.is_some()
     }
 
     fn extensions<T>(&self, admitted: &AdmittedAnswer, ask: impl FnOnce(&mut ExtensionsHost) -> T) -> Option<T> {
@@ -982,7 +1014,16 @@ mod tests {
                 "session": { "generation": generation, "sessionID": "ses_1", "directory": "/work" },
             }))
             .unwrap();
-            answers.unfence(admitted, &engine(), &request, || Some(vec![chat.clone()]), || sessions).0
+            let origin = |agent: &str| {
+                Some(WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true })
+            };
+            let by_step = |origin: Option<WorkOrigin>| {
+                answers.unfence(admitted, &engine(), &request, || origin, || sessions.clone()).0
+            };
+            // `steps`: a step from before the user took the chat out, and one the engine does not name.
+            assert!(by_step(origin("codepuppy-ask")).is_err());
+            assert_eq!(by_step(None), Err(UnfenceRefusal::UnknownSession));
+            by_step(origin(codepuppy_permissions::unfence::UNSANDBOXED_AGENT))
         };
         let before = answers.admit().unwrap();
         assert_eq!((unfence(&before, 3), unfence(&before, 2)), (Ok(()), Err(UnfenceRefusal::UnknownSession)));

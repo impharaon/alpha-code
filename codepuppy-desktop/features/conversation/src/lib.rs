@@ -9,6 +9,7 @@
 mod comments;
 mod composer;
 mod elicitation;
+mod helpers;
 mod models;
 mod record;
 mod steps;
@@ -23,7 +24,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, PromptDelivery};
+use codepuppy_contracts::session::{CommentId, PromptDelivery, SentComment};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
     OfferLook, Text, markdown_block, markdown_link,
@@ -33,10 +34,11 @@ use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Locale, Message,
 
 pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
-    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
-    ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView, elicitation_field,
-    elicitation_input, elicitation_options, elicitation_page,
+    ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SOURCE, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT,
+    ElicitationControl, ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView,
+    elicitation_field, elicitation_input, elicitation_options, elicitation_page,
 };
+pub use helpers::{HelperView, ParentView, TO_PARENT, helper_key};
 pub use models::{
     EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
     ProviderView,
@@ -203,15 +205,38 @@ pub enum ToolSourceView {
     Unknown,
 }
 
+/// What a chat waits for the user for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    /// Something is to be allowed or not.
+    Decision,
+    Answer,
+}
+
 /// Where a tool call stands, as the session projection reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatusView {
     /// Not finished yet (waiting to start or running).
     Running,
+    /// The user is asked whether it may run.
+    Waiting,
     Done,
     Error,
     /// The engine ended while it ran, and it may have done its work all the same.
     Unknown,
+    /// The engine ended before the user allowed it.
+    NotRun,
+}
+
+impl ToolStatusView {
+    /// What there is to say of a call its engine left behind. It is marked like one that failed, and counted as none.
+    const fn left_behind(self) -> Option<Message> {
+        match self {
+            Self::Unknown => Some(Message::ConversationToolUnknown),
+            Self::NotRun => Some(Message::ConversationToolNotRun),
+            Self::Running | Self::Waiting | Self::Done | Self::Error => None,
+        }
+    }
 }
 
 /// When something was.
@@ -229,6 +254,14 @@ impl TimeView {
     }
 }
 
+/// Which model a subagent worked on, who pays for it, and the one asked for that was not used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentModelView {
+    pub model: String,
+    pub payer: Message,
+    pub instead_of: Option<String>,
+}
+
 /// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
@@ -241,6 +274,9 @@ pub struct ToolCardView {
     pub purpose: Option<String>,
     /// Why it failed.
     pub error: Option<String>,
+    /// Which model a subagent works on and who pays when different from the chat's own (or when a
+    /// requested model was not used).
+    pub work_model: Option<Box<SubagentModelView>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -287,6 +323,11 @@ pub struct TimelineRowView {
 pub enum TimelineItemView {
     UserText {
         text: String,
+    },
+    /// What the user wrote, which may be nothing, and the comments on lines of the changes that went along.
+    Commented {
+        text: String,
+        comments: Vec<SentComment>,
     },
     AssistantText {
         text: String,
@@ -370,6 +411,12 @@ pub struct QueuedPromptView {
     pub id: InboxItemId,
     pub text: String,
     pub delivery: PromptDelivery,
+    /// How many review comments go along with this queued message.
+    pub comments: usize,
+    /// The tier this message will run in when different from the chat's current tier.
+    pub tier: Option<PermissionTier>,
+    /// Still on its way to the engine (not yet taken into the engine's inbox).
+    pub is_on_its_way: bool,
 }
 
 /// A message that is on its way to the engine. The page shows it as a question of the chat at once.
@@ -396,6 +443,8 @@ pub struct CheckpointView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineApprovalView {
     pub title: String,
+    /// Which subagent asks; `None` for the chat itself.
+    pub source: Option<String>,
     pub scope_detail: String,
     pub risk: RiskClassification,
     pub allow_always: bool,
@@ -560,6 +609,10 @@ pub struct ViewProps {
     /// The last thing the user said. Another one takes the page to its end.
     pub newest: Option<String>,
     pub execution: ExecutionView,
+    /// What the chat waits for the user for, whether or not the page shows the card of it.
+    pub waits_for: Option<WaitsFor>,
+    /// What keeps the answer that runs from going on.
+    pub held_up_by: Option<Message>,
     /// In the order they were sent.
     pub sending: Vec<SendingView>,
     pub queued: Vec<QueuedPromptView>,
@@ -606,6 +659,10 @@ pub struct ViewProps {
     pub chat_query: String,
     /// The question that waits for the user, or waited too long.
     pub elicitation: Option<ElicitationView>,
+    /// The subagents at work for this chat, also after the turn that sent them out.
+    pub helpers: Vec<HelperView>,
+    /// Whom this chat works for, when it is a subagent's.
+    pub parent: Option<ParentView>,
     /// What the user configured has no effect.
     pub is_unconfigured: bool,
 }
@@ -625,6 +682,8 @@ impl ViewProps {
             turns: BTreeMap::new(),
             newest: None,
             execution: ExecutionView::Idle,
+            waits_for: None,
+            held_up_by: None,
             sending: Vec::new(),
             queued: Vec::new(),
             checkpoint: None,
@@ -652,6 +711,8 @@ impl ViewProps {
             chats_loading: false,
             chat_query: String::new(),
             elicitation: None,
+            helpers: Vec::new(),
+            parent: None,
             is_unconfigured: false,
         }
     }
@@ -662,9 +723,9 @@ impl ViewProps {
         (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
-    /// Whether there is a running answer to end, or a message that waits to take back.
+    /// Whether there is a running answer or a subagent to end, or a message that waits to take back.
     fn can_stop(&self) -> bool {
-        self.running() || self.waits()
+        self.running() || self.waits() || self.helpers.iter().any(|helper| !helper.is_stopping)
     }
 
     /// Whether a message waits to be sent.
@@ -842,6 +903,15 @@ pub fn is_card_of(card: &Node, approval: &InlineApprovalView, catalog: &I18nCata
     <&ApprovalDockCard>::try_from(card).is_ok_and(|card| *card == approval_card(approval, None, catalog))
 }
 
+/// The approval card node, shared by the conversation dock and the cross-page overlay.
+pub fn approval_card_node(
+    approval: &InlineApprovalView,
+    subject: Option<&ApprovalSubjectView>,
+    locale: Locale,
+) -> Node {
+    approval_card(approval, subject, &I18nCatalog::new(locale)).into()
+}
+
 /// The approval the engine or the application waits for.
 fn approval_card(
     approval: &InlineApprovalView,
@@ -877,12 +947,12 @@ fn approval_card(
             AskerView::ThirdParty => (Message::StepFromThirdParty.into(), IconName::Plug),
             AskerView::Unknown => (Message::ApprovalAskerUnknown.into(), IconName::Info),
         };
-        ApprovalProvenance::new(part("from"), words).mark(mark)
+        ApprovalProvenance::new(part("from"), words).mark(mark).into()
     });
     let card = card
         .risk(approval.risk)
         .children(about)
-        .provenance(from.into_iter().map(Node::from).collect())
+        .provenance(helpers::source(part("source"), approval.source.as_ref()).into_iter().chain(from).collect())
         .deny(Command::ApprovalDeny)
         .allow_once(Command::ApprovalAllowOnce)
         .first();
@@ -931,7 +1001,8 @@ pub fn view(props: &ViewProps) -> Node {
     let approval = props.approval.as_ref();
     let approval = approval.map(|asked| approval_card(asked, props.approval_subject.as_ref(), &catalog).into());
     let checkpoint = props.checkpoint.as_ref().map(|checkpoint| checkpoint_line(checkpoint, props.moving).into());
-    let cards: Vec<Node> = [approval, question, checkpoint].into_iter().flatten().collect();
+    let asked = [approval, question, checkpoint].into_iter().flatten();
+    let cards: Vec<Node> = helpers::nodes(&props.helpers, props.parent.as_ref()).into_iter().chain(asked).collect();
     if props.is_first() {
         let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);
         return if props.is_unconfigured { page.notice(nodes![unconfigured()]).into() } else { page.into() };
@@ -955,6 +1026,9 @@ pub fn view(props: &ViewProps) -> Node {
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     if let Some(action) = props.elicitation.as_ref().and_then(|asked| elicitation::intent_action(asked, intent)) {
+        return Some(action);
+    }
+    if let Some(action) = helpers::intent_action(&props.helpers, props.parent.as_ref(), intent) {
         return Some(action);
     }
     if let Some(action) = page_action(props, intent) {
@@ -1002,7 +1076,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             _ => None,
         },
         UiIntent::Choose { listbox: QUEUE, index } => {
-            let queued = props.queued.get(index / 2)?;
+            let queued = props.queued.get(index / 2).filter(|queued| !queued.is_on_its_way)?;
             Some(if index % 2 == 0 {
                 FeatureAction::SteerQueued(queued.id.clone())
             } else {
@@ -1021,9 +1095,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             PermissionTier::ALL.get(index).copied().map(FeatureAction::SelectTier)
         }
         UiIntent::Choose { listbox: EDIT, index } => match props.pressed(index)? {
-            (TimelineRowView { message, item: TimelineItemView::UserText { .. }, .. }, _) if !props.moving => {
-                Some(FeatureAction::EditMessage(message.clone()))
-            }
+            (
+                TimelineRowView {
+                    message,
+                    item: TimelineItemView::UserText { .. } | TimelineItemView::Commented { .. },
+                    ..
+                },
+                _,
+            ) if !props.moving => Some(FeatureAction::EditMessage(message.clone())),
             _ => None,
         },
         UiIntent::Choose { listbox: STEPS, index } => match props.pressed(index)? {

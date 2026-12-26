@@ -113,9 +113,13 @@ impl Snapshot {
         chats.into_iter().map(|(_, entry)| entry).collect()
     }
 
-    /// The name of the chat `session`; `None` for one that has none or that this host does not know.
+    /// The name of the chat `session`, or what the subagent that works in it was sent out to do; `None` for one
+    /// that has none or that this host does not know.
     pub fn chat_name(&self, session: &SessionId) -> Option<String> {
-        self.name_of(session, self.chats.get(session)?)
+        match self.helper(session) {
+            Some(helper) => helper.title.clone(),
+            None => self.name_of(session, self.chats.get(session)?),
+        }
     }
 
     fn name_of(&self, session: &SessionId, chat: &KnownChat) -> Option<String> {
@@ -201,6 +205,7 @@ impl Snapshot {
     /// The engine does not have the chat `session` any more, or the user put it away.
     pub(crate) fn chat_gone(&mut self, session: &SessionId) {
         self.gone.insert(session.clone());
+        self.helpers.remove(session);
         self.commands.retain(|_, (chat, _)| chat != session);
         if self.chats.remove(session).is_some() {
             self.projects.arrange(&self.chats);

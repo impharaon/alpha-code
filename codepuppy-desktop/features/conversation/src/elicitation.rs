@@ -7,7 +7,7 @@ use codepuppy_ui::components::{
 };
 use codepuppy_ui::{ChoiceLabel, IconName, Message, Node, Tone, UiIntent, nodes};
 
-use crate::{FeatureAction, PageAction};
+use crate::{FeatureAction, PageAction, helpers};
 
 /// How many fields the card can hold. The engine sends a form of a few; one with more is shown for what it is
 /// and can be cancelled.
@@ -19,6 +19,8 @@ const FORM: &str = "conversation/elicitation-form";
 pub const ELICITATION_SUBMIT: &str = "conversation/elicitation-submit";
 /// The button that takes the question back unanswered.
 pub const ELICITATION_CANCEL: &str = "conversation/elicitation-cancel";
+/// Says which subagent asks.
+pub const ELICITATION_SOURCE: &str = "conversation/elicitation-source";
 /// Says that nobody answered in time.
 pub const ELICITATION_TIMED_OUT: &str = "conversation/elicitation-timed-out";
 /// Says that the engine did not take the answer.
@@ -143,6 +145,8 @@ impl ElicitationFieldView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElicitationView {
     pub title: String,
+    /// Which subagent asks; `None` for the chat itself and for whoever works for no chat.
+    pub source: Option<String>,
     /// Whether the assistant asks: a heading and a question with answers for each field. Anyone else has a form.
     pub is_question: bool,
     pub fields: Vec<ElicitationFieldView>,
@@ -204,7 +208,8 @@ fn part(field: &ElicitationFieldView, is_open: bool) -> Option<QuestionPart> {
 /// The card of questions of the assistant.
 fn question(asked: &ElicitationView) -> Node {
     let is_open = asked.is_open();
-    let parts = asked.fields.iter().filter_map(|field| part(field, is_open)).map(Node::from).collect();
+    let parts = asked.fields.iter().filter_map(|field| part(field, is_open)).map(Node::from);
+    let parts = helpers::source(ELICITATION_SOURCE, asked.source.as_ref()).into_iter().chain(parts).collect();
     let submit = Button::new(ELICITATION_SUBMIT, Message::ElicitationSubmit).press(SUBMIT_COMMAND);
     let submit = submit.enabled(is_open && asked.complete).busy(asked.status == ElicitationStatus::Settling);
     let dismiss = Button::new(ELICITATION_CANCEL, Message::ElicitationDismiss).press(CANCEL_COMMAND).enabled(is_open);
@@ -288,7 +293,9 @@ fn form(asked: &ElicitationView) -> Node {
     let foot = Stack::row(format!("{CARD}-foot")).gap(8).justify(Justify::End).children(buttons).into();
     let all = std::iter::once(inside).chain(refused).chain([foot]).collect();
     let all = Stack::column(format!("{CARD}-body")).gap(16).children(all);
-    ApprovalDockCard::new(CARD, asked.title.clone()).icon(IconName::ListTree).children(nodes![all]).into()
+    let source = helpers::source(ELICITATION_SOURCE, asked.source.as_ref());
+    let card = ApprovalDockCard::new(CARD, asked.title.clone()).icon(IconName::ListTree).children(nodes![all]);
+    card.provenance(source.into_iter().collect()).into()
 }
 
 pub(crate) fn node(asked: &ElicitationView) -> Node {
@@ -296,7 +303,7 @@ pub(crate) fn node(asked: &ElicitationView) -> Node {
         ElicitationStatus::TimedOut => {
             let notice = InlineNotice::new(ELICITATION_TIMED_OUT, Tone::Warning, Message::ElicitationTimedOut);
             // The form of the assistant has no name of its own.
-            let title = (!asked.is_question).then(|| asked.title.clone());
+            let title = if asked.is_question { asked.source.clone() } else { Some(asked.title.clone()) };
             notice.title(title).into()
         }
         _ if asked.is_question && asked.is_shown() => question(asked),

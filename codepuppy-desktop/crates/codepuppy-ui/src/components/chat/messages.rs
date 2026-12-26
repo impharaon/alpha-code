@@ -8,7 +8,8 @@ use super::super::draw::{Draw, around, dot, outlined, ringed};
 use super::super::layout::{TextSize, Weight};
 use super::super::markdown::Markdown;
 use super::super::{
-    Button, ChoiceLabel, Fact, IconButton, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent, Width,
+    Button, ChoiceLabel, CommentCard, Fact, IconButton, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent,
+    Width,
 };
 use super::composer::TierLook;
 use super::steps::{arrow, fold, step_ring};
@@ -31,8 +32,8 @@ pub enum ModeDot {
     Grey,
 }
 
-/// What the user said, at the right, with the files that went with it. Under the pointer or the keyboard the
-/// line under it shows: how it was sent, a button that copies it and one that edits it.
+/// What the user said, at the right, with the files and the comments that went with it. Under the pointer or the
+/// keyboard the line under it shows: how it was sent, a button that copies it and one that edits it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QuestionBubble {
@@ -42,14 +43,31 @@ pub struct QuestionBubble {
     pub dot: Option<ModeDot>,
     /// The key of the button that edits it, its name and what it sends.
     pub edit: Option<(NodeKey, ChoiceLabel, UiIntent)>,
-    pub places: Places<1>,
+    /// What the comments are called together.
+    pub comments: Option<ChoiceLabel>,
+    pub places: Places<2>,
 }
 
 impl QuestionBubble {
     pub fn new(key: impl Into<NodeKey>, text: impl Into<String>) -> QuestionBubble {
         let key = key.into();
         let places = Places::new(&key);
-        QuestionBubble { key, text: text.into(), meta: None, dot: None, edit: None, places }
+        QuestionBubble { key, text: text.into(), meta: None, dot: None, edit: None, comments: None, places }
+    }
+
+    /// The comments on lines of the changes that went with it: [`CommentCard`]s, which `label` names together.
+    #[must_use]
+    pub fn comments(mut self, label: impl Into<ChoiceLabel>, cards: Vec<Node>) -> QuestionBubble {
+        self.comments = Some(label.into());
+        self.places.put(1, cards);
+        self
+    }
+
+    /// What its button copies: the text, and the comments after it.
+    fn copied(&self) -> String {
+        let comments = self.places.at(1).iter().filter_map(|card| <&CommentCard>::try_from(card).ok());
+        let text = Some(self.text.clone()).filter(|text| !text.is_empty());
+        text.into_iter().chain(comments.map(CommentCard::told)).collect::<Vec<_>>().join("\n\n")
     }
 
     with! {
@@ -96,6 +114,7 @@ impl Part for QuestionBubble {
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
         tell(Fact::Words(self.meta.as_ref()));
+        tell(Fact::Words(self.comments.as_ref()));
         if let Some((_, words, press)) = &self.edit {
             tell(Fact::Words(Some(words)));
             tell(Fact::Sends(Some(*press)));
@@ -128,8 +147,13 @@ impl Part for QuestionBubble {
             let line = draw.line(draw.say(words), TextSize::Micro, Weight::Regular, palette.text_disabled);
             row().shrink().min_w(0.0).items_center().gap(5.0).children(dot).child(line)
         });
-        let copy = (!self.text.is_empty())
-            .then(|| copy_button(draw, format!("{}:copy", self.key), Message::ConversationCopyMessage, &self.text));
+        let comments = self.comments.as_ref().filter(|_| !self.places.at(1).is_empty()).map(|label| {
+            let list = col().key(format!("{}:comments", self.key)).role(Role::List.aria()).label(draw.say(label));
+            list.max_w_frac(WIDEST).items_end().gap(6.0).children(draw.nodes(self.places.at(1)))
+        });
+        let copied = self.copied();
+        let copy = (!copied.is_empty())
+            .then(|| copy_button(draw, format!("{}:copy", self.key), Message::ConversationCopyMessage, &copied));
         let edit = self.edit.as_ref().map(|(key, words, press)| {
             let edit = IconButton::new(key.clone(), IconName::Pencil, words.clone()).sm();
             edit.drawn(draw, Some(draw.press(*press)))
@@ -146,6 +170,7 @@ impl Part for QuestionBubble {
             .gap(6.0)
             .hover_group()
             .children(files)
+            .children(comments)
             .children(bubble)
             .child(line)
     }

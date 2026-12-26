@@ -38,14 +38,14 @@ use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, CredentialRefEntry,
     CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest,
-    EgressProxyEnv, EngineReload, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply,
+    EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply,
     HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
     HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
     NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
     PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
-    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion, VideoUnderstandReply,
-    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
-    WriteScopeUnavailable,
+    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest, UserFilesQuestion,
+    VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
+    WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -55,20 +55,21 @@ use codepuppy_engine::{
     StartError, StartedEngine, UnattendedDelivery, factory_commands, plan_instructions, prepare_engine_directory,
     project_user_engine_config, resolve_engine_storage,
 };
-use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package};
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
+use codepuppy_extensions::published::PublishedList;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
+use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
-use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
@@ -84,13 +85,14 @@ use codepuppy_session::{
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
+use codepuppy_storage::runtime_snapshot::read_published;
 use codepuppy_storage::{
     ExtensionRuntimeSnapshotStore, FileMark, PolicyJsonStores, ProjectsFileStore, read_raw, relative_path,
     resolve_data_layout, write_durable,
 };
 use codepuppy_ui::system::show_screen_access;
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::account_link::AccountLink;
 use super::chats::{copy_before_change, database_of};
@@ -367,14 +369,9 @@ struct CredentialSources {
     connectors: OnceLock<Arc<dyn ConnectorCredentials>>,
 }
 
-/// Why there is no table for an engine.
+/// There is no table for an engine now: one of the owners cannot tell its part, or the engine does not run yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NoTable {
-    /// It works for an account that is not the current one any more, and ends for that.
-    AccountGone,
-    /// One of the owners cannot tell its part now, or the engine does not run yet.
-    NotNow,
-}
+struct NoTable;
 
 impl CredentialSources {
     /// What the engine of `epoch` calls models with; `None` once another account is the current one.
@@ -450,7 +447,7 @@ struct KnownEngine {
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
-    work: Mutex<OpenWork>,
+    work: Mutex<EngineWork>,
     /// Decides about its connections, where they are held.
     egress: Option<Arc<EgressDesk>>,
     /// The folders it has opened that nobody was told of yet, by its own names for them.
@@ -471,6 +468,8 @@ struct KnownEngine {
     recovering: AtomicBool,
     /// The last change of the packages it works by, as [`EngineDesk::changes`] counts them.
     loaded: AtomicU64,
+    /// The sign of life whose words about the packages the host took in last. Held while it takes in the next.
+    told: Mutex<Option<EngineHeartbeat>>,
     /// The user's own endpoints as they were before it started, which is when it reads them.
     endpoints: FileMark,
     /// It had nothing to do when it was asked to take up a change that only another engine does.
@@ -478,23 +477,6 @@ struct KnownEngine {
     /// It could not load its configuration again the last time it was to.
     failed_to_load: AtomicBool,
     gone: AtomicBool,
-}
-
-/// What runs in an engine that may connect.
-#[derive(Default)]
-struct OpenWork {
-    work: EngineWork,
-    /// The sessions it was of so far, each with those it works for. That never changes.
-    lineages: BTreeMap<SessionId, Vec<SessionId>>,
-}
-
-impl OpenWork {
-    /// Whether anything runs for `session` still, its subagents included.
-    fn is_at_work_for(&self, session: &SessionId) -> bool {
-        self.work.sessions().any(|at_work| {
-            at_work == session || self.lineages.get(at_work).is_some_and(|lineage| lineage.contains(session))
-        })
-    }
 }
 
 /// The tables an engine was handed since its start.
@@ -582,12 +564,14 @@ impl KnownEngine {
     }
 
     /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
-    /// calls another.
+    /// calls another, and one whose account is gone has an empty table until it has ended.
     fn table(&self, sources: &CredentialSources) -> Result<(CredentialsTable, Given), NoTable> {
-        let mut models = sources.models(self.account_epoch).ok_or(NoTable::AccountGone)?;
+        let Some(mut models) = sources.models(self.account_epoch) else {
+            return sources.table(ModelAccess::default(), Vec::new()).ok_or(NoTable);
+        };
         models.platform.take_if(|platform| Some(&platform.base_url) != self.endpoint.as_ref());
-        let connectors = sources.connectors(self.account_epoch).map_err(|_| NoTable::NotNow)?;
-        sources.table(models, connectors).ok_or(NoTable::NotNow)
+        let connectors = sources.connectors(self.account_epoch).map_err(|_| NoTable)?;
+        sources.table(models, connectors).ok_or(NoTable)
     }
 
     /// Gives it the table that counts now, which it takes for its next call.
@@ -617,10 +601,10 @@ impl KnownEngine {
         credentials: CredentialsTable,
         given: Given,
     ) -> Result<Arc<PushedRevision>, NoTable> {
-        let (process, _) = self.running.get().ok_or(NoTable::NotNow)?;
+        let (process, _) = self.running.get().ok_or(NoTable)?;
         let revision = handed.revision.saturating_add(1);
         let pushed = process.push_credentials(CredentialsSnapshot { revision, credentials });
-        let pushed = Arc::new(pushed.map_err(|_| NoTable::NotNow)?);
+        let pushed = Arc::new(pushed.map_err(|_| NoTable)?);
         *handed = Handed { last: given, revision, receipt: Some((Arc::clone(&pushed), Instant::now())) };
         Ok(pushed)
     }
@@ -630,7 +614,7 @@ impl KnownEngine {
     fn tell_credentials(self: &Arc<Self>, sources: &Arc<CredentialSources>, reply: SidecarReply) {
         let mut handed = lock(&self.handed);
         let table = self.table(sources);
-        let missing = table.as_ref().err() == Some(&NoTable::NotNow);
+        let missing = table.is_err();
         let answer = table.map_or(CredentialsReply::Unavailable, |(credentials, given)| {
             handed.last = given;
             CredentialsReply::Current(credentials)
@@ -668,7 +652,7 @@ impl KnownEngine {
         let handed = lock(&self.handed);
         match self.table(sources) {
             Ok((_, given)) => handed.last == given || self.is_gone(),
-            Err(missing) => missing == NoTable::AccountGone || self.is_gone(),
+            Err(NoTable) => self.is_gone(),
         }
     }
 
@@ -681,8 +665,7 @@ impl KnownEngine {
                     self.running.get().map(|(process, _)| process.notify(&reload));
                     return;
                 }
-                Err(NoTable::AccountGone) => return,
-                Ok(_) | Err(NoTable::NotNow) => {}
+                Ok(_) | Err(NoTable) => {}
             }
             let until = Instant::now() + pause;
             while !self.is_gone() && Instant::now() < until {
@@ -700,10 +683,18 @@ impl KnownEngine {
         }
     }
 
-    /// `session` and the ones it works for, as the engine itself has them.
-    fn lineage(&self, session: &EngineSessionRef) -> Option<Vec<SessionId>> {
+    /// The step a call goes back to that wants to leave the fence, as the engine itself has it.
+    fn origin(&self, asked: &UnfenceRequest) -> Option<WorkOrigin> {
         let (_, connection) = self.running.get()?;
-        connection.session_lineage(&SessionId::new(session.session_id.as_str()).ok()?, &session.directory)
+        let session = SessionId::new(asked.session.session_id.as_str()).ok()?;
+        connection.origin_of_call(&session, &asked.session.directory, &MessageId::new(asked.message_id.as_str()).ok()?)
+    }
+
+    /// Tells the engine what became of a connection nobody had allowed, for the assistant to read.
+    fn tell_of(&self, notice: EgressNotice) {
+        if let Some((process, _)) = self.running.get() {
+            process.notify(&HostNotice::Egress(notice)).ok();
+        }
     }
 
     /// Tells the engine the proxy of the user as it is now, for the call that is about to leave the fence.
@@ -725,16 +716,9 @@ impl KnownEngine {
             });
             runs == Some(false)
         };
-        let work = work.without(is_over);
-        for session in work.running().iter().map(RunningWork::session) {
-            if !lock(&self.work).lineages.contains_key(&session.session)
-                && let Some((_, connection)) = self.running.get()
-                && let Some(lineage) = connection.session_lineage(&session.session, session.directory.as_str())
-            {
-                lock(&self.work).lineages.insert(session.session.clone(), lineage);
-            }
-        }
-        let ok = lock(&self.work).work.take(self.generation.get(), seq, work);
+        // Asks the engine, so not under the lock.
+        let work = work.without(is_over).traced(|work| self.running.get()?.1.origin_of(work));
+        let ok = lock(&self.work).take(self.generation.get(), seq, work);
         self.vouch();
         NetworkActivityReply { seq, ok }
     }
@@ -755,18 +739,19 @@ impl KnownEngine {
     }
 
     fn turn_ended(&self, session: &SessionId) {
-        let leaves_work = lock(&self.work).is_at_work_for(session);
+        let leaves_work = lock(&self.work).is_for(session);
         lock(&self.sessions).turn_ended(session, leaves_work);
     }
 
-    /// Says whether its connections need a question now: that depends on what runs and on the tier of each.
+    /// Says what runs in it, and whether its connections need a question now: that depends on the step each goes
+    /// back to.
     fn vouch(&self) {
         let Some(egress) = &self.egress else { return };
         // Held until it was said, so that the last to look is the last to speak.
-        let open = lock(&self.work);
-        let sessions = lock(&self.sessions).clone();
-        let tier = |session: &SessionId| sessions.tier(open.lineages.get(session)?);
-        egress.set_pass_basis(self.generation, open.work.basis(tier).filter(|_| !self.is_gone()));
+        let work = lock(&self.work);
+        egress.set_running(self.generation, work.running().cloned().collect());
+        let basis = work.basis_by_step(&lock(&self.sessions)).filter(|_| !self.is_gone());
+        egress.set_pass_basis(self.generation, basis);
     }
 }
 
@@ -854,9 +839,8 @@ impl Question {
                 })
             }
             (SidecarInbound::Unfence(asked), Some((answers, admitted)), Some(engine)) => {
-                let lineage = || engine.lineage(&asked.session);
                 let sessions = || lock(&engine.sessions).clone();
-                let decided = answers.unfence(admitted, &engine.asking(), asked, lineage, sessions);
+                let decided = answers.unfence(admitted, &engine.asking(), asked, || engine.origin(asked), sessions);
                 if decided.0.is_ok() {
                     engine.tell_user_proxy();
                 }
@@ -1071,14 +1055,27 @@ impl EngineDesk {
         }
     }
 
-    /// The engine of `generation` broke. Whether a package it had loaded is to blame is the host's to
-    /// find out.
-    fn broke(&self, generation: EngineGeneration, reason: TripReason) {
-        self.forget(generation);
-        self.tell_loaded();
-        if let Some(admitted) = self.admitted() {
-            aside(admitted, move |(answers, admitted)| answers.engine_broke_admitted(&admitted, generation, reason))
-                .ok();
+    /// `engine` says with a sign of life which list of the packages it goes by and which plugins it would not run.
+    /// What the host has no leave to take in now, or comes while it takes in the last, is told with a later one.
+    fn hear(&self, engine: Arc<KnownEngine>, beat: EngineHeartbeat) {
+        let is_told = |told: &EngineHeartbeat| (told.revision, &told.refusals) == (beat.revision, &beat.refusals);
+        let is_news = engine.told.try_lock().is_ok_and(|told| !told.as_ref().is_some_and(is_told));
+        if is_news && let Some((answers, admitted)) = self.admitted() {
+            let tell = move |(engine, answers, admitted): (Arc<KnownEngine>, SidecarAnswers, _)| {
+                let mut told = lock(&engine.told);
+                if answers.engine_says(&admitted, engine.generation, &beat) {
+                    *told = Some(beat);
+                }
+            };
+            aside((engine, answers, admitted), tell).ok();
+        }
+    }
+
+    /// The start of the engine of `generation` broke. Whether a package it was loading is to blame is the host's to find
+    /// out, and it has before anybody hears that the start is over: what is left of the loads is not to blame.
+    fn start_broke(&self, generation: EngineGeneration, reason: TripReason) {
+        if let Some(answers) = self.answers.get() {
+            answers.engine_broke(generation, reason);
         }
     }
 }
@@ -1097,6 +1094,7 @@ impl SidecarHost for EngineDesk {
         let credentials = Arc::clone(&self.credentials);
         let Some(reply) = reply else {
             match (message, engine) {
+                (SidecarInbound::Heartbeat(beat), Some(engine)) => self.hear(engine, beat),
                 (SidecarInbound::CredentialsUnavailable, Some(engine)) => engine.recover(&credentials),
                 (SidecarInbound::FolderReady(ready), Some(engine)) => {
                     lock(&engine.opened).push_back(ready.directory);
@@ -1177,12 +1175,15 @@ impl SidecarHost for EngineDesk {
         }
     }
 
+    /// The watcher may take the time it needs: this thread has nothing more to read.
     fn engine_lost(&self, lost: EngineLost) {
+        let generation = lost.report.generation;
+        self.forget(generation);
+        self.tell_loaded();
         let watcher = lock(&self.watcher).clone();
         if let Some(watcher) = watcher {
-            watcher.engine_lost(lost.report.generation);
+            watcher.engine_lost(generation);
         }
-        self.broke(lost.report.generation, TripReason::SidecarUnexpectedExit);
     }
 }
 
@@ -1280,9 +1281,8 @@ impl FenceInputs {
         spec.free_places.extend_from_slice(places);
         spec.loopback_egress_proxy_port = *proxy_port;
         let profile = compile_seatbelt_profile(&spec).ok()?;
-        let own = spec.engine_storage.into_iter().chain([spec.scratch]);
-        let writable = spec.writable_roots.into_iter().chain(own).collect();
-        Some((profile.text, WriteFence { revision: 0, writable, free: spec.free_places }))
+        let (writable, free) = spec.into_writes();
+        Some((profile.text, WriteFence { revision: 0, writable, free }))
     }
 }
 
@@ -1411,168 +1411,17 @@ fn fetched_providers(bytes: &[u8]) -> Option<Value> {
     serde_json::from_slice(bytes).ok()
 }
 
-/// What the installed packages mean for an engine that starts now, read from the same snapshot the
-/// extension goes by and as it reads it (`buildIndex` of `extension-runtime-snapshot-read.ts`): a broken
-/// file means nothing at all, and a package it would not trust brings nothing here either.
-#[derive(Debug, Default)]
-struct LivePackages {
-    /// The folder of every skill that is installed, switched on and not quarantined.
-    skills: BTreeSet<String>,
-    /// The computer-use package that comes with the application is enabled.
-    computer_use: bool,
+/// What the installed packages mean for an engine that starts now. Of a list that cannot be read nothing counts, as for
+/// the extension, which reads the same one.
+fn live_packages(layout: &ResolvedDataLayout) -> PublishedList {
+    read_published(layout.path(LayoutKey::RuntimeSnapshot)).unwrap_or_default()
 }
 
-impl LivePackages {
-    fn of(snapshot: &Value) -> Self {
-        let list = |name: &str| snapshot.get(name).and_then(Value::as_array);
-        let revision =
-            snapshot.get("revision").and_then(Value::as_u64).filter(|revision| *revision <= MAX_SAFE_INTEGER);
-        let (Some(1), Some(_), Some(packages), Some(_), Some(folders)) = (
-            snapshot.get("v").and_then(Value::as_u64),
-            revision,
-            list("packages"),
-            list("projectTrust"),
-            list("enabledSkillDirs"),
-        ) else {
-            return Self::default();
-        };
-        let whole = packages.iter().filter(|package| is_whole(package));
-        let whole: Vec<_> = whole.map(|package| (package_key(package), package)).collect();
-        // Of several that claim to be the same package none is taken, nor one that names a skill file twice.
-        let claims = |key: &str| whole.iter().filter(|(known, _)| known == key).count();
-        let distinct = |package: &Value| {
-            let mut files = BTreeSet::new();
-            live_entries(package, "skill").all(|skill| files.insert(string_at(skill, "/sourcePath")))
-        };
-        let trusted: Vec<_> = whole.iter().filter(|(key, package)| claims(key) == 1 && distinct(package)).collect();
-        let projected: BTreeSet<_> = trusted
-            .iter()
-            .flat_map(|(key, package)| {
-                live_entries(package, "skill").map(move |skill| (key.as_str(), short_hash(string_at(skill, "/id"))))
-            })
-            .collect();
-        let live = |folder: &&str| {
-            let folder = Path::new(folder);
-            let name = |path: &Path| path.file_name().and_then(|name| name.to_str()).map(str::to_owned);
-            let package = folder.parent().and_then(name);
-            package.zip(name(folder)).is_some_and(|(package, skill)| projected.contains(&(package.as_str(), skill)))
-        };
-        let scoped = |folder: &&Value| {
-            folder
-                .get("scope")
-                .is_some_and(|scope| scope == "global" || scope.get("scopeKey").is_some_and(Value::is_string))
-        };
-        let folders = folders.iter().filter(scoped).filter_map(|folder| folder.get("dir")?.as_str());
-        let computer_use = trusted.iter().any(|(_, package)| {
-            string_at(package, "/packageId") == COMPUTER_USE_PACKAGE
-                && string_at(package, "/provider") == "bundled"
-                && live_entries(package, "mcp").any(|entry| string_at(entry, "/sourceName") == COMPUTER_USE_CONNECTOR)
-        });
-        Self { skills: folders.filter(live).map(str::to_owned).collect(), computer_use }
-    }
-}
-
-/// `Number.MAX_SAFE_INTEGER`.
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
-
-/// What the installed packages mean now. Without a readable snapshot there are none, as for the extension.
-fn live_packages(layout: &ResolvedDataLayout) -> LivePackages {
-    let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(layout.path(LayoutKey::RuntimeSnapshot)) else {
-        return LivePackages::default();
-    };
-    serde_json::from_slice(&bytes).map_or_else(|_| LivePackages::default(), |snapshot| LivePackages::of(&snapshot))
-}
-
-/// The text at `at`; nothing of a package that [`is_whole`] is read as empty when it is not.
-fn string_at<'a>(of: &'a Value, at: &str) -> &'a str {
-    of.pointer(at).and_then(Value::as_str).unwrap_or_default()
-}
-
-/// The entries of `package` of this kind that are switched on and not quarantined.
-fn live_entries<'a>(package: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
-    let is = |item: &Value, field: &str, expected: bool| item.get(field) == Some(&Value::Bool(expected));
-    let entries = package.get("entries").and_then(Value::as_array).into_iter().flatten();
-    let live = entries.filter(move |item| is(item, "enabled", true) && is(item, "tripped", false));
-    live.filter_map(|item| item.get("entry")).filter(move |entry| string_at(entry, "/kind") == kind)
-}
-
-/// `sha256` hex of `text`, cut to what the layout names folders with (`packageKey`,
-/// `skillProjectionLeaf`).
-fn short_hash(text: &str) -> String {
-    let mut hex = Sha256Digest::hash_bytes(text.as_bytes()).to_hex();
-    hex.truncate(32);
-    hex
-}
-
-fn package_key(package: &Value) -> String {
-    let scope = package.pointer("/scope/scopeKey").map_or("global", |_| "project");
-    short_hash(&format!("{scope}\n{}\n{}", string_at(package, "/scope/scopeKey"), string_at(package, "/packageId")))
-}
-
-/// Whether `package` is a whole record of an installed package (`validPackage` of the same reader).
-fn is_whole(package: &Value) -> bool {
-    let texts = |of: &Value, names: &[&str]| names.iter().all(|name| of.get(name).is_some_and(Value::is_string));
-    let record = |name: &str| package.get(name).and_then(Value::as_object);
-    let list = |name: &str| package.get(name).and_then(Value::as_array);
-    // What may be absent; `null` is not.
-    let maybe = |name: &str, valid: &dyn Fn(&Map<String, Value>) -> bool| match package.get(name) {
-        None => true,
-        Some(value) => value.as_object().is_some_and(valid),
-    };
-    let reference = |value: &Value| {
-        let file = value.as_str().and_then(|value| value.strip_prefix("{file:")?.strip_suffix('}'));
-        file.is_some_and(|file| !file.is_empty() && !file.contains('}'))
-    };
-    let (Some(entries), Some(grants), Some(host_code)) =
-        (list("entries"), list("grants"), package.get("hostCode").and_then(Value::as_bool))
-    else {
-        return false;
-    };
-    let switches =
-        |item: &Value| ["enabled", "tripped"].iter().all(|name| item.get(name).is_some_and(Value::is_boolean));
-    let entry = |item: &Value| switches(item) && item.get("hostName").is_none_or(Value::is_string);
-    let scope = package.get("scope");
-    texts(package, &["packageId", "name", "provider", "packageRoot", "pluginData", "manifestDigest"])
-        && scope.is_some_and(|scope| scope == "global" || texts(scope, &["scopeKey", "projectPath"]))
-        && entries.iter().all(entry)
-        && entries_have_a_known_shape(entries)
-        && list("secrets").is_some()
-        && record("options").is_some()
-        && record("secretRefs").is_some_and(|references| references.values().all(reference))
-        && grants.iter().all(Value::is_string)
-        && (!host_code || grants.iter().any(|grant| grant == "host-code"))
-        && maybe("mcpVersions", &|versions| versions.values().all(Value::is_string))
-        && maybe("defaults", &|defaults| defaults.get("agent").is_none_or(Value::is_string))
-        && maybe("executables", &|files| {
-            files.iter().all(|(name, path)| is_executable_name(name) && path.as_str().is_some_and(is_below_a_package))
-        })
-}
-
-/// Whether the package grammar knows the shape of every entry. What the grammar says of a whole
-/// definition is not asked: the snapshot carries its entries only.
-fn entries_have_a_known_shape(entries: &[Value]) -> bool {
-    let definitions = entries.iter().map(|item| item.get("entry").cloned().unwrap_or_default());
-    let of_an_entry = |error: &KernelError| {
-        error.path.strip_prefix("/entries/").is_some_and(|place| match error.code {
-            KernelErrorCode::UnknownField => true,
-            KernelErrorCode::Schema => !place.contains('/'),
-            _ => false,
-        })
-    };
-    let judged = decode_package(&json!({ "entries": definitions.collect::<Vec<_>>() }));
-    judged.err().is_none_or(|errors| !errors.iter().any(of_an_entry))
-}
-
-/// `pluginExecutableName` of the kernel.
-fn is_executable_name(name: &str) -> bool {
-    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
-    name.len() <= 63 && name.starts_with(|first: char| first.is_ascii_lowercase()) && name.bytes().all(plain)
-}
-
-/// `pluginRelativePath` of the kernel.
-fn is_below_a_package(path: &str) -> bool {
-    let drive = path.as_bytes().get(1) == Some(&b':') && path.starts_with(|first: char| first.is_ascii_alphabetic());
-    !drive && !path.contains(['\0', '\\']) && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+/// The computer-use package that comes with the application is on.
+fn has_computer_use(packages: &PublishedList) -> bool {
+    let is_connector = |entry: &Value| entry.get("sourceName").is_some_and(|name| name == COMPUTER_USE_CONNECTOR);
+    let of_ours = packages.packages.iter().filter(|package| package.provider() == "bundled");
+    of_ours.filter(|package| package.id() == COMPUTER_USE_PACKAGE).any(|package| package.live("mcp").any(is_connector))
 }
 
 /// The directories one engine works in, as they really are.
@@ -1687,7 +1536,7 @@ impl ManagedEngineActivator {
         let mut plan = DriverPlan::of(resources.unwrap_or_default(), keeps, config.home.clone());
         plan.program = program.unwrap_or(plan.program);
         let layout = layout.clone();
-        ComputerDriver::new(plan, move || live_packages(&layout).computer_use, shows)
+        ComputerDriver::new(plan, move || has_computer_use(&live_packages(&layout)), shows)
     }
 
     /// The same, which has the pinned files its connectors need fetched by `fetcher`. Without one only those that
@@ -2041,6 +1890,7 @@ impl ManagedEngineActivator {
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
+            told: Mutex::default(),
             endpoints: FileMark::of(self.layout.path(LayoutKey::CustomProviders)),
             waits_for_another: AtomicBool::new(false),
             failed_to_load: AtomicBool::new(false),
@@ -2106,8 +1956,10 @@ impl ManagedEngineActivator {
         let code = match ended {
             Ok(Ok(started)) => return Ok(started),
             Ok(Err(failure)) => {
-                if let Some(reason) = broken_by(&failure.cause) {
-                    self.desk.broke(start.generation, reason);
+                // One nobody waits for any more was to end.
+                let reason = broken_by(&failure.cause).filter(|_| !start.cancel.is_cancelled());
+                if let Some(reason) = reason {
+                    self.desk.start_broke(start.generation, reason);
                 }
                 failure_code(&failure.cause)
             }
@@ -2269,7 +2121,7 @@ impl EngineControlPort for WatchedPrompts {
                 (session, tier, MessageId::new(item.as_str()).ok())
             }
             // The engine names what it sums up.
-            EngineControl::Compact { session, tier: Some(tier) } => (session, tier, None),
+            EngineControl::Compact { session, tier: Some(tier), .. } => (session, tier, None),
             _ => return control(),
         };
         self.watch(session, tier.agent_name(), message.as_ref(), control, |sent| {
@@ -2343,12 +2195,12 @@ impl EngineActivatorPort for ManagedEngineActivator {
         }
         let Plan { spec, mut known, fence } = self.plan(start)?;
         known.loaded = AtomicU64::new(changes);
-        let LivePackages { skills, computer_use } = live_packages(&self.layout);
-        self.hand_over_user_config(skills, builtin)?;
+        let packages = live_packages(&self.layout);
+        self.hand_over_user_config(packages.skill_folders(), builtin)?;
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
             cloud_ready: self.desk.cloud_ready(&known.asking()),
-            computer_use,
+            computer_use: has_computer_use(&packages),
         })?;
         self.pin_catalog(start.generation)?;
         let copied = copy_before_change(&self.chats, &self.config.install, self.clock.as_ref());
@@ -2372,6 +2224,15 @@ impl EngineActivatorPort for ManagedEngineActivator {
             let process = process.clone();
             documents.speak_by(Box::new(move |notice| drop(process.notify(&HostNotice::Document(notice)))));
         }
+        if let Some(egress) = self.egress.get() {
+            let of = Arc::downgrade(&known);
+            let tell = move |notice| {
+                if let Some(engine) = of.upgrade() {
+                    engine.tell_of(notice);
+                }
+            };
+            egress.speak_to(start.generation, Arc::new(tell));
+        }
         process.notify(&HostNotice::NetworkAttached).ok();
         if lock(&known.handed).last.table.is_none() {
             known.recover(&self.desk.credentials);
@@ -2382,7 +2243,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
             self.have_loaded(
                 &known,
                 changed,
-                &self.hand_over_user_config(live_packages(&self.layout).skills, self.desk.builtin_config()),
+                &self.hand_over_user_config(live_packages(&self.layout).skill_folders(), self.desk.builtin_config()),
             );
         }
         self.desk.tell_loaded();
@@ -2450,7 +2311,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
-        Some(self.known(instance)?.running.get()?.0.heartbeats())
+        let known = self.known(instance)?;
+        let (process, _) = known.running.get()?;
+        Some(process.heartbeats())
     }
 
     fn end_hung(&self, instance: EngineInstanceId) {
@@ -2497,7 +2360,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if lock(&self.desk.engines).is_empty() {
             return HandOver::NoneRuns;
         }
-        self.hand_over_user_config(live_packages(&self.layout).skills, builtin).unwrap_or(HandOver::Failed)
+        self.hand_over_user_config(live_packages(&self.layout).skill_folders(), builtin).unwrap_or(HandOver::Failed)
     }
 
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
@@ -2530,12 +2393,16 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn refresh_models(&self, instance: EngineInstanceId) {
         let Some(engine) = self.known(instance) else { return };
         let sources = &self.desk.credentials;
-        let Some(models) = sources.models(engine.account_epoch) else { return };
+        let Some(models) = sources.models(engine.account_epoch) else {
+            // It ends for that, and until then carries nothing of whoever is gone.
+            engine.keep_current(sources).ok();
+            return;
+        };
         if engine.has_expired(&models) || engine.is_of_another(&models, sources) || self.keeps_a_folder(&engine) {
             return;
         }
         // The credentials of a connector are no reason for another engine: it gets them when they can be told.
-        if let Ok(false) | Err(NoTable::NotNow) = engine.keep_current(sources) {
+        if let Ok(false) | Err(NoTable) = engine.keep_current(sources) {
             engine.recover(sources);
         }
     }
@@ -2545,7 +2412,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if engines.is_empty() {
             return None;
         }
-        let handed = self.hand_over_user_config(live_packages(&self.layout).skills, builtin);
+        let handed = self.hand_over_user_config(live_packages(&self.layout).skill_folders(), builtin);
         engines.iter().for_each(|engine| self.have_loaded(engine, change, &handed));
         Some(change)
     }
@@ -2595,7 +2462,7 @@ pub(crate) mod tests {
     use std::io::Read;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome, ReloadReport};
+    use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome, PluginRefusal, ReloadReport};
     use codepuppy_platform::{ManagedChild, ProcessSpec};
 
     use super::super::terminals::tests::sh;
@@ -2646,6 +2513,7 @@ pub(crate) mod tests {
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
+            told: Mutex::default(),
             endpoints: FileMark::of(Path::new("")),
             waits_for_another: AtomicBool::new(false),
             failed_to_load: AtomicBool::new(false),
@@ -2676,6 +2544,25 @@ pub(crate) mod tests {
             let report = ReloadReport { request: EngineReload::Packages { change }, outcome };
             let message = SidecarInbound::Reloaded(report);
             self.0.receive(SidecarCall { generation: Self::GENERATION, message, reply: None });
+        }
+
+        /// It says with a sign of life which published `list` it goes by and which plugins it did `not_run`.
+        pub(crate) fn says(&self, list: Option<u64>, not_run: &[PluginRefusal]) {
+            let beat = EngineHeartbeat { monotonic_ms: 1, active_turns: 0, refusals: not_run.to_vec(), revision: list };
+            let message = SidecarInbound::Heartbeat(beat);
+            self.0.receive(SidecarCall { generation: Self::GENERATION, message, reply: None });
+        }
+
+        /// The same with every sign of life, until the host has taken it in.
+        pub(crate) fn keeps_saying(&self, list: Option<u64>, not_run: &[PluginRefusal]) {
+            let engine = lock(&self.0.engines).get(&Self::GENERATION).cloned().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let is_told = |told: &EngineHeartbeat| (told.revision, &told.refusals[..]) == (list, not_run);
+            while !lock(&engine.told).as_ref().is_some_and(is_told) {
+                assert!(Instant::now() < deadline, "{list:?} {not_run:?}");
+                self.says(list, not_run);
+                thread::sleep(Duration::from_millis(2));
+            }
         }
 
         /// It ended, and none has taken its place.

@@ -26,9 +26,9 @@ use crate::multiplexer::{
     DiagnosticRing, InboundControl, MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome,
 };
 use crate::sidecar_wire::{
-    CredentialsReply, CredentialsSnapshot, EngineHeartbeat, EngineRuntime, FatalStartupError, FenceRevision,
-    HostNotice, HostReply, InboundRequestLedger, PermissionStep, PinnedFileProgress, ReplyTicket, SidecarInbound,
-    SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
+    CredentialsReply, CredentialsSnapshot, EngineRuntime, FatalStartupError, FenceRevision, HostNotice, HostReply,
+    InboundRequestLedger, PermissionStep, PinnedFileProgress, ReplyTicket, SidecarInbound, SidecarReady, StartCommand,
+    UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, answer_model_suggestion, decode_inbound,
     decode_permission_step, kind, send_progress, send_reply,
 };
 
@@ -257,7 +257,6 @@ struct State {
     outcomes: HashMap<u64, Option<RequestOutcome>>,
     /// Requests of the host that ended without their answer.
     unconfirmed: usize,
-    heartbeat: Option<EngineHeartbeat>,
     heartbeats: u64,
     /// Streams someone holds or is about to be given, by channel.
     streams: HashMap<u32, Inbox>,
@@ -349,6 +348,12 @@ impl Shared {
                 (Err(error), _) => self.note(&format!("an engine diagnostic was not taken: {error}")),
             };
         }
+        if control.kind == kind::MODEL_SUGGESTION {
+            return match answer_model_suggestion(&mut state.mux, control) {
+                Ok(frame) => state.queue(&frame),
+                Err(error) => self.note(&format!("a suggested model was not judged: {error}")),
+            };
+        }
         let inbound = match decode_inbound(control) {
             Ok(inbound) => inbound,
             // Its sender gives up on its own; nothing is guessed on its behalf.
@@ -368,10 +373,9 @@ impl Shared {
                 }
                 return;
             }
-            SidecarInbound::Heartbeat(beat) => {
-                state.heartbeat = Some(*beat);
+            SidecarInbound::Heartbeat(_) => {
                 state.heartbeats += 1;
-                return;
+                None
             }
             SidecarInbound::UnattendedAck(ack) => {
                 return match state.unattended.accept_ack(ack) {
@@ -534,7 +538,6 @@ impl Link {
                 started: Startup::Waiting,
                 outcomes: HashMap::new(),
                 unconfirmed: 0,
-                heartbeat: None,
                 heartbeats: 0,
                 streams: HashMap::new(),
                 next_stream: stream::FIRST_CHANNEL,
@@ -701,10 +704,6 @@ impl Link {
 
     pub fn unconfirmed(&self) -> usize {
         self.shared.state().unconfirmed
-    }
-
-    pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
-        self.shared.state().heartbeat
     }
 
     pub fn heartbeats(&self) -> u64 {

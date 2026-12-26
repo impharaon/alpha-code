@@ -24,6 +24,24 @@ export async function resolvePackageModel(context: Pick<Plugin.Context, "model">
   return model.providerID + "/" + model.id
 }
 
+/** The model of a chat as a subagent of it is given it. OpenAI's `persistent` reasoning stays with the chat, as in the `subagent` tool itself. */
+export function handedOn(ref: { readonly providerID: string; readonly id: string; readonly variant?: string }) {
+  const isOwn = !ref.variant || ref.variant === "default" || (ref.providerID === "openai" && ref.variant === "persistent")
+  return `${ref.providerID}/${ref.id}${isOwn ? "" : "#" + ref.variant}`
+}
+
+/** Whether a model of the provider `named`, which the user did not choose, counts in a chat on `chat` (`suggestion_counts` of `codepuppy-models`). */
+export type SuggestionCounts = (input: { chat: string; named: string }) => Promise<boolean>
+
+/** {@link resolvePackageModel} for a chat nobody chose a model for: it would run on the default, and an extension does not change who pays. */
+export async function suggestedPackageModel(context: Pick<Plugin.Context, "model">, hint: ModelHint | undefined, counts: SuggestionCounts, log: (line: string) => void) {
+  const model = await resolvePackageModel(context, hint, log)
+  const chat = model && (await context.model.default()).data
+  const named = model?.slice(0, model.indexOf("/"))
+  if (!chat || !named || named === chat.providerID || (await counts({ chat: chat.providerID, named }))) return model
+  log("Package model hint " + model + " would change who pays; using the current default")
+}
+
 export async function packageEffortVariant(context: Pick<Plugin.Context, "model">, ref: { readonly providerID: string; readonly id: string }, effort: NonNullable<Invocation["effort"]>, log: (line: string) => void) {
   const model = (await context.model.list()).data.find(model => model.providerID === ref.providerID && model.id === ref.id)
   const exact = model?.variants.find(variant => variant.id === effort)

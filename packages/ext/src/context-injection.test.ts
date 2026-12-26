@@ -192,7 +192,8 @@ describe("② alpha 注册的每个载上下文通路都有咽喉", () => {
     // 压缩与 generate 请求也带工具(`session/model-request.ts`),工具策略在组装器之前把被停用的工具摘掉(policy/index.ts
     // `pruneDenied`,#2022):两条钩子上是同一个回调,它不写上下文;起标题请求不带工具,没有它。
     const [context, compaction, generate, title] = REQUEST_HOOKS.map((name) => recorded.hooks[`session.${name}`] ?? [])
-    expect(context).toHaveLength(10)
+    // 只由「子代理已取消」叫醒的一轮先等停止(stopped-subagents.ts)也是单独一个回调,它不写上下文。
+    expect(context).toHaveLength(11)
     const [assemble, fitOutput] = title!
     expect(title).toHaveLength(2)
     expect(context!.filter(callback => callback === assemble)).toHaveLength(1)
@@ -1181,8 +1182,8 @@ describe("AC3 库存:一处列全,快照逐字节比对(codepuppy-check 第 [12/
   })
 })
 
- test("联网 notice 按五种情形各一句,每句的 system 与 result 登记共用同一说明(#1757)", () => {
-  const situations = ["waiting", "user-denied", "non-public", "timed-out", "unavailable"]
+test("联网 notice 按六种情形各一句,每句的 system 与 result 登记共用同一说明(#1757)", () => {
+  const situations = ["waiting", "user-denied", "non-public", "this-computer", "timed-out", "unavailable"]
   const rows = CONTEXT_INJECTIONS.filter((entry) => entry.id.startsWith("network.egress.notice."))
   expect(rows.map((row) => [row.id, row.sink])).toEqual(
     situations.flatMap((situation) => [[`network.egress.notice.${situation}.system`, "system"], [`network.egress.notice.${situation}.result`, "tool-failure"]]),

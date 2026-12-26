@@ -1,8 +1,10 @@
 //! The fence, the credentials and the calls that leave the fence, against the parsers of the sidecar.
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{ApprovalRequestId, MessageId, SessionId};
+use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_permissions::egress_documents::EgressSessionRef;
-use codepuppy_permissions::network_activity::{RunningWork, WorkReport};
+use codepuppy_permissions::egress_notice::EgressWord;
+use codepuppy_permissions::network_activity::{RunningWork, WorkKind, WorkReport};
 use codepuppy_permissions::unfence::UnfenceRefusal;
 
 use super::*;
@@ -170,31 +172,75 @@ fn the_extension_reads_the_generation_and_the_reload_it_is_sent() {
     assert!(nobody.is_err(), "there is no engine to tell");
 }
 
-#[test]
-fn a_report_of_what_may_connect_names_its_sessions_and_is_confirmed_by_its_number() {
+/// A call and a shell of one session, as the extension names them and as the host has them.
+fn at_work() -> ([Value; 2], [RunningWork; 2]) {
     let session = json!({ "generation": 1, "sessionID": "ses_1", "directory": "/w" });
     let mut call = session.clone();
     call.as_object_mut().unwrap().extend([("messageID".into(), json!("msg_1")), ("callID".into(), json!("call_1"))]);
     let tool = json!({ "kind": "tool", "invocationID": "i", "ref": call, "tool": "shell" });
     let shell = json!({ "kind": "shell", "session": session, "shellID": "s" });
-    let of = || EgressSessionRef {
+    let of = EgressSessionRef {
         generation: 1,
         session: SessionId::new("ses_1").unwrap(),
         directory: CanonicalDirectory::new("/w").unwrap(),
     };
-    let called = || RunningWork::Tool { invocation: "i".to_owned(), session: of() };
-    let runs = || RunningWork::Shell { shell: "s".to_owned(), session: of() };
+    let called = WorkKind::Tool {
+        invocation: "i".to_owned(),
+        message: MessageId::new("msg_1").unwrap(),
+        call: "call_1".to_owned(),
+        tool: "shell".to_owned(),
+    };
+    let runs = [called, WorkKind::Shell("s".to_owned())].map(|kind| RunningWork::new(kind, of.clone()));
+    ([tool, shell], runs)
+}
+
+/// The words the assistant is told by the side, which the extension takes in this form alone.
+#[test]
+fn the_extension_reads_what_became_of_a_connection_and_whom_it_concerns() {
+    let (activities, to) = at_work();
+    let words = [
+        (EgressWord::Waiting, "waiting", None),
+        (EgressWord::UserDenied, "denied", Some("user-denied")),
+        (EgressWord::NonPublic, "denied", Some("non-public")),
+        (EgressWord::ThisComputer, "denied", Some("this-computer")),
+        (EgressWord::TimedOut, "timed-out", None),
+        (EgressWord::Allowed, "allowed", None),
+    ];
+    let mut mux = mux();
+    let sent = words.map(|(word, ..)| {
+        let request = ApprovalRequestId::new("net_1").unwrap();
+        let destination = EgressDestination::new("a.test", 443).unwrap();
+        let notice = EgressNotice { request, destination, word, to: to.to_vec() };
+        ts_body(&HostNotice::Egress(notice).encode(&mut mux).unwrap())
+    });
+    for (sent, (_, state, detail)) in sent.iter().zip(words) {
+        let mut wanted = json!({
+            "type": "codepuppy.network.notice", "requestID": "net_1", "destination": { "host": "a.test", "port": 443 },
+            "state": state, "attribution": "unknown", "activities": activities,
+            "sessions": [{ "generation": 1, "sessionID": "ses_1", "directory": "/w" }],
+        });
+        if let Some(detail) = detail {
+            wanted["detail"] = json!(detail);
+        }
+        assert_eq!(*sent, wanted);
+    }
+    assert_eq!(parsed_by(&sent.clone().map(|sent| ("parseNetworkOutbound", sent))), sent);
+}
+
+#[test]
+fn a_report_of_what_may_connect_names_its_sessions_and_is_confirmed_by_its_number() {
+    let ([tool, shell], [called, runs]) = at_work();
 
     let one = json!({ "type": "codepuppy.network.activity", "id": 7, "seq": 3, "op": "enter", "activity": tool });
-    let report = NetworkActivityReport { seq: 3, work: WorkReport::Began(called()) };
+    let report = NetworkActivityReport { seq: 3, work: WorkReport::Began(called.clone()) };
     assert_eq!(taken("codepuppy.network.activity", one.clone()), Ok(SidecarInbound::NetworkActivity(report)));
     let over = json!({ "type": "codepuppy.network.activity", "id": 7, "seq": 3, "op": "leave", "activity": shell });
-    let report = NetworkActivityReport { seq: 3, work: WorkReport::Ended(runs()) };
+    let report = NetworkActivityReport { seq: 3, work: WorkReport::Ended(runs.clone()) };
     assert_eq!(taken("codepuppy.network.activity", over), Ok(SidecarInbound::NetworkActivity(report)));
     let all = json!({
         "type": "codepuppy.network.snapshot", "id": 7, "generation": 1, "seq": 4, "activities": [tool, shell],
     });
-    let report = NetworkActivityReport { seq: 4, work: WorkReport::All(vec![called(), runs()]) };
+    let report = NetworkActivityReport { seq: 4, work: WorkReport::All(vec![called, runs]) };
     assert_eq!(
         taken("codepuppy.network.snapshot", json!({ "message": all })),
         Ok(SidecarInbound::NetworkActivity(report))

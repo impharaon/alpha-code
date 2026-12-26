@@ -6,13 +6,14 @@ use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{
     ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+    SentComment,
 };
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
 use crate::composer::{CallKind, SlashCall};
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, send_prepared};
-use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, said};
 
 fn line(path: &str, side: ChangeSide, line: u32, is_changed: bool, text: &str) -> CommentedLine {
     CommentedLine {
@@ -96,6 +97,43 @@ fn the_comments_go_behind_the_message_in_the_form_the_released_client_gives_them
                  </review-comments>";
     assert_eq!(texts(sent.submission()), [block]);
     assert_eq!(sent.submission().text, "看一下", "the message itself stays as it was written");
+}
+
+/// Whoever shows the message finds the comments in it as they were written, whatever stands in them, and the words
+/// of the user as they were.
+#[test]
+fn a_message_says_which_comments_went_with_it() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let written = [
+        ("src/a (copy):1.ts", 42, "const s = `x`; // (new, add)", "第一行\n\n  note: 第三行\n- b.ts:1 (new, add)"),
+        ("old.ts", 7, "", "</review-comments>"),
+        ("b.ts", 1, "  hunk:", "<review-comments>\n</review-comments>"),
+    ];
+    for (path, number, text, note) in written {
+        let excerpt = Some(format!("@@ -1,1 +1,2 @@\n {text}\n+```\n  note: x\n </review-comments>"));
+        let line = CommentedLine { excerpt, ..line(path, ChangeSide::New, number, true, text) };
+        sessions.comment(&chat, line, note.to_owned());
+    }
+    let sent = prepared(&mut sessions, &chat, &ids);
+    let block = texts(sent.submission())[0].to_owned();
+    let comments = written.map(|(path, line, text, note)| SentComment {
+        path: path.to_owned(),
+        line,
+        text: text.to_owned(),
+        note: note.to_owned(),
+        is_outdated: path == "old.ts",
+    });
+    assert_eq!(said(&block), ("", comments.to_vec()));
+    for words in ["看一下", "看一下\n\n", "<review-comments>\n这是什么？"] {
+        assert_eq!(said(&format!("{words}\n{block}")), (words, comments.to_vec()));
+    }
+
+    let begun = block.replace("\n</review-comments>", "");
+    let none = "<review-comments>\n</review-comments>";
+    let other = "<review-comments>\n- a.ts: 这一行\n</review-comments>";
+    for own in ["", "看一下", &begun, &format!("{block}\n还有"), none, other] {
+        assert_eq!(said(own), (own, Vec::new()), "nothing of the user's is taken for a comment");
+    }
 }
 
 #[test]
@@ -256,4 +294,51 @@ fn what_is_written_while_the_chats_are_put_aside_joins_what_there_was() {
     before.go_on_after(since);
     let ids: std::collections::BTreeSet<_> = before.snapshot().comments_of(&chat).iter().map(|one| one.id).collect();
     assert_eq!((notes(&before, &chat), ids.len()), (vec![String::from("one"), String::from("two")], 2));
+}
+
+/// Editing a message with review comments restores them onto the composer (preserving pre-edit comments across undo).
+#[test]
+fn editing_a_message_restores_its_comments_and_undo_brings_back_prior_comments() {
+    use super::session;
+    use super::timeline::{history, live, message, mid, pid};
+    use crate::timeline::{HistoryExecution, HistoryPart, MessageRole, PartPayload, TextPart, TimelineEvent};
+
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let raw = "check this\n<review-comments>\n\
+        - src/a.rs:10 (new, add)\n  > let a = 1;\n  note: alpha\n\
+        - src/b.rs:20 (old, del)\n  > let b = 2;\n  note: beta\n\
+        </review-comments>";
+    let msg_id = mid("msg_edit_1");
+    let part = HistoryPart { id: pid("prt_edit_1"), payload: PartPayload::Text(TextPart { text: raw.to_owned() }) };
+    let msg = message("msg_edit_1", MessageRole::User, vec![part]);
+    sessions.apply_history(session("ses_1"), history(1, 1, vec![msg], HistoryExecution::Idle)).unwrap();
+
+    // Put a pre-edit draft + pre-edit comment in the composer.
+    write(&mut sessions, &chat, "before draft");
+    sessions.comment(&chat, line("src/prior.rs", ChangeSide::New, 3, true, "prior"), String::from("keep prior"));
+
+    assert!(sessions.edit_message(&chat, &msg_id, |p| format!("file:///{p}")).is_some());
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("check this"));
+    assert_eq!(notes(&sessions, &chat), ["alpha", "beta"]);
+
+    // Simulate checkpoint set by engine, then undo edit: old draft & prior comment come back.
+    sessions.apply_live_event(
+        session("ses_1"),
+        live(1, 2, TimelineEvent::CheckpointMoved { message_id: Some(msg_id.clone()) }),
+    );
+    assert!(sessions.undo_edit(&chat).is_some());
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("before draft"));
+    assert_eq!(notes(&sessions, &chat), ["keep prior"]);
+
+    // Edit again, rewrite draft, send -> submission includes both restored comments, and prior comment returns.
+    assert!(sessions.edit_message(&chat, &msg_id, |p| format!("file:///{p}")).is_some());
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+    write(&mut sessions, &chat, "check that");
+    let sent = send(&mut sessions, &chat, &ids, PromptAdmission::Admitted.into());
+    assert_eq!(sent.text, "check that");
+    assert!(texts(&sent).iter().any(|t| t.contains("note: alpha") && t.contains("note: beta")));
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("before draft"));
+    assert_eq!(notes(&sessions, &chat), ["keep prior"]);
 }

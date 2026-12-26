@@ -8,7 +8,7 @@ use super::{ScriptedEngine, dir, key, session};
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::{Command, ControlFailure, Elicitation, ElicitationEdit, ElicitationState, ElicitationVerdict};
-use crate::{ElicitationReply, ReconcileOutcome};
+use crate::{ElicitationReply, Helper, ReconcileOutcome};
 
 /// The form of `packages/ui-mac/src/renderer/features/session-dock/form-fields.test.ts` with the other
 /// kinds of `packages/schema/src/form.ts`.
@@ -223,7 +223,7 @@ fn a_question_that_is_over_leaves_nothing_waiting() {
     for chat in ["ses_1", "ses_2"] {
         sessions.apply(Command::ChatOpened { session: session(chat), directory: dir() }).unwrap();
     }
-    for (form, owner) in [("frm_1", "ses_1"), ("frm_2", "ses_1"), ("frm_3", "global"), ("frm_4", "ses_of_a_helper")] {
+    for (form, owner) in [("frm_1", "ses_1"), ("frm_2", "ses_1"), ("frm_3", "global"), ("frm_4", "ses_of_nobody")] {
         ask(&mut sessions, form, owner, fields);
     }
     assert_eq!(
@@ -254,4 +254,32 @@ fn a_question_that_is_over_leaves_nothing_waiting() {
         sessions.apply(Command::StreamReconnected { generation }).unwrap();
         assert_eq!(sessions.snapshot().elicitations.len(), left);
     }
+}
+
+/// It stands in the chat the subagent works for and in no other one, and is over for that chat when it goes on.
+#[test]
+fn a_question_of_a_subagent_stands_in_the_chat_it_works_for() {
+    let mut sessions = SessionService::new();
+    for chat in ["ses_1", "ses_2"] {
+        sessions.apply(Command::ChatOpened { session: session(chat), directory: dir() }).unwrap();
+    }
+    for (helper, works_for) in [("ses_a", "ses_1"), ("ses_b", "ses_a")] {
+        let helper = Helper { session: session(helper), works_for: session(works_for), title: None };
+        sessions.apply(Command::HelperFound(helper)).unwrap();
+    }
+    ask(&mut sessions, "frm_1", "ses_b", r#"[{ "key": "name", "type": "string" }]"#);
+    let shown = |sessions: &SessionService| {
+        let snapshot = sessions.snapshot();
+        let chats = [Some(session("ses_1")), Some(session("ses_2")), None];
+        chats.map(|chat| snapshot.elicitation_in(chat.as_ref()).map(|asked| asked.state))
+    };
+    assert_eq!(shown(&sessions), [Some(ElicitationState::Waiting), None, None]);
+    sessions
+        .apply(Command::ElicitationSettled { id: id("frm_1"), resolution: ElicitationResolution::TimedOut })
+        .unwrap();
+    assert_eq!(shown(&sessions), [Some(ElicitationState::TimedOut), None, None]);
+    let (chat, engine) = (key(1, Some("ses_1")), ScriptedEngine::new([], ReconcileOutcome::Absent));
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("继续") }).unwrap();
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &SequentialIdMint::default()).unwrap();
+    assert_eq!(shown(&sessions), [None, None, None]);
 }

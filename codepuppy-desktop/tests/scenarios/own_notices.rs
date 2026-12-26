@@ -26,10 +26,10 @@ use codepuppy_desktop::application::system::alerts::Alert;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, NoticeClicks, Notices, Surface, WindowShell};
 use codepuppy_engine::{EngineApproval, EngineLiveNotification};
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
-use codepuppy_session::ListedChat;
 use codepuppy_session::timeline::{
     EventSeq, LiveEvent, LiveOutcome, PartPayload, TextPart, TimelineEvent, TurnErrorPart,
 };
+use codepuppy_session::{Helper, ListedChat};
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::Runtime;
 use codepuppy_workspace::{ClearLevel, ClearPhase};
@@ -117,9 +117,14 @@ impl Chat {
     }
 
     fn asks(&self, request: &str, action: &str, resource: &str) {
+        self.asks_from(&self.session, request, action, resource);
+    }
+
+    /// The same for what works in `session`.
+    fn asks_from(&self, session: &SessionId, request: &str, action: &str, resource: &str) {
         self.outside.engine.live.report(EngineLiveNotification::ApprovalAsked(EngineApproval {
             request: ApprovalRequestId::new(request).unwrap(),
-            session: self.session.clone(),
+            session: session.clone(),
             fence: self.fence.clone(),
             directory: Ok(self.outside.config().workspace.unwrap()),
             action: action.to_owned(),
@@ -236,6 +241,40 @@ fn what_the_user_sees_or_did_themselves_is_not_told() {
     assert_eq!(chat.hears(), (vec![], vec![]));
 }
 
+/// A subagent goes on after the turn that sent it out. The chat has answered once it is there with what the subagent
+/// found, and not before. What a subagent waits for is the chat's, and the notice leads there.
+#[test]
+fn a_subagent_is_told_of_as_the_chat_it_works_for() {
+    let mut chat = Chat::begun("notices-subagent");
+    let helper = SessionId::new("ses_helper").unwrap();
+    let title = Some(String::from("Checks the figures"));
+    let sent_out = Helper { session: helper.clone(), works_for: chat.session.clone(), title };
+    chat.outside.engine.live.report(EngineLiveNotification::HelperStarted(sent_out));
+    chat.settles();
+    chat.says("ses_helper", TimelineEvent::ExecutionStarted { turn_id: None });
+    chat.answers(None);
+    assert_eq!(chat.hears(), (vec![], vec![]), "it goes on with what the subagent finds");
+    chat.sets(SettingsAction::SetNotification(AlertKind::Errors, true));
+    chat.answers(Some("模型服务没有回应"));
+    assert_eq!(chat.hears(), (notice("对话出错了", "模型服务没有回应"), sound("nope-03")), "that is over either way");
+
+    chat.asks_from(&helper, "per_1", "edit", "notes.md");
+    chat.settles();
+    let target = chat.told.notices.lock().unwrap()[0].target.clone();
+    let folder = chat.outside.config().workspace;
+    assert_eq!(target, NotificationTarget::Chat { session: chat.session.clone(), folder });
+    assert_eq!(chat.hears(), (notice("有操作等待你批准", "改文件"), sound("staplebops-02")));
+    chat.looks(true);
+    chat.asks_from(&helper, "per_2", "edit", "notes.md");
+    assert_eq!(chat.hears(), (vec![], sound("staplebops-02")), "the window in front has the card");
+    chat.looks(false);
+
+    chat.says("ses_helper", TimelineEvent::ExecutionIdle);
+    assert_eq!(chat.hears(), (vec![], vec![]), "whoever it works for tells how it ended");
+    chat.answers(None);
+    assert_eq!(chat.hears(), (notice("助手已完成回答", ""), sound("staplebops-01")));
+}
+
 /// The engine ended before the turn did. What works for another chat or for an automation is told by whom it works for.
 #[test]
 fn a_turn_that_is_cut_off_is_told_once_as_one_that_failed() {
@@ -279,18 +318,46 @@ fn what_a_chat_comes_to_is_told_while_a_window_without_it_is_in_front() {
         assert_eq!(sounds, ["staplebops-01", "staplebops-02"], "it is heard wherever the user is");
         notices.into_iter().map(|(title, _)| title).collect::<Vec<_>>()
     };
+    // Another window in the same project shows the approval card, so only the answer is notified;
+    // a window in another project sees neither, so both are notified.
+    let answer_only = ["助手已完成回答"];
     let both = ["助手已完成回答", "有操作等待你批准"];
 
     looks_at(&mut chat, true);
-    assert_eq!(told(&mut chat), both, "nobody sees the first window");
+    assert_eq!(told(&mut chat), answer_only, "a focused window in the same project sees the approval card");
     looks_at(&mut chat, false);
     assert!(told(&mut chat).is_empty(), "the user looks at it");
 
-    // The first window begins a new chat.
+    // The first window begins a new chat (still in the same project).
     chat.host.open_chat_session(chat.window, None).unwrap();
     assert!(told(&mut chat).is_empty(), "its sidebar says how the chat is");
     looks_at(&mut chat, true);
-    assert_eq!(told(&mut chat), both);
+    assert_eq!(told(&mut chat), answer_only);
+
+    // Move the second window to another project: now it sees neither the answer nor the approval card.
+    let other_dir = TempRoot::new("notices-other-project", BuildChannel::Dev);
+    std::fs::create_dir_all(&other_dir.path).unwrap();
+    let other_canon = std::fs::canonicalize(&other_dir.path).unwrap();
+    chat.host
+        .workspace_action(
+            other,
+            feature_workspace::FeatureAction::OpenDirectory { path: other_canon.to_str().unwrap().to_owned() },
+        )
+        .unwrap();
+    chat.settles();
+    assert_eq!(chat.host.chat(other).unwrap().directory.as_str(), other_canon.to_str().unwrap());
+    assert_eq!(told(&mut chat), both, "a window in another project sees neither the answer nor the approval");
+
+    // Move the second window back to the original project before clicking the notice and opening the session there.
+    let original_dir = chat.outside.config().workspace.unwrap();
+    chat.host
+        .workspace_action(
+            other,
+            feature_workspace::FeatureAction::OpenDirectory { path: original_dir.as_str().to_owned() },
+        )
+        .unwrap();
+    chat.settles();
+    assert_eq!(chat.host.chat(other).unwrap().directory, original_dir);
 
     let session = chat.session.clone();
     let shown = |chat: &Chat, window| chat.host.chat(window).unwrap().session;

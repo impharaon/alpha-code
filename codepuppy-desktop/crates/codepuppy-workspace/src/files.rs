@@ -111,6 +111,13 @@ pub struct GitHunk {
     pub lines: Vec<(GitLineKind, String)>,
 }
 
+impl GitHunk {
+    /// How many diff lines this truncation marker stands for (`… +N`); `None` for a normal hunk.
+    pub fn omitted_lines(&self) -> Option<usize> {
+        self.lines.is_empty().then(|| self.header.strip_prefix("… +")?.parse().ok()).flatten()
+    }
+}
+
 /// Why an adapter did not read or write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FileFailure {
@@ -778,6 +785,18 @@ mod tests {
         fn prefix(&self, _: &CanonicalDirectory) -> Result<String, GitError> {
             Err(GitError::NoRepository)
         }
+    }
+
+    #[test]
+    fn omitted_lines_parses_only_empty_truncation_markers() {
+        let marker = GitHunk { header: String::from("… +101"), lines: Vec::new() };
+        assert_eq!(marker.omitted_lines(), Some(101));
+        let real =
+            GitHunk { header: String::from("@@ -1,2 +1,3 @@"), lines: vec![(GitLineKind::Added, String::from("hi"))] };
+        assert_eq!(real.omitted_lines(), None);
+        let non_empty_marker =
+            GitHunk { header: String::from("… +5"), lines: vec![(GitLineKind::Context, String::from("x"))] };
+        assert_eq!(non_empty_marker.omitted_lines(), None);
     }
 
     #[test]

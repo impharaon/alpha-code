@@ -1989,7 +1989,8 @@ mod tests {
             let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
             let composition =
                 crate::compose_with_sealer(&layout, &EngineStorageRoots::IsolatedUnderDataRoot, Arc::new(Reversible))
-                    .unwrap();
+                    .unwrap()
+                    .with_package_sealer(Arc::new(Reversible));
             self.engines.services.get_or_init(|| composition.layout.path(LayoutKey::CustomProviders).to_path_buf());
             let mut environment = HostEnvironment::system(|_| None);
             environment.clock = self.clock.clone();

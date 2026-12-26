@@ -20,7 +20,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// How far a noted start may be from what the system says: it counts whole seconds, and a note is
 /// written a moment after the start.
-const SAME_START_MS: u64 = 5_000;
+pub(super) const SAME_START_MS: u64 = 5_000;
 
 /// The most a look at the system may print: the command lines of everything this user runs.
 const PRINTED_CAP: usize = 16 * 1024 * 1024;
@@ -58,7 +58,7 @@ impl StartedProcess {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     u64::try_from(now.as_millis()).unwrap_or(u64::MAX)
 }
@@ -130,8 +130,12 @@ fn marked(row: &str, mark: &str, own: u32, now: u64) -> Option<(u32, u64)> {
 }
 
 fn print(program: &Path, args: &[&str]) -> Option<RunOutput> {
+    print_within(program, args, SIGNAL_TIMEOUT)
+}
+
+pub(super) fn print_within(program: &Path, args: &[&str], timeout: Duration) -> Option<RunOutput> {
     let args = args.iter().map(OsString::from).collect();
-    let tool = ToolRun { program, args, stdin: Vec::new(), timeout: SIGNAL_TIMEOUT, stdout_cap: PRINTED_CAP };
+    let tool = ToolRun { program, args, stdin: Vec::new(), timeout, stdout_cap: PRINTED_CAP };
     run(tool).ok().filter(|printed| !printed.truncated)
 }
 
@@ -179,7 +183,7 @@ fn started_of(row: &str, now: u64) -> Option<(u32, u64)> {
 }
 
 /// `[[days-]hours:]minutes:seconds`.
-fn elapsed_seconds(printed: &str) -> Option<u64> {
+pub(super) fn elapsed_seconds(printed: &str) -> Option<u64> {
     let (days, time) = printed.split_once('-').unwrap_or(("0", printed));
     let within = time.split(':').try_fold(0, |larger, part| Some(larger * 60 + part.parse::<u64>().ok()?));
     Some(days.parse::<u64>().ok()? * 86_400 + within?)

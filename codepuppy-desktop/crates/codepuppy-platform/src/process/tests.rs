@@ -201,12 +201,14 @@ fn scripted(exits_at_check: Option<u32>, exits_when_killed: bool, forced: TreeSi
     let tree = Scripted { exits_at_check, exits_when_killed, forced, checks: 0, killed: false, calls: calls.clone() };
     let child = ManagedChild {
         tree: Box::new(tree),
+        tracker: ProcessGroupTracker::default(),
         pid: 1,
         stdin: None,
         stdout: None,
         stderr: None,
         exited: None,
         tree_ended: false,
+        stop_failed: false,
     };
     (child, calls)
 }
@@ -269,4 +271,127 @@ fn the_windows_orphan_script_ends_only_children_of_this_leader_and_confirms_it()
     assert!(script.contains("if (@(Left).Count -eq 0) { exit 0 }") && script.ends_with("exit 1"));
     assert!(script.starts_with("$ErrorActionPreference='Stop';"), "a failed query is not an empty answer");
     assert!(!script.contains('"') && !script.contains('\n'), "one argument without quoting of its own");
+}
+
+#[cfg(unix)]
+struct KillGroup(u32);
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", self.0)]).output();
+            let _ = Command::new("/bin/kill").args(["-KILL", "--", &self.0.to_string()]).output();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pgid_of(pid: u32) -> Option<u32> {
+    let output = Command::new("/bin/ps").args(["-o", "pgid=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_leader_that_already_exited_still_asks_its_leftover_child_before_killing_it() {
+    let dir = std::env::temp_dir().join(format!("cp-proc-exited-ask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ready = dir.join("ready");
+    let term = dir.join("term");
+    let script = format!(
+        "/bin/sh -c 'trap \"printf term > \\\"$2\\\"; exit 0\" TERM; printf ready > \"$1\"; /bin/sleep 30 & wait' \
+         _ '{}' '{}' </dev/null >/dev/null 2>&1 & echo $!; \
+         while [ ! -f '{}' ]; do /bin/sleep 0.01; done; exit 0",
+        ready.display(),
+        term.display(),
+        ready.display()
+    );
+    let mut child = ManagedChild::spawn(&ProcessSpec::new("/bin/sh", &dir).arg("-c").arg(script)).unwrap();
+    let mut line = String::new();
+    BufReader::new(child.take_stdout().unwrap()).read_line(&mut line).unwrap();
+    let leftover: u32 = line.trim().parse().unwrap();
+    let _guard = KillGroup(child.pid());
+    let _guard_leftover = KillGroup(leftover);
+    assert!(gone_within(child.pid(), Duration::from_secs(3)), "the leader exited before stop");
+    assert!(alive(leftover), "the leftover child still runs");
+
+    let outcome = child.stop(Duration::from_secs(3));
+    assert!(matches!(outcome, StopOutcome::AlreadyExited(_)), "{outcome:?}");
+    assert!(gone_within(leftover, Duration::from_secs(3)), "the leftover child ended");
+    assert_eq!(
+        std::fs::read_to_string(&term).unwrap_or_default(),
+        "term",
+        "leftover child must be asked with SIGTERM before SIGKILL"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_detached_child_and_grandchild_end_with_their_leader_without_touching_others() {
+    let dir = std::env::temp_dir().join(format!("cp-proc-detached-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pids_file = dir.join("pids");
+    let term_file = dir.join("term");
+    let inner = format!(
+        "trap 'printf term > \"{term}\"; kill $GRAND 2>/dev/null; exit 0' TERM; \
+         /bin/sleep 30 & GRAND=$!; printf '%s %s\\n' $$ $GRAND > \"{pids}\"; wait",
+        term = term_file.display(),
+        pids = pids_file.display(),
+    );
+    let outer = format!("set -m; /bin/sh -c '{}' </dev/null >/dev/null 2>&1 & wait", inner.replace('\'', "'\\''"));
+    let mut leader = ManagedChild::spawn(&ProcessSpec::new("/bin/sh", &dir).arg("-c").arg(outer)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (detached_child, grandchild) = loop {
+        if let Ok(text) = std::fs::read_to_string(&pids_file) {
+            let mut parts = text.split_whitespace();
+            if let (Some(c), Some(g)) =
+                (parts.next().and_then(|s| s.parse().ok()), parts.next().and_then(|s| s.parse().ok()))
+            {
+                break (c, g);
+            }
+        }
+        assert!(Instant::now() < deadline, "detached child never wrote pids");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let _guard_c = KillGroup(detached_child);
+    let _guard_g = KillGroup(grandchild);
+    assert_eq!(pgid_of(detached_child), Some(detached_child), "child leads its own process group");
+    assert_ne!(detached_child, leader.pid());
+    assert!(alive(detached_child) && alive(grandchild));
+
+    let mut bystander = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let outcome = leader.stop(Duration::from_secs(3));
+    assert!(matches!(outcome, StopOutcome::Drained(_) | StopOutcome::Killed), "{outcome:?}");
+    assert!(gone_within(detached_child, Duration::from_secs(3)), "detached child must end with leader");
+    assert!(gone_within(grandchild, Duration::from_secs(3)), "grandchild must end with leader");
+    assert_eq!(
+        std::fs::read_to_string(&term_file).unwrap_or_default(),
+        "term",
+        "detached child must be asked with SIGTERM first"
+    );
+    assert!(alive(bystander.id()), "a process the leader did not start must stay alive");
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tracked_group_whose_pid_was_reused_by_another_process_is_not_signalled() {
+    use std::os::unix::process::CommandExt;
+
+    let mut unrelated = Command::new("/bin/sleep");
+    unrelated.arg("30").process_group(0);
+    let mut unrelated = unrelated.spawn().unwrap();
+    let mut leader = ManagedChild::spawn(&ProcessSpec::new("/bin/sleep", std::env::temp_dir()).arg("30")).unwrap();
+    // Simulate a stale tracked group recorded 60 seconds before the unrelated process started.
+    leader.group_tracker().track_with_start(unrelated.id(), left_behind::now_ms().saturating_sub(60_000));
+    assert!(matches!(leader.stop(Duration::from_secs(3)), StopOutcome::Drained(_)));
+    assert!(alive(unrelated.id()), "a process started at another time must not be signalled");
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
 }

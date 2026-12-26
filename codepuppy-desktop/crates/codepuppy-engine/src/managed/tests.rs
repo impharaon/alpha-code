@@ -1031,7 +1031,8 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
         stdout: child.take_stdout().unwrap(),
         stderr: child.take_stderr().unwrap(),
     };
-    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone()).unwrap();
+    let groups = child.group_tracker();
+    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone(), groups).unwrap();
     link.start(&launch.command).unwrap();
     eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
     // Closes the engine's input, as the end of this process would.
@@ -1848,4 +1849,123 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
     assert!(matches!(report.process, StopOutcome::AlreadyExited(status) if status.success()), "{report:?}");
     assert!(!group_runs(process.pid()) && !listens(&engine));
+}
+
+fn pid_alive(pid: u32) -> bool {
+    let output = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+fn pid_pgid(pid: u32) -> Option<u32> {
+    let output = Command::new("/bin/ps").args(["-o", "pgid=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+/// Connectors, plug-in hosts and shell commands run in detached process groups below the engine.
+/// Across planned end, crash and silence they are asked first (SIGTERM) and killed after the
+/// engine's own grace period if they ignore it, while unrelated processes stay untouched.
+#[test]
+fn an_engine_ending_ends_its_detached_child_and_grandchild_first_asked_then_killed() {
+    let bench = Bench::new("descendants");
+    let mut bystander = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let _bystander_guard = EndsWithItsTest(bystander.id());
+
+    let mut generation = 0u64;
+    for ending in ["planned", "crash", "silent"] {
+        for stubborn in [false, true] {
+            generation += 1;
+            let case_dir = bench.root.join(format!("{ending}-{stubborn}"));
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let pids_path = case_dir.join("pids.json");
+            let child_term = case_dir.join("child-term");
+            let grand_term = case_dir.join("grand-term");
+            let grand_js = format!(
+                "import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({grand_term:?}, 'term'); if (!{stubborn}) process.exit(0) }})\n\
+                 const tmp = {pids_path:?} + '.tmp'\n\
+                 writeFileSync(tmp, JSON.stringify({{ child: Number(process.env.CHILD_PID), grandchild: process.pid }}))\n\
+                 renameSync(tmp, {pids_path:?})\n\
+                 setInterval(() => {{}}, 60_000)"
+            );
+            let grand_file = case_dir.join("grand.mjs");
+            std::fs::write(&grand_file, grand_js).unwrap();
+            let child_js = format!(
+                "import {{ spawn }} from 'node:child_process'\n\
+                 import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({child_term:?}, 'term'); if (!{stubborn}) process.exit(0) }})\n\
+                 spawn(process.execPath, [{grand_file:?}], {{ stdio: 'ignore', env: {{ ...process.env, CHILD_PID: String(process.pid) }} }})\n\
+                 setInterval(() => {{}}, 60_000)"
+            );
+            let child_file = case_dir.join("child.mjs");
+            std::fs::write(&child_file, child_js).unwrap();
+            let entry = bench.entry(&format!(
+                "import {:?}\n\
+                 import {{ spawn }} from 'node:child_process'\n\
+                 process.parentPort.on('message', ({{ data }}) => {{\n\
+                   if (data.told === 'spawn-tree') spawn(process.execPath, [{child_file:?}], {{ detached: true, stdio: 'ignore' }}).unref()\n\
+                 }})",
+                format!("file://{}", fixture("protocol-engine.mjs").display()),
+            ));
+            let spec = ManagedEngineSpec { generation: EngineGeneration::new(generation), entry, ..bench.spec() };
+            let started = bench.supervisor.start(&spec).unwrap();
+            tell(&started.process, "spawn-tree", None);
+            eventually("child and grandchild wrote pids", || pids_path.is_file());
+            let pids: Value = serde_json::from_slice(&std::fs::read(&pids_path).unwrap()).unwrap();
+            let child_pid = pids["child"].as_u64().unwrap() as u32;
+            let grand_pid = pids["grandchild"].as_u64().unwrap() as u32;
+            let _child_guard = EndsWithItsTest(child_pid);
+            let _grand_guard = EndsWithItsTest(grand_pid);
+            assert_eq!(pid_pgid(child_pid), Some(child_pid), "{ending}/{stubborn}: child is its own group");
+            assert_ne!(child_pid, started.process.pid());
+            assert!(pid_alive(child_pid) && pid_alive(grand_pid), "{ending}/{stubborn}: both run");
+
+            let before_lost = lock(&bench.host.lost).len();
+            let begun = Instant::now();
+            match ending {
+                "planned" => {
+                    let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
+                    assert!(report.is_released(), "{ending}/{stubborn}: {report:?}");
+                }
+                "crash" => {
+                    assert!(started.connection.send(&EngineRequest::get(&["test", "exit"])).is_err());
+                    eventually("crash reported", || lock(&bench.host.lost).len() > before_lost);
+                }
+                "silent" => {
+                    let asking = thread::spawn({
+                        let connection = started.connection.clone();
+                        move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+                    });
+                    eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+                    started.process.give_up();
+                    eventually("silence reported", || lock(&bench.host.lost).len() > before_lost);
+                    assert!(asking.join().unwrap());
+                }
+                _ => unreachable!(),
+            }
+            let elapsed = begun.elapsed();
+            assert!(!group_runs(started.process.pid()), "{ending}/{stubborn}: engine group gone");
+            assert!(!pid_alive(child_pid) && !group_runs(child_pid), "{ending}/{stubborn}: detached child must end");
+            assert!(!pid_alive(grand_pid), "{ending}/{stubborn}: grandchild must end");
+            assert_eq!(
+                std::fs::read_to_string(&child_term).unwrap_or_default(),
+                "term",
+                "{ending}/{stubborn}: child must receive SIGTERM first"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&grand_term).unwrap_or_default(),
+                "term",
+                "{ending}/{stubborn}: grandchild must receive SIGTERM first"
+            );
+            if stubborn {
+                assert!(
+                    elapsed >= TERMINATE_GRACE,
+                    "{ending}/{stubborn}: stubborn descendants must get engine grace ({elapsed:?})"
+                );
+            }
+            assert!(pid_alive(bystander.id()), "{ending}/{stubborn}: unrelated process untouched");
+        }
+    }
+    let _ = bystander.kill();
+    let _ = bystander.wait();
 }

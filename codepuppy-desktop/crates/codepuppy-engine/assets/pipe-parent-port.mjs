@@ -10,6 +10,7 @@
 //
 // The password and the first credentials arrive in the `start` message and stay in this process. Every later
 // question for credentials goes to the host: only it knows the ones that count at that moment.
+import { ChildProcess } from "node:child_process"
 import { Console } from "node:console"
 import { EventEmitter } from "node:events"
 import { writeSync } from "node:fs"
@@ -63,15 +64,27 @@ for (const listening of process.listeners("newListener")) {
 
 /** Not 0 once this side knows that the host is gone. */
 const hostLost = new Int32Array(new SharedArrayBuffer(4))
+/** Detached child process groups started by this engine, shared with `endWithoutHost`. */
+const MAX_TRACKED_GROUPS = 256
+const trackedGroups = new Int32Array(new SharedArrayBuffer(MAX_TRACKED_GROUPS * 4))
 
 /**
  * Ends this process and what it started once the host is gone and the grace is over. It runs on a thread of its own and
  * has only what it is given: the one everything else runs on may stand, in a loop or in a call that does not return.
  */
 function endWithoutHost() {
-  const { hostLost, host, look, grace } = require("node:worker_threads").workerData
+  const { hostLost, host, look, grace, trackedGroups } = require("node:worker_threads").workerData
   while (process.ppid === host && Atomics.wait(hostLost, 0, 0, look) === "timed-out");
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, grace)
+  for (let index = 0; index < trackedGroups.length; index += 1) {
+    const pgid = Atomics.load(trackedGroups, index)
+    if (pgid <= 0) continue
+    try {
+      process.kill(-pgid, "SIGKILL")
+    } catch {
+      // Already gone, or no group of its own.
+    }
+  }
   try {
     process.kill(-process.pid, "SIGKILL")
   } catch {
@@ -84,7 +97,7 @@ const watch = new Worker(`(${endWithoutHost})()`, {
   eval: true,
   // None of the options of this process, among them this very script.
   execArgv: [],
-  workerData: { hostLost, host: process.ppid, look: HOST_LOOK_MS, grace: HOST_GONE_GRACE_MS },
+  workerData: { hostLost, host: process.ppid, look: HOST_LOOK_MS, grace: HOST_GONE_GRACE_MS, trackedGroups },
 })
 watch.on("error", (error) => console.error("nobody looks for the host any more:", error))
 watch.unref()
@@ -146,6 +159,59 @@ let notices = 0
 /** Requests that the entry tells apart by a string of its own. */
 let namedRequests = 0
 const notice = (kind, body) => control(kind, pipeId("notice", ++notices), body)
+
+// Keep children off the binary control pipe (fd 0/1) and report every detached child process group
+// synchronously to the host so connectors, plug-in hosts and commands always end with the engine.
+const spawnChild = ChildProcess.prototype.spawn
+
+function safeStdioEntry(entry, index) {
+  if (entry === "inherit") return index === 0 ? "ignore" : index === 1 ? 2 : "inherit"
+  if (entry === 0 || entry === process.stdin || (entry && typeof entry === "object" && entry.fd === 0)) {
+    return "ignore"
+  }
+  if (entry === 1 || (entry && typeof entry === "object" && entry.fd === 1)) return 2
+  return entry
+}
+
+function safeStdio(stdio) {
+  if (stdio === "inherit") return ["ignore", 2, 2]
+  if (!Array.isArray(stdio)) return stdio
+  let changed = false
+  const mapped = stdio.map((entry, index) => {
+    const next = safeStdioEntry(entry, index)
+    if (next !== entry) changed = true
+    return next
+  })
+  return changed ? mapped : stdio
+}
+
+function trackGroupSlot(pgid) {
+  for (let index = 0; index < trackedGroups.length; index += 1) {
+    if (Atomics.compareExchange(trackedGroups, index, 0, pgid) === 0) return index
+  }
+  return -1
+}
+
+ChildProcess.prototype.spawn = function spawnTracked(options) {
+  const stdio = safeStdio(options?.stdio)
+  const next = stdio === options?.stdio ? options : { ...options, stdio }
+  const result = spawnChild.call(this, next)
+  if (next?.detached && Number.isInteger(this.pid) && this.pid > 0) {
+    const pgid = this.pid
+    const slot = process.platform !== "win32" ? trackGroupSlot(pgid) : -1
+    if (generation !== undefined) notice("engine.process-group", { pgid })
+    if (slot >= 0) {
+      this.once("close", () => {
+        try {
+          process.kill(-pgid, 0)
+        } catch (error) {
+          if (error?.code === "ESRCH") Atomics.compareExchange(trackedGroups, slot, pgid, 0)
+        }
+      })
+    }
+  }
+  return result
+}
 
 // ── the engine this process runs ──────────────────────────────────────────────────────────────
 

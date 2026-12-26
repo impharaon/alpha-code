@@ -121,6 +121,8 @@ pub mod kind {
     pub const HEARTBEAT: &str = "engine.heartbeat";
     /// Only from an engine that has it, and only because `assets/pipe-parent-port.mjs` names it.
     pub const PERMISSION_STEP: &str = "engine.permission.v1";
+    /// Reported synchronously by `assets/pipe-parent-port.mjs` when the engine starts a detached process group.
+    pub const PROCESS_GROUP: &str = "engine.process-group";
     pub const WRITE_PROBE: &str = "write-probe";
     pub const FATAL_STARTUP_ERROR: &str = "fatal-startup-error";
     // Family 2.
@@ -1994,6 +1996,20 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
 /// families: nothing the engine does or asks for depends on it.
 pub fn decode_permission_step(control: &InboundControl) -> Result<PermissionStep, WireError> {
     family2::<PermissionStepBody>(control)?.check(control.request_id)
+}
+
+#[derive(Deserialize)]
+struct ProcessGroupBody {
+    pgid: u32,
+}
+
+/// Decodes a detached child process group reported by `assets/pipe-parent-port.mjs`.
+pub fn decode_process_group(control: &InboundControl) -> Result<u32, WireError> {
+    let body: ProcessGroupBody = decode_body(&control.kind, &control.payload)?;
+    if body.pgid == 0 {
+        return Err(WireError::InvalidField("pgid"));
+    }
+    Ok(body.pgid)
 }
 
 /// The providers of the model the chat runs on and of the one that was named for it.

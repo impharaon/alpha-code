@@ -328,6 +328,12 @@ impl ConversationScope {
             // Hearing back cannot fail.
             self.session.apply(answered).ok();
         }
+        if let EngineControl::Compact { session, tier, .. } = &control {
+            let answered =
+                codepuppy_session::Command::CompactAnswered { session: session.clone(), tier: *tier, result };
+            // Hearing back cannot fail.
+            self.session.apply(answered).ok();
+        }
         self.controls.push((control, result));
     }
 

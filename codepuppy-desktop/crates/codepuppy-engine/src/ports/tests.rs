@@ -675,6 +675,92 @@ fn a_waiting_message_goes_out_in_the_tier_that_shows() {
     assert_eq!(asked(PermissionTier::ReadOnly, build.clone(), false), (false, vec![readonly, build], agent));
 }
 
+/// Engine half for I-41 tier enforcement: when an earlier unanswered prompt may have left the session in
+/// `codepuppy-unsandboxed`, SendNow, Compact and Submit each switch the session agent to the user's choice
+/// BEFORE starting the turn (and Compact rolls the agent back if compaction fails).
+#[test]
+fn send_now_compact_and_submit_switch_off_unsandboxed_before_running() {
+    const AGENT: &str = "POST /api/session/ses_1/agent";
+    const GO_ON: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    const COMPACT: &str = "POST /api/session/ses_1/compact";
+    const PROMPT: &str = "POST /api/session/ses_1/prompt";
+
+    // 1) SendNow: session is in FullUnsandboxed, user picked Ask -> switches to Ask BEFORE interrupt/steer.
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": UNSANDBOXED_AGENT })),
+            GO_ON => ok(json!({ "interrupted": true })),
+            _ => no_content(),
+        });
+        assert_eq!(external(&server).control(&send_now(Some(PermissionTier::Ask), true)), Ok(()));
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, GO_ON].contains(&&**line));
+        assert_eq!((agents, first), (vec![json!(ASK_AGENT)], Some(AGENT.to_owned())));
+    }
+
+    // 2) Compact: session is in FullUnsandboxed, user picked Ask -> switches to Ask BEFORE POST /compact,
+    // and rolls back to FullUnsandboxed if POST /compact fails.
+    for (compact_ok, expected_agents) in
+        [(true, vec![json!(ASK_AGENT)]), (false, vec![json!(ASK_AGENT), json!(UNSANDBOXED_AGENT)])]
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": UNSANDBOXED_AGENT })),
+            "GET /api/session/ses_1/inbox" => ok(json!([])),
+            COMPACT if compact_ok => no_content(),
+            COMPACT => error(500, "UnknownError"),
+            _ => no_content(),
+        });
+        let control = EngineControl::Compact {
+            session: SessionId::new("ses_1").unwrap(),
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+            tier: Some(PermissionTier::Ask),
+        };
+        assert_eq!(external(&server).control(&control).is_ok(), compact_ok);
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, COMPACT].contains(&&**line));
+        assert_eq!(
+            (agents, first),
+            (expected_agents, Some(AGENT.to_owned())),
+            "compact_ok={compact_ok}: must switch to Ask before compacting"
+        );
+    }
+
+    // 3) Submit: session is in FullUnsandboxed, user picked Auto -> switches to build BEFORE POST /prompt.
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({
+                "id": "ses_1",
+                "agent": UNSANDBOXED_AGENT,
+                "location": { "directory": "/work/repo" }
+            })),
+            PROMPT => admitted(request),
+            _ => no_content(),
+        });
+        let submission = PromptSubmissionSnapshot {
+            message_id: MessageId::new("msg_3").unwrap(),
+            session_id: Some(SessionId::new("ses_1").unwrap()),
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+            delivery: PromptDelivery::Queue,
+            text: String::from("next"),
+            parts: Vec::new(),
+            agent: Some(String::from("build")),
+            tier: Some(PermissionTier::Auto),
+            model: None,
+            variant: None,
+        };
+        assert_eq!(external(&server).submit(&submission), PromptAdmission::Admitted);
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, PROMPT].contains(&&**line));
+        assert_eq!((agents, first), (vec![json!("build")], Some(AGENT.to_owned())));
+    }
+}
+
 /// The turn is ended before the message goes out: one that had taken it in would be ended with it. Whoever let it
 /// steer, and once it is in the chat, it needs no more. The statuses are those of
 /// `packages/server/src/handlers/session.ts`.

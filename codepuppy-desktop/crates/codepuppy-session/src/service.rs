@@ -47,6 +47,7 @@ use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports,
     PromptReconcilePort, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
+    tier_of_submission, wider_tier,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -413,13 +414,13 @@ impl SessionService {
             }
             Command::SendNow { key, directory, item } => {
                 let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
-                let last = self.snapshot.last_agents.get(&session);
-                let submitted = last.map(|last| PermissionTier::from_agent_name(last.agent.as_deref()));
-                let is_chosen = self.snapshot.chosen_tiers.get(&key).is_some_and(|tier| submitted != Some(*tier));
                 let tier = self.snapshot.tier(&key);
+                let is_chosen = tier.is_some_and(|want| self.snapshot.needs_tier_switch(&key, want));
                 let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
-                let request = SendNow { key, session, directory, item, tier, is_chosen };
+                let request = SendNow { key, session: session.clone(), directory, item: item.clone(), tier, is_chosen };
                 if let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? {
+                    let seq = self.next_tier_seq();
+                    self.snapshot.pending_send_now_seq.insert((session, item), seq);
                     self.effects.push(SessionEffect::Dock(effect));
                 }
             }
@@ -427,8 +428,20 @@ impl SessionService {
                 if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
                     timeline.dock_mut().send_now_answered(&item);
                 }
+                let seq = self.snapshot.pending_send_now_seq.remove(&(session.clone(), item.clone()));
                 if let (Some(tier), Ok(())) = (tier.filter(|_| is_chosen), result) {
-                    self.tier_submitted(&key, &session, &item, tier);
+                    let seq = seq.unwrap_or_else(|| self.next_tier_seq());
+                    self.confirm_tier(Some(&key), &session, Some(&item), tier, seq);
+                }
+            }
+            Command::CompactAnswered { session, tier, result } => {
+                let pending = self.snapshot.pending_compact_tier.remove(&session);
+                if let (Some(tier), Ok(())) = (tier, result) {
+                    let (key, seq) = match pending {
+                        Some((key, seq)) => (Some(key), seq),
+                        None => (None, self.next_tier_seq()),
+                    };
+                    self.confirm_tier(key.as_ref(), &session, None, tier, seq);
                 }
             }
             Command::RequestStop { session } => {
@@ -446,7 +459,11 @@ impl SessionService {
                     self.snapshot.unsent.forget(session);
                 }
             }
-            Command::AccountChanged => self.snapshot.timelines.clear(),
+            Command::AccountChanged => {
+                self.snapshot.timelines.clear();
+                self.snapshot.pending_send_now_seq.clear();
+                self.snapshot.pending_compact_tier.clear();
+            }
             Command::ChatOpened { session, directory } => self.snapshot.chat_used(session, directory, None),
             Command::ElicitationAsked { generation, prompt } => self.snapshot.elicitation_asked(generation, prompt),
             Command::ElicitationSettled { id, resolution } => self.snapshot.elicitation_settled(&id, &resolution),
@@ -660,16 +677,25 @@ impl SessionService {
                 self.snapshot.last_models.entry(session.clone()).or_insert(started);
             }
         }
-        let (unconfirmed, sent_before) = self
+        let seq = self.next_tier_seq();
+        let (unconfirmed, sent_before, sent_before_seq, prior_unconfirmed_tier) = self
             .snapshot
             .submissions
             .get(&message_id)
             .map(|before| match before.state {
-                SubmissionState::Unconfirmed { cause } => (Some(cause), Some(before.submission.clone())),
-                SubmissionState::Sending => (before.unconfirmed, before.sent_before.clone()),
-                SubmissionState::Rejected { .. } => (None, None),
+                SubmissionState::Unconfirmed { cause } => {
+                    let wider = wider_tier(tier_of_submission(&before.submission), before.prior_unconfirmed_tier);
+                    (Some(cause), Some(before.submission.clone()), Some(before.seq), wider)
+                }
+                SubmissionState::Sending => (
+                    before.unconfirmed,
+                    before.sent_before.clone(),
+                    before.sent_before_seq,
+                    before.prior_unconfirmed_tier,
+                ),
+                SubmissionState::Rejected { .. } => (None, None, None, None),
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None, None));
         let state = SubmissionState::Sending;
         let is_stopped = false;
         let record = SubmissionRecord {
@@ -678,7 +704,10 @@ impl SessionService {
             confirmed,
             state,
             unconfirmed,
+            seq,
             sent_before,
+            sent_before_seq,
+            prior_unconfirmed_tier,
             command,
             repeats,
             unclear,
@@ -699,6 +728,9 @@ impl SessionService {
         let is_unknown = record.unconfirmed;
         if let Some(previous) = record.sent_before.take() {
             record.submission = previous;
+            if let Some(previous_seq) = record.sent_before_seq.take() {
+                record.seq = previous_seq;
+            }
         }
         // Nothing of it is on its way any more, whatever else is known of it.
         record.state = is_unknown.map_or(SubmissionState::Rejected { error: DefiniteSendError::Conflict }, |cause| {
@@ -773,6 +805,10 @@ impl SessionService {
                     && let Some(previous) = record.sent_before.take()
                 {
                     record.submission = previous;
+                    if let Some(previous_seq) = record.sent_before_seq.take() {
+                        record.seq = previous_seq;
+                    }
+                    record.prior_unconfirmed_tier = None;
                 }
                 return self.settle_admitted(message_id);
             }
@@ -936,6 +972,16 @@ impl SessionService {
         }
         self.snapshot.keep_unsent(from, &mut self.typed);
         self.snapshot.keep_unsent(to, &mut self.typed);
+    }
+
+    /// Builds the `Compact` control for the chat of `key` in `directory` using the tier currently shown to
+    /// the user, and records the pending tier switch so [`Command::CompactAnswered`] can confirm it.
+    pub fn compact_chat(&mut self, key: &DraftKey, directory: CanonicalDirectory) -> Option<EngineControl> {
+        let session = key.session.clone()?;
+        let tier = self.snapshot.tier(key);
+        let seq = self.next_tier_seq();
+        self.snapshot.pending_compact_tier.insert(session.clone(), (key.clone(), seq));
+        Some(EngineControl::Compact { session, directory, tier })
     }
 
     /// The user edits the message `message` of the chat of `key` to send it again. The chat goes back to before
@@ -1229,7 +1275,8 @@ impl SessionService {
 
     /// The agent the next prompt of `key` names: that of its tier, else the one the user picked. The engine
     /// goes on with the agent a session has until a prompt names another, so an automatic prompt names
-    /// one unless the session is known to have the engine's own. Computed anew from the tier of now (U-39).
+    /// `build` whenever the engine is not guaranteed to be in `Auto` (including after any unanswered send of
+    /// another tier). Computed anew from the tier of now (U-39).
     fn agent_to_name(&self, key: &DraftKey, draft: &Draft) -> Option<String> {
         let snapshot = &self.snapshot;
         let Some(tier) = snapshot.tier(key) else { return draft.agent.clone() };
@@ -1238,6 +1285,9 @@ impl SessionService {
         }
         if draft.agent.is_some() {
             return draft.agent.clone();
+        }
+        if snapshot.needs_tier_switch(key, tier) {
+            return Some(ENGINE_AGENT.to_owned());
         }
         let last = key.session.as_ref().map(|session| snapshot.last_agents.get(session));
         let latest = snapshot
@@ -1296,6 +1346,9 @@ impl SessionService {
         if let Some(mut record) = self.snapshot.submissions.remove(message_id) {
             if let Some(previous) = record.sent_before.take() {
                 record.submission = previous;
+                if let Some(previous_seq) = record.sent_before_seq.take() {
+                    record.seq = previous_seq;
+                }
             }
             self.record_admitted(&record);
         }
@@ -1365,25 +1418,82 @@ impl SessionService {
         Ok(SubmitOutcome::Admitted { session_id, message_id })
     }
 
-    /// The session goes on with the agent an admitted prompt named. Message ids sort by when they were
-    /// minted, so one whose admission is learned late never replaces what a later prompt named.
-    fn record_agent(&mut self, session: &SessionId, submission: &PromptSubmissionSnapshot) {
+    fn next_tier_seq(&mut self) -> u64 {
+        self.snapshot.tier_seq = self.snapshot.tier_seq.saturating_add(1);
+        self.snapshot.tier_seq
+    }
+
+    /// The session goes on with the agent an admitted prompt named. Both the monotonic send sequence and message
+    /// ids guard against late admission rolling back a later confirmed prompt, `SendNow`, or `Compact`.
+    fn record_agent(&mut self, session: &SessionId, submission: &PromptSubmissionSnapshot, seq: u64) {
+        let confirmed_seq = self.snapshot.confirmed_tier_seq.get(session).copied().unwrap_or(0);
         let known = self.snapshot.last_agents.get(session);
-        if submission.agent.is_some() && known.is_none_or(|last| last.message_id <= submission.message_id) {
-            let last = LastAgent { message_id: submission.message_id.clone(), agent: submission.agent.clone() };
+        let is_newer = seq > confirmed_seq
+            || (seq == confirmed_seq && known.is_none_or(|last| last.message_id <= submission.message_id));
+        if submission.agent.is_some() && is_newer {
+            let message_id = known
+                .map(|last| last.message_id.clone())
+                .map_or_else(|| submission.message_id.clone(), |prev| prev.max(submission.message_id.clone()));
+            let last = LastAgent { message_id, agent: submission.agent.clone() };
             self.snapshot.last_agents.insert(session.clone(), last);
+            self.snapshot.confirmed_tier_seq.insert(session.clone(), seq);
         }
     }
 
-    /// The user submitted `tier` in the chat `key` with the queued message `item`, which is older than what was sent
-    /// after it: every message that starts from now on runs in the tier.
-    fn tier_submitted(&mut self, key: &DraftKey, session: &SessionId, item: &InboxItemId, tier: PermissionTier) {
-        if self.snapshot.chosen_tiers.get(key) == Some(&tier) {
+    /// Confirms that the engine is now in `tier` for `session` as of `seq` (after `SendNow` or `Compact`
+    /// succeeded). Supersedes any earlier unanswered attempts (`<= seq`) and clears `chosen_tiers` if still `tier`.
+    fn confirm_tier(
+        &mut self,
+        key: Option<&DraftKey>,
+        session: &SessionId,
+        item: Option<&InboxItemId>,
+        tier: PermissionTier,
+        seq: u64,
+    ) {
+        let prev_seq = self.snapshot.confirmed_tier_seq.get(session).copied().unwrap_or(0);
+        if seq < prev_seq {
+            return;
+        }
+        let needed_switch = key.is_none_or(|key| self.snapshot.needs_tier_switch(key, tier));
+        self.snapshot.confirmed_tier_seq.insert(session.clone(), seq);
+        if let Some(key) = key
+            && self.snapshot.chosen_tiers.get(key) == Some(&tier)
+        {
             self.snapshot.chosen_tiers.remove(key);
         }
-        let known = self.snapshot.last_agents.get(session).map(|last| last.message_id.clone());
-        let Some(message_id) = MessageId::new(item.as_str()).ok().max(known) else { return };
-        let agent = tier.agent_name().map(str::to_owned);
+        let max_id = item
+            .and_then(|item| MessageId::new(item.as_str()).ok())
+            .into_iter()
+            .chain(self.snapshot.last_agents.get(session).map(|last| last.message_id.clone()))
+            .chain(self.snapshot.admitted.get(session).and_then(|ids| ids.last().cloned()))
+            .chain(
+                self.snapshot
+                    .submissions
+                    .values()
+                    .filter(|record| record.submission.session_id.as_ref() == Some(session) && record.seq <= seq)
+                    .map(|record| record.submission.message_id.clone()),
+            )
+            .chain(
+                self.snapshot
+                    .timeline(session)
+                    .and_then(|timeline| timeline.from_the_first().last())
+                    .map(|message| message.id.clone()),
+            )
+            .max();
+        let Some(message_id) = max_id else { return };
+        let keep_picked_agent = (!needed_switch)
+            .then(|| {
+                self.snapshot
+                    .last_agents
+                    .get(session)
+                    .and_then(|last| last.agent.as_deref())
+                    .filter(|agent| {
+                        tier == PermissionTier::Auto && PermissionTier::from_agent_name(Some(agent)) == tier
+                    })
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let agent = tier.agent_name().map(str::to_owned).or(keep_picked_agent);
         self.snapshot.last_agents.insert(session.clone(), LastAgent { message_id, agent });
     }
 
@@ -1421,19 +1531,22 @@ impl SessionService {
             if !admitted.contains(message_id) {
                 admitted.push(message_id.clone());
             }
-            self.record_agent(session, submission);
+            self.record_agent(session, submission, sent.seq);
             if let Some(last) = sent_on(submission) {
                 self.go_on_with(session, last);
             }
         }
         let admitted_tier = PermissionTier::from_agent_name(submission.agent.as_deref());
-        let tier_still_current =
-            submission.session_id.as_ref().and_then(|session| self.snapshot.last_agents.get(session)).is_some_and(
-                |last| {
-                    last.message_id <= *message_id
-                        && PermissionTier::from_agent_name(last.agent.as_deref()) == admitted_tier
-                },
-            );
+        let tier_still_current = submission
+            .session_id
+            .as_ref()
+            .and_then(|session| {
+                let confirmed_seq = self.snapshot.confirmed_tier_seq.get(session).copied().unwrap_or(0);
+                self.snapshot.last_agents.get(session).map(|last| (confirmed_seq, last))
+            })
+            .is_some_and(|(confirmed_seq, last)| {
+                sent.seq >= confirmed_seq && PermissionTier::from_agent_name(last.agent.as_deref()) == admitted_tier
+            });
         if tier_still_current && self.snapshot.chosen_tiers.get(key) == Some(&admitted_tier) {
             self.snapshot.chosen_tiers.remove(key);
         }

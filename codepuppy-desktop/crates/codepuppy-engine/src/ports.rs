@@ -11,6 +11,7 @@ use codepuppy_automation::AUTOMATIC_AGENT;
 use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure};
 use codepuppy_contracts::session::{
@@ -712,6 +713,20 @@ impl EngineConnectionHandle {
         effect
     }
 
+    /// Puts `agent` in force on `session` when it differs from the current one in `info`. Returns `Ok(true)` if
+    /// the engine was switched, `Ok(false)` if it already had `agent`.
+    fn switch_agent(&self, session: &SessionId, info: &Value, agent: Option<&str>) -> Result<bool, Effect> {
+        let current = text(info, "agent");
+        let Some(agent) = agent.filter(|agent| current != Some(*agent)) else {
+            return Ok(false);
+        };
+        let route = ["api", "session", session.as_str(), "agent"];
+        match self.effect(&EngineRequest::post(&route, &json!({ "agent": agent }))) {
+            Effect::Done(_) => Ok(true),
+            failure => Err(failure),
+        }
+    }
+
     /// Sends a waiting message at once, in the tier it was asked for in. One that goes on waiting changes nothing.
     fn send_now(&self, SendNow { session, item, tier, is_chosen, .. }: &SendNow) -> Effect {
         let info = match self.info(session) {
@@ -721,14 +736,10 @@ impl EngineConnectionHandle {
         let current = text(&info, "agent");
         // In a tier nobody changed it is worked on by whom it was sent to.
         let agent = tier.filter(|_| *is_chosen).and_then(|tier| agent_of_tier(tier, current));
-        let agent = agent.filter(|agent| current != Some(*agent));
-        if let Some(agent) = agent {
-            let route = ["api", "session", session.as_str(), "agent"];
-            let is_switched = self.effect(&EngineRequest::post(&route, &json!({ "agent": agent })));
-            if !matches!(is_switched, Effect::Done(_)) {
-                return is_switched;
-            }
-        }
+        let is_switched = match self.switch_agent(session, &info, agent) {
+            Ok(switched) => switched,
+            Err(failure) => return failure,
+        };
         // Whoever is told of what was left rests, so there is nothing to end, and the message goes out with that.
         let told = self.tell_of_left_work(session, &info).unwrap_or_default();
         let along = told.map(|_| self.set_delivery(session, item.as_str(), PromptDelivery::Steer));
@@ -736,18 +747,26 @@ impl EngineConnectionHandle {
             Some(sent @ Effect::Done(_)) => sent,
             _ => self.go_on_with(session, item),
         };
-        if agent.is_some() && !matches!(sent, Effect::Done(_)) {
+        if is_switched && !matches!(sent, Effect::Done(_)) {
             self.take_back_agent(session, &info);
         }
         sent
     }
 
-    /// Sums the chat up. A message that waits there goes out right behind that by itself, and what an earlier engine
-    /// left is told with it. With none waiting that is told with the next one.
-    fn compact(&self, session: &SessionId) -> Effect {
+    /// Sums the chat up, first switching the session to `tier` when the engine is not already in that tier so
+    /// neither compaction nor any queued follow-up runs under a wider tier than the one shown to the user.
+    fn compact(&self, session: &SessionId, tier: Option<PermissionTier>) -> Effect {
         let info = match self.info(session) {
             Ok(info) => info,
             Err(unread) => return unread,
+        };
+        let current = text(&info, "agent");
+        let agent = tier
+            .filter(|want| PermissionTier::from_agent_name(current) != *want)
+            .and_then(|want| agent_of_tier(want, current));
+        let is_switched = match self.switch_agent(session, &info, agent) {
+            Ok(switched) => switched,
+            Err(failure) => return failure,
         };
         let waiting = read_inbox(self, session).unwrap_or_default();
         let next = next_of_user(&waiting).filter(|_| matches!(self.tell_of_left_work(session, &info), Ok(Some(_))));
@@ -756,6 +775,9 @@ impl EngineConnectionHandle {
             self.keep_left_work(session, &info).ok();
         }
         let summed = self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "compact"], &json!({})));
+        if is_switched && !matches!(summed, Effect::Done(_)) {
+            self.take_back_agent(session, &info);
+        }
         if let (Some(next), Effect::Done(_)) = (next, &summed) {
             // The engine sums up before it takes up anything that steers.
             self.set_delivery(session, next, PromptDelivery::Steer);
@@ -833,7 +855,7 @@ impl EngineControlPort for EngineConnectionHandle {
             EngineControl::Unrevert { session } => {
                 self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "revert"]))
             }
-            EngineControl::Compact { session, .. } => self.compact(session),
+            EngineControl::Compact { session, tier, .. } => self.compact(session, *tier),
             // Neither the engine's routes nor the control pipe carries a transcript request: the
             // host has the cloud make transcripts (`application/cloud.rs`) and asks no engine for one.
             EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => {

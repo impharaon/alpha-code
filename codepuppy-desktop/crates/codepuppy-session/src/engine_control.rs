@@ -28,8 +28,8 @@ pub enum EngineControl {
     Revert { session: SessionId, message: MessageId },
     /// Let a chat that was taken back go on from its end again.
     Unrevert { session: SessionId },
-    /// Sum up the chat so far, which works in `directory`, to make room in the context of its model. What waits in it
-    /// goes out after that, in the `tier` it was sent in; `None` where nobody here knows one.
+    /// Sum up the chat so far, which works in `directory`, to make room in the context of its model, switching
+    /// the session to `tier` first when it may be in another tier; `None` where nobody here knows one.
     Compact { session: SessionId, directory: CanonicalDirectory, tier: Option<PermissionTier> },
     /// Start transcribing an attached audio or video file (#233).
     StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },

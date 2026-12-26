@@ -168,9 +168,16 @@ pub struct SubmissionRecord {
     pub state: SubmissionState,
     /// How sending this very message ended before, when nobody knows that yet.
     pub unconfirmed: Option<AmbiguousSendCause>,
+    /// Monotonic sequence number of when this submission attempt was sent.
+    pub(crate) seq: u64,
     /// The submission actually sent in an earlier unconfirmed attempt of this same id, kept while a retry is
     /// on its way so finding it already admitted settles the tier and execution agent that really ran.
     pub(crate) sent_before: Option<PromptSubmissionSnapshot>,
+    /// Sequence number of the earlier unconfirmed attempt in `sent_before` (or `prior_unconfirmed_tier`).
+    pub(crate) sent_before_seq: Option<u64>,
+    /// Widest tier of any earlier unconfirmed attempt of this same message id, preserved even if a retry also
+    /// ends unconfirmed so a narrower unanswered retry never hides a wider earlier attempt.
+    pub(crate) prior_unconfirmed_tier: Option<PermissionTier>,
     /// The command that may have run, to be looked for.
     pub command: Option<SentCommand>,
     /// The messages that came back whose words it repeats.
@@ -198,8 +205,31 @@ impl SubmissionRecord {
     /// The tier this message runs in if the engine has it. An attempt before under the same id may have arrived: that
     /// one comes first until it is known.
     pub(crate) fn went_out_in(&self) -> Option<PermissionTier> {
-        let went = self.sent_before.as_ref().unwrap_or(&self.submission);
-        went.tier.or_else(|| went.agent.as_deref().map(|agent| PermissionTier::from_agent_name(Some(agent))))
+        tier_of_submission(self.sent_before.as_ref().unwrap_or(&self.submission))
+    }
+}
+
+/// Ordering of permission tiers from narrowest to widest (`ReadOnly < Ask < Auto < FullUnsandboxed`).
+const fn tier_rank(tier: PermissionTier) -> u8 {
+    match tier {
+        PermissionTier::ReadOnly => 0,
+        PermissionTier::Ask => 1,
+        PermissionTier::Auto => 2,
+        PermissionTier::FullUnsandboxed => 3,
+    }
+}
+
+/// The permission tier `submission` names or implies for the engine.
+pub(crate) fn tier_of_submission(submission: &PromptSubmissionSnapshot) -> Option<PermissionTier> {
+    submission.tier.or_else(|| submission.agent.as_deref().map(|agent| PermissionTier::from_agent_name(Some(agent))))
+}
+
+/// The wider of two optional permission tiers.
+pub(crate) fn wider_tier(a: Option<PermissionTier>, b: Option<PermissionTier>) -> Option<PermissionTier> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if tier_rank(x) >= tier_rank(y) { x } else { y }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
     }
 }
 
@@ -269,6 +299,15 @@ pub struct Snapshot {
     /// The commands that went out, by the messages they are here, each with its chat and what that had before it:
     /// the engine makes messages of its own of them.
     commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
+    /// Monotonic counter ordering sends and confirmed tier switches.
+    tier_seq: u64,
+    /// Sequence number of the latest confirmed tier on each session (admitted tier-naming prompt, confirmed
+    /// `SendNow`, or confirmed `Compact`). Unanswered sends at or before this sequence are superseded.
+    confirmed_tier_seq: BTreeMap<SessionId, u64>,
+    /// Pending `SendNow` tier switches, keyed by `(session, item)`, recording their `tier_seq`.
+    pending_send_now_seq: BTreeMap<(SessionId, InboxItemId), u64>,
+    /// Pending `Compact` tier switches, keyed by `session`, recording `(key, tier_seq)`.
+    pending_compact_tier: BTreeMap<SessionId, (DraftKey, u64)>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its
@@ -356,25 +395,58 @@ impl Snapshot {
         self.chosen_tiers.get(key).copied().or_else(|| self.submitted_tier(key))
     }
 
-    /// The permission tier the last non-refused prompt of `key` went out in, whatever was chosen for the next one
-    /// since. A prompt that the engine definitely refused does not count, nor does one the chat went on from since.
-    pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        let last = key.session.as_ref().and_then(|session| self.last_agents.get(session));
-        let counts = |record: &&SubmissionRecord| {
-            !matches!(record.state, SubmissionState::Rejected { .. })
-                && last.is_none_or(|last| record.submission.message_id >= last.message_id)
+    /// The narrowest and widest permission tiers the engine may currently be in for the chat of `key`.
+    /// Every unanswered (sending or unconfirmed) submission after the last confirmed tier counts as possibly
+    /// taken by the engine: the wider tier is assumed for what may run, and any turn start switches the engine
+    /// whenever this range is not guaranteed to be exactly the user's choice.
+    pub(crate) fn engine_tier_bounds(&self, key: &DraftKey) -> Option<(PermissionTier, PermissionTier)> {
+        let session = key.session.as_ref();
+        let confirmed_seq = session.and_then(|session| self.confirmed_tier_seq.get(session).copied()).unwrap_or(0);
+        let mut bounds: Option<(PermissionTier, PermissionTier)> = None;
+        let mut include = |tier: PermissionTier| {
+            bounds = Some(match bounds {
+                None => (tier, tier),
+                Some((narrow, wide)) => (
+                    if tier_rank(tier) < tier_rank(narrow) { tier } else { narrow },
+                    if tier_rank(tier) > tier_rank(wide) { tier } else { wide },
+                ),
+            });
         };
-        let sent = self
-            .latest_submission(key)
-            .filter(counts)
-            .or_else(|| self.submissions.values().rev().find(|record| &record.key == key && counts(record)));
-        if let Some(tier) = sent.and_then(SubmissionRecord::went_out_in) {
-            return Some(tier);
+        if let Some(last) = session.and_then(|session| self.last_agents.get(session)) {
+            include(PermissionTier::from_agent_name(last.agent.as_deref()));
         }
-        match &key.session {
-            None => Some(PermissionTier::Auto),
-            Some(_) => last.map(|last| PermissionTier::from_agent_name(last.agent.as_deref())),
+        let for_chat = |record: &&SubmissionRecord| {
+            !matches!(record.state, SubmissionState::Rejected { .. })
+                && (record.key == *key
+                    || session.is_some_and(|session| record.submission.session_id.as_ref() == Some(session)))
+        };
+        for record in self.submissions.values().filter(for_chat) {
+            if record.seq > confirmed_seq
+                && let Some(tier) = tier_of_submission(&record.submission)
+            {
+                include(tier);
+            }
+            if record.sent_before_seq.unwrap_or(record.seq) > confirmed_seq
+                && let Some(tier) =
+                    record.sent_before.as_ref().and_then(tier_of_submission).or(record.prior_unconfirmed_tier)
+            {
+                include(tier);
+            }
         }
+        bounds.or_else(|| key.session.is_none().then_some((PermissionTier::Auto, PermissionTier::Auto)))
+    }
+
+    /// Whether the engine must be told to switch to `want` before starting a turn in `key`. True whenever the
+    /// engine is not guaranteed to be in `want` (and only `want`).
+    pub(crate) fn needs_tier_switch(&self, key: &DraftKey, want: PermissionTier) -> bool {
+        self.engine_tier_bounds(key) != Some((want, want))
+    }
+
+    /// The widest permission tier the engine may currently be in for the chat of `key`, whatever was chosen for
+    /// the next prompt since. An unanswered send counts as possibly taken (the wider tier is assumed); a
+    /// definitely refused prompt does not, nor does an unanswered attempt superseded by a later confirmed switch.
+    pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
+        self.engine_tier_bounds(key).map(|(_, widest)| widest)
     }
 
     /// The model the chat of `key` works with and its variant: that of the prompt on its way, whoever
@@ -533,6 +605,12 @@ pub enum Command {
     /// The engine was asked for `request` and answered, or cannot any more.
     SendNowAnswered {
         request: SendNow,
+        result: Result<(), ControlFailure>,
+    },
+    /// The engine was asked to compact `session` (in `tier`) and answered, or cannot any more.
+    CompactAnswered {
+        session: SessionId,
+        tier: Option<PermissionTier>,
         result: Result<(), ControlFailure>,
     },
     /// Stops the running turn and the subagents that work for this chat; a second request while stopping sends

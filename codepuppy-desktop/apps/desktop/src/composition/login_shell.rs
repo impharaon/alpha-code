@@ -9,10 +9,11 @@ use std::thread;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_platform::{LoginShell, ShellExports};
-use codepuppy_storage::{read_raw, write_durable};
+use codepuppy_storage::{ClearWriterKind, read_raw, write_durable};
 use serde::{Deserialize, Serialize};
 
 use super::PlatformWriteHardening;
+use super::local::clear_gate_for_root;
 
 /// What a shell said last.
 #[derive(Serialize, Deserialize)]
@@ -38,44 +39,67 @@ impl Kept {
     }
 }
 
+static ASKED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Evicts cached login-shell variables from process memory and resets the per-process ask flag so
+/// launches after a data clear re-query the user's shell instead of reusing wiped cache exports.
+pub(crate) fn clear_cached() {
+    *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    ShellExports::default().count();
+}
+
 /// Has what `shell` exports count for everything this process starts for the user from now on. The first call of
 /// this process waits for the shell, unless it is known what that said last: then it is asked beside the caller,
 /// for the next engine. One that says nothing in time is not asked again before the next start of the
 /// application. `is_waited_for` tells whether the caller still wants to know. Not from a frame.
 pub(super) fn ask(layout: &ResolvedDataLayout, shell: LoginShell, is_waited_for: impl Fn() -> bool) {
-    static ASKED: Mutex<bool> = Mutex::new(false);
     let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
-    if !*asked {
-        *asked = ask_with(layout.path(LayoutKey::ShellEnv), shell, is_waited_for, ShellExports::count);
+    if asked.as_deref() != Some(layout.root())
+        && ask_with(layout.root(), layout.path(LayoutKey::ShellEnv), shell, is_waited_for, ShellExports::count)
+    {
+        *asked = Some(layout.root().to_path_buf());
     }
 }
 
-/// [`ask`] with what `shell` said last in the file `at`; `count` is told what it exports. `false` when the caller
-/// gave up before it was known.
+/// [`ask`] with what `shell` said last in the file `at` under `root`; `count` is told what it exports. `false`
+/// when the caller gave up or a data clear cancelled it before it was known.
 fn ask_with(
+    root: &Path,
     at: &Path,
     shell: LoginShell,
     is_waited_for: impl Fn() -> bool,
     count: impl Fn(ShellExports) + Send + 'static,
 ) -> bool {
+    let Some(writer) = clear_gate_for_root(root).enter(ClearWriterKind::Shell) else {
+        return false;
+    };
     if let Some(kept) = Kept::of(&shell, at) {
+        if !writer.is_current() {
+            return false;
+        }
         count(kept);
         let at = at.to_path_buf();
         let again = move || {
-            if let Some(exports) = shell.ask(|| true) {
-                Kept::keep(&shell, &exports, &at);
-                count(exports);
+            if let Some(exports) = shell.ask(|| writer.is_current()) {
+                writer.run_if_current(|| {
+                    Kept::keep(&shell, &exports, &at);
+                    count(exports);
+                });
             }
+            drop(writer);
         };
         thread::Builder::new().name("login-shell".into()).spawn(again).ok();
         return true;
     }
-    if let Some(exports) = shell.ask(&is_waited_for) {
-        Kept::keep(&shell, &exports, at);
-        count(exports);
-        return true;
+    if let Some(exports) = shell.ask(|| is_waited_for() && writer.is_current()) {
+        return writer
+            .run_if_current(|| {
+                Kept::keep(&shell, &exports, at);
+                count(exports);
+            })
+            .is_some();
     }
-    is_waited_for()
+    is_waited_for() && writer.is_current()
 }
 
 #[cfg(test)]
@@ -91,8 +115,9 @@ mod tests {
     use super::*;
 
     /// A shell of the user at `home`, which counts how often it is asked and says what lies in `says`.
-    const SHELL: &str = r#"mkdir -p "$1/kept" && cat >"$1/shell" <<'END' && chmod 755 "$1/shell"
+    const SHELL: &str = r#"mkdir -p "$1/kept" && cat >"$1/shell" <<'END' && chmod 755 "$1/shell" && "$1/shell" warm
 #!/bin/sh
+[ "$1" = warm ] && exit 0
 echo x >>"$HOME/asked"
 until [ -e "$HOME/says" ]; do sleep 0.02; done
 A=$(cat "$HOME/says") /usr/bin/env -0
@@ -127,7 +152,7 @@ END"#;
                 let exports: Value = serde_json::to_value(exports).unwrap();
                 counted.lock().unwrap().push(exports["A"].clone());
             };
-            ask_with(&self.at(), self.shell.clone(), || is_waited_for, count)
+            ask_with(&self.home, &self.at(), self.shell.clone(), || is_waited_for, count)
         }
 
         fn counted(&self) -> Vec<Value> {
@@ -183,7 +208,77 @@ END"#;
         sh("printf 1 >\"$1/says\"", &user.home);
         assert!(user.ask(true));
         let another = LoginShell::at("/no/such/shell".into(), &user.home, Vec::new()).unwrap();
-        assert!(ask_with(&user.at(), another, || true, |_| panic!("the other shell said that")));
+        assert!(ask_with(&user.home, &user.at(), another, || true, |_| panic!("the other shell said that")));
         assert!(Kept::of(&user.shell, &user.at()).is_some());
+    }
+
+    #[test]
+    fn a_data_clear_stops_slow_login_shell_from_resurrecting_shell_env() {
+        if host_target() == HostTarget::Windows {
+            return;
+        }
+        use codepuppy_storage::ClearGate;
+        use codepuppy_workspace::ClearLevel;
+
+        use crate::composition::local::register_clear_gate;
+
+        let user = User::new();
+        let gate = ClearGate::new();
+        let _reg = register_clear_gate(&user.home, Arc::clone(&gate));
+        sh("printf 1 >\"$1/says\"", &user.home);
+        assert!(user.ask(true));
+        assert!(user.at().exists());
+
+        // Start a slow background refresh while kept/shell-env.json exists, then run a clear through ClearGate.
+        sh("rm \"$1/says\"", &user.home);
+        assert!(user.ask(true));
+        gate.begin_scope(ClearLevel::Data);
+        assert!(
+            gate.wait_for_scope(ClearLevel::Data, Instant::now() + Duration::from_secs(5)).is_empty(),
+            "login-shell must stop"
+        );
+        sh("rm -f \"$1/kept/shell-env.json\"", &user.home);
+        gate.end_scope();
+        // Even if the shell produces output later, it was cancelled and must not resurrect shell-env.json.
+        sh("printf 2 >\"$1/new\" && mv \"$1/new\" \"$1/says\"", &user.home);
+        thread::sleep(Duration::from_millis(100));
+        assert!(!user.at().exists(), "login-shell must not resurrect state/shell-env.json after clear");
+    }
+
+    #[test]
+    fn a_data_clear_evicts_cached_shell_exports_from_the_running_process() {
+        if host_target() == HostTarget::Windows {
+            return;
+        }
+        use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+        use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+
+        let user = User::new();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(user.home.clone()).unwrap() };
+        let resolved = codepuppy_storage::resolve_data_layout(&layout).unwrap();
+        let shell_env = resolved.path(LayoutKey::ShellEnv);
+        let exports: ShellExports =
+            serde_json::from_value(json!({ "CP_TEST_STALE_PROXY": "http://stale.proxy:8080" })).unwrap();
+        Kept::keep(&user.shell, &exports, shell_env);
+
+        let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composed, None).unwrap();
+        sh("printf fresh >\"$1/says\"", &user.home);
+        super::ask(&resolved, user.shell.clone(), || true);
+        assert_eq!(
+            codepuppy_platform::user_variable("CP_TEST_STALE_PROXY").and_then(|v| v.into_string().ok()).as_deref(),
+            Some("http://stale.proxy:8080")
+        );
+
+        let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
+        host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
+        host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
+        let done = host.complete_clear(generation).unwrap();
+        assert!(matches!(done, ClearPhase::Completed { .. }), "{done:?}");
+        assert_eq!(
+            codepuppy_platform::user_variable("CP_TEST_STALE_PROXY"),
+            None,
+            "data clear must evict stale shell exports from process memory too"
+        );
     }
 }

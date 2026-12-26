@@ -4,7 +4,8 @@
 //! client).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// One of them, in the order of the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -70,6 +71,14 @@ pub trait RuntimesPort: Send + Sync {
     fn look(&self, id: RuntimeId) -> Option<(Declared, OnDisk)>;
     /// Comes back at once, and has the one `fetch` is of fetched and checked meanwhile.
     fn fetch(&self, fetch: RuntimeFetch);
+    /// Drops any cached on-disk measurements (for example, when the data root is cleared).
+    fn reset(&self) {}
+    /// Stops any in-flight downloads belonging to this port and waits at most `wait` for their worker threads
+    /// to finish. Returns whether every worker ended in time.
+    fn stop_and_wait(&self, _wait: Duration) -> bool {
+        self.reset();
+        true
+    }
 }
 
 /// Where one of them is.
@@ -145,6 +154,8 @@ impl Known {
 pub struct Runtimes {
     port: Arc<dyn RuntimesPort>,
     known: Mutex<BTreeMap<RuntimeId, Known>>,
+    active: Mutex<usize>,
+    idle: Condvar,
 }
 
 impl std::fmt::Debug for Runtimes {
@@ -155,7 +166,7 @@ impl std::fmt::Debug for Runtimes {
 
 impl Runtimes {
     pub fn new(port: Arc<dyn RuntimesPort>) -> Arc<Self> {
-        Arc::new(Self { port, known: Mutex::default() })
+        Arc::new(Self { port, known: Mutex::default(), active: Mutex::new(0), idle: Condvar::new() })
     }
 
     fn known(&self) -> MutexGuard<'_, BTreeMap<RuntimeId, Known>> {
@@ -188,6 +199,7 @@ impl Runtimes {
             return false;
         }
         known.fetch = Fetch::Running { received: 0, is_stopped: false };
+        *self.active.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         drop(all);
         self.port.fetch(RuntimeFetch { runtimes: Arc::clone(self), id });
         true
@@ -201,11 +213,25 @@ impl Runtimes {
         true
     }
 
-    /// The application ends, and with it what is on its way.
+    /// The application ends or clears its data root: gives up what is on its way and clears cached sizes.
     pub fn stop_all(&self) {
         RuntimeId::ALL.into_iter().for_each(|id| {
             self.stop(id);
         });
+        self.port.reset();
+    }
+
+    /// Stops all fetches and waits at most `wait` for both the port's download workers and every
+    /// [`RuntimeFetch`] thread to finish. Returns whether none is still running.
+    pub fn stop_and_wait(&self, wait: Duration) -> bool {
+        self.stop_all();
+        let port_done = self.port.stop_and_wait(wait);
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = if port_done { wait } else { Duration::ZERO };
+        let (active, _) =
+            self.idle.wait_timeout_while(active, left, |count| *count > 0).unwrap_or_else(PoisonError::into_inner);
+        let fetches_done = *active == 0;
+        port_done && fetches_done
     }
 }
 
@@ -244,10 +270,15 @@ impl RuntimeFetch {
 
 impl Drop for RuntimeFetch {
     fn drop(&mut self) {
-        let mut known = self.runtimes.known();
-        if let Some(Known { fetch: fetch @ Fetch::Running { .. }, .. }) = known.get_mut(&self.id) {
-            *fetch = Fetch::None;
+        {
+            let mut known = self.runtimes.known();
+            if let Some(Known { fetch: fetch @ Fetch::Running { .. }, .. }) = known.get_mut(&self.id) {
+                *fetch = Fetch::None;
+            }
         }
+        let mut active = self.runtimes.active.lock().unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.runtimes.idle.notify_all();
     }
 }
 

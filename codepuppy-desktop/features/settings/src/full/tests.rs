@@ -473,7 +473,12 @@ fn a_row_says_how_its_change_went_and_offers_to_try_it_again() {
         let row = page.component::<SettingRow>(key).unwrap_or_else(|| panic!("no row {key}"));
         (row.status, row.error.clone(), row.retry)
     };
-    for tab in [SettingsSectionTab::General, SettingsSectionTab::Notifications, SettingsSectionTab::Keybinds] {
+    for (tab, min_rows) in [
+        (SettingsSectionTab::General, 6),
+        (SettingsSectionTab::Notifications, 6),
+        (SettingsSectionTab::Keybinds, 6),
+        (SettingsSectionTab::Memory, 2),
+    ] {
         let mut props = props(tab);
         let mut raised = Vec::new();
         intents(&view(&props), &mut raised);
@@ -485,7 +490,7 @@ fn a_row_says_how_its_change_went_and_offers_to_try_it_again() {
             }));
         }
         rows.dedup();
-        assert!(rows.len() >= 6, "{tab:?}: {rows:?}");
+        assert!(rows.len() >= min_rows, "{tab:?}: {rows:?}");
         for key in rows {
             let row = format!("{key}:row");
             assert_eq!(of_row(&props, &row).0, SaveStatus::Idle);

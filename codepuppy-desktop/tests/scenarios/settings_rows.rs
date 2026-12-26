@@ -379,8 +379,9 @@ fn a_shortcut_is_recorded_by_its_keys_and_by_nothing_else() {
 
 // ── settings that cannot be used ────────────────────────────────────────────────────────────
 
-/// Damaged settings are shown as the defaults, with the reason above them. A change is kept: the old file is put
-/// aside and the settings are made anew with it.
+/// Damaged settings are shown as the defaults, with the reason above them. Another row refuses without
+/// overwriting or backing up the file; only explicit repair puts the old file aside and rebuilds defaults
+/// while keeping usable sections (`endpoints`), after which subsequent changes save normally.
 #[test]
 fn a_change_makes_damaged_settings_anew_from_the_defaults_and_is_kept() {
     let damaged: &[u8] = br#"{"v":1,"ui":{"general":{"followup":"later"}},"endpoints":{"web":"https://kept.test"}}"#;
@@ -394,15 +395,31 @@ fn a_change_makes_damaged_settings_anew_from_the_defaults_and_is_kept() {
     assert_eq!(says(&rt, "settings/health"), Some(Message::SettingsHealthCorrupt.key()));
     assert!(element(&rt, "settings/repair").is_some());
     assert_eq!(value(&rt, "settings/font-size"), "14");
+
+    // Pressing a normal row while damaged refuses instead of silently resetting.
     press(&mut rt, "settings/font-size:more");
+    assert_eq!(host.settings_snapshot().state, DocumentState::UiInvalid);
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+    let font_row = row(&rt, "settings/font-size:row");
+    assert_eq!(font_row.status, SaveStatus::Error);
+    assert_eq!(font_row.error, Some(Message::SettingsErrorNeedsRepair.into()));
+    let backups_before = fs::read_dir(layout.path(LayoutKey::Backups)).map_or(0, Iterator::count);
+    assert_eq!(backups_before, 0);
+
+    // Explicit repair puts aside the exact damaged bytes, rebuilds defaults and keeps `endpoints`.
+    press(&mut rt, "settings/repair");
     assert_eq!(says(&rt, "settings/health"), None);
-    let mut expected = CodePuppySettings::default();
-    expected.appearance.font_size = 15;
-    assert_eq!(settings(&host), expected);
+    assert_eq!(settings(&host), CodePuppySettings::default());
     assert_eq!(host.settings_snapshot().endpoints.unwrap().web.as_deref(), Some("https://kept.test"));
     let backups = fs::read_dir(layout.path(LayoutKey::Backups)).unwrap();
     let kept: Vec<Vec<u8>> = backups.map(|entry| fs::read(entry.unwrap().path()).unwrap()).collect();
     assert_eq!(kept, [damaged]);
+
+    // After explicit repair, retrying or pressing the row saves cleanly.
+    press(&mut rt, "settings/font-size:row:retry");
+    let mut expected = CodePuppySettings::default();
+    expected.appearance.font_size = 15;
+    assert_eq!(settings(&host), expected);
 }
 
 /// The file the released client 0.3.10 stored (see `codepuppy-settings/testdata`). The window shows its size and its
@@ -420,6 +437,7 @@ fn the_settings_of_the_released_client_are_read_and_the_next_change_leaves_the_r
     let mut expected = CodePuppySettings::default();
     expected.appearance.font_size = 18;
     expected.general.followup = PromptDelivery::Steer;
+    expected.general.show_custom_agents = false;
     expected.memory.max_items = 8;
     expected.keybinds.insert(String::from("session.new"), String::from("mod+shift+n"));
     assert_eq!(settings(&host), expected);
@@ -630,4 +648,80 @@ fn a_problem_is_listed_wherever_the_user_looks_until_it_is_solved() {
     assert!(is_well(&there), "both windows know");
     assert!(element(&rt, PROBLEMS_KEY).is_none());
     assert!(element(&there, &format!("{DIAGNOSTICS}:count")).is_none());
+}
+
+/// If the user mends a damaged `settings.json` outside without focusing/reloading first, pressing any row keeps
+/// all of their mended preferences and applies only the pressed change (never resetting the file from defaults).
+/// If the file is still damaged on disk, pressing another row refuses with `SettingsErrorNeedsRepair` without
+/// silently resetting or quarantining the file.
+#[test]
+fn mending_damaged_settings_outside_keeps_them_when_a_row_is_changed() {
+    let custom = |font_size: u32| {
+        serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "ui": {
+                "general": {
+                    "releaseNotes": true,
+                    "followup": "queue",
+                    "showCustomAgents": false,
+                    "openFilesWith": ""
+                },
+                "appearance": { "fontSize": font_size, "colorScheme": "system" },
+                "keybinds": { "session.new": "mod+shift+n" },
+                "memory": { "inject": true, "maxItems": 5 },
+                "models": { "newChat": "platform/fable" },
+                "notifications": { "agent": false, "permissions": true, "errors": false },
+                "sounds": {
+                    "agentEnabled": true,
+                    "agent": "staplebops-01",
+                    "permissionsEnabled": true,
+                    "permissions": "staplebops-02",
+                    "errorsEnabled": true,
+                    "errors": "nope-03"
+                }
+            }
+        }))
+        .unwrap()
+    };
+
+    // Case 1: externally mended while window stayed in foreground showing the old corrupt snapshot.
+    let world = World::new("rows-mended-outside");
+    let layout = world.root.compose().layout;
+    let path = layout.path(LayoutKey::Settings).to_path_buf();
+    write(&path, &custom(99));
+    let host = start(&world, &Editors::of(&[]));
+    let mut rt = window(&host);
+    assert_eq!(host.settings_snapshot().state, DocumentState::UiInvalid);
+    assert_eq!(says(&rt, "settings/health"), Some(Message::SettingsHealthCorrupt.key()));
+
+    // User fixes fontSize to 16 in an external editor without losing focus or reloading.
+    write(&path, &custom(16));
+    press(&mut rt, "settings/followup#1");
+
+    let saved = settings(&host);
+    assert_eq!(saved.general.followup, PromptDelivery::Steer);
+    assert_eq!(saved.appearance.font_size, 16, "mended font size must be kept");
+    assert_eq!(saved.keybinds.get("session.new").map(String::as_str), Some("mod+shift+n"), "keybinds kept");
+    assert_eq!(saved.models.new_chat, "platform/fable", "default model kept");
+    assert!(!saved.notifications.agent, "notification switch kept");
+    let backups = fs::read_dir(layout.path(LayoutKey::Backups)).map_or(0, Iterator::count);
+    assert_eq!(backups, 0, "no corrupt backup should be written for a healthy mended file");
+
+    // Case 2: file is still damaged on disk — pressing a row refuses and never silently resets it.
+    let world2 = World::new("rows-still-damaged");
+    let layout2 = world2.root.compose().layout;
+    let path2 = layout2.path(LayoutKey::Settings).to_path_buf();
+    let broken = custom(99);
+    write(&path2, &broken);
+    let host2 = start(&world2, &Editors::of(&[]));
+    let mut rt2 = window(&host2);
+    assert_eq!(host2.settings_snapshot().state, DocumentState::UiInvalid);
+    press(&mut rt2, "settings/followup#1");
+    assert_eq!(host2.settings_snapshot().state, DocumentState::UiInvalid);
+    assert_eq!(fs::read(&path2).unwrap(), broken, "damaged file must not be overwritten by another row");
+    let backups2 = fs::read_dir(layout2.path(LayoutKey::Backups)).map_or(0, Iterator::count);
+    assert_eq!(backups2, 0, "no backup before explicit repair");
+    let followup_row = row(&rt2, "settings/followup:row");
+    assert_eq!(followup_row.status, SaveStatus::Error);
+    assert_eq!(followup_row.error, Some(Message::SettingsErrorNeedsRepair.into()));
 }

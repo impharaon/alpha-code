@@ -30,13 +30,13 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::application::{ClearLeftBehind, ClearWriterKind};
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY};
 use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{AccountEpochSink, CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::web_surface::{BackendOperation, EpochWipeReport, WalletOwner};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_session::AttachmentRef;
-use codepuppy_ui::Message;
 use codepuppy_ui::frame::{SIDEBAR_EDGE_KEY, SIDEBAR_KEY};
 use codepuppy_ui::host::{Ime, Key, Mods};
 use codepuppy_workspace::{
@@ -53,9 +53,21 @@ use production::*;
 use support::*;
 
 const SUBJECT: &str = "acct_user_1";
-/// What a window shows of a clear that removed nothing, and of one that left something behind.
-const NOT_STARTED: HostError = HostError::OperationRefused(Message::SettingsClearNotStarted);
-const INCOMPLETE: HostError = HostError::OperationRefused(Message::SettingsClearIncomplete);
+/// What a window shows when app data or wallet state stayed behind.
+const DATA_STAYED: HostError = HostError::ClearStayed(ClearLeftBehind {
+    data: true,
+    credentials: false,
+    connectors: false,
+    wallet: false,
+    wakes: false,
+});
+const WALLET_STAYED: HostError = HostError::ClearStayed(ClearLeftBehind {
+    data: false,
+    credentials: false,
+    connectors: false,
+    wallet: true,
+    wakes: false,
+});
 
 fn hourly_brief(outside: &Outside) -> AutomationTask {
     AutomationTask {
@@ -318,7 +330,7 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
     let ended = clear(&host, window);
     assert_eq!(kept(), before, "{ended:?}");
     assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
-    assert_eq!(host.job_error(window), Some(NOT_STARTED));
+    assert_eq!(host.job_error(window), Some(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Terminal]))));
     assert_eq!(account_of(&host).as_deref(), Some(SUBJECT));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
     assert_eq!(host.draft(window), "typed before");
@@ -411,7 +423,7 @@ fn an_engine_left_behind_that_cannot_be_ended_keeps_everything_until_it_has_gone
         }
         let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
         assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason, .. } if reason == stopped_at));
-        assert_eq!(host.job_error(window), Some(NOT_STARTED));
+        assert_eq!(host.job_error(window), Some(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Engine]))));
         assert_eq!(files(&root.path), before);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
     }
@@ -601,7 +613,7 @@ fn a_clear_that_could_not_finish_says_so_after_an_account_change_and_finishes_th
     poll_until(&host, "the clear", is_over);
     let stuck = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
     assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason, .. } if reason == stuck));
-    assert_eq!(host.job_error(window), Some(NOT_STARTED));
+    assert_eq!(host.job_error(window), Some(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Terminal]))));
     assert!(!is_empty(&root) && host.settings_snapshot().ui.unwrap().value.appearance.font_size == 19);
 
     terminals.left.store(0, Ordering::SeqCst);
@@ -629,7 +641,7 @@ fn a_clear_that_left_something_behind_takes_it_the_next_time() {
     let ended = clear(&host, window);
     allow(0o700);
     assert!(matches!(ended, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{ended:?}");
-    assert_eq!(host.job_error(window), Some(INCOMPLETE));
+    assert_eq!(host.job_error(window), Some(DATA_STAYED));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 14, "what went is not shown");
     assert!(kept.join("one").exists());
 
@@ -988,7 +1000,7 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
     let kept = clear(&host, window);
     host.flush_background();
     assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
-    assert_eq!(host.job_error(window), Some(INCOMPLETE));
+    assert_eq!(host.job_error(window), Some(WALLET_STAYED));
     assert!(pages.is_before.load(Ordering::SeqCst), "the data root was emptied first");
     assert_eq!((pages.stored.lock().unwrap().len(), is_empty(&root)), (1, true), "all that can go is gone");
 
@@ -1012,7 +1024,7 @@ fn a_clear_of_the_credentials_takes_what_the_wallet_stored_with_the_system() {
 
     let kept = clear_of(&host, window, ClearLevel::Credentials);
     assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
-    assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::SettingsClearWalletStays)));
+    assert_eq!(host.job_error(window), Some(WALLET_STAYED));
     assert_eq!(pages.stored.lock().unwrap().len(), 1);
 
     pages.refuses.store(false, Ordering::SeqCst);
@@ -1028,4 +1040,257 @@ fn a_clear_of_the_credentials_takes_what_the_wallet_stored_with_the_system() {
     host.flush_background();
     assert_eq!(host.job_error(window), None);
     assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size), Some(19), "the rest stays");
+}
+
+/// Clearing only the credentials leaves chats and files alone: quitting before the clear finishes still writes
+/// out unsent drafts and unsaved editor text so reopening the application keeps them.
+#[test]
+fn quitting_during_a_credentials_clear_keeps_unsent_drafts_and_unsaved_files() {
+    let root = TempRoot::new("clear-credentials-quit", BuildChannel::Dev);
+    let engine_db = root.path.join("opencode/data/opencode/opencode.db");
+    fs::create_dir_all(engine_db.parent().unwrap()).unwrap();
+    fs::write(&engine_db, b"").unwrap();
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "notes", Surface::Workspace);
+    let project = host.chat(other).unwrap().directory;
+    fs::write(Path::new(project.as_str()).join("notes.txt"), "original\n").unwrap();
+    host.workspace_action(other, WorkspaceAction::OpenFile { path: String::from("notes.txt") }).unwrap();
+    for _ in 0..3 {
+        host.poll_background();
+        host.flush_background();
+    }
+    host.workspace_action(other, WorkspaceAction::EditFile).unwrap();
+    for _ in 0..3 {
+        host.poll_background();
+        host.flush_background();
+    }
+    host.workspace_action(other, WorkspaceAction::EditLine { index: 0 }).unwrap();
+
+    // Hold the engine start that removes connector sign-ins so the credentials clear stays in flight while we quit.
+    let starts = outside.engine.hold_starts();
+    host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
+    poll_until(&host, "the credentials clear in flight", |host| {
+        matches!(host.clear_phase(), ClearPhase::Wiping { level: ClearLevel::Credentials, .. })
+    });
+    host.conversation_action(other, ConversationAction::EditDraft(String::from("draft during credentials clear")))
+        .unwrap();
+    type_into(&host, other, feature_workspace::FOLDER_INPUT_KEY, "edited during credentials clear");
+
+    // Hold the engine start past shutdown's deadline, as a slow connector sign-out does while the user quits.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2200));
+        starts.open();
+    });
+    host.shutdown(Duration::from_secs(2));
+    release.join().unwrap();
+    drop((_rt, _drawn, host));
+
+    let drafts = fs::read_to_string(root.path.join("state/drafts.json")).unwrap_or_default();
+    assert!(drafts.contains("draft during credentials clear"), "{drafts}");
+    let unsaved = fs::read_to_string(root.path.join("state/unsaved-files.json")).unwrap_or_default();
+    assert!(unsaved.contains("edited during credentials clear"), "{unsaved}");
+
+    outside.engine.count_from_here();
+    let (reopened, window2, _rt2) = start(&outside, &root, &Arc::default());
+    assert_eq!(reopened.draft(window2), "draft during credentials clear");
+}
+
+/// Clearing all data stops any in-flight runtime fetch and refreshes runtime statuses so cleared components
+/// no longer claim to be Ready once their files are gone from the data root.
+#[test]
+fn a_data_clear_stops_running_runtime_fetches_and_refreshes_runtime_status() {
+    use codepuppy_settings::runtimes::{
+        Declared, FetchEnd, OnDisk, RuntimeFetch, RuntimeId, RuntimeState as FetchedState, RuntimesPort,
+    };
+
+    struct DiskRuntimes {
+        root: PathBuf,
+        hold_documents: Arc<AtomicBool>,
+        documents_stopped: Arc<AtomicBool>,
+        documents_started: Arc<AtomicBool>,
+    }
+
+    impl DiskRuntimes {
+        fn file(&self, id: RuntimeId) -> PathBuf {
+            let name = match id {
+                RuntimeId::Documents => "documents.bin",
+                RuntimeId::Speech => "speech.bin",
+            };
+            self.root.join("runtimes/pinned-files").join(name)
+        }
+    }
+
+    impl RuntimesPort for DiskRuntimes {
+        fn look(&self, id: RuntimeId) -> Option<(Declared, OnDisk)> {
+            let on_disk = if self.file(id).exists() { OnDisk::Whole(128) } else { OnDisk::Nothing };
+            Some((Declared { version: String::from("1.0.0"), bytes: 128 }, on_disk))
+        }
+
+        fn fetch(&self, fetch: RuntimeFetch) {
+            let path = self.file(fetch.id());
+            let hold = Arc::clone(&self.hold_documents);
+            let stopped = Arc::clone(&self.documents_stopped);
+            let started = Arc::clone(&self.documents_started);
+            std::thread::spawn(move || {
+                started.store(true, Ordering::SeqCst);
+                while hold.load(Ordering::SeqCst) {
+                    if !fetch.goes_on(64) {
+                        stopped.store(true, Ordering::SeqCst);
+                        fetch.ends(FetchEnd::Stopped);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if !fetch.goes_on(128) {
+                    stopped.store(true, Ordering::SeqCst);
+                    fetch.ends(FetchEnd::Stopped);
+                    return;
+                }
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).ok();
+                }
+                fs::write(&path, b"resurrected").ok();
+                fetch.ends(FetchEnd::There);
+            });
+        }
+    }
+
+    let root = TempRoot::new("clear-runtimes", BuildChannel::Dev);
+    let speech_file = root.path.join("runtimes/pinned-files/speech.bin");
+    fs::create_dir_all(speech_file.parent().unwrap()).unwrap();
+    fs::write(&speech_file, b"speech-model").unwrap();
+
+    let hold_documents = Arc::new(AtomicBool::new(true));
+    let documents_stopped = Arc::new(AtomicBool::new(false));
+    let documents_started = Arc::new(AtomicBool::new(false));
+    let port = Arc::new(DiskRuntimes {
+        root: root.path.clone(),
+        hold_documents: Arc::clone(&hold_documents),
+        documents_stopped: Arc::clone(&documents_stopped),
+        documents_started: Arc::clone(&documents_started),
+    });
+
+    let outside = Outside::new(CountingEngine::managed());
+    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    composed.environment.pty = Some(Arc::<Terminals>::default());
+    composed.environment.runtimes = Some(port);
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    after_the_warm_up(&host, &outside);
+
+    host.look_at_runtimes().unwrap();
+    poll_until(&host, "initial runtimes look", |host| !host.runtimes().is_empty());
+    let state_of =
+        |id: RuntimeId| host.runtimes().into_iter().find(|status| status.id == id).map(|status| status.state);
+    assert_eq!(state_of(RuntimeId::Speech), Some(FetchedState::Ready));
+    assert_eq!(state_of(RuntimeId::Documents), Some(FetchedState::Missing));
+
+    assert!(host.fetch_runtime(window, RuntimeId::Documents));
+    poll_until(&host, "documents fetch started", |_| documents_started.load(Ordering::SeqCst));
+
+    let done = clear(&host, window);
+    assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
+    hold_documents.store(false, Ordering::SeqCst);
+    assert!(
+        documents_stopped.load(Ordering::SeqCst),
+        "data clear must wait for in-flight runtime fetch to stop before reporting Completed"
+    );
+    host.flush_background();
+    let refresh_by = Instant::now() + Duration::from_secs(2);
+    while state_of(RuntimeId::Speech) != Some(FetchedState::Missing) && Instant::now() < refresh_by {
+        host.poll_background();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state_of(RuntimeId::Speech), Some(FetchedState::Missing), "cleared runtime must not stay Ready");
+    assert!(!speech_file.exists());
+    assert!(!root.path.join("runtimes/pinned-files/documents.bin").exists());
+}
+
+/// #1: While ClearLevel::Data is active, another window cannot start a runtime download.
+#[test]
+fn another_window_cannot_start_a_download_during_a_data_clear() {
+    use codepuppy_settings::runtimes::{Declared, OnDisk, RuntimeFetch, RuntimeId, RuntimesPort};
+
+    struct SimpleRuntimes;
+    impl RuntimesPort for SimpleRuntimes {
+        fn look(&self, _: RuntimeId) -> Option<(Declared, OnDisk)> {
+            Some((Declared { version: String::from("1.0.0"), bytes: 64 }, OnDisk::Nothing))
+        }
+        fn fetch(&self, fetch: RuntimeFetch) {
+            std::thread::spawn(move || {
+                let _ = fetch.goes_on(64);
+                fetch.ends(codepuppy_settings::runtimes::FetchEnd::There);
+            });
+        }
+    }
+
+    let root = TempRoot::new("clear-blocks-other-win-fetch", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    composed.environment.pty = Some(Arc::clone(&terminals) as _);
+    composed.environment.runtimes = Some(Arc::new(SimpleRuntimes));
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    let (other, _rt2) = open_drawn(&host, Surface::Settings);
+    after_the_warm_up(&host, &outside);
+    host.look_at_runtimes().unwrap();
+    poll_until(&host, "runtimes looked", |host| !host.runtimes().is_empty());
+
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    let allowed = host.fetch_runtime(other, RuntimeId::Speech);
+    wipe.send(()).unwrap();
+    poll_until(&host, "clear finishes", is_over);
+    assert!(!allowed, "another window must not start a download while a data clear is running");
+}
+
+/// #3: When connector secrets under `credentials/packages` cannot be deleted during a data clear,
+/// `Connectors` is named as left behind.
+#[cfg(unix)]
+#[test]
+fn a_data_clear_names_connector_credentials_that_could_not_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempRoot::new("clear-connector-keys-stay", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = start(&outside, &root, &Arc::default());
+    let pkg_dir = root.path.join("credentials/packages/mcp-test");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(pkg_dir.join("TOKEN"), b"sealed").unwrap();
+    fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let ended = clear(&host, window);
+    fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
+    let err = host.job_error(window);
+    assert!(
+        matches!(&err, Some(HostError::ClearStayed(left)) if left.connectors),
+        "stayed connector keys must set connectors=true: {err:?}"
+    );
+}
+
+/// #6: When the data root directory is moved aside and another directory takes its path, clearing all data
+/// deletes nothing in the foreign directory and reports the refusal.
+#[test]
+fn a_data_clear_never_deletes_a_foreign_directory_placed_at_the_data_root_path() {
+    let root = TempRoot::new("clear-foreign-root", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = start(&outside, &root, &Arc::default());
+
+    // Move the owned data root aside to a backup path and place a foreign folder at `root.path`.
+    let backup = root.path.with_extension("backup");
+    let _ = fs::remove_dir_all(&backup);
+    fs::rename(&root.path, &backup).unwrap();
+    fs::create_dir_all(&root.path).unwrap();
+    let foreign_file = root.path.join("foreign-document.txt");
+    fs::write(&foreign_file, b"precious user file").unwrap();
+
+    let ended = clear(&host, window);
+    let foreign_survived = foreign_file.exists();
+    let _ = fs::remove_dir_all(&backup);
+    assert!(foreign_survived, "data clear deleted files inside a foreign directory!");
+    assert!(!matches!(ended, ClearPhase::Completed { .. }), "clear must abort on foreign root: {ended:?}");
+    assert!(host.job_error(window).is_some(), "window must report why foreign root was not cleared");
 }

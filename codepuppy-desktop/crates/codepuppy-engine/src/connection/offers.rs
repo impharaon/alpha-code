@@ -2,6 +2,7 @@
 //! model read, and its files.
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_extensions::builtin::AGENTS as BUILTIN_AGENTS;
 use codepuppy_permissions::rules::wildcard_match;
 use codepuppy_session::CallKind;
 use codepuppy_session::composer::{AgentRole, ENGINE_AGENT, FILES_LISTED, FolderAgent, FolderOffers, FolderResource};
@@ -27,8 +28,10 @@ fn agent(item: &Value) -> Option<FolderAgent> {
         "primary" => AgentRole::Primary,
         _ => AgentRole::Both,
     };
+    let id = text(item, "id")?;
+    let is_builtin = item.get("native").and_then(Value::as_bool).unwrap_or_else(|| BUILTIN_AGENTS.contains(&id));
     let description = text(item, "description").map(str::to_owned);
-    Some(FolderAgent { name: text(item, "id")?.to_owned(), description, role })
+    Some(FolderAgent { name: id.to_owned(), description, role, is_builtin })
 }
 
 /// Whether the user keeps the skill `name` from the agent that works in the folder: of its rules that fit, the

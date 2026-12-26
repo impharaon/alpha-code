@@ -32,6 +32,11 @@ impl RuntimesScope {
         self.runtimes.iter().for_each(|runtimes| runtimes.stop_all());
     }
 
+    /// Handle to the runtime manager so data clear can stop and wait for in-flight downloads off the frame.
+    pub(super) fn handle(&self) -> Option<Arc<Runtimes>> {
+        self.runtimes.clone()
+    }
+
     /// The parts as the settings of `window` show them, in the order of the page; `None` until somebody looked.
     pub(super) fn views(&self, window: WindowId, say: &I18nCatalog) -> Option<Vec<ComponentView>> {
         let statuses = match &self.runtimes {
@@ -129,7 +134,11 @@ impl DesktopHost {
 
     /// Has `id` fetched from now on, for the user of `window`. Returns whether there was something to fetch.
     pub fn fetch_runtime(&self, window: WindowId, id: RuntimeId) -> bool {
-        let own = &mut self.core.borrow_mut().runtimes;
+        let mut core = self.core.borrow_mut();
+        if !core.data_clear.allows_writer(ClearWriterKind::Download) {
+            return false;
+        }
+        let own = &mut core.runtimes;
         let is_begun = own.runtimes.as_ref().is_some_and(|runtimes| runtimes.fetch(id));
         if is_begun {
             own.asked.insert(id, window);

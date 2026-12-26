@@ -85,10 +85,12 @@ impl HostCore {
             Asked::Command { query } => commands_for(offers, query, |command| says(&Offer::Command(command.clone()))),
             Asked::Mention { query, .. } => {
                 let agent = self.conversation.session.works_as(&key);
+                let show_custom_agents = ui_value(&self.settings.shared_snapshot()).general.show_custom_agents;
                 let chat = MentioningChat {
                     agent: &agent,
                     is_of_tier: tier.agent_name().is_some(),
                     is_begun: key.session.is_some(),
+                    show_custom_agents,
                 };
                 let is_for = |(of, _): &&(CanonicalDirectory, String)| of == folder;
                 let found = list.files.of.as_ref().filter(is_for).map_or(&[][..], |_| &list.files.found);

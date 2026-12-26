@@ -21,7 +21,7 @@ mod tools;
 pub use diagnostics::{ProblemView, StartedView};
 pub use general::GeneralToggle;
 pub(crate) use general::{FOLLOWUP_KEY, FONT_SIZE_KEY, LANGUAGE_KEY, OPEN_FILES_WITH_KEY};
-pub use memory::MEMORY_MAX_ITEMS;
+pub use memory::{MEMORY_INJECT_KEY, MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS};
 pub use notifications::AlertKind;
 pub use runtimes::{ComponentAction, ComponentId, ComponentState, ComponentView, VersionView};
 pub(crate) use shortcuts::listed_commands;
@@ -37,7 +37,10 @@ pub(crate) const TABS_KEY: &str = "settings/tabs";
 
 /// The controls whose rows say how their last change went, always in the same order.
 pub(crate) fn saving_rows() -> impl Iterator<Item = &'static str> {
-    general::saving_rows().chain(notifications::saving_rows()).chain(shortcuts::saving_rows())
+    general::saving_rows()
+        .chain(notifications::saving_rows())
+        .chain(shortcuts::saving_rows())
+        .chain(memory::saving_rows())
 }
 
 /// One page of the settings, in the order of the sidebar. The account and the models are pages of their own

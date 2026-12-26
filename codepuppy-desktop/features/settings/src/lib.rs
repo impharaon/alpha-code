@@ -19,8 +19,8 @@ pub use full::{
 };
 pub use sections::{
     AlertKind, CAPABILITY_CLASHES, ComponentAction, ComponentId, ComponentState, ComponentView, GeneralToggle,
-    MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SettingsSectionTab, ShortcutProblem, ShortcutRecording, StartedView,
-    VersionView, shortcut_field_key, shortcut_taken_by,
+    MEMORY_INJECT_KEY, MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SettingsSectionTab,
+    ShortcutProblem, ShortcutRecording, StartedView, VersionView, shortcut_field_key, shortcut_taken_by,
 };
 
 /// Font sizes offered by the page: every size the document accepts.

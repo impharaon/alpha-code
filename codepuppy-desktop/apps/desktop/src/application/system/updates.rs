@@ -165,6 +165,7 @@ impl HostCore {
 
     /// Looks for what is due, and how far a download is. Returns whether a window looks different now.
     pub(in crate::application) fn follow_updates(&mut self) -> bool {
+        self.deliver_quit();
         let is_drawn = self.kernel.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_some();
         if !is_drawn || self.kernel.has_ended {
             return false;

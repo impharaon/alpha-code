@@ -82,6 +82,7 @@ pub struct FolderAgent {
     pub name: String,
     pub description: Option<String>,
     pub role: AgentRole,
+    pub is_builtin: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +263,8 @@ pub struct MentioningChat<'a> {
     pub is_of_tier: bool,
     /// Whether anything was sent in it, so that it has a terminal of its own.
     pub is_begun: bool,
+    /// Whether user-defined custom agents are offered in the list.
+    pub show_custom_agents: bool,
 }
 
 /// What a message can name for `query`, by its kind. `found` are the files the engine found for it, and `says`
@@ -279,7 +282,8 @@ pub fn mentions_for(
         let of_a_tier = codepuppy_contracts::permissions::PermissionTier::ALL;
         !of_a_tier.into_iter().any(|tier| tier.agent_name() == Some(agent.name.as_str()))
     };
-    let agents = || offers.agents.iter().filter(is_own);
+    let is_visible = |agent: &&FolderAgent| chat.show_custom_agents || agent.is_builtin || chat.agent == agent.name;
+    let agents = || offers.agents.iter().filter(is_own).filter(is_visible);
 
     let mut add = vec![Offer::Attach];
     add.extend(chat.is_begun.then_some(Offer::OpenTerminal));

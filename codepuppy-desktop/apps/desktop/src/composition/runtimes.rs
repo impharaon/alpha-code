@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_engine::sidecar_wire::PinnedFileFailure;
@@ -105,6 +106,15 @@ impl RuntimesPort for PinnedRuntimes {
         // Without a thread it is not on its way, and the user can press again.
         thread::Builder::new().name(String::from("codepuppy-runtime-fetch")).spawn(bring).ok();
     }
+
+    fn reset(&self) {
+        self.measured.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    fn stop_and_wait(&self, wait: Duration) -> bool {
+        self.reset();
+        self.files.stop_and_wait(Instant::now() + wait)
+    }
 }
 
 /// Counts a look at the disk on the thread that draws.
@@ -116,6 +126,14 @@ impl RuntimesPort for Watched<dyn RuntimesPort> {
 
     fn fetch(&self, fetch: RuntimeFetch) {
         self.seam.fetch(fetch);
+    }
+
+    fn reset(&self) {
+        self.seam.reset();
+    }
+
+    fn stop_and_wait(&self, wait: Duration) -> bool {
+        self.seam.stop_and_wait(wait)
     }
 }
 

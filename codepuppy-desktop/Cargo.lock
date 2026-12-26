@@ -132,6 +132,7 @@ dependencies = [
  "codepuppy-account",
  "codepuppy-automation",
  "codepuppy-contracts",
+ "codepuppy-extensions",
  "codepuppy-models",
  "codepuppy-permissions",
  "codepuppy-platform",

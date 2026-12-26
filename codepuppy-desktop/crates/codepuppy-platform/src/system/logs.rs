@@ -4,6 +4,7 @@
 //! It hands the files on as they are. Here every line goes through [`SharedText`] first, and a file that is
 //! no text, which nothing can be taken out of, is only named.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -17,7 +18,7 @@ use serde::Serialize;
 use super::files::CopyPlace;
 use super::new_file::{own_names, with_own_name};
 use super::{SystemFailure, files};
-use crate::redaction::SharedText;
+use crate::redaction::{KnownPrivate, SharedText};
 use crate::subprocess::{ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target, restrict_directory_to_owner};
 
@@ -56,6 +57,24 @@ struct Manifest<'a> {
     logs: &'a ExportedLogs,
 }
 
+thread_local! {
+    static EXPORT_KNOWN: RefCell<Option<KnownPrivate>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with additional known private values (account names, project folders, data root) applied by
+/// [`SystemLogArchive`] on the current thread during diagnostic export.
+pub fn with_export_known<R>(known: KnownPrivate, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<KnownPrivate>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXPORT_KNOWN.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = EXPORT_KNOWN.with(|slot| slot.borrow_mut().replace(known));
+    let _reset = Reset(previous);
+    f()
+}
+
 /// Packs with the archiver of this system. The Windows side has not run yet.
 pub struct SystemLogArchive {
     scratch: PathBuf,
@@ -81,6 +100,18 @@ impl SystemLogArchive {
         fs::create_dir(&staged)?;
         let now = Duration::from_millis(u64::try_from(self.clock.now_utc().epoch_millis()).unwrap_or(0));
         let since = UNIX_EPOCH + now.saturating_sub(WINDOW);
+        let mut known = KnownPrivate::from_os();
+        if let Some(root) = self.scratch.parent().and_then(Path::parent) {
+            known.folders.push(root.to_path_buf());
+        }
+        for (_, folder) in folders {
+            known.folders.push((*folder).to_path_buf());
+        }
+        EXPORT_KNOWN.with(|slot| {
+            if let Some(extra) = slot.borrow().clone() {
+                known.merge(extra);
+            }
+        });
         let mut logs = ExportedLogs::default();
         for (name, folder) in folders {
             let place_of = |found: &Path| {
@@ -94,14 +125,14 @@ impl SystemLogArchive {
                 let (place, shown) = (place_of(&file), shown(&file));
                 match File::open(&file).and_then(open_text) {
                     Ok(Some(text)) => {
-                        write_scrubbed(text, &staged.join(&place))?;
+                        write_scrubbed(text, &staged.join(&place), &known)?;
                         logs.files.push(shown);
                     }
                     Ok(None) | Err(_) => logs.left_out.push(shown),
                 }
             }
         }
-        let about = about.iter().map(|(name, text)| (*name, scrubbed(text))).collect();
+        let about = about.iter().map(|(name, text)| (*name, scrubbed(text, &known))).collect();
         let manifest = serde_json::to_vec_pretty(&Manifest { about, logs: &logs });
         fs::write(staged.join("manifest.json"), manifest.map_err(|_| SystemFailure::Unknown)?)?;
         let archive = own.join("packed.zip");
@@ -148,8 +179,8 @@ impl SystemLogArchive {
 }
 
 /// `text` gone through as one: a private key has several lines.
-fn scrubbed(text: &str) -> String {
-    let mut shared = SharedText::default();
+fn scrubbed(text: &str, known: &KnownPrivate) -> String {
+    let mut shared = SharedText::with_known(known);
     text.lines().map(|line| shared.scrub(line)).collect::<Vec<_>>().join("\n")
 }
 
@@ -205,12 +236,12 @@ fn open_text(file: File) -> io::Result<Option<BufReader<File>>> {
     Ok(is_text.then_some(text))
 }
 
-fn write_scrubbed(mut text: BufReader<File>, to: &Path) -> io::Result<()> {
+fn write_scrubbed(mut text: BufReader<File>, to: &Path, known: &KnownPrivate) -> io::Result<()> {
     if let Some(folder) = to.parent() {
         fs::create_dir_all(folder)?;
     }
     let mut out = BufWriter::new(File::create(to)?);
-    let mut shared = SharedText::default();
+    let mut shared = SharedText::with_known(known);
     let mut line = Vec::new();
     while text.read_until(b'\n', &mut line)? > 0 {
         let whole = String::from_utf8_lossy(&line);
@@ -317,6 +348,39 @@ mod tests {
         let mut names: Vec<_> = fs::read_dir(&opened).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["host", "manifest.json"]);
+    }
+
+    #[test]
+    fn an_archive_leaves_no_user_name_project_path_or_file_name_anywhere() {
+        let root = Root::new("redacted-paths");
+        root.write(
+            "host/main.log",
+            "failed at /Users/zora_kestrel/nebula-ledger/quarterly-plan.md:12: for zora.kestrel@acme.example\n",
+        );
+        root.write(
+            "host/run-1/engine.log",
+            r#"{"cwd":"/Users/zora_kestrel/nebula-ledger","file":"quarterly-plan.md","user":"zora_kestrel"}"#,
+        );
+        let to = root.0.join("diag.zip");
+        let (host, none) = (root.0.join("host"), root.0.join("none"));
+        let about = BTreeMap::from([
+            ("version", String::from("0.4.0")),
+            ("account", String::from("zora.kestrel@acme.example")),
+            ("workspace", String::from("/Users/zora_kestrel/nebula-ledger")),
+        ]);
+        let archive = SystemLogArchive::new(root.0.join("scratch"), Arc::new(SystemClock::new()));
+        archive.export(&[("host", &host), ("engine", &none)], &about, &CopyPlace::chosen_now(to.clone())).unwrap();
+
+        let opened = root.0.join("opened");
+        let ditto = Command::new("/usr/bin/ditto").args(["-x", "-k"]).args([&to, &opened]).status();
+        assert!(ditto.unwrap().success());
+        for rel in ["host/main.log", "host/run-1/engine.log", "manifest.json"] {
+            let text = fs::read_to_string(opened.join(rel)).unwrap();
+            for leak in ["zora_kestrel", "zora.kestrel@acme.example", "nebula-ledger", "quarterly-plan.md"] {
+                assert!(!text.contains(leak), "{rel} leaked {leak:?}:\n{text}");
+            }
+        }
+        assert!(fs::read_to_string(opened.join("host/main.log")).unwrap().contains("[REDACTED]:12:"));
     }
 
     #[test]

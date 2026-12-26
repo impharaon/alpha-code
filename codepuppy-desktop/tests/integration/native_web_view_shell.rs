@@ -46,8 +46,8 @@ use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::web_surface::web_view_stores;
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
 use codepuppy_preview::{Command as PreviewCommand, PageZoom, PreviewBody, PreviewStatus, ReadyPreview};
+use codepuppy_ui::UiIntent;
 use codepuppy_ui::host::{App, AppHandle, Env};
-use codepuppy_ui::{Message, UiIntent};
 use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
 use feature_account::wallet::{AGAIN_COMMAND, WALLET_VIEW_KEY};
@@ -327,7 +327,10 @@ fn clears_the_data(home: &Path) {
         assert!(!partitions.exists(), "the rest of the data went");
         until("the window says so", || {
             window.ask(|shell| shell.host().job_error(shell.window()))
-                == Some(HostError::OperationRefused(Message::SettingsClearIncomplete))
+                == Some(HostError::ClearStayed(codepuppy_desktop::application::ClearLeftBehind {
+                    wallet: true,
+                    ..Default::default()
+                }))
         });
         allow(0o700);
         assert_eq!(clear(), (true, Vec::new()), "it is gone as the window says that all is");

@@ -14,7 +14,9 @@ use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::{ComponentView, EditorChoice};
 
-use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
+use super::memory_worker::{
+    MemoryBatch, MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemorySyncOutcome, MemoryWorker,
+};
 use super::settings_writer::{DesktopCapabilities, SettingsEdit, SettingsWriter, WriteDone, WriteJob};
 use super::*;
 use crate::bindings::build_identity::version_view;
@@ -48,6 +50,10 @@ pub(super) struct SettingsScope {
     left_language: Option<Locale>,
     /// The editors of this computer, as they were found last.
     editors: Vec<EditorChoice>,
+    /// Highest `MemoryContext` refresh sequence number applied so far; older outcomes are ignored.
+    memory_context_seq: u64,
+    /// Why running engines have not yet heard the latest memory settings (`memory-context/` refresh failed).
+    memory_context_error: Option<HostError>,
     /// What a test has happen right behind each read of the settings.
     #[cfg(test)]
     after_read: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
@@ -240,6 +246,8 @@ impl SettingsScope {
             system_language,
             left_language: None,
             editors: Vec::new(),
+            memory_context_seq: 0,
+            memory_context_error: None,
             #[cfg(test)]
             after_read: std::cell::RefCell::default(),
         }
@@ -409,10 +417,31 @@ impl Own<'_, SettingsScope> {
         }
     }
 
+    /// Records the latest `memory-context/` refresh outcome if its sequence is newest, and redraws
+    /// every window if the status changed.
+    fn apply_memory_sync(&mut self, sync: MemorySyncOutcome) -> bool {
+        if sync.seq < self.memory_context_seq {
+            return false;
+        }
+        self.memory_context_seq = sync.seq;
+        let next = sync.result.err();
+        if self.memory_context_error == next {
+            return false;
+        }
+        self.memory_context_error = next;
+        for other in self.windows() {
+            self.redraw(other);
+        }
+        true
+    }
+
     /// Takes over the settings writes that ended, in the windows that asked for them. `published` is what they led
     /// to.
     fn writes_ended(&mut self, ready: Vec<WriteDone>, published: &SettingsSnapshot, now: MonotonicInstant) {
-        for WriteDone { window, seq, row, effect } in ready {
+        for WriteDone { window, seq, row, effect, memory_sync } in ready {
+            if let Some(sync) = memory_sync {
+                self.apply_memory_sync(sync);
+            }
             if effect != WriteEffect::Read {
                 self.redraw(window);
             }
@@ -573,11 +602,23 @@ impl HostCore {
         let allowed = tools.as_ref().map(|tools| self.allowed_view(state, tools.is_everywhere)).unwrap_or_default();
         let sites = if is_tools { self.sites_view(state) } else { None };
         let (diagnosis, catalog) = (self.system.diagnosis(), I18nCatalog::new(state.summary.locale));
+        let mut saves = part.rows.saves(settings.state);
+        if let Some(reason) = &self.settings.memory_context_error {
+            let error = Some(settings_binding::last_error(reason, settings.state));
+            for key in [feature_settings::MEMORY_INJECT_KEY, feature_settings::MEMORY_LIMIT_KEY] {
+                if saves.get(key).is_none_or(|save| save.status != codepuppy_ui::components::SaveStatus::Saving) {
+                    saves.insert(
+                        key,
+                        feature_settings::RowSave { status: codepuppy_ui::components::SaveStatus::Error, error },
+                    );
+                }
+            }
+        }
         let own = WindowSettings {
             section: part.section,
             refused: part.refused.error().cloned(),
             unstored: part.rows.unstored(),
-            saves: part.rows.saves(settings.state),
+            saves,
             unsaved_scheme: part.unsaved_scheme,
             language: state.summary.locale,
             editors: self.settings.editors.clone(),
@@ -673,6 +714,9 @@ impl HostCore {
 
     /// `window` went to the settings page: it shows what is there now, and of what is looked up for its section.
     pub(super) fn settings_page_opened(&mut self, window: WindowId) {
+        if let Some(error) = self.data_clear.take_unshown_error() {
+            self.windows.tell(window, error);
+        }
         self.settings.writer.read_again(window);
         if let Some(section) = self.windows.get(&window).map(|state| state.parts.settings().section) {
             self.look_for(section);
@@ -688,14 +732,21 @@ impl HostCore {
         self.settings.memory.submit(job);
     }
 
-    /// Applies finished memory jobs to the windows they are for.
-    fn absorb_memory(&mut self, ready: Vec<MemoryDone>) -> bool {
-        if ready.is_empty() {
+    /// Applies finished memory jobs and background `memory-context/` refresh outcomes to every window.
+    fn absorb_memory(&mut self, batch: MemoryBatch) -> bool {
+        if batch.jobs.is_empty() && batch.context_sync.is_none() {
             return false;
         }
-        self.own::<SettingsScope>().memory_ended(ready);
-        self.kernel.redraw();
-        true
+        let had_jobs = !batch.jobs.is_empty();
+        let mut own = self.own::<SettingsScope>();
+        if had_jobs {
+            own.memory_ended(batch.jobs);
+        }
+        let sync_changed = batch.context_sync.is_some_and(|sync| own.apply_memory_sync(sync));
+        if had_jobs {
+            self.kernel.redraw();
+        }
+        had_jobs || sync_changed
     }
 
     /// Applies finished settings writes to the windows that asked for them. What the settings are by then is no news
@@ -761,6 +812,8 @@ impl HostCore {
     /// The data root was emptied: every window reads the memory again, and the capability document when it
     /// shows it.
     pub(super) fn settings_cleared(&mut self) {
+        self.settings.memory_context_seq = 0;
+        self.settings.memory_context_error = None;
         self.observe_memory(None);
         if self.own::<SettingsScope>().capability_cleared() {
             self.observe_capability();
@@ -1034,7 +1087,21 @@ impl DesktopHost {
             }
             SettingsAction::TrySound(kind) => return core.try_sound(window, kind),
             SettingsAction::Retry(row) => {
-                let again = core.own::<SettingsScope>().window(window).and_then(|part| part.rows.refused(row));
+                let mut again = core.own::<SettingsScope>().window(window).and_then(|part| part.rows.refused(row));
+                if again.is_none() && core.settings.memory_context_error.is_some() {
+                    let snapshot = core.settings.shared_snapshot();
+                    if let Some(ui) = snapshot.ui.as_ref() {
+                        again = match row {
+                            feature_settings::MEMORY_INJECT_KEY => {
+                                Some(SettingsAction::SetMemoryInject(ui.value.memory.inject))
+                            }
+                            feature_settings::MEMORY_LIMIT_KEY => {
+                                Some(SettingsAction::SetMemoryMaxItems(ui.value.memory.max_items))
+                            }
+                            _ => None,
+                        };
+                    }
+                }
                 drop(guard);
                 return again.map_or(Ok(()), |action| self.settings_action(window, action));
             }
@@ -1436,7 +1503,7 @@ mod tests {
             host.clear_as_asked(window, ClearLevel::Data).unwrap();
             host.flush_background();
             assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
-            let not_started = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearNotStarted);
+            let not_started = HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Terminal]));
             assert_eq!(host.job_error(window), Some(if stays { not_started } else { HostError::Interrupted }));
             assert_eq!(root.is_filled(), Some(true), "nothing goes while something may still write");
             if !stays {
@@ -1962,27 +2029,165 @@ mod tests {
         let root = Root::new("carried-refused");
         let host = crate::desktop_host(&root.0, None).unwrap();
         let window = host.open_window(Surface::Settings).window();
-        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
+        let other = host.open_window(Surface::Settings).window();
+        for win in [window, other] {
+            host.settings_action(win, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
+        }
         host.flush_background();
         // A file where the folder belongs: nothing can be written where the engine reads.
         let folder = root.0.layout.root().join("memory-context");
         let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
         codepuppy_storage::write_durable(&folder, b"in the way", ordinary, &crate::PlatformWriteHardening).unwrap();
-        let choose = |action| {
-            host.settings_action(window, action).unwrap();
-            host.flush_background();
-            refusal(&host, window)
+        let row_state = |win: WindowId, key: &str| {
+            let Some(Node::Component(codepuppy_ui::components::Component::SettingRow(row))) = node(&host, win, key)
+            else {
+                panic!("missing setting row {key}");
+            };
+            (row.status, row.error.clone(), row.retry.is_some())
         };
-        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(codepuppy_ui::Message::AppDataBlocked));
-        assert_eq!(choose(SettingsAction::SetFontSize(19)), None, "another setting has nothing to do with it");
-        choose(SettingsAction::SaveMemory(String::from("- of the user\n")));
+        let blocked = codepuppy_ui::Message::AppDataBlocked;
+
+        host.settings_action(window, SettingsAction::SetMemoryInject(false)).unwrap();
+        host.flush_background();
+        // Both windows show the sync error + retry button on both memory rows.
+        for win in [window, other] {
+            for key in ["settings/memory-inject:row", "settings/memory-max-items:row"] {
+                assert_eq!(
+                    row_state(win, key),
+                    (codepuppy_ui::components::SaveStatus::Error, Some(blocked.into()), true),
+                    "win={win:?} key={key}"
+                );
+            }
+        }
+        // Changing an unrelated setting must not clear the memory sync error.
+        host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+        host.flush_background();
+        assert_eq!(refusal(&host, window), None);
+        assert_eq!(row_state(other, "settings/memory-inject:row").0, codepuppy_ui::components::SaveStatus::Error);
+        host.settings_action(window, SettingsAction::SaveMemory(String::from("- of the user\n"))).unwrap();
+        host.flush_background();
         let said = node(&host, window, "settings/memory-status");
-        let blocked = codepuppy_ui::Message::AppDataBlocked.key();
-        assert!(matches!(said, Some(Node::Alert { message, .. }) if message == blocked), "{said:?}");
-        // The same choice is not taken for one that was made already.
-        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(codepuppy_ui::Message::AppDataBlocked));
-        root.empty();
-        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), None);
+        assert!(
+            matches!(said, Some(Node::Notice { message, .. }) if message == codepuppy_ui::Message::SettingsMemorySynced.key()),
+            "saved memory text must be shown as saved even when engine copy sync fails: {said:?}"
+        );
+
+        // Retrying from the other window re-applies the stored value (`false`), never flipping it back to `true`.
+        host.settings_action(other, SettingsAction::Retry(feature_settings::MEMORY_INJECT_KEY)).unwrap();
+        host.flush_background();
+        assert!(!host.settings_snapshot().ui.unwrap().value.memory.inject);
+        assert_eq!(row_state(other, "settings/memory-inject:row").0, codepuppy_ui::components::SaveStatus::Error);
+
+        // Once writable, Retry brings running engines into sync and clears the error across every window.
+        super::input::tests::run_tool("/bin/rm", &["-f", "memory-context"], root.0.layout.root());
+        host.settings_action(other, SettingsAction::Retry(feature_settings::MEMORY_INJECT_KEY)).unwrap();
+        host.flush_background();
+        assert!(!host.settings_snapshot().ui.unwrap().value.memory.inject);
+        for win in [window, other] {
+            assert_ne!(
+                row_state(win, "settings/memory-inject:row").0,
+                codepuppy_ui::components::SaveStatus::Error,
+                "win={win:?}"
+            );
+        }
+
+        // External hand-edit + Reload while memory-context/ is blocked surfaces the same row error.
+        codepuppy_storage::write_durable(&folder, b"in the way", ordinary, &crate::PlatformWriteHardening).unwrap();
+        let edited = serde_json::json!({
+            "v": 1,
+            "ui": {
+                "general": { "releaseNotes": true, "followup": "queue", "showCustomAgents": false, "openFilesWith": "" },
+                "appearance": { "fontSize": 19, "colorScheme": "system" },
+                "keybinds": {},
+                "memory": { "inject": true, "maxItems": 9 },
+                "models": { "newChat": "" },
+                "notifications": { "agent": true, "permissions": true, "errors": false },
+                "sounds": {
+                    "agentEnabled": true, "agent": "staplebops-01",
+                    "permissionsEnabled": true, "permissions": "staplebops-02",
+                    "errorsEnabled": true, "errors": "nope-03"
+                }
+            }
+        });
+        codepuppy_settings::Ports::commit_document(&root.0.settings, &serde_json::to_vec(&edited).unwrap()).unwrap();
+        host.settings_action(window, SettingsAction::Reload).unwrap();
+        host.flush_background();
+        for win in [window, other] {
+            assert_eq!(
+                row_state(win, "settings/memory-max-items:row"),
+                (codepuppy_ui::components::SaveStatus::Error, Some(blocked.into()), true),
+                "external reload win={win:?}"
+            );
+        }
+
+        // Once writable again, the background refresh (without Retry/Reload) syncs running engines and clears
+        // the error on every open settings window.
+        super::input::tests::run_tool("/bin/rm", &["-f", "memory-context"], root.0.layout.root());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut cleared = false;
+        while Instant::now() < deadline {
+            host.poll_background();
+            let all_ok = [window, other].into_iter().all(|win| {
+                ["settings/memory-inject:row", "settings/memory-max-items:row"]
+                    .into_iter()
+                    .all(|key| row_state(win, key).0 != codepuppy_ui::components::SaveStatus::Error)
+            });
+            if all_ok {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(cleared, "background refresh must clear stale memory-context error once writable");
+        let limit_file = folder.join(codepuppy_workspace::MEMORY_CONTEXT_LIMIT_FILE);
+        let codepuppy_contracts::storage::RawReadOutcome::Bytes(bytes) =
+            codepuppy_storage::read_raw(&limit_file).unwrap()
+        else {
+            panic!("expected limit.json after background refresh");
+        };
+        assert_eq!(String::from_utf8(bytes).unwrap().trim(), r#"{"maxItems":9}"#);
+    }
+
+    #[test]
+    fn an_older_background_refresh_success_never_clears_a_newer_settings_sync_failure() {
+        let root = Root::new("older-good-newer-bad");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
+        host.settings_action(window, SettingsAction::SetMemoryMaxItems(7)).unwrap();
+        host.flush_background();
+
+        // Queue a memory read whose run_and_carry refresh succeeds on the memory worker, leaving its completion unread.
+        {
+            let mut core = host.core.borrow_mut();
+            core.settings.memory.submit(MemoryJob {
+                purpose: MemoryPurpose::Observe(Some(window)),
+                scope: MemoryScope::UserPrivate,
+                request: MemoryRequest::Read,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Now block memory-context/ and submit a newer memory setting change on SettingsWriter without draining MemoryWorker first.
+        let folder = root.0.layout.root().join("memory-context");
+        super::input::tests::run_tool("/bin/rm", &["-rf", "memory-context"], root.0.layout.root());
+        let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
+        codepuppy_storage::write_durable(&folder, b"in the way", ordinary, &crate::PlatformWriteHardening).unwrap();
+        host.settings_action(window, SettingsAction::SetMemoryMaxItems(3)).unwrap();
+        host.flush_settings();
+
+        // Now drain everything (including the older unread MemoryWorker success): the newer failure must remain!
+        host.flush_background();
+        let Some(Node::Component(codepuppy_ui::components::Component::SettingRow(row))) =
+            node(&host, window, "settings/memory-max-items:row")
+        else {
+            panic!("missing memory-max-items row");
+        };
+        assert_eq!(
+            row.status,
+            codepuppy_ui::components::SaveStatus::Error,
+            "older unread memory worker success must not clear newer settings sync failure"
+        );
     }
 
     #[test]
@@ -1996,7 +2201,13 @@ mod tests {
             core.own::<SettingsScope>().window(window).unwrap().scheme_edit = Some((edit, scheme));
         };
         let saved = |core: &mut HostCore, seq| {
-            core.absorb(vec![WriteDone { window, seq, row: None, effect: WriteEffect::Committed { changed: true } }]);
+            core.absorb(vec![WriteDone {
+                window,
+                seq,
+                row: None,
+                effect: WriteEffect::Committed { changed: true },
+                memory_sync: None,
+            }]);
         };
         core.windows.get_mut(&window).unwrap().switch_scheme(Some(ThemeChoice::Dark));
         assert_eq!(switched(&core), Some(ThemeChoice::Light));

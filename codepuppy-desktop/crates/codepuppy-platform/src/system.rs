@@ -21,5 +21,6 @@ pub mod scheduled_wake;
 pub mod sound_player;
 pub mod sounds;
 pub mod version;
+pub mod wipe;
 
 pub use codepuppy_contracts::system::SystemFailure;

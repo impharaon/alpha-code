@@ -47,10 +47,12 @@ use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, KeyPlatform};
 use codepuppy_ui::{
     Column, Command, CommandRegistry, DesktopTheme, Locale, Message, Node, StartupTimeline, ThemeChoice, UiIntent,
 };
+#[cfg(test)]
+use codepuppy_workspace::DataClearCoordinator;
 use codepuppy_workspace::{
     AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
-    Command as WorkspaceCommand, DataClearCoordinator, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions,
-    Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
+    Command as WorkspaceCommand, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, MemoryEntryId,
+    MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
 };
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
@@ -224,6 +226,8 @@ pub enum LinkOutcome {
     SigningIn,
 }
 
+pub use codepuppy_storage::data_clear::{ClearLeftBehind, ClearPart, ClearWriterKind};
+
 /// Failure of a forwarded action. Every case leaves the domains as they were.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HostError {
@@ -245,6 +249,10 @@ pub enum HostError {
     Memory(#[from] codepuppy_workspace::MemoryError),
     #[error(transparent)]
     Clear(#[from] ClearError),
+    #[error("writers did not stop before clear deadline: {0:?}")]
+    ClearNotStopped(BTreeSet<ClearWriterKind>),
+    #[error("some cleared parts stayed on this computer: {0:?}")]
+    ClearStayed(ClearLeftBehind),
     #[error("the window has no chat workspace")]
     NoWorkspace,
     #[error(transparent)]
@@ -431,6 +439,7 @@ impl DesktopHost {
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
+        let data_clear = ClearScope::start(wiper, engine_database);
         let settings =
             SettingsScope::start(settings, app_state.clone(), memory, system_language, &diagnostics, &writes);
         let models = ModelsScope::start(
@@ -508,7 +517,7 @@ impl DesktopHost {
             palette: PaletteScope::default(),
             sites: SitesScope::default(),
             tool_rules: ToolRulesScope::default(),
-            data_clear: ClearScope::start(wiper, engine_database),
+            data_clear,
             system,
             runtimes: RuntimesScope::start(runtimes),
         };

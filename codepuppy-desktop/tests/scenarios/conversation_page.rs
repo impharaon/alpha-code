@@ -2243,3 +2243,87 @@ fn a_steering_message_left_waiting_in_an_idle_chat_sends_at_once() {
     assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
     quit(host, vec![rt]);
 }
+
+/// "Show custom agents" defaults to ON, persists across restart, hides custom agents from the composer list
+/// when switched OFF while keeping built-in agents and the agent a chat already uses shown and usable.
+#[test]
+fn show_custom_agents_hides_custom_agents_across_restart_while_keeping_active_agent() {
+    use feature_settings::{FeatureAction as SettingsAction, GeneralToggle};
+
+    let world = World::new("chat-custom-agents-setting");
+    furnish(&world);
+    world.engine.state().has.insert(
+        "agent",
+        json!([
+            { "id": "build", "mode": "primary", "hidden": false },
+            { "id": "plan", "mode": "primary", "hidden": false },
+            { "id": "general", "mode": "subagent", "hidden": false },
+            { "id": "explore", "mode": "subagent", "hidden": false },
+            { "id": "writer", "mode": "primary", "hidden": false },
+            { "id": "helper", "mode": "both", "hidden": false },
+        ]),
+    );
+    let writer_label = I18nCatalog::new(Locale::EnUs).agent_mode("writer");
+
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    assert!(
+        host.settings_snapshot().ui.unwrap().value.general.show_custom_agents,
+        "showCustomAgents must default to ON"
+    );
+
+    // Default ON: both built-in and custom agents appear in the `@` list.
+    fill(&mut rt, COMPOSER, "@");
+    until(&mut rt, "custom agents listed by default", |rt| {
+        picks(rt, &writer_label).is_some() && picks(rt, "@helper").is_some() && picks(rt, "@general").is_some()
+    });
+    let pick_writer = picks(&rt, &writer_label).unwrap();
+    press(&mut rt, &pick_writer);
+    let chat = sent(&world, &mut rt, "draft as writer");
+    assert_eq!(world.engine.state().chats[&chat].agent, json!("writer"));
+
+    // Switch OFF: the active custom agent stays shown and usable in this chat, while other custom agents hide.
+    host.settings_action(id_of(&rt), SettingsAction::SetGeneral(GeneralToggle::ShowCustomAgents, false)).unwrap();
+    host.flush_background();
+    assert!(!host.settings_snapshot().ui.unwrap().value.general.show_custom_agents);
+    fill(&mut rt, COMPOSER, "@");
+    until(&mut rt, "mentions open with custom agents off", |rt| picks(rt, "@general").is_some());
+    assert!(picks(&rt, &writer_label).is_some(), "active custom agent must stay shown when switch goes off");
+    assert!(picks(&rt, "@helper").is_none(), "unused custom agent must hide when switch goes off");
+    empty(&mut rt, COMPOSER);
+    sent(&world, &mut rt, "still writer");
+    assert_eq!(world.engine.state().chats[&chat].agent, json!("writer"));
+
+    // Close and open again: setting stays OFF, fresh chat hides all custom agents while keeping built-ins.
+    quit(host, vec![rt]);
+    let host = world.start();
+    let mut rt = window(&host);
+    host.flush_background();
+    assert!(
+        !host.settings_snapshot().ui.unwrap().value.general.show_custom_agents,
+        "showCustomAgents=false must persist across restart"
+    );
+    go_back_to(&host, &mut rt, &chat);
+    until(&mut rt, "reopened chat loaded", |rt| shows(rt, "still writer"));
+    fill(&mut rt, COMPOSER, "@");
+    until(&mut rt, "reopened active custom agent chat offers", |rt| picks(rt, "@general").is_some());
+    assert!(picks(&rt, &writer_label).is_some(), "active custom agent stays shown after restart");
+    assert!(picks(&rt, "@helper").is_none(), "other custom agents stay hidden after restart");
+
+    press(&mut rt, NEW_CHAT_KEY);
+    fill(&mut rt, COMPOSER, "@");
+    until(&mut rt, "fresh chat offers after restart", |rt| picks(rt, "@general").is_some());
+    assert!(picks(&rt, "@explore").is_some(), "built-in subagents remain listed");
+    assert!(picks(&rt, &writer_label).is_none(), "custom primary agent hidden after restart");
+    assert!(picks(&rt, "@helper").is_none(), "custom subagent hidden after restart");
+
+    // Switch back ON: custom agents return immediately.
+    host.settings_action(id_of(&rt), SettingsAction::SetGeneral(GeneralToggle::ShowCustomAgents, true)).unwrap();
+    host.flush_background();
+    refresh(&mut rt);
+    until(&mut rt, "custom agents return when switched on", |rt| {
+        picks(rt, &writer_label).is_some() && picks(rt, "@helper").is_some()
+    });
+    quit(host, vec![rt]);
+}

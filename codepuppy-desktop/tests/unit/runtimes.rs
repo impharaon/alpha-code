@@ -249,3 +249,315 @@ fn an_installation_for_another_computer_has_no_office_program_and_one_without_a_
         [RuntimeState::Unsupported, RuntimeState::Unsupported]
     );
 }
+
+#[test]
+fn stop_all_drops_cached_measurements_so_cleared_runtimes_report_current_disk_state() {
+    let bench = Bench::new("reset-measured", "darwin-arm64");
+    let declared = Sha256Digest::hash_bytes(content(OFFICE).as_bytes()).to_hex();
+    let place = bench.unpacks("26.8.3", &declared);
+    let runtimes = bench.runtimes();
+    let initial = of(&runtimes, RuntimeId::Documents);
+    assert_eq!(initial.0, RuntimeState::Ready);
+
+    // Clear the unpacked folder, reset via stop_all, and confirm look() reports Missing.
+    fs::remove_dir_all(&place).unwrap();
+    runtimes.stop_all();
+    runtimes.look();
+    assert_eq!(of(&runtimes, RuntimeId::Documents).0, RuntimeState::Missing);
+
+    // Re-unpack with a larger payload and confirm the old cached byte count is not reused.
+    let place2 = bench.unpacks("26.8.3", &declared);
+    fs::write(place2.join("LibreOffice/Contents/MacOS/soffice"), "a much larger program binary").unwrap();
+    runtimes.look();
+    let refreshed = of(&runtimes, RuntimeId::Documents);
+    assert_eq!(refreshed.0, RuntimeState::Ready);
+    assert!(refreshed.1 > initial.1, "expected fresh byte count {} > {}", refreshed.1, initial.1);
+}
+
+#[test]
+fn a_data_clear_waits_for_real_pinned_runtime_fetch_mid_write_and_aborts_if_stuck() {
+    use std::sync::mpsc;
+
+    use codepuppy_contracts::layout::EngineStorageRoots;
+    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+
+    struct StuckMidWrite {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl FileFetchPort for StuckMidWrite {
+        fn fetch_file(&self, file: FileFetch<'_>, _goes_on: &mut dyn FnMut(u64) -> bool) -> Answer {
+            fs::write(file.into, "partial-bytes-mid-write").unwrap();
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                tx.send(()).ok();
+            }
+            // Ignores cancellation until the test releases it, proving clear must wait with a limit and abort.
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            Err(FileFetchFailure::Cancelled)
+        }
+    }
+
+    let bench = Bench::new("clear-stuck-real-port", "darwin-arm64");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let stuck: Arc<dyn FileFetchPort> =
+        Arc::new(StuckMidWrite { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx) });
+    let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(stuck)));
+    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
+    let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let mut env = crate::HostEnvironment::system(|_| None);
+    env.runtimes = Some(port);
+    let host = composed.desktop_host(crate::launch_config(None).unwrap(), env);
+    let window = host.open_window(crate::Surface::Settings).window();
+
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    assert!(host.fetch_runtime(window, RuntimeId::Speech));
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("real PinnedFiles fetch entered mid-write");
+
+    let begun = host.begin_clear(ClearLevel::Data, 150);
+    let completed = begun.clone().ok().and_then(|generation| {
+        let _ = host.report_clear(generation, ClearSubsystem::EngineSidecars, true);
+        let _ = host.report_clear(generation, ClearSubsystem::PackageStore, true);
+        host.complete_clear(generation).ok()
+    });
+    let _ = release_tx.send(());
+    assert!(
+        files.stop_and_wait(Instant::now() + Duration::from_secs(5)),
+        "released download thread must exit before test cleanup"
+    );
+    assert!(
+        !matches!(completed, Some(ClearPhase::Completed { .. })),
+        "data clear must not report Completed while real PinnedFiles thread is mid-write: {completed:?}"
+    );
+    let err = begun.expect_err("stuck download must fail begin_clear");
+    let words =
+        crate::bindings::status::failure_words(&err, &codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::ZhCn));
+    assert!(
+        matches!(&words, codepuppy_ui::ChoiceLabel::Text(text) if text.contains("下载")),
+        "stuck download must be named as download instead of generic message: {words:?}"
+    );
+}
+
+#[test]
+fn a_credentials_clear_does_not_wait_for_or_stop_an_active_download() {
+    use std::sync::mpsc;
+
+    use codepuppy_contracts::layout::EngineStorageRoots;
+    use codepuppy_workspace::{ClearLevel, ClearPhase};
+
+    struct SlowStreamingFetch {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl FileFetchPort for SlowStreamingFetch {
+        fn fetch_file(&self, file: FileFetch<'_>, goes_on: &mut dyn FnMut(u64) -> bool) -> Answer {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                tx.send(()).ok();
+            }
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            if !goes_on(file.bytes) {
+                self.cancelled.store(true, Ordering::SeqCst);
+                return Err(FileFetchFailure::Cancelled);
+            }
+            let id = if file.url.as_str().ends_with("silero.onnx") { "speech-model/any/silero-vad" } else { MODEL };
+            fs::write(file.into, content(id)).unwrap();
+            Ok("github.com".to_owned())
+        }
+    }
+
+    let bench = Bench::new("cred-clear-keeps-download", "darwin-arm64");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let slow: Arc<dyn FileFetchPort> = Arc::new(SlowStreamingFetch {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+        cancelled: Arc::clone(&cancelled),
+    });
+    let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(slow)));
+    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
+    let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let mut env = crate::HostEnvironment::system(|_| None);
+    env.runtimes = Some(port);
+    let host = composed.desktop_host(crate::launch_config(None).unwrap(), env);
+    let window = host.open_window(crate::Surface::Settings).window();
+
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    assert!(host.fetch_runtime(window, RuntimeId::Speech));
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("download entered streaming");
+
+    // Trigger a credentials-only clear while the download is actively streaming.
+    host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        && Instant::now() < deadline
+    {
+        host.poll_background();
+        thread::sleep(Duration::from_millis(10));
+    }
+    let cred_phase = host.clear_phase();
+    release_tx.send(()).ok();
+    let finish_deadline = Instant::now() + Duration::from_secs(3);
+    while host.runtimes().iter().any(|s| matches!(s.state, RuntimeState::Fetching(_)))
+        && Instant::now() < finish_deadline
+    {
+        host.poll_background();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        matches!(cred_phase, ClearPhase::Completed { level: ClearLevel::Credentials, .. }),
+        "credentials clear must finish without waiting on runtime download: {cred_phase:?}"
+    );
+    assert!(!cancelled.load(Ordering::SeqCst), "credentials clear must not cancel runtime download");
+}
+
+#[test]
+fn a_data_clear_stops_and_drains_real_pinned_runtime_fetch_before_wiping() {
+    use std::sync::mpsc;
+
+    use codepuppy_contracts::layout::EngineStorageRoots;
+    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+
+    struct MidWriteCancellable {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl FileFetchPort for MidWriteCancellable {
+        fn fetch_file(&self, file: FileFetch<'_>, goes_on: &mut dyn FnMut(u64) -> bool) -> Answer {
+            fs::write(file.into, "partial-bytes-mid-write").unwrap();
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                tx.send(()).ok();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if !goes_on(16) {
+                    // Simulate flush/cleanup before releasing WriteGate.
+                    thread::sleep(Duration::from_millis(20));
+                    self.exited.store(true, Ordering::SeqCst);
+                    return Err(FileFetchFailure::Cancelled);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            self.exited.store(true, Ordering::SeqCst);
+            Ok("github.com".to_owned())
+        }
+    }
+
+    let bench = Bench::new("clear-drain-real-port", "darwin-arm64");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let exited = Arc::new(AtomicBool::new(false));
+    let fetcher: Arc<dyn FileFetchPort> =
+        Arc::new(MidWriteCancellable { entered: Mutex::new(Some(entered_tx)), exited: Arc::clone(&exited) });
+    let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(fetcher)));
+    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
+    let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let mut env = crate::HostEnvironment::system(|_| None);
+    env.runtimes = Some(port);
+    let host = composed.desktop_host(crate::launch_config(None).unwrap(), env);
+    let window = host.open_window(crate::Surface::Settings).window();
+
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    assert!(host.fetch_runtime(window, RuntimeId::Speech));
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("real PinnedFiles fetch entered mid-write");
+
+    let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
+    assert!(exited.load(Ordering::SeqCst), "begin_clear must wait until the real download thread exits");
+    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
+    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
+    let done = host.complete_clear(generation).unwrap();
+    assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
+    assert!(bench.files().is_empty(), "wiped data root must contain no resurrected pinned files: {:?}", bench.files());
+}
+
+#[test]
+fn a_slow_worker_finishing_after_clear_sign_out_and_restart_resurrects_nothing() {
+    use std::sync::mpsc;
+
+    use codepuppy_contracts::layout::EngineStorageRoots;
+    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+    use feature_settings::FeatureAction as SettingsAction;
+
+    /// Slow fetcher that ignores `goes_on` and returns valid bytes only after `release`, simulating a
+    /// wedged worker waking up after a clear attempt and after a subsequent clear + restart.
+    struct LateReturningFetch {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl FileFetchPort for LateReturningFetch {
+        fn fetch_file(&self, file: FileFetch<'_>, _goes_on: &mut dyn FnMut(u64) -> bool) -> Answer {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                tx.send(()).ok();
+            }
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            let id = if file.url.as_str().ends_with("silero.onnx") { "speech-model/any/silero-vad" } else { MODEL };
+            fs::write(file.into, content(id)).unwrap();
+            Ok("github.com".to_owned())
+        }
+    }
+
+    let bench = Bench::new("slow-worker-restart", "darwin-arm64");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let fetcher: Arc<dyn FileFetchPort> =
+        Arc::new(LateReturningFetch { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx) });
+    let files = Arc::new(PinnedFiles::new(bench.folder.join("app/pinned-files.json"), &bench.layout, Some(fetcher)));
+    let port: Arc<dyn RuntimesPort> = Arc::new(PinnedRuntimes::of(&files, &bench.folder.join("app"), &bench.layout));
+
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.folder.join("data")).unwrap() };
+    let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let mut env = crate::HostEnvironment::system(|_| None);
+    env.runtimes = Some(Arc::clone(&port));
+    let host = composed.desktop_host(crate::launch_config(None).unwrap(), env);
+    let window = host.open_window(crate::Surface::Settings).window();
+
+    host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+    host.flush_background();
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    assert!(host.fetch_runtime(window, RuntimeId::Speech));
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("slow fetch entered");
+
+    // Sign-out (`Credentials` clear) completes while the download is still parked.
+    let cred_gen = host.begin_clear(ClearLevel::Credentials, 1_000).unwrap();
+    host.report_clear(cred_gen, ClearSubsystem::EngineSidecars, true).unwrap();
+    host.report_clear(cred_gen, ClearSubsystem::PackageStore, true).unwrap();
+    assert!(matches!(host.complete_clear(cred_gen).unwrap(), ClearPhase::Completed { .. }));
+
+    // A `Data` clear begins, invalidating the slow download's epoch; it times out at 100ms, then the slow worker
+    // wakes up and returns `Ok(...)` — `PinnedFiles` must drop the late result and place nothing!
+    assert!(host.begin_clear(ClearLevel::Data, 100).is_err());
+    release_tx.send(()).unwrap();
+    assert!(files.stop_and_wait(Instant::now() + Duration::from_secs(5)));
+    assert!(
+        !bench.files().iter().any(|path| path.contains("pinned-files")),
+        "late worker after clear epoch must not place pinned files: {:?}",
+        bench.files()
+    );
+
+    // Now the full data clear completes, and after a fresh host restart on the same data root nothing comes back.
+    let data_gen = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
+    host.report_clear(data_gen, ClearSubsystem::EngineSidecars, true).unwrap();
+    host.report_clear(data_gen, ClearSubsystem::PackageStore, true).unwrap();
+    assert!(matches!(host.complete_clear(data_gen).unwrap(), ClearPhase::Completed { .. }));
+    drop(host);
+
+    let restarted =
+        crate::desktop_host(&crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap(), None)
+            .unwrap();
+    assert_eq!(restarted.settings_snapshot().ui.unwrap().value.appearance.font_size, 14);
+    assert!(bench.files().is_empty(), "nothing resurrected after restart: {:?}", bench.files());
+}

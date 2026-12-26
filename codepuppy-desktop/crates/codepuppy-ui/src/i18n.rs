@@ -529,6 +529,37 @@ messages! {
         zh: "登录凭证或密钥、钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
         en: "Some sign-ins or keys and the sign-in of the wallet pages are still on this computer. Clear again."
     }
+    SettingsClearPartsStay = "settings.clear.parts-stay" {
+        zh: "{}没有清完，还在这台电脑上，请再清一次",
+        en: "Still on this computer: {}. Clear again."
+    }
+    SettingsClearPartData = "settings.clear.part.data" { zh: "应用数据", en: "app data" }
+    SettingsClearPartCredentials = "settings.clear.part.credentials" {
+        zh: "登录凭证或密钥",
+        en: "sign-ins or keys"
+    }
+    SettingsClearPartConnectors = "settings.clear.part.connectors" {
+        zh: "连接器的密钥或登录",
+        en: "connector keys or sign-ins"
+    }
+    SettingsClearPartWallet = "settings.clear.part.wallet" {
+        zh: "钱包网页的登录信息",
+        en: "wallet page sign-in"
+    }
+    SettingsClearPartWakes = "settings.clear.part.wakes" {
+        zh: "定时启动",
+        en: "scheduled starts"
+    }
+    SettingsClearWritersRunning = "settings.clear.writers-running" {
+        zh: "{}还在运行，没有清除任何内容，请稍后重试",
+        en: "Still running: {}. Nothing was cleared. Try again shortly."
+    }
+    SettingsClearWriterDownload = "settings.clear.writer.download" { zh: "组件下载", en: "component download" }
+    SettingsClearWriterShell = "settings.clear.writer.shell" { zh: "登录环境读取", en: "login shell check" }
+    SettingsClearWriterEngine = "settings.clear.writer.engine" { zh: "本地引擎", en: "local engine" }
+    SettingsClearWriterTerminal = "settings.clear.writer.terminal" { zh: "终端", en: "terminal" }
+    SettingsClearWriterLog = "settings.clear.writer.log" { zh: "日志写入", en: "log writer" }
+    SettingsClearWriterStorage = "settings.clear.writer.storage" { zh: "后台保存", en: "background save" }
     SettingsGroupDiagnostics = "settings.group.diagnostics" { zh: "诊断", en: "Diagnostics" }
     SettingsLogsExport = "settings.logs.export" { zh: "导出诊断日志", en: "Export diagnostic logs" }
     SettingsLogsExportNow = "settings.logs.export-now" { zh: "导出", en: "Export" }

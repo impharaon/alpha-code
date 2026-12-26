@@ -8,7 +8,8 @@ use crate::full::{FeatureAction, MemoryProjectionStatus, SettingsTextField, View
 /// The memory projection's item limit the document accepts; the page offers every value in it.
 pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
 
-const MEMORY_LIMIT_KEY: &str = "settings/memory-max-items";
+pub const MEMORY_INJECT_KEY: &str = "settings/memory-inject";
+pub const MEMORY_LIMIT_KEY: &str = "settings/memory-max-items";
 const MEMORY_INJECT_COMMAND: &str = "settings.memory.inject";
 const MEMORY_SAVE: &str = "settings.memory.save";
 const MEMORY_RELOAD: &str = "settings.memory.reload";
@@ -18,6 +19,10 @@ const MEMORY_CANDIDATE_BUTTONS: [ActionListButton; 2] = [
     ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
     ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
 ];
+
+pub(super) fn saving_rows() -> impl Iterator<Item = &'static str> {
+    [MEMORY_INJECT_KEY, MEMORY_LIMIT_KEY].into_iter()
+}
 
 pub(super) fn contents() -> Vec<Message> {
     vec![Message::SettingsMemoryInject, Message::SettingsMemoryMaxItems, Message::SettingsMemoryText]
@@ -71,13 +76,19 @@ pub(super) fn cards(props: &ViewProps) -> Vec<Node> {
         let most = i32::try_from(ui.memory.max_items).unwrap_or(i32::MAX);
         let inject = Message::SettingsMemoryInject;
         let rows = nodes![
-            SettingRow::switch("settings/memory-inject", inject, ui.memory.inject, MEMORY_INJECT_COMMAND),
-            SettingRow::new("settings/memory-max-items:row", words).control(nodes![NumberStepper::new(
+            props.saving(
+                MEMORY_INJECT_KEY,
+                SettingRow::switch(MEMORY_INJECT_KEY, inject, ui.memory.inject, MEMORY_INJECT_COMMAND),
+            ),
+            props.saving(
                 MEMORY_LIMIT_KEY,
-                words,
-                most,
-                bounds
-            )]),
+                SettingRow::new("settings/memory-max-items:row", words).control(nodes![NumberStepper::new(
+                    MEMORY_LIMIT_KEY,
+                    words,
+                    most,
+                    bounds
+                )]),
+            ),
         ];
         SettingGroup::new("settings/memory-use", None::<Message>).children(rows)
     });

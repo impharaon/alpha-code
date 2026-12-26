@@ -29,7 +29,8 @@ fn named(names: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
 fn folder() -> FolderOffers {
     let commands = named(&[("init", ""), ("deploy", "Ship the site"), ("my_server:ask", ""), ("other:ask", "")]);
     let skills = named(&[("pdf", "Reads a document"), ("agent-creator", "")]);
-    let agent = |name: &str, role| FolderAgent { name: name.to_owned(), description: None, role };
+    let agent =
+        |name: &str, role, is_builtin| FolderAgent { name: name.to_owned(), description: None, role, is_builtin };
     let resource = |name: &str, uri: &str| FolderResource {
         server: String::from("docs"),
         name: name.to_owned(),
@@ -38,12 +39,12 @@ fn folder() -> FolderOffers {
     FolderOffers {
         commands: FolderOffers::commands_of(commands, skills, &[String::from("my server")]),
         agents: vec![
-            agent("build", AgentRole::Primary),
-            agent("plan", AgentRole::Primary),
-            agent(PermissionTier::Ask.agent_name().unwrap(), AgentRole::Primary),
-            agent("writer", AgentRole::Primary),
-            agent("general", AgentRole::Subagent),
-            agent("helper", AgentRole::Both),
+            agent("build", AgentRole::Primary, true),
+            agent("plan", AgentRole::Primary, true),
+            agent(PermissionTier::Ask.agent_name().unwrap(), AgentRole::Primary, true),
+            agent("writer", AgentRole::Primary, false),
+            agent("general", AgentRole::Subagent, true),
+            agent("helper", AgentRole::Both, false),
         ],
         resources: vec![resource("Guide", "docs://guide"), resource("Issue", "docs://issue/{id}")],
         changed_files: (0..12).map(|index| format!("src/changed-{index}.rs")).collect(),
@@ -74,7 +75,8 @@ fn owned(words: &[&str]) -> Vec<String> {
     words.iter().map(|word| (*word).to_owned()).collect()
 }
 
-const BUILD: MentioningChat = MentioningChat { agent: ENGINE_AGENT, is_of_tier: false, is_begun: true };
+const BUILD: MentioningChat =
+    MentioningChat { agent: ENGINE_AGENT, is_of_tier: false, is_begun: true, show_custom_agents: true };
 
 #[test]
 fn the_end_of_the_text_opens_the_list() {
@@ -152,7 +154,7 @@ fn an_at_sign_offers_what_a_message_can_name() {
     assert_eq!(words(&search), expected, "what was found for an earlier search is not listed for this one");
 
     // Nothing was sent yet, and the tier has an agent of its own.
-    let fresh = MentioningChat { agent: "cp-ask", is_of_tier: true, is_begun: false };
+    let fresh = MentioningChat { agent: "cp-ask", is_of_tier: true, is_begun: false, show_custom_agents: true };
     let add = &mentions_for(&FolderOffers::default(), fresh, "", &[], word);
     let expected = [
         (Some(OfferSection::Add), owned(&["attach", "plan on=false enabled=false"])),
@@ -161,6 +163,24 @@ fn an_at_sign_offers_what_a_message_can_name() {
     ];
     assert_eq!(words(add), expected, "without a change it still says how to find a file");
     assert_eq!(pick("@", &add[0].offers[1], str::to_owned), None);
+
+    // Turning off custom agents hides user agents while keeping built-ins and the chat's active agent.
+    let hidden = MentioningChat { show_custom_agents: false, ..BUILD };
+    let hidden_groups = words(&mentions_for(&folder(), hidden, "", &[], word));
+    assert_eq!(
+        hidden_groups[0],
+        (Some(OfferSection::Add), owned(&["attach", "terminal", "plan on=false enabled=true"]))
+    );
+    assert_eq!(hidden_groups[1], (Some(OfferSection::Subagents), owned(&["@general"])));
+
+    let active_custom =
+        MentioningChat { agent: "writer", is_of_tier: false, is_begun: true, show_custom_agents: false };
+    let active_groups = words(&mentions_for(&folder(), active_custom, "", &[], word));
+    assert_eq!(
+        active_groups[0],
+        (Some(OfferSection::Add), owned(&["attach", "terminal", "plan on=false enabled=true", "as writer on=true"]))
+    );
+    assert_eq!(active_groups[1], (Some(OfferSection::Subagents), owned(&["@general"])));
 }
 
 #[test]

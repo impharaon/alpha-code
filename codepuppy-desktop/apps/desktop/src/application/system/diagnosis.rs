@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_platform::redaction::KnownPrivate;
 use codepuppy_platform::system::files::{CopyPlace, Handed};
 use codepuppy_platform::system::log_files::LogPort;
-use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort};
+use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, with_export_known};
 use codepuppy_ui::I18nCatalog;
 
 use super::*;
@@ -128,12 +129,13 @@ impl HostCore {
             }
         };
         let about = self.about_this_run();
+        let known = self.known_private_for_logs();
         let export = move || -> Settle<SystemScope> {
             // It is put together in the data root, which no clear empties meanwhile.
             let _writing = writes.enter(|_| {});
             log.settle(WRITTEN_WITHIN);
             let folders = folders.iter().map(|(name, folder)| (*name, folder.as_path())).collect::<Vec<_>>();
-            let exported = archive.export(&folders, &about, &to);
+            let exported = with_export_known(known, || archive.export(&folders, &about, &to));
             if let (Ok(_), Some(files)) = (&exported, files) {
                 files.reveal(Handed::Own(to.path())).ok();
             }
@@ -167,6 +169,27 @@ impl HostCore {
             ("application", crate::bindings::build_identity::build_line(Locale::EnUs)),
             ("version", self.system.news.version().to_owned()),
         ])
+    }
+
+    /// Private names and folders this host already knows (data root, open/seen project folders, signed-in account),
+    /// redacted literally and whole before any shape-based path scan runs.
+    fn known_private_for_logs(&self) -> KnownPrivate {
+        let mut known = KnownPrivate::default();
+        known.folders.push(self.data_clear.root().to_path_buf());
+        for open in self.workspace.snapshot().open {
+            known.folders.push(PathBuf::from(open.directory.as_str()));
+        }
+        for window in self.windows.values() {
+            if let Some(chat) = &window.chat {
+                known.folders.push(PathBuf::from(chat.directory.as_str()));
+            }
+        }
+        if let Some(summary) = self.account.service().and_then(|account| account.snapshot().summary) {
+            known.account_names.push(summary.display_name);
+            known.account_names.push(summary.masked_phone_or_email);
+            known.account_names.push(summary.account_id.as_str().to_owned());
+        }
+        known
     }
 
     /// Ends the engine of the chats, with whatever it works on, and starts another. A chat that ran on it says that

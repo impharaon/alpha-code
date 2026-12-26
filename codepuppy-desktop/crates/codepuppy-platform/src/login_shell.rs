@@ -201,7 +201,13 @@ impl LoginShell {
             None => ProcessSpec::new(&self.program, &self.home),
         };
         let spec = self.given.iter().fold(spec, |spec, (name, value)| spec.env(name, value));
-        match printed_by(&spec.arg(mode).arg("-c").arg("env -0"), self.limit, ANSWER_BYTES, is_waited_for) {
+        let mut spec = spec.arg(mode);
+        if mode == "-il" && self.program.file_name().is_some_and(|name| name.eq_ignore_ascii_case("zsh")) {
+            // `ManagedChild` runs in its own process group; without `+m`, interactive `zsh` touches `/dev/tty`
+            // and stops on `SIGTTOU` whenever the parent has a controlling terminal.
+            spec = spec.arg("+m");
+        }
+        match printed_by(&spec.arg("-c").arg("env -0"), self.limit, ANSWER_BYTES, is_waited_for) {
             Ok(said) if said.contains(&0) => Said::Exports(ShellExports::of(&said, &self.given)),
             Ok(_) | Err(Silent::Failed) => Said::Nothing,
             Err(Silent::TooLate) => Said::TooLate,
@@ -251,17 +257,16 @@ mod tests {
         /// The shell `program` of this user, which was given `given`.
         fn shell(&self, program: &str, given: &[(&str, &str)]) -> LoginShell {
             let given = given.iter().map(|(name, value)| ((*name).into(), (*value).into()));
-            LoginShell::at(program.into(), &self.0, given.collect()).unwrap()
+            let shell = LoginShell::at(program.into(), &self.0, given.collect()).unwrap();
+            LoginShell { limit: Duration::from_secs(60), ..shell }
         }
 
-        /// A shell that is the program `text` of `sh`. It is asked as `$1`. The system looks at a program that was just
-        /// written before it runs for the first time, and beside a build that can take longer than a shell the user has
-        /// had all along may.
+        /// A shell that is the program `text` of `sh`. It is asked as `$1`.
         fn made(&self, text: &str) -> LoginShell {
             let program = self.0.join("shell");
             write(&program, format!("#!/bin/sh\n{text}\n")).unwrap();
             set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
-            LoginShell { limit: Duration::from_secs(60), ..self.shell(program.to_str().unwrap(), &[]) }
+            self.shell(program.to_str().unwrap(), &[])
         }
     }
 

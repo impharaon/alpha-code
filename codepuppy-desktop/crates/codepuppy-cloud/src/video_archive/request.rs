@@ -271,6 +271,9 @@ impl CloudJobService {
                 return Err(DomainError::Refused(failure));
             }
             Ok(VideoAnswer::Open(DispatchOutcome::DiscardedStaleEpoch { .. })) => return Err(DomainError::StaleEpoch),
+            Ok(VideoAnswer::Open(DispatchOutcome::CancelledBeforeSend)) => {
+                return Ok(VideoStanding { request_id: ctx.ids.mint_request_id()?, state: VideoState::Cancelled });
+            }
             Ok(VideoAnswer::Open(DispatchOutcome::Answered { .. } | DispatchOutcome::ReceivedWithoutResult { .. })) => {
                 return Err(DomainError::ContractIncompatible);
             }

@@ -14,7 +14,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Fiber } from "effect"
 import { MediaPart, Message, TextPart, ToolCallPart, ToolResultPart } from "../../ai/src/schema/messages.ts"
 import * as Media from "../../ai/src/media.ts"
 import { Location } from "../../core/src/location.ts"
@@ -989,6 +989,96 @@ describe("I-46 — automatic picture reading pays at most once per picture and t
       b.abort()
       yield* Effect.promise(() => Promise.all([pa, pb]))
       expect(bothAborted).toBe(true)
+    }),
+  )
+
+  it.live("real session context hook forwards abort signal to automatic vision reading (single turn and shared turns)", () =>
+    Effect.gen(function* () {
+      const main = installFakeCloudMain("ready")
+      yield* Effect.addFinalizer(() => Effect.sync(() => main.restore()))
+      let release1!: () => void
+      const gate1 = new Promise<void>((r) => {
+        release1 = r
+      })
+      let markArrived1!: () => void
+      const arrived1 = new Promise<void>((r) => {
+        markArrived1 = r
+      })
+      let release2!: () => void
+      const gate2 = new Promise<void>((r) => {
+        release2 = r
+      })
+      let markArrived2!: () => void
+      const arrived2 = new Promise<void>((r) => {
+        markArrived2 = r
+      })
+      let release3!: () => void
+      const gate3 = new Promise<void>((r) => {
+        release3 = r
+      })
+      let markArrived3!: () => void
+      const arrived3 = new Promise<void>((r) => {
+        markArrived3 = r
+      })
+      let callIndex = 0
+      main.answer(async () => {
+        callIndex += 1
+        if (callIndex === 1) {
+          markArrived1()
+          await gate1
+        } else if (callIndex === 2) {
+          markArrived2()
+          await gate2
+        } else {
+          markArrived3()
+          await gate3
+        }
+        return { ok: true, output: { text: CLOUD_TEXT, model: "qwen", fallback_used: false } }
+      })
+      yield* activate(models)
+      yield* activate(CodePuppyExt)
+      const hooks = yield* PluginHooks.Service
+
+      // 1. Single turn through real `session.hook("context", ...)` -> interrupting fiber sends `codepuppy.cloud.call.cancel`!
+      const msg1 = Message.user([TextPart.make("real stop"), image(screenshot, "real-stop.png")])
+      const fSingle = yield* Effect.forkChild(contextOf(hooks, "ses_real_stop_1", GLM, [msg1]))
+      yield* Effect.promise(() => Promise.race([arrived1, new Promise((_, rej) => setTimeout(() => rej(new Error("call 1 timeout")), 5000))]))
+      yield* Fiber.interrupt(fSingle)
+      release1()
+      const cancels1 = main.sent.filter((m) => (m as { type?: string })?.type === "codepuppy.cloud.call.cancel") as Array<{ type: string; id: number }>
+      expect(cancels1.length).toBe(1)
+      expect(cancels1[0]!.id).toBe(main.calls[0]!.id)
+
+      // 2. Two concurrent context hooks sharing one picture: interrupting ONLY the first sends 0 new cancels and second gets transcript!
+      const pic2 = yield* Effect.promise(() => syntheticScreenshot(96, 64))
+      const mShared1 = Message.user([TextPart.make("shared t1"), image(pic2, "shared-hook.png")])
+      const mShared2 = Message.user([TextPart.make("shared t2"), image(pic2, "shared-hook.png")])
+      const fA = yield* Effect.forkChild(contextOf(hooks, "ses_real_stop_shared", GLM, [mShared1]))
+      yield* Effect.promise(() => Promise.race([arrived2, new Promise((_, rej) => setTimeout(() => rej(new Error("call 2 timeout")), 5000))]))
+      const fB = yield* Effect.forkChild(contextOf(hooks, "ses_real_stop_shared", GLM, [mShared1, Message.assistant([TextPart.make("ok")]), mShared2]))
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)))
+      yield* Fiber.interrupt(fA)
+      expect(main.sent.filter((m) => (m as { type?: string })?.type === "codepuppy.cloud.call.cancel").length).toBe(1)
+      release2()
+      const outB = yield* Fiber.join(fB)
+      expect(main.calls.length).toBe(2)
+      expect(texts(outB.messages[0])[1]).toBe(transcript("#1 shared-hook.png", CLOUD_TEXT))
+
+      // 3. Two concurrent context hooks sharing one picture: interrupting BOTH sends `codepuppy.cloud.call.cancel` when last waiter stops!
+      const pic3 = yield* Effect.promise(() => syntheticScreenshot(88, 64))
+      const mBoth1 = Message.user([TextPart.make("both t1"), image(pic3, "both-hook.png")])
+      const mBoth2 = Message.user([TextPart.make("both t2"), image(pic3, "both-hook.png")])
+      const fC = yield* Effect.forkChild(contextOf(hooks, "ses_real_stop_both", GLM, [mBoth1]))
+      yield* Effect.promise(() => Promise.race([arrived3, new Promise((_, rej) => setTimeout(() => rej(new Error("call 3 timeout")), 5000))]))
+      const fD = yield* Effect.forkChild(contextOf(hooks, "ses_real_stop_both", GLM, [mBoth1, Message.assistant([TextPart.make("ok")]), mBoth2]))
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 40)))
+      yield* Fiber.interrupt(fC)
+      expect(main.sent.filter((m) => (m as { type?: string })?.type === "codepuppy.cloud.call.cancel").length).toBe(1)
+      yield* Fiber.interrupt(fD)
+      release3()
+      const cancelsFinal = main.sent.filter((m) => (m as { type?: string })?.type === "codepuppy.cloud.call.cancel") as Array<{ type: string; id: number }>
+      expect(cancelsFinal.length).toBe(2)
+      expect(cancelsFinal[1]!.id).toBe(main.calls[2]!.id)
     }),
   )
 })

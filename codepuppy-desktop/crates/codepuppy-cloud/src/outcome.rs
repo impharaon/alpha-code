@@ -79,11 +79,35 @@ impl CloudCallFailure {
         }
     }
 
+    /// Classifies a refusal received on a repeated attempt when an earlier attempt under `id`
+    /// already had an unknown outcome: the refusal applies only to this repeat check, and the
+    /// operation itself remains `OutcomeUnknown` with `id` (I-46).
+    pub fn from_refusal_after_unknown(id: &RequestId, refusal: &CloudFailure) -> Self {
+        let (code, status, next, _) = Self::refusal_parts(refusal);
+        Self {
+            certainty: CallCertainty::OutcomeUnknown,
+            code: code.to_owned(),
+            status,
+            message: format!(
+                "{refusal}; an earlier sending of this call under {} had an unknown outcome and may already be running",
+                id.as_str()
+            ),
+            retryable: false,
+            request_id: Some(id.clone()),
+            next,
+        }
+    }
+
     /// Classifies a non-success [`DispatchOutcome`]; returns `None` for `Answered` and `Accepted`.
     pub fn from_dispatch(tool: FirstPartyCloudTool, outcome: &DispatchOutcome, looked_up: bool) -> Option<Self> {
         match outcome {
             DispatchOutcome::Answered { .. } | DispatchOutcome::Accepted { .. } => None,
-            DispatchOutcome::Refused { request_id, failure } => Some(Self::from_refusal(request_id, failure)),
+            DispatchOutcome::Refused { request_id, failure, prior_unconfirmed: false } => {
+                Some(Self::from_refusal(request_id, failure))
+            }
+            DispatchOutcome::Refused { request_id, failure, prior_unconfirmed: true } => {
+                Some(Self::from_refusal_after_unknown(request_id, failure))
+            }
             DispatchOutcome::Unconfirmed { request_id, .. } if tool.is_billable() => Some(Self {
                 certainty: CallCertainty::OutcomeUnknown,
                 code: String::from("outcome-unknown"),
@@ -129,6 +153,7 @@ impl CloudCallFailure {
                 next: CloudCallNext::None,
             }),
             DispatchOutcome::DiscardedStaleEpoch { request_id } => Some(Self::account_changed(Some(request_id))),
+            DispatchOutcome::CancelledBeforeSend => Some(Self::cancelled_before_send()),
         }
     }
 
@@ -163,14 +188,14 @@ impl CloudCallFailure {
             DomainError::CorruptState => Self::not_run("corrupt-state", error.to_string()),
             DomainError::TicketExpired => Self::not_run("ticket-expired", error.to_string()),
             DomainError::DuplicateRequestId(_) => Self::not_run("duplicate-request-id", error.to_string()),
+            DomainError::Storage(_) => Self::not_run_retryable("storage-failed", error.to_string()),
+            DomainError::StorageUnconfirmed => Self::not_run_retryable("storage-unconfirmed", error.to_string()),
             DomainError::StaleEpoch => Self::account_changed(None),
             DomainError::JobConflict { request_id, .. } => {
                 Self::unknown("job-conflict", error.to_string(), Some(request_id))
             }
             DomainError::ResultInArtifact { .. } => Self::unknown("result-in-artifact", error.to_string(), None),
             DomainError::Unreachable => Self::unknown("unreachable", error.to_string(), None),
-            DomainError::Storage(_) => Self::unknown("storage-failed", error.to_string(), None),
-            DomainError::StorageUnconfirmed => Self::unknown("storage-unconfirmed", error.to_string(), None),
             DomainError::ContractIncompatible => Self::contract_mismatch(None),
             DomainError::UnknownRequest => Self::unknown("unknown-request", error.to_string(), None),
             DomainError::UnknownJob => Self::unknown("unknown-job", error.to_string(), None),
@@ -291,6 +316,10 @@ impl CloudCallFailure {
             next: CloudCallNext::None,
         }
     }
+
+    fn not_run_retryable(code: &str, message: String) -> Self {
+        Self { retryable: true, ..Self::not_run(code, message) }
+    }
 }
 
 #[cfg(test)]
@@ -328,11 +357,27 @@ mod tests {
 
         let refused = CloudCallFailure::from_dispatch(
             FirstPartyCloudTool::WebSearch,
-            &DispatchOutcome::Refused { request_id: req(), failure: CloudFailure::RateLimited },
+            &DispatchOutcome::Refused { request_id: req(), failure: CloudFailure::RateLimited, prior_unconfirmed: false },
             false,
         )
         .unwrap();
         assert_eq!((refused.certainty, refused.code.as_str(), refused.retryable), (CallCertainty::NotRun, "rate-limited", true));
+
+        let refused_after_unknown = CloudCallFailure::from_dispatch(
+            FirstPartyCloudTool::Dispatch,
+            &DispatchOutcome::Refused { request_id: req(), failure: CloudFailure::Forbidden, prior_unconfirmed: true },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                refused_after_unknown.certainty,
+                refused_after_unknown.code.as_str(),
+                refused_after_unknown.retryable,
+                refused_after_unknown.request_id,
+            ),
+            (CallCertainty::OutcomeUnknown, "forbidden", false, Some(req()))
+        );
 
         let stale = CloudCallFailure::from_dispatch(
             FirstPartyCloudTool::ImageGenerate,
@@ -356,6 +401,14 @@ mod tests {
             (CallCertainty::ChargedUnsaved, "account-changed", CloudCallNext::CodepuppyAccess, false)
         );
         assert!(paid_switched.message.contains("art_99") && paid_switched.message.contains("not saved here"));
+
+        let cancelled = CloudCallFailure::from_dispatch(
+            FirstPartyCloudTool::ImageGenerate,
+            &DispatchOutcome::CancelledBeforeSend,
+            false,
+        )
+        .unwrap();
+        assert_eq!((cancelled.certainty, cancelled.code.as_str(), cancelled.retryable), (CallCertainty::NotRun, "cancelled", false));
     }
 
     #[test]
@@ -367,8 +420,6 @@ mod tests {
         let non_not_run = [
             DomainError::StaleEpoch,
             DomainError::Unreachable,
-            DomainError::Storage(StorageFailure::Interrupted),
-            DomainError::StorageUnconfirmed,
             DomainError::ContractIncompatible,
             DomainError::ResultInArtifact { artifact_id: String::from("art_1") },
             DomainError::UnknownRequest,
@@ -385,7 +436,7 @@ mod tests {
             );
             assert!(!classified.retryable, "{error:?} must not be retryable");
         }
-        let conflict = CloudCallFailure::from_domain_error(&non_not_run[9]);
+        let conflict = CloudCallFailure::from_domain_error(&non_not_run[7]);
         assert_eq!(conflict.request_id, Some(req()), "JobConflict must keep request_id");
 
         let pre_send = [
@@ -395,12 +446,18 @@ mod tests {
             DomainError::InvalidCall,
             DomainError::CorruptState,
             DomainError::DuplicateRequestId(req()),
+            DomainError::Storage(StorageFailure::StorageFull),
+            DomainError::StorageUnconfirmed,
             DomainError::Refused(CloudFailure::PaymentRequired { code: None }),
         ];
         for error in &pre_send {
             let classified = CloudCallFailure::from_domain_error(error);
             assert_eq!(classified.certainty, CallCertainty::NotRun, "{error:?} happened before sending");
         }
+        assert!(
+            CloudCallFailure::from_domain_error(&DomainError::Storage(StorageFailure::StorageFull)).retryable,
+            "pre-send storage full must allow retrying once space is freed"
+        );
         let payment = CloudCallFailure::from_domain_error(&DomainError::Refused(CloudFailure::PaymentRequired {
             code: None,
         }));

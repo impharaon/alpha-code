@@ -398,7 +398,10 @@ export const CodePuppyExt: Plugin.Plugin = {
       // 入参取四者的公共部分(`SessionRequest`:sessionID / model / system / messages / options);回调不读 tools / result,
       // agent 只在带它的三条(context / compaction / generate)上读,给助手的采样参数用(#1700)。
       const rebrandWarned = new Set<string>()
-      const assembleRequest = async (event: Omit<Parameters<Parameters<typeof context.session.hook<"title">>[1]>[0], "result">) => {
+      const assembleRequest = async (
+        event: Omit<Parameters<Parameters<typeof context.session.hook<"title">>[1]>[0], "result">,
+        call?: { readonly signal: AbortSignal },
+      ) => {
         // REQ-062 T1(路线A,ADR-015):系统提示词品牌转写 —— 精选子串对;失败 = 上游原样(外观级退化),绝不伤及请求。
         if (!bootstrap.switches.promptRebrandDisabled) {
           try {
@@ -414,7 +417,7 @@ export const CodePuppyExt: Plugin.Plugin = {
           }
         }
         // `#1419`:登记簿重建、审核拒绝结果的替换;看不了图 ⇒ 图换成转写块并追加一段登记过的说明(绝不抛)。
-        await vision.context(event)
+        await vision.context(event, call?.signal)
         // I11':暂存附件部件换成登记过的读取指令(绝不抛)。
         await attachments.context(event)
         // #1700 BR-04:助手自己的 temperature / top_p —— 引擎把它们存在 agent 的 `request.body`(项目助手由 applyAgents 写,用户全局配置里的

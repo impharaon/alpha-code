@@ -499,6 +499,42 @@ impl SidecarAnswers {
         request_id: u64,
         asked: &SidecarInbound,
     ) -> Option<HostReply> {
+        let (reply, handover) = self.answer_admitted_pipe(admitted, engine, request_id, asked);
+        if let Some(id) = handover {
+            self.note_cloud_handed_over(admitted, &id);
+        }
+        reply
+    }
+
+    /// [`Self::answer_admitted_request`] for a real sidecar pipe caller, returning any paid cloud
+    /// request id whose removal from `PendingRuns` must wait until `SidecarReply::send` succeeds.
+    pub fn answer_admitted_pipe(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: &AskingEngine,
+        request_id: u64,
+        asked: &SidecarInbound,
+    ) -> (Option<HostReply>, Option<RequestId>) {
+        if let SidecarInbound::CloudCall(request) = asked {
+            let (reply, handover) = self.cloud_call(admitted, engine, request_id, request);
+            return (Some(HostReply::CloudCall(reply)), handover);
+        }
+        (self.answer_admitted_non_cloud(admitted, engine, asked), None)
+    }
+
+    /// Marks a paid synchronous cloud answer as handed over once the engine pipe accepted the reply.
+    pub fn note_cloud_handed_over(&self, admitted: &AdmittedAnswer, request_id: &RequestId) {
+        if admitted.is_current() {
+            admitted.answering(|| self.cloud.note_handed_over(request_id));
+        }
+    }
+
+    fn answer_admitted_non_cloud(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: &AskingEngine,
+        asked: &SidecarInbound,
+    ) -> Option<HostReply> {
         let fence = engine.fence.as_ref();
         Some(match asked {
             SidecarInbound::WriteProbe(probe) => HostReply::WriteProbe(self.writes.write_probe(probe, fence)),
@@ -529,9 +565,7 @@ impl SidecarAnswers {
                 HostReply::PackageSource(self.extensions(admitted, |host| host.package_source())?)
             }
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
-            SidecarInbound::CloudCall(request) => {
-                HostReply::CloudCall(self.cloud_call(admitted, engine, request_id, request))
-            }
+            SidecarInbound::CloudCall(_) => return None,
             SidecarInbound::CloudCallCancelled { request } => {
                 self.cancel_cloud_call(engine.generation, *request);
                 return None;
@@ -675,11 +709,11 @@ impl SidecarAnswers {
         engine: &AskingEngine,
         request_id: u64,
         request: &CloudCallRequest,
-    ) -> CloudCallReply {
+    ) -> (CloudCallReply, Option<RequestId>) {
         // The cloud domain sends and records on this thread.
         let called =
             admitted.answering(|| self.cloud.call_for(engine.generation, request_id, engine.account_epoch, request));
-        let EngineCloudCall { reply, news, credentials_moved } = called;
+        let EngineCloudCall { reply, news, credentials_moved, handover } = called;
         if let Some(news) = news
             && admitted.is_current()
         {
@@ -690,7 +724,7 @@ impl SidecarAnswers {
         if credentials_moved {
             self.notes.account.store(true, Ordering::SeqCst);
         }
-        reply
+        (reply, handover)
     }
 
     fn record_job(&self, session: &str, news: JobNews) {

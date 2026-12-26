@@ -209,6 +209,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             caller: None,
             extra_callers: Vec::new(),
             attempts: 0,
+            awaiting_handover: false,
         }],
         ..PendingRunsDocument::default()
     };

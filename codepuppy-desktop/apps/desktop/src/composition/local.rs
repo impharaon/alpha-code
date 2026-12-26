@@ -321,6 +321,14 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
         Ok(())
     }
 
+    fn revoke_fence_directories(
+        &self,
+        _directories: &[CanonicalDirectory],
+        _fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        Ok(())
+    }
+
     fn persist_folder_rules(
         &self,
         scope: &ApprovalScope,
@@ -364,6 +372,26 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
             // for good is the rule that is saved next.
             DirectoryOpened::Opened | DirectoryOpened::NoFence => {
                 self.local.grant_fence_directories(directories, fence)
+            }
+            DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
+            DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
+                correlation_id: directories.first().map(|first| first.as_str().to_owned()).unwrap_or_default(),
+                cause: AmbiguousCause::Timeout,
+            }),
+        }
+    }
+
+    fn revoke_fence_directories(
+        &self,
+        directories: &[CanonicalDirectory],
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        let running = self.engine.as_ref();
+        let closed =
+            running.map(|engine| engine.close_directories(fence.engine_generation, directories, FENCE_REVISION));
+        match closed.unwrap_or(DirectoryOpened::NoFence) {
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => {
+                self.local.revoke_fence_directories(directories, fence)
             }
             DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
             DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {

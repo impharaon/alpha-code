@@ -503,7 +503,14 @@ impl KnownEngine {
     /// Runs the package managers of a command of its shells, or notes how that command goes.
     fn package_manager(&self, request: &PackageManagerControl) -> PackageManagerReply {
         let writes = lock(&self.fence).clone();
-        let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref()));
+        let chat_workspace = |session_id: &str| {
+            let session = SessionId::new(session_id).ok()?;
+            let (_, connection) = self.running.get()?;
+            let directory = connection.session_directory(&session)?;
+            let project = codepuppy_engine::project_opened_by(connection, &directory).flatten();
+            Some(super::package_commands::workspace_of_chat(project.as_ref(), &directory))
+        };
+        let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref(), chat_workspace));
         answer.unwrap_or(PackageManagerReply::UNAVAILABLE)
     }
 
@@ -1355,7 +1362,19 @@ impl LiveFence {
         if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
-        if is_open(wanted, in_force) {
+        let mut unique = Vec::new();
+        for directory in wanted {
+            if !unique.contains(directory) {
+                unique.push(directory.clone());
+            }
+        }
+        if is_open(&unique, in_force) {
+            for directory in unique {
+                *opened.counts.entry(directory.clone()).or_insert(0) += 1;
+                if !opened.directories.contains(&directory) {
+                    opened.directories.push(directory);
+                }
+            }
             return DirectoryOpened::Opened;
         }
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
@@ -1365,12 +1384,70 @@ impl LiveFence {
         let granted = directories.iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
+                for directory in unique {
+                    *opened.counts.entry(directory).or_insert(0) += 1;
+                }
                 opened.directories = directories;
+                opened.unconfirmed = false;
                 *lock(in_force) = Some(WriteFence { revision, ..writes });
                 DirectoryOpened::Opened
             }
             RevisionDelivery::Refused => DirectoryOpened::Refused,
-            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
+            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => {
+                opened.unconfirmed = true;
+                DirectoryOpened::Unconfirmed
+            }
+        }
+    }
+
+    /// Closes `unwanted` again by pushing a revised fence without them when rolling back an unsaved
+    /// persistent grant or unconfirmed open. Directories still held by an earlier grant or startup
+    /// rule remain open.
+    fn close(
+        &self,
+        unwanted: &[CanonicalDirectory],
+        in_force: &Mutex<Option<WriteFence>>,
+        revise: impl FnOnce(FenceRevision) -> RevisionDelivery,
+    ) -> DirectoryOpened {
+        let mut opened = lock(&self.opened);
+        let mut unique = Vec::new();
+        for directory in unwanted {
+            if !unique.contains(directory) {
+                unique.push(directory.clone());
+            }
+        }
+        let mut changed = false;
+        for directory in &unique {
+            if let Some(count) = opened.counts.get_mut(directory) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    opened.counts.remove(directory);
+                    opened.directories.retain(|kept| kept != directory);
+                    changed = true;
+                }
+            }
+        }
+        if !changed && !opened.unconfirmed {
+            return DirectoryOpened::Opened;
+        }
+        let Some((profile, writes)) = self.inputs.compile(&opened.directories) else {
+            return DirectoryOpened::Refused;
+        };
+        opened.revision = opened.revision.saturating_add(1);
+        let revision = opened.revision;
+        let granted =
+            opened.directories.iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
+        match revise(FenceRevision { revision, profile, granted }) {
+            RevisionDelivery::Applied => {
+                opened.unconfirmed = false;
+                *lock(in_force) = Some(WriteFence { revision, ..writes });
+                DirectoryOpened::Opened
+            }
+            RevisionDelivery::Refused => DirectoryOpened::Refused,
+            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => {
+                opened.unconfirmed = true;
+                DirectoryOpened::Unconfirmed
+            }
         }
     }
 
@@ -1406,6 +1483,8 @@ struct Opened {
     /// The last number a revision was sent under, whatever became of it.
     revision: u64,
     directories: Vec<CanonicalDirectory>,
+    counts: BTreeMap<CanonicalDirectory, usize>,
+    unconfirmed: bool,
 }
 
 /// The models an engine is started with (`codepuppy-applied-catalog.json`). Without a list of the direct
@@ -2062,6 +2141,13 @@ impl EngineLivePort for LiveConnection {
         })
     }
 
+    fn close_directories(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
+        let Some(fence) = &self.fence else { return DirectoryOpened::NoFence };
+        fence.close(directories, &self.known.fence, |revision| {
+            self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
+        })
+    }
+
     fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
         // The extension is what changes the fence of an engine that runs.
         if self.extension_active() && !is_open(std::slice::from_ref(project), &self.known.fence) {
@@ -2108,11 +2194,12 @@ impl WatchedPrompts {
         send: impl FnOnce() -> T,
         is_refused: impl FnOnce(&T) -> bool,
     ) -> T {
-        let is_first = lock(&self.known.sessions).prompted(session, tier, agent, message);
+        let (_, checkpoint) = lock(&self.known.sessions).prompted_with_checkpoint(session, tier, agent, message);
         self.known.vouch();
         let sent = send();
-        if is_first && is_refused(&sent) {
-            self.known.turn_ended(session);
+        if is_refused(&sent) {
+            lock(&self.known.sessions).rollback_prompt(checkpoint);
+            self.known.vouch();
         }
         sent
     }

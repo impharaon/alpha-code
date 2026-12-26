@@ -20,6 +20,7 @@ enum DirFault {
     GrantUnfenced,
     GrantAmbiguous,
     PersistFolder,
+    PersistAndRevoke,
     StatMissing,
 }
 
@@ -86,6 +87,22 @@ impl DirectoryApprovalPorts for World {
         }
     }
 
+    fn revoke_fence_directories(
+        &self,
+        directories: &[CanonicalDirectory],
+        _fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        let directories: Vec<&str> = directories.iter().map(CanonicalDirectory::as_str).collect();
+        self.log(format!("revoke:{}", directories.join(",")));
+        if *self.fault.lock().unwrap() == DirFault::PersistAndRevoke {
+            return Err(MutationFailure::Ambiguous {
+                correlation_id: String::from("fence-revoke"),
+                cause: AmbiguousCause::Timeout,
+            });
+        }
+        Ok(())
+    }
+
     fn persist_folder_rules(
         &self,
         _scope: &ApprovalScope,
@@ -93,7 +110,7 @@ impl DirectoryApprovalPorts for World {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let selectors: Vec<_> = rules.iter().map(|rule| &rule.selector).collect();
         self.log(format!("folder-rule:{selectors:?}"));
-        if *self.fault.lock().unwrap() == DirFault::PersistFolder {
+        if matches!(*self.fault.lock().unwrap(), DirFault::PersistFolder | DirFault::PersistAndRevoke) {
             return Err(MutationFailure::definite(StorageFailure::StorageFull));
         }
         Ok(())
@@ -535,4 +552,35 @@ fn directory_write_records_decision_state_before_fence_grant_and_folder_rule() {
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
     assert_eq!(world.calls(), ["restat", "awaiting"], "journal failure must stop before fence grant or folder rule");
     assert!(service.snapshot().pending.contains_key(&request("per_1")));
+}
+
+#[test]
+fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecting() {
+    let facts = write_facts(shown_target());
+
+    // 1) Save fails, immediate revoke succeeds: fence is closed BEFORE `cleared`, then Deny rejects cleanly.
+    let world = World::new(&shown_target());
+    world.fail(DirFault::PersistFolder);
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke", "cleared"]);
+    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert_eq!(&world.calls()[6..], ["rejecting", "reject", "cleared"]);
+
+    // 2) Save fails AND immediate revoke is unconfirmed: record is NOT cleared until Deny confirms fence closed.
+    let world = World::new(&shown_target());
+    world.fail(DirFault::PersistAndRevoke);
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke"]);
+    assert!(service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert_eq!(
+        service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
+        Err(DomainError::FenceGrantUnconfirmed),
+        "Deny must not reply or clear record while fence close remains unconfirmed"
+    );
+    world.fail(DirFault::None);
+    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert_eq!(&world.calls()[6..], ["revoke", "rejecting", "reject", "cleared"]);
+    assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
 }

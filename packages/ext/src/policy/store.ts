@@ -167,13 +167,35 @@ export function loadCapabilityRules(file: string, account: string, ...workspaceK
   }
 }
 
+const FOLDER_RULE_ACTIONS = new Set(["external_directory", "external_directory_read"])
+
+function normalizeFolderRulePath(raw: string, stripTrailingWildcard: boolean): string | undefined {
+  let normalized = raw.trim().replaceAll("\\", "/")
+  if (stripTrailingWildcard && normalized.endsWith("/*")) normalized = normalized.slice(0, -2)
+  normalized = normalized.replace(/\/+$/, "")
+  if (!normalized || normalized.split("/").some((segment) => segment === "..")) return undefined
+  return normalized
+}
+
+function folderRuleCovers(rule: CapabilityRule, resource: string): boolean {
+  const ruleFolder = normalizeFolderRulePath(rule.resource, rule.match !== "exact")
+  const target = normalizeFolderRulePath(resource, true)
+  if (!ruleFolder || !target) return false
+  return target === ruleFolder || target.startsWith(`${ruleFolder}/`)
+}
+
 /**
  * Every resource of the request is covered by an allow rule for its action (wildcards as the engine's own `save` patterns; an
- * exact rule covers only its own text).
+ * exact rule covers only its own text; folder rules treat `*` and `?` in the folder's name as literal characters and cover
+ * that folder and what lies below it).
  */
 export function capabilityRulesAllow(rules: readonly CapabilityRule[], action: string, resources: readonly string[]): boolean {
   const relevant = rules.filter((rule) => rule.action === action)
   if (!relevant.length) return false
+  if (FOLDER_RULE_ACTIONS.has(action)) {
+    if (!resources.length) return false
+    return resources.every((resource) => relevant.some((rule) => folderRuleCovers(rule, resource)))
+  }
   if (!resources.length) return relevant.some((rule) => rule.resource === "*" && rule.match !== "exact")
   return resources.every((resource) => relevant.some((rule) => (rule.match === "exact" ? resource === rule.resource : matchWildcard(resource, rule.resource))))
 }

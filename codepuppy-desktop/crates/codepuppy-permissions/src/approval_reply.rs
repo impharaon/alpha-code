@@ -9,8 +9,8 @@ use crate::DomainError;
 use crate::egress_documents::EgressSite;
 use crate::fingerprint::{ApprovalAction, ApprovalFacts};
 use crate::rules::{
-    CapabilityRule, EXTERNAL_DIRECTORY_ACTION, EXTERNAL_DIRECTORY_READ_ACTION, SavedAt, capability_rules_from_save,
-    persistable_rules_for_call,
+    CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, EXTERNAL_DIRECTORY_READ_ACTION,
+    PolicyPartition, SavedAt, capability_rules_from_save, literal_folder_read_rules, persistable_rules_for_call,
 };
 use crate::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 
@@ -99,15 +99,10 @@ pub fn remember_plan(facts: &ApprovalFacts, basis: Option<&RememberBasis>, saved
             if basis.directory_write || basis.save.is_empty() {
                 return None;
             }
-            let wildcard_only =
-                |resource: &String| resource.chars().all(|ch| ch == '*' || ch == '?' || ch.is_whitespace());
-            if facts.normalized_resources.iter().any(wildcard_only) {
-                return None;
-            }
-            // Remember only what the card itself names (`facts.normalized_resources`), never a wider
-            // `request.save` root, and under `external_directory_read` so it never enters write fences.
-            return capability_rules_from_save(EXTERNAL_DIRECTORY_READ_ACTION, &facts.normalized_resources, saved_at)
-                .map(RememberPlan::CapabilityRules);
+            // Remember only the literal folder(s) the card itself names (`facts.normalized_resources`),
+            // never a wider `request.save` root, and under `external_directory_read` (`exact: true`) so
+            // `*` and `?` in the folder's name are letters and it never enters write fences.
+            return literal_folder_read_rules(&facts.normalized_resources, saved_at).map(RememberPlan::CapabilityRules);
         }
         return capability_rules_from_save(&basis.action, &basis.save, saved_at).map(RememberPlan::CapabilityRules);
     }
@@ -123,6 +118,50 @@ pub fn can_remember_request(facts: &ApprovalFacts, basis: Option<&RememberBasis>
 /// Whether "always" can be remembered from `facts` alone (without `request.save` or `metadata.policy`).
 pub fn can_remember(facts: &ApprovalFacts) -> bool {
     can_remember_request(facts, None)
+}
+
+/// True when remembering `facts` persistently grants `edit` across all files of the project (`*`),
+/// wider than the individual file(s) named on the card.
+pub fn remembers_all_project_edits(facts: &ApprovalFacts, basis: Option<&RememberBasis>) -> bool {
+    facts.target_identity.is_none()
+        && matches!(facts.action, ApprovalAction::Write)
+        && facts.normalized_resources.iter().any(|res| res != "*")
+        && basis.is_some_and(|basis| {
+            basis.policy.is_none() && basis.action == "edit" && basis.save.iter().any(|pat| pat == "*")
+        })
+}
+
+impl CapabilityRulesDocument {
+    /// The single domain decision of whether saved capability rules in `partitions` already cover a
+    /// pending approval request (`facts` + `basis`), matching `packages/ext/src/policy/index.ts`.
+    pub fn remembers_request_in(
+        &self,
+        partitions: &[PolicyPartition],
+        facts: &ApprovalFacts,
+        basis: Option<&RememberBasis>,
+    ) -> bool {
+        if facts.target_identity.is_none()
+            && !matches!(facts.action, ApprovalAction::Shell { .. })
+            && let Some(basis) = basis.filter(|basis| basis.policy.is_none())
+        {
+            if basis.action == EXTERNAL_DIRECTORY_ACTION {
+                !basis.directory_write
+                    && (self.remembers_action_in(
+                        partitions,
+                        EXTERNAL_DIRECTORY_READ_ACTION,
+                        &facts.normalized_resources,
+                    ) || self.remembers_action_in(
+                        partitions,
+                        EXTERNAL_DIRECTORY_ACTION,
+                        &facts.normalized_resources,
+                    ))
+            } else {
+                self.remembers_action_in(partitions, &basis.action, &facts.normalized_resources)
+            }
+        } else {
+            self.remembers_in(partitions, facts)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -216,24 +255,33 @@ mod tests {
         );
 
         // Capability-axis: edit, reading outside, webfetch, subagent remember what the card names.
-        for (call_facts, action, save, expected_action, expected_resource) in [
-            (facts(ApprovalAction::Write, &["src/a.rs"]), "edit", vec![String::from("*")], "edit", "*"),
+        for (call_facts, action, save, expected_action, expected_resource, expected_exact) in [
+            (facts(ApprovalAction::Write, &["src/a.rs"]), "edit", vec![String::from("*")], "edit", "*", false),
             (
                 facts(ApprovalAction::Read, &["/outside/sub/*"]),
                 "external_directory",
                 vec![String::from("/outside/*")],
                 "external_directory_read",
-                "/outside/sub/*",
+                "/outside/sub",
+                true,
             ),
-            (facts(ApprovalAction::Read, &["/outside/a.txt"]), "read", vec![String::from("*")], "read", "*"),
+            (facts(ApprovalAction::Read, &["/outside/a.txt"]), "read", vec![String::from("*")], "read", "*", false),
             (
                 facts(ApprovalAction::Tool, &["https://example.com/docs"]),
                 "webfetch",
                 vec![String::from("https://example.com/*")],
                 "webfetch",
                 "https://example.com/*",
+                false,
             ),
-            (facts(ApprovalAction::Tool, &["reviewer"]), "task", vec![String::from("reviewer")], "task", "reviewer"),
+            (
+                facts(ApprovalAction::Tool, &["reviewer"]),
+                "task",
+                vec![String::from("reviewer")],
+                "task",
+                "reviewer",
+                false,
+            ),
         ] {
             let basis =
                 RememberBasis { action: action.to_owned(), save: save.clone(), policy: None, directory_write: false };
@@ -241,7 +289,7 @@ mod tests {
             let expected = vec![CapabilityRule::from(CapabilityGrant {
                 action: expected_action.to_owned(),
                 resource: expected_resource.to_owned(),
-                exact: false,
+                exact: expected_exact,
                 saved_at: saved(),
             })];
             assert_eq!(plan, Some(RememberPlan::CapabilityRules(expected)), "{action}");
@@ -306,8 +354,8 @@ mod tests {
         };
         assert_eq!(
             (grant.action.as_str(), grant.resource.as_str(), grant.exact),
-            ("external_directory_read", "/outside/sub/*", false),
-            "read-always must keep read-only action and exact card resource, never wider save root"
+            ("external_directory_read", "/outside/sub", true),
+            "read-always must keep read-only action and exact literal folder path, never wider save root"
         );
 
         let project_a = PolicyPartition {
@@ -337,5 +385,23 @@ mod tests {
             matches!(evaluate(&write, &inputs).verdict, PolicyVerdict::Ask(_)),
             "write after read-always must still ask"
         );
+
+        // Item 3: a folder literally named `QA?` (or `*`) opens itself and what is below it, never sibling `QA1`.
+        let qa_facts = facts(ApprovalAction::Read, &["/outside/QA?/*"]);
+        let Some(RememberPlan::CapabilityRules(qa_rules)) = remember_plan(&qa_facts, Some(&basis), saved()) else {
+            panic!("QA? folder read must be rememberable");
+        };
+        let mut qa_doc = CapabilityRulesDocument::default();
+        qa_doc.save(std::slice::from_ref(&project_a), &qa_rules).unwrap();
+        assert!(qa_doc.remembers_action_in(
+            std::slice::from_ref(&project_a),
+            EXTERNAL_DIRECTORY_READ_ACTION,
+            &[String::from("/outside/QA?/*")],
+        ));
+        assert!(!qa_doc.remembers_action_in(
+            std::slice::from_ref(&project_a),
+            EXTERNAL_DIRECTORY_READ_ACTION,
+            &[String::from("/outside/QA1/*")],
+        ));
     }
 }

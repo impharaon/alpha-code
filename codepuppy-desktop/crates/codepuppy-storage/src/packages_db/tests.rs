@@ -230,16 +230,49 @@ fn an_install_commits_its_rows_with_the_journal_and_finishes_after_publication()
     assert_eq!(package.content, Some(ContentDigest::new(digest(110))));
     assert_eq!(package.components.len(), 2);
     assert_eq!(count(&db, "grants"), 1);
-    // A second commit of the same prepared transaction is refused.
+    // A second commit or abort of the same prepared transaction is refused without touching staging.
     assert_eq!(
         db.install_package_tx(&prepared, &install("pkg.beta", LedgerScope::Global, 11), AT),
         Err(PackagesDbError::TransactionState)
     );
+    assert_eq!(db.abort(&prepared, AT), Err(PackagesDbError::TransactionState));
+    assert!(prepared.staging_dir().is_dir(), "refused abort leaves committed staging intact until finish");
     let staging = prepared.staging_dir().to_path_buf();
     let tx = committed.tx_id().clone();
     db.finish(committed, AT).unwrap();
     assert_eq!(tx_state(&db, &tx), "done");
     assert!(!staging.exists(), "finishing removes the staging directory");
+}
+
+#[test]
+fn reusing_a_committed_prepared_tx_changes_no_secret_file() {
+    let (_root, layout, hardening, db) = open("db-reuse-tx-secret");
+    let pkg = install("pkg.alpha", LedgerScope::Global, 10);
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let old_cfg = config(&[], &[("token", "FAKE-old-committed")]);
+    let committed = db.install_package_with_config_tx(&prepared, &pkg, Some(&old_cfg), AT).unwrap();
+
+    // Handing the same PreparedTx in again (install or save_prepared_config) is refused BEFORE
+    // sealing or writing any file, leaving the committed secret untouched.
+    let new_cfg = config(&[], &[("token", "FAKE-overwritten")]);
+    assert_eq!(
+        db.install_package_with_config_tx(&prepared, &pkg, Some(&new_cfg), AT),
+        Err(PackagesDbError::TransactionState)
+    );
+    assert_eq!(db.save_prepared_config(&prepared, &alpha, &new_cfg, AT), Err(PackagesDbError::TransactionState));
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-old-committed"))]);
+
+    db.finish(committed, AT).unwrap();
+    // Reusing an already-finished PreparedTx also changes nothing.
+    assert_eq!(
+        db.install_package_with_config_tx(&prepared, &pkg, Some(&new_cfg), AT),
+        Err(PackagesDbError::TransactionState)
+    );
+    drop(db);
+    let db = reopen(&layout, &hardening);
+    db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-old-committed"))]);
 }
 
 #[test]
@@ -578,6 +611,7 @@ fn a_saved_configuration_replaces_what_it_names_and_leaves_no_old_credential_beh
     let committed = db.save_package_config(&alpha, &config(&[("limit", "4")], &[("need_a", "new")]), AT).unwrap();
     assert_eq!(credential_files(&layout), 3, "until then it is there");
     db.finish(committed, AT).unwrap();
+    assert_eq!(credential_files(&layout), 2, "the replaced credential file is swept on finish");
     let options = vec![pair("limit", "4"), pair("region", r#""eu""#)];
     assert_eq!(saved(&db), (options, vec![pair("need.b/c", "two"), pair("need_a", "new")]));
 
@@ -1332,8 +1366,9 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
     let alpha = key("pkg.alpha", &LedgerScope::Global);
     let snapshot_manifest = |manifest: u8, rt: u8| {
         let mut pkg = install("pkg.alpha", LedgerScope::Global, manifest);
-        pkg.manifest_json =
-            String::from(r#"{"id":"pkg.alpha","provider":"acme","name":"Alpha","entries":[],"secrets":[]}"#);
+        pkg.manifest_json = String::from(
+            r#"{"id":"pkg.alpha","provider":"acme","name":"Alpha","entries":[],"secrets":[{"id":"token","componentId":"$package","label":"Token","targets":[]}]}"#,
+        );
         pkg.components = Vec::new();
         let mut plugin = component(LedgerComponentKind::HostPlugin, "plug", rt);
         plugin.policy_resources_json = Some(String::from("{}"));
@@ -1361,7 +1396,21 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
         )
     });
 
+    let open_ledger_store = || {
+        let snapshot = crate::ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone());
+        let existing = PackagesDb::open_existing_with_sealer(&layout, hardening.clone(), test_sealer());
+        let layout_owned = layout.clone();
+        let hardening_owned = hardening.clone();
+        PackagesLedgerStore::open(
+            existing,
+            Box::new(move || PackagesDb::open_with_sealer(&layout_owned, hardening_owned.clone(), test_sealer())),
+            snapshot,
+            Some(layout.path(LayoutKey::Packages).to_path_buf()),
+        )
+    };
+
     // 1. Update commits v2 row, then process dies before publish/sweep/finish.
+    // Recovery runs through PackagesLedgerStore as production does (no direct sweep_skills call).
     let v2 = snapshot_manifest(20, 202);
     let v2_pkg_dir = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
     let v2_rt_dir = layout.path(LayoutKey::Runtime).join(digest(202).to_hex());
@@ -1374,22 +1423,14 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
     drop(committed_v2);
     drop(db);
 
-    let db = reopen(&layout, &hardening);
-    let report = db.recover_incomplete_transactions(AT).unwrap();
-    assert_eq!(report.pending.len(), 1);
-    let snap = db
-        .runtime_snapshot(&RuntimeSnapshotInputs {
-            plugin_data: layout.path(LayoutKey::Packages),
-            platform: None,
-            trust_prompt_version: 1,
-            unavailable_entries: &std::collections::HashSet::new(),
-        })
-        .unwrap();
-    db.sweep_skills(&snap);
-    for pending in report.pending {
-        db.finish(pending, AT).unwrap();
-    }
-    assert_eq!(tx_state(&db, &tx_v2), "done");
+    let mut store = open_ledger_store();
+    let recovered = store.recover(AT, true, 1).unwrap();
+    assert_eq!(recovered.pending.len(), 1);
+    store.publish(&recovered.proof, &recovered.read.snapshot).unwrap();
+    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(store.recovery().republished, 1);
+    let db = store.existing().unwrap().unwrap();
+    assert_eq!(tx_state(db, &tx_v2), "done");
     assert!(!v1_pkg_dir.exists() && !v1_rt_dir.exists() && !old_skill_dir.exists() && !p2_staging.exists());
     assert!(v2_pkg_dir.is_dir() && v2_rt_dir.is_dir());
 
@@ -1398,39 +1439,32 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
     let tx_cfg = committed_cfg.tx_id().clone();
     let cfg_staging = layout.path(LayoutKey::Staging).join(tx_cfg.as_str());
     drop(committed_cfg);
-    drop(db);
+    drop(store);
 
-    let db = reopen(&layout, &hardening);
-    let report = db.recover_incomplete_transactions(AT).unwrap();
-    assert_eq!(report.pending.len(), 1);
-    for pending in report.pending {
-        db.finish(pending, AT).unwrap();
-    }
+    let mut store = open_ledger_store();
+    let recovered = store.recover(AT, true, 1).unwrap();
+    assert_eq!(recovered.pending.len(), 1);
+    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(store.recovery().republished, 1);
+    let db = store.existing().unwrap().unwrap();
     assert!(!s1_path.exists() && !cfg_staging.exists());
-    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-s2"))]);
+    assert_eq!(saved(db).1, vec![(String::from("token"), String::from("FAKE-s2"))]);
 
     // 3. Uninstall commits row deletion, then process dies before sweep/finish.
+    // Driven through PackagesLedgerStore so ledger.rs::publish's skill sweep is exercised.
     let skill_dir = layout.path(LayoutKey::EngineSkills).join("pkg-gone").join("skill-gone");
     fs::create_dir_all(&skill_dir).unwrap();
     let committed_rm = db.uninstall_package_tx(&alpha, AT).unwrap();
     drop(committed_rm);
-    drop(db);
+    drop(store);
 
-    let db = reopen(&layout, &hardening);
-    let report = db.recover_incomplete_transactions(AT).unwrap();
-    assert_eq!(report.pending.len(), 1);
-    let snap = db
-        .runtime_snapshot(&RuntimeSnapshotInputs {
-            plugin_data: layout.path(LayoutKey::Packages),
-            platform: None,
-            trust_prompt_version: 1,
-            unavailable_entries: &std::collections::HashSet::new(),
-        })
-        .unwrap();
-    db.sweep_skills(&snap);
-    for pending in report.pending {
-        db.finish(pending, AT).unwrap();
-    }
+    let mut store = open_ledger_store();
+    let recovered = store.recover(AT, true, 1).unwrap();
+    assert_eq!(recovered.pending.len(), 1);
+    store.publish(&recovered.proof, &recovered.read.snapshot).unwrap();
+    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(store.recovery().republished, 1);
+    let db = store.existing().unwrap().unwrap();
     assert!(db.installed_packages().unwrap().is_empty());
     assert!(!v2_pkg_dir.exists() && !v2_rt_dir.exists() && !skill_dir.exists());
     assert_eq!(credential_files(&layout), 0);
@@ -1449,7 +1483,10 @@ fn child_kill_between_install_and_secret_save_helper() {
     let hardening = Arc::new(Counting::default());
     let db = PackagesDb::open_with_sealer(&layout, hardening, test_sealer()).unwrap();
     db.recover_incomplete_transactions(AT).unwrap();
-    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let pkg = install("pkg.alpha", LedgerScope::Global, 20);
+    let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
+    let v2_files = BTreeMap::from([(String::from("manifest.json"), pkg.manifest_json.as_bytes().to_vec())]);
+    let v2_tree = PackageTree { root: v2_root.clone(), files: &v2_files, programs: BTreeSet::new() };
     let cfg = config(&[("fp", r#""v2""#)], &[("token", "FAKE-child-secret-v2")]);
     let signal_and_wait = || {
         let mut out = std::io::stdout();
@@ -1459,21 +1496,47 @@ fn child_kill_between_install_and_secret_save_helper() {
     };
     match mode.as_str() {
         "single-tx-before-commit" => {
-            let prepared = db.begin(TxOp::Install, AT).unwrap();
-            let _staged = db.stage_secrets(&prepared, &alpha, &cfg).unwrap();
-            signal_and_wait();
+            let before = |written: &[(String, String)]| {
+                // Prove the real install path actually staged both the content tree and the sealed
+                // secret file on disk (and journaled prepared_secret_dirs_json) before SIGKILL.
+                assert_eq!(written.len(), 1, "real install path must stage the sealed secret");
+                assert!(Path::new(&written[0].1).is_file(), "staged secret file must exist before SIGKILL");
+                assert!(v2_root.join("manifest.json").is_file(), "staged content tree must exist before SIGKILL");
+                let journaled: i64 = db.with_connection(|c| {
+                    c.query_row(
+                        "SELECT COUNT(*) FROM tx_log WHERE state = 'prepared' AND prepared_secret_dirs_json <> '[]'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                });
+                assert_eq!(journaled, 1, "prepared tx must journal its staged secret dir before commit");
+                signal_and_wait();
+            };
+            let _ = db.commit_package_files_hooked(
+                &pkg,
+                &[v2_tree],
+                Some(&cfg),
+                |_| Ok(()),
+                AT,
+                CommitHooks { before_commit: Some(&before), after_commit: None },
+            );
         }
         "single-tx-after-commit" => {
-            let prepared = db.begin(TxOp::Install, AT).unwrap();
-            let _committed = db
-                .install_package_with_config_tx(
-                    &prepared,
-                    &install("pkg.alpha", LedgerScope::Global, 20),
-                    Some(&cfg),
-                    AT,
-                )
-                .unwrap();
-            signal_and_wait();
+            let after = |committed: &CommittedTx| {
+                assert_eq!(tx_state(&db, committed.tx_id()), "committed");
+                assert!(v2_root.join("manifest.json").is_file());
+                assert!(credential_files(&layout) >= 1);
+                signal_and_wait();
+            };
+            let _ = db.commit_package_files_hooked(
+                &pkg,
+                &[v2_tree],
+                Some(&cfg),
+                |_| Ok(()),
+                AT,
+                CommitHooks { before_commit: None, after_commit: Some(&after) },
+            );
         }
         _ => {}
     }
@@ -1509,7 +1572,8 @@ fn spawn_and_kill_child(root: &Path, mode: &str) {
 
 #[test]
 fn a_child_killed_during_atomic_install_with_secrets_leaves_either_both_or_neither() {
-    // 1. Fresh install killed after staging sealed secret files and before SQLite commits -> NEITHER.
+    // 1. Fresh install killed inside the real install path after writing tree + sealed secret and
+    // before SQLite commits -> NEITHER.
     let (root_a, layout_a, hardening_a, db_a) = open("db-child-kill-fresh-before");
     drop(db_a);
     spawn_and_kill_child(&root_a.0, "single-tx-before-commit");
@@ -1518,6 +1582,7 @@ fn a_child_killed_during_atomic_install_with_secrets_leaves_either_both_or_neith
     assert_eq!(report.aborted.len(), 1);
     assert!(report.pending.is_empty());
     assert!(db_a.installed_packages().unwrap().is_empty());
+    assert!(!layout_a.path(LayoutKey::Packages).join(digest(120).to_hex()).exists());
     assert_eq!(credential_files(&layout_a), 0);
     assert_eq!(saved(&db_a), (Vec::new(), Vec::new()));
 
@@ -1532,6 +1597,7 @@ fn a_child_killed_during_atomic_install_with_secrets_leaves_either_both_or_neith
         db_b.finish(pending, AT).unwrap();
     }
     assert_eq!(db_b.installed_packages().unwrap().len(), 1);
+    assert!(layout_b.path(LayoutKey::Packages).join(digest(120).to_hex()).join("manifest.json").is_file());
     assert_eq!(
         saved(&db_b),
         (
@@ -1540,22 +1606,22 @@ fn a_child_killed_during_atomic_install_with_secrets_leaves_either_both_or_neith
         )
     );
 
-    // 3. Update (v1+s1 -> v2+s2) killed after staging v2 secrets and before commit -> v1 + s1 stay intact.
+    // 3. Update (v1+s1 -> v2+s2) killed inside real install path before commit -> v1 + s1 + tree stay intact.
     let (root_c, layout_c, hardening_c, db_c) = open("db-child-kill-update-before");
-    let p1 = db_c.begin(TxOp::Install, AT).unwrap();
+    let v1 = install("pkg.alpha", LedgerScope::Global, 10);
+    let v1_root = layout_c.path(LayoutKey::Packages).join(digest(110).to_hex());
+    let v1_files = BTreeMap::from([(String::from("manifest.json"), v1.manifest_json.as_bytes().to_vec())]);
+    let v1_tree = PackageTree { root: v1_root.clone(), files: &v1_files, programs: BTreeSet::new() };
     let cfg_v1 = config(&[("fp", r#""v1""#)], &[("token", "FAKE-v1-secret")]);
-    db_c.finish(
-        db_c.install_package_with_config_tx(&p1, &install("pkg.alpha", LedgerScope::Global, 10), Some(&cfg_v1), AT)
-            .unwrap(),
-        AT,
-    )
-    .unwrap();
+    db_c.finish(db_c.commit_package_files(&v1, &[v1_tree], Some(&cfg_v1), |_| Ok(()), AT).unwrap(), AT).unwrap();
     drop(db_c);
     spawn_and_kill_child(&root_c.0, "single-tx-before-commit");
     let db_c = reopen(&layout_c, &hardening_c);
     let report = db_c.recover_incomplete_transactions(AT).unwrap();
     assert_eq!(report.aborted.len(), 1);
     assert_eq!(db_c.installed_packages().unwrap()[0].generation, 1);
+    assert!(v1_root.join("manifest.json").is_file());
+    assert!(!layout_c.path(LayoutKey::Packages).join(digest(120).to_hex()).exists());
     assert_eq!(credential_files(&layout_c), 1);
     assert_eq!(
         saved(&db_c),
@@ -1628,10 +1694,10 @@ fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_
     assert_eq!(content_of(&rows[0]), ContentDigest::new(digest(110)));
     assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-files-secret"))]);
 
-    // A failing executable hook aborts the prepared tx and leaves prior rows & secrets intact.
+    // A failing executable hook aborts the prepared tx, sweeps unreferenced trees, and leaves prior rows & secrets intact.
     let pkg_v2 = install("pkg.alpha", LedgerScope::Global, 20);
     let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
-    let tree_v2 = PackageTree { root: v2_root, files: &files, programs: BTreeSet::from(["bin/tool"]) };
+    let tree_v2 = PackageTree { root: v2_root.clone(), files: &files, programs: BTreeSet::from(["bin/tool"]) };
     let cfg_v2 = config(&[], &[("token", "FAKE-v2-fail")]);
     let err = db
         .commit_package_files(
@@ -1643,8 +1709,377 @@ fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_
         )
         .unwrap_err();
     assert!(matches!(err, PackageCommitError::FilesUnwritten(_)));
+    assert!(!v2_root.exists(), "failed commit must sweep the unreferenced content tree");
+    let (prepared_rows, aborted_rows): (i64, i64) = db.with_connection(|c| {
+        (
+            c.query_row("SELECT COUNT(*) FROM tx_log WHERE state = 'prepared'", [], |r| r.get(0)).unwrap(),
+            c.query_row("SELECT COUNT(*) FROM tx_log WHERE state = 'aborted'", [], |r| r.get(0)).unwrap(),
+        )
+    });
+    assert_eq!((prepared_rows, aborted_rows), (0, 1));
+    assert!(tree_root.join("manifest.json").is_file());
     assert_eq!(db.installed_packages().unwrap()[0].generation, 1);
     assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-files-secret"))]);
+}
+
+#[test]
+fn an_update_prunes_undeclared_secrets_and_sweeps_old_files_while_config_save_stays_partial() {
+    let (_root, layout, _hardening, db) = open("db-update-prune-secrets");
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let manifest_with = |manifest: u8, secret_ids: &[&str]| {
+        let mut pkg = install("pkg.alpha", LedgerScope::Global, manifest);
+        let declared: Vec<serde_json::Value> = secret_ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "componentId": "$package", "label": id, "targets": [] }))
+            .collect();
+        pkg.manifest_json = serde_json::json!({
+            "id": "pkg.alpha",
+            "provider": "acme",
+            "name": "Alpha",
+            "entries": [],
+            "secrets": declared,
+        })
+        .to_string();
+        pkg.components = Vec::new();
+        pkg
+    };
+
+    // v1 declares A and B and saves both.
+    let v1 = manifest_with(10, &["a", "b"]);
+    let p1 = db.begin(TxOp::Install, AT).unwrap();
+    let cfg1 = config(&[], &[("a", "FAKE-a1"), ("b", "FAKE-b1")]);
+    db.finish(db.install_package_with_config_tx(&p1, &v1, Some(&cfg1), AT).unwrap(), AT).unwrap();
+    assert_eq!(
+        saved(&db).1,
+        vec![(String::from("a"), String::from("FAKE-a1")), (String::from("b"), String::from("FAKE-b1"))]
+    );
+
+    // Ordinary settings save stays partial: updating B alone keeps A.
+    let c_partial = db.save_package_config(&alpha, &config(&[], &[("b", "FAKE-b2")]), AT).unwrap();
+    db.finish(c_partial, AT).unwrap();
+    assert_eq!(
+        saved(&db).1,
+        vec![(String::from("a"), String::from("FAKE-a1")), (String::from("b"), String::from("FAKE-b2"))]
+    );
+    assert_eq!(credential_files(&layout), 2);
+
+    // Passing a secret undeclared by v2 is refused without touching disk or existing secrets.
+    let v2 = manifest_with(20, &["b"]);
+    let p_bad = db.begin(TxOp::Update, AT).unwrap();
+    assert_eq!(
+        db.install_package_with_config_tx(&p_bad, &v2, Some(&config(&[], &[("a", "FAKE-undeclared")])), AT),
+        Err(PackagesDbError::InvalidInput)
+    );
+    db.abort(&p_bad, AT).unwrap();
+    assert_eq!(credential_files(&layout), 2);
+
+    // v2 drops A and updates B: A's ledger row goes in the same tx and old files go on finish.
+    let p2 = db.begin(TxOp::Update, AT).unwrap();
+    let cfg2 = config(&[], &[("b", "FAKE-b3")]);
+    db.finish(db.install_package_with_config_tx(&p2, &v2, Some(&cfg2), AT).unwrap(), AT).unwrap();
+    assert_eq!(saved(&db).1, vec![(String::from("b"), String::from("FAKE-b3"))]);
+    assert_eq!(credential_files(&layout), 1, "dropped secret A and old B files must be swept");
+
+    // v3 writes A and B in one tx dir; v4 drops A without rewriting B: dead sibling file A goes too.
+    let v3 = manifest_with(30, &["a", "b"]);
+    let p3 = db.begin(TxOp::Update, AT).unwrap();
+    let cfg3 = config(&[], &[("a", "FAKE-a3"), ("b", "FAKE-b4")]);
+    db.finish(db.install_package_with_config_tx(&p3, &v3, Some(&cfg3), AT).unwrap(), AT).unwrap();
+    assert_eq!(credential_files(&layout), 2);
+    let v4 = manifest_with(40, &["b"]);
+    let p4 = db.begin(TxOp::Update, AT).unwrap();
+    db.finish(db.install_package_tx(&p4, &v4, AT).unwrap(), AT).unwrap();
+    assert_eq!(saved(&db).1, vec![(String::from("b"), String::from("FAKE-b4"))]);
+    assert_eq!(credential_files(&layout), 1, "dead sibling secret A inside live tx dir must be swept");
+}
+
+#[test]
+fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text() {
+    let (_root, layout, hardening, db) = open("db-skill-missing-v2");
+    drop(db);
+    let open_store = || {
+        let snapshot = crate::ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone());
+        let existing = PackagesDb::open_existing_with_sealer(&layout, hardening.clone(), test_sealer());
+        let layout_owned = layout.clone();
+        let hardening_owned = hardening.clone();
+        PackagesLedgerStore::open(
+            existing,
+            Box::new(move || PackagesDb::open_with_sealer(&layout_owned, hardening_owned.clone(), test_sealer())),
+            snapshot,
+            Some(layout.path(LayoutKey::Packages).to_path_buf()),
+        )
+    };
+    let skill_pkg = |manifest: u8| {
+        let mut pkg = install("pkg.skills", LedgerScope::Global, manifest);
+        pkg.manifest_json = serde_json::json!({
+            "id": "pkg.skills",
+            "provider": "acme",
+            "name": "Skills",
+            "entries": [{
+                "kind": "skill",
+                "id": "skill:greet",
+                "sourcePath": "skills/greet/SKILL.md",
+                "sourceName": "greet"
+            }],
+            "secrets": [],
+        })
+        .to_string();
+        pkg.components = vec![ComponentRecord {
+            kind: LedgerComponentKind::Skill,
+            name: String::from("greet"),
+            entry_id: String::from("skill:greet"),
+            component_digest: digest(manifest),
+            enabled: true,
+            policy_resources_json: None,
+            runtime: None,
+        }];
+        pkg
+    };
+    let pkg_id = PackageId::new("pkg.skills").unwrap();
+
+    // 1. Install v1 with real skill text, publish and finish.
+    let v1 = skill_pkg(10);
+    let v1_root = layout.path(LayoutKey::Packages).join(digest(110).to_hex());
+    let v1_files = BTreeMap::from([(String::from("skills/greet/SKILL.md"), b"# greet v1\n".to_vec())]);
+    let v1_tree = PackageTree { root: v1_root, files: &v1_files, programs: BTreeSet::new() };
+    let mut store = open_store();
+    let _ = store.recover(AT, true, 1).unwrap();
+    let committed_v1 =
+        store.existing().unwrap().unwrap().commit_package_files(&v1, &[v1_tree], None, |_| Ok(()), AT).unwrap();
+    let read_v1 = store.read_committed(1).unwrap().unwrap();
+    let out_v1 = store.publish(committed_v1.proof(), &read_v1.snapshot).unwrap();
+    assert!(out_v1.quarantined_packages.is_empty());
+    store.existing().unwrap().unwrap().finish(committed_v1, AT).unwrap();
+    let projected_skill = PathBuf::from(&read_v1.snapshot.enabled_skill_dirs[0].dir).join("SKILL.md");
+    assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v1\n");
+
+    // 2. Updating THIS package right now with a missing skill file fails BEFORE commit, keeping v1 intact.
+    let v_bad = skill_pkg(15);
+    let v_bad_root = layout.path(LayoutKey::Packages).join(digest(115).to_hex());
+    let v_bad_files = BTreeMap::from([(String::from("manifest.json"), v_bad.manifest_json.as_bytes().to_vec())]);
+    let v_bad_tree = PackageTree { root: v_bad_root.clone(), files: &v_bad_files, programs: BTreeSet::new() };
+    let err = store
+        .existing()
+        .unwrap()
+        .unwrap()
+        .commit_package_files(&v_bad, &[v_bad_tree], None, |_| Ok(()), AT)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PackageCommitError::SkillsUnreadable(vec![MissingSkill {
+            package_id: pkg_id.clone(),
+            scope: InstallScope::Global,
+            entry_id: String::from("skill:greet"),
+            source: v_bad_root.join("skills/greet/SKILL.md"),
+            reason: MissingSkillReason::Missing,
+        }])
+    );
+    assert!(!v_bad_root.exists(), "refused update sweeps its unreferenced tree");
+    assert_eq!(store.existing().unwrap().unwrap().installed_packages().unwrap()[0].generation, 1);
+    assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v1\n");
+
+    // 3. Valid v2 commits, then crashes before publish; v2's skill source disappears before restart.
+    let v2 = skill_pkg(20);
+    let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
+    let v2_source = v2_root.join("skills/greet/SKILL.md");
+    let v2_files = BTreeMap::from([(String::from("skills/greet/SKILL.md"), b"# greet v2\n".to_vec())]);
+    let v2_tree = PackageTree { root: v2_root.clone(), files: &v2_files, programs: BTreeSet::new() };
+    let committed_v2 =
+        store.existing().unwrap().unwrap().commit_package_files(&v2, &[v2_tree], None, |_| Ok(()), AT).unwrap();
+    let tx_v2 = committed_v2.tx_id().clone();
+    drop(committed_v2);
+    drop(store);
+
+    // 3a. Missing v2 skill file: recovery publishes with skill excluded (tripped), sweeps stale v1
+    // SKILL.md so v1 text is never published as v2, names the package quarantined, and finishes tx2.
+    fs::remove_file(&v2_source).unwrap();
+    let mut store = open_store();
+    let recovered = store.recover(AT, true, 1).unwrap();
+    assert_eq!(recovered.pending.len(), 1);
+    let out = store.publish(&recovered.proof, &recovered.read.snapshot).unwrap();
+    assert!(out.snapshot.enabled_skill_dirs.is_empty(), "unreadable skill must not be in enabledSkillDirs");
+    assert!(out.snapshot.packages[0].entries[0].tripped && !out.snapshot.packages[0].entries[0].live());
+    assert!(!projected_skill.exists(), "stale v1 SKILL.md must be swept, never published as v2");
+    assert_eq!(out.quarantined_packages, vec![(pkg_id.clone(), InstallScope::Global)]);
+    assert_eq!(
+        out.unreadable_skills,
+        vec![MissingSkill {
+            package_id: pkg_id.clone(),
+            scope: InstallScope::Global,
+            entry_id: String::from("skill:greet"),
+            source: v2_source.clone(),
+            reason: MissingSkillReason::Missing,
+        }]
+    );
+    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
+    assert_eq!(store.recovery().republished, 1);
+    assert_eq!(tx_state(store.existing().unwrap().unwrap(), &tx_v2), "done");
+
+    // 3b. Unreadable v2 skill path (directory instead of file): still excluded with typed NotAFile.
+    fs::create_dir_all(&v2_source).unwrap();
+    let out = store.republish(&recovered.read.snapshot).unwrap();
+    assert!(out.snapshot.enabled_skill_dirs.is_empty());
+    assert_eq!(out.unreadable_skills[0].reason, MissingSkillReason::Unreadable(StorageFailure::NotAFile));
+
+    // 3c. Once v2 skill source is restored, the next publish brings v2 back cleanly and clears quarantine.
+    fs::remove_dir_all(&v2_source).unwrap();
+    fs::write(&v2_source, b"# greet v2\n").unwrap();
+    let out = store.republish(&recovered.read.snapshot).unwrap();
+    assert!(out.quarantined_packages.is_empty());
+    assert!(out.unreadable_skills.is_empty());
+    assert_eq!(out.snapshot.enabled_skill_dirs.len(), 1);
+    assert!(out.snapshot.packages[0].entries[0].live());
+    assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v2\n");
+}
+
+#[test]
+fn one_unreadable_skill_does_not_block_other_packages_and_recovers_when_file_returns() {
+    let (_root, layout, hardening, db) = open("db-skill-isolated-quarantine");
+    drop(db);
+    let open_store = || {
+        let snapshot = crate::ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone());
+        let existing = PackagesDb::open_existing_with_sealer(&layout, hardening.clone(), test_sealer());
+        let layout_owned = layout.clone();
+        let hardening_owned = hardening.clone();
+        PackagesLedgerStore::open(
+            existing,
+            Box::new(move || PackagesDb::open_with_sealer(&layout_owned, hardening_owned.clone(), test_sealer())),
+            snapshot,
+            Some(layout.path(LayoutKey::Packages).to_path_buf()),
+        )
+    };
+    let skill_pkg = |id: &str, skill_name: &str, manifest: u8| {
+        let mut pkg = install(id, LedgerScope::Global, manifest);
+        let directory = format!("skills/{skill_name}");
+        let source_path = format!("{directory}/SKILL.md");
+        let entry_id = format!("skill:{source_path}");
+        pkg.manifest_json = serde_json::json!({
+            "id": id,
+            "provider": "acme",
+            "name": skill_name,
+            "entries": [{
+                "kind": "skill",
+                "id": entry_id,
+                "sourcePath": source_path,
+                "sourceName": skill_name,
+                "directory": directory,
+                "instruction": [format!("# {skill_name}\n")],
+                "invocation": {
+                    "fork": false,
+                    "userInvocable": true,
+                    "implicitInvocation": true,
+                    "allowedTools": [],
+                    "deniedTools": [],
+                    "arguments": [],
+                    "argumentSyntax": "claude",
+                    "paths": [],
+                    "preloadSkills": []
+                },
+                "display": {},
+                "dependencies": [],
+                "mcpDependencies": []
+            }],
+            "secrets": [],
+        })
+        .to_string();
+        pkg.components = vec![ComponentRecord {
+            kind: LedgerComponentKind::Skill,
+            name: skill_name.to_owned(),
+            entry_id,
+            component_digest: digest(manifest),
+            enabled: true,
+            policy_resources_json: None,
+            runtime: None,
+        }];
+        pkg
+    };
+    let install_with_skill = |store: &mut PackagesLedgerStore, id: &str, name: &str, manifest: u8, text: &[u8]| {
+        let pkg = skill_pkg(id, name, manifest);
+        let root_dir = layout.path(LayoutKey::Packages).join(digest(manifest.wrapping_add(100)).to_hex());
+        let rel = format!("skills/{name}/SKILL.md");
+        let files = BTreeMap::from([(rel.clone(), text.to_vec())]);
+        let tree = PackageTree { root: root_dir.clone(), files: &files, programs: BTreeSet::new() };
+        let committed =
+            store.existing().unwrap().unwrap().commit_package_files(&pkg, &[tree], None, |_| Ok(()), AT).unwrap();
+        let read = store.read_committed(1).unwrap().unwrap();
+        let outcome = store.publish(committed.proof(), &read.snapshot).unwrap();
+        store.existing().unwrap().unwrap().finish(committed, AT).unwrap();
+        (root_dir.join(rel), outcome)
+    };
+    let live_ids = || -> BTreeSet<String> {
+        let published = crate::runtime_snapshot::read_published(layout.path(LayoutKey::RuntimeSnapshot)).unwrap();
+        assert!(published.refused.is_empty(), "published snapshot must be valid: {:?}", published.refused);
+        let ids: BTreeSet<String> = published
+            .packages
+            .iter()
+            .filter(|pkg| pkg.live("skill").next().is_some())
+            .map(|pkg| pkg.id().to_owned())
+            .collect();
+        assert_eq!(published.skill_folders().len(), ids.len());
+        ids
+    };
+
+    let mut store = open_store();
+    let _ = store.recover(AT, true, 1).unwrap();
+    let (a_source, out_a) = install_with_skill(&mut store, "pkg.a", "alpha", 10, b"# alpha v1\n");
+    let a_projected = PathBuf::from(&out_a.snapshot.enabled_skill_dirs[0].dir).join("SKILL.md");
+    let (_b_source, _) = install_with_skill(&mut store, "pkg.b", "beta", 20, b"# beta v1\n");
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.a"), String::from("pkg.b")]));
+
+    // 1. Remove A's skill file: installing C succeeds, snapshot holds B + C, A is excluded & named.
+    fs::remove_file(&a_source).unwrap();
+    let (_c_source, out_c) = install_with_skill(&mut store, "pkg.c", "gamma", 30, b"# gamma v1\n");
+    let a_id = PackageId::new("pkg.a").unwrap();
+    assert_eq!(out_c.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(store.quarantined_skills(), &[(a_id.clone(), InstallScope::Global)]);
+    assert!(!a_projected.exists(), "stale projection of A is swept");
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
+
+    // 2. Switching B off succeeds while A is still broken: snapshot holds C alone, A stays named.
+    let key_b = key("pkg.b", &LedgerScope::Global);
+    let committed_off = store.existing().unwrap().unwrap().set_package_enabled_tx(&key_b, false, AT).unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let out_off = store.publish(committed_off.proof(), &read.snapshot).unwrap();
+    store.existing().unwrap().unwrap().finish(committed_off, AT).unwrap();
+    assert_eq!(out_off.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.c")]));
+
+    // 3. Restart (finish_pending) while A is broken and B is being switched back on: finishes cleanly,
+    // snapshot holds B + C, A stays excluded & named.
+    let committed_on = store.existing().unwrap().unwrap().set_package_enabled_tx(&key_b, true, AT).unwrap();
+    drop(committed_on);
+    drop(store);
+    let mut store = open_store();
+    let recovered = store.recover(AT, true, 1).unwrap();
+    assert_eq!(recovered.pending.len(), 1);
+    let last = store.finish_pending(recovered.pending, &recovered.read.snapshot, AT).unwrap();
+    assert_eq!(store.recovery().republished, 1);
+    assert_eq!(last.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(store.quarantined_skills(), &[(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
+
+    // 4. Putting A's skill file back: A comes back by itself at the next publish and clears quarantine.
+    fs::write(&a_source, b"# alpha repaired\n").unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let out_back = store.republish(&read.snapshot).unwrap();
+    assert!(out_back.quarantined_packages.is_empty());
+    assert!(store.quarantined_skills().is_empty());
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.a"), String::from("pkg.b"), String::from("pkg.c")]));
+    assert_eq!(fs::read(&a_projected).unwrap(), b"# alpha repaired\n");
+
+    // 5. Removing A while A's skill file is missing succeeds and leaves B + C clean with no quarantine.
+    fs::remove_file(&a_source).unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let _ = store.republish(&read.snapshot).unwrap();
+    assert_eq!(store.quarantined_skills(), &[(a_id, InstallScope::Global)]);
+    let key_a = key("pkg.a", &LedgerScope::Global);
+    let committed_rm = store.existing().unwrap().unwrap().uninstall_package_tx(&key_a, AT).unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let out_rm = store.publish(committed_rm.proof(), &read.snapshot).unwrap();
+    store.existing().unwrap().unwrap().finish(committed_rm, AT).unwrap();
+    assert!(out_rm.quarantined_packages.is_empty());
+    assert!(store.quarantined_skills().is_empty());
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
 }
 
 #[test]

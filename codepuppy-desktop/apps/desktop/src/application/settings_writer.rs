@@ -64,6 +64,15 @@ pub struct WriteDone {
     /// The row of the page that says how it went; the page itself does for `None`.
     pub row: Option<&'static str>,
     pub effect: SettingsEffect,
+    /// Whether `memory-context/` was brought into sync with the committed or reloaded memory settings.
+    pub memory_sync: Option<Result<(), HostError>>,
+}
+
+/// Outcome of one job on the settings writer lane.
+#[derive(Clone, Debug)]
+struct WriteOutcome {
+    effect: SettingsEffect,
+    memory_sync: Option<Result<(), HostError>>,
 }
 
 /// The window an accepted edit is of, its number and its row ([`WriteDone`]).
@@ -83,7 +92,7 @@ enum SameSetting {
     Waits(Box<WriteJob>),
     #[default]
     Begun,
-    Ended(SettingsEffect),
+    Ended(WriteOutcome),
 }
 
 impl WriteDone {
@@ -91,39 +100,50 @@ impl WriteDone {
     /// writer ended before it. The next edit names the revision the window shows, so one that did
     /// commit is never overwritten blind.
     const fn refused((window, seq, row): Edit, reason: HostError) -> WriteDone {
-        WriteDone { window, seq, row, effect: SettingsEffect::Refused(reason) }
+        WriteDone { window, seq, row, effect: SettingsEffect::Refused(reason), memory_sync: None }
     }
 }
 
 impl WriterState {
-    fn run(&self, job: WriteJob) -> SettingsEffect {
+    fn run(&self, job: WriteJob) -> WriteOutcome {
         let shown = self.service.shown_to(job.window, job.base);
         let effect = match &job.edit {
             SettingsEdit::Page(action) => apply(&self.service, shown, action),
             SettingsEdit::NewChatModel(reference) => set_new_chat_model(shown, reference),
         };
-        // Whether and how much memory goes along holds for engines that run already. A choice they do
-        // not hear of did not take effect, and making it again tries again.
-        let carries = matches!(&job.edit, SettingsEdit::Page(action) if action.sets_memory());
-        let context = self.context.as_ref().filter(|_| carries && matches!(effect, SettingsEffect::Committed { .. }));
-        match context.map(|context| context.refresh()) {
-            Some(Err(failure)) => SettingsEffect::Refused(SettingsError::Unwritten(failure).into()),
-            _ => effect,
-        }
+        // Whether and how much memory goes along holds for engines that run already. Both a memory setting
+        // edit and a Reload (external hand-edit) refresh `memory-context/` and report whether engines heard it.
+        let carries = matches!(
+            &job.edit,
+            SettingsEdit::Page(action) if action.sets_memory() || *action == SettingsAction::Reload
+        );
+        let can_sync = match &effect {
+            SettingsEffect::Committed { .. } => true,
+            SettingsEffect::Read => self.service.shared_snapshot().ui.is_some(),
+            SettingsEffect::Refused(_) => false,
+        };
+        let memory_sync = self
+            .context
+            .as_ref()
+            .filter(|_| carries && can_sync)
+            .map(|context| context.refresh().map_err(|failure| SettingsError::Unwritten(failure).into()));
+        WriteOutcome { effect, memory_sync }
     }
 
     /// Writes what `same` has by now, unless an earlier one of these changes did.
-    fn run_same(&self, same: &Mutex<SameSetting>) -> SettingsEffect {
+    fn run_same(&self, same: &Mutex<SameSetting>) -> WriteOutcome {
         let lock = || same.lock().unwrap_or_else(PoisonError::into_inner);
         let first = std::mem::replace(&mut *lock(), SameSetting::Begun);
-        let effect = match first {
+        let outcome = match first {
             SameSetting::Waits(job) => self.run(*job),
-            SameSetting::Ended(effect) => effect,
+            SameSetting::Ended(outcome) => outcome,
             // The worker ended on it.
-            SameSetting::Begun => SettingsEffect::Refused(HostError::Interrupted),
+            SameSetting::Begun => {
+                WriteOutcome { effect: SettingsEffect::Refused(HostError::Interrupted), memory_sync: None }
+            }
         };
-        *lock() = SameSetting::Ended(effect.clone());
-        effect
+        *lock() = SameSetting::Ended(outcome.clone());
+        outcome
     }
 }
 
@@ -210,7 +230,7 @@ impl CapabilityDesk {
 
 /// The host's handle on the background writer.
 pub struct SettingsWriter {
-    lane: SerialLane<SettingsEffect, Edit>,
+    lane: SerialLane<WriteOutcome, Edit>,
     /// Only the lane's worker uses it, one job at a time.
     state: Arc<Mutex<WriterState>>,
     /// The last changes of each setting a window made.
@@ -295,11 +315,11 @@ impl SettingsWriter {
     }
 
     /// What `ended` and the refusals since the last drain did, in the order the edits were made.
-    fn settled(&mut self, ended: Vec<LaneOutcome<SettingsEffect, Edit>>) -> Vec<WriteDone> {
+    fn settled(&mut self, ended: Vec<LaneOutcome<WriteOutcome, Edit>>) -> Vec<WriteDone> {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().map(|outcome| match outcome {
-            LaneOutcome::Completed { meta: (window, seq, row), result: effect } => {
-                WriteDone { window, seq, row, effect }
+            LaneOutcome::Completed { meta: (window, seq, row), result: WriteOutcome { effect, memory_sync } } => {
+                WriteDone { window, seq, row, effect, memory_sync }
             }
             LaneOutcome::Aborted { meta } => WriteDone::refused(meta, HostError::Interrupted),
             LaneOutcome::NotBegun { meta } => WriteDone::refused(meta, TaskSubmitError::WorkerStopped.into()),

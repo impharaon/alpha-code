@@ -14,9 +14,9 @@ use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, The
 
 use crate::allowed::{AllowedView, SitesView};
 use crate::sections::{
-    AlertKind, ComponentId, ComponentView, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
-    OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView, listed_commands,
-    saving_rows, shortcut_field_key,
+    AlertKind, ComponentId, ComponentView, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY,
+    MEMORY_INJECT_KEY, MEMORY_LIMIT_KEY, MEMORY_MAX_ITEMS, OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording,
+    StartedView, TABS_KEY, VersionView, listed_commands, saving_rows, shortcut_field_key,
 };
 use crate::tool_rules::{ToolsAction, ToolsView};
 use crate::{DocumentHealth, SettingsSectionTab};
@@ -347,6 +347,8 @@ impl FeatureAction {
             Self::SetSoundEnabled(kind, _) => Some(kind.sound_switch_key()),
             Self::SetSound(kind, _) => Some(kind.sound_list_key()),
             Self::SetShortcut(command, _) => shortcut_field_key(*command),
+            Self::SetMemoryInject(_) => Some(MEMORY_INJECT_KEY),
+            Self::SetMemoryMaxItems(_) => Some(MEMORY_LIMIT_KEY),
             _ => None,
         }
     }

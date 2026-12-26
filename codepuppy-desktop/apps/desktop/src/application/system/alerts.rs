@@ -82,27 +82,35 @@ impl HostCore {
         codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(message).to_owned()
     }
 
-    /// Tells the user of `alert`, as far as they want that. Whether there was anything to tell them.
+    /// Tells the user of `alert`, as far as they want that. Reloads `settings.json` on the host lane before
+    /// deciding so external edits take effect even when no window has focus. Returns whether work was queued.
     pub(in crate::application) fn tell_user(&mut self, alert: Alert) -> bool {
         let Alert { kind, mut notice, is_always_shown } = alert;
-        let settings = self.settings.shared_snapshot();
-        let ui = settings.ui.as_ref().map(|ui| &ui.value);
-        let sounds = ui.map(|ui| &ui.sounds).filter(|sounds| kind.sound_enabled(sounds));
-        let sound = sounds.map(|sounds| kind.sound(sounds).to_owned());
-        let is_wanted = || ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !self.is_seen(&notice.target);
-        let is_shown = is_always_shown || is_wanted();
-        notice.sound = sound.is_some() && self.system.alerts.sounds.is_none();
-        let played = self.system.alerts.sounds.clone().zip(sound);
-        let notices = self.system.alerts.notices.clone().filter(|_| is_shown);
-        if notices.is_none() && played.is_none() {
+        let sounds = self.system.alerts.sounds.clone();
+        let notices = self.system.alerts.notices.clone();
+        if notices.is_none() && sounds.is_none() {
             return false;
         }
+        let is_seen = self.is_seen(&notice.target);
+        let settings = self.settings.store();
         let tell = move || -> Settle<SystemScope> {
+            settings.reload().ok();
+            let snapshot = settings.shared_snapshot();
+            let ui = snapshot.ui.as_ref().map(|ui| &ui.value);
+            let sound = ui
+                .map(|ui| &ui.sounds)
+                .filter(|cfg| kind.sound_enabled(cfg))
+                .map(|cfg| kind.sound(cfg).to_owned());
+            let is_wanted = ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !is_seen;
+            let is_shown = is_always_shown || is_wanted;
+            notice.sound = sound.is_some() && sounds.is_none();
             // It is only an addition: one that is not heard is no failure.
-            if let Some((player, sound)) = played {
+            if let (Some(player), Some(sound)) = (sounds, sound) {
                 player.play(&sound).ok();
             }
-            if let Some(notices) = notices {
+            if is_shown
+                && let Some(notices) = notices
+            {
                 notices.post(notice);
             }
             Box::new(|_, _, _| None)

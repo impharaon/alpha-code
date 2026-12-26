@@ -412,3 +412,40 @@ fn a_click_opens_what_the_notice_is_about() {
         assert!(chat.host.shows(chat.window, surface), "{page:?}");
     }
 }
+
+/// Editing `settings.json` outside while the application is in the background takes effect on the next
+/// notification or sound without requiring a window focus event first.
+#[test]
+fn external_settings_edit_takes_effect_in_background_notifications() {
+    use codepuppy_contracts::layout::LayoutKey;
+    use codepuppy_storage::resolve_data_layout;
+
+    let mut chat = Chat::begun("notices-external-edit");
+    chat.looks(false);
+    let settings_path = resolve_data_layout(&chat._root.layout()).unwrap().path(LayoutKey::Settings).to_path_buf();
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    let edited = serde_json::json!({
+        "v": 1,
+        "ui": {
+            "general": { "releaseNotes": true, "followup": "queue", "showCustomAgents": false, "openFilesWith": "" },
+            "appearance": { "fontSize": 14, "colorScheme": "system" },
+            "keybinds": {},
+            "memory": { "inject": true, "maxItems": 5 },
+            "models": { "newChat": "" },
+            "notifications": { "agent": false, "permissions": true, "errors": false },
+            "sounds": {
+                "agentEnabled": false,
+                "agent": "staplebops-01",
+                "permissionsEnabled": true,
+                "permissions": "staplebops-02",
+                "errorsEnabled": true,
+                "errors": "nope-03"
+            }
+        }
+    });
+    std::fs::write(&settings_path, serde_json::to_vec(&edited).unwrap()).unwrap();
+
+    // No window focus or manual Reload happens while the app is in the background.
+    chat.answers(None);
+    assert_eq!(chat.hears(), (vec![], vec![]), "external edit disabling alerts & sounds must hold in background");
+}

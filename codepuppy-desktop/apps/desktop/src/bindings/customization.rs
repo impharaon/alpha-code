@@ -14,6 +14,7 @@ use codepuppy_extensions::foreign::{
     EntryOutcome, ExistingMatch, ForeignEntry, ForeignKind, ForeignScope, ForeignTool, NameConflict,
     UnimportableReason, UnmappedField, UnmappedFieldKind,
 };
+use codepuppy_extensions::foreign_import::ForeignImportPhase;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_extensions::standing::{ConnectorWait, Held, PackageRuntimeState, Unagreed, Works};
 use codepuppy_storage::packages_db::LedgerPackage;
@@ -22,9 +23,9 @@ use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
     AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
-    CustomizationChannel, ForeignImportView, ForeignRowStatus, ForeignRowView, InstallPrompt, InstalledPackage,
-    ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading, RuleView, RuntimeStatus, Shown,
-    SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
+    CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView, InstallPrompt,
+    InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading, RuleView,
+    RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
 use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
@@ -493,7 +494,7 @@ fn foreign_row(
     scanned_project: Option<&ProjectId>,
     missing_env: &[String],
 ) -> ForeignRowView {
-    let session = window.foreign();
+    let session = &window.foreign().session;
     let tool = match entry.tool {
         ForeignTool::ClaudeCode => Message::CustomizationForeignClaude,
         ForeignTool::Codex => Message::CustomizationForeignCodex,
@@ -553,32 +554,39 @@ fn foreign_row(
         kind,
         source_file: entry.source_file.clone(),
         status,
-        selected: session.selected.contains(&entry.identity),
+        selected: session.selected().contains(&entry.identity),
         disabled_in_source,
         notes,
-        failure: session.failures.get(&entry.identity).copied().map(foreign_failure_message),
+        failure: session.failures().get(&entry.identity).copied().map(foreign_failure_message),
         live_status,
     }
 }
 
+const fn foreign_phase(phase: ForeignImportPhase) -> ForeignPhase {
+    match phase {
+        ForeignImportPhase::Idle => ForeignPhase::Idle,
+        ForeignImportPhase::Loading => ForeignPhase::Loading,
+        ForeignImportPhase::Ready => ForeignPhase::Ready,
+        ForeignImportPhase::Importing => ForeignPhase::Importing,
+    }
+}
+
 fn foreign_import_view(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow) -> ForeignImportView {
-    let session = window.foreign();
-    let rows = match &session.scanned {
-        Some(scanned) => {
-            let project = scanned.project.as_ref().map(|(id, _)| id);
-            scanned
-                .report
-                .entries
-                .iter()
-                .map(|entry| {
-                    let missing = scanned.missing_env.get(&entry.identity).map(Vec::as_slice).unwrap_or(&[]);
-                    foreign_row(say, known, window, entry, project, missing)
-                })
-                .collect()
-        }
+    let foreign = window.foreign();
+    let session = &foreign.session;
+    let project = foreign.project.as_ref().map(|(id, _)| id);
+    let rows = match session.report() {
+        Some(report) => report
+            .entries
+            .iter()
+            .map(|entry| {
+                let missing = foreign.missing_env.get(&entry.identity).map(Vec::as_slice).unwrap_or(&[]);
+                foreign_row(say, known, window, entry, project, missing)
+            })
+            .collect(),
         None => Vec::new(),
     };
-    ForeignImportView { phase: session.phase, rows }
+    ForeignImportView { phase: foreign_phase(session.phase()), rows }
 }
 
 #[cfg(test)]

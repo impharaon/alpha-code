@@ -11,7 +11,6 @@ use feature_customization::cloud_task::{
     CloudTaskVerdict, CloudTaskView, CloudTaskWay,
 };
 
-use crate::application::cloud::runs::Made;
 use crate::application::cloud::tasks::{Admission, Said, TaskPage, TaskStep, trouble_of};
 
 /// Lines of a text that takes several.
@@ -23,9 +22,8 @@ pub(crate) struct Shown<'a> {
     pub(crate) page: &'a TaskPage,
     pub(crate) gate: CloudTaskGate,
     pub(crate) admission: Option<&'a Admission>,
-    /// The task it sent, as long as the ledger has it.
+    /// The task it sent or recovered, as long as the ledger has it.
     pub(crate) run: Option<&'a RunActivity>,
-    pub(crate) made: Option<&'a Made>,
     /// The user just wanted it to end.
     pub(crate) is_stop_asked: bool,
     /// The page has more than one form.
@@ -50,14 +48,9 @@ pub(crate) fn kind_name(kind: Option<&str>) -> Message {
     }
 }
 
-/// Whether nothing more comes of `run`.
+/// Whether `run` no longer holds the form from starting another task.
 pub(crate) fn is_over(run: &RunActivity) -> bool {
-    match run.phase {
-        RunPhase::Job(JobPhase::Completed) => matches!(run.delivery, Some(Delivery::Saved | Delivery::Failed)),
-        RunPhase::Job(phase) => phase.is_terminal(),
-        RunPhase::NotReceived => true,
-        RunPhase::Unconfirmed | RunPhase::Accepted => false,
-    }
+    run.allows_next_task()
 }
 
 /// `fen` in yuan.
@@ -137,17 +130,26 @@ fn verdict(said: &Said, catalog: &I18nCatalog) -> Option<CloudTaskVerdict> {
     })
 }
 
+fn step_of_ended(run: &RunActivity, is_copied: bool) -> CloudTaskStep {
+    let has_arrived = run.delivery == Some(Delivery::Saved) || run.answer.is_some() || !run.saved_files.is_empty();
+    let Some(order) = run.order.as_ref().filter(|_| has_arrived) else { return CloudTaskStep::Open };
+    let job = run.job.as_ref().map_or("", |job| job.as_str());
+    CloudTaskStep::Done {
+        folder: format!("{}/.codepuppy/runs/{job}", order.folder.as_str()),
+        answer: run.answer.clone(),
+        files: run.saved_files.iter().map(|f| f.rsplit('/').next().unwrap_or(f).to_owned()).collect(),
+        is_copied,
+    }
+}
+
 /// How far the task is, and why it came to nothing.
 fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
     let failed = |words: Message| Some(CloudTaskFailure { words: words.into(), way: None });
-    let run = match &shown.page.step {
-        TaskStep::Open => return (CloudTaskStep::Open, None),
-        TaskStep::Choosing { .. } | TaskStep::Sending => return (CloudTaskStep::Sending, None),
-        // The account it was sent for has left, or its folder of data was emptied.
-        TaskStep::Sent { .. } => match shown.run {
-            Some(run) => run,
-            None => return (CloudTaskStep::Open, None),
-        },
+    let retry = |words: Message| Some(CloudTaskFailure { words: words.into(), way: Some(CloudTaskWay::Retry) });
+    let run = match (&shown.page.step, shown.run) {
+        (TaskStep::Choosing { .. } | TaskStep::Sending, _) => return (CloudTaskStep::Sending, None),
+        (TaskStep::Open | TaskStep::Sent { .. }, Some(run)) => run,
+        (TaskStep::Open | TaskStep::Sent { .. }, None) => return (CloudTaskStep::Open, None),
     };
     let cancel = match (run.is_stopping, shown.is_stop_asked) {
         (true, _) => CloudTaskCancel::Stopping,
@@ -155,19 +157,9 @@ fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
         _ => CloudTaskCancel::No,
     };
     let running = |said: Message, cancel| (CloudTaskStep::Running { said, cancel }, None);
+    let ended = || step_of_ended(run, shown.page.is_copied);
     match (run.phase, run.delivery) {
-        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Saved)) => {
-            let Some(made) = shown.made else { return (CloudTaskStep::Open, None) };
-            let job = run.job.as_ref().map_or("", |job| job.as_str());
-            let name = |file: &String| file.rsplit('/').next().unwrap_or(file).to_owned();
-            let done = CloudTaskStep::Done {
-                folder: format!("{}/.codepuppy/runs/{job}", made.folder.as_str()),
-                answer: made.answer.clone(),
-                files: made.files.iter().map(name).collect(),
-                is_copied: shown.page.is_copied,
-            };
-            (done, None)
-        }
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Saved)) => (ended(), None),
         (RunPhase::Job(JobPhase::Completed), Some(Delivery::LocalBlocked(failure))) => {
             let words = match failure.disk() {
                 DiskFailure::NoSpace => Message::WorkspaceDiskFull,
@@ -175,20 +167,14 @@ fn step(shown: &Shown<'_>) -> (CloudTaskStep, Option<CloudTaskFailure>) {
                 DiskFailure::ParentBlocked => Message::AppDataBlocked,
                 DiskFailure::Other => Message::WorkspaceDiskFailed,
             };
-            (
-                CloudTaskStep::Running { said: Message::CloudTaskCompleted, cancel: CloudTaskCancel::Over },
-                Some(CloudTaskFailure { words: words.into(), way: Some(CloudTaskWay::Retry) }),
-            )
+            (ended(), retry(words))
         }
-        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed)) => (
-            CloudTaskStep::Open,
-            Some(CloudTaskFailure { words: Message::CloudTaskSaveFailed.into(), way: Some(CloudTaskWay::Retry) }),
-        ),
+        (RunPhase::Job(JobPhase::Completed), Some(Delivery::Failed)) => (ended(), retry(Message::CloudTaskSaveFailed)),
         (RunPhase::Job(JobPhase::Completed), _) => running(Message::CloudTaskCompleted, CloudTaskCancel::Over),
-        (RunPhase::Job(JobPhase::Failed | JobPhase::Cancelled), _) => {
-            let known = run.failure.as_deref().and_then(trouble_of);
-            (CloudTaskStep::Open, known.or_else(|| failed(Message::CloudTaskRunFailed)))
-        }
+        (RunPhase::Job(JobPhase::Failed | JobPhase::Cancelled), _) => (
+            CloudTaskStep::Open,
+            run.failure.as_deref().and_then(trouble_of).or_else(|| failed(Message::CloudTaskRunFailed)),
+        ),
         (RunPhase::NotReceived, _) => (CloudTaskStep::Open, failed(Message::CloudTaskUnreachable)),
         (RunPhase::Job(JobPhase::Running | JobPhase::Blocked | JobPhase::Cancelling), _) => {
             running(Message::CloudTaskProgress, cancel)

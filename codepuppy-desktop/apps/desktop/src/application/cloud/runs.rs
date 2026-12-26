@@ -4,10 +4,10 @@
 
 use std::path::Path;
 
-use codepuppy_cloud::delivery::{DeliveryOrder, LocalIoFailure, deliver_answer, deliver_run_files};
+use codepuppy_cloud::delivery::{DeliveryOrder, deliver_answer, deliver_run_files};
 use codepuppy_cloud::{Attempt, DueRun, JobPhase, MadeFile, PendingRun, Stopping};
 use codepuppy_extensions::encoding::format_iso_utc;
-use codepuppy_platform::network::cloud::runs::{CommitAbort, RunFolder, disk_failure};
+use codepuppy_platform::network::cloud::runs::RunFolder;
 
 use super::*;
 
@@ -15,17 +15,6 @@ use super::*;
 const LOOK_SOON: u64 = 3_000_000_000;
 const LOOK_LATER: u64 = 10_000_000_000;
 const YOUNG_MILLIS: i64 = 60_000;
-
-/// What a task made, where it is saved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Made {
-    /// The folder it was ordered for.
-    pub(crate) folder: CanonicalDirectory,
-    /// Its files there.
-    pub(crate) files: Vec<String>,
-    /// What it says in words.
-    pub(crate) answer: Option<String>,
-}
 
 /// What this process knows of the tasks beyond the ledger.
 #[derive(Default)]
@@ -36,7 +25,6 @@ pub(super) struct Followed {
     is_due: bool,
     is_looking: bool,
     is_fetching: bool,
-    made: BTreeMap<CloudJobId, Made>,
     /// The jobs whose wish to end is on its way to the record.
     stops: BTreeSet<CloudJobId>,
 }
@@ -60,6 +48,11 @@ pub(in crate::application) struct SavedFiles {
     pub(in crate::application) awaits: bool,
 }
 
+fn account_folder<'a>(desk: &'a CloudDesk, folder: &'a mut RunFolder) -> (DeliveryOrder<'a>, &'a mut RunFolder) {
+    folder.set_store(Arc::clone(&desk.file_store));
+    (DeliveryOrder::Account { origin_epoch: desk.line.epoch, account: &desk.live }, folder)
+}
+
 /// Saves the files `listed` in `folder`. One that is there already (or modified by the user after delivery)
 /// is neither fetched again nor overwritten.
 pub(in crate::application) fn save_listed(
@@ -70,14 +63,10 @@ pub(in crate::application) fn save_listed(
     let Some(folder) = folder else {
         return SavedFiles { missing: listed.len() as u32, ..SavedFiles::default() };
     };
-    folder.set_store(Arc::clone(&desk.file_store));
-    let order = DeliveryOrder::Account { origin_epoch: desk.line.epoch, account: &desk.live };
+    let (order, folder) = account_folder(desk, folder);
     let done = deliver_run_files(&order, folder, None, listed, &|artifact| desk.file(artifact));
-    SavedFiles {
-        paths: done.paths,
-        missing: done.missing,
-        awaits: matches!(done.attempt, Attempt::Unanswered | Attempt::LocalFailed(_) | Attempt::Frozen),
-    }
+    let awaits = matches!(done.attempt, Attempt::Unanswered | Attempt::LocalFailed(_) | Attempt::Frozen);
+    SavedFiles { paths: done.paths, missing: done.missing, awaits }
 }
 
 /// Saves what a run `says` in `folder`, under the same account check as the files. `None` when it
@@ -87,22 +76,12 @@ pub(in crate::application) fn save_answer(
     folder: Option<&mut RunFolder>,
     says: Option<&str>,
 ) -> Option<String> {
-    let folder = folder?;
-    folder.set_store(Arc::clone(&desk.file_store));
-    let order = DeliveryOrder::Account { origin_epoch: desk.line.epoch, account: &desk.live };
+    let (order, folder) = account_folder(desk, folder?);
     deliver_answer(&order, folder, says)
 }
 
-fn local_attempt(error: &OutputRefusal, is_write: bool) -> Attempt {
-    match disk_failure(error) {
-        Some(disk) if is_write => Attempt::LocalFailed(LocalIoFailure::Write(disk)),
-        Some(disk) => Attempt::LocalFailed(LocalIoFailure::Read(disk)),
-        None => Attempt::Failed,
-    }
-}
-
 /// Fetches what the task `due` made and saves it with what the cloud says of its end.
-fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
+fn fetch(desk: &CloudDesk, due: &DueRun) -> Attempt {
     let order = DeliveryOrder::Tracked {
         jobs: &desk.jobs,
         job: &due.job,
@@ -111,53 +90,46 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
         storage: desk.storage.as_ref(),
     };
     if let Err(error) = order.authorize() {
-        return (Attempt::of_error(&error), None);
+        return Attempt::of_error(&error);
     }
-    let now = format_iso_utc(desk.clock.now_utc());
-    let mut folder = match ProjectFolder::open(Path::new(due.order.folder.as_str()))
-        .and_then(|folder| RunFolder::open(folder, due.job.as_str(), now))
-    {
-        Ok(folder) => folder.with_store(Arc::clone(&desk.file_store)),
-        Err(error) => return (local_attempt(&error, false), None),
+    let dir = Path::new(due.order.folder.as_str());
+    let mut folder = match RunFolder::open_for_delivery(
+        dir,
+        due.job.as_str(),
+        format_iso_utc(desk.clock.now_utc()),
+        Arc::clone(&desk.file_store),
+    ) {
+        Ok(folder) => folder,
+        Err(error) => return Attempt::of_folder_open(error),
     };
-    if let Some(session) = &due.order.session {
-        folder.ordered_by(session.as_str());
-    }
+    due.order.session.iter().for_each(|s| folder.ordered_by(s.as_str()));
     let about =
         CloudToolCall { job: Some(due.job.clone()), ..CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new()) };
     let said = match desk.send(&about) {
         Ok(DispatchOutcome::Answered { body, .. }) => body,
-        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) => return (Attempt::Frozen, None),
-        Ok(DispatchOutcome::Refused { failure, .. }) => return (Attempt::of_refusal(&failure), None),
-        Err(error) => return (Attempt::of_error(&error), None),
-        _ => return (Attempt::Unanswered, None),
+        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) => return Attempt::Frozen,
+        Ok(DispatchOutcome::Refused { failure, .. }) => return Attempt::of_error(&CloudError::Refused(failure)),
+        Err(error) => return Attempt::of_error(&error),
+        _ => return Attempt::Unanswered,
     };
     let (Ok(status), Ok(document)) = (JobStatus::decode(&said), serde_json::from_slice(&said)) else {
-        return (Attempt::Failed, None);
+        return Attempt::Failed;
     };
-    if let Err(error) = order.authorize() {
-        return (Attempt::of_error(&error), None);
+    order.note_answer(status.answer());
+    if let Some(stop) =
+        Attempt::of_status_write(folder.write_status("status.json", &document, &|| order.authorize().is_ok()))
+    {
+        return stop;
     }
-    match folder.write_authorized("status.json", &document, &|| order.authorize().is_ok()) {
-        Ok(()) => {}
-        Err(CommitAbort::Frozen) => return (Attempt::Frozen, None),
-        Err(CommitAbort::Refused(error)) => return (local_attempt(&error, true), None),
-    }
-    let mut made = Made { folder: due.order.folder.clone(), files: Vec::new(), answer: None };
     if due.phase != JobPhase::Completed {
-        return (Attempt::Saved, Some(made));
+        return Attempt::Saved;
     }
-    let listed = match desk.run(|jobs, planner, ctx| jobs.made(&due.job, planner, ctx)) {
-        Ok(listed) => listed,
-        Err(error) => return (Attempt::of_error(&error), None),
-    };
-    let done =
-        deliver_run_files(&order, &mut folder, status.document().as_deref(), &listed, &|artifact| desk.file(artifact));
-    if matches!(done.attempt, Attempt::Unanswered | Attempt::LocalFailed(_) | Attempt::Frozen) {
-        return (done.attempt, None);
+    match desk.run(|jobs, planner, ctx| jobs.made(&due.job, planner, ctx)) {
+        Ok(listed) => {
+            deliver_run_files(&order, &mut folder, status.document().as_deref(), &listed, &|a| desk.file(a)).attempt
+        }
+        Err(error) => Attempt::of_error(&error),
     }
-    (made.files, made.answer) = (done.paths, status.answer());
-    (done.attempt, Some(made))
 }
 
 /// Asks how far `runs` are, and has those stopped that are to end. What the cloud does not know any more has ended.
@@ -186,10 +158,6 @@ pub(super) fn look(desk: &CloudDesk, runs: &[PendingRun]) -> Heard {
 }
 
 impl CloudScope {
-    pub(super) fn made(&self, job: &CloudJobId) -> Option<&Made> {
-        self.followed.made.get(job)
-    }
-
     /// Whether the user just wanted `job` to end, and that is not on record yet.
     pub(super) fn is_stop_asked(&self, job: &CloudJobId) -> bool {
         self.followed.stops.contains(job)
@@ -200,10 +168,10 @@ impl HostCore {
     /// Has the cloud asked how far the tasks of the account are, and what the ended ones made fetched, when
     /// that is due. Returns whether it asked.
     pub(in crate::application) fn follow_cloud_tasks(&mut self) -> bool {
-        let is_in = self.start.account_known()
-            && (self.account.service().is_none() || self.account.signed_in().is_some())
-            && self.may_begin().is_ok();
-        if !is_in {
+        if !self.start.account_known()
+            || (self.account.service().is_some() && self.account.signed_in().is_none())
+            || self.may_begin().is_err()
+        {
             return false;
         }
         let Some(jobs) = self.cloud.host.read() else { return false };
@@ -215,9 +183,7 @@ impl HostCore {
         let clock = Arc::clone(&self.cloud.host.clock);
         let (mut running, unwanted) = (jobs.pollable(&account), jobs.unwanted(&account));
         running.retain(|run| run.order.is_some() || run.job().is_some_and(|job| unwanted.contains(job)));
-        let known: BTreeSet<_> = jobs.activity(&account).into_iter().filter_map(|run| run.job).collect();
-        let followed = &mut self.cloud.followed;
-        followed.made.retain(|job, _| known.contains(job));
+        let followed = &self.cloud.followed;
         let Some(youngest) = running.iter().map(|run| run.created_at.epoch_millis()).max() else { return false };
         let is_young = clock.now_utc().epoch_millis().saturating_sub(youngest) < YOUNG_MILLIS;
         // All of them together ask as often as one alone.
@@ -263,20 +229,17 @@ impl HostCore {
             None,
             desk,
             move |desk| {
-                let (attempt, made) = fetch(desk, &due);
-                let settled = jobs.attempted(
+                let _ = jobs.attempted(
                     &due.job,
                     origin_epoch,
-                    attempt,
+                    fetch(desk, &due),
                     desk.clock.monotonic(),
                     &desk.live,
                     storage.as_ref(),
                 );
-                (due.job, settled.ok().and(made))
             },
-            |own: &mut Own<'_, CloudScope>, effects, (job, made): (CloudJobId, Option<Made>)| {
+            |own: &mut Own<'_, CloudScope>, effects, ()| {
                 own.followed.is_fetching = false;
-                own.followed.made.extend(made.map(|made| (job, made)));
                 effects.look_again(CloudEffect::FollowTasks);
                 None
             },
@@ -555,9 +518,8 @@ mod tests {
 
         // Account A signs out right before delivery touches disk or settles.
         let _ = account.sign_out();
-        let (attempt, made) = fetch(&desk, &due);
+        let attempt = fetch(&desk, &due);
         assert_eq!(attempt, Attempt::Frozen, "stale account delivery must freeze");
-        assert!(made.is_none(), "stale account delivery must return no Made");
         assert!(
             !dir.0.join(".codepuppy").exists(),
             "stale account delivery must not create .codepuppy or write any file on disk"
@@ -690,9 +652,7 @@ mod tests {
                 files: &dyn codepuppy_workspace::FolderFilesPort,
             ) -> codepuppy_workspace::CommitOutcome {
                 let trigger = request.place.ends_with(self.trigger_on_place);
-                if trigger
-                    && let codepuppy_workspace::CommitSource::WriteToPath(writer) = &mut request.source
-                {
+                if trigger && let codepuppy_workspace::CommitSource::WriteToPath(writer) = &mut request.source {
                     let account = Arc::clone(&self.account);
                     let mut wrapped = |staged: &Path| {
                         let _ = account.sign_out();
@@ -716,13 +676,13 @@ mod tests {
         // 1. Account switches during staged disk write right before `answer.md` becomes visible:
         //    frozen before `answer.md` is published on disk.
         let project = ProjectFolder::open(&dir.0).unwrap();
-        let mut folder = RunFolder::open(project.clone(), "job_1", format_iso_utc(now))
-            .unwrap()
-            .with_store(Arc::new(SignOutOnCommit {
+        let mut folder = RunFolder::open(project.clone(), "job_1", format_iso_utc(now)).unwrap().with_store(Arc::new(
+            SignOutOnCommit {
                 inner: Arc::clone(&real_store),
                 account: Arc::clone(&account),
                 trigger_on_place: "artifacts/answer.md",
-            }));
+            },
+        ));
         let delivery_order = DeliveryOrder::Tracked {
             jobs: &service,
             job: &CloudJobId::new("job_1").unwrap(),
@@ -742,13 +702,13 @@ mod tests {
         let next_epoch = account.current_epoch();
         account.complete_sign_in(next_epoch, grant(now)).unwrap();
         let epoch_two = account.current_epoch();
-        let mut folder_two = RunFolder::open(project.clone(), "job_1", format_iso_utc(now))
-            .unwrap()
-            .with_store(Arc::new(SignOutOnCommit {
+        let mut folder_two = RunFolder::open(project.clone(), "job_1", format_iso_utc(now)).unwrap().with_store(
+            Arc::new(SignOutOnCommit {
                 inner: Arc::clone(&real_store),
                 account: Arc::clone(&account),
                 trigger_on_place: "artifacts.json",
-            }));
+            }),
+        );
         let order_two = DeliveryOrder::Tracked {
             jobs: &service,
             job: &CloudJobId::new("job_1").unwrap(),
@@ -756,8 +716,7 @@ mod tests {
             account: &live,
             storage: storage.as_ref(),
         };
-        let done_two =
-            deliver_run_files(&order_two, &mut folder_two, Some("secret answer"), &[], &|_| Ok(Vec::new()));
+        let done_two = deliver_run_files(&order_two, &mut folder_two, Some("secret answer"), &[], &|_| Ok(Vec::new()));
         assert_eq!(done_two.attempt, Attempt::Frozen);
         assert!(
             !dir.0.join(".codepuppy/runs/job_1/artifacts.json").exists(),
@@ -768,8 +727,7 @@ mod tests {
         let resume_epoch = account.current_epoch();
         account.complete_sign_in(resume_epoch, grant(now)).unwrap();
         let epoch_three = account.current_epoch();
-        let mut folder_three =
-            RunFolder::open(project, "job_1", format_iso_utc(now)).unwrap().with_store(real_store);
+        let mut folder_three = RunFolder::open(project, "job_1", format_iso_utc(now)).unwrap().with_store(real_store);
         let order_three = DeliveryOrder::Tracked {
             jobs: &service,
             job: &CloudJobId::new("job_1").unwrap(),

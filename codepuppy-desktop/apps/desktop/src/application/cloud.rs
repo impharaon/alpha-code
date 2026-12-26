@@ -2315,10 +2315,9 @@ pub(super) mod tests {
             account: Some((account, Arc::new(UnavailableAccountGateway))),
             ids: Arc::new(SequentialIdMint::default()),
             clock,
-            file_store: crate::composition::test_system_disk(std::env::temp_dir().join(format!(
-                "cp-cloud-host-test-{}",
-                std::process::id()
-            )))
+            file_store: crate::composition::test_system_disk(
+                std::env::temp_dir().join(format!("cp-cloud-host-test-{}", std::process::id())),
+            )
             .store,
             held: Mutex::default(),
         };
@@ -3746,10 +3745,9 @@ pub(super) mod tests {
             account: Some((account, Arc::new(RenewingGateway(Arc::clone(&clock))))),
             ids: Arc::new(SequentialIdMint::default()),
             clock,
-            file_store: crate::composition::test_system_disk(std::env::temp_dir().join(format!(
-                "cp-cloud-budget-test-{}",
-                std::process::id()
-            )))
+            file_store: crate::composition::test_system_disk(
+                std::env::temp_dir().join(format!("cp-cloud-budget-test-{}", std::process::id())),
+            )
             .store,
             held: Mutex::default(),
         };

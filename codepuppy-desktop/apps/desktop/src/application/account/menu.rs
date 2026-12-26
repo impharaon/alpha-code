@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_platform::system::files::{CopyPlace, save_text_with};
+use codepuppy_platform::system::files::{CopyPlace, save_bytes_with};
 use codepuppy_ui::I18nCatalog;
 use feature_account::menu::{MenuAccount, MenuAction, MenuProps};
 use feature_account::{AccountViewState, Loaded};
@@ -178,7 +178,7 @@ impl DesktopHost {
         let place = CopyPlace::chosen_now(place);
         let store = self.core.borrow().cloud.file_store();
         let save = move || -> Settle<AccountScope> {
-            let saved = save_text_with(&text, &place, Some(store.as_ref()));
+            let saved = save_bytes_with(text.as_bytes(), &place, Some(store.as_ref()));
             let failed = |failure| {
                 HostError::OperationRefused(match failure {
                     SystemFailure::Taken => Message::WorkspaceFileCopyTaken,

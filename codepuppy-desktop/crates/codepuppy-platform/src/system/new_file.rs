@@ -5,6 +5,39 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_workspace::{
+    CommitKind, CommitOutcome, CommitSource, ExpectedTarget, FileCommitRequest, FileFailure, FileReplacePort,
+};
+
+use crate::PlatformWorkspaceFs;
+
+pub(crate) fn io_file_failure(error: &io::Error) -> FileFailure {
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(28 | 69 | 122)) {
+        return FileFailure::Full;
+    }
+    match error.kind() {
+        ErrorKind::NotFound => FileFailure::Missing,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => FileFailure::NoPermission,
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => FileFailure::Full,
+        ErrorKind::IsADirectory | ErrorKind::NotADirectory => FileFailure::NotAFile,
+        _ => FileFailure::Device,
+    }
+}
+
+pub(crate) fn commit_save(
+    store: &dyn FileReplacePort,
+    root: &CanonicalDirectory,
+    place: &str,
+    expected: ExpectedTarget,
+    write: &mut dyn FnMut(&Path) -> Result<(), FileFailure>,
+) -> CommitOutcome {
+    let mut req =
+        FileCommitRequest { root, place, kind: CommitKind::Save, expected, source: CommitSource::WriteToPath(write) };
+    store.commit_file(&mut req, &PlatformWorkspaceFs)
+}
+
 /// Has `write` fill a new file beside `to`, which then takes the place of `to` in one step. No link is
 /// followed to it, and when that fails nothing but this file is taken away.
 pub(super) fn put_in_place(to: &Path, write: impl FnOnce(&Path, File) -> io::Result<()>) -> io::Result<()> {
@@ -14,13 +47,7 @@ pub(super) fn put_in_place(to: &Path, write: impl FnOnce(&Path, File) -> io::Res
 /// Like [`put_in_place`], only where nothing stands at `to` yet (`hard_link`). Volumes without hard
 /// links go through the single `codepuppy-storage` `FileReplacePort::commit_file` executor (I-45).
 pub(crate) fn put_where_free(to: &Path, write: impl FnOnce(&Path, File) -> io::Result<()>) -> io::Result<()> {
-    put(to, write, |beside| {
-        let linked = fs::hard_link(beside, to);
-        if linked.is_ok() {
-            fs::remove_file(beside).ok();
-        }
-        linked
-    })
+    put(to, write, |beside| fs::hard_link(beside, to).inspect(|()| drop(fs::remove_file(beside))))
 }
 
 fn put(

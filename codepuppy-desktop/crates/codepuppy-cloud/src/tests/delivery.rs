@@ -11,9 +11,9 @@ use super::{Harness, account, epoch, job};
 use crate::DomainError;
 use crate::activity::{JobPhase, RunPhase};
 use crate::delivery::{
-    AdoptResult, Attempt, CloseResult, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction,
-    FileDeliveryState, FileSpec, FileStep, LocalIoFailure, MarkResult, ObservedFile, PlaceResult, RunFolderPort,
-    TrackedFile, decide_file_delivery, deliver_answer, deliver_file,
+    Attempt, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction, FileDeliveryState, FileSpec,
+    FileStep, FolderStep, LocalIoFailure, ObservedFile, RunFolderPort, TrackedFile, decide_file_delivery,
+    deliver_answer, deliver_file,
 };
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
@@ -332,39 +332,31 @@ fn planned_file_delivery_survives_restart_rolls_back_on_storage_failure_and_free
         state: FileDeliveryState::Planned,
     };
 
+    let job_id = job("job_1");
+    let tracked = |jobs, ep| DeliveryOrder::Tracked {
+        jobs,
+        job: &job_id,
+        origin_epoch: epoch(ep),
+        account: h.account.as_ref(),
+        storage: h.storage.as_ref(),
+    };
+
     // Storage failure before disk write rolls back the in-memory plan.
     h.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
-    assert_eq!(
-        service.plan_file_delivery(&job("job_1"), epoch(1), plan.clone(), h.account.as_ref(), h.storage.as_ref()),
-        Err(DomainError::Storage(StorageFailure::StorageFull))
-    );
-    assert_eq!(
-        service.delivery_plan(&job("job_1"), epoch(1), "art_1", h.account.as_ref()).unwrap(),
-        (None, Vec::new())
-    );
+    assert_eq!(tracked(&service, 1).record_plan(plan.clone()), Err(DomainError::Storage(StorageFailure::StorageFull)));
+    assert_eq!(tracked(&service, 1).plan("art_1").unwrap(), (None, Vec::new()));
 
     // Durable plan survives process kill + reload.
-    let saved_plan = service
-        .plan_file_delivery(&job("job_1"), epoch(1), plan.clone(), h.account.as_ref(), h.storage.as_ref())
-        .unwrap();
+    let saved_plan = tracked(&service, 1).record_plan(plan.clone()).unwrap();
     assert_eq!(saved_plan, plan);
     let reloaded = CloudJobService::load(h.storage.as_ref()).unwrap();
-    assert_eq!(
-        reloaded.delivery_plan(&job("job_1"), epoch(1), "art_1", h.account.as_ref()).unwrap(),
-        (Some(plan.clone()), Vec::new())
-    );
+    assert_eq!(tracked(&reloaded, 1).plan("art_1").unwrap(), (Some(plan.clone()), Vec::new()));
 
     // Account switches to acct_2: planning, marking delivered, and settling are all frozen with StaleEpoch.
     h.account.switch_to(2);
-    assert_eq!(reloaded.authorize_delivery(&job("job_1"), epoch(1), h.account.as_ref()), Err(DomainError::StaleEpoch));
-    assert_eq!(
-        reloaded.plan_file_delivery(&job("job_1"), epoch(1), plan.clone(), h.account.as_ref(), h.storage.as_ref()),
-        Err(DomainError::StaleEpoch)
-    );
-    assert_eq!(
-        reloaded.mark_file_delivered(&job("job_1"), epoch(1), plan.clone(), h.account.as_ref(), h.storage.as_ref()),
-        Err(DomainError::StaleEpoch)
-    );
+    assert_eq!(tracked(&reloaded, 1).authorize(), Err(DomainError::StaleEpoch));
+    assert_eq!(tracked(&reloaded, 1).record_plan(plan.clone()), Err(DomainError::StaleEpoch));
+    assert_eq!(tracked(&reloaded, 1).mark_delivered(plan.clone()), Err(DomainError::StaleEpoch));
     assert_eq!(
         reloaded.attempted(
             &job("job_1"),
@@ -392,7 +384,7 @@ fn planned_file_delivery_survives_restart_rolls_back_on_storage_failure_and_free
         Err(DomainError::StaleEpoch)
     );
     assert_eq!(reloaded.due(&account(1), h.clock.monotonic()).len(), 1);
-    reloaded.mark_file_delivered(&job("job_1"), epoch(3), plan, h.account.as_ref(), h.storage.as_ref()).unwrap();
+    tracked(&reloaded, 3).mark_delivered(plan).unwrap();
     reloaded
         .attempted(&job("job_1"), epoch(3), Attempt::Saved, h.clock.monotonic(), h.account.as_ref(), h.storage.as_ref())
         .unwrap();
@@ -402,7 +394,7 @@ fn planned_file_delivery_survives_restart_rolls_back_on_storage_failure_and_free
     assert_eq!(Attempt::of_error(&DomainError::Refused(CloudFailure::NotFound)), Attempt::Failed);
     assert_eq!(Attempt::of_error(&DomainError::ContractIncompatible), Attempt::Failed);
     assert_eq!(Attempt::of_error(&DomainError::Unreachable), Attempt::Unanswered);
-    assert_eq!(Attempt::of_refusal(&CloudFailure::RateLimited), Attempt::Unanswered);
+    assert_eq!(Attempt::of_error(&DomainError::Refused(CloudFailure::RateLimited)), Attempt::Unanswered);
 }
 
 type BeforePlace = Box<dyn FnMut(&str)>;
@@ -416,7 +408,7 @@ struct FakeFolder {
     marked_modified: Vec<String>,
     events: Vec<String>,
     fail_occupied_once: bool,
-    adopt_override: Option<AdoptResult>,
+    adopt_override: Option<FolderStep<String>>,
     write_failure: Option<DiskFailure>,
     on_before_place: Option<BeforePlace>,
 }
@@ -466,7 +458,7 @@ impl RunFolderPort for FakeFolder {
         ObservedFile::Absent
     }
 
-    fn unplanned_candidates(
+    fn unplanned(
         &self,
         id: &str,
         name: &str,
@@ -521,77 +513,76 @@ impl RunFolderPort for FakeFolder {
         spec: FileSpec<'_>,
         bytes: &[u8],
         may_publish: &dyn Fn() -> bool,
-    ) -> PlaceResult {
+    ) -> FolderStep<String> {
         if let Some(hook) = self.on_before_place.as_mut() {
             hook(saved_path);
         }
         if !may_publish() {
-            return PlaceResult::Frozen;
+            return FolderStep::Frozen;
         }
         self.events.push(format!("place:{saved_path}"));
         if let Some(failure) = self.write_failure {
-            return PlaceResult::WriteFailed(failure);
+            return FolderStep::Io(LocalIoFailure::Write(failure));
         }
         if self.fail_occupied_once {
             self.fail_occupied_once = false;
-            return PlaceResult::Occupied;
+            return FolderStep::Conflict;
         }
         if self.disk.contains_key(saved_path) {
-            return PlaceResult::Occupied;
+            return FolderStep::Conflict;
         }
         let sha = Sha256Digest::hash_bytes(bytes);
         self.disk.insert(saved_path.to_owned(), bytes.to_vec());
         self.manifest.insert(spec.id.to_owned(), (saved_path.to_owned(), sha, bytes.len() as u64));
-        PlaceResult::Saved(Self::full(saved_path))
+        FolderStep::Done(Self::full(saved_path))
     }
 
-    fn adopt_existing(
+    fn adopt(
         &mut self,
         saved_path: &str,
         spec: FileSpec<'_>,
-        expected_sha256: Sha256Digest,
-        expected_bytes: u64,
+        (expected_sha256, expected_bytes): (Sha256Digest, u64),
         may_publish: &dyn Fn() -> bool,
-    ) -> AdoptResult {
+    ) -> FolderStep<String> {
         if !may_publish() {
-            return AdoptResult::Frozen;
+            return FolderStep::Frozen;
         }
         self.events.push(format!("adopt:{saved_path}"));
         if let Some(result) = self.adopt_override.take() {
             return result;
         }
         let Some(bytes) = self.disk.get(saved_path) else {
-            return AdoptResult::OtherContent;
+            return FolderStep::Conflict;
         };
         if bytes.len() as u64 != expected_bytes || Sha256Digest::hash_bytes(bytes) != expected_sha256 {
-            return AdoptResult::OtherContent;
+            return FolderStep::Conflict;
         }
         if let Some(failure) = self.write_failure {
-            return AdoptResult::WriteFailed(failure);
+            return FolderStep::Io(LocalIoFailure::Write(failure));
         }
         self.manifest.insert(spec.id.to_owned(), (saved_path.to_owned(), expected_sha256, expected_bytes));
-        AdoptResult::Adopted(Self::full(saved_path))
+        FolderStep::Done(Self::full(saved_path))
     }
 
-    fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> MarkResult {
+    fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> FolderStep<Option<String>> {
         if !may_publish() {
-            return MarkResult::Frozen;
+            return FolderStep::Frozen;
         }
         self.events.push(format!("modified:{id}"));
         if let Some(failure) = self.write_failure {
-            return MarkResult::WriteFailed(failure);
+            return FolderStep::Io(LocalIoFailure::Write(failure));
         }
         self.marked_modified.push(id.to_owned());
-        MarkResult::Marked(self.manifest.get(id).map(|(path, _, _)| Self::full(path)))
+        FolderStep::Done(self.manifest.get(id).map(|(path, _, _)| Self::full(path)))
     }
 
-    fn close(&mut self, may_publish: &dyn Fn() -> bool) -> CloseResult {
+    fn close(&mut self, may_publish: &dyn Fn() -> bool) -> FolderStep {
         if !may_publish() {
-            return CloseResult::Frozen;
+            return FolderStep::Frozen;
         }
         match self.write_failure {
-            Some(failure) => CloseResult::WriteFailed(failure),
-            None => CloseResult::Closed,
+            Some(failure) => FolderStep::Io(LocalIoFailure::Write(failure)),
+            None => FolderStep::Done(()),
         }
     }
 }
@@ -659,21 +650,21 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
     let svc_kill = ended(&h_kill, "completed", &Value::Null);
     let bytes = b"landed";
     let sha = Sha256Digest::hash_bytes(bytes);
-    svc_kill
-        .plan_file_delivery(
-            &job_id,
-            epoch(1),
-            TrackedFile {
-                id: String::from("art_1"),
-                saved_path: String::from("artifacts/report.md"),
-                sha256: Some(sha),
-                size: Some(bytes.len() as u64),
-                state: FileDeliveryState::Planned,
-            },
-            h_kill.account.as_ref(),
-            h_kill.storage.as_ref(),
-        )
-        .unwrap();
+    DeliveryOrder::Tracked {
+        jobs: &svc_kill,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h_kill.account.as_ref(),
+        storage: h_kill.storage.as_ref(),
+    }
+    .record_plan(TrackedFile {
+        id: String::from("art_1"),
+        saved_path: String::from("artifacts/report.md"),
+        sha256: Some(sha),
+        size: Some(bytes.len() as u64),
+        state: FileDeliveryState::Planned,
+    })
+    .unwrap();
     let reloaded = CloudJobService::load(h_kill.storage.as_ref()).unwrap();
     let mut kill_folder = FakeFolder::default();
     kill_folder.disk.insert(String::from("artifacts/report.md"), bytes.to_vec());
@@ -707,21 +698,6 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
     aside_folder.disk.insert(String::from("artifacts/report.md"), b"someone else".to_vec());
     let h_aside = Harness::new(1);
     let svc_aside = ended(&h_aside, "completed", &Value::Null);
-    svc_aside
-        .plan_file_delivery(
-            &job_id,
-            epoch(1),
-            TrackedFile {
-                id: String::from("art_1"),
-                saved_path: String::from("artifacts/report.md"),
-                sha256: Some(sha),
-                size: Some(bytes.len() as u64),
-                state: FileDeliveryState::Planned,
-            },
-            h_aside.account.as_ref(),
-            h_aside.storage.as_ref(),
-        )
-        .unwrap();
     let aside_order = DeliveryOrder::Tracked {
         jobs: &svc_aside,
         job: &job_id,
@@ -729,6 +705,15 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
         account: h_aside.account.as_ref(),
         storage: h_aside.storage.as_ref(),
     };
+    aside_order
+        .record_plan(TrackedFile {
+            id: String::from("art_1"),
+            saved_path: String::from("artifacts/report.md"),
+            sha256: Some(sha),
+            size: Some(bytes.len() as u64),
+            state: FileDeliveryState::Planned,
+        })
+        .unwrap();
     let step = deliver_file(&aside_order, &mut aside_folder, spec, FileBytes::Inline(bytes));
     assert_eq!(step, FileStep::Done(String::from(".codepuppy/runs/job_1/artifacts/art_1-report.md")));
     assert_eq!(aside_folder.disk["artifacts/report.md"], b"someone else");
@@ -781,7 +766,7 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
         storage: h_io.storage.as_ref(),
     };
     let mut read_err_folder = FakeFolder {
-        adopt_override: Some(AdoptResult::ReadFailed(DiskFailure::PermissionDenied)),
+        adopt_override: Some(FolderStep::Io(LocalIoFailure::Read(DiskFailure::PermissionDenied))),
         ..FakeFolder::default()
     };
     read_err_folder.disk.insert(String::from("artifacts/report.md"), bytes.to_vec());
@@ -789,8 +774,10 @@ fn deliver_file_orders_plan_before_write_adopts_after_kill_keeps_edits_freezes_o
         deliver_file(&io_order, &mut read_err_folder, spec, FileBytes::Inline(bytes)),
         FileStep::IoFailed(LocalIoFailure::Read(DiskFailure::PermissionDenied))
     );
-    let mut write_err_folder =
-        FakeFolder { adopt_override: Some(AdoptResult::WriteFailed(DiskFailure::NoSpace)), ..FakeFolder::default() };
+    let mut write_err_folder = FakeFolder {
+        adopt_override: Some(FolderStep::Io(LocalIoFailure::Write(DiskFailure::NoSpace))),
+        ..FakeFolder::default()
+    };
     write_err_folder.disk.insert(String::from("artifacts/report.md"), bytes.to_vec());
     assert_eq!(
         deliver_file(&io_order, &mut write_err_folder, spec, FileBytes::Inline(bytes)),
@@ -865,24 +852,6 @@ fn user_changed_planned_file_before_restart_keeps_user_file_and_saves_cloud_vers
     let job_id = job("job_1");
     let report_bytes = b"cloud report";
     let report_sha = Sha256Digest::hash_bytes(report_bytes);
-    service
-        .plan_file_delivery(
-            &job_id,
-            epoch(1),
-            TrackedFile {
-                id: String::from("art_report"),
-                saved_path: String::from("artifacts/report.md"),
-                sha256: Some(report_sha),
-                size: Some(report_bytes.len() as u64),
-                state: FileDeliveryState::Planned,
-            },
-            h.account.as_ref(),
-            h.storage.as_ref(),
-        )
-        .unwrap();
-
-    let mut folder = FakeFolder::default();
-    folder.disk.insert(String::from("artifacts/report.md"), b"user edited before restart".to_vec());
     let order = DeliveryOrder::Tracked {
         jobs: &service,
         job: &job_id,
@@ -890,6 +859,18 @@ fn user_changed_planned_file_before_restart_keeps_user_file_and_saves_cloud_vers
         account: h.account.as_ref(),
         storage: h.storage.as_ref(),
     };
+    order
+        .record_plan(TrackedFile {
+            id: String::from("art_report"),
+            saved_path: String::from("artifacts/report.md"),
+            sha256: Some(report_sha),
+            size: Some(report_bytes.len() as u64),
+            state: FileDeliveryState::Planned,
+        })
+        .unwrap();
+
+    let mut folder = FakeFolder::default();
+    folder.disk.insert(String::from("artifacts/report.md"), b"user edited before restart".to_vec());
     let desc = json!({
         "schemaVersion": 1, "id": "art_report", "source": "cloud", "name": "report.md",
         "size": report_bytes.len(), "sha256": report_sha.to_hex(),
@@ -970,21 +951,21 @@ fn delivered_path_replaced_by_directory_gets_new_plan_and_more_than_eight_collis
     let sha = Sha256Digest::hash_bytes(bytes);
 
     // Attempt 1 delivered art_report at artifacts/report.md.
-    service
-        .mark_file_delivered(
-            &job_id,
-            epoch(1),
-            TrackedFile {
-                id: String::from("art_report"),
-                saved_path: String::from("artifacts/report.md"),
-                sha256: Some(sha),
-                size: Some(bytes.len() as u64),
-                state: FileDeliveryState::Delivered,
-            },
-            h.account.as_ref(),
-            h.storage.as_ref(),
-        )
-        .unwrap();
+    DeliveryOrder::Tracked {
+        jobs: &service,
+        job: &job_id,
+        origin_epoch: epoch(1),
+        account: h.account.as_ref(),
+        storage: h.storage.as_ref(),
+    }
+    .mark_delivered(TrackedFile {
+        id: String::from("art_report"),
+        saved_path: String::from("artifacts/report.md"),
+        sha256: Some(sha),
+        size: Some(bytes.len() as u64),
+        state: FileDeliveryState::Delivered,
+    })
+    .unwrap();
 
     // User replaced artifacts/report.md with a directory (reported as Occupied), AND 10 sequential names
     // are already occupied on disk (proving no arbitrary 8-try cap turns collisions into DiskFailure).
@@ -1002,13 +983,13 @@ fn delivered_path_replaced_by_directory_gets_new_plan_and_more_than_eight_collis
             }
             self.inner.inspect(id, planned_path)
         }
-        fn unplanned_candidates(
+        fn unplanned(
             &self,
             id: &str,
             name: &str,
             reserved: &[String],
         ) -> Result<Vec<(String, Sha256Digest, u64)>, DiskFailure> {
-            self.inner.unplanned_candidates(id, name, reserved)
+            self.inner.unplanned(id, name, reserved)
         }
         fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, DiskFailure> {
             let mut all_reserved = reserved.to_vec();
@@ -1021,30 +1002,29 @@ fn delivered_path_replaced_by_directory_gets_new_plan_and_more_than_eight_collis
             spec: FileSpec<'_>,
             bytes: &[u8],
             may_publish: &dyn Fn() -> bool,
-        ) -> PlaceResult {
+        ) -> FolderStep<String> {
             if saved_path == "artifacts/report.md" {
-                return PlaceResult::Occupied;
+                return FolderStep::Conflict;
             }
             if self.races_left > 0 {
                 self.races_left -= 1;
-                return PlaceResult::Occupied;
+                return FolderStep::Conflict;
             }
             self.inner.place_new(saved_path, spec, bytes, may_publish)
         }
-        fn adopt_existing(
+        fn adopt(
             &mut self,
             saved_path: &str,
             spec: FileSpec<'_>,
-            expected_sha256: Sha256Digest,
-            expected_bytes: u64,
+            exp: (Sha256Digest, u64),
             may_publish: &dyn Fn() -> bool,
-        ) -> AdoptResult {
-            self.inner.adopt_existing(saved_path, spec, expected_sha256, expected_bytes, may_publish)
+        ) -> FolderStep<String> {
+            self.inner.adopt(saved_path, spec, exp, may_publish)
         }
-        fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> MarkResult {
+        fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> FolderStep<Option<String>> {
             self.inner.mark_modified(id, may_publish)
         }
-        fn close(&mut self, may_publish: &dyn Fn() -> bool) -> CloseResult {
+        fn close(&mut self, may_publish: &dyn Fn() -> bool) -> FolderStep {
             self.inner.close(may_publish)
         }
     }

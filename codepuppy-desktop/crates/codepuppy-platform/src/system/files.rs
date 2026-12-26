@@ -13,14 +13,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_workspace::{
-    CommitKind, CommitOutcome, CommitSource, ExpectedTarget, FileCommitRequest, FileFailure, FileReplacePort,
-};
+use codepuppy_workspace::{CommitOutcome, ExpectedTarget, FileFailure, FileReplacePort};
 
 use super::SystemFailure;
 use super::editors::{InstalledEditor, installed};
-use super::new_file::{put_in_place, put_where_free};
-use crate::PlatformWorkspaceFs;
+use super::new_file::{commit_save, io_file_failure, put_in_place, put_where_free};
 use crate::fs_identity::{canonical_path, identity_of};
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target};
@@ -50,8 +47,7 @@ pub struct CopyPlace {
 impl CopyPlace {
     /// The user has chosen `path` just now.
     pub fn chosen_now(path: PathBuf) -> CopyPlace {
-        let was_taken = fs::symlink_metadata(&path).is_ok();
-        CopyPlace { path, was_taken }
+        CopyPlace { was_taken: fs::symlink_metadata(&path).is_ok(), path }
     }
 
     pub fn path(&self) -> &Path {
@@ -108,42 +104,31 @@ fn file_of(workspace: &Path, file: &str) -> Result<PathBuf, SystemFailure> {
 
 /// The file manager and the applications of this system. The Windows side has not run yet.
 pub struct SystemFiles {
-    /// `None`: this system has none.
     opener: Option<PathBuf>,
-    /// The quick look of macOS.
     looker: Option<PathBuf>,
-    /// The quick look that is open.
     shown: Mutex<Option<Child>>,
-    /// Single file-commit executor (`codepuppy-storage`) for new-file copies on any filesystem.
     store: Option<Arc<dyn FileReplacePort>>,
-}
-
-impl std::fmt::Debug for SystemFiles {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SystemFiles")
-            .field("opener", &self.opener)
-            .field("looker", &self.looker)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Default for SystemFiles {
     fn default() -> Self {
+        Self::make(None)
+    }
+}
+
+impl SystemFiles {
+    pub fn with_store(store: Arc<dyn FileReplacePort>) -> Self {
+        Self::make(Some(store))
+    }
+
+    fn make(store: Option<Arc<dyn FileReplacePort>>) -> Self {
         let opener = match host_target() {
             HostTarget::MacOs => Some(PathBuf::from("/usr/bin/open")),
             HostTarget::Windows => Some(windows_system_tool("..\\explorer.exe")),
             HostTarget::Linux | HostTarget::Other => None,
         };
         let looker = (host_target() == HostTarget::MacOs).then(|| PathBuf::from("/usr/bin/qlmanage"));
-        Self { opener, looker, shown: Mutex::default(), store: None }
-    }
-}
-
-impl SystemFiles {
-    pub fn with_store(store: Arc<dyn FileReplacePort>) -> Self {
-        let mut own = Self::default();
-        own.store = Some(store);
-        own
+        Self { opener, looker, shown: Mutex::default(), store }
     }
 
     /// Whether the system took `path`, which is there, with `option` before it.
@@ -202,9 +187,15 @@ impl SystemFilesPort for SystemFiles {
         let mut look = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         end_look(&mut look);
         // It runs until the user closes it.
-        let mut show = Command::new(looker);
-        show.arg("-p").arg(absolute(path)?);
-        *look = Some(show.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
+        *look = Some(
+            Command::new(looker)
+                .arg("-p")
+                .arg(absolute(path)?)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
         Ok(())
     }
 
@@ -224,87 +215,20 @@ impl SystemFilesPort for SystemFiles {
 
 /// Writes `text` to `to` under the same terms as [`SystemFilesPort::save_copy`]. Used on a lane.
 pub fn save_text(text: &str, to: &CopyPlace) -> Result<(), SystemFailure> {
-    save_text_with(text, to, None)
+    save_bytes_with(text.as_bytes(), to, None)
 }
 
-/// Writes `text` to `to` through the single `codepuppy-storage` commit executor when supplied.
-pub fn save_text_with(
-    text: &str,
-    to: &CopyPlace,
-    store: Option<&dyn FileReplacePort>,
-) -> Result<(), SystemFailure> {
-    save_bytes_with(text.as_bytes(), to, store)
-}
-
-/// Writes `bytes` to `to` under the same terms as [`SystemFilesPort::save_copy`]. Used on a lane.
-pub fn save_bytes(bytes: &[u8], to: &CopyPlace) -> Result<(), SystemFailure> {
-    save_bytes_with(bytes, to, None)
-}
-
-/// Writes `bytes` to `to` through the single `codepuppy-storage` commit executor when supplied.
-pub fn save_bytes_with(
-    bytes: &[u8],
-    to: &CopyPlace,
-    store: Option<&dyn FileReplacePort>,
-) -> Result<(), SystemFailure> {
-    if !to.was_taken
-        && let Some(store) = store
-    {
-        return commit_new_at(&to.path, store, &mut |staged| {
-            OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(staged)
-                .and_then(|mut f| f.write_all(bytes))
-                .map_err(io_to_file_failure)
-        });
-    }
-    Ok(put_at(to, |_, mut file| {
-        file.set_len(0)?;
-        file.write_all(bytes)
-    })?)
+pub fn save_bytes_with(bytes: &[u8], to: &CopyPlace, store: Option<&dyn FileReplacePort>) -> Result<(), SystemFailure> {
+    write_place(to, store, |path, file| match file {
+        Some(mut f) => f.set_len(0).and_then(|()| f.write_all(bytes)),
+        None => fs::write(path, bytes),
+    })
 }
 
 /// Makes the folder at `path`, with those above it. One that is there stays as it is; anything else in its
 /// place is refused.
 pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
     Ok(fs::create_dir_all(path)?)
-}
-
-fn io_to_file_failure(error: io::Error) -> FileFailure {
-    match error.kind() {
-        ErrorKind::NotFound => FileFailure::Missing,
-        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => FileFailure::NoPermission,
-        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => FileFailure::Full,
-        ErrorKind::IsADirectory | ErrorKind::NotADirectory => FileFailure::NotAFile,
-        _ => FileFailure::Device,
-    }
-}
-
-fn commit_new_at(
-    target: &Path,
-    store: &dyn FileReplacePort,
-    writer: &mut dyn FnMut(&Path) -> Result<(), FileFailure>,
-) -> Result<(), SystemFailure> {
-    let parent = target.parent().ok_or(SystemFailure::Gone)?;
-    let parent_real = canonical_path(parent)?;
-    let name = target.file_name().and_then(|n| n.to_str()).ok_or(SystemFailure::NotPermitted)?;
-    let root = CanonicalDirectory::new(parent_real.to_str().ok_or(SystemFailure::Unknown)?.replace('\\', "/"))
-        .map_err(|_| SystemFailure::NotPermitted)?;
-    let mut request = FileCommitRequest {
-        root: &root,
-        place: name,
-        kind: CommitKind::Save,
-        expected: ExpectedTarget::Absent,
-        source: CommitSource::WriteToPath(writer),
-    };
-    match store.commit_file(&mut request, &PlatformWorkspaceFs) {
-        CommitOutcome::Saved { .. } => Ok(()),
-        CommitOutcome::Changed { .. } => Err(SystemFailure::Taken),
-        CommitOutcome::Failed(FileFailure::NoPermission) => Err(SystemFailure::NotPermitted),
-        CommitOutcome::Failed(FileFailure::Missing) => Err(SystemFailure::Gone),
-        CommitOutcome::Failed(_) | CommitOutcome::Unknown(_) => Err(SystemFailure::Unknown),
-    }
 }
 
 pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> Result<(), SystemFailure> {
@@ -316,34 +240,44 @@ fn copy_to_with(from: &Path, to: &CopyPlace, store: Option<&dyn FileReplacePort>
     if to.was_taken && fs::canonicalize(&to.path).is_ok_and(|there| there == source) {
         return Ok(());
     }
-    if !to.was_taken
-        && let Some(store) = store
-    {
-        return commit_new_at(&to.path, store, &mut |staged| {
-            let mut src = File::open(&source).map_err(io_to_file_failure)?;
-            if !src.metadata().map_err(io_to_file_failure)?.is_file() {
-                return Err(FileFailure::NotAFile);
-            }
-            let mut dst = OpenOptions::new().write(true).truncate(true).open(staged).map_err(io_to_file_failure)?;
-            io::copy(&mut src, &mut dst).map(drop).map_err(io_to_file_failure)
-        });
-    }
-    Ok(put_at(to, |path, _| fs::copy(&source, path).map(drop))?)
+    write_place(to, store, |path, file| {
+        let mut src = File::open(&source)?;
+        if !src.metadata()?.is_file() {
+            return Err(io::Error::from(ErrorKind::InvalidInput));
+        }
+        let mut dst = file.map_or_else(|| OpenOptions::new().write(true).truncate(true).open(path), Ok)?;
+        dst.set_len(0).and_then(|()| io::copy(&mut src, &mut dst).map(drop))
+    })
 }
 
-/// Has `write` fill the file at `to`: beside it first, so that what is there stays until the new one is whole.
-/// A link in that place stays one: what it leads to is replaced.
-fn put_at(to: &CopyPlace, write: impl Fn(&Path, File) -> io::Result<()>) -> io::Result<()> {
-    let CopyPlace { path: to, was_taken } = to;
-    if !was_taken {
-        return put_where_free(to, &write);
+fn write_place(
+    to: &CopyPlace,
+    store: Option<&dyn FileReplacePort>,
+    write: impl Fn(&Path, Option<File>) -> io::Result<()>,
+) -> Result<(), SystemFailure> {
+    if !to.was_taken {
+        let Some(store) = store else { return Ok(put_where_free(&to.path, |p, f| write(p, Some(f)))?) };
+        let parent = canonical_path(to.path.parent().ok_or(SystemFailure::Gone)?)?;
+        let name = to.path.file_name().and_then(|n| n.to_str()).ok_or(SystemFailure::NotPermitted)?;
+        let root = CanonicalDirectory::new(parent.to_str().ok_or(SystemFailure::Unknown)?.replace('\\', "/"))
+            .map_err(|_| SystemFailure::NotPermitted)?;
+        let mut fill = |staged: &Path| write(staged, None).map_err(|e| io_file_failure(&e));
+        return match commit_save(store, &root, name, ExpectedTarget::Absent, &mut fill) {
+            CommitOutcome::Saved { .. } => Ok(()),
+            CommitOutcome::Changed { .. } => Err(SystemFailure::Taken),
+            CommitOutcome::Failed(FileFailure::NoPermission) => Err(SystemFailure::NotPermitted),
+            CommitOutcome::Failed(FileFailure::Missing) => Err(SystemFailure::Gone),
+            CommitOutcome::Failed(_) | CommitOutcome::Unknown(_) => Err(SystemFailure::Unknown),
+        };
     }
-    let there = fs::canonicalize(to).ok();
-    let to = there.as_deref().unwrap_or(to);
-    match put_in_place(to, &write) {
+    let there = fs::canonicalize(&to.path).ok();
+    let target = there.as_deref().unwrap_or(&to.path);
+    match put_in_place(target, |p, f| write(p, Some(f))) {
         // The user chose this one place, and beside it the system may let us write nothing.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => put_straight_to(to, true, write),
-        written => written,
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            Ok(put_straight_to(target, true, |p, f| write(p, Some(f)))?)
+        }
+        written => Ok(written?),
     }
 }
 
@@ -356,13 +290,10 @@ fn put_straight_to(to: &Path, replaces: bool, write: impl Fn(&Path, File) -> io:
         }
         opened => (opened?, true),
     };
-    let created_id = is_new.then(|| file.metadata().and_then(|meta| identity_of(to, &meta)).ok()).flatten();
+    let id = |m: fs::Metadata| identity_of(to, &m).ok();
+    let created_id = is_new.then(|| file.metadata().ok().and_then(id)).flatten();
     let written = write(to, file);
-    if written.is_err()
-        && is_new
-        && let Some(expected_id) = created_id
-        && fs::symlink_metadata(to).and_then(|meta| identity_of(to, &meta)).is_ok_and(|now_id| now_id == expected_id)
-    {
+    if written.is_err() && created_id.is_some() && fs::symlink_metadata(to).ok().and_then(id) == created_id {
         fs::remove_file(to).ok();
     }
     written
@@ -530,8 +461,8 @@ mod tests {
     fn non_hardlink_store_commit_uses_single_copy_space_and_preserves_user_file_on_conflict() {
         use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
         use codepuppy_workspace::{
-            COMMIT_STAGE_PREFIX, CommitOps, CommitSlot, ExchangeResult, FolderFilesPort, HardLinkResult,
-            MoveAsideResult, PlaceholderResult, TargetState, commit_target,
+            COMMIT_STAGE_PREFIX, CommitOps, CommitSlot, CommitSource, ExchangeResult, FileCommitRequest,
+            FolderFilesPort, HardLinkResult, MoveAsideResult, PlaceholderResult, TargetState, commit_target,
         };
 
         struct NonHardlinkCommitStore {
@@ -591,9 +522,9 @@ mod tests {
                         };
                         match fs::symlink_metadata(p) {
                             Err(e) if e.kind() == ErrorKind::NotFound => Ok(TargetState::Absent),
-                            Err(e) => Err(io_to_file_failure(e)),
+                            Err(e) => Err(io_file_failure(&e)),
                             Ok(m) if m.is_file() => {
-                                let bytes = fs::read(p).map_err(io_to_file_failure)?;
+                                let bytes = fs::read(p).map_err(|e| io_file_failure(&e))?;
                                 Ok(TargetState::regular(
                                     self.files.object_facts(p).and_then(|f| f.identity),
                                     m.len(),
@@ -619,13 +550,13 @@ mod tests {
                                 self.files.object_facts(self.target).and_then(|f| f.identity),
                             ),
                             Err(e) if e.kind() == ErrorKind::AlreadyExists => PlaceholderResult::AlreadyExists,
-                            Err(e) => PlaceholderResult::Failed(io_to_file_failure(e)),
+                            Err(e) => PlaceholderResult::Failed(io_file_failure(&e)),
                         };
                         (self.measure)();
                         res
                     }
                     fn rename_to_target(&self, _: CommitSlot) -> Result<(), FileFailure> {
-                        let r = fs::rename(self.staged, self.target).map_err(io_to_file_failure);
+                        let r = fs::rename(self.staged, self.target).map_err(|e| io_file_failure(&e));
                         (self.measure)();
                         r
                     }
@@ -641,7 +572,12 @@ mod tests {
                     }
                 }
                 let id = files.object_facts(&staged).and_then(|f| f.identity);
-                commit_target(&Ops { target: &target, staged: &staged, files, measure: &measure }, &req.expected, &desired, id)
+                commit_target(
+                    &Ops { target: &target, staged: &staged, files, measure: &measure },
+                    &req.expected,
+                    &desired,
+                    id,
+                )
             }
         }
 

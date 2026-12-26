@@ -682,6 +682,7 @@ fn i45_kill_before_manifest_commit_never_saves_same_artifact_twice_after_restart
         1,
         "already-landed report.md must be adopted without re-downloading"
     );
+    assert_eq!(world.platform.count(DISPATCH), 1, "SIGKILL recovery must never resend POST /v1/cloud/jobs");
     let record: Value = serde_json::from_slice(&std::fs::read(run.join("artifacts.json")).unwrap()).unwrap();
     let report_entry =
         record["artifacts"].as_array().unwrap().iter().find(|entry| entry["descriptor"]["id"] == "art_report").unwrap();
@@ -809,6 +810,7 @@ fn i45_user_changed_report_before_app_came_back_keeps_it_and_saves_cloud_version
     assert!(reads(&rt, "art_report-report.md"), "page must show the saved file name: {:?}", page(&rt));
     assert!(reads(&rt, "answer.md") && reads(&rt, "second.md"), "other files must be shown: {:?}", page(&rt));
     assert_eq!(dispatched(&world).len(), 1, "task must never be re-dispatched");
+    assert_eq!(world.platform.count(DISPATCH), 1, "wire POST count must stay 1");
     host.shutdown(PATIENCE);
 }
 
@@ -843,6 +845,7 @@ fn i45_disk_permission_failure_reports_no_permission_stays_due_and_retries_via_p
         page(&rt)
     );
     assert_eq!(dispatched(&world).len(), 1, "disk error must never re-dispatch the cloud task");
+    assert_eq!(world.platform.count(DISPATCH), 1, "wire POST count must stay 1 on local failure");
 
     // Domain retry schedule (`SOON` = 1s) retries automatically without re-dispatching.
     let status_before = world.platform.count("GET /v1/cloud/jobs/job_acct_a_1");
@@ -909,6 +912,110 @@ fn i45_delivered_path_replaced_by_directory_saves_cloud_file_beside_it_and_compl
     assert!(tells(&rt, Message::CloudTaskDone), "task must complete as delivered: {:?}", page(&rt));
     assert_eq!(world.platform.count(DISPATCH), 1, "no extra POST on the wire");
     host.shutdown(PATIENCE);
+}
+
+/// Findings #7, #8, #9 (I-45/I-46):
+/// - #8: when `answer.md` and `first.md` are saved and `second.md` hits a local read permission error,
+///   the page shows the arrived answer and `first.md` alongside the local failure and Retry button.
+/// - #9: a local disk failure on an ended cloud run does NOT lock the form against starting another
+///   independent task into a writable folder.
+/// - #7: after quitting and restarting under the same account, reopening the ability page recovers
+///   the blocked task with its failure reason and Retry button, and pressing Retry finishes delivery.
+#[cfg(unix)]
+#[test]
+fn i45_partial_delivery_shows_arrived_pieces_keeps_form_free_and_recovers_retry_button_after_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::new("cloud-files-partial-restart-free-form");
+    let (host, mut rt) = opened_on(&world);
+    let base = std::fs::canonicalize(&world.folder.path).unwrap();
+    let folder_one = base.join("task-one");
+    let folder_two = base.join("task-two");
+    std::fs::create_dir_all(&folder_one).unwrap();
+    std::fs::create_dir_all(&folder_two).unwrap();
+
+    // Pre-place an unreadable file at `second.md` in task-one's future run folder so `answer.md` and
+    // `first.md` save cleanly while `second.md` fails with `ReadFailed(PermissionDenied)`.
+    let blocked_second = folder_one.join(".codepuppy/runs/job_acct_a_1/artifacts/second.md");
+    std::fs::create_dir_all(blocked_second.parent().unwrap()).unwrap();
+    std::fs::write(&blocked_second, b"unreadable existing file").unwrap();
+    std::fs::set_permissions(&blocked_second, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    fill(&mut rt, QUESTION, "First task with partial local failure");
+    start(&mut rt, START, Some(&folder_one));
+    done(
+        &world,
+        "job_acct_a_1",
+        vec![("art_first", "first.md", b"first body"), ("art_second", "second.md", b"second body")],
+    );
+    pass(&world, &mut rt, 3_100);
+
+    // #8: arrived answer and saved first.md must be visible while second.md is locally blocked.
+    assert!(tells(&rt, Message::WorkspaceFileNoPermission), "page must show local permission failure: {:?}", page(&rt));
+    let saw_arrived_while_blocked = reads(&rt, "Three things.") && reads(&rt, "first.md");
+
+    // #7: quit and restart under the same account; reopening the ability page must re-attach the
+    // blocked task with its error message and working Retry button.
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "installed package card", |rt| element(rt, "app/package/all/package:cloud-tasks").is_some());
+    press(&mut rt, "app/package/all/package:cloud-tasks");
+    settled(&mut rt);
+
+    let recovered_after_restart =
+        tells(&rt, Message::WorkspaceFileNoPermission) && element(&rt, "cloud-task/0:failure-way").is_some();
+
+    // Restore readability on `blocked_second`; if Retry is recovered, press it right on the page.
+    std::fs::set_permissions(&blocked_second, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let retried_after_restart = if element(&rt, "cloud-task/0:failure-way").is_some() {
+        press(&mut rt, "cloud-task/0:failure-way");
+        settled(&mut rt);
+        tells(&rt, Message::CloudTaskDone)
+            && !tells(&rt, Message::WorkspaceFileNoPermission)
+            && element(&rt, "cloud-task/0:failure-way").is_none()
+            && std::fs::read(folder_one.join(".codepuppy/runs/job_acct_a_1/artifacts/art_second-second.md"))
+                .ok()
+                .as_deref()
+                == Some(b"second body".as_slice())
+            && world.platform.count(DISPATCH) == 1
+    } else {
+        false
+    };
+
+    // #9: verify that while a task is locally blocked, the form remains free for another task
+    // into a writable folder.
+    let blocked_dir = base.join("readonly-dest");
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    let free_for_next_task = if element(&rt, START).is_some() {
+        fill(&mut rt, QUESTION, "Task into readonly folder");
+        start(&mut rt, START, Some(&blocked_dir));
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        done(&world, "job_acct_a_2", vec![("art_r2", "report.md", REPORT)]);
+        pass(&world, &mut rt, 3_100);
+        let can_start_another = if element(&rt, START).is_some() {
+            fill(&mut rt, QUESTION, "Independent task into writable folder");
+            start(&mut rt, START, Some(&folder_two));
+            world.platform.count(DISPATCH) == 3
+        } else {
+            false
+        };
+        std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        can_start_another
+    } else {
+        false
+    };
+    host.shutdown(PATIENCE);
+
+    assert_eq!(
+        (saw_arrived_while_blocked, recovered_after_restart, retried_after_restart, free_for_next_task),
+        (true, true, true, true),
+        "#8 arrived pieces shown, #7 restart recovers Retry button, #7 Retry completes with 1 POST, #9 form stays free while locally blocked"
+    );
 }
 
 /// Finding #10 + Cause 1 (I-45): OS `ErrorKind::QuotaExceeded` raised inside the single

@@ -457,6 +457,36 @@ fn sweep_package_files(transaction: &Transaction<'_>) -> Result<(), PackagesDbEr
     Ok(())
 }
 
+fn validate_config(config: &PackageConfig) -> Result<(), PackagesDbError> {
+    config.options.values().try_for_each(|value| require_json(value))?;
+    config.options.keys().chain(config.secrets.keys()).try_for_each(|name| require_text(name))?;
+    Ok(())
+}
+
+fn write_config(
+    transaction: &Transaction<'_>,
+    pkg: i64,
+    config: &PackageConfig,
+    written: &[(String, String)],
+    tx: &str,
+) -> Result<(), PackagesDbError> {
+    for (key, value) in &config.options {
+        transaction.execute(
+            "INSERT INTO package_options (pkg, key, value_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT (pkg, key) DO UPDATE SET value_json = excluded.value_json",
+            params![pkg, key, value],
+        )?;
+    }
+    for (id, path) in written {
+        transaction.execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
+        transaction.execute(
+            "INSERT INTO package_secrets (pkg, secret_id, credential_path, tx_id) VALUES (?1, ?2, ?3, ?4)",
+            params![pkg, id, path, tx],
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_install(install: &PackageInstall) -> Result<(), PackagesDbError> {
     require_json(&install.manifest_json)?;
     install.install_metadata_json.as_deref().map_or(Ok(()), require_json)?;
@@ -705,15 +735,44 @@ impl PackagesDb {
         install: &PackageInstall,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
+        self.install_package_with_config_tx(prepared, install, None, at)
+    }
+
+    /// Commits one install or update together with optional initial/updated options and sealed
+    /// secrets in a single atomic transaction.
+    ///
+    /// Every secret is sealed and written durably into a journaled secret directory before SQLite is
+    /// modified, then the package row, components, grants, options, secret references and `tx_log`
+    /// commit together in one `BEGIN IMMEDIATE` transaction. A failure or process kill at any step
+    /// leaves either both the package and its secrets committed, or neither (and an existing package
+    /// untouched with its previous secrets).
+    pub fn install_package_with_config_tx(
+        &self,
+        prepared: &PreparedTx,
+        install: &PackageInstall,
+        config: Option<&PackageConfig>,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
         self.require_recovered()?;
         validate_install(install)?;
+        if let Some(cfg) = config {
+            validate_config(cfg)?;
+        }
+        if install.preinstalled && tombstoned(&self.lock(), &install.package_id)? {
+            return Err(PackagesDbError::Tombstoned);
+        }
+        let package_key = PackageKey { id: install.package_id.clone(), scope: install.scope.install_scope() };
+        let written = match config {
+            Some(cfg) => self.stage_secrets(prepared, &package_key, cfg)?,
+            None => Vec::new(),
+        };
         let after = AfterCommit::PACKAGE_CHANGE;
         let after_json = after.encode()?;
+        let tx = prepared.tx_id.as_str();
+        let now = iso_utc(at);
         self.immediate(|transaction| {
             let state: Option<String> = transaction
-                .query_row("SELECT state FROM tx_log WHERE tx_id = ?1", params![prepared.tx_id.as_str()], |row| {
-                    row.get(0)
-                })
+                .query_row("SELECT state FROM tx_log WHERE tx_id = ?1", params![tx], |row| row.get(0))
                 .optional()?;
             if state.as_deref() != Some("prepared") {
                 return Err(PackagesDbError::TransactionState);
@@ -721,13 +780,16 @@ impl PackagesDb {
             if install.preinstalled && tombstoned(transaction, &install.package_id)? {
                 return Err(PackagesDbError::Tombstoned);
             }
-            let pkg = write_package(transaction, install, &iso_utc(at))?;
-            write_components(transaction, pkg, install, &iso_utc(at))?;
+            let pkg = write_package(transaction, install, &now)?;
+            write_components(transaction, pkg, install, &now)?;
             check_component_conflicts(transaction)?;
             sweep_package_files(transaction)?;
+            if let Some(cfg) = config {
+                write_config(transaction, pkg, cfg, &written, tx)?;
+            }
             transaction.execute(
                 "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
-                params![prepared.tx_id.as_str(), after_json],
+                params![tx, after_json],
             )?;
             Ok(())
         })?;
@@ -782,8 +844,7 @@ impl PackagesDb {
         config: &PackageConfig,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
-        config.options.values().try_for_each(|value| require_json(value))?;
-        config.options.keys().chain(config.secrets.keys()).try_for_each(|name| require_text(name))?;
+        validate_config(config)?;
         let prepared = self.begin(TxOp::SaveConfig, at)?;
         let saved = self.save_prepared_config(&prepared, package, config, at);
         if saved.is_err() {
@@ -847,19 +908,15 @@ impl PackagesDb {
             .unwrap_or(Err(SealError::Unreadable))
     }
 
-    /// Stages the sealed secret files of a prepared config save before the SQLite commit: checks
-    /// that the package is installed, seals every secret, journals the secret folder in `tx_log`,
-    /// and writes every sealed file durably. A crash after this step leaves only sealed bytes on
-    /// disk, which recovery cleans up without disturbing the earlier committed config.
-    fn stage_prepared_config(
+    /// Seals every secret in `config`, journals the prepared secret folder in `tx_log`, and writes
+    /// every sealed file durably before SQLite commits. A crash after this step leaves only sealed
+    /// bytes on disk, which recovery cleans up without disturbing any earlier committed state.
+    fn stage_secrets(
         &self,
         prepared: &PreparedTx,
         package: &PackageKey,
         config: &PackageConfig,
     ) -> Result<Vec<(String, String)>, PackagesDbError> {
-        if package_row(&self.lock(), package)?.is_none() {
-            return Err(PackagesDbError::NotInstalled);
-        }
         let tx = prepared.tx_id.as_str();
         let own = self.package_secrets.join(package_folder(package.project(), package.id.as_str())).join(tx);
         // Seal every secret before creating any directory or writing any file: a missing or
@@ -892,6 +949,19 @@ impl PackagesDb {
         Ok(written)
     }
 
+    /// Stages the sealed secret files of a prepared config save for an already-installed package.
+    fn stage_prepared_config(
+        &self,
+        prepared: &PreparedTx,
+        package: &PackageKey,
+        config: &PackageConfig,
+    ) -> Result<Vec<(String, String)>, PackagesDbError> {
+        if package_row(&self.lock(), package)?.is_none() {
+            return Err(PackagesDbError::NotInstalled);
+        }
+        self.stage_secrets(prepared, package, config)
+    }
+
     fn save_prepared_config(
         &self,
         prepared: &PreparedTx,
@@ -905,21 +975,7 @@ impl PackagesDb {
         let after_json = after.encode()?;
         self.immediate(|transaction| {
             let pkg = require_package(transaction, package)?;
-            for (key, value) in &config.options {
-                transaction.execute(
-                    "INSERT INTO package_options (pkg, key, value_json) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (pkg, key) DO UPDATE SET value_json = excluded.value_json",
-                    params![pkg, key, value],
-                )?;
-            }
-            for (id, path) in &written {
-                transaction
-                    .execute("DELETE FROM package_secrets WHERE pkg = ?1 AND secret_id = ?2", params![pkg, id])?;
-                transaction.execute(
-                    "INSERT INTO package_secrets (pkg, secret_id, credential_path, tx_id) VALUES (?1, ?2, ?3, ?4)",
-                    params![pkg, id, path, tx],
-                )?;
-            }
+            write_config(transaction, pkg, config, &written, tx)?;
             transaction.execute("UPDATE packages SET updated_at = ?2 WHERE pkg = ?1", params![pkg, iso_utc(at)])?;
             let changed = transaction.execute(
                 "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",

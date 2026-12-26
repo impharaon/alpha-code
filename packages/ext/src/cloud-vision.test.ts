@@ -907,4 +907,88 @@ describe("I-46 — automatic picture reading pays at most once per picture and t
       expect([lostCalls, lostEffects]).toEqual([1, 1])
     }),
   )
+
+  it.live("stopping one of two turns sharing a reading keeps the shared reading running; stopping both aborts it", () =>
+    Effect.gen(function* () {
+      const { describeEntry } = yield* Effect.promise(() => import("./cloud-vision"))
+      const session = new VisionSession()
+      const entry = session.register({ base64: Buffer.from(screenshot).toString("base64"), label: "shared.png" })!
+      let sendCount = 0
+      let sharedAborted = false
+      let markSent!: () => void
+      const sent = new Promise<void>((resolve) => {
+        markSent = resolve
+      })
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const send = async (_body: unknown, signal?: AbortSignal) => {
+        sendCount += 1
+        markSent()
+        signal?.addEventListener("abort", () => {
+          sharedAborted = true
+        })
+        await gate
+        if (signal?.aborted) {
+          return {
+            ok: false as const,
+            code: "cancelled",
+            message: "aborted",
+            failure: { ok: false as const, code: "cancelled", message: "aborted", certainty: "outcome-unknown" as const, next: "none" as const },
+          }
+        }
+        return { ok: true as const, output: { text: CLOUD_TEXT, model: "qwen", fallback_used: false } }
+      }
+      const turn1 = new AbortController()
+      const turn2 = new AbortController()
+      const p1 = describeEntry(session, entry, { access: { ok: true, send }, signal: turn1.signal, accountKey: "acct_a" }, undefined, "turn1")
+      const p2 = describeEntry(session, entry, { access: { ok: true, send }, signal: turn2.signal, accountKey: "acct_a" }, undefined, "turn2")
+      yield* Effect.promise(() => sent)
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)))
+      // Stop turn 1 (the leader): turn 1 settles promptly as outcome-unknown, shared signal is NOT aborted, turn 2 succeeds!
+      turn1.abort()
+      const r1 = yield* Effect.promise(() => p1)
+      expect(r1.ok).toBe(false)
+      if (!r1.ok) expect(r1.failure?.certainty).toBe("outcome-unknown")
+      expect(sharedAborted).toBe(false)
+      release()
+      const r2 = yield* Effect.promise(() => p2)
+      expect(r2).toMatchObject({ ok: true, text: CLOUD_TEXT })
+      expect(sendCount).toBe(1)
+
+      // Separate image where BOTH sharing turns stop -> shared signal IS aborted.
+      const otherBytes = yield* Effect.promise(() => syntheticScreenshot(80, 64))
+      const entry2 = session.register({ base64: Buffer.from(otherBytes).toString("base64"), label: "both-stop.png" })!
+      let bothAborted = false
+      let markSent2!: () => void
+      const sent2 = new Promise<void>((resolve) => {
+        markSent2 = resolve
+      })
+      const send2 = async (_body: unknown, signal?: AbortSignal) =>
+        new Promise<{ ok: false; code: string; message: string; failure: { ok: false; code: string; message: string; certainty: "outcome-unknown"; next: "none" } }>((resolve) => {
+          markSent2()
+          signal?.addEventListener("abort", () => {
+            bothAborted = true
+            resolve({
+              ok: false,
+              code: "cancelled",
+              message: "aborted",
+              failure: { ok: false, code: "cancelled", message: "aborted", certainty: "outcome-unknown", next: "none" },
+            })
+          })
+        })
+      const a = new AbortController()
+      const b = new AbortController()
+      const pa = describeEntry(session, entry2, { access: { ok: true, send: send2 }, signal: a.signal, accountKey: "acct_a" }, undefined, "tA")
+      const pb = describeEntry(session, entry2, { access: { ok: true, send: send2 }, signal: b.signal, accountKey: "acct_a" }, undefined, "tB")
+      yield* Effect.promise(() => sent2)
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)))
+      a.abort()
+      expect(bothAborted).toBe(false)
+      b.abort()
+      yield* Effect.promise(() => Promise.all([pa, pb]))
+      expect(bothAborted).toBe(true)
+    }),
+  )
 })

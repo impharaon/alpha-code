@@ -142,6 +142,7 @@ pub mod kind {
     pub const CLOUD_ACCESS: &str = "codepuppy.cloud.access";
     pub const CLOUD_CALL: &str = "codepuppy.cloud.call";
     pub const CLOUD_CALL_REPLY: &str = "codepuppy.cloud.call.reply";
+    pub const CLOUD_CALL_CANCEL: &str = "codepuppy.cloud.call.cancel";
     /// Whether a model somebody else than the user names counts in a chat. Answered by the engine's own adapter.
     pub const MODEL_SUGGESTION: &str = "codepuppy.model.suggestion.request";
     pub const MODEL_SUGGESTION_REPLY: &str = "codepuppy.model.suggestion.reply";
@@ -1708,6 +1709,10 @@ pub enum SidecarInbound {
     PackageManager(PackageManagerControl),
     CloudAccess,
     CloudCall(CloudCallRequest),
+    /// Nobody waits any more for the [`Self::CloudCall`] of this frame id.
+    CloudCallCancelled {
+        request: u64,
+    },
     PackageSource(NativeFileSync),
     UnattendedAck(UnattendedAck),
     ConnectorLaunch(ConnectorLaunchRequest),
@@ -1785,6 +1790,7 @@ impl SidecarInbound {
             | Self::LaunchEnded { .. }
             | Self::PinnedFileCancelled { .. }
             | Self::DocumentCancelled { .. }
+            | Self::CloudCallCancelled { .. }
             | Self::OfficeTried(_)
             | Self::CheckAdmitted { .. }
             | Self::CredentialsUnavailable
@@ -1917,6 +1923,10 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             SidecarInbound::CloudAccess
         }
         kind::CLOUD_CALL => SidecarInbound::CloudCall(family2(control)?),
+        kind::CLOUD_CALL_CANCEL => {
+            let _: NoBodyIn = family2(control)?;
+            SidecarInbound::CloudCallCancelled { request: control.request_id }
+        }
         kind::PACKAGE_SOURCE => {
             let body: NativeFileSyncBody = family2(control)?;
             let SyncOperation::Sync = body.operation;

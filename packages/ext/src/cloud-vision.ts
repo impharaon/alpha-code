@@ -243,7 +243,10 @@ export class VisionSession {
   readonly transcripts = new Map<string, string>()
   /** (scope, key) → 失联/结果未明/换号冻结的自动识图结局:同图同回合不再发起第二次收费请求。 */
   private readonly unresolved = new Map<string, Extract<VisionOutcome, { ok: false }>>()
-  private readonly inflight = new Map<string, Promise<VisionOutcome>>()
+  private readonly inflight = new Map<
+    string,
+    { promise: Promise<VisionOutcome>; controller: AbortController; waiters: number }
+  >()
   private readonly entries: VisionImageEntry[] = []
   private readonly frames = new Map<string, { entry: VisionImageEntry; reference: VideoFrameReference }>()
   private readonly frameHashes = new Set<string>()
@@ -385,13 +388,15 @@ export class VisionSession {
   /**
    * 同一张图在同一账号下在途的调用由所有询问者共享（不按回合拆分）；成功记入 transcripts；
    * 若这一笔结果未明/失联，则参与共享的每个回合记录都指向这同一笔结果，绝不二次计费（I-46）。
+   * 多个回合共享同一笔识图时，仅停其中一个回合不会中止这笔共享识图，只有最后一个等待者也停止才中止。
    */
   describeOnce(
     entry: VisionImageEntry,
-    run: () => Promise<VisionOutcome>,
+    run: (signal: AbortSignal) => Promise<VisionOutcome>,
     question?: string,
     scope?: string,
     accountKey = "",
+    signal?: AbortSignal,
   ): Promise<VisionOutcome> {
     const key = visionCacheKey(entry, question)
     const cached = this.transcripts.get(key)
@@ -402,22 +407,69 @@ export class VisionSession {
       if (prior) return Promise.resolve(prior)
     }
     const inflightKey = `${accountKey}\0${key}`
-    const pending = this.inflight.get(inflightKey)
-    if (pending) {
-      return pending.then((outcome) => {
-        if (!outcome.ok && unresolvedKey && isUncertainVisionOutcome(outcome)) this.unresolved.set(unresolvedKey, outcome)
-        return outcome
+    let flight = this.inflight.get(inflightKey)
+    if (flight) {
+      flight.waiters += 1
+    } else {
+      const controller = new AbortController()
+      const promise = run(controller.signal)
+        .then((outcome) => {
+          if (outcome.ok) this.transcripts.set(key, outcome.text)
+          return outcome
+        })
+        .finally(() => this.inflight.delete(inflightKey))
+      flight = { promise, controller, waiters: 1 }
+      this.inflight.set(inflightKey, flight)
+    }
+    const active = flight
+    const recordOutcome = (outcome: VisionOutcome): VisionOutcome => {
+      if (!outcome.ok && unresolvedKey && isUncertainVisionOutcome(outcome)) {
+        this.unresolved.set(unresolvedKey, outcome)
+      }
+      return outcome
+    }
+    if (!signal) {
+      return active.promise.then((outcome) => {
+        active.waiters = Math.max(0, active.waiters - 1)
+        return recordOutcome(outcome)
       })
     }
-    const promise = run()
-      .then((outcome) => {
-        if (outcome.ok) this.transcripts.set(key, outcome.text)
-        else if (unresolvedKey && isUncertainVisionOutcome(outcome)) this.unresolved.set(unresolvedKey, outcome)
-        return outcome
+    return new Promise<VisionOutcome>((resolve) => {
+      let settled = false
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        active.waiters = Math.max(0, active.waiters - 1)
+        if (active.waiters === 0) active.controller.abort()
+        resolve({
+          ok: false,
+          kind: "network",
+          detail: "aborted",
+          failure: {
+            ok: false,
+            code: "cancelled",
+            message: "request cancelled",
+            certainty: "outcome-unknown",
+            next: "none",
+          },
+        })
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
+      void active.promise.then((outcome) => {
+        if (settled) {
+          recordOutcome(outcome)
+          return
+        }
+        settled = true
+        signal.removeEventListener("abort", onAbort)
+        active.waiters = Math.max(0, active.waiters - 1)
+        resolve(recordOutcome(outcome))
       })
-      .finally(() => this.inflight.delete(inflightKey))
-    this.inflight.set(inflightKey, promise)
-    return promise
+    })
   }
 }
 
@@ -454,13 +506,15 @@ export async function describeEntry(
     deps.log?.(`[@codepuppy/ext] cloud vision: compressor unavailable for ${entry.label} — ${error instanceof Error ? error.message : String(error)}`)
     return { ok: false, kind: "unsupported-format", detail: "Local image compression failed" }
   }
+  if (deps.signal?.aborted) return { ok: false, kind: "network", detail: "aborted" }
   const send = deps.access.send
   const outcome = await session.describeOnce(
     entry,
-    () => describeImage({ send, image, question, signal: deps.signal }),
+    (sharedSignal) => describeImage({ send, image, question, signal: sharedSignal }),
     question,
     scope,
     deps.accountKey,
+    deps.signal,
   )
   if (!outcome.ok) deps.log?.(`[@codepuppy/ext] cloud vision: ${entry.label} failed (${outcome.kind}): ${outcome.detail}`)
   return outcome

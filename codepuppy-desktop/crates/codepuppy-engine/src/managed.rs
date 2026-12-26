@@ -652,7 +652,8 @@ impl ManagedEngineSupervisor {
 
     fn launch(&self, spec: &ManagedEngineSpec, command: &StartCommand) -> Result<ManagedEngineProcess, StartError> {
         let failed = |error: io::Error| StartError::Launch(error.kind());
-        let mut child = ManagedChild::spawn(&environment::process(spec, PARENT_PORT_BRIDGE)).map_err(failed)?;
+        let mut child =
+            ManagedChild::spawn(&environment::process(spec, PARENT_PORT_BRIDGE).with_tree_mark()).map_err(failed)?;
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.take_stdin(), child.take_stdout(), child.take_stderr())
         else {
             return Err(StartError::Launch(io::ErrorKind::BrokenPipe));

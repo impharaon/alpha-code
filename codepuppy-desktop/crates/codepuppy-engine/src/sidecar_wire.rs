@@ -2021,18 +2021,35 @@ pub fn decode_permission_step(control: &InboundControl) -> Result<PermissionStep
     family2::<PermissionStepBody>(control)?.check(control.request_id)
 }
 
-#[derive(Deserialize)]
-struct ProcessGroupBody {
-    pgid: u32,
+/// One child start or exit event reported synchronously by `assets/pipe-parent-port.mjs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessGroupNotice {
+    Start { pid: u32, pgid: Option<u32> },
+    Exit { pid: u32 },
 }
 
-/// Decodes a detached child process group reported by `assets/pipe-parent-port.mjs`.
-pub fn decode_process_group(control: &InboundControl) -> Result<u32, WireError> {
+#[derive(Deserialize)]
+struct ProcessGroupBody {
+    pid: Option<u32>,
+    pgid: Option<u32>,
+    event: Option<String>,
+}
+
+/// Decodes a child start or exit notice reported by `assets/pipe-parent-port.mjs`.
+pub fn decode_process_group(control: &InboundControl) -> Result<ProcessGroupNotice, WireError> {
     let body: ProcessGroupBody = decode_body(&control.kind, &control.payload)?;
-    if body.pgid == 0 {
-        return Err(WireError::InvalidField("pgid"));
+    match body.event.as_deref() {
+        Some("exit") => {
+            let pid = body.pid.filter(|&p| p > 0).ok_or(WireError::InvalidField("pid"))?;
+            Ok(ProcessGroupNotice::Exit { pid })
+        }
+        Some("start") | None => {
+            let pgid = body.pgid.filter(|&g| g > 0);
+            let pid = body.pid.filter(|&p| p > 0).or(pgid).ok_or(WireError::InvalidField("pid"))?;
+            Ok(ProcessGroupNotice::Start { pid, pgid })
+        }
+        Some(_) => Err(WireError::InvalidField("event")),
     }
-    Ok(body.pgid)
 }
 
 /// The providers of the model the chat runs on and of the one that was named for it.

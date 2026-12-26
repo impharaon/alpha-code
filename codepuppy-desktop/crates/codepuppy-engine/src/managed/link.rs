@@ -28,9 +28,10 @@ use crate::multiplexer::{
 };
 use crate::sidecar_wire::{
     CredentialsReply, CredentialsSnapshot, EngineRuntime, FatalStartupError, FenceRevision, HostNotice, HostReply,
-    InboundRequestLedger, PermissionStep, PinnedFileProgress, ReplyTicket, SidecarInbound, SidecarReady, StartCommand,
-    UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, answer_model_suggestion, decode_inbound,
-    decode_permission_step, decode_process_group, kind, send_progress, send_reply,
+    InboundRequestLedger, PermissionStep, PinnedFileProgress, ProcessGroupNotice, ReplyTicket, SidecarInbound,
+    SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError,
+    answer_model_suggestion, decode_inbound, decode_permission_step, decode_process_group, kind, send_progress,
+    send_reply,
 };
 
 use super::SidecarHost;
@@ -346,7 +347,8 @@ impl Shared {
     fn route(self: &Arc<Self>, state: &mut State, control: &InboundControl) {
         if control.kind == kind::PROCESS_GROUP {
             return match decode_process_group(control) {
-                Ok(pgid) => self.groups.track(pgid),
+                Ok(ProcessGroupNotice::Start { pid, pgid }) => self.groups.observe_start(pid, pgid),
+                Ok(ProcessGroupNotice::Exit { pid }) => self.groups.observe_exit(pid),
                 Err(error) => self.note(&format!("a process group was not taken: {error}")),
             };
         }

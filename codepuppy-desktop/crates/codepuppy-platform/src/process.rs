@@ -880,7 +880,7 @@ fn signal_verified_leftover_group(pid: u32, started_ms: u64, force: bool, timeou
     #[cfg(windows)]
     {
         let _ = timeout;
-        return windows_job::signal_verified_leftover(pid, started_ms, force);
+        windows_job::signal_verified_leftover(pid, started_ms, force)
     }
     #[cfg(unix)]
     {
@@ -896,7 +896,7 @@ fn signal_verified_leftover_group(pid: u32, started_ms: u64, force: bool, timeou
                 return TreeSignal::Gone;
             }
         }
-        return signal_group_by_id(pid, force, timeout);
+        signal_group_by_id(pid, force, timeout)
     }
     #[cfg(not(any(unix, windows)))]
     {

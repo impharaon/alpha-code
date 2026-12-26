@@ -31,8 +31,8 @@ use codepuppy_engine::{
     ExchangeFailure, LocalConnector, SignInRefusal, SignInState, prepare_engine_directory,
 };
 use codepuppy_extensions::change::{
-    AfterPut, ConnectorPlace, ConnectorRegistrations, ConnectorSpec, EnableAction, FollowUp, ListedConnector,
-    PrepareAction, PutNext, SendOutcome,
+    AfterPut, ConnectorPlace, ConnectorRegistrations, ConnectorSpec, EnableAction, EnableReason, FollowUp,
+    ListedConnector, PrepareAction, PutNext, SendOutcome,
 };
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
@@ -451,12 +451,13 @@ impl EngineConnectors {
     }
 
     /// Looks first in `engine` (`GET`), then asks [`ConnectorRegistrations`] whether `launch` in `folder`
-    /// is already registered, needs one `PUT`, needs one `connect`, or stayed unclear.
+    /// is already registered, needs taking off before `PUT`, needs one `PUT`, needs one `connect`, or stayed unclear.
     fn add(
         &self,
         engine: &EngineConnectionHandle,
         launch: &ConnectorLaunch,
         folder: &CanonicalDirectory,
+        reason: EnableReason,
     ) -> Result<FollowUp, EngineReadError> {
         let Some(name) = name_of(launch) else { return Ok(FollowUp::Done) };
         self.works_in(engine, folder);
@@ -469,54 +470,73 @@ impl EngineConnectors {
             }
             return Ok(FollowUp::Done);
         };
-        let action = self.registrations().decide_enable(&place, &spec, listed_of(listed.as_ref()));
-        match action {
-            EnableAction::Done | EnableAction::Unclear => Ok(FollowUp::Done),
+        let action = self.registrations().decide_enable(&place, &spec, listed_of(listed.as_ref()), reason);
+        let clean_before = match action {
+            EnableAction::Done | EnableAction::Unclear => return Ok(FollowUp::Done),
             EnableAction::Connect => {
                 let Some(connector) = listed else { return Ok(FollowUp::Done) };
                 let sent = engine.connect_connector(&connector);
-                Ok(self.registrations().record_connect(&place, outcome_of(&sent)))
+                return Ok(self.registrations().record_connect(&place, outcome_of(&sent)));
             }
-            EnableAction::Put => {
-                let outcome = match &target {
-                    ResolvedTarget::Remote(address) => {
-                        outcome_of(&engine.add_remote_connector(name, address, Some(folder)))
+            EnableAction::Put { clean_before } => clean_before,
+            EnableAction::TakeOffAndPut => {
+                if let Some(connector) = listed.as_ref() {
+                    if connector.state != ConnectorState::Disabled {
+                        engine.disconnect_connector(connector)?;
                     }
-                    ResolvedTarget::Local(process) => {
-                        if self.engine.keeps_out_of_the_fence_of(engine.generation()) {
-                            // It could still write there. The engine that follows is told of it.
-                            SendOutcome::NotSent
-                        } else {
-                            outcome_of(&engine.add_local_connector(name, process, folder))
-                        }
+                    engine.remove_connector(connector)?;
+                }
+                match engine.connector(name, Some(folder)) {
+                    Ok(None) => {
+                        self.registrations().remove(&place);
+                        true
                     }
-                    ResolvedTarget::Skip | ResolvedTarget::MissingLocal => return Ok(FollowUp::Done),
-                };
-                let next = self.registrations().record_put(place.clone(), spec, outcome);
-                match next {
-                    PutNext::Done => Ok(FollowUp::Done),
-                    PutNext::AskAgain => Ok(FollowUp::AskAgain),
-                    PutNext::ReadAfterPut => match engine.connector(name, Some(folder)) {
-                        Ok(found) => {
-                            let after = self.registrations().record_after_put(&place, Some(listed_of(found.as_ref())));
-                            match after {
-                                AfterPut::Done => Ok(FollowUp::Done),
-                                AfterPut::AskAgain => Ok(FollowUp::AskAgain),
-                                AfterPut::Connect => {
-                                    let Some(connector) = found else { return Ok(FollowUp::Done) };
-                                    let sent = engine.connect_connector(&connector);
-                                    Ok(self.registrations().record_connect(&place, outcome_of(&sent)))
-                                }
-                            }
-                        }
-                        Err(EngineReadError::Opening | EngineReadError::Unavailable(_)) => {
-                            let _ = self.registrations().record_after_put(&place, None);
-                            Ok(FollowUp::AskAgain)
-                        }
-                        Err(other) => Err(other),
-                    },
+                    Ok(Some(_)) => {
+                        self.registrations().record_unclear(place, spec);
+                        return Ok(FollowUp::Done);
+                    }
+                    Err(EngineReadError::Opening | EngineReadError::Unavailable(_)) => {
+                        return Ok(FollowUp::AskAgain);
+                    }
+                    Err(other) => return Err(other),
                 }
             }
+        };
+        let outcome = match &target {
+            ResolvedTarget::Remote(address) => outcome_of(&engine.add_remote_connector(name, address, Some(folder))),
+            ResolvedTarget::Local(process) => {
+                if self.engine.keeps_out_of_the_fence_of(engine.generation()) {
+                    // It could still write there. The engine that follows is told of it.
+                    SendOutcome::NotSent
+                } else {
+                    outcome_of(&engine.add_local_connector(name, process, folder))
+                }
+            }
+            ResolvedTarget::Skip | ResolvedTarget::MissingLocal => return Ok(FollowUp::Done),
+        };
+        let next = self.registrations().record_put(place.clone(), spec, outcome, clean_before);
+        match next {
+            PutNext::Done => Ok(FollowUp::Done),
+            PutNext::AskAgain => Ok(FollowUp::AskAgain),
+            PutNext::ReadAfterPut => match engine.connector(name, Some(folder)) {
+                Ok(found) => {
+                    let after = self.registrations().record_after_put(&place, Some(listed_of(found.as_ref())));
+                    match after {
+                        AfterPut::Done => Ok(FollowUp::Done),
+                        AfterPut::AskAgain => Ok(FollowUp::AskAgain),
+                        AfterPut::Connect => {
+                            let Some(connector) = found else { return Ok(FollowUp::Done) };
+                            let sent = engine.connect_connector(&connector);
+                            Ok(self.registrations().record_connect(&place, outcome_of(&sent)))
+                        }
+                    }
+                }
+                Err(EngineReadError::Opening | EngineReadError::Unavailable(_)) => {
+                    let _ = self.registrations().record_after_put(&place, None);
+                    Ok(FollowUp::AskAgain)
+                }
+                Err(other) => Err(other),
+            },
         }
     }
 
@@ -571,7 +591,11 @@ impl EngineConnectors {
             let mut is_opening = false;
             for launch in on.iter().filter(|launch| counts(launch, folder, on) && wanted(launch, folder)) {
                 // Who waited for the folder once need not wait for each connector.
-                let step = if is_opening { Err(EngineReadError::Opening) } else { self.add(engine, launch, folder) };
+                let step = if is_opening {
+                    Err(EngineReadError::Opening)
+                } else {
+                    self.add(engine, launch, folder, EnableReason::Automatic)
+                };
                 match step {
                     Ok(FollowUp::Done) => {}
                     Ok(FollowUp::AskAgain) => ask_again.push(launch),
@@ -688,7 +712,7 @@ impl EngineConnectors {
             let place = place_of(engine, name, folder);
             let Some(spec) = Self::spec_of(launch, &target) else {
                 if matches!(target, ResolvedTarget::MissingLocal) {
-                    self.add(engine, launch, folder).ok();
+                    self.add(engine, launch, folder, EnableReason::Automatic).ok();
                 }
                 continue;
             };
@@ -699,10 +723,10 @@ impl EngineConnectors {
                     if let Some(over) = listed.get(name) {
                         engine.remove_connector(over).ok();
                     }
-                    self.add(engine, launch, folder).ok();
+                    self.add(engine, launch, folder, EnableReason::Automatic).ok();
                 }
                 PrepareAction::Enable => {
-                    self.add(engine, launch, folder).ok();
+                    self.add(engine, launch, folder, EnableReason::Automatic).ok();
                 }
             }
         }
@@ -907,7 +931,7 @@ impl ConnectorLauncher for EngineConnectorLauncher {
             let listed = engine.connector(&listing.name, listing.project.as_ref())?;
             let folder = listing.project.as_ref().or(engine.default_directory());
             if let Some(folder) = folder.filter(|_| listed_of(listed.as_ref()).is_free()) {
-                self.0.add(engine, launch, folder)?;
+                self.0.add(engine, launch, folder, EnableReason::UserRequest)?;
             }
             let is_made = || {
                 let folder = listing.project.as_ref().or(engine.default_directory());

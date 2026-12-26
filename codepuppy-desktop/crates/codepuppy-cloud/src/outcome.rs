@@ -232,7 +232,9 @@ impl CloudCallFailure {
             certainty: CallCertainty::ChargedUnsaved,
             code: code.to_owned(),
             status: None,
-            message: format!("the image was generated and charged, but not saved: {why}; the cloud keeps it as {artifact_id}"),
+            message: format!(
+                "the image was generated and charged, but not saved: {why}; the cloud keeps it as {artifact_id}"
+            ),
             retryable: false,
             request_id: Some(id.clone()),
             next: CloudCallNext::None,
@@ -316,7 +318,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!((lost.certainty, lost.code.as_str(), lost.retryable), (CallCertainty::RanResultLost, "result-lost", false));
+        assert_eq!(
+            (lost.certainty, lost.code.as_str(), lost.retryable),
+            (CallCertainty::RanResultLost, "result-lost", false)
+        );
 
         let unknown = CloudCallFailure::from_dispatch(
             FirstPartyCloudTool::Vision,
@@ -324,7 +329,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!((unknown.certainty, unknown.code.as_str(), unknown.retryable), (CallCertainty::OutcomeUnknown, "outcome-unknown", false));
+        assert_eq!(
+            (unknown.certainty, unknown.code.as_str(), unknown.retryable),
+            (CallCertainty::OutcomeUnknown, "outcome-unknown", false)
+        );
 
         let refused = CloudCallFailure::from_dispatch(
             FirstPartyCloudTool::WebSearch,
@@ -332,7 +340,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!((refused.certainty, refused.code.as_str(), refused.retryable), (CallCertainty::NotRun, "rate-limited", true));
+        assert_eq!(
+            (refused.certainty, refused.code.as_str(), refused.retryable),
+            (CallCertainty::NotRun, "rate-limited", true)
+        );
 
         let stale = CloudCallFailure::from_dispatch(
             FirstPartyCloudTool::ImageGenerate,
@@ -378,11 +389,7 @@ mod tests {
         ];
         for error in &non_not_run {
             let classified = CloudCallFailure::from_domain_error(error);
-            assert_eq!(
-                classified.certainty,
-                CallCertainty::OutcomeUnknown,
-                "{error:?} must NEVER default to NotRun"
-            );
+            assert_eq!(classified.certainty, CallCertainty::OutcomeUnknown, "{error:?} must NEVER default to NotRun");
             assert!(!classified.retryable, "{error:?} must not be retryable");
         }
         let conflict = CloudCallFailure::from_domain_error(&non_not_run[9]);
@@ -401,9 +408,8 @@ mod tests {
             let classified = CloudCallFailure::from_domain_error(error);
             assert_eq!(classified.certainty, CallCertainty::NotRun, "{error:?} happened before sending");
         }
-        let payment = CloudCallFailure::from_domain_error(&DomainError::Refused(CloudFailure::PaymentRequired {
-            code: None,
-        }));
+        let payment =
+            CloudCallFailure::from_domain_error(&DomainError::Refused(CloudFailure::PaymentRequired { code: None }));
         assert_eq!((payment.code.as_str(), payment.next), ("payment-required", CloudCallNext::CloudAccountStatus));
     }
 }

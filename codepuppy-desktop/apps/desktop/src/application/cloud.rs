@@ -498,10 +498,7 @@ impl CloudDesk {
         loop {
             let turn = {
                 let held = cloud.held();
-                held.due
-                    .iter()
-                    .find(|turn| turn.epoch == self.line.epoch && !blocked.contains(&turn.session))
-                    .cloned()
+                held.due.iter().find(|turn| turn.epoch == self.line.epoch && !blocked.contains(&turn.session)).cloned()
             };
             let Some(turn) = turn else { return };
             let (upload, files) = turn.upload(&self.limits.table().archive);
@@ -510,7 +507,9 @@ impl CloudDesk {
                 self.run(|jobs, planner, ctx| jobs.archive_turn(&account, &upload, turn.completed_at, planner, ctx));
             match archived {
                 Ok(ArchiveTurnOutcome::NotDue)
-                | Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. }))
+                | Ok(ArchiveTurnOutcome::Sent(
+                    ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. },
+                ))
                 | Err(CloudError::Payload(_)) => {
                     let mut held = cloud.held();
                     if let Some(index) = held.due.iter().position(|queued| {
@@ -1871,9 +1870,8 @@ fn cloud_failure_reply(classified: CloudCallFailure) -> CloudCallReply {
 fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]) -> CloudCallReply {
     let unusable = || cloud_failure_reply(CloudCallFailure::unusable_image_answer(id));
     let Ok(GeneratedImage { width, height, artifact }) = GeneratedImage::decode(body) else { return unusable() };
-    let unsaved = |code: &str, why: String| {
-        cloud_failure_reply(CloudCallFailure::unsaved_image(code, &why, artifact.id(), id))
-    };
+    let unsaved =
+        |code: &str, why: String| cloud_failure_reply(CloudCallFailure::unsaved_image(code, &why, artifact.id(), id));
     let misplaced = |refusal: OutputRefusal| unsaved(unsaved_code(refusal), refusal.to_string());
     if let Err(refusal) = artifact.check_size() {
         return unsaved(refusal.code(), refusal.to_string());
@@ -1923,8 +1921,9 @@ fn sidecar_reply(
             )
         }
         Ok(DispatchOutcome::Accepted { job, .. }) => accepted(&job),
-        Ok(other) => CloudCallFailure::from_dispatch(tool, &other, looked_up)
-            .map_or_else(mismatched, cloud_failure_reply),
+        Ok(other) => {
+            CloudCallFailure::from_dispatch(tool, &other, looked_up).map_or_else(mismatched, cloud_failure_reply)
+        }
         Err(HostError::Cloud(error)) => cloud_failure_reply(CloudCallFailure::from_domain_error(&error)),
         Err(HostError::CloudOffline | HostError::CloudNotConnected) => {
             failed("no-cloud-endpoint", "no cloud connection is available", CloudFailureNext::None)
@@ -2043,9 +2042,7 @@ pub(super) mod tests {
             headers
                 .iter()
                 .filter(|(known, _)| known == line)
-                .filter_map(|(_, list)| {
-                    list.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
-                })
+                .filter_map(|(_, list)| list.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()))
                 .collect()
         }
 
@@ -3676,7 +3673,10 @@ pub(super) mod tests {
             call_id: String::from("auto-vision:1:deadbeef00001111"),
             message_id: String::from("turn-1"),
         };
-        let input = JsonDocument::from_json_text(r#"{"image":"QUJD","mime":"image/jpeg","model":"qwen","fallback_on_refusal":false}"#).unwrap();
+        let input = JsonDocument::from_json_text(
+            r#"{"image":"QUJD","mime":"image/jpeg","model":"qwen","fallback_on_refusal":false}"#,
+        )
+        .unwrap();
         let req = CloudCallRequest { call: call_ctx, tool: CloudCallTool::CloudVision, input };
 
         let first = failure(host.0.call(host.1, &req).reply);
@@ -3794,7 +3794,10 @@ pub(super) mod tests {
             "old account's image must not be written after account switch"
         );
         let reply = failure(raw_reply);
-        assert_eq!((reply.code.as_str(), reply.certainty), ("account-changed", Some(CloudCallCertainty::ChargedUnsaved)));
+        assert_eq!(
+            (reply.code.as_str(), reply.certainty),
+            ("account-changed", Some(CloudCallCertainty::ChargedUnsaved))
+        );
         assert!(
             reply.message.contains(ARTIFACT) && reply.message.contains("not saved here"),
             "paid image switched during download must report paid + artifact id + not saved here; got: {}",
@@ -4040,7 +4043,10 @@ pub(super) mod tests {
             after_cancel < Duration::from_millis(150),
             "cancelling must end the 250ms wait at once, took {after_cancel:?}"
         );
-        assert_eq!((reply.code.as_str(), reply.certainty), ("outcome-unknown", Some(CloudCallCertainty::OutcomeUnknown)));
+        assert_eq!(
+            (reply.code.as_str(), reply.certainty),
+            ("outcome-unknown", Some(CloudCallCertainty::OutcomeUnknown))
+        );
         assert_eq!(host.read().unwrap().runs().len(), 1, "original unconfirmed run stays in ledger");
     }
 
@@ -4112,7 +4118,13 @@ pub(super) mod tests {
         let step2 = Arc::new(AtomicUsize::new(0));
         let step2_c = Arc::clone(&step2);
         let cloud_refused = Cloud::start(move |line| match line {
-            TURNS => if step2_c.fetch_add(1, Ordering::SeqCst) == 0 { (400, Vec::new()) } else { (200, b"{}".to_vec()) },
+            TURNS => {
+                if step2_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (400, Vec::new())
+                } else {
+                    (200, b"{}".to_vec())
+                }
+            }
             KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
             _ => (404, Vec::new()),
         });
@@ -4143,7 +4155,13 @@ pub(super) mod tests {
             let attempts = Arc::new(AtomicUsize::new(0));
             let attempts_c = Arc::clone(&attempts);
             let cloud = Cloud::start(move |line| match line {
-                TURNS => if attempts_c.fetch_add(1, Ordering::SeqCst) == 0 { (500, Vec::new()) } else { (200, b"{}".to_vec()) },
+                TURNS => {
+                    if attempts_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (500, Vec::new())
+                    } else {
+                        (200, b"{}".to_vec())
+                    }
+                }
                 KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
                 _ => (404, Vec::new()),
             });
@@ -4251,7 +4269,8 @@ pub(super) mod tests {
                 }
             });
             let (cloud_host, epoch) = connected(&cloud);
-            let (host, _engine) = application(if let_go { "engine-let-go-i46" } else { "engine-broke-i46" }, (cloud_host, epoch));
+            let (host, _engine) =
+                application(if let_go { "engine-let-go-i46" } else { "engine-broke-i46" }, (cloud_host, epoch));
             let answers = host.sidecar_answers();
             let project = Folder::new("engine-gone-i46");
             let engine = super::super::sidecar_answers::AskingEngine {
@@ -4365,7 +4384,11 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(20));
             let stopped_at = std::time::Instant::now();
             assert_eq!(
-                answers.answer_request(&engine, 10, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 10 }),
+                answers.answer_request(
+                    &engine,
+                    10,
+                    &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 10 }
+                ),
                 None
             );
             let reply = failure(h1.join().unwrap());
@@ -4642,7 +4665,8 @@ pub(super) mod tests {
             }
         }
 
-        let files = Arc::new(FailAfterAnswerFiles { inner: Arc::new(Files::default()), fail_next: AtomicBool::new(false) });
+        let files =
+            Arc::new(FailAfterAnswerFiles { inner: Arc::new(Files::default()), fail_next: AtomicBool::new(false) });
         let files_c = Arc::clone(&files);
         let effects = Arc::new(AtomicUsize::new(0));
         let effects_c = Arc::clone(&effects);
@@ -4680,7 +4704,8 @@ pub(super) mod tests {
         assert!(matches!(img, CloudCallReply::Succeeded { .. }), "picture answer must not be lost: {img:?}");
 
         // Recreate host sharing the same failing storage + server for vision, search, video:
-        let files2 = Arc::new(FailAfterAnswerFiles { inner: Arc::new(Files::default()), fail_next: AtomicBool::new(false) });
+        let files2 =
+            Arc::new(FailAfterAnswerFiles { inner: Arc::new(Files::default()), fail_next: AtomicBool::new(false) });
         let f2c = Arc::clone(&files2);
         let eff2 = Arc::new(AtomicUsize::new(0));
         let e2c = Arc::clone(&eff2);

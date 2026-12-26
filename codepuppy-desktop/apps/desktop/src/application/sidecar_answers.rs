@@ -468,12 +468,7 @@ impl SidecarAnswers {
 
     /// [`Self::answer`] carrying the wire frame id `request_id` so an in-flight cloud call can be
     /// cancelled by `(engine.generation, request_id)`.
-    pub fn answer_request(
-        &self,
-        engine: &AskingEngine,
-        request_id: u64,
-        asked: &SidecarInbound,
-    ) -> Option<HostReply> {
+    pub fn answer_request(&self, engine: &AskingEngine, request_id: u64, asked: &SidecarInbound) -> Option<HostReply> {
         if let SidecarInbound::CloudCallCancelled { request } = asked {
             self.cancel_cloud_call(engine.generation, *request);
             return None;

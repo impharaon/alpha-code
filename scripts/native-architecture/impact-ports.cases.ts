@@ -701,7 +701,7 @@ test.if(hasRealWorkspace)("impact --port counterexample 6b: unlisted file/extern
   expect(logPort.finalWriters.kind).toBe("unknown")
   expect(logPort.verdict.unknown).toContainEqual(expect.objectContaining({
     kind: "opaque-delegation",
-    at: placeOf("crates/codepuppy-platform/src/system/log_files.rs", "orders.try_send(order)"),
+    at: placeOf("crates/codepuppy-platform/src/system/log_files.rs", "if let Err(TrySendError::Full(Order::Line { .. })) = orders.try_send(order)"),
   }))
 })
 

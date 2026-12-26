@@ -3976,19 +3976,32 @@ mod tests {
     fn what_is_new_right_in_the_home_is_named_and_opened_and_the_home_is_not() {
         let (host, engine, window) = chat("home-write");
         let home = codepuppy_platform::user_home().unwrap().canonicalize().unwrap().to_str().unwrap().to_owned();
-        let new = format!("{home}/cp-test-never-made-7f3c2d9e.txt");
-        let [of_home, of_new] = [&home, &new].map(|path| format!("{path}/*"));
-        for (request, resource) in [("per_engine", &of_home), ("per_command", &of_new)] {
-            ask_to_write(&host, &engine, request, "write", (&[resource], &[(&new, &home)]));
+        let first = format!("{home}/cp-test-never-made-7f3c2d9e.txt");
+        let second = format!("{home}/cp-test-never-made-9a1b4e8c.txt");
+        let [of_home, of_first, of_second] = [&home, &first, &second].map(|path| format!("{path}/*"));
+        for (request, resource, new, of_new) in
+            [("per_engine", &of_home, &first, &of_first), ("per_command", &of_second, &second, &of_second)]
+        {
+            ask_to_write(&host, &engine, request, "write", (&[resource], &[(new, &home)]));
             let card = host.pending_approvals()[0].clone();
-            assert_eq!(card.facts.normalized_resources, std::slice::from_ref(&of_new), "{request}");
-            assert!(card.title.contains(&of_new), "{}", card.title);
+            assert_eq!(card.facts.normalized_resources, std::slice::from_ref(of_new), "{request}");
+            assert!(card.title.contains(of_new), "{}", card.title);
             host.run_command(window, Command::ApprovalAllowAlways).unwrap();
             settle(&host);
             assert_eq!(std::mem::take(&mut *engine.opened.lock().unwrap()), [[new.clone()]], "{request}");
         }
         let kept = host.core.borrow().approvals.policy().folders_of(&AccountPartition::Anonymous);
-        assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [&*new]);
+        assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [&*first, &*second]);
+
+        // What the user allowed for good is answered without a card and opens nothing new.
+        engine.answers.lock().unwrap().clear();
+        ask_to_write(&host, &engine, "per_again", "write", (&[&of_home], &[(&first, &home)]));
+        settle(&host);
+        assert_eq!(answered_and_waiting(&host, &engine), (vec![(String::from("per_again"), true)], Vec::new()));
+        assert_eq!(std::mem::take(&mut *engine.opened.lock().unwrap()), [[first.clone()]]);
+        let kept = host.core.borrow().approvals.policy().folders_of(&AccountPartition::Anonymous);
+        assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [&*first, &*second]);
+
         // Nothing the user answers opens the home.
         ask_to_write(&host, &engine, "per_home", "write", (&[&of_home], &[(&format!("{home}/a/b"), &home)]));
         host.run_command(window, Command::ApprovalAllowOnce).unwrap();

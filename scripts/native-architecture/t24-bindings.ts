@@ -715,7 +715,7 @@ export const IPC: Record<string, Binding> = {
     action: "SettingsService",
     unserved: 6,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
-    seen: ["settings/tab-", "patch_updater", "codepuppy://settings", "INSTALL_KEY", "RecoveryAction"],
+    seen: ["settings/tab-", "settings/repair", "codepuppy://settings", "INSTALL_KEY", "RecoveryAction"],
     absent: ["pinch_zoom"],
     says: { gap: "设置读写", justification: "键值桥" },
     published:

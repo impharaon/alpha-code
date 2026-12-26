@@ -567,8 +567,33 @@ fn the_days_of_utc_count_what_was_charged_to_the_wallet_and_nothing_else() {
     let now = UtcTimestamp::from_epoch_millis(1_796_342_400_000 + 15 * 3_600_000);
     let days = daily_spend(&page, 7, now);
     assert_eq!(days.iter().map(crate::video_archive::DaySpend::total).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 220, 296]);
+    assert_eq!(crate::video_archive::spend::first_of_days(7, now), days[0].day);
     let began: Vec<i64> = days.iter().map(|day| (day.day.epoch_millis() - 1_796_342_400_000) / 86_400_000).collect();
     assert_eq!(began, [-6, -5, -4, -3, -2, -1, 0]);
+}
+
+#[test]
+fn ledger_paging_continues_until_the_window_boundary_or_the_last_page() {
+    use crate::video_archive::LedgerPage;
+    use crate::video_archive::spend::first_of_days;
+    let fen = |amount| LedgerAmount::Wallet(MoneyMinor::new(amount, CurrencyCode::parse("CNY").unwrap()));
+    let now = UtcTimestamp::from_epoch_millis(1_796_342_400_000 + 15 * 3_600_000);
+    let since = first_of_days(7, now);
+    let next = Some(LedgerCursor { epoch: epoch(1), before_seq: Some(10) });
+    let within = LedgerPage {
+        epoch: epoch(1),
+        transactions: vec![entry(LedgerKind::UsageSettled, fen(-100), -6, None, None)],
+        next,
+    };
+    assert_eq!(within.next_from(since), next, "oldest entry is still inside the seven days");
+    let past = LedgerPage {
+        epoch: epoch(1),
+        transactions: vec![entry(LedgerKind::UsageSettled, fen(-100), -7, None, None)],
+        next,
+    };
+    assert_eq!(past.next_from(since), None, "oldest entry is before the first of the seven days");
+    let last = LedgerPage { next: None, ..within };
+    assert_eq!(last.next_from(since), None, "no next cursor means the ledger ended");
 }
 
 /// `value` of `vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json`.

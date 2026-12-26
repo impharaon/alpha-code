@@ -572,7 +572,8 @@ fn production_ports_of(root: &TempRoot, outside: &Outside) -> ProductionPorts {
         Arc::new(fixtures::CountingSecrets::default()),
     ));
     let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
-    let composition = compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap();
+    let composition =
+        compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap().with_package_sealer(sealer.clone());
     let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
     production_ports(&composition, BuildChannel::Dev, sealer, outside.seams(), diagnostics)

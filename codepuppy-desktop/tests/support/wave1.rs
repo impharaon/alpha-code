@@ -185,9 +185,11 @@ pub fn signed_out_config() -> HostConfig {
 
 /// A data root whose login credentials are sealed by [`ReversibleSealer`].
 pub fn sealed_composition(root: &TempRoot) -> Composition {
+    let sealer: Arc<dyn CredentialSealer> = Arc::new(ReversibleSealer);
     let composition =
-        compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, Arc::new(ReversibleSealer))
-            .unwrap();
+        compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, Arc::clone(&sealer))
+            .unwrap()
+            .with_package_sealer(sealer);
     write_engine_models(&composition, &[(PLATFORM, "fable")]);
     composition
 }

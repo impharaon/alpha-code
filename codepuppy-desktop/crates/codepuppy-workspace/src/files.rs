@@ -252,6 +252,17 @@ pub trait FileReplacePort: Send + Sync {
     fn recover_pending(&self, _files: &dyn FolderFilesPort, _closes: Closes<'_>) -> Vec<RecoveryVerdict> {
         Vec::new()
     }
+
+    /// Recovers pending data-root commit records belonging to `root` only (never scans user folders,
+    /// never blocks on unrelated folders, waits if recovery/commit on a record in `root` is in-flight).
+    fn recover_pending_for(
+        &self,
+        _root: &CanonicalDirectory,
+        _files: &dyn FolderFilesPort,
+        _closes: Closes<'_>,
+    ) -> Vec<RecoveryVerdict> {
+        Vec::new()
+    }
 }
 
 /// The version control of an open folder. What is done to a file is done to the one that was `seen`
@@ -465,6 +476,7 @@ impl FolderDisk {
         limits: &TreeLimits,
         closes: Closes<'_>,
     ) -> Result<TreeFound, DomainError> {
+        self.store.recover_pending_for(root, self.files.as_ref(), closes);
         let rows = self.files.list(root, expanded, limits).map_err(DomainError::NotListed)?;
         let closed = |row: &&TreeRow| is_protected_path(root, &row.path, closes);
         let protected = rows.iter().filter(closed).map(|row| row.path.clone()).collect();
@@ -506,6 +518,7 @@ impl FolderDisk {
         if is_protected_path(&file.directory, &file.path, closes) {
             return Err(FileError::Protected);
         }
+        self.store.recover_pending_for(&file.directory, self.files.as_ref(), closes);
         let (bytes, identity) = self.files.read_observed(&file.directory, &file.path)?;
         FileDraft::open_with_identity(bytes, identity).ok_or(FileError::NoText)
     }
@@ -520,6 +533,8 @@ impl FolderDisk {
             Ok(place) => place,
             Err(refused) => return SaveOutcome::Refused(refused),
         };
+        let recovered = self.store.recover_pending_for(&save.file.directory, self.files.as_ref(), closes);
+        let any_uncertain = recovered.contains(&RecoveryVerdict::LeftUncertain);
         let expected_target = match save.expected.as_deref() {
             Some(bytes) => ExpectedTarget::present_digest(RevisionToken::of_bytes(bytes), save.expected_identity),
             None => ExpectedTarget::Absent,
@@ -529,7 +544,7 @@ impl FolderDisk {
             Ok(Some((now, now_id))) => {
                 let observed = TargetState::regular(now_id, now.len() as u64, RevisionToken::of_bytes(&now));
                 let match_kind = compare_target(&expected_target, &observed);
-                if now == save.bytes {
+                if now == save.bytes && !any_uncertain {
                     return SaveOutcome::Saved { identity: now_id, unproven: Vec::new() };
                 }
                 if match_kind.is_conflict() {
@@ -577,9 +592,9 @@ impl FolderDisk {
         }
     }
 
-    /// What became of a `save` that was sent. Recovers pending data-root commit records first, then reads only.
+    /// What became of a `save` that was sent. Recovers pending data-root commit records for its folder first, then reads only.
     fn look_up(&self, save: &FileSave, closes: Closes<'_>) -> SaveOutcome {
-        self.store.recover_pending(self.files.as_ref(), closes);
+        self.store.recover_pending_for(&save.file.directory, self.files.as_ref(), closes);
         let expected_target = match save.expected.as_deref() {
             Some(bytes) => ExpectedTarget::present_digest(RevisionToken::of_bytes(bytes), save.expected_identity),
             None => ExpectedTarget::Absent,
@@ -741,6 +756,16 @@ mod tests {
             *self.recovered.lock().unwrap() += 1;
             Vec::new()
         }
+
+        fn recover_pending_for(
+            &self,
+            _: &CanonicalDirectory,
+            _: &dyn FolderFilesPort,
+            _: Closes<'_>,
+        ) -> Vec<RecoveryVerdict> {
+            *self.recovered.lock().unwrap() += 1;
+            Vec::new()
+        }
     }
 
     struct NoGit;
@@ -866,8 +891,8 @@ mod tests {
         let mut next_work = WindowWork { drafts: [(key.clone(), restored_draft)].into(), ..WindowWork::default() };
         let lookup = next_work.start_save(&key, true).unwrap();
         assert!(lookup.sent, "next run must look up the old save, never send blindly");
-        // Listing / opening does NOT trigger recovery; lookup after unclear result DOES!
-        assert_eq!(*fake.recovered.lock().unwrap(), 0, "open must not run folder scan/recovery");
+        // Opening checks data-root records for this folder only (never scans folders); lookup checks again!
+        assert_eq!(*fake.recovered.lock().unwrap(), 1, "open checks data-root records for its folder");
         fake.set(Some((b"mine\n", 11)));
         let outcome = disk.save(&lookup, &open_all);
         assert_eq!(
@@ -875,7 +900,7 @@ mod tests {
             SaveOutcome::Saved { identity: Some(ObjectIdentity { volume: 1, object: 11 }), unproven: Vec::new() }
         );
         assert!(fake.writes.lock().unwrap().is_empty(), "lookup must not write");
-        assert_eq!(*fake.recovered.lock().unwrap(), 1, "lookup recovers pending data-root records");
+        assert_eq!(*fake.recovered.lock().unwrap(), 2, "lookup recovers pending data-root records for its folder");
     }
 
     #[test]

@@ -9,12 +9,12 @@ mod summary;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use codepuppy_contracts::entities::{
     AccountId, AutomationId, CanonicalDirectory, MessageId, PreviewResourceRef, StagedPromptRef, TurnId,
 };
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
@@ -367,11 +367,41 @@ impl AutomationEnginePort for ModelEngine {
     }
 }
 
+/// A manual clock whose wall clock can also jump independently of its monotonic half.
+pub(crate) struct AdjustableClock {
+    base: ManualClock,
+    wall_shift_ms: AtomicI64,
+}
+
+impl AdjustableClock {
+    pub fn starting_at(start: UtcTimestamp) -> Self {
+        Self { base: ManualClock::starting_at(start), wall_shift_ms: AtomicI64::new(0) }
+    }
+
+    pub fn advance_millis(&self, millis: u32) {
+        self.base.advance_millis(millis);
+    }
+
+    pub fn shift_wall_millis(&self, delta_ms: i64) {
+        self.wall_shift_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl ClockPort for AdjustableClock {
+    fn now_utc(&self) -> UtcTimestamp {
+        UtcTimestamp::from_epoch_millis(self.base.now_utc().epoch_millis() + self.wall_shift_ms.load(Ordering::SeqCst))
+    }
+
+    fn monotonic(&self) -> MonotonicInstant {
+        self.base.monotonic()
+    }
+}
+
 /// Every port of one test.
 pub(crate) struct Harness {
     pub storage: MemoryStorage,
     pub engine: ModelEngine,
-    pub clock: ManualClock,
+    pub clock: AdjustableClock,
     pub ids: SequentialIdMint,
     pub zone: LocalZone,
 }
@@ -381,7 +411,7 @@ impl Harness {
         Self {
             storage: MemoryStorage::default(),
             engine: ModelEngine::default(),
-            clock: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(millis)),
+            clock: AdjustableClock::starting_at(UtcTimestamp::from_epoch_millis(millis)),
             ids: SequentialIdMint::default(),
             zone: LocalZone::fixed(480),
         }

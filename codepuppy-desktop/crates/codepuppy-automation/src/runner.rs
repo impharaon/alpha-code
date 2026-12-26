@@ -31,7 +31,7 @@ use codepuppy_contracts::entities::{
     StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::models::EngineModelRef;
-use codepuppy_contracts::ports::MonotonicInstant;
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::RawReadOutcome;
@@ -463,6 +463,8 @@ pub struct AutomationService {
     unsaved: bool,
     /// Since when this process sees the turns at work.
     at_work: BTreeMap<AutomationRunId, MonotonicInstant>,
+    /// Since when this process observed each unfinished sent run (monotonic, immune to wall-clock setbacks).
+    seen_since: BTreeMap<AutomationRunId, MonotonicInstant>,
     /// The runs that ended and nobody was told of.
     ended: Vec<EndedRun>,
 }
@@ -552,13 +554,19 @@ impl AutomationService {
     }
 
     /// Whether a run of `account` is at work, so the next one has to wait: it is to find what that one leaves. One
-    /// whose turn is over and that only waits for the cloud is waited for as long as its task lets a run work, and
-    /// not at all once nobody wants it any more.
-    fn is_taken(&self, now: UtcTimestamp, account: Option<&AccountId>) -> bool {
+    /// whose turn is over and that only waits for the cloud is waited for as long as its task lets a run work
+    /// (timed monotonically so wall-clock setbacks cannot extend the wait), and not at all once nobody wants it any more.
+    fn is_taken(&self, clock: &dyn ClockPort, account: Option<&AccountId>) -> bool {
+        let (now, monotonic) = (clock.now_utc(), clock.monotonic());
         self.document.runs.iter().filter(|run| run.phase.is_sent() && run.is_of_account(account)).any(|run| {
             let is_at_work = !run.waits_for_cloud(&BTreeSet::new()) || self.at_work.contains_key(&run.run_id);
-            let since = now.epoch_millis().saturating_sub(run.started_at.epoch_millis());
-            let may_work = u128::try_from(since).unwrap_or(0) < self.options(&run.automation).limit().as_millis();
+            let limit_ms = self.options(&run.automation).limit().as_millis();
+            let wall_ms = u128::try_from(now.epoch_millis().saturating_sub(run.started_at.epoch_millis())).unwrap_or(0);
+            let mono_ms = self
+                .seen_since
+                .get(&run.run_id)
+                .map_or(0, |since| u128::from(monotonic.saturating_elapsed_since(*since)) / 1_000_000);
+            let may_work = wall_ms.max(mono_ms) < limit_ms;
             is_at_work || (may_work && !self.is_unwanted(run))
         })
     }
@@ -583,15 +591,16 @@ impl AutomationService {
         unwanted.flat_map(|run| &run.cloud_jobs).filter(|linked| !linked.state.is_terminal()).map(|linked| &linked.job)
     }
 
-    /// What a tick at `now` has to do (signed-out / account-less view). Changes nothing.
-    pub fn due_at(&self, now: UtcTimestamp, zone: &LocalZone) -> DueWork {
-        self.due_at_for(now, zone, None)
+    /// What a tick at `clock` has to do (signed-out / account-less view). Changes nothing.
+    pub fn due_at(&self, clock: &dyn ClockPort, zone: &LocalZone) -> DueWork {
+        self.due_at_for(clock, zone, None)
     }
 
-    /// What a tick at `now` has to do for `account`. Waiting runs of another account stay frozen and do not trigger
+    /// What a tick at `clock` has to do for `account`. Waiting runs of another account stay frozen and do not trigger
     /// an engine start under `account`.
-    pub fn due_at_for(&self, now: UtcTimestamp, zone: &LocalZone, account: Option<&AccountId>) -> DueWork {
-        let is_taken = self.is_taken(now, account);
+    pub fn due_at_for(&self, clock: &dyn ClockPort, zone: &LocalZone, account: Option<&AccountId>) -> DueWork {
+        let now = clock.now_utc();
+        let is_taken = self.is_taken(clock, account);
         let mut due = match self
             .document
             .runs
@@ -604,16 +613,30 @@ impl AutomationService {
             Some(_) => DueWork::Waits,
             None => DueWork::Nothing,
         };
-        for entry in self.document.tasks.iter().filter(|entry| entry.task.next_due.is_some_and(|next| next <= now)) {
+        for entry in self.document.tasks.iter().filter(|entry| entry.task.next_due.is_some()) {
             let task = &entry.task;
-            let starts = matches!(evaluate(&task.schedule_state(), now, zone).action, DueAction::Fire(_))
-                && !entry.asks_for_no_sandbox()
-                && self.in_line(&task.id, account).is_none();
-            if starts && !is_taken {
-                return DueWork::Start;
-            }
-            if due == DueWork::Nothing {
-                due = DueWork::Passed;
+            let decision = evaluate(&task.schedule_state(), now, zone);
+            match decision.action {
+                DueAction::Fire(_) => {
+                    let starts = !entry.asks_for_no_sandbox() && self.in_line(&task.id, account).is_none();
+                    if starts && !is_taken {
+                        return DueWork::Start;
+                    }
+                    if due == DueWork::Nothing {
+                        due = DueWork::Passed;
+                    }
+                }
+                DueAction::SkipMissed { .. } => {
+                    if due == DueWork::Nothing {
+                        due = DueWork::Passed;
+                    }
+                }
+                DueAction::Wait if decision.next_due != task.next_due => {
+                    if due == DueWork::Nothing {
+                        due = DueWork::Passed;
+                    }
+                }
+                DueAction::Wait => {}
             }
         }
         due
@@ -791,6 +814,28 @@ impl AutomationService {
         }
     }
 
+    /// Re-evaluates future `next_due` cursors against `ctx.clock` and pulls back any schedule left past its
+    /// next slot after a wall-clock setback. Persists only when at least one cursor changed.
+    pub fn realign_schedules(&mut self, ctx: &AutomationContext<'_>) {
+        let now = ctx.clock.now_utc();
+        let mut moved = false;
+        for TaskEntry { task, .. } in &mut self.document.tasks {
+            if task.next_due.is_some_and(|due| due > now) {
+                let decision = evaluate(&task.schedule_state(), now, ctx.zone);
+                if decision.next_due != task.next_due {
+                    if matches!(task.schedule, ScheduleSpec::Interval { .. }) && task.anchor > now {
+                        task.anchor = now;
+                    }
+                    task.next_due = decision.next_due;
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            self.persist(ctx).ok();
+        }
+    }
+
     /// Evaluates every schedule at the clock's instant and starts what is due, one after the other in the order
     /// it came: a run that finds another one at work waits on record. A slot is used up only together with its
     /// recorded run: when the run cannot be recorded, the task's due cursor stays as it was and the next tick
@@ -901,14 +946,11 @@ impl AutomationService {
             message_id: ctx.ids.mint_message_id()?,
         };
         let now = ctx.clock.now_utc();
-        let has_waiting = self
-            .document
-            .runs
-            .iter()
-            .any(|run| run.phase.is_waiting() && run.is_of_account(current.as_ref()));
+        let has_waiting =
+            self.document.runs.iter().any(|run| run.phase.is_waiting() && run.is_of_account(current.as_ref()));
         let phase = if refused {
             RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused }
-        } else if self.is_taken(now, current.as_ref()) || has_waiting {
+        } else if self.is_taken(ctx.clock, current.as_ref()) || has_waiting {
             RunPhase::Queued
         } else if ctx.unattended.takes_runs() {
             RunPhase::PendingStage
@@ -952,12 +994,9 @@ impl AutomationService {
     /// takes it (I-46). Waiting runs claimed by any other account stay frozen with their original `run_id`.
     fn start_waiting(&mut self, report: &mut TickReport, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
         let current = ctx.unattended.current_account();
-        while !self.is_taken(ctx.clock.now_utc(), current.as_ref()) {
-            let Some(next) = self
-                .document
-                .runs
-                .iter_mut()
-                .find(|run| run.phase.is_waiting() && run.is_of_account(current.as_ref()))
+        while !self.is_taken(ctx.clock, current.as_ref()) {
+            let Some(next) =
+                self.document.runs.iter_mut().find(|run| run.phase.is_waiting() && run.is_of_account(current.as_ref()))
             else {
                 break;
             };
@@ -987,7 +1026,7 @@ impl AutomationService {
             automation: run.automation.clone(),
             workspace_directory: workspace_directory.clone(),
             prompt: entry.task.prompt.clone(),
-            model: entry.options.model.clone(),
+            model: entry.options.model.clone().or_else(|| ctx.unattended.default_model()),
             delivery: PromptDelivery::Queue,
             resume: false,
         };
@@ -1003,6 +1042,7 @@ impl AutomationService {
             self.tell_unattended(ctx);
             return Err(error);
         }
+        self.seen_since.insert(run_id.clone(), ctx.clock.monotonic());
         match engine.stage(&request) {
             Ok(()) => {
                 self.has_arrived(&run_id);
@@ -1066,6 +1106,9 @@ impl AutomationService {
         let waits = matches!(outcome, TurnOutcome::Completed { .. }) || self.is_unwanted(run);
         let waits = waits && run.waits_for_cloud(&BTreeSet::new());
         let phase = if waits { run.waiting_for_cloud(None) } else { RunPhase::settled(outcome) };
+        if phase.is_sent() {
+            self.seen_since.entry(run_id.clone()).or_insert_with(|| ctx.clock.monotonic());
+        }
         self.has_arrived(run_id);
         self.set_phase(run_id, phase, ctx);
         Ok(self.phase_of(run_id))
@@ -1107,6 +1150,8 @@ impl AutomationService {
     /// Startup pass: probes every unfinished run read-only and records what the engine holds.
     /// Nothing is staged, steered or cancelled here; the engine only hears which runs are unattended.
     pub fn recover_on_startup(&mut self, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
+        self.note_seen_sent(ctx.clock.monotonic());
+        self.realign_schedules(ctx);
         let looked_up = self.look_up_unfinished(&BTreeSet::new(), ctx);
         self.tell_unattended(ctx);
         looked_up.into_iter().map(|(run, _)| run).collect()
@@ -1120,6 +1165,7 @@ impl AutomationService {
     /// An engine that took the place of another one is told here which runs are unattended, and
     /// nothing is steered on one that does not confirm it.
     pub fn follow(&mut self, abandoned: &BTreeSet<CloudJobId>, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
+        self.note_seen_sent(ctx.clock.monotonic());
         let current = ctx.unattended.current_account();
         // A state that still cannot be written stays marked as unsaved.
         self.flush(ctx).ok();
@@ -1187,8 +1233,7 @@ impl AutomationService {
     }
 
     fn unfinished_unwanted(&self, account: Option<&AccountId>) -> Vec<AutomationRunId> {
-        let unfinished =
-            self.document.runs.iter().filter(|run| !run.phase.is_terminal() && run.is_of_account(account));
+        let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal() && run.is_of_account(account));
         unfinished.filter(|run| self.is_unwanted(run)).map(|run| run.run_id.clone()).collect()
     }
 
@@ -1288,6 +1333,12 @@ impl AutomationService {
         let previous_due = task.next_due;
         let decision = evaluate(&task.schedule_state(), now, ctx.zone);
         if let Some(task) = self.task_mut(id) {
+            if matches!(task.schedule, ScheduleSpec::Interval { .. })
+                && task.anchor > now
+                && decision.next_due != previous_due
+            {
+                task.anchor = now;
+            }
             task.next_due = decision.next_due;
         }
         match decision.action {
@@ -1449,9 +1500,21 @@ impl AutomationService {
         }
     }
 
+    /// Records a monotonic observation baseline for every unfinished sent run and drops entries
+    /// for runs that are no longer sent.
+    fn note_seen_sent(&mut self, now: MonotonicInstant) {
+        let active: BTreeSet<AutomationRunId> =
+            self.document.runs.iter().filter(|run| run.phase.is_sent()).map(|run| run.run_id.clone()).collect();
+        self.seen_since.retain(|id, _| active.contains(id));
+        for id in active {
+            self.seen_since.entry(id).or_insert(now);
+        }
+    }
+
     /// Notes the end of a run for whoever tells the user. One the user stopped is no news.
     fn has_ended(&mut self, run_id: &AutomationRunId) {
         self.at_work.remove(run_id);
+        self.seen_since.remove(run_id);
         let Some(run) = self.run(run_id).filter(|run| run.phase != RunPhase::Cancelled) else { return };
         let Some(entry) = self.entry(&run.automation) else { return };
         let ended = EndedRun { run: run.clone(), name: entry.task.name.clone(), notify: entry.options.notify };

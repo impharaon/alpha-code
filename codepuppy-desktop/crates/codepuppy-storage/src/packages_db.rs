@@ -9,6 +9,7 @@
 //! (the runtime snapshot) are published and [`PackagesDb::finish`] marks it `done`.
 
 mod files;
+mod ledger;
 mod records;
 mod schema;
 mod skills;
@@ -33,6 +34,7 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::key::package_folder;
+use codepuppy_extensions::recovery::{IncompleteTxState, LeftOverAction, decide_left_over_tx};
 use codepuppy_extensions::secrets::{MAX_SECRET_BYTES, PackageCredential, SecretNeed, SecretOutcome};
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
@@ -40,6 +42,9 @@ use rusqlite::{
 };
 
 pub use files::{PackageCommitError, PackageTree, project_skills, write_tree};
+pub use ledger::{
+    CommittedLedgerRead, LedgerRecovery, LedgerStoreError, PackagesLedgerStore, PublishError, RecoveredLedger,
+};
 pub use records::{
     ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
     GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponent,
@@ -307,6 +312,10 @@ impl RecoveryReport {
     /// The ledger is fully recovered; the startup runtime snapshot may be published from it.
     pub const fn proof(&self) -> &LedgerCommit {
         &self.proof
+    }
+
+    pub(super) fn into_parts(self) -> (Vec<CommittedTx>, LedgerCommit) {
+        (self.pending, self.proof)
     }
 }
 
@@ -1032,19 +1041,31 @@ impl PackagesDb {
         for (id, state, staging_dir, after_json) in rows {
             let tx_id = TxId::parse(id)?;
             let expected = self.staging.join(tx_id.as_str());
-            if state == "prepared" {
-                if staging_dir.as_deref().is_some_and(|dir| Path::new(dir) != expected) {
-                    return Err(PackagesDbError::Integrity);
-                }
-                cleanup.absorb(self.abort(&PreparedTx { tx_id: tx_id.clone(), staging: expected }, at)?);
-                aborted.push(tx_id);
+            let tx_state = if state == "prepared" {
+                IncompleteTxState::Prepared
             } else {
-                let staging = staging_dir.map(PathBuf::from);
-                if staging.as_ref().is_some_and(|dir| *dir != expected) {
-                    return Err(PackagesDbError::Integrity);
-                }
                 let after = AfterCommit::decode(&after_json)?;
-                pending.push(CommittedTx { tx_id, staging, after, proof: LedgerCommit(()) });
+                IncompleteTxState::Committed {
+                    runtime_snapshot: after.runtime_snapshot,
+                    collect_garbage: after.collect_garbage,
+                }
+            };
+            match decide_left_over_tx(tx_state) {
+                LeftOverAction::Undo => {
+                    if staging_dir.as_deref().is_some_and(|dir| Path::new(dir) != expected) {
+                        return Err(PackagesDbError::Integrity);
+                    }
+                    cleanup.absorb(self.abort(&PreparedTx { tx_id: tx_id.clone(), staging: expected }, at)?);
+                    aborted.push(tx_id);
+                }
+                LeftOverAction::Finish { republish, sweep } => {
+                    let staging = staging_dir.map(PathBuf::from);
+                    if staging.as_ref().is_some_and(|dir| *dir != expected) {
+                        return Err(PackagesDbError::Integrity);
+                    }
+                    let after = AfterCommit { runtime_snapshot: republish, collect_garbage: sweep };
+                    pending.push(CommittedTx { tx_id, staging, after, proof: LedgerCommit(()) });
+                }
             }
         }
         cleanup.absorb(self.collect_garbage()?);

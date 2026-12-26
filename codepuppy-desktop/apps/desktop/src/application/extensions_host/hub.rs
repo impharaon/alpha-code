@@ -16,7 +16,7 @@ impl ExtensionsHost {
     /// What is installed and what can be, as the engine's own tools list it for `request`.
     pub fn hub_view(&self, request: &HubViewRequest, language: &str) -> HubViewReply {
         let mut warnings = Vec::new();
-        if let Ledger::Unavailable(error) = &self.ledger {
+        if let Some(error) = self.store.unavailable_error() {
             warnings.push(format!("package ledger unreadable: {error}"));
         }
         if self.shelf.packages.is_empty() {
@@ -97,7 +97,7 @@ impl ExtensionsHost {
     /// The state and next actions of the packages that apply at `request.directory`, in the words of
     /// `extension-status-projection.ts`.
     pub fn hub_status(&self, request: &HubStatusRequest, language: &str) -> HubStatusReply {
-        if let Ledger::Unavailable(error) = &self.ledger {
+        if let Some(error) = self.store.unavailable_error() {
             return HubStatusReply::Failed { error: format!("package ledger unreadable: {error}") };
         }
         let asked = |row: &&PackageView| {

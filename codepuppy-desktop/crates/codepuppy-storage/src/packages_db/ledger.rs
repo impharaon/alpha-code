@@ -1,0 +1,283 @@
+//! Lifecycle, reading, backup, snapshot publication and crash recovery of one data root's
+//! extensions ledger (`packages.db` + `extension-runtime-snapshot.json`).
+//!
+//! Owns the storage state machine (`NotCreated` / `Open` / `Unavailable`) so application hosts
+//! never hold raw SQLite handles or duplicate recovery/read/publish plumbing.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+
+use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
+use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
+use codepuppy_contracts::storage::StorageFailure;
+
+use super::{
+    CommittedTx, ConnectionRecord, HostCodeAttemptRecord, LedgerCommit, LedgerPackage, PackagesDb, PackagesDbError,
+    QuarantinedPackage, RuntimeSnapshotInputs, TrustDecision,
+};
+use crate::domain_stores::ExtensionRuntimeSnapshotStore;
+use crate::runtime_snapshot::ExtensionRuntimeSnapshotV1;
+
+/// What startup recovery found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LedgerRecovery {
+    /// Interrupted transactions rolled back; none of their rows ever became visible.
+    pub aborted: usize,
+    /// Committed transactions whose runtime snapshot was republished and then finished.
+    pub republished: usize,
+}
+
+/// Raw rows read from the ledger in one pass for domain projection.
+#[derive(Clone, Debug)]
+pub struct CommittedLedgerRead {
+    pub packages: Vec<LedgerPackage>,
+    pub trust: BTreeMap<ProjectId, TrustDecision>,
+    pub snapshot: ExtensionRuntimeSnapshotV1,
+    pub connections: Vec<ConnectionRecord>,
+    pub builtin_json: Option<String>,
+}
+
+/// What storage recovered and read on startup or lazy creation, handed to the domain to interpret.
+#[derive(Debug)]
+pub struct RecoveredLedger {
+    pub read: CommittedLedgerRead,
+    pub proof: LedgerCommit,
+    pub pending: Vec<CommittedTx>,
+    pub quarantined: Vec<QuarantinedPackage>,
+    pub left_attempts: Vec<HostCodeAttemptRecord>,
+}
+
+/// Distinguishes a ledger that failed to open/recover from a subsequent ledger query failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerStoreError {
+    Unavailable(PackagesDbError),
+    Ledger(PackagesDbError),
+}
+
+/// Why publishing the runtime snapshot and projecting live skills did not succeed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishError {
+    FilesUnwritten(MutationFailure<StorageFailure>),
+    SnapshotUnpublished,
+}
+
+enum Ledger {
+    NotCreated,
+    Open(Box<PackagesDb>),
+    Unavailable(PackagesDbError),
+}
+
+/// Storage-owned handle over one data root's `packages.db` and runtime snapshot store.
+pub struct PackagesLedgerStore {
+    ledger: Ledger,
+    create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError> + Send>,
+    snapshot: ExtensionRuntimeSnapshotStore,
+    plugin_data: Option<PathBuf>,
+    recovery: LedgerRecovery,
+    manifest_scans: Cell<u64>,
+}
+
+impl PackagesLedgerStore {
+    /// Wraps an already-probed ledger handle and its lazy creation closure.
+    pub fn open(
+        existing: Result<Option<PackagesDb>, PackagesDbError>,
+        create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError> + Send>,
+        snapshot: ExtensionRuntimeSnapshotStore,
+        plugin_data: Option<PathBuf>,
+    ) -> Self {
+        let ledger = match existing {
+            Ok(Some(db)) => Ledger::Open(Box::new(db)),
+            Ok(None) => Ledger::NotCreated,
+            Err(error) => Ledger::Unavailable(error),
+        };
+        Self {
+            ledger,
+            create,
+            snapshot,
+            plugin_data,
+            recovery: LedgerRecovery::default(),
+            manifest_scans: Cell::new(0),
+        }
+    }
+
+    pub const fn is_not_created(&self) -> bool {
+        matches!(self.ledger, Ledger::NotCreated)
+    }
+
+    pub const fn is_unreadable(&self) -> bool {
+        matches!(self.ledger, Ledger::Unavailable(_))
+    }
+
+    pub const fn unavailable_error(&self) -> Option<PackagesDbError> {
+        match self.ledger {
+            Ledger::Unavailable(error) => Some(error),
+            Ledger::NotCreated | Ledger::Open(_) => None,
+        }
+    }
+
+    pub fn mark_unavailable(&mut self, error: PackagesDbError) {
+        self.ledger = Ledger::Unavailable(error);
+    }
+
+    pub const fn recovery(&self) -> LedgerRecovery {
+        self.recovery
+    }
+
+    pub const fn manifest_scans(&self) -> u64 {
+        self.manifest_scans.get()
+    }
+
+    /// The open ledger, or `None` when this data root has none yet.
+    pub fn existing(&self) -> Result<Option<&PackagesDb>, PackagesDbError> {
+        match &self.ledger {
+            Ledger::Open(db) => Ok(Some(db)),
+            Ledger::NotCreated => Ok(None),
+            Ledger::Unavailable(error) => Err(*error),
+        }
+    }
+
+    /// Creates and recovers the ledger on the first write when `NotCreated`, returning the initial
+    /// [`RecoveredLedger`] if creation occurred so the caller can align domain state.
+    pub fn ensure_open(
+        &mut self,
+        at: UtcTimestamp,
+        trust_prompt_version: u32,
+    ) -> Result<Option<RecoveredLedger>, PackagesDbError> {
+        if matches!(self.ledger, Ledger::NotCreated) {
+            self.ledger = match (self.create)() {
+                Ok(db) => Ledger::Open(Box::new(db)),
+                Err(error) => return Err(error),
+            };
+            if let Some(recovered) = self.recover(at, false, trust_prompt_version) {
+                return Ok(Some(recovered));
+            }
+        }
+        match &self.ledger {
+            Ledger::Open(_) => Ok(None),
+            Ledger::NotCreated => Err(PackagesDbError::InvalidInput),
+            Ledger::Unavailable(error) => Err(*error),
+        }
+    }
+
+    /// Whether `id` was preinstalled and later uninstalled by the user.
+    pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, LedgerStoreError> {
+        let Some(db) = self.existing().map_err(LedgerStoreError::Unavailable)? else { return Ok(false) };
+        db.is_tombstoned(id).map_err(LedgerStoreError::Ledger)
+    }
+
+    /// Writes a consistent online copy of the open ledger into the backups directory, or `None`
+    /// when no ledger exists yet.
+    pub fn back_up(&self, at: UtcTimestamp) -> Result<Option<PathBuf>, LedgerStoreError> {
+        let Some(db) = self.existing().map_err(LedgerStoreError::Unavailable)? else { return Ok(None) };
+        db.backup(at).map(Some).map_err(LedgerStoreError::Ledger)
+    }
+
+    /// Reads the committed rows and the runtime snapshot they derive, or `None` if no ledger is open.
+    pub fn read_committed(&self, trust_prompt_version: u32) -> Result<Option<CommittedLedgerRead>, PackagesDbError> {
+        let Ledger::Open(db) = &self.ledger else { return Ok(None) };
+        self.read_from(db, trust_prompt_version).map(Some)
+    }
+
+    fn read_from(&self, db: &PackagesDb, trust_prompt_version: u32) -> Result<CommittedLedgerRead, PackagesDbError> {
+        let packages = db.installed_packages()?;
+        self.manifest_scans.set(self.manifest_scans.get() + packages.len() as u64);
+        let mut trust = BTreeMap::new();
+        for package in &packages {
+            if let InstallScope::Project { project_id } = &package.key.scope
+                && let Some(record) = db.project_trust(project_id)?
+            {
+                trust.insert(project_id.clone(), record.decision);
+            }
+        }
+        let plugin_data = self.plugin_data.as_deref().ok_or(PackagesDbError::InvalidInput)?;
+        let unavailable = HashSet::new();
+        let snapshot = db.runtime_snapshot(&RuntimeSnapshotInputs {
+            plugin_data,
+            // Only per-platform trees depend on the host, and admission refuses them.
+            platform: None,
+            trust_prompt_version,
+            unavailable_entries: &unavailable,
+        })?;
+        let connections = db.connections()?;
+        let builtin_json = db.builtin_policy()?;
+        Ok(CommittedLedgerRead { packages, trust, snapshot, connections, builtin_json })
+    }
+
+    /// Runs ledger crash recovery and reads the committed rows plus (on `startup`) persisted
+    /// quarantines and host-code attempts left under way. Transitions to `Unavailable` on failure.
+    pub fn recover(&mut self, at: UtcTimestamp, startup: bool, trust_prompt_version: u32) -> Option<RecoveredLedger> {
+        let report = match &self.ledger {
+            Ledger::Open(db) => db.recover_incomplete_transactions(at),
+            Ledger::NotCreated | Ledger::Unavailable(_) => return None,
+        };
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                self.ledger = Ledger::Unavailable(error);
+                return None;
+            }
+        };
+        self.recovery.aborted += report.aborted.len();
+        let first_read = match &self.ledger {
+            Ledger::Open(db) => self.read_from(db, trust_prompt_version).and_then(|read| {
+                let (quarantined, left_attempts) = if startup {
+                    (db.load_quarantined_packages()?, db.host_code_attempts_under_way()?)
+                } else {
+                    Default::default()
+                };
+                Ok((read, quarantined, left_attempts))
+            }),
+            Ledger::NotCreated | Ledger::Unavailable(_) => return None,
+        };
+        let (read, quarantined, left_attempts) = match first_read {
+            Ok(read) => read,
+            Err(error) => {
+                self.ledger = Ledger::Unavailable(error);
+                return None;
+            }
+        };
+        let (pending, proof) = report.into_parts();
+        Some(RecoveredLedger { read, proof, pending, quarantined, left_attempts })
+    }
+
+    /// Projects live skills, publishes the committed runtime snapshot, and sweeps stale skill dirs.
+    pub fn publish(&self, proof: &LedgerCommit, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), PublishError> {
+        let Ledger::Open(db) = &self.ledger else { return Err(PublishError::SnapshotUnpublished) };
+        db.project_skills(snapshot).map_err(PublishError::FilesUnwritten)?;
+        self.snapshot.publish_typed(proof, snapshot).map_err(|_| PublishError::SnapshotUnpublished)?;
+        db.sweep_skills(snapshot);
+        Ok(())
+    }
+
+    /// Republishes and finishes every committed transaction returned by recovery.
+    pub fn finish_pending(
+        &mut self,
+        pending: Vec<CommittedTx>,
+        snapshot: &ExtensionRuntimeSnapshotV1,
+        at: UtcTimestamp,
+    ) {
+        for committed in pending {
+            if self.publish(committed.proof(), snapshot).is_ok()
+                && let Ledger::Open(db) = &self.ledger
+                && db.finish(committed, at).is_ok()
+            {
+                self.recovery.republished += 1;
+            }
+        }
+    }
+
+    /// Publishes an empty snapshot when no ledger has been created yet.
+    pub fn tell_nothing_installed(&self) {
+        if matches!(self.ledger, Ledger::NotCreated) {
+            self.snapshot.publish_nothing_installed().ok();
+        }
+    }
+
+    /// Sweeps files unpacked for an install that did not commit.
+    pub fn sweep_uncommitted(&self, at: UtcTimestamp) {
+        if let Ledger::Open(db) = &self.ledger {
+            db.recover_incomplete_transactions(at).ok();
+        }
+    }
+}

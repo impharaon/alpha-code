@@ -24,7 +24,7 @@ impl HostCore {
                 sidebar_binding::customization(shown, self.extensions.listed(), project.as_ref(), language)
             }
             SurfaceMode::Automations => {
-                sidebar_binding::automations(&self.automation_side(state), self.kernel.clock.now_utc())
+                sidebar_binding::automations(&self.automation_side(state, settings), self.kernel.clock.now_utc())
             }
             SurfaceMode::Settings => {
                 let (section, problems) = (state.parts.settings().section(), self.problems(state).len());

@@ -519,8 +519,8 @@ impl HostCore {
         &mut self,
         act: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<T, AutomationError>,
     ) -> Result<T, AutomationError> {
-        self.sync_automation_context();
         self.finish_jobs();
+        self.sync_automation_context();
         self.kernel.redraw();
         let writes = Arc::clone(&self.kernel.writes);
         let _writing = writes.enter(|_| {});
@@ -558,15 +558,23 @@ impl HostCore {
         }
     }
 
-    /// Hands the current start-admissibility facts into `codepuppy-automation`.
-    fn sync_automation_context(&self) {
-        let settings = self.settings.shared_snapshot();
-        let saved = saved_default(&settings);
-        let default_model = self.resolved_automation_model(&settings);
-        let engine_takes_runs = self.server.engine().is_none_or(|engine| {
-            let demand = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
-            !engine.is_outdated_at_work(demand)
-        });
+    /// Hands the current start-admissibility facts into `codepuppy-automation` using `settings`.
+    /// On a frame (`on_frame == true`), never reads `self.settings` again and never probes the engine activator.
+    fn sync_automation_context_with(&self, settings: &SettingsSnapshot, on_frame: bool) {
+        let saved = saved_default(settings);
+        let default_model = self.resolved_automation_model(settings);
+        let has_local_work =
+            self.automation.view.service().is_some_and(|s| s.tasks().next().is_some() || !s.snapshot().runs.is_empty());
+        let engine_takes_runs = if on_frame {
+            self.automation.view.engine_takes_runs()
+        } else if !has_local_work {
+            true
+        } else {
+            self.server.engine().is_none_or(|engine| {
+                let demand = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+                !engine.is_outdated_at_work(demand)
+            })
+        };
         let facts = StartFacts {
             account_known: self.start.account_known(),
             account: self.account.signed_in(),
@@ -578,6 +586,10 @@ impl HostCore {
             ..StartFacts::default()
         };
         self.automation.view.sync_context(self.account.epoch(), self.account.is_sign_in_unreadable(), facts);
+    }
+
+    fn sync_automation_context(&self) {
+        self.sync_automation_context_with(&self.settings.shared_snapshot(), false);
     }
 
     fn resolved_automation_model(&self, settings: &SettingsSnapshot) -> Option<EngineModelRef> {
@@ -847,22 +859,23 @@ impl HostCore {
         state: &WindowState,
         settings: &SettingsSnapshot,
     ) -> feature_automation::ViewProps {
-        self.shown_automations(state, self.resolved_automation_model(settings), automation_binding::props)
+        self.shown_automations(state, settings, self.resolved_automation_model(settings), automation_binding::props)
     }
 
-    /// The automations as the sidebar of `state` lists them.
-    pub(super) fn automation_side(&self, state: &WindowState) -> SideView {
-        self.shown_automations(state, None, automation_binding::side)
+    /// The automations as the sidebar of `state` lists them under `settings`.
+    pub(super) fn automation_side(&self, state: &WindowState, settings: &SettingsSnapshot) -> SideView {
+        self.shown_automations(state, settings, None, automation_binding::side)
     }
 
     /// What `word` makes of the automations as the window of `state` shows them, when new chats have `model`.
     fn shown_automations<T>(
         &self,
         state: &WindowState,
+        settings: &SettingsSnapshot,
         model: Option<EngineModelRef>,
         word: impl Fn(&automation_binding::Shown<'_>) -> T,
     ) -> T {
-        self.sync_automation_context();
+        self.sync_automation_context_with(settings, true);
         let (jobs, account) = (self.cloud.host().read(), self.cloud_account());
         word(&automation_binding::Shown {
             view: &self.automation.view,
@@ -1032,31 +1045,31 @@ impl DesktopHost {
     /// of its data root starts none.
     pub fn tick_automations(&self) -> Result<usize, HostError> {
         let mut core = self.core.borrow_mut();
+        core.finish_jobs();
         let Some(owner) = core.kernel.root_ownership() else { return Ok(0) };
-        let held = if !core.models.is_known() {
-            let needs_engine =
-                core.server.engine().cloned().filter(|_| {
-                    let clock = core.kernel.clock.as_ref();
-                    let account = core.account.signed_in();
-                    core.automation.view.zone().and_then(|zone| {
-                        Some(core.automation.view.service()?.due_at_for(clock, zone, account.as_ref()))
-                    }) == Some(DueWork::Start)
-                });
-            let held = match needs_engine {
-                Some(engine) => {
-                    let demand =
-                        EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
-                    let held = engine
-                        .request_blocking(LeaseOwner::Application, demand)
-                        .map_err(|_| AutomationError::EngineOffline)?;
-                    Some(EngineHold::new(engine, held))
-                }
-                None => None,
-            };
-            core.engine_registered();
-            held
-        } else {
-            None
+        let needs_engine = core.server.engine().cloned().filter(|engine| {
+            let ask = EngineAsk::Start(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+            if ask.demand(engine).is_none() && core.models.is_known() {
+                return false;
+            }
+            let clock = core.kernel.clock.as_ref();
+            let account = core.account.signed_in();
+            core.automation
+                .view
+                .zone()
+                .and_then(|zone| Some(core.automation.view.service()?.due_at_for(clock, zone, account.as_ref())))
+                == Some(DueWork::Start)
+        });
+        let held = match needs_engine {
+            Some(engine) => {
+                let demand = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+                let held = engine
+                    .request_blocking(LeaseOwner::Application, demand)
+                    .map_err(|_| AutomationError::EngineOffline)?;
+                core.engine_registered();
+                Some(EngineHold::new(engine, held))
+            }
+            None => None,
         };
         let result = core.automation_inline(|host, ids, clock| host.tick(&owner, ids, clock));
         drop(held);
@@ -3961,7 +3974,7 @@ mod tests {
         rest(&host);
         let listed = |window: WindowId| {
             let core = host.core.borrow();
-            let list = core.automation_side(core.windows.get(&window).unwrap()).list;
+            let list = core.automation_side(core.windows.get(&window).unwrap(), &core.settings.shared_snapshot()).list;
             let feature_automation::SideList::Tasks(rows) = list else { panic!("{list:?}") };
             rows.into_iter().map(|row| (row.name, row.status, row.detail)).collect::<Vec<_>>()
         };

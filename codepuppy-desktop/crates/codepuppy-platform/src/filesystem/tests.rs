@@ -1001,3 +1001,51 @@ fn stamped_same_length_and_mtime_restored_edits_stay_on_revert_and_stage() {
     assert_eq!(read(&f259.path), "back03\n");
     assert_eq!(&*staged(&f259.path), b"staged\n");
 }
+
+/// Codex Finding 4: when another writer modifies the file between `stage`'s check and git reading it,
+/// `stage` returns `Err(GitError::Changed)` AND the unseen content must NEVER enter `.git/index`
+/// (`git show :file` stays as before), while another process's index changes to other paths stay intact.
+#[test]
+fn repro_codex_4_stage_conflict_never_puts_unseen_content_into_git_index() {
+    let files = [("a.txt", "staged-a\n"), ("other.txt", "staged-other\n"), (".gitattributes", "a.txt filter=race\n")];
+    let (scratch, git) = repository("codex-4-stage-index", &files);
+    put(&scratch, "a.txt", "seen-a\n");
+    put(&scratch, "other.txt", "next-other\n");
+    let listed = git.changes().unwrap();
+    let seen_a = listed.iter().find(|c| c.path == "a.txt").unwrap().seen.clone();
+    let seen_other = listed.iter().find(|c| c.path == "other.txt").unwrap().seen.clone();
+
+    // Another caller stages `other.txt` into the index first; that index update must survive.
+    git.stage("other.txt", seen_other.as_ref()).unwrap();
+    let index_bytes = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+    assert_eq!(index_bytes("other.txt"), b"next-other\n");
+
+    // Editor overwrites `a.txt` with `unseen-b\n` while git's clean filter runs on `a.txt`.
+    let filter = "printf 'unseen-b\\n' > a.txt.tmp && mv a.txt.tmp a.txt && cat a.txt";
+    assert!(git.run(&["config", "filter.race.clean", filter], GIT_READ_TIMEOUT).unwrap().0.success());
+
+    assert_eq!(git.stage("a.txt", seen_a.as_ref()), Err(GitError::Changed));
+    assert_eq!(std::fs::read_to_string(scratch.path().join("a.txt")).unwrap(), "unseen-b\n");
+    assert_eq!(
+        index_bytes("a.txt"),
+        b"staged-a\n",
+        "unseen content must never enter .git/index when stage reports Changed"
+    );
+    assert_eq!(index_bytes("other.txt"), b"next-other\n", "other index changes must stay");
+
+    // Once the user refreshes and sees `unseen-b\n` (with normal clean filter), staging stages `unseen-b\n`
+    // for that path only while `other.txt` stays as staged.
+    assert!(git.run(&["config", "filter.race.clean", "cat"], GIT_READ_TIMEOUT).unwrap().0.success());
+    let seen_b = git.changes().unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
+    git.stage("a.txt", seen_b.as_ref()).unwrap();
+    assert_eq!(index_bytes("a.txt"), b"unseen-b\n");
+    assert_eq!(index_bytes("other.txt"), b"next-other\n");
+
+    // Also verify staging inside a subdirectory workspace (`prefix == "sub/"`) updates `:sub/sub.txt`.
+    put(&scratch, "sub/sub.txt", "sub-seen\n");
+    let sub_root = CanonicalDirectory::new(scratch.path().join("sub").to_str().unwrap()).unwrap();
+    let sub_git = WorkspaceGit::new(sub_root).unwrap();
+    let sub_seen = sub_git.changes().unwrap().into_iter().find(|c| c.path == "sub.txt").unwrap().seen;
+    sub_git.stage("sub.txt", sub_seen.as_ref()).unwrap();
+    assert_eq!(index_bytes("sub/sub.txt"), b"sub-seen\n");
+}

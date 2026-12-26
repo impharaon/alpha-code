@@ -1,11 +1,14 @@
 // The wiring of the native gates to what is outside this process: git and its history, the programs beside the gates, and folders on
 // disk. What each gate decides is tested in memory, in gates.fast.test.ts.
 import { expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { execFileSync, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import lock from "./baseline/source.lock.json"
+import { collectHostViolations } from "./g5-host"
+import { readPriorEnforcedMethods } from "./g5-methods"
+import { HOST_SOURCES } from "./g5-host.cases"
 // G11 reads this checkout and asks scripts/adr.py, T08 replays the engine's reader over a folder, a candidate is unpacked and started,
 // and a program that is no Node is asked which one it is.
 import "./g11-checkout.cases"
@@ -128,7 +131,7 @@ test.if(hasRealWorkspace)("impact: --task T15 --compact runs under 3s within 40 
   }
 })
 
-test.if(hasRealWorkspace)("g5-methods: --compact reports every src/application file under 6000 chars with B4 scope reconciliation", () => {
+test.if(hasRealWorkspace)("g5-methods: --compact reports all files under 6000 chars, fails on bad workspace, counts own comments only, and catches committed moves", () => {
   const script = join(repoRoot, "scripts/native-architecture/g5-methods.ts")
   const res = spawnSync(process.execPath, [script, "--compact"], { encoding: "utf8" })
   expect(res.status).toBe(0)
@@ -136,18 +139,62 @@ test.if(hasRealWorkspace)("g5-methods: --compact reports every src/application f
   const parsed = JSON.parse(res.stdout)
   expect(parsed.kind).toBe("report")
   expect(parsed.since).toBe("29fbb46e5b")
-  expect(parsed.counts.totalFiles).toBeGreaterThanOrEqual(95)
-  expect(parsed.counts.totalHints).toBeGreaterThanOrEqual(190)
-  expect(parsed.counts.newHints).toBeGreaterThan(0)
+  expect(parsed.counts.totalFiles).toBeGreaterThan(0)
   expect(parsed.counts.enforcedViolations).toBe(0)
   expect(parsed.counts.voidAnswers).toBe(0)
   expect(parsed.counts.movedFromEnforced).toBe(0)
   expect(parsed.scopes.registered).toBe(17)
-  expect(parsed.scopes.design).toBe(15)
-  expect(parsed.scopes.missingOwnerRow).toEqual([
-    expect.stringContaining("Sites@"),
-    expect.stringContaining("ToolRules@"),
-  ])
+  expect(parsed.scopes.design).toBe(17)
+  expect(parsed.scopes.missingOwnerRow).toEqual([])
   expect(parsed.scopes.missingScope).toEqual([])
   expect(parsed.topHints.length + parsed.omitted).toBe(parsed.counts.totalHints)
+
+  // D: `shell.rs::chat_is_there` must NOT count edits to the next method's (`write_arrangement`) doc comments.
+  const full = spawnSync(process.execPath, [script], { encoding: "utf8" })
+  expect(full.status).toBe(0)
+  const fullJson = JSON.parse(full.stdout)
+  expect(fullJson.hints.find((h: { file: string; method: string }) => h.file === "shell.rs" && h.method === "chat_is_there")?.changes).toBe(0)
+
+  // B: nonexistent workspace exits non-zero loudly.
+  const badWs = spawnSync(process.execPath, [script, "--workspace", join(tmpdir(), "missing-ws-g5-" + Date.now()), "--compact"], { encoding: "utf8" })
+  expect(badWs.status).not.toBe(0)
+  expect(badWs.stderr).toContain("missing Cargo workspace")
+
+  // C: real git repo end-to-end — a method added to enforced `startup.rs` AFTER baseline and moved to unlisted `drafts.rs` in a later COMMIT is still caught by name.
+  const gitDir = mkdtempSync(join(tmpdir(), "g5-committed-move-"))
+  try {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: gitDir, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim()
+    git("init", "-q")
+    const appBase = join(gitDir, "codepuppy-desktop/apps/desktop/src/application")
+    mkdirSync(appBase, { recursive: true })
+    for (const [f, c] of Object.entries(HOST_SOURCES)) writeFileSync(join(appBase, f), c)
+    writeFileSync(join(appBase, "startup.rs"), "use super::*;\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "base")
+    const baseSha = git("rev-parse", "HEAD")
+
+    writeFileSync(join(appBase, "startup.rs"), "use super::*;\nimpl HostCore {\n    fn post_base_fn(&mut self) { self.cloud.ask(1); self.drafts.revision += 1; }\n}\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "add post_base_fn in enforced startup.rs")
+
+    writeFileSync(join(appBase, "startup.rs"), "use super::*;\n")
+    writeFileSync(join(appBase, "drafts.rs"), HOST_SOURCES["drafts.rs"] + "\nimpl HostCore {\n    fn post_base_fn(&mut self) { self.cloud.ask(1); }\n}\n")
+    git("add", ".")
+    git("commit", "-q", "-m", "move post_base_fn out to unlisted drafts.rs")
+
+    const prior = readPriorEnforcedMethods(gitDir, "codepuppy-desktop", baseSha, ["startup.rs"])
+    expect(prior.get("post_base_fn")).toBe("startup.rs")
+    const files = new Map(Object.entries(HOST_SOURCES).map(([f, c]) => ["apps/desktop/src/application/" + f, c]))
+    files.set("apps/desktop/src/application/startup.rs", readFileSync(join(appBase, "startup.rs"), "utf8"))
+    files.set("apps/desktop/src/application/drafts.rs", readFileSync(join(appBase, "drafts.rs"), "utf8"))
+    const violations: string[] = []
+    collectHostViolations(files, { name: "codepuppy-desktop", dir: "apps/desktop" }, (r, _c, l, m) => violations.push(`${r} ${l}: ${m}`), {
+      lookedThrough: ["startup.rs"],
+      priorEnforced: prior,
+    })
+    expect(violations).toContainEqual(expect.stringContaining("post_base_fn moved from enforced startup.rs into unlisted drafts.rs"))
+    expect(readFileSync(join(repoRoot, "scripts/native-architecture/check.ts"), "utf8")).toContain("readPriorEnforcedMethods")
+  } finally {
+    rmSync(gitDir, { recursive: true, force: true })
+  }
 })

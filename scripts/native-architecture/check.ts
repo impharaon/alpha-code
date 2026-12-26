@@ -94,6 +94,13 @@ if (wire) {
 }
 if (g5) console.log("G5 public module APIs checked across " + g5.crates + " crates")
 if (hostScopes) {
+  assert(
+    hostScopes.missingOwnerRow.length === 0 && hostScopes.missingScope.length === 0,
+    "G5 host scopes drift vs design §6.14: missing owner rows=" +
+      (hostScopes.missingOwnerRow.map(s => s.name).join(", ") || "none") +
+      "; missing scopes=" +
+      (hostScopes.missingScope.map(s => s.group).join(", ") || "none"),
+  )
   console.log(
     "G5 host scopes:", hostScopes.registered.length, "registered,", hostScopes.design.length, "in design §6.14;",
     "missing owner rows:", hostScopes.missingOwnerRow.map(s => s.name).join(", ") || "none",

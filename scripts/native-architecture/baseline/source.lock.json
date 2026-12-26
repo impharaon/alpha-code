@@ -3,23 +3,23 @@
   "planSource": "docs/specs/codepuppy-native-upgrade/plan.md",
   "planSha256": "77594ef5dddddf32d38be7f170a3b1102e3356a0ff75a9a57809f64d19a5992a",
   "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
-  "designSha256": "1b1e673a47a8fc50a2c39cc0a1ce5f44104db5d6941ec59e87110299ad846bfd",
-  "commit": "4a69bd12547f29b9958857a0ab2fd7f280cf0015",
+  "designSha256": "022db3fba7b7b4161c128f7cbb78c5187ebb562dfe734b0de82ab4d169add66f",
+  "commit": "ddb958e1d445ff5fa6970068170b8aa5dc2a4173",
   "files": {
-    "architecture.json": "a84751d28e20e17f864d5548d765f68b03309790f4b38f93af38854b8461b644",
+    "architecture.json": "9fa8ba45a0e51b0859f42a6b2c10530270293ec6b0e9f2c2230cfab03eca417c",
     "contracts.json": "773d732c7e323e8caec7f95ff99b380f6ac84e41475a4415f6bf6f73d331b2a0",
     "recovery.json": "b12109f03206005ce008146181907ebef55eef89d29b1b68896d78f68e5abc7d",
     "settings.example.json": "87fb6a8d31bf9f3ef41ee7b24f0e0d405f6baf451d981ba90678ac8c0195b84a",
-    "verify_contracts.mjs": "6cd0820f9f3f11ede8a9d7ad5e709938986510170b32dd39ee4dc65b02c773e7",
+    "verify_contracts.mjs": "20989ae75bc22161a47ddeec77eb3383d9f3b1e401b7de3236d41a1911de63f2",
     "runtime-components.json": "b406189b8f9d272dcbd15a63f64c06705c8b73f3fe26c3ebfe1066fae17160fc",
     "runtime-resources.json": "13fe328d4a1ae5cf3d9870aef241a4f8b1b79ac77c4705648dd38d975185c905",
     "runtime-transitions.json": "31a76afe82f8658ccdd7e6b7f116cf82ac6d53ef432c45567baabbe7dc0038bf",
     "runtime-benchmarks.json": "8aa891edf2dbe2e3da7129ce445dd919237b39ef888c751018e13412837d1835",
-    "module-standards.json": "48aad235ff40914505b4f2d5670be0868c3a0f67276584c23e4f426cb8fd1ec9",
+    "module-standards.json": "87eacec83e28d89a77d2fa9d11ce3fa409eea9c75e6e1fa202e4e6c7f2e2b68c",
     "capability-wiring.json": "0f7af79d054f66b589bb85a816a08597d4d796c5cd49c11b8fe9f7b4b1c2d00f",
     "rust-workspaces.json": "51050a62781e51a8fa98df0e06eba83066ef37b942f057d5803130064c6d01cb",
     "permission-acceptance.json": "4c9c3824b76dd808a4b4fb3d6bcb723b104defc6fbe6e30aa13b30765c3ebe64",
     "permission-evidence.schema.json": "a1d089ecc56d3433cc3e3870d14084d14eaa0ff3227ddc3381912966981b6e1c",
-    "plan-tables.json": "3a8db2cc8e6e4db01727e0eb7f79e44a536e5a51f979deec060245bd33f6f6ec"
+    "plan-tables.json": "a657bbbf34ba4efe4789ea31a5650b0d0200c4bf9b47f49fd596124ac2af2408"
   }
 }

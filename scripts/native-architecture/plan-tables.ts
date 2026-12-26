@@ -356,7 +356,7 @@ export function extractDesignScopes(designMarkdown: string): DesignScopeRow[] {
     .filter(r => (r.cells[0] ?? "").trim().length > 0)
     .map(r => {
       const group = (r.cells[0] ?? "").trim()
-      const aliases = group.split("/").map(s => s.trim()).filter(Boolean)
+      const aliases = group.replace(/[（(][^）)]*[）)]/g, "").split("/").map(s => s.trim()).filter(Boolean)
       return {
         group,
         aliases,

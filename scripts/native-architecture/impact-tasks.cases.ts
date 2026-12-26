@@ -326,6 +326,21 @@ test.if(hasRealWorkspace)("impact --task (A1/A2/A5): dispatch records compare sy
   expect(staticOnlyT16.shared_files.active_writers.missing).toContain("--dispatch")
   expect(staticOnlyT16.gaps).toContainEqual(expect.objectContaining({ kind: "active-writers-not-checked" }))
 
+  // Restored T05/T14 static overlap counterexample over features/models and bindings/models.rs under `static-only`.
+  const staticOverlapT14 = analyzeTask(realWs(), "T05", { activeTasks: ["T14"] })
+  expect(staticOverlapT14.shared_files.active_writers.status).toBe("static-only")
+  expect(staticOverlapT14.shared_files.active_writers.conflicts).toEqual([
+    expect.objectContaining({
+      task: "T14",
+      paths: expect.arrayContaining([
+        "codepuppy-desktop/features/models",
+        "codepuppy-desktop/apps/desktop/src/bindings/models.rs",
+      ]),
+    }),
+  ])
+  expect(staticOverlapT14.gaps).toContainEqual(expect.objectContaining({ kind: "active-writers-not-checked" }))
+  expect(staticOverlapT14.gaps).toContainEqual(expect.objectContaining({ kind: "write-conflict" }))
+
   // Static overlap via `--active-tasks` still reports `static-only` WITH the overlaps found AND the gap named.
   const staticOverlapT10 = analyzeTask(realWs(), "T15", { activeTasks: ["T10"] })
   expect(staticOverlapT10.shared_files.active_writers.status).toBe("static-only")
@@ -480,4 +495,101 @@ test.if(hasRealWorkspace)("impact --task (A1/A2/A5): dispatch records compare sy
       active: [{ task: "T15", writer: "message-identity", revision: "1111111111", paths: ["codepuppy-desktop/apps/desktop/src/application/conversation/sending.rs"] }],
     },
   }), "stale-source")
+
+  // (h) Codex A counterexamples: stale handoff revision counts as none; single-file handoff never lifts whole-dir overlap;
+  //     task-ID handoff never widens across multiple writers; missing task record -> not-checked (never disjoint);
+  //     relative `./` path normalizes; duplicate identical writer record merges; 4 full-SHA handoffs stay <= 6,000 chars.
+  const fullRev = "49e37ad911000000000000000000000000000000"
+  const revWs = buildTaskWorkspace(realFiles(), baseTaskInputs, fullRev, { repoRoot })
+  const sendPath = "codepuppy-desktop/apps/desktop/src/application/conversation/sending.rs"
+  const convDir = "codepuppy-desktop/apps/desktop/src/application/conversation"
+
+  // Stale handoff revision counts as none -> both directions remain conflict.
+  const staleHandoff: ActiveDispatchRecord = {
+    source: "stale-handoff.json",
+    active: [
+      { task: "T15", writer: "message-identity", revision: fullRev, paths: [sendPath] },
+      { task: "T16", writer: "policy-rest", revision: fullRev, paths: [sendPath] },
+    ],
+    handoffs: [{ path: sendPath, from: "message-identity", to: "policy-rest", revision: "917a9fd839" }],
+  }
+  for (const tid of ["T15", "T16"]) {
+    expect(analyzeTask(revWs, tid, { activeDispatch: staleHandoff }).shared_files.active_writers.status).toBe("conflict")
+  }
+
+  // Single-file handoff does NOT lift whole-directory overlap.
+  const partialDirHandoff: ActiveDispatchRecord = {
+    source: "dir-handoff.json",
+    active: [
+      { task: "T15", writer: "message-identity", revision: fullRev, paths: [convDir] },
+      { task: "T16", writer: "policy-rest", revision: fullRev, paths: [convDir] },
+    ],
+    handoffs: [{ path: sendPath, from: "message-identity", to: "policy-rest", revision: fullRev }],
+  }
+  for (const tid of ["T15", "T16"]) {
+    expect(analyzeTask(revWs, tid, { activeDispatch: partialDirHandoff }).shared_files.active_writers.status).toBe("conflict")
+  }
+
+  // Task-ID handoff with two writers on T15 lifts neither; writer-specific handoff lifts only the handed pair.
+  const threeWritersBase: ActiveDispatchRecord["active"] = [
+    { task: "T15", writer: "message-identity", revision: fullRev, paths: [sendPath] },
+    { task: "T15", writer: "session-drafts", revision: fullRev, paths: [sendPath] },
+    { task: "T16", writer: "policy-rest", revision: fullRev, paths: [sendPath] },
+  ]
+  expect(analyzeTask(revWs, "T16", {
+    activeDispatch: { active: threeWritersBase, handoffs: [{ path: sendPath, from: "T15", to: "T16", revision: fullRev }] },
+  }).shared_files.active_writers.status).toBe("conflict")
+  const namedPair = analyzeTask(revWs, "T16", {
+    activeDispatch: { active: threeWritersBase, handoffs: [{ path: sendPath, from: "message-identity", to: "policy-rest", revision: fullRev }] },
+  })
+  expect(namedPair.shared_files.active_writers.status).toBe("conflict")
+  expect(namedPair.shared_files.active_writers.conflicts.map(c => c.writer)).toEqual(["session-drafts"])
+
+  // Missing queried task record (or empty active[]) -> not-checked with gap, NEVER disjoint.
+  for (const rec of [{ active: [{ task: "T15", writer: "message-identity", paths: [sendPath] }] }, { active: [] }] as ActiveDispatchRecord[]) {
+    const missingSelf = analyzeTask(revWs, "T16", { activeDispatch: rec })
+    expect(missingSelf.shared_files.active_writers.status).toBe("not-checked")
+    expect(missingSelf.gaps).toContainEqual(expect.objectContaining({ kind: "active-writers-not-checked" }))
+  }
+
+  // Relative `./` path normalizes once at record read -> conflict in both directions.
+  const dotPathDispatch: ActiveDispatchRecord = {
+    active: [
+      { task: "T15", writer: "message-identity", paths: [sendPath] },
+      { task: "T16", writer: "policy-rest", paths: ["codepuppy-desktop/apps/desktop/src/application/conversation/./sending.rs"] },
+    ],
+  }
+  for (const tid of ["T15", "T16"]) {
+    expect(analyzeTask(revWs, tid, { activeDispatch: dotPathDispatch }).shared_files.active_writers.status).toBe("conflict")
+  }
+
+  // Duplicate identical writer record merges into one writer (no self-conflict).
+  const dupSelf = analyzeTask(revWs, "T15", {
+    activeDispatch: {
+      active: [
+        { task: "T15", writer: "message-identity", revision: fullRev, paths: [sendPath] },
+        { task: "T15", writer: "message-identity", revision: fullRev, paths: [sendPath] },
+      ],
+    },
+  })
+  expect(dupSelf.shared_files.active_writers.status).toBe("disjoint")
+
+  // 4 full-SHA handoffs stay <= 6,000 chars AND <= 40 lines by real formatted length, each handoff printed once.
+  const fourPaths = ["sending.rs", "composer.rs", "inspect.rs", "unsent.rs"].map(f => `${convDir}/${f}`)
+  const fourResult = analyzeTask(revWs, "T15", {
+    activeDispatch: {
+      revision: fullRev,
+      active: [
+        { task: "T15", writer: "message-identity", revision: fullRev, paths: fourPaths },
+        { task: "T16", writer: "policy-rest", revision: fullRev, paths: fourPaths },
+      ],
+      handoffs: fourPaths.map(path => ({ path, from: "message-identity", to: "policy-rest", revision: fullRev })),
+    },
+  })
+  const fourCompact = compactTask(fourResult)
+  expect("handoffs_applied" in fourCompact.shared_files.active_writers).toBe(false)
+  for (const p of fourPaths) expect(fourCompact.shared_files.handoffs).toContainEqual(expect.objectContaining({ path: p }))
+  const fourText = formatCompactJson({ cargoMetadata: "verified", ...fourCompact })
+  expect(fourText.length).toBeLessThanOrEqual(6000)
+  expect(fourText.split("\n").length).toBeLessThanOrEqual(40)
 })

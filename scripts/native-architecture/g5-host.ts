@@ -222,16 +222,44 @@ export function collectHostViolations(
   const reviewed = options.reviewed ?? REVIEWED_HINTS
   const priorEnforced = options.priorEnforced
   const fullScopes = enforcedScopesOf(appFiles, cases, lookedThrough)
+  const isEnforcedRel = (rel: string) =>
+    lookedThrough.includes(rel) || lookedThrough.some(f => f.endsWith(".rs") && !f.includes("/") && rel.startsWith(f.slice(0, -3) + "/"))
   const currentEnforcedNames = new Set(
     methods.filter(m => !m.trait && m.file.startsWith(within + "/") && lookedThrough.includes(m.file.slice(within.length + 1)) && m.item.name)
       .map(m => m.item.name!),
   )
+  // C: refuse macros that define `impl HostCore` or hide methods inside `impl HostCore { ... }`.
+  for (const one of sources) {
+    for (const { item, owner } of one.items) {
+      if (item.kind === "macro" && one !== list.one) {
+        if (one.tokens.slice(item.head, item.end).some(t => t.kind === "ident" && t.value === core)) {
+          flag("host-core-method", one, item.head, `macro ${item.name ?? "macro_rules!"} mentions ${core}; macros may not generate ${core} methods`)
+        }
+      }
+      if (item.kind === "impl" && item.body && implHeader(one.tokens, item).selfType.at(-1) === core) {
+        let depth = 0
+        for (let i = item.body[0] + 1; i < item.body[1]; i += 1) {
+          const v = one.tokens[i]!.value
+          if (v === "{" || v === "(" || v === "[") depth += 1
+          else if (v === "}" || v === ")" || v === "]") depth -= 1
+          else if (depth === 0 && v === "!" && one.tokens[i - 1]?.kind === "ident") {
+            flag("host-core-method", one, i - 1, `macro ${one.tokens[i - 1]!.value}! inside impl ${core} hides host methods`)
+          }
+        }
+      }
+    }
+  }
   for (const { method: { file, item, trait }, touches, touchDigest } of reachDetailOf(methods, fields, new Map(cases.map(one => [one.state, one.field])))) {
     if (trait || !item.name || !file.startsWith(within + "/")) continue
     const rel = file.slice(within.length + 1)
     const one = sources.find(source => source.file === file)!
     const why = misplaced(touches)
-    if (lookedThrough.includes(rel)) {
+    const movedFrom = !lookedThrough.includes(rel) ? priorEnforced?.get(item.name) : undefined
+    if (movedFrom && !currentEnforcedNames.has(item.name)) {
+      flag("host-core-method", one, item.head, `${item.name} moved from enforced ${movedFrom} into unlisted ${rel}; it may not vanish`)
+      continue
+    }
+    if (isEnforcedRel(rel)) {
       if (!why) continue
       const ev = evaluateHintAnswer(rel, item.name, touchDigest, reviewed)
       if (ev.status === "void") {
@@ -240,12 +268,6 @@ export function collectHostViolations(
         const suffix = ev.entry ? ` (reviewed as "${ev.entry.answer}")` : ""
         flag("host-core-method", one, item.head, `${item.name} is a method of ${core} and ${why}${suffix}`)
       }
-      continue
-    }
-    // B3: a method moved out of an enforced file into an unlisted file must be reported by name; it may not vanish.
-    const movedFrom = priorEnforced?.get(item.name)
-    if (movedFrom && !currentEnforcedNames.has(item.name)) {
-      flag("host-core-method", one, item.head, `${item.name} moved from enforced ${movedFrom} into unlisted ${rel}; it may not vanish`)
       continue
     }
     if (why) {

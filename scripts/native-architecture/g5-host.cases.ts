@@ -11,6 +11,8 @@ import {
   evaluateHintAnswer,
   HINT_ANSWERS,
   LOOKED_THROUGH,
+  methodLineSpans,
+  readPriorEnforcedMethods,
   REVIEWED_HINTS,
   type ReviewedHint,
 } from "./g5-methods"
@@ -365,13 +367,52 @@ test("G5: B3 a method moved from an enforced file into an unlisted file is repor
 
   // Move `moved_method` out of enforced `settings.rs` into unlisted `drafts.rs`.
   const after = add("drafts.rs", "impl HostCore {\n    fn moved_method(&mut self) {\n        self.cloud.ask(1);\n    }\n}")(tree())
-  // Without move tracking, an unlisted file would let it vanish; with B3 tracking, it fails by name.
   expect(found(after, { priorEnforced })).toEqual([
     expect.stringContaining("host-core-method " + at(after, "drafts.rs", "fn moved_method") + "moved_method moved from enforced settings.rs into unlisted drafts.rs"),
   ])
   const report = analyzeHostMethods(after, { name: "codepuppy-desktop", dir: APP }, { priorFiles: before })
   expect(report.movedFromEnforced).toEqual([expect.objectContaining({ method: "moved_method", from: "settings.rs", to: "drafts.rs" })])
   expect(report.hints.find(h => h.method === "moved_method")?.movedFromEnforced).toBe("settings.rs")
+})
+
+test("G5: B/C/D reading fails loudly, parens/macros cannot hide HostCore methods, and doc comments belong only to their own fn", () => {
+  // B: empty workspace, unreadable host, unparseable Rust body, and non-git history all throw loudly.
+  expect(() => analyzeHostMethods(new Map())).toThrow(/no Rust sources/)
+  expect(() => analyzeHostMethods(new Map([[IN + "empty.rs", "fn x() {}"]]))).toThrow(/cannot parse desktop host/)
+  expect(() => readPriorEnforcedMethods("/tmp")).toThrow(/cannot read git revision/)
+  const broken = add("settings.rs", "impl HostCore {\n    fn broken(&mut self) { if }\n}")(tree())
+  expect(() => found(broken)).toThrow(/failed to parse/)
+
+  // C: parenthesized / deref / local-alias receiver cannot bypass single-domain enforcement or digest invalidation.
+  for (const body of ["let _ = &(self).cloud;", "let _ = ((self)).cloud.ask(1);", "let _ = (*self).cloud;", "let me = self; me.cloud.ask(1);"]) {
+    const paren = add("settings.rs", `impl HostCore {\n    fn sneaky(&mut self) {\n        ${body}\n    }\n}`)(tree())
+    expect(found(paren), body).toEqual([expect.stringContaining("sneaky is a method of HostCore and touches cloud alone")])
+  }
+  // C: macro defining `impl HostCore` or invoked inside `impl HostCore` is refused.
+  const macroImpl = add("runtimes/dispatch.rs", "macro_rules! gen_host { () => { impl HostCore { fn hidden(&self) { let _ = &self.cloud; } } }; }\ngen_host!();")(tree())
+  expect(found(macroImpl)).toContainEqual(expect.stringContaining("macro gen_host mentions HostCore"))
+  const macroInImpl = add("drafts.rs", "impl HostCore {\n    gen_methods!();\n}")(tree())
+  expect(found(macroInImpl)).toContainEqual(expect.stringContaining("macro gen_methods! inside impl HostCore"))
+
+  // D: methodLineSpans includes a method's own leading doc comment and NEVER attributes the next method's comment to the prior fn.
+  const sample = [
+    "impl HostCore {",
+    "    /// Own comment of first.",
+    "    fn first(&self) {",
+    "        let _ = 1;",
+    "    }",
+    "",
+    "    /// Next method doc comment.",
+    "    /// Second line of next doc.",
+    "    fn second(&self) {",
+    "        let _ = 2;",
+    "    }",
+    "}",
+  ].join("\n")
+  expect(methodLineSpans(sample, "sample.rs")).toEqual([
+    { name: "first", startLine: 2, endLine: 5 },
+    { name: "second", startLine: 7, endLine: 11 },
+  ])
 })
 
 test("G5: B4 scope reconciliation reads both use_cases.rs and Design §6.14 without a third list", () => {
@@ -407,10 +448,18 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
     expect(found(changed), file).toEqual([expect.stringContaining(rule + " " + at(changed, file, mark))])
   }
 
-  // B2 real workspace: mutating reviewed `runtimes_effect` voids its digest and fails G5.
+  // B2 real workspace: mutating reviewed `runtimes_effect` (enforced) voids its digest and fails G5;
+  // mutating `shows_account` (unlisted) via `(self).cloud` voids its digest in the report while gate stays scoped to enforced files.
   const voidedRuntime = edit("runtimes.rs", "match effect {}", "let _ = &self.runtimes;\n        match effect {}")(real)
   expect(found(voidedRuntime)).toEqual([expect.stringContaining('runtimes_effect')])
   expect(found(voidedRuntime)[0]).toContain("void")
+  const parenVoid = edit("account/overview.rs", "!self.windows.on_page(Surface::Account).is_empty()", "let _ = &(self).cloud;\n        !self.windows.on_page(Surface::Account).is_empty()")(real)
+  const parenRep = analyzeHostMethods(parenVoid, { name: "codepuppy-desktop", dir: APP })
+  expect(parenRep.voidAnswers).toContainEqual(expect.objectContaining({ file: "account/overview.rs", method: "shows_account" }))
+  expect(found(parenVoid)).toEqual([])
+  // C real workspace: `(self).models` in enforced `startup.rs` is caught identically to `self.models`.
+  const parenStartup = add("startup.rs", "impl HostCore {\n    fn paren_models(&self) -> bool {\n        (self).models.is_known()\n    }\n}")(real)
+  expect(found(parenStartup)).toEqual([expect.stringContaining("paren_models")])
 
   // B3 real workspace RED CASE 1: moving an enforced method out of `startup.rs` into unlisted `models.rs` fails by name.
   const priorEnforced = enforcedMethodIndex(real, { name: "codepuppy-desktop", dir: APP })
@@ -425,29 +474,30 @@ test.if(real.size > 0)("G5: the real use cases of the host stay apart, and one t
   const leakedScope = add("models.rs", "impl HostCore {\n    fn moved_from_settings(&mut self) {\n        let _ = &self.settings;\n    }\n}")(real)
   expect(found(leakedScope)).toEqual([expect.stringContaining("moved_from_settings")])
 
-  // B4 real workspace: 17 registered scopes in use_cases.rs vs 15 groups in Design §6.14 -> missingOwnerRow = Sites, ToolRules; missingScope = [].
+  // B4 real workspace: 17 registered scopes in use_cases.rs match all 17 rows in Design §6.14 (Sites & ToolRules present).
   const realCases = readHostUseCases(real, { name: "codepuppy-desktop", dir: APP })
   const scopes = compareHostScopes(realCases, realDesignScopes)
   expect(scopes.registered).toHaveLength(17)
-  expect(scopes.design).toHaveLength(15)
-  expect(scopes.missingOwnerRow.map(s => s.name).sort()).toEqual(["Sites", "ToolRules"])
+  expect(scopes.design).toHaveLength(17)
+  expect(scopes.missingOwnerRow).toEqual([])
   expect(scopes.missingScope).toEqual([])
-  // Once Design §6.14 adds rows for Sites and ToolRules, both diffs clear to empty.
-  const withFutureRows = [
-    ...realDesignScopes,
-    ...extractDesignScopes("### 6.14 模块内部结构与接口分工\n| 组 | 状态 |\n| --- | --- |\n| Sites | SitesScope |\n| ToolRules | ToolRulesScope |\n"),
-  ]
-  const resolved = compareHostScopes(realCases, withFutureRows)
-  expect(resolved.missingOwnerRow).toEqual([])
-  expect(resolved.missingScope).toEqual([])
+  // Removing a row from Design §6.14 or adding an extra registered scope immediately reports the drift.
+  const droppedSites = compareHostScopes(realCases, realDesignScopes.filter(d => !d.aliases.includes("Sites")))
+  expect(droppedSites.missingOwnerRow.map(s => s.name)).toEqual(["Sites"])
+  const droppedCase = compareHostScopes(realCases.filter(c => c.name !== "ToolRules"), realDesignScopes)
+  expect(droppedCase.missingScope.map(d => d.group)).toEqual([expect.stringContaining("ToolRules")])
 
-  // B1 real workspace report: covers all production files, 0 enforced violations, 0 void answers, compact < 6000 chars.
+  // B1 real workspace report: live mutation coverage (never fixes today's hint total), 0 enforced violations, 0 void answers, compact < 6000 chars.
   const report = analyzeHostMethods(real, { name: "codepuppy-desktop", dir: APP }, { designScopes: realDesignScopes })
-  expect(report.counts.totalFiles).toBeGreaterThanOrEqual(95)
-  expect(report.counts.totalHints).toBeGreaterThanOrEqual(190)
+  const allAppRs = [...real.keys()].filter(f => f.startsWith(IN) && f.endsWith(".rs") && !/(?:^|\/)tests\.rs$|_test\.rs$|\/tests\//.test(f))
+  expect(report.counts.totalFiles).toBe(allAppRs.length)
   expect(report.counts.enforcedViolations).toBe(0)
   expect(report.counts.voidAnswers).toBe(0)
   expect(report.counts.movedFromEnforced).toBe(0)
+  const withAddedHint = add("models.rs", "impl HostCore {\n    fn synthetic_probe_hint(&self) { let _ = &self.models; }\n}")(real)
+  const mutatedReport = analyzeHostMethods(withAddedHint, { name: "codepuppy-desktop", dir: APP }, { designScopes: realDesignScopes })
+  expect(mutatedReport.counts.totalHints).toBe(report.counts.totalHints + 1)
+  expect(mutatedReport.hints).toContainEqual(expect.objectContaining({ file: "models.rs", method: "synthetic_probe_hint" }))
   expect(REVIEWED_HINTS.length).toBeGreaterThanOrEqual(4)
   expect(JSON.stringify(compactHostMethods(report)).length).toBeLessThan(6000)
 })

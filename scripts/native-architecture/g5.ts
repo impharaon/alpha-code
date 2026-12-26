@@ -7,7 +7,7 @@
 // `g5-owners.ts` that one crate decides which model runs and that one place joins the engine's event stream.
 import assert from "node:assert/strict"
 import { posix } from "node:path"
-import type { ModuleStandards, PortTarget } from "./foundation"
+import { type ModuleStandards, portConsumers, portDefiner, type PortTarget } from "./foundation"
 import { collectHostViolations, type HostCheckOptions, type HostRule } from "./g5-host"
 import { collectOwnerViolations, type OwnerRule } from "./g5-owners"
 import { collectPolicyViolations, type PolicyRule } from "./g5-policy"
@@ -16,6 +16,7 @@ import {
   crateSurface,
   type Decl,
   fileReferences,
+  implHeader,
   isTestOnlyFile,
   lineOf,
   loadCrate,
@@ -176,12 +177,33 @@ export function collectG5Violations(
 
   const ports = moduleStandards.portTargets as PortTarget[]
   const definitions = new Map([...crates.values()].map(crate => [crate.name, traitDefinitions(crate)]))
+  const hasTraitImpl = (crate: Crate, trait: string, method?: string) => {
+    for (const root of crate.roots) for (const node of walkModules(root)) {
+      for (const item of node.items) {
+        if (item.kind !== "impl" || !item.body || implHeader(node.tokens, item).trait?.at(-1) !== trait) continue
+        if (!method) return true
+        if (parseItems(node.tokens, node.file, item.body[0] + 1, item.body[1]).some(m => m.kind === "fn" && m.name === method)) return true
+      }
+    }
+    return false
+  }
+  const stemOf = (crate: Crate, file: string) => file.slice(crate.dir.length + 5).replace(/\/mod\.rs$|\.rs$/, "")
+  const fileUsesTrait = (crate: Crate, defIdent: string, file: string, trait: string, methods: string[]) => {
+    const raw = files.get(file)
+    if (!raw) return false
+    const toks = stripCfgTestTokens(lexRust(raw, file), file)
+    const implRanges = parseItems(toks, file).filter(i => i.kind === "impl" && i.body && implHeader(toks, i).trait?.at(-1) === trait).map(i => i.body!)
+    const inImpl = (idx: number) => implRanges.some(([a, b]) => idx >= a && idx <= b)
+    const names = toks.some((t, i) => t.kind === "ident" && t.value === trait && !inImpl(i) && (crate.name === defIdent.replace(/_/g, "-") || toks.some(x => x.value === defIdent)))
+    return names && (!methods.length || toks.some((t, i) => t.kind === "ident" && methods.includes(t.value) && toks[i - 1]?.value === "." && toks[i + 1]?.value === "(" && !inImpl(i)))
+  }
   for (const port of ports) {
     const { trait, method } = splitPort(port.symbol)
-    const consumer = crates.get(port.consumer)
+    const defName = portDefiner(port)
+    const consumer = crates.get(defName)
     const label = port.symbol + (port.proposed ? " (proposed)" : "")
     if (!consumer) {
-      report("port-target", port.consumer, port.consumer, "consumer crate " + port.consumer + " of port " + label + " is missing")
+      report("port-target", defName, defName, "consumer crate " + defName + " of port " + label + " is missing")
       continue
     }
     const decl = consumer.surface.get(trait)
@@ -192,13 +214,46 @@ export function collectG5Violations(
           consumer.name + (decl ? " (found " + decl.kind + (method && !hasMethod ? " without " + method : "") + ")" : ""))
     }
     for (const [name, defs] of definitions) {
-      if (name === port.consumer) continue
+      if (name === defName) continue
       for (const def of defs) {
         const competing = method ? def.signature.split(" ").includes(method) : def.name === trait
         if (!competing) continue
         report("port-competing", name, at(files, def.file, def.offset),
-          name + " defines competing trait " + def.name + " for port " + label + "; the port belongs to " + port.consumer +
+          name + " defines competing trait " + def.name + " for port " + label + "; the port belongs to " + defName +
             " and is provided by " + port.provider)
+      }
+    }
+    if (port.implementedBy) {
+      const implCrate = crates.get(port.implementedBy)
+      if (!implCrate || !hasTraitImpl(implCrate, trait, method)) {
+        report("port-target", port.implementedBy, implCrate ? at(files, implCrate.root.file) : port.implementedBy,
+          "port " + label + " declares implementedBy " + port.implementedBy + " without a production impl")
+      }
+    }
+    if (port.consumers || port.consumerUses) {
+      const allowedConsumers = new Set(portConsumers(port))
+      const traitMethods = method ? [method] : [...(decl?.signature.matchAll(/\bfn ([a-z_][a-z0-9_]*)\b/g) ?? [])].map(m => m[1]!)
+      const defIdent = rustIdent(defName)
+      for (const cname of allowedConsumers) {
+        const c = crates.get(cname)
+        if (!c) { report("port-target", cname, cname, "consumer crate " + cname + " of port " + label + " is missing"); continue }
+        for (const stem of port.consumerUses?.[cname] ?? []) {
+          const candidates = [`${c.dir}/src/${stem}.rs`, `${c.dir}/src/${stem}/mod.rs`]
+          if (!candidates.some(f => fileUsesTrait(c, defIdent, f, trait, traitMethods))) {
+            report("port-target", cname, at(files, c.root.file), `port ${label} consumerUse ${cname}::${stem} does not use ${trait} in production`)
+          }
+        }
+      }
+      for (const c of crates.values()) {
+        if (c.name === defName || c.layer === "application") continue
+        for (const [file] of sortedFiles(files)) {
+          if (!file.startsWith(c.dir + "/src/") || !file.endsWith(".rs") || isTestOnlyFile(file)) continue
+          if (!fileUsesTrait(c, defIdent, file, trait, traitMethods)) continue
+          const stem = stemOf(c, file)
+          if (!allowedConsumers.has(c.name) || (port.consumerUses?.[c.name] && !port.consumerUses[c.name]!.includes(stem))) {
+            report("port-target", c.name, at(files, file), `unregistered consumer ${c.name}::${stem} calls ${label}`)
+          }
+        }
       }
     }
   }

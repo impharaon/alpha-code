@@ -1,10 +1,10 @@
 {
   "version": 1,
   "source": "docs/specs/codepuppy-native-upgrade/plan.md",
-  "commit": "4a69bd12547f29b9958857a0ab2fd7f280cf0015",
+  "commit": "ddb958e1d445ff5fa6970068170b8aa5dc2a4173",
   "sourceSha256": "77594ef5dddddf32d38be7f170a3b1102e3356a0ff75a9a57809f64d19a5992a",
   "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
-  "designSha256": "1b1e673a47a8fc50a2c39cc0a1ce5f44104db5d6941ec59e87110299ad846bfd",
+  "designSha256": "022db3fba7b7b4161c128f7cbb78c5187ebb562dfe734b0de82ab4d169add66f",
   "tables": {
     "tasks": [
       {
@@ -1917,6 +1917,24 @@
         "line": 821
       },
       {
+        "group": "Sites（Approvals 子作用域）",
+        "aliases": [
+          "Sites"
+        ],
+        "cohesion": "设置页列出并撤销受管联网站点及运行期放行",
+        "handoff": "站点规则与撤销归 `codepuppy-permissions`（`egress_documents`、`egress_cua`），运行态连接由 `EgressDesk` 持有，`SitesScope` 只存上次读到的列表（跨项目、跨窗口同一份），无新属主或新包。仅 `codepuppy-storage` 的 `PolicyJsonStores` 独写 `state/egress/sites.json`（及直放日志 `state/egress/passes.jsonl`）。入口与快照为 `follow_sites`、`revoke_site`、`sites_view`（`SitesView`，仅 macOS）。`EgressDesk::listing_mark()` 修订/代理代次变化或撤销回执 `SitesEffect::Changed` 使其过期并重读。不另通知引擎，`EgressDesk`（`forget_site`/`withdraw` → `close_refused`）即时断开被撤销连接；设置页工具分节与运行中出网代理消费。由 `tests/scenarios/tool_rules.rs` 证明",
+        "line": 822
+      },
+      {
+        "group": "ToolRules（Approvals 子作用域）",
+        "aliases": [
+          "ToolRules"
+        ],
+        "cohesion": "设置页按全局/项目查看、修改与重置工具规则",
+        "handoff": "规则与清单归 `codepuppy-permissions`（`tool_policy`、`tool_inventory`），`ToolRulesScope` 仅记变更标记，每窗 `ToolRulesWindow` 只保留上次读到的结果，无新属主或新包。仅桌面端 `sidecar_answers.rs` 经 `codepuppy-engine::managed::tool_policy::write_tool_policy` 调 `codepuppy-storage::write_durable` 代引擎扩展独写 `opencode/data/opencode/codepuppy-tool-policy/*.json`（损坏重置同步经 `PolicyJsonStores::clear_rules` 清 `state/policy/capability-rules.json` 对应分区）。入口与快照为 `open_tool_rules`、`follow_tool_rules`、`tools_action`、`type_tool_search` 与 `tools_view`（`ToolsView`）。`RulesOf`（账号代次、工作区、全局切换）、`ToolRulesEffect::Changed`、写回执通知、离页或作用域栅栏变化使其过期。宿主经 `codepuppy-engine`（`tool_inventory`、`set_tool_rule`、`remove_tool_rule`、`reset_tool_rules`、`folder_taken_back`）与引擎交互，引擎扩展顺序落盘使双窗修改互不丢失，并在每次工具调用时即时读取以令修改在运行中回合生效；引擎扩展与设置页工具分节消费。由 `tests/scenarios/tool_rules.rs` 证明",
+        "line": 823
+      },
+      {
         "group": "Engine / Server",
         "aliases": [
           "Engine",
@@ -1924,7 +1942,7 @@
         ],
         "cohesion": "本地、远端与 WSL 选择、启动和退出协调",
         "handoff": "`engine` 独占 OpenCode 客户端、协议与连接，runtime 监督代际。见下方窄接口",
-        "line": 822
+        "line": 824
       },
       {
         "group": "Settings",
@@ -1933,7 +1951,7 @@
         ],
         "cohesion": "编辑副本、冲突展示和下游生效",
         "handoff": "`settings` 做合并、版本与单写。确认实际消费者已应用后才能显示为生效。外部编辑、未聚焦与后台触发均检查有效修订",
-        "line": 823
+        "line": 825
       },
       {
         "group": "Shell",
@@ -1942,7 +1960,7 @@
         ],
         "cohesion": "布局、窗口与侧栏交互",
         "handoff": "导航归返回栈，业务域提供只读计数。订阅范围决定刷新",
-        "line": 824
+        "line": 826
       },
       {
         "group": "System",
@@ -1951,7 +1969,7 @@
         ],
         "cohesion": "系统事件、唤醒、通知衔接",
         "handoff": "平台提供事件，业务域决定有效性与去重，按原窗口或任务路由",
-        "line": 825
+        "line": 827
       },
       {
         "group": "DataClear",
@@ -1960,7 +1978,7 @@
         ],
         "cohesion": "暂停、排空、清理及失败恢复顺序",
         "handoff": "各域只处理自有状态，storage 操作持久化介质。失败恢复保留期间新输入，不重新启动已退出的主体",
-        "line": 826
+        "line": 828
       },
       {
         "group": "Palette",
@@ -1969,7 +1987,7 @@
         ],
         "cohesion": "搜索、排序、焦点、命令转发",
         "handoff": "命令入口与原功能共用可用性结果，不复制审批或模型策略",
-        "line": 827
+        "line": 829
       },
       {
         "group": "Runtimes",
@@ -1978,7 +1996,7 @@
         ],
         "cohesion": "随包组件可用性与准备进度",
         "handoff": "单次并发准备、失败后可重取。platform 管进程与磁盘，runtime 按租约释放。与引擎实例、授权分开",
-        "line": 828
+        "line": 830
       }
     ]
   },

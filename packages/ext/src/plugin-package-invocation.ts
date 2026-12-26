@@ -126,13 +126,18 @@ export async function registerPackageInvocations(
   })().catch((error) => {
     if (!events.signal.aborted) input.log("runtime-failed: package invocation events: " + String(error))
   })
+  const inCurrentScope = (item: Instruction) =>
+    item.installed.scope === "global" || item.installed.scope.projectPath === input.projectRoot()
+  const preferProject = (left: Instruction, right: Instruction) =>
+    (left.installed.scope === "global" ? 1 : 0) - (right.installed.scope === "global" ? 1 : 0)
   const instructions = () => {
     const items = allInstalledPluginInstructions(input.root)
-    for (const item of items) known.set(item.entry.kind + ":" + item.name, item)
+    for (const item of items) if (inCurrentScope(item)) known.set(item.entry.kind + ":" + item.name, item)
     return items
   }
   const allowed = (item: Instruction) => {
     if (disposed) return false
+    if (!inCurrentScope(item)) return false
     const current = installedPluginPackage(input.root, item.installed.key)
     if (current?.pluginRoot !== item.installed.pluginRoot) return false
     const membership = readPackageAllowSet(input.root)
@@ -140,6 +145,7 @@ export async function registerPackageInvocations(
       ? managedSkillAllowedHere({ key: "skill--" + item.name, name: item.name }, membership, input.projectRoot())
       : managedPackageEntryAllowedHere(item.entry.kind, item.name, membership, input.projectRoot())
   }
+  const activeInstructions = () => instructions().filter(allowed).toSorted(preferProject)
   const requireActive = (item: Instruction) => {
     if (!allowed(item))
       throw new Error("runtime-failed: package entry is disabled or unavailable: " + item.entry.sourceName)
@@ -342,7 +348,7 @@ export async function registerPackageInvocations(
       item.entry.kind === "agent"
         ? item.name
         : named
-          ? (instructions().find(
+          ? (activeInstructions().find(
               (candidate) =>
                 candidate.entry.kind === "agent" &&
                 candidate.installed.key === item.installed.key &&
@@ -478,10 +484,8 @@ export async function registerPackageInvocations(
       .at(-1)
   const transformAgents = (editor: AgentEditor) => {
     const lead = leadAgent()
-    for (const item of instructions()) {
+    for (const item of instructions().filter(allowed).toSorted((left, right) => preferProject(right, left))) {
       if (item.entry.kind !== "agent") continue
-      // Its package is for another project: an agent of that name is the engine's own here, or the user's.
-      if (!allowed(item)) continue
       input.policy.bindPackageAgent(item.name, invocationRules(item), bindings(item))
       editor.update(item.name, (agent) => {
         // A package default must be selectable as a primary agent; delegation still reaches it.
@@ -516,8 +520,8 @@ export async function registerPackageInvocations(
     if (!session.agent) await context.session.switchAgent({ sessionID: event.sessionID, agent: pinned })
   })
   await context.command.transform((editor) => {
-    for (const item of instructions()) {
-      if (item.entry.kind === "agent" || !item.entry.invocation.userInvocable || !allowed(item)) continue
+    for (const item of instructions().filter(allowed).toSorted((left, right) => preferProject(right, left))) {
+      if (item.entry.kind === "agent" || !item.entry.invocation.userInvocable) continue
       editor.add({
         name: item.name,
         description: pluginInstructionDefinition(item.entry.instruction).description,
@@ -598,14 +602,15 @@ export async function registerPackageInvocations(
               : ""
           const listed = name === "skill" ? (await context.skill.list()).data : []
           const selected = listed.find((skill) => skill.id === source)
-          const item = instructions().find(
-            (candidate) =>
-              candidate.entry.kind === (name === "skill" ? "skill" : "agent") &&
-              (candidate.name === source ||
-                (name === "skill" &&
-                  selected?.path === join(candidate.installed.pluginRoot, candidate.entry.sourcePath)) ||
-                (parent?.installed.key === candidate.installed.key && candidate.entry.sourceName === source)),
-          )
+          const matchesTool = (candidate: Instruction) =>
+            candidate.entry.kind === (name === "skill" ? "skill" : "agent") &&
+            (candidate.name === source ||
+              (name === "skill" &&
+                selected?.path === join(candidate.installed.pluginRoot, candidate.entry.sourcePath)) ||
+              (parent?.installed.key === candidate.installed.key && candidate.entry.sourceName === source))
+          const item =
+            activeInstructions().find(matchesTool) ??
+            instructions().filter(inCurrentScope).toSorted(preferProject).find(matchesTool)
           if (!item) {
             const stale = known.get((name === "skill" ? "skill" : "agent") + ":" + source.replace(/^skill--/, ""))
             if (stale) requireActive(stale)
@@ -687,8 +692,8 @@ export async function registerPackageInvocations(
   })
   await context.session.hook("context", async (event, call) => {
     // A package agent leading a top-level session gets the same prepared body, preload and call rules as a delegated child.
-    const lead = instructions().find((item) => item.entry.kind === "agent" && item.name === event.agent)
-    if (lead && allowed(lead) && !scopes.get(event.sessionID)?.has(lead.installed.key + ":" + lead.entry.id)) {
+    const lead = activeInstructions().find((item) => item.entry.kind === "agent" && item.name === event.agent)
+    if (lead && !scopes.get(event.sessionID)?.has(lead.installed.key + ":" + lead.entry.id)) {
       const session = await context.session.get({ sessionID: event.sessionID })
       if (!session.parentID) bind(event.sessionID, lead, await prepared(lead, "", event.sessionID, call.signal), "main")
     }
@@ -803,7 +808,7 @@ export async function registerPackageInvocations(
     transformAgents,
     /** {@link ownModel} of the package agent called `name`. */
     ownModel: async (name: string) => {
-      const item = instructions().find((item) => item.entry.kind === "agent" && item.name === name && allowed(item))
+      const item = activeInstructions().find((item) => item.entry.kind === "agent" && item.name === name)
       return item && ownModel(item)
     },
     dispose: async () => {

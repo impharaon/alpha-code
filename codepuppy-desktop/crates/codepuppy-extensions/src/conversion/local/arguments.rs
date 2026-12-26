@@ -250,7 +250,7 @@ pub fn is_credential(name: &str) -> bool {
         _ if words.first().is_some_and(|word| word == "no") => false,
         "key" => !matches!(before, Some("public" | "primary" | "foreign" | "sort" | "partition")),
         "keys" => matches!(before, Some("api" | "access" | "secret" | "auth")),
-        "pass" | "pwd" | "pat" | "jwt" | "authorization" | "cookie" => true,
+        "pass" | "pwd" | "pat" | "jwt" | "auth" | "authentication" | "authorization" | "cookie" => true,
         last => last.starts_with("credential") || ENDINGS.iter().any(|ending| last.ends_with(ending)),
     }
 }

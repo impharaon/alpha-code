@@ -14,12 +14,17 @@ mod builtin;
 mod card;
 pub mod cloud_task;
 mod detail;
+mod foreign;
 mod list;
 mod options;
 mod prompt;
 
 pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
 pub use card::{installed_key, offer_key, part_key};
+pub use foreign::{
+    FOREIGN_IMPORT_KEY, FOREIGN_RESCAN_KEY, FOREIGN_TOGGLE, ForeignImportView, ForeignPhase, ForeignRowStatus,
+    ForeignRowView, foreign_check_key, foreign_row_key,
+};
 pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
@@ -500,6 +505,8 @@ pub struct ViewProps {
     pub dialog: Option<PageDialog>,
     /// The path of a file to import, as far as it was typed.
     pub import_path: String,
+    /// Discovered Claude Code and Codex setups shown on the import page.
+    pub foreign: ForeignImportView,
     /// The options of the package that is shown.
     pub options: Vec<OptionRow>,
     /// The forms of the abilities on the page that run in the cloud.
@@ -582,6 +589,12 @@ pub enum FeatureAction {
     SignIn,
     /// Reads the file whose path was typed and asks for consent to what it becomes.
     Import,
+    /// Toggles selection of the discovered Claude Code / Codex entry at this index.
+    ToggleForeign(usize),
+    /// Takes over all chosen entries from the discovered Claude Code / Codex list in one press.
+    ImportForeign,
+    /// Rescans Claude Code and Codex locations.
+    RefreshForeign,
     /// Turns the option of this key on or off, without saving it.
     SwitchOption {
         key: String,
@@ -628,6 +641,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     };
     own.or_else(|| options::intent_action(props, intent))
+        .or_else(|| foreign::intent_action(props, intent))
         .or_else(|| builtin::intent_action(props, intent))
         .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
 }

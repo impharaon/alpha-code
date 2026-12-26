@@ -80,10 +80,17 @@ use codepuppy_extensions::connection::{
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::LocalFileRefusal;
-use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
+use codepuppy_extensions::conversion::{
+    AcceptedConversion, ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files,
+};
 use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
     connector_definitions,
+};
+use codepuppy_extensions::foreign::{ExistingEntry, ExtractedSecret, ForeignScope, SourceToolFilter};
+use codepuppy_extensions::foreign_import::{
+    CommittedForeignPackage, FOREIGN_FINGERPRINT_OPTION, FOREIGN_TOOL_FILTER_OPTION, ForeignInstallDecision,
+    decide_foreign_install, prepare_foreign_secrets, project_existing_entries,
 };
 use codepuppy_extensions::governance::{
     AccountStanding, HeldPackage, InstallAccount, InstallConsent, InstallDecision, InstallInputs, InstallRelation,
@@ -112,6 +119,7 @@ use codepuppy_extensions::supervisor::{
     TripReason,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, apply_command};
+use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
     make_executable,
@@ -260,6 +268,14 @@ impl From<PublishError> for CustomizationError {
             PublishError::SnapshotUnpublished => Self::SnapshotUnpublished,
         }
     }
+}
+
+/// Validated foreign entry ready for tool-policy rule persistence and atomic ledger install.
+pub(super) struct PreparedForeignInstall {
+    pub(super) accepted: AcceptedConversion,
+    pub(super) tool_policy_dir: Option<PathBuf>,
+    pub(super) previous_filter: Option<SourceToolFilter>,
+    pub(super) already_committed: bool,
 }
 
 /// One installed package as pages and readers see it.
@@ -883,11 +899,10 @@ impl PackageFetch {
 impl PackageFiles {
     /// The trees of the package, each with the folder it is unpacked into.
     fn trees(&self, packages: &Path, runtime: &Path) -> Vec<PackageTree<'_>> {
-        let can_run = |node: &ArchiveNode| matches!(node, ArchiveNode::File { mode, .. } if mode & 0o111 != 0);
         let own = PackageTree {
             root: packages.join(self.definition.content.digest().to_hex()),
             files: &self.files,
-            programs: self.definition.tree.iter().filter(|e| can_run(&e.node)).map(|e| e.path.as_str()).collect(),
+            programs: executable_paths(&self.definition),
         };
         let code = self.code.iter().map(|(code, _)| PackageTree {
             root: runtime.join(code.digest.digest().to_hex()),
@@ -897,6 +912,32 @@ impl PackageFiles {
         });
         [own].into_iter().chain(code).collect()
     }
+}
+
+fn executable_paths(definition: &PackageDefinition) -> BTreeSet<&str> {
+    definition
+        .tree
+        .iter()
+        .filter_map(|e| {
+            matches!(&e.node, ArchiveNode::File { mode, .. } if mode & 0o111 != 0).then_some(e.path.as_str())
+        })
+        .collect()
+}
+
+fn component_records(definition: &PackageDefinition, runtime: Option<&HostCodeRuntime>) -> Vec<ComponentRecord> {
+    definition
+        .entries
+        .iter()
+        .map(|entry| ComponentRecord {
+            kind: entry.kind,
+            name: entry.name.clone(),
+            entry_id: entry.id.clone(),
+            component_digest: definition.digest,
+            enabled: true,
+            policy_resources_json: None,
+            runtime: runtime.filter(|_| entry.kind == LedgerEntryKind::HostPlugin).map(|rt| rt.digest),
+        })
+        .collect()
 }
 
 /// How an asked-for install goes on.
@@ -1094,6 +1135,7 @@ struct PackageRoots {
     video_cuts: PathBuf,
     /// The publication of the last refresh.
     catalog: PathBuf,
+    tool_policy: PathBuf,
     data_root: PathBuf,
 }
 
@@ -1102,6 +1144,8 @@ pub struct ExtensionsHost {
     store: PackagesLedgerStore,
     /// `None` when the snapshot store lies outside a data root layout, and then nothing is published.
     roots: Option<PackageRoots>,
+    /// Committed transactions whose runtime snapshot publication or finish failed; retried before the next change.
+    unpublished: Vec<(Option<PackageKey>, CommittedTx)>,
     /// Whether the engines that run work by the user's own configuration, which they load with the packages.
     configuration: ConfigurationUse,
     supervisor: HostCodeSupervisor,
@@ -1364,6 +1408,7 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<(PackageRoo
             runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
             video_cuts: layout.path(LayoutKey::ConnectorRuntime).join(VIDEO_CUTS),
             catalog: layout.path(LayoutKey::CatalogChannels).to_path_buf(),
+            tool_policy: paths.data.join(TOOL_POLICY_FOLDER),
             data_root: root.to_path_buf(),
         },
         paths.data_home,
@@ -1391,6 +1436,7 @@ impl ExtensionsHost {
         let mut host = Self {
             store,
             roots,
+            unpublished: Vec::new(),
             configuration: ConfigurationUse::default(),
             supervisor,
             unsaved: Vec::new(),
@@ -1894,31 +1940,70 @@ impl ExtensionsHost {
     }
 
     /// Republishes from `committed` and finishes it. A read or publication that fails leaves the
-    /// transaction committed and the last good snapshot in place: the next startup's recovery
-    /// republishes it.
+    /// transaction committed and remembered in `self.unpublished` so the next press or startup's
+    /// recovery republishes it without duplicating the commit.
     fn settle(&mut self, committed: CommittedTx, at: UtcTimestamp) -> Result<(), CustomizationError> {
-        self.reload()?;
-        self.publish(committed.proof())?;
-        self.note_turned();
-        self.load_noted();
+        self.settle_for(None, committed, at)
+    }
+
+    fn settle_for(
+        &mut self,
+        key: Option<PackageKey>,
+        committed: CommittedTx,
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
+        let outcome = self.reload().and_then(|()| self.publish(committed.proof())).map(|()| {
+            self.note_turned();
+            self.load_noted();
+        });
+        if let Err(error) = outcome {
+            self.unpublished.push((key, committed));
+            return Err(error);
+        }
         self.db(at)?.finish(committed, at)?;
         Ok(())
+    }
+
+    fn has_unpublished(&self, key: &PackageKey) -> bool {
+        self.unpublished.iter().any(|(pending, _)| pending.as_ref() == Some(key))
+    }
+
+    fn flush_unpublished(&mut self, at: UtcTimestamp) -> Result<HashSet<PackageKey>, CustomizationError> {
+        let mut published = HashSet::new();
+        let pending = std::mem::take(&mut self.unpublished);
+        let mut iter = pending.into_iter();
+        while let Some((key, tx)) = iter.next() {
+            if let Err(error) = self.settle_for(key.clone(), tx, at) {
+                self.unpublished.extend(iter);
+                return Err(error);
+            }
+            if let Some(key) = key {
+                published.insert(key);
+            }
+        }
+        Ok(published)
+    }
+
+    /// Where the engine's tool policy documents live in this data root.
+    pub(super) fn tool_policy_dir(&self) -> Option<PathBuf> {
+        self.roots.as_ref().map(|roots| roots.tool_policy.clone())
     }
 
     /// Installs (or updates) one package in a single transaction. The package is admitted first:
     /// its definition must pass `PluginPackageV2` admission and the row is derived from it, so a
     /// refused package never reaches, or creates, the ledger.
     pub fn install(&mut self, install: &PackageInstall, at: UtcTimestamp) -> Result<(), CustomizationError> {
-        self.install_with(install, &[], at)
+        self.install_with(install, &[], None, at)
     }
 
-    /// [`Self::install`] of a package with its files, which are written in the same transaction as far as
-    /// they are not there: until it commits no row names them, and the next recovery removes what a crash
+    /// [`Self::install`] of a package with its files and optional sealed config in one atomic ledger
+    /// transaction: until it commits no row names them, and the next recovery removes what a crash
     /// left behind.
     fn install_with(
         &mut self,
         install: &PackageInstall,
         trees: &[PackageTree<'_>],
+        config: Option<&PackageConfig>,
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
@@ -1933,7 +2018,7 @@ impl ExtensionsHost {
                 }
             }
         }
-        let committed = self.db(at)?.commit_package_files(&record, trees, None, make_executable, at).map_err(
+        let committed = self.db(at)?.commit_package_files(&record, trees, config, make_executable, at).map_err(
             |error| match error {
                 PackageCommitError::FilesUnwritten(failure) => CustomizationError::FilesUnwritten(failure),
                 PackageCommitError::SkillsUnreadable(_) => CustomizationError::SnapshotUnpublished,
@@ -1943,7 +2028,7 @@ impl ExtensionsHost {
         // The new rows carry no trip: the replaced version's quarantine no longer applies.
         self.supervisor.package_upgraded(&record.package_id);
         self.forget_connectors(|key, _| key.id == record.package_id);
-        self.settle(committed, at)
+        self.settle_for(Some(key), committed, at)
     }
 
     /// Switches a package on or off. The extensions domain decides the command against the
@@ -2589,29 +2674,167 @@ impl ExtensionsHost {
             preinstalled: *scope == LedgerScope::Global
                 && PREINSTALL_SEED.contains(&definition.id.as_str())
                 && !self.is_tombstoned(&definition.id)?,
-            components: definition
-                .entries
-                .iter()
-                .map(|entry| ComponentRecord {
-                    kind: entry.kind,
-                    name: entry.name.clone(),
-                    entry_id: entry.id.clone(),
-                    // Admission derives the digest and the switch from the definition.
-                    component_digest: definition.digest,
-                    enabled: true,
-                    policy_resources_json: None,
-                    runtime: runtime
-                        .filter(|_| entry.kind == LedgerEntryKind::HostPlugin)
-                        .map(|runtime| runtime.digest),
-                })
-                .collect(),
+            components: component_records(definition, runtime),
             grants: grants.collect(),
             source_key,
             scope: scope.clone(),
         };
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let trees = package.trees(&roots.packages, &roots.runtime);
-        self.install_with(&install, &trees, at)?;
+        self.install_with(&install, &trees, None, at)?;
+        Ok(true)
+    }
+
+    /// Committed entries active in the global scope and `open_project`, projected by
+    /// `codepuppy_extensions::foreign_import::project_existing_entries`.
+    pub fn existing_foreign_entries(&self, open_project: Option<&ProjectId>) -> Vec<ExistingEntry> {
+        let rows: Vec<_> = self.committed.packages.iter().filter(|row| row.key.counts_with(open_project)).collect();
+        let comps: Vec<Vec<(LedgerEntryKind, String)>> =
+            rows.iter().map(|row| row.components.iter().map(|c| (c.kind, c.name.clone())).collect()).collect();
+        let need_ids: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|row| {
+                self.committed
+                    .runtime(&row.key)
+                    .map(|rt| rt.secrets.iter().filter_map(|s| s.get("id").and_then(Value::as_str)).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let empty_refs = BTreeMap::new();
+        let projected: Vec<CommittedForeignPackage<'_>> = rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let runtime = self.committed.runtime(&row.key);
+                CommittedForeignPackage {
+                    key: &row.key,
+                    manifest_digest: row.manifest_digest,
+                    components: &comps[idx],
+                    declared_need_ids: &need_ids[idx],
+                    committed_need_refs: runtime.map_or(&empty_refs, |rt| &rt.secret_refs),
+                    held_credentials: self.committed.secrets.of(&row.key),
+                    stored_fingerprint_hex: runtime
+                        .and_then(|rt| rt.options.get(FOREIGN_FINGERPRINT_OPTION))
+                        .and_then(Value::as_str),
+                    stored_tool_filter_json: runtime
+                        .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
+                        .and_then(Value::as_str),
+                    is_published: !self.has_unpublished(&row.key),
+                }
+            })
+            .collect();
+        project_existing_entries(&projected)
+    }
+
+    /// Validates a converted foreign entry and its extracted secrets before tool-policy rules are
+    /// written, returning the tool-policy directory, prior tool filter, and idempotency status.
+    pub(super) fn prepare_foreign_install(
+        &mut self,
+        plugin: ConvertedPlugin,
+        secrets: &[ExtractedSecret],
+        scope: &LedgerScope,
+        content_fingerprint: Sha256Digest,
+        at: UtcTimestamp,
+    ) -> Result<PreparedForeignInstall, CustomizationError> {
+        self.observe(at);
+        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
+        accepted.definition.check_names().map_err(CustomizationError::Refused)?;
+        let key = PackageKey { id: accepted.definition.id.clone(), scope: scope.install_scope() };
+        let (project, expected_scope) = match scope {
+            LedgerScope::Global => (None, ForeignScope::User),
+            LedgerScope::Project { project, .. } => (Some(project), ForeignScope::Project),
+        };
+        let previous_filter = self
+            .committed
+            .runtime(&key)
+            .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
+            .and_then(Value::as_str)
+            .and_then(SourceToolFilter::from_json_str);
+        let existing = self.existing_foreign_entries(project);
+        let already_committed = decide_foreign_install(&existing, expected_scope, &key.id, content_fingerprint)
+            == ForeignInstallDecision::AlreadyCommitted;
+        if !already_committed {
+            let _ = prepare_foreign_secrets(secrets).map_err(CustomizationError::Setting)?;
+        }
+        Ok(PreparedForeignInstall {
+            accepted,
+            tool_policy_dir: self.tool_policy_dir(),
+            previous_filter,
+            already_committed,
+        })
+    }
+
+    /// Installs (or updates) one validated foreign entry and its sealed credentials through the
+    /// single ordinary `install_with` transaction, preserving user-disabled state on update and
+    /// retrying any previously unpublished commit without duplicating it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn install_foreign(
+        &mut self,
+        accepted: AcceptedConversion,
+        secrets: &[ExtractedSecret],
+        scope: LedgerScope,
+        desired_state: DesiredState,
+        tool_filter: &SourceToolFilter,
+        content_fingerprint: Sha256Digest,
+        at: UtcTimestamp,
+    ) -> Result<bool, CustomizationError> {
+        self.observe(at);
+        let published = self.flush_unpublished(at)?;
+        let definition = &accepted.definition;
+        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
+        let (project, expected_scope) = match &scope {
+            LedgerScope::Global => (None, ForeignScope::User),
+            LedgerScope::Project { project, .. } => (Some(project), ForeignScope::Project),
+        };
+        let previous_filter = self
+            .committed
+            .runtime(&key)
+            .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
+            .and_then(Value::as_str)
+            .and_then(SourceToolFilter::from_json_str);
+        let existing = self.existing_foreign_entries(project);
+        if decide_foreign_install(&existing, expected_scope, &key.id, content_fingerprint)
+            == ForeignInstallDecision::AlreadyCommitted
+        {
+            return Ok(published.contains(&key));
+        }
+        let secret_map = prepare_foreign_secrets(secrets).map_err(CustomizationError::Setting)?;
+        let desired_state = match self.committed.packages.iter().find(|row| row.key == key) {
+            Some(row) if row.enabled => DesiredState::Enabled,
+            Some(_) => DesiredState::Disabled,
+            None => desired_state,
+        };
+        let mut options = BTreeMap::new();
+        if !secret_map.is_empty() {
+            options.insert(FOREIGN_FINGERPRINT_OPTION.to_owned(), json!(content_fingerprint.to_hex()).to_string());
+        }
+        if let Some(filter_json) = tool_filter.canonical_json_opt() {
+            options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), json!(filter_json).to_string());
+        } else if previous_filter.is_some() {
+            options.insert(FOREIGN_TOOL_FILTER_OPTION.to_owned(), String::from("null"));
+        }
+        let config =
+            (!secret_map.is_empty() || !options.is_empty()).then_some(PackageConfig { options, secrets: secret_map });
+        let install = PackageInstall {
+            package_id: definition.id.clone(),
+            manifest_json: definition.json.clone(),
+            manifest_digest: definition.digest,
+            materialization: Materialization::Copy { content: definition.content },
+            desired_state,
+            install_metadata_json: None,
+            preinstalled: false,
+            components: component_records(definition, None),
+            grants: Vec::new(),
+            source_key: None,
+            scope,
+        };
+        let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
+        let tree = PackageTree {
+            root: roots.packages.join(definition.content.digest().to_hex()),
+            files: &accepted.files,
+            programs: executable_paths(definition),
+        };
+        self.install_with(&install, &[tree], config.as_ref(), at)?;
         Ok(true)
     }
 

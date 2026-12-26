@@ -828,7 +828,12 @@ impl Machine {
             user_files: UserFiles::default(),
         };
         let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
-        (composed.desktop_host(HostConfig { locale, ..world.config(None) }), activator)
+        let host = composed.desktop_host(HostConfig { locale, ..world.config(None) });
+        host.set_foreign_source_env(codepuppy_desktop::application::ForeignSourceEnv::isolated(
+            self.home.clone(),
+            std::collections::BTreeMap::new(),
+        ));
+        (host, activator)
     }
 
     /// The processes of this computer that run the engine on this data root, by their command lines. Another

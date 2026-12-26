@@ -15,6 +15,7 @@ use crate::facts::PackageFacts;
 use crate::process::{AppPlaces, ProcessPackage, ProcessRefusal, Surroundings, local_process};
 
 const OPEN_PROJECT: &str = "/work/sample-app";
+const HOME: &str = "/Users/dev";
 
 const FIXTURE_MANIFEST: &str = include_str!("../../testdata/foreign/manifest.json");
 const CLAUDE_USER_JSON: &[u8] = include_bytes!("../../testdata/foreign/claude-user.json");
@@ -1672,5 +1673,359 @@ fn audit_10_definition_digest_without_secrets_never_marks_rotated_key_unchanged(
         gh_after.existing,
         ExistingMatch::Changed { previous: def_digest },
         "a definition digest that does not cover secrets must never report Unchanged"
+    );
+}
+
+#[test]
+fn conflicting_entries_receive_disambiguated_install_names_and_clean_plugins() {
+    let mut input = fixture_scan_input();
+    input.existing.push(ExistingEntry {
+        kind: ForeignKind::McpServer,
+        name: String::from("events"),
+        scope: ForeignScope::User,
+        package_id: Some(PackageId::new("local:already-events").unwrap()),
+        fingerprint: None,
+    });
+    let report = scan(&input);
+
+    // Built-in command `review` from Codex gets disambiguated and passes `check_names()`.
+    let review = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::Command, "review");
+    assert_eq!(review.install_name, "review-codex");
+    assert!(review.conflicts.contains(&NameConflict::BuiltinCommand));
+    let review_install = review.plugin_for_install().unwrap().unwrap().accept().unwrap();
+    assert_eq!(review_install.definition.check_names(), Ok(()));
+    assert_eq!(review_install.definition.entries[0].name, "review-codex");
+
+    // Existing manual `events` stays untouched; project `events` gets a disambiguated install name.
+    let events = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "events");
+    assert_eq!(events.install_name, "events-project");
+    assert!(events.conflicts.iter().any(|c| matches!(c, NameConflict::AlreadyInstalled { .. })));
+    let events_install = events.plugin_for_install().unwrap().unwrap().accept().unwrap();
+    assert_eq!(events_install.definition.entries[0].name, "events-project");
+
+    // Three `github` servers (Claude User, Claude Project, Codex User) all get distinct install names.
+    let gh_claude_user =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "github");
+    let gh_claude_proj =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "github");
+    let gh_codex_user = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "github");
+    assert_eq!(gh_claude_user.install_name, "github");
+    assert_eq!(gh_claude_proj.install_name, "github-project");
+    assert_eq!(gh_codex_user.install_name, "github-codex");
+
+    // Every importable entry has a unique `(kind, install_name)` and passes `accept()` + `check_names()`.
+    let mut seen_install = BTreeSet::new();
+    for entry in &report.entries {
+        if !matches!(entry.outcome, EntryOutcome::Importable(_)) {
+            assert_eq!(entry.plugin_for_install(), Ok(None));
+            continue;
+        }
+        assert!(
+            seen_install.insert((entry.kind, entry.install_name.clone())),
+            "duplicate install_name {:?} for {:?}",
+            entry.install_name,
+            entry.identity
+        );
+        let accepted = entry.plugin_for_install().unwrap().unwrap().accept().unwrap();
+        assert_eq!(accepted.definition.check_names(), Ok(()));
+        assert_eq!(accepted.definition.entries[0].name, entry.install_name);
+    }
+
+    // Re-scanning after installing under `install_name` (as `ExtensionsHost` reports from `packages.db`)
+    // preserves each entry's `install_name` and recognizes `ExistingMatch::Unchanged`.
+    let installed_records: Vec<ExistingEntry> = report
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let EntryOutcome::Importable(item) = &e.outcome else { return None };
+            let accepted = e.plugin_for_install().unwrap().unwrap().accept().unwrap();
+            let need_digests: Vec<(&str, codepuppy_contracts::primitives::Sha256Digest)> =
+                item.secrets.iter().map(|s| (s.need_id.as_str(), secret_digest(&s.value.to_redacted()))).collect();
+            let filter_json = item.tool_filter.canonical_json_opt();
+            let fp = crate::foreign_import::content_fingerprint_of_with_filter(
+                accepted.definition.digest,
+                &need_digests,
+                filter_json.as_deref(),
+            );
+            assert_eq!(fp, item.content_fingerprint);
+            Some(ExistingEntry {
+                kind: e.kind,
+                name: e.install_name.clone(),
+                scope: e.scope,
+                package_id: e.identity.package_id(),
+                fingerprint: Some(fp),
+            })
+        })
+        .chain(std::iter::once(ExistingEntry {
+            kind: ForeignKind::McpServer,
+            name: String::from("events"),
+            scope: ForeignScope::User,
+            package_id: Some(PackageId::new("local:already-events").unwrap()),
+            fingerprint: None,
+        }))
+        .collect();
+    let mut after_input = fixture_scan_input();
+    after_input.existing = installed_records;
+    let after = scan(&after_input);
+    for entry in &after.entries {
+        if matches!(entry.outcome, EntryOutcome::Importable(_)) {
+            assert_eq!(entry.existing, ExistingMatch::Unchanged, "{} should be Unchanged", entry.install_name);
+            assert!(!entry.can_import());
+        }
+    }
+    assert!(after.default_selection().is_empty());
+}
+
+#[test]
+fn missing_env_vars_and_selection_helpers_track_unset_variables_and_user_choices() {
+    let report = scan(&fixture_scan_input());
+    // Default selection includes every importable entry and excludes unimportable entries.
+    let selected = report.default_selection();
+    let importable_ids: BTreeSet<ForeignIdentity> = report
+        .entries
+        .iter()
+        .filter(|e| matches!(e.outcome, EntryOutcome::Importable(_)))
+        .map(|e| e.identity.clone())
+        .collect();
+    assert_eq!(selected, importable_ids);
+
+    // Disabled source item starts disabled upon import; enabled ones start enabled.
+    let disabled =
+        find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "disabled_local");
+    assert!(!disabled.desired_enabled());
+    let enabled = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "github");
+    assert!(enabled.desired_enabled());
+
+    // `missing_env_vars` reports unset variables without defaults and omits set ones or ones with defaults.
+    let docs = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "docs-remote");
+    let docs_item = expect_importable(docs);
+    assert_eq!(docs_item.missing_env_vars(|_| false), vec![String::from("DOCS_BEARER_VAR")]);
+    assert!(docs_item.missing_env_vars(|name| name == "DOCS_BEARER_VAR").is_empty());
+
+    // `reconcile_selection` keeps only still-importable entries from the previous selection.
+    let mut partial = BTreeSet::new();
+    partial.insert(docs.identity.clone());
+    partial.insert(disabled.identity.clone());
+    assert_eq!(report.reconcile_selection(&partial), partial);
+}
+
+#[test]
+fn required_env_reference_alongside_defaulted_reference_stays_missing() {
+    let report = scan(&ScanInput {
+        open_project: Some(OPEN_PROJECT.to_owned()),
+        files: vec![
+            SourceFile {
+                place: PlaceId::ClaudeProjectMcp,
+                relative_path: String::new(),
+                path: format!("{OPEN_PROJECT}/.mcp.json"),
+                content: FileContent::Bytes(
+                    br#"{
+                        "mcpServers": {
+                            "order_a": { "command": "node", "args": ["s.js"], "env": { "A": "${HOST}", "B": "${HOST:-localhost}" } },
+                            "order_b": { "command": "node", "args": ["s.js"], "env": { "A": "${PORT:-8080}", "B": "${PORT}" } }
+                        }
+                    }"#
+                    .to_vec(),
+                ),
+            },
+            SourceFile {
+                place: PlaceId::CodexUserConfig,
+                relative_path: String::new(),
+                path: format!("{HOME}/.codex/config.toml"),
+                content: FileContent::Bytes(
+                    b"[mcp_servers.fwd]\ncommand = \"node\"\nargs = [\"s.js\"]\nenv_vars = [\"SHARED_KEY\"]\n[mcp_servers.fwd.env]\nOPT = \"${SHARED_KEY:-fallback}\"\n"
+                        .to_vec(),
+                ),
+            },
+        ],
+        existing: Vec::new(),
+    });
+    let order_a =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "order_a");
+    let order_b =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "order_b");
+    let fwd = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "fwd");
+    assert_eq!(expect_importable(order_a).missing_env_vars(|_| false), vec![String::from("HOST")]);
+    assert_eq!(expect_importable(order_b).missing_env_vars(|_| false), vec![String::from("PORT")]);
+    assert_eq!(expect_importable(fwd).missing_env_vars(|_| false), vec![String::from("SHARED_KEY")]);
+}
+
+#[test]
+fn command_follows_renamed_agent_within_same_batch() {
+    let report = scan(&ScanInput {
+        open_project: Some(OPEN_PROJECT.to_owned()),
+        files: vec![
+            SourceFile {
+                place: PlaceId::ClaudeUserAgents,
+                relative_path: String::from("reviewer.md"),
+                path: format!("{HOME}/.claude/agents/reviewer.md"),
+                content: FileContent::Bytes(
+                    b"---\nname: reviewer\ndescription: Imported reviewer\n---\nCheck carefully.\n".to_vec(),
+                ),
+            },
+            SourceFile {
+                place: PlaceId::ClaudeUserCommands,
+                relative_path: String::from("audit.md"),
+                path: format!("{HOME}/.claude/commands/audit.md"),
+                content: FileContent::Bytes(
+                    b"---\ndescription: Run audit\nagent: reviewer\n---\nAudit $ARGUMENTS\n".to_vec(),
+                ),
+            },
+        ],
+        existing: vec![ExistingEntry {
+            kind: ForeignKind::Agent,
+            name: String::from("reviewer"),
+            scope: ForeignScope::User,
+            package_id: Some(PackageId::new("acme:existing-reviewer").unwrap()),
+            fingerprint: None,
+        }],
+    });
+    let agent = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::Agent, "reviewer");
+    let cmd = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::Command, "audit");
+    assert_eq!(agent.install_name, "reviewer-claude");
+    let plugin = cmd.plugin_for_install().unwrap().unwrap();
+    assert_eq!(plugin.definition["entries"][0]["invocation"]["agent"], "reviewer-claude");
+    let accepted = plugin.accept().unwrap();
+    let fp = content_fingerprint_of(accepted.definition.digest, &[]);
+    assert_eq!(expect_importable(cmd).content_fingerprint, fp);
+}
+
+#[test]
+fn control_char_in_name_marks_entry_unimportable_without_hanging() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let report = scan(&ScanInput {
+            open_project: Some(OPEN_PROJECT.to_owned()),
+            files: vec![SourceFile {
+                place: PlaceId::ClaudeProjectMcp,
+                relative_path: String::new(),
+                path: format!("{OPEN_PROJECT}/.mcp.json"),
+                content: FileContent::Bytes(
+                    br#"{"mcpServers":{"bad\nname":{"command":"npx","args":["-y","@ex/bad"]},"good":{"command":"npx","args":["-y","@ex/good"]}}}"#
+                        .to_vec(),
+                ),
+            }],
+            existing: Vec::new(),
+        });
+        let _ = tx.send(report);
+    });
+    let report = rx
+        .recv_timeout(std::time::Duration::from_millis(250))
+        .expect("scan must not hang when a name contains a control character");
+    let bad = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "bad\nname");
+    assert_eq!(bad.outcome, EntryOutcome::Unimportable(UnimportableReason::InvalidField { field: "name" }));
+    let good = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "good");
+    expect_importable(good);
+    assert_eq!(good.install_name, "good");
+}
+
+#[test]
+fn two_codex_agent_roles_over_same_config_file_get_distinct_identities_and_names() {
+    let report = scan(&ScanInput {
+        open_project: Some(OPEN_PROJECT.to_owned()),
+        files: vec![
+            SourceFile {
+                place: PlaceId::CodexUserConfig,
+                relative_path: String::new(),
+                path: format!("{HOME}/.codex/config.toml"),
+                content: FileContent::Bytes(
+                    b"[agents.alpha]\nconfig_file = \"agents/shared.toml\"\n[agents.beta]\nconfig_file = \"agents/shared.toml\"\n"
+                        .to_vec(),
+                ),
+            },
+            SourceFile {
+                place: PlaceId::CodexUserAgents,
+                relative_path: String::from("shared.toml"),
+                path: format!("{HOME}/.codex/agents/shared.toml"),
+                content: FileContent::Bytes(
+                    b"name = \"helper\"\ndeveloper_instructions = \"Help concisely.\"\n".to_vec(),
+                ),
+            },
+        ],
+        existing: Vec::new(),
+    });
+    assert_eq!(report.entries.len(), 2);
+    assert_ne!(report.entries[0].identity, report.entries[1].identity);
+    assert_ne!(report.entries[0].install_name, report.entries[1].install_name);
+    for entry in &report.entries {
+        expect_importable(entry);
+        entry.plugin_for_install().unwrap().unwrap().accept().unwrap();
+    }
+}
+
+#[test]
+fn broken_source_of_installed_entry_still_reserves_its_installed_name() {
+    let first = scan(&ScanInput {
+        open_project: None,
+        files: vec![SourceFile {
+            place: PlaceId::ClaudeUserConfig,
+            relative_path: String::new(),
+            path: format!("{HOME}/.claude.json"),
+            content: FileContent::Bytes(
+                br#"{"mcpServers":{"docs":{"command":"npx","args":["-y","@claude/docs"]}}}"#.to_vec(),
+            ),
+        }],
+        existing: Vec::new(),
+    });
+    let claude_id = first.entries[0].identity.package_id();
+    let second = scan(&ScanInput {
+        open_project: None,
+        files: vec![
+            SourceFile {
+                place: PlaceId::ClaudeUserConfig,
+                relative_path: String::new(),
+                path: format!("{HOME}/.claude.json"),
+                content: FileContent::Bytes(br#"{"mcpServers":{"docs":{}}}"#.to_vec()),
+            },
+            SourceFile {
+                place: PlaceId::CodexUserConfig,
+                relative_path: String::new(),
+                path: format!("{HOME}/.codex/config.toml"),
+                content: FileContent::Bytes(
+                    b"[mcp_servers.docs]\ncommand = \"npx\"\nargs = [\"-y\", \"@codex/docs\"]\n".to_vec(),
+                ),
+            },
+        ],
+        existing: vec![ExistingEntry {
+            kind: ForeignKind::McpServer,
+            name: String::from("docs"),
+            scope: ForeignScope::User,
+            package_id: claude_id,
+            fingerprint: None,
+        }],
+    });
+    let codex_docs = find_entry(&second, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "docs");
+    expect_importable(codex_docs);
+    assert_eq!(codex_docs.install_name, "docs-codex", "broken installed source must keep its installed name reserved");
+}
+
+#[test]
+fn codex_mcp_enabled_and_disabled_tools_are_retained_not_unmapped() {
+    let report = scan(&ScanInput {
+        open_project: None,
+        files: vec![SourceFile {
+            place: PlaceId::CodexUserConfig,
+            relative_path: String::new(),
+            path: format!("{HOME}/.codex/config.toml"),
+            content: FileContent::Bytes(
+                b"[mcp_servers.scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/scoped\"]\nenabled_tools = [\"read\", \"search\"]\ndisabled_tools = [\"search\"]\n"
+                    .to_vec(),
+            ),
+        }],
+        existing: Vec::new(),
+    });
+    let scoped = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "scoped");
+    let item = expect_importable(scoped);
+    assert!(
+        !item.unmapped_fields.iter().any(|f| f.field == "enabled_tools" || f.field == "disabled_tools"),
+        "enabled_tools/disabled_tools should be supported via tool rules, got {:?}",
+        item.unmapped_fields
+    );
+    assert_eq!(
+        item.tool_filter.mcp_tool_rules(&scoped.install_name),
+        vec![
+            McpToolRule { server: String::from("scoped"), tool: None, allow: false },
+            McpToolRule { server: String::from("scoped"), tool: Some(String::from("read")), allow: true },
+        ]
     );
 }

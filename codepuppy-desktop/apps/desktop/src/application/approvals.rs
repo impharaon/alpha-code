@@ -112,8 +112,15 @@ impl ApprovalsView {
             return directory == &chat.directory;
         }
         let root = chats.chat_of(&pending.session);
-        chats.chat_folder(root).is_some_and(|folder| folder == &chat.directory)
+        chats.own_chat_folder(root).is_some_and(|folder| folder == &chat.directory)
             || chats.place_of_chat(root).is_some_and(|(folder, _)| folder == &chat.directory)
+    }
+
+    /// Whether `target` asks to use the computer.
+    pub(super) fn asks_for_computer(&self, target: &PresentedApproval) -> bool {
+        self.pending.iter().any(|pending| {
+            pending.request == target.request && matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
+        })
     }
 
     /// What the chat `session` or a subagent of it waits for the user for, whether or not a window shows the card.
@@ -852,13 +859,6 @@ impl HostCore {
         Ok(())
     }
 
-    /// Whether `target` asks to use the computer.
-    fn asks_for_computer(&self, target: &PresentedApproval) -> bool {
-        self.approvals.view.pending.iter().any(|pending| {
-            pending.request == target.request && matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
-        })
-    }
-
     /// Ends everything the user allowed computer use, at once: there is one screen, so stopping one
     /// chat stops the driver for all of them. An answer that is still on its way may allow it again,
     /// so the desk is told once more after that one.
@@ -995,8 +995,9 @@ impl HostCore {
         Ok(())
     }
 
-    /// The open workspace a request of `session` came from: the one its facts name, else the folder of its chat,
-    /// else the one every window showing the session agrees on. What the engine calls its project is not looked up yet.
+    /// The open workspace a request of `session` came from: the one its facts name, else the engine's own word
+    /// about where the chat stands (never a folder that came only from a window or a deep link), else the one
+    /// every window showing the session agrees on. What the engine calls its project is not looked up yet.
     pub(super) fn approval_origin(
         &self,
         session: &SessionId,
@@ -1004,7 +1005,7 @@ impl HostCore {
     ) -> Option<ApprovalOrigin> {
         let open = self.workspace.snapshot().open;
         let chats = self.conversation.snapshot();
-        let from = match directory.or_else(|| chats.chat_folder(chats.chat_of(session))) {
+        let from = match directory.or_else(|| engine_chat_folder(chats, session)) {
             Some(directory) => open.into_iter().find(|open| &open.directory == directory),
             None => {
                 let mut shown = self
@@ -1088,7 +1089,7 @@ impl DesktopHost {
             // A held connection belongs to no project: its site is allowed wherever the user works.
             ApprovalAnswer::AllowAlways if target.asker == ApprovalAsker::Egress => ApprovalChoice::AlwaysEverywhere,
             // The computer is never anybody's for good.
-            ApprovalAnswer::AllowAlways if core.asks_for_computer(&target) => ApprovalChoice::Session,
+            ApprovalAnswer::AllowAlways if core.approvals.view.asks_for_computer(&target) => ApprovalChoice::Session,
             ApprovalAnswer::AllowAlways => {
                 let (project, workspace) = core.remembered_in(window, &target)?;
                 ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
@@ -1104,7 +1105,7 @@ impl DesktopHost {
     pub fn allow_computer_use_session(&self, window: WindowId) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
         let target = core.presented_card(window)?;
-        if !core.asks_for_computer(&target) {
+        if !core.approvals.view.asks_for_computer(&target) {
             return Err(ApprovalError::Unknown.into());
         }
         core.submit_decision(Some(window), target, ApprovalChoice::Session)
@@ -1182,6 +1183,24 @@ impl DesktopHost {
     pub fn permissions_snapshot(&self) -> codepuppy_permissions::Snapshot {
         self.core.borrow().approvals.view.snapshot.clone()
     }
+}
+
+/// The folder the engine itself reported for the chat of `session`; `None` when the engine has not
+/// listed that chat (so any folder in `chats` came only from opening a window or deep link).
+fn engine_chat_folder<'a>(chats: &'a SessionSnapshot, session: &SessionId) -> Option<&'a CanonicalDirectory> {
+    if !chats.projects.is_known() {
+        return None;
+    }
+    let root = chats.chat_of(session);
+    let listed_by_engine = chats
+        .projects(&[], |_| usize::MAX)
+        .into_iter()
+        .flat_map(|project| project.chats)
+        .any(|entry| entry.chat.session == *root && entry.updated.is_some());
+    if !listed_by_engine {
+        return None;
+    }
+    chats.place_of_chat(root).map(|(folder, _)| folder).or_else(|| chats.own_chat_folder(root))
 }
 
 /// What tests make of folders that do not answer.

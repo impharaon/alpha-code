@@ -2029,6 +2029,21 @@ mod with_the_engine_of_this_repository {
 
         let (host, activator) = machine.start();
         let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+
+        // Import WHILE SIGNED OUT (`anonymous`): package-owned tool limits (`enabled_tools = ["read"]`)
+        // must hold later after signing in and running in 自动 tier, without starting an engine here.
+        go(&mut rt, Surface::Customization);
+        press(&mut rt, "app/customize-connectors");
+        host.customization_action(
+            id_of(&rt),
+            feature_customization::FeatureAction::Open(feature_customization::PageDialog::Import),
+        )
+        .unwrap();
+        wait(&mut rt, "discovered foreign entries", |rt| element(rt, FOREIGN_IMPORT_KEY).is_some());
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        wait(&mut rt, "foreign import finishes", |rt| element(rt, FOREIGN_IMPORT_KEY).is_none());
+
+        // Now sign in under a fresh account, select model, and open the workspace in 自动 tier.
         go(&mut rt, Surface::Account);
         sign_in(&machine.world, &mut rt, "account/sign-in", "acct_foreign");
         go(&mut rt, Surface::Models);
@@ -2043,19 +2058,6 @@ mod with_the_engine_of_this_repository {
         wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
         machine.gateway.says_next("hello");
         asks(&mut rt, "hi", "hello");
-
-        // Open Customization -> Import dialog: discovered Claude Code + Codex items appear ready;
-        // ONE press takes them all over with sealed keys (no manual key re-entry).
-        go(&mut rt, Surface::Customization);
-        press(&mut rt, "app/customize-connectors");
-        host.customization_action(
-            id_of(&rt),
-            feature_customization::FeatureAction::Open(feature_customization::PageDialog::Import),
-        )
-        .unwrap();
-        wait(&mut rt, "discovered foreign entries", |rt| element(rt, FOREIGN_IMPORT_KEY).is_some());
-        press(&mut rt, FOREIGN_IMPORT_KEY);
-        wait(&mut rt, "foreign import finishes", |rt| element(rt, FOREIGN_IMPORT_KEY).is_none());
 
         // Real engine immediately connects the imported MCP servers using the sealed key.
         let engine = activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
@@ -2077,13 +2079,20 @@ mod with_the_engine_of_this_repository {
             format!("the note says tuesday with {} letters of a key for {}", CANARY.len(), folder.as_str());
         assert!(tool_reply.contains(&expected_note), "{tool_reply}");
 
-        // 2. Codex MCP with `enabled_tools = ["read"]`: `drop` is blocked by tool rules and never executes.
+        // 2. Codex MCP with `enabled_tools = ["read"]`: even after signing in and running in 自动 tier,
+        // `drop` stays disabled by the package's limits, never executes, and the Tools inventory shows it disabled.
         let drop_call = json!({ "code": "return await tools.scoped.drop({})" });
         machine.gateway.calls_next("call_scoped_drop", "execute", &drop_call);
         machine.gateway.says_next("drop was blocked");
         asks(&mut rt, "try calling scoped drop", "drop was blocked");
         let drop_reply = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
         assert!(!drop_reply.contains("FORBIDDEN_DROP_EXECUTED"), "disabled tool must never run: {drop_reply}");
+        let inv = engine.tool_inventory(Some(&folder), codepuppy_engine::ToolRulesOf::Everywhere).unwrap();
+        let scoped_svc = inv.services.iter().find(|s| s.origin == "scoped").expect("scoped service in tool inventory");
+        let drop_tool = scoped_svc.tools.iter().find(|t| t.canonical == "mcp:scoped:drop").unwrap();
+        let read_tool = scoped_svc.tools.iter().find(|t| t.canonical == "mcp:scoped:read").unwrap();
+        assert_eq!(drop_tool.effective.state, codepuppy_permissions::tool_policy::ToolPolicyState::Disabled);
+        assert_eq!(read_tool.effective.state, codepuppy_permissions::tool_policy::ToolPolicyState::Ask);
 
         // 3. Imported Claude command `/greet` expands into the user's message on the real engine.
         machine.gateway.says_next("warm greetings world");

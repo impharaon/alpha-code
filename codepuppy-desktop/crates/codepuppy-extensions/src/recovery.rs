@@ -145,18 +145,19 @@ pub fn decide_skill_publication(
 }
 
 /// Effective quarantine state of `package`: either a persisted host-code crash quarantine from the
-/// supervisor or a temporary file-read quarantine (reusing [`QuarantineState::Tripped`] — no second
-/// state). Clears automatically as soon as `quarantined_skills` no longer names `package`.
+/// supervisor or a temporary file/limit-read quarantine (reusing [`QuarantineState::Tripped`] — no
+/// second state). Clears automatically once `quarantined_skills` and `unreadable_limits` clear.
 pub fn effective_quarantine(
     supervisor: QuarantineState,
     package: (&PackageId, &InstallScope),
     quarantined_skills: &[(PackageId, InstallScope)],
+    unreadable_limits: bool,
     at: UtcTimestamp,
 ) -> QuarantineState {
     if matches!(supervisor, QuarantineState::Tripped { .. }) {
         return supervisor;
     }
-    if quarantined_skills.iter().any(|(id, scope)| id == package.0 && scope == package.1) {
+    if unreadable_limits || quarantined_skills.iter().any(|(id, scope)| id == package.0 && scope == package.1) {
         return QuarantineState::Tripped { reason: TripReason::ImportCrash, tripped_at: at, attempts: 1 };
     }
     QuarantineState::Clear
@@ -298,22 +299,26 @@ mod tests {
             }
         );
 
-        // 5. effective_quarantine reuses QuarantineState::Tripped for damaged scope only and clears when fixed.
+        // 5. effective_quarantine reuses QuarantineState::Tripped for damaged scope/limits only and clears when fixed.
         let quarantined = [(a.clone(), InstallScope::Global)];
         assert!(matches!(
-            effective_quarantine(QuarantineState::Clear, (&a, &InstallScope::Global), &quarantined, AT),
+            effective_quarantine(QuarantineState::Clear, (&a, &InstallScope::Global), &quarantined, false, AT),
+            QuarantineState::Tripped { .. }
+        ));
+        assert!(matches!(
+            effective_quarantine(QuarantineState::Clear, (&a, &project), &[], true, AT),
             QuarantineState::Tripped { .. }
         ));
         assert_eq!(
-            effective_quarantine(QuarantineState::Clear, (&a, &project), &quarantined, AT),
+            effective_quarantine(QuarantineState::Clear, (&a, &project), &quarantined, false, AT),
             QuarantineState::Clear
         );
         assert_eq!(
-            effective_quarantine(QuarantineState::Clear, (&a, &InstallScope::Global), &[], AT),
+            effective_quarantine(QuarantineState::Clear, (&a, &InstallScope::Global), &[], false, AT),
             QuarantineState::Clear
         );
         let crash =
             QuarantineState::Tripped { reason: TripReason::RepeatedCrashThreshold, tripped_at: AT, attempts: 2 };
-        assert_eq!(effective_quarantine(crash, (&a, &InstallScope::Global), &quarantined, AT), crash);
+        assert_eq!(effective_quarantine(crash, (&a, &InstallScope::Global), &quarantined, true, AT), crash);
     }
 }

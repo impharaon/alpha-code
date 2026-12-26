@@ -128,6 +128,10 @@ pub struct InventoryTool {
     /// The user's own choice for this very tool.
     #[serde(default)]
     pub record: Option<ToolPolicyRecord>,
+    /// Package-declared default state when an imported connector brought `enabled_tools` /
+    /// `disabled_tools`; absent means the class default applies.
+    #[serde(default)]
+    pub default_state: Option<ToolPolicyState>,
     /// It came with a service since the user last chose, and no choice of the user covers it.
     pub newly_discovered: bool,
 }
@@ -191,6 +195,16 @@ impl<'a> RuleOf<'a> {
         match self {
             Self::Class(class) => class,
             Self::Service(service) | Self::Tool(service, _) => service.class,
+        }
+    }
+
+    const fn default_state(self) -> ToolPolicyState {
+        match self {
+            Self::Tool(_, tool) => match tool.default_state {
+                Some(state) => state,
+                None => self.class().default_state(),
+            },
+            Self::Class(_) | Self::Service(_) => self.class().default_state(),
         }
     }
 
@@ -271,7 +285,7 @@ impl ToolInventory {
     fn state_from(&self, first: Option<RuleOf<'_>>, of: RuleOf<'_>) -> ToolPolicyState {
         let own = self.decided(first);
         let everywhere = || self.everywhere.as_deref().and_then(|everywhere| everywhere.decided(Some(of)));
-        own.or_else(everywhere).unwrap_or(of.class().default_state())
+        own.or_else(everywhere).unwrap_or_else(|| of.default_state())
     }
 
     /// What these rules say from `first` on: the nearest one counts. None can be trusted in a damaged document.

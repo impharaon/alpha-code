@@ -49,8 +49,10 @@ import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
 import { approvedInstallCommands, declaredAddonResources, installsHere, isSoftwareInstall, sameInstall } from "./software-install"
 import { approvedBefore, recordInstallApproval, settleInstall } from "./install-approval"
 import type { PermissionEvaluationSave } from "@opencode/plugin/codepuppy-permission"
-import { readRuntimeSnapshot } from "../../host/shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot, watchRuntimeSnapshot } from "../../host/shared/extension-runtime-snapshot-read"
 import { declaredAddonCommands } from "../../host/shared/extension-runtime-snapshot"
+import { projectDirectoryIdentity } from "../project-config"
+import { createPackageToolLimitsReader } from "./package-limits"
 import type { ExecutionBinding } from "./execution"
 import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
@@ -145,11 +147,16 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // #1994: the capability rules main writes; read on each ask, never written here.
   const capabilityRulesFile = layoutPaths(bootstrap.paths.userData).policyCapabilityRules
   const approvalScope = approvalScopeOfWorkspace(policyWorkspace(context.location))
+  const packageLimits = createPackageToolLimitsReader(bootstrap.paths.globalRoot, () => {
+    const project = projectDirectoryIdentity(context.location.directory)
+    return project.status === "project" ? project.directory : undefined
+  })
   const store = createToolPolicyStore({
     baseDir: defaultPolicyBaseDir(dataRoot(env)),
     account: policyAccount,
     workspace: () => policyWorkspace(context.location),
     write: toolPolicy,
+    packageLimits,
   })
   const extOrigin = extModulePath(import.meta.url)
   const bundled = loadBundledTools(import.meta.url, bootstrap.paths.extBundledManifest)
@@ -233,6 +240,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     reload: () => context.agent.reload(),
     log: (message) => console.info(`[codepuppy-policy] ${message}`),
   })
+  const unwatchSnapshot = watchRuntimeSnapshot(bootstrap.paths.globalRoot, () => void catalog.refresh().catch(() => undefined))
 
   let packagePermissionRequest: ((call: GateCall) => Promise<void>) | undefined
   const calls = new Map<string, GateCall>()
@@ -689,7 +697,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     },
     clearPackageInvocation: sessionID => { invocationScopes.delete(sessionID) },
     registerModelToolAliases: (aliases: ReadonlyMap<string, string>) => { for (const [alias, original] of aliases) modelToolAliases.set(alias, original) },
-    dispose: () => { terminalEvents.abort(); externalRead.dispose(); secrets.dispose() },
+    dispose: () => { unwatchSnapshot(); terminalEvents.abort(); externalRead.dispose(); secrets.dispose() },
     videoToolFacts: async () => {
       // Transform callbacks are synchronous: capture the existing plugin-order fact before registering one.
       const ambiguous = await earlyAmbiguous()

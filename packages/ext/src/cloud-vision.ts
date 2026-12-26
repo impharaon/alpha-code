@@ -423,7 +423,9 @@ export class VisionSession {
     }
     const active = flight
     const recordOutcome = (outcome: VisionOutcome): VisionOutcome => {
-      if (!outcome.ok && unresolvedKey && isUncertainVisionOutcome(outcome)) {
+      if (outcome.ok) {
+        if (unresolvedKey) this.unresolved.delete(unresolvedKey)
+      } else if (unresolvedKey && isUncertainVisionOutcome(outcome)) {
         this.unresolved.set(unresolvedKey, outcome)
       }
       return outcome
@@ -441,18 +443,20 @@ export class VisionSession {
         settled = true
         active.waiters = Math.max(0, active.waiters - 1)
         if (active.waiters === 0) active.controller.abort()
-        resolve({
-          ok: false,
-          kind: "network",
-          detail: "aborted",
-          failure: {
+        resolve(
+          recordOutcome({
             ok: false,
-            code: "cancelled",
-            message: "request cancelled",
-            certainty: "outcome-unknown",
-            next: "none",
-          },
-        })
+            kind: "network",
+            detail: "aborted",
+            failure: {
+              ok: false,
+              code: "cancelled",
+              message: "request cancelled",
+              certainty: "outcome-unknown",
+              next: "none",
+            },
+          }),
+        )
       }
       if (signal.aborted) {
         onAbort()

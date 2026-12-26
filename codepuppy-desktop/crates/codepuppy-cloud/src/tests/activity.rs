@@ -93,7 +93,7 @@ fn a_request_to_stop_is_accepted_too_late_or_unknown() {
         assert_eq!(answered(late.clone()), said, "{phase}");
     }
     assert_eq!(answered(serde_json::json!({ "other": 1 })), Stopping::Unknown);
-    let refused = DispatchOutcome::Refused { request_id, failure: CloudFailure::NotFound };
+    let refused = DispatchOutcome::Refused { request_id, failure: CloudFailure::NotFound, prior_unconfirmed: false };
     assert_eq!(Stopping::of(&refused), Stopping::Refused(CloudFailure::NotFound));
 }
 

@@ -1934,6 +1934,116 @@ fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_roo
     assert!(matches!(host.sidecar_answers().answer(&engine, &asked), Some(HostReply::CloudCall(_))));
 }
 
+/// A `codepuppy.cloud.call.cancel` frame sent by a managed engine over the real sidecar pipe reaches
+/// `EngineDesk::receive` and stops the retry pause of that frame at 1 POST, keeping the already-sent
+/// run in `PendingRuns` as `outcome-unknown`.
+#[test]
+fn a_cloud_call_cancel_frame_over_the_real_pipe_stops_waiting_at_one_post() {
+    let runtime = node();
+    let root = TempRoot::new("g6-cloud-cancel", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let pending_runs = root.compose().cloud_state.path(CloudStateFile::PendingRuns);
+
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let script = format!("import * as fs from 'node:fs'\n{script}");
+    let ready = r#"port.postMessage({ type: "ready", prewarmOutcome: "ready", prewarmMs: 1 })"#;
+    assert_eq!(script.matches(ready).count(), 1);
+    let call_msg = json!({
+        "type": "codepuppy.cloud.call",
+        "id": 81,
+        "tool": "cloud_dispatch",
+        "input": { "kind": "code-review" },
+        "call": {
+            "directory": folder,
+            "sessionID": "ses_cancel",
+            "agent": "build",
+            "callID": "call_cancel_81",
+            "messageID": "msg_cancel_81",
+        },
+    });
+    let asks = format!(
+        r#"if (Object.keys(started.credentials ?? {{}}).length === 0) {{
+          {ready}
+        }} else {{
+          const answers = Promise.withResolvers()
+          waiting.push({{ left: 1, received: [], answers }})
+          port.postMessage({call_msg})
+          const pendingPath = {}
+          const deadline = Date.now() + 5000
+          const watch = setInterval(() => {{
+            if (fs.existsSync(pendingPath) || Date.now() >= deadline) {{
+              clearInterval(watch)
+              setTimeout(() => port.postMessage({{ type: "codepuppy.cloud.call.cancel", id: 81 }}), 15)
+            }}
+          }}, 5)
+          answers.promise.then(({{ received }}) => {{
+            clearInterval(watch)
+            received.forEach((reply) => console.log("told", JSON.stringify(reply)))
+            {ready}
+          }})
+        }}"#,
+        serde_json::to_string(pending_runs.to_str().unwrap()).unwrap()
+    );
+    let entry = folder.join("cancel-engine.mjs");
+    std::fs::write(&entry, script.replace(ready, &asks)).unwrap();
+    std::fs::create_dir_all(folder.join("ext")).unwrap();
+    std::fs::write(folder.join("ext/server.js"), "").unwrap();
+
+    let install_of = EngineInstall {
+        runtime,
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: Some(folder.join("ext")),
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig {
+        install: install_of,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    sign_in(&host, &outside, window, SUBJECT);
+    save_own_key(&host, "sk-own");
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    host.flush_background();
+
+    // Attempt 1 returns 500 so the domain enters the 250ms retry pause; without `EngineDesk::receive`
+    // forwarding `CloudCallCancelled`, attempt 2 would fire and return 202 `job_unstopped`.
+    outside.http.answer(500, &json!({}));
+    outside.http.answer(202, &json!({ "schema_version": 1, "job_id": "job_unstopped", "status": "queued" }));
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+    let told: Vec<Value> = process
+        .output()
+        .iter()
+        .filter_map(|line| line.strip_prefix("told "))
+        .map(|reply| serde_json::from_str(reply).unwrap())
+        .collect();
+    assert_eq!(told.len(), 1, "{:?}", process.output());
+    assert_eq!(told[0]["ok"], json!(false), "{}", told[0]);
+    assert_eq!(told[0]["failure"]["certainty"], json!("outcome-unknown"), "{}", told[0]);
+    let dispatches: Vec<_> =
+        outside.http.sent().into_iter().filter(|req| req.url.ends_with("/v1/cloud/jobs")).collect();
+    assert_eq!(dispatches.len(), 1, "real pipe cancel frame must stop waiting before attempt 2: {dispatches:?}");
+    assert_eq!(host.cloud_snapshot().unwrap().pending.len(), 1);
+    assert_eq!(host.shutdown(Duration::from_secs(20)).owned_children_remaining, 0);
+}
+
 /// A listener on this computer's loopback, one per proxy, that accepts and answers nobody.
 #[derive(Default)]
 struct LoopbackPorts(Mutex<Vec<(Arc<EgressProxyHost>, TcpListener)>>);

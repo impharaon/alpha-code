@@ -83,8 +83,8 @@ pub(super) struct CloudHeld {
     anonymous_calls: Vec<(EngineGeneration, AccountEpoch, CancelSignal)>,
     /// Cancel frames that arrived before the call's worker thread registered in `active_calls`.
     pending_cancels: std::collections::BTreeSet<(EngineGeneration, u64)>,
-    /// Engine generations already ended, stopping any call racing with engine shutdown.
-    ended_engines: std::collections::BTreeSet<EngineGeneration>,
+    /// Finished frame ids of live engine generations so late cancel frames are ignored instead of leaking.
+    completed_calls: BTreeMap<EngineGeneration, std::collections::BTreeSet<u64>>,
 }
 
 /// How long a job that makes a transcript is left alone before it is asked about again.
@@ -435,11 +435,25 @@ impl CloudDesk {
     /// Sends `call`. What the cloud says about a job also updates the run it is about, and a job that is
     /// to be stopped is asked about where the cloud did not say what became of that.
     fn send(&self, call: &CloudToolCall) -> Result<DispatchOutcome, CloudError> {
+        self.send_inner(call, false)
+    }
+
+    /// [`Self::send`] for an engine pipe call: a paid synchronous answer stays in `PendingRuns`
+    /// until the host confirms the reply actually reached a live engine frame.
+    fn send_awaiting_handover(&self, call: &CloudToolCall) -> Result<DispatchOutcome, CloudError> {
+        self.send_inner(call, true)
+    }
+
+    fn send_inner(&self, call: &CloudToolCall, await_handover: bool) -> Result<DispatchOutcome, CloudError> {
         self.run(|jobs, planner, ctx| {
             if let (FirstPartyCloudTool::Cancel, Some(job)) = (call.tool, &call.job) {
                 return jobs.stop(job, planner, ctx);
             }
-            let outcome = jobs.dispatch(call, planner, ctx)?;
+            let outcome = if await_handover && call.tool != FirstPartyCloudTool::Status {
+                jobs.dispatch_awaiting_handover(call, planner, ctx)?
+            } else {
+                jobs.dispatch(call, planner, ctx)?
+            };
             if let (FirstPartyCloudTool::Status, DispatchOutcome::Answered { body, .. }) = (call.tool, &outcome) {
                 // The caller gets the answer as it is; a run it cannot update is left as it was.
                 jobs.record_status(body, ctx).ok();
@@ -835,7 +849,7 @@ impl CloudHost {
         let mut held = self.held();
         if let Some((_, signal)) = held.active_calls.get(&(generation, frame_id)) {
             signal.cancel();
-        } else {
+        } else if !held.completed_calls.get(&generation).is_some_and(|done| done.contains(&frame_id)) {
             held.pending_cancels.insert((generation, frame_id));
         }
     }
@@ -844,8 +858,8 @@ impl CloudHost {
     pub(super) fn cancel_engine(&self, generation: EngineGeneration) {
         let mut held = self.held();
         if generation.get() != 0 {
-            held.ended_engines.insert(generation);
             held.pending_cancels.retain(|(call_gen, _)| *call_gen != generation);
+            held.completed_calls.remove(&generation);
         }
         for (&(call_gen, _), (_, signal)) in &held.active_calls {
             if call_gen == generation {
@@ -856,6 +870,13 @@ impl CloudHost {
             if *call_gen == generation {
                 signal.cancel();
             }
+        }
+    }
+
+    /// Confirms that a paid synchronous answer reached a live engine frame, removing it from `PendingRuns`.
+    pub(super) fn note_handed_over(&self, request_id: &RequestId) {
+        if let Some(jobs) = self.read() {
+            jobs.note_handed_over(request_id, self.storage.as_ref());
         }
     }
 
@@ -871,7 +892,7 @@ impl CloudHost {
         input: &str,
         caller: Option<Sha256Digest>,
     ) -> EngineCloudCall {
-        let refused = |reply| EngineCloudCall { reply, news: None, credentials_moved: false };
+        let refused = |reply| EngineCloudCall { reply, news: None, credentials_moved: false, handover: None };
         if self.access(epoch).state == CloudAccessState::LoggedOut || self.is_unread() {
             return refused(signed_out());
         }
@@ -899,16 +920,20 @@ impl CloudHost {
                     if held.active_calls.get(&key).is_some_and(|(_, existing)| existing.same_as(&self.signal)) {
                         held.active_calls.remove(&key);
                     }
+                    let done = held.completed_calls.entry(key.0).or_default();
+                    done.insert(key.1);
+                    while done.len() > 256 {
+                        done.pop_first();
+                    }
                 } else {
                     held.anonymous_calls.retain(|(_, _, existing)| !existing.same_as(&self.signal));
                 }
             }
         }
-        let _active_guard = {
+        let active_guard = {
             let signal = desk.line.cancel.clone();
             let mut held = self.held();
-            let already_stopped = (generation.get() != 0 && held.ended_engines.contains(&generation))
-                || (frame_id != 0 && held.pending_cancels.remove(&(generation, frame_id)));
+            let already_stopped = frame_id != 0 && held.pending_cancels.remove(&(generation, frame_id));
             if already_stopped {
                 signal.cancel();
             }
@@ -922,10 +947,10 @@ impl CloudHost {
             };
             ActiveCallGuard { host: self, key, signal }
         };
-        if desk.line.cancel.is_cancelled() {
-            return refused(cloud_failure_reply(CloudCallFailure::cancelled_before_send()));
-        }
         if let Some(asked) = &call.clip {
+            if desk.line.cancel.is_cancelled() {
+                return refused(cloud_failure_reply(CloudCallFailure::cancelled_before_send()));
+            }
             let (clip, duration_ms) = match read_clip(directory, &asked.path) {
                 Ok(clip) => clip,
                 Err(reply) => return refused(reply),
@@ -942,7 +967,18 @@ impl CloudHost {
             Ok(place) => place,
             Err(refusal) => return refused(no_place(refusal)),
         };
-        let outcome = desk.send(&call).map_err(HostError::Cloud);
+        let is_engine_frame = frame_id != 0;
+        let outcome = if is_engine_frame { desk.send_awaiting_handover(&call) } else { desk.send(&call) }
+            .map_err(HostError::Cloud);
+        let answered_id = match &outcome {
+            Ok(DispatchOutcome::Answered { request_id, .. } | DispatchOutcome::Accepted { request_id, .. })
+                if is_engine_frame && tool.is_billable() =>
+            {
+                Some(request_id.clone())
+            }
+            _ => None,
+        };
+        let can_hand_over = !active_guard.signal.is_cancelled();
         EngineCloudCall {
             news: outcome.as_ref().ok().and_then(|outcome| JobNews::of(tool, outcome)),
             reply: match (place, outcome) {
@@ -952,6 +988,7 @@ impl CloudHost {
                 (_, outcome) => sidecar_reply(tool, outcome, desk.line.looks_up_requests()),
             },
             credentials_moved: desk.credentials_moved(),
+            handover: answered_id.filter(|_| can_hand_over),
         }
     }
 
@@ -970,7 +1007,7 @@ impl CloudHost {
             Ok(VideoAnswer::Open(outcome)) => (None, sidecar_reply(tool, Ok(outcome), looked_up)),
             Err(error) => (None, sidecar_reply(tool, Err(HostError::Cloud(error)), looked_up)),
         };
-        EngineCloudCall { reply, news, credentials_moved: desk.credentials_moved() }
+        EngineCloudCall { reply, news, credentials_moved: desk.credentials_moved(), handover: None }
     }
 
     /// Answers one step of a video question: the tool call `call` of an engine of the account `epoch`
@@ -1105,6 +1142,8 @@ pub(super) struct EngineCloudCall {
     pub(super) news: Option<JobNews>,
     /// The call renewed the credentials, or learned that the sign-in is over.
     pub(super) credentials_moved: bool,
+    /// Present when a paid synchronous answer must be marked handed over once delivered to a live engine.
+    pub(super) handover: Option<RequestId>,
 }
 
 /// What the cloud said about a job when an engine called one of its tools.
@@ -2288,6 +2327,14 @@ pub(super) mod tests {
     }
 
     fn connected_with(cloud: &Cloud, files: Arc<Files>, clock: Arc<ManualClock>) -> (CloudHost, AccountEpoch) {
+        connected_store(cloud, files, clock)
+    }
+
+    fn connected_store(
+        cloud: &Cloud,
+        storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+        clock: Arc<ManualClock>,
+    ) -> (CloudHost, AccountEpoch) {
         let account = signed_in(clock.now_utc());
         let epoch = account.current_epoch();
         let uploads = Arc::new(UploadShelf::default());
@@ -2299,7 +2346,7 @@ pub(super) mod tests {
             uploads.clone(),
         );
         let host = CloudHost {
-            storage: files,
+            storage,
             transport: Some(Arc::new(Connection { transport, cloud: cloud.clone() })),
             limits: codepuppy_cloud::CheckedLimits::locked(),
             uploads,
@@ -2310,6 +2357,13 @@ pub(super) mod tests {
         };
         host.restored(host.restore(epoch)());
         (host, epoch)
+    }
+
+    fn folder_store(root: &Path) -> Arc<codepuppy_storage::CloudStateFileStore> {
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.to_path_buf()).unwrap() };
+        codepuppy_platform::prepare_channel_root(&layout).unwrap();
+        let resolved = codepuppy_storage::resolve_data_layout(&layout).unwrap();
+        Arc::new(codepuppy_storage::CloudStateFileStore::new(&resolved, Arc::new(PlatformWriteHardening)))
     }
 
     /// What the engine is told after its session in `directory` called `tool`.
@@ -4399,22 +4453,26 @@ pub(super) mod tests {
             assert_eq!(host.cloud_snapshot().unwrap().pending.len(), 1);
         }
 
-        // Part B: Two equal calls (identical CloudCallContext + input) with frame ids 11 & 12:
-        // cancelling frame 11 stops ONLY frame 11; frame 12 keeps retrying and succeeds.
+        // Part B (Order 4 item 1): Two frames (11 & 12) of the SAME operation (identical account,
+        // session, message, call, input) are two waiters on ONE operation: ONE idempotency key on
+        // the wire, ONE budget; stopping frame 11 wakes frame 11 within 1s while frame 12 finishes.
         {
             let arrived = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
             let arrived_c = Arc::clone(&arrived);
-            let calls = Arc::new(AtomicUsize::new(0));
-            let calls_c = Arc::clone(&calls);
+            let wire_attempts = Arc::new(AtomicUsize::new(0));
+            let wire_c = Arc::clone(&wire_attempts);
+            let executed = Arc::new(AtomicUsize::new(0));
+            let executed_c = Arc::clone(&executed);
             let cloud = Cloud::start(move |line| {
                 if line == DISPATCH {
-                    let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let n = wire_c.fetch_add(1, Ordering::SeqCst) + 1;
                     let (lock, cv) = &*arrived_c;
                     *lock.lock().unwrap() = n;
                     cv.notify_all();
-                    if n <= 2 {
+                    if n == 1 {
                         (500, Vec::new())
                     } else {
+                        executed_c.fetch_add(1, Ordering::SeqCst);
                         (202, br#"{"schema_version":1,"job_id":"job_frame12","status":"queued"}"#.to_vec())
                     }
                 } else {
@@ -4449,27 +4507,42 @@ pub(super) mod tests {
                     other => panic!("unexpected reply: {other:?}"),
                 }
             });
+            {
+                let (lock, cv) = &*arrived;
+                let guard = lock.lock().unwrap();
+                let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c < 1).unwrap();
+                assert!(*count >= 1, "first attempt never arrived");
+            }
             let h2 = std::thread::spawn(move || {
                 match a2.answer_request(&e2, 12, &codepuppy_engine::SidecarInbound::CloudCall(r2)) {
                     Some(codepuppy_engine::HostReply::CloudCall(reply)) => reply,
                     other => panic!("unexpected reply: {other:?}"),
                 }
             });
-            {
-                let (lock, cv) = &*arrived;
-                let guard = lock.lock().unwrap();
-                let (count, _) = cv.wait_timeout_while(guard, Duration::from_secs(5), |c| *c < 2).unwrap();
-                assert!(*count >= 2, "both equal calls should have sent attempt 1, got {}", *count);
-            }
+            std::thread::sleep(Duration::from_millis(30));
+            let cancel_at = std::time::Instant::now();
             answers.answer_request(&engine, 11, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 11 });
             let r1_reply = failure(h1.join().unwrap());
+            assert!(cancel_at.elapsed() < Duration::from_secs(1), "stopped frame 11 must wake within 1s");
             assert_eq!(r1_reply.certainty, Some(CloudCallCertainty::OutcomeUnknown));
             match h2.join().unwrap() {
                 CloudCallReply::Succeeded { output, .. } => {
                     assert!(output.to_json_text().contains("job_frame12"), "frame 12 must finish: {output:?}");
                 }
-                other => panic!("cancelling frame 11 must not stop equal call frame 12: {other:?}"),
+                other => panic!("cancelling frame 11 must not stop waiting frame 12: {other:?}"),
             }
+            let keys: std::collections::BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+            assert_eq!(
+                keys.len(),
+                1,
+                "two frames of the same operation must share ONE idempotency key on the wire: {:?}",
+                cloud.bodies(DISPATCH)
+            );
+            assert_eq!(
+                (cloud.bodies(DISPATCH).len(), executed.load(Ordering::SeqCst)),
+                (2, 1),
+                "1 lost POST + 1 same-key retry POST = 2 wire attempts, 1 executed job"
+            );
         }
     }
 
@@ -4641,20 +4714,90 @@ pub(super) mod tests {
                 }
                 other => panic!("surviving follower must receive the reading: {other:?}"),
             }
-            // Leader's already-sent reading finished cleanly too (done, never NotRun).
+            // Leader's already-sent HTTP exchange finished, and because uncancelled follower frame 31
+            // received and handed over the answer, `PendingRuns` is now empty!
             assert!(matches!(h1.join().unwrap(), CloudCallReply::Succeeded { .. }));
+            assert!(host.cloud_snapshot().unwrap().pending.is_empty(), "follower frame 31 handed over answer");
             assert_eq!((cloud.bodies(VISION_PATH).len(), effects.load(Ordering::SeqCst)), (1, 1));
+        }
+
+        // Case 3 (OBS 4 falsifiability): If the ONLY live frame (frame 32) cancels while HTTP is in flight,
+        // `can_hand_over(GENERATION, 32)` is false (because hub-bridge dropped pending request 32), so
+        // the arriving 200 OK stays in `PendingRuns` as `Answered` ("done, not handed over")!
+        {
+            let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+            let gate_c = Arc::clone(&gate);
+            let cloud = Cloud::start(move |line| {
+                if line == VISION_PATH {
+                    let (lock, cv) = &*gate_c;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    assert!(next.1, "gate never released");
+                    (200, br#"{"text":"kept on frame cancel","model":"qwen","fallback_used":false}"#.to_vec())
+                } else {
+                    (404, Vec::new())
+                }
+            });
+            let (cloud_host, epoch) = connected(&cloud);
+            let (host, _engine) = application("shared-vision-frame-cancel-kept-i46", (cloud_host, epoch));
+            let answers = host.sidecar_answers();
+            let project = Folder::new("shared-vision-frame-cancel-kept");
+            let engine = super::super::sidecar_answers::AskingEngine {
+                generation: GENERATION,
+                account_epoch: epoch,
+                fence: None,
+            };
+            let req = CloudCallRequest {
+                call: CloudCallContext {
+                    directory: project.0.to_str().unwrap().to_owned(),
+                    session_id: String::from("ses_sv3"),
+                    agent: String::from("build"),
+                    call_id: String::from("call_only"),
+                    message_id: String::from("msg_only"),
+                },
+                tool: CloudCallTool::CloudVision,
+                input: vision_body(),
+            };
+            let (a1, e1, r1) = (answers.clone(), engine.clone(), req.clone());
+            let h1 = std::thread::spawn(move || {
+                a1.answer_request(&e1, 32, &codepuppy_engine::SidecarInbound::CloudCall(r1))
+            });
+            {
+                let (lock, cv) = &*gate;
+                let st = lock.lock().unwrap();
+                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                assert!(st.0);
+            }
+            answers.answer_request(&engine, 32, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 32 });
+            {
+                let (lock, cv) = &*gate;
+                lock.lock().unwrap().1 = true;
+                cv.notify_all();
+            }
+            let _ = h1.join().unwrap();
+            assert_eq!(
+                host.cloud_snapshot().unwrap().pending.len(),
+                1,
+                "cancelled frame never received handover -> paid 200 OK stays in ledger"
+            );
+            // Re-asking on a live frame 33 delivers it from ledger with 0 extra POSTs and clears ledger!
+            let r2 = answers.answer_request(&engine, 33, &codepuppy_engine::SidecarInbound::CloudCall(req));
+            assert!(matches!(r2, Some(codepuppy_engine::HostReply::CloudCall(CloudCallReply::Succeeded { .. }))));
+            assert_eq!(cloud.bodies(VISION_PATH).len(), 1);
+            assert!(host.cloud_snapshot().unwrap().pending.is_empty());
         }
     }
 
     #[test]
     fn i46_post_answer_storage_failure_across_tools_through_cloud_host() {
-        /// Storage double that fails the exact write right after the cloud answers 2xx.
-        struct FailAfterAnswerFiles {
-            inner: Arc<Files>,
+        /// Real folder store wrapper that can fail the exact write right after a 2xx cloud answer.
+        struct FailAfterAnswerStore {
+            inner: Arc<codepuppy_storage::CloudStateFileStore>,
             fail_next: AtomicBool,
         }
-        impl codepuppy_cloud::CloudStoragePorts for FailAfterAnswerFiles {
+        impl codepuppy_cloud::CloudStoragePorts for FailAfterAnswerStore {
             fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
                 self.inner.read(file)
             }
@@ -4662,91 +4805,604 @@ pub(super) mod tests {
                 if self.fail_next.swap(false, Ordering::SeqCst) {
                     return Err(MutationFailure::definite(StorageFailure::Interrupted));
                 }
-                self.inner.write(file, bytes)
+                codepuppy_cloud::CloudStoragePorts::write(self.inner.as_ref(), file, bytes)
             }
         }
 
-        let files =
-            Arc::new(FailAfterAnswerFiles { inner: Arc::new(Files::default()), fail_next: AtomicBool::new(false) });
-        let files_c = Arc::clone(&files);
-        let effects = Arc::new(AtomicUsize::new(0));
-        let effects_c = Arc::clone(&effects);
-        let image_body = generated(&png_digest());
-        let cloud = Cloud::start(move |line| match line {
-            "POST /v1/tools/image_generate" => {
-                effects_c.fetch_add(1, Ordering::SeqCst);
-                files_c.fail_next.store(true, Ordering::SeqCst);
-                (200, image_body.clone())
-            }
-            line if line == format!("GET /v1/cloud/artifacts/{ARTIFACT}/content") => (200, PNG.to_vec()),
-            "POST /v1/tools/vision" => {
-                effects_c.fetch_add(1, Ordering::SeqCst);
-                files_c.fail_next.store(true, Ordering::SeqCst);
-                (200, br#"{"text":"sunny","model":"qwen","fallback_used":false}"#.to_vec())
-            }
-            "POST /v1/tools/web_search" => {
-                effects_c.fetch_add(1, Ordering::SeqCst);
-                files_c.fail_next.store(true, Ordering::SeqCst);
-                (200, br#"{"results":[{"title":"ok"}]}"#.to_vec())
-            }
-            DISPATCH => {
-                effects_c.fetch_add(1, Ordering::SeqCst);
-                files_c.fail_next.store(true, Ordering::SeqCst);
-                (202, clip_job("queued", &serde_json::Value::Null))
-            }
-            _ => (404, Vec::new()),
-        });
-        let (mut host, epoch) = connected(&cloud);
-        host.storage = files;
         let project = Folder::new("post-answer-fail-host-i46");
         write(&project.0.join("clip.mp4"), CLIP);
+        let image_body = generated(&png_digest());
 
-        let img = called(&(host, epoch), &project.0, CloudCallTool::CloudImageGenerate, r#"{"prompt":"sun"}"#);
-        assert!(matches!(img, CloudCallReply::Succeeded { .. }), "picture answer must not be lost: {img:?}");
+        // 1. Production routes (`desktop_baseline`, NO lookup route!): crash BEFORE disk heals ->
+        //    first call hands on Succeeded; restart on that unhealed folder sends ZERO extra POSTs
+        //    and honestly reports `OutcomeUnknown` (NOT `RanResultLost` and NOT `NotRun`)!
+        for (name, tool, input) in [
+            ("img", CloudCallTool::CloudImageGenerate, r#"{"prompt":"sun"}"#),
+            (
+                "vis",
+                CloudCallTool::CloudVision,
+                r#"{"image":"QUJD","mime":"image/png","model":"qwen","fallback_on_refusal":false}"#,
+            ),
+            ("search", CloudCallTool::CloudWebSearch, r#"{"query":"rust"}"#),
+            (
+                "video",
+                CloudCallTool::CloudVideoUnderstand,
+                r#"{"source":{"kind":"path","path":"clip.mp4"},"question":"what?"}"#,
+            ),
+        ] {
+            let unhealed_dir = Folder::new(&format!("prod-unhealed-{name}"));
+            let store = Arc::new(FailAfterAnswerStore {
+                inner: folder_store(&unhealed_dir.0),
+                fail_next: AtomicBool::new(false),
+            });
+            let store_c = Arc::clone(&store);
+            let effects = Arc::new(AtomicUsize::new(0));
+            let eff_c = Arc::clone(&effects);
+            let img_b = image_body.clone();
+            let cloud = Cloud::start(move |line| match line {
+                "POST /v1/tools/image_generate" => {
+                    eff_c.fetch_add(1, Ordering::SeqCst);
+                    store_c.fail_next.store(true, Ordering::SeqCst);
+                    (200, img_b.clone())
+                }
+                line if line == format!("GET /v1/cloud/artifacts/{ARTIFACT}/content") => (200, PNG.to_vec()),
+                "POST /v1/tools/vision" => {
+                    eff_c.fetch_add(1, Ordering::SeqCst);
+                    store_c.fail_next.store(true, Ordering::SeqCst);
+                    (200, br#"{"text":"sunny","model":"qwen","fallback_used":false}"#.to_vec())
+                }
+                "POST /v1/tools/web_search" => {
+                    eff_c.fetch_add(1, Ordering::SeqCst);
+                    store_c.fail_next.store(true, Ordering::SeqCst);
+                    (200, br#"{"results":[{"title":"ok"}]}"#.to_vec())
+                }
+                DISPATCH => {
+                    eff_c.fetch_add(1, Ordering::SeqCst);
+                    store_c.fail_next.store(true, Ordering::SeqCst);
+                    (202, clip_job("queued", &serde_json::Value::Null))
+                }
+                _ => (404, Vec::new()),
+            });
+            let (host1, epoch1) =
+                connected_store(&cloud, store as Arc<dyn codepuppy_cloud::CloudStoragePorts>, clock());
+            let pair1 = (host1, epoch1);
+            let first = called(&pair1, &project.0, tool, input);
+            assert!(
+                matches!(first, CloudCallReply::Succeeded { .. }),
+                "{name}: paid 2xx answer must not be lost: {first:?}"
+            );
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
 
-        // Recreate host sharing the same failing storage + server for vision, search, video:
-        let files2 =
-            Arc::new(FailAfterAnswerFiles { inner: Arc::new(Files::default()), fail_next: AtomicBool::new(false) });
-        let f2c = Arc::clone(&files2);
+            // Independent restart on `unhealed_dir` (disk still has `PreCommitted`, production has NO lookup route!):
+            let restarted = connected_store(&cloud, folder_store(&unhealed_dir.0), clock());
+            let after_crash = failure(called(&restarted, &project.0, tool, input));
+            assert_eq!(
+                effects.load(Ordering::SeqCst),
+                1,
+                "{name}: restart on unhealed folder must send 0 extra paid POSTs"
+            );
+            assert_eq!(
+                (after_crash.code.as_str(), after_crash.certainty),
+                ("outcome-unknown", Some(CloudCallCertainty::OutcomeUnknown)),
+                "{name}: production has no lookup route, so unhealed precommit reports OutcomeUnknown"
+            );
+        }
+
+        // 2. Separate folder for live self-heal + restart AFTER heal (accepted video job):
+        let healed_dir = Folder::new("prod-healed-video");
+        let store2 =
+            Arc::new(FailAfterAnswerStore { inner: folder_store(&healed_dir.0), fail_next: AtomicBool::new(false) });
+        let s2c = Arc::clone(&store2);
         let eff2 = Arc::new(AtomicUsize::new(0));
         let e2c = Arc::clone(&eff2);
         let cloud2 = Cloud::start(move |line| match line {
-            "POST /v1/tools/vision" => {
-                e2c.fetch_add(1, Ordering::SeqCst);
-                f2c.fail_next.store(true, Ordering::SeqCst);
-                (200, br#"{"text":"sunny","model":"qwen","fallback_used":false}"#.to_vec())
-            }
-            "POST /v1/tools/web_search" => {
-                e2c.fetch_add(1, Ordering::SeqCst);
-                f2c.fail_next.store(true, Ordering::SeqCst);
-                (200, br#"{"results":[{"title":"ok"}]}"#.to_vec())
-            }
             DISPATCH => {
                 e2c.fetch_add(1, Ordering::SeqCst);
-                f2c.fail_next.store(true, Ordering::SeqCst);
+                s2c.fail_next.store(true, Ordering::SeqCst);
                 (202, clip_job("queued", &serde_json::Value::Null))
             }
             _ => (404, Vec::new()),
         });
-        let (mut host2, epoch2) = connected(&cloud2);
-        host2.storage = files2;
-        let pair = (host2, epoch2);
-        let vis = called(
-            &pair,
-            &project.0,
-            CloudCallTool::CloudVision,
-            r#"{"image":"QUJD","mime":"image/png","model":"qwen","fallback_on_refusal":false}"#,
+        let pair2 = connected_store(&cloud2, store2 as Arc<dyn codepuppy_cloud::CloudStoragePorts>, clock());
+        let video_in = r#"{"source":{"kind":"path","path":"clip.mp4"},"question":"what?"}"#;
+        assert!(matches!(
+            called(&pair2, &project.0, CloudCallTool::CloudVideoUnderstand, video_in),
+            CloudCallReply::Succeeded { .. }
+        ));
+        assert!(pair2.0.read().unwrap().snapshot().unsaved);
+        // Same call on live instance once write works again -> attaches job_clip AND heals disk!
+        assert!(matches!(
+            called(&pair2, &project.0, CloudCallTool::CloudVideoUnderstand, video_in),
+            CloudCallReply::Succeeded { .. }
+        ));
+        assert!(!pair2.0.read().unwrap().snapshot().unsaved);
+        // Fresh restart on `healed_dir` AFTER heal -> finds `Accepted(job_clip)` on disk with 0 extra POSTs!
+        let restarted_healed = connected_store(&cloud2, folder_store(&healed_dir.0), clock());
+        assert!(matches!(
+            called(&restarted_healed, &project.0, CloudCallTool::CloudVideoUnderstand, video_in),
+            CloudCallReply::Succeeded { .. }
+        ));
+        assert_eq!(eff2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn i46_order4_2_late_paid_answer_after_engine_exit_stays_on_disk_for_next_engine() {
+        const VISION_PATH: &str = "POST /v1/tools/vision";
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let gate_c = Arc::clone(&gate);
+        let executed = Arc::new(AtomicUsize::new(0));
+        let exec_c = Arc::clone(&executed);
+        let cloud = Cloud::start(move |line| {
+            if line == VISION_PATH {
+                exec_c.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*gate_c;
+                let mut st = lock.lock().unwrap();
+                st.0 = true;
+                cv.notify_all();
+                let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                assert!(next.1, "gate timed out");
+                (200, br#"{"text":"kept after engine exit","model":"qwen","fallback_used":false}"#.to_vec())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let store_dir = Folder::new("order4-2-late-paid");
+        let project = Folder::new("order4-2-proj");
+        let (cloud_host1, epoch1) = connected_store(&cloud, folder_store(&store_dir.0), clock());
+        let (host1, _) = application("order4-2-e1", (cloud_host1, epoch1));
+        let answers1 = host1.sidecar_answers();
+        let engine1 = super::super::sidecar_answers::AskingEngine {
+            generation: EngineGeneration::new(1),
+            account_epoch: epoch1,
+            fence: None,
+        };
+        let req = CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.0.to_str().unwrap().to_owned(),
+                session_id: String::from("ses_late"),
+                agent: String::from("codepuppy-auto-vision"),
+                call_id: String::from("auto-vision:1:pic_late"),
+                message_id: String::from("turn-1"),
+            },
+            tool: CloudCallTool::CloudVision,
+            input: JsonDocument::from_json_text(
+                r#"{"image":"QUJD","mime":"image/png","model":"qwen","fallback_on_refusal":false}"#,
+            )
+            .unwrap(),
+        };
+        let (a1, e1, r1) = (answers1.clone(), engine1.clone(), req.clone());
+        let h1 =
+            std::thread::spawn(move || a1.answer_request(&e1, 51, &codepuppy_engine::SidecarInbound::CloudCall(r1)));
+        {
+            let (lock, cv) = &*gate;
+            let st = lock.lock().unwrap();
+            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            assert!(st.0, "POST never reached server");
+        }
+        // Engine 1 exits BEFORE the 200 OK arrives -> answer cannot be handed over to Engine 1!
+        answers1.engine_broke(
+            EngineGeneration::new(1),
+            codepuppy_extensions::supervisor::TripReason::SidecarUnexpectedExit,
         );
-        assert!(matches!(vis, CloudCallReply::Succeeded { .. }), "vision answer must not be lost: {vis:?}");
-        let search = called(&pair, &project.0, CloudCallTool::CloudWebSearch, r#"{"query":"rust"}"#);
-        assert!(matches!(search, CloudCallReply::Succeeded { .. }), "search answer must not be lost: {search:?}");
-        let video = called(
-            &pair,
-            &project.0,
-            CloudCallTool::CloudVideoUnderstand,
-            r#"{"source":{"kind":"path","path":"clip.mp4"},"question":"what?"}"#,
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        let _ = h1.join().unwrap();
+
+        // Restart store on the SAME folder + start Engine 2 asking for the SAME operation:
+        // must receive the kept 200 OK ("done, not handed over") with ZERO second POST, then clear ledger!
+        let (cloud_host2, epoch2) = connected_store(&cloud, folder_store(&store_dir.0), clock());
+        let (host2, _) = application("order4-2-e2", (cloud_host2, epoch2));
+        let answers2 = host2.sidecar_answers();
+        let engine2 = super::super::sidecar_answers::AskingEngine {
+            generation: EngineGeneration::new(2),
+            account_epoch: epoch2,
+            fence: None,
+        };
+        let reply2 = match answers2.answer_request(&engine2, 52, &codepuppy_engine::SidecarInbound::CloudCall(req)) {
+            Some(codepuppy_engine::HostReply::CloudCall(r)) => r,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(
+            (cloud.bodies(VISION_PATH).len(), executed.load(Ordering::SeqCst)),
+            (1, 1),
+            "rebuilt engine after restart must reuse kept 200 OK with 1 wire POST and 1 execution"
         );
-        assert!(matches!(video, CloudCallReply::Succeeded { .. }), "accepted video job must not be lost: {video:?}");
-        assert_eq!((effects.load(Ordering::SeqCst), eff2.load(Ordering::SeqCst)), (1, 3));
+        match reply2 {
+            CloudCallReply::Succeeded { output, .. } => {
+                assert!(output.to_json_text().contains("kept after engine exit"));
+            }
+            other => panic!("next engine must receive the kept paid answer: {other:?}"),
+        }
+        assert!(host2.cloud_snapshot().unwrap().pending.is_empty(), "handed over to Engine 2 -> leaves ledger");
+    }
+
+    #[test]
+    fn i46_order4_3_shared_vision_joiner_persists_on_join_across_crash_restart() {
+        const VISION_PATH: &str = "POST /v1/tools/vision";
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        let gate_c = Arc::clone(&gate);
+        let executed = Arc::new(AtomicUsize::new(0));
+        let exec_c = Arc::clone(&executed);
+        let cloud = Cloud::start(move |line| {
+            if line == VISION_PATH {
+                exec_c.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*gate_c;
+                let mut st = lock.lock().unwrap();
+                st.0 = true;
+                cv.notify_all();
+                let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                assert!(next.1, "gate timed out");
+                (200, br#"{"text":"shared","model":"qwen","fallback_used":false}"#.to_vec())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let store_dir = Folder::new("order4-3-live");
+        let crash_dir = Folder::new("order4-3-crash-copy");
+        let project = Folder::new("order4-3-proj");
+        let live_store = folder_store(&store_dir.0);
+        let (cloud_host1, epoch1) = connected_store(&cloud, live_store.clone(), clock());
+        let (host1, _) = application("order4-3-live-app", (cloud_host1, epoch1));
+        let answers1 = host1.sidecar_answers();
+        let engine1 =
+            super::super::sidecar_answers::AskingEngine { generation: GENERATION, account_epoch: epoch1, fence: None };
+        let req_of = |ses: &str, call: &str| CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.0.to_str().unwrap().to_owned(),
+                session_id: ses.to_owned(),
+                agent: String::from("codepuppy-auto-vision"),
+                call_id: call.to_owned(),
+                message_id: String::from("turn-1"),
+            },
+            tool: CloudCallTool::CloudVision,
+            input: JsonDocument::from_json_text(
+                r#"{"image":"QUJD","mime":"image/png","model":"qwen","fallback_on_refusal":false}"#,
+            )
+            .unwrap(),
+        };
+        let req_a = req_of("ses_A", "auto-vision:1:pic_shared");
+        let req_b = req_of("ses_B", "auto-vision:1:pic_shared");
+
+        let (a1, e1, ra) = (answers1.clone(), engine1.clone(), req_a);
+        let ha =
+            std::thread::spawn(move || a1.answer_request(&e1, 61, &codepuppy_engine::SidecarInbound::CloudCall(ra)));
+        {
+            let (lock, cv) = &*gate;
+            let st = lock.lock().unwrap();
+            let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+            assert!(st.0, "A never hit server");
+        }
+        let (a2, e2, rb) = (answers1.clone(), engine1.clone(), req_b.clone());
+        let hb =
+            std::thread::spawn(move || a2.answer_request(&e2, 62, &codepuppy_engine::SidecarInbound::CloudCall(rb)));
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Host crashes BEFORE cloud answer arrives: copy on-disk pending-runs.json to `crash_dir`,
+        // then open a new store process on `crash_dir` and recover B FIRST!
+        let crash_store = folder_store(&crash_dir.0);
+        if let RawReadOutcome::Bytes(on_disk) = live_store.read(CloudStateFile::PendingRuns).unwrap() {
+            crash_store.commit(CloudStateFile::PendingRuns, &on_disk).unwrap();
+        }
+        // Release live threads cleanly so nothing leaks.
+        {
+            let (lock, cv) = &*gate;
+            lock.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        let _ = (ha.join().unwrap(), hb.join().unwrap());
+        assert_eq!((cloud.bodies(VISION_PATH).len(), executed.load(Ordering::SeqCst)), (1, 1));
+
+        // New store process on the crashed folder: B runs FIRST and must NOT send a second POST!
+        let (restarted_host, epoch2) = connected_store(&cloud, crash_store, clock());
+        let b_after_crash = failure(restarted_host.call(epoch2, &req_b).reply);
+        assert_eq!(
+            (cloud.bodies(VISION_PATH).len(), executed.load(Ordering::SeqCst)),
+            (1, 1),
+            "joiner B must be persisted at join time so restart sends 0 extra POSTs"
+        );
+        assert_eq!(b_after_crash.certainty, Some(CloudCallCertainty::OutcomeUnknown));
+        assert!(b_after_crash.request_id.is_some());
+    }
+
+    #[test]
+    fn i46_order4_4_refusal_on_repeated_dispatch_keeps_outcome_unknown_and_original_id() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let taken_in = Arc::new(AtomicUsize::new(0));
+        let taken_c = Arc::clone(&taken_in);
+        let cloud = Cloud::start(move |line| {
+            if line == DISPATCH {
+                let n = attempts_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    // Server actually accepted & executed attempt #1, but 202 response was lost!
+                    taken_c.fetch_add(1, Ordering::SeqCst);
+                    (500, Vec::new())
+                } else if n <= 3 {
+                    (500, Vec::new())
+                } else {
+                    // Repeated user/model entry gets 403 Forbidden before key lookup!
+                    (403, br#"{"error":{"code":"forbidden","message":"token scope denied"}}"#.to_vec())
+                }
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let store_dir = Folder::new("order4-4-store");
+        let project = Folder::new("order4-4-proj");
+        let (host, epoch) = connected_store(&cloud, folder_store(&store_dir.0), clock());
+        let req = CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.0.to_str().unwrap().to_owned(),
+                session_id: String::from("ses_o4_4"),
+                agent: String::from("build"),
+                call_id: String::from("call_o4_4"),
+                message_id: String::from("msg_o4_4"),
+            },
+            tool: CloudCallTool::CloudDispatch,
+            input: JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap(),
+        };
+
+        let first = failure(host.call(epoch, &req).reply);
+        assert_eq!(first.certainty, Some(CloudCallCertainty::OutcomeUnknown));
+        let orig_id = first.request_id.clone().expect("first unknown outcome must carry request_id");
+        assert_eq!((cloud.bodies(DISPATCH).len(), taken_in.load(Ordering::SeqCst)), (3, 1));
+
+        // Explicit re-entry refused with 403: says NOTHING about attempt #1 -> must stay OutcomeUnknown with orig_id!
+        let second = failure(host.call(epoch, &req).reply);
+        assert_eq!((cloud.bodies(DISPATCH).len(), taken_in.load(Ordering::SeqCst)), (4, 1));
+        assert_eq!(
+            second.certainty,
+            Some(CloudCallCertainty::OutcomeUnknown),
+            "refusal of repeated sending must NEVER report NotRun while original dispatch is unknown"
+        );
+        assert_eq!(second.request_id.as_deref(), Some(orig_id.as_str()));
+        assert_eq!(second.code, "forbidden");
+        assert_eq!(host.read().unwrap().runs().len(), 1, "original unknown run remains in ledger");
+    }
+
+    #[test]
+    fn i46_order4_5_attempt_budget_persists_before_each_send_across_write_fail_and_restart() {
+        struct FailAfterThirdSend {
+            inner: Arc<codepuppy_storage::CloudStateFileStore>,
+            fail_writes: AtomicBool,
+        }
+        impl codepuppy_cloud::CloudStoragePorts for FailAfterThirdSend {
+            fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+                self.inner.read(file)
+            }
+            fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err(MutationFailure::definite(StorageFailure::Interrupted));
+                }
+                codepuppy_cloud::CloudStoragePorts::write(self.inner.as_ref(), file, bytes)
+            }
+        }
+
+        let store_dir = Folder::new("order4-5-budget-store");
+        let project = Folder::new("order4-5-proj");
+        let toggle =
+            Arc::new(FailAfterThirdSend { inner: folder_store(&store_dir.0), fail_writes: AtomicBool::new(false) });
+        let toggle_c = Arc::clone(&toggle);
+        let wire = Arc::new(AtomicUsize::new(0));
+        let wire_c = Arc::clone(&wire);
+        let cloud = Cloud::start(move |line| {
+            if line == DISPATCH {
+                let n = wire_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 3 {
+                    // Fail the final post-send Unconfirmed ledger write right after 3rd attempt arrives!
+                    toggle_c.fail_writes.store(true, Ordering::SeqCst);
+                }
+                (500, Vec::new())
+            } else {
+                (404, Vec::new())
+            }
+        });
+
+        let (host1, epoch1) = connected_store(&cloud, toggle, clock());
+        let req = CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.0.to_str().unwrap().to_owned(),
+                session_id: String::from("ses_o4_5"),
+                agent: String::from("build"),
+                call_id: String::from("call_o4_5"),
+                message_id: String::from("msg_o4_5"),
+            },
+            tool: CloudCallTool::CloudDispatch,
+            input: JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap(),
+        };
+        let r1 = failure(host1.call(epoch1, &req).reply);
+        assert_eq!(r1.certainty, Some(CloudCallCertainty::OutcomeUnknown));
+        assert_eq!(wire.load(Ordering::SeqCst), 3);
+
+        // Restart: new CloudStateFileStore on the SAME folder (disk working again), user submits same task ->
+        // at most ONE additional attempt (total 4, NEVER 6) under the SAME idempotency key!
+        let (host2, epoch2) = connected_store(&cloud, folder_store(&store_dir.0), clock());
+        let r2 = failure(host2.call(epoch2, &req).reply);
+        assert_eq!(r2.certainty, Some(CloudCallCertainty::OutcomeUnknown));
+        assert_eq!(
+            wire.load(Ordering::SeqCst),
+            4,
+            "persisted budget across write-fail + restart must cap explicit re-entry to 1 extra POST (total 4, not 6)"
+        );
+        let keys: std::collections::BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+        assert_eq!(keys.len(), 1);
+    }
+
+    #[test]
+    fn i46_order4_6_storage_full_before_first_send_is_not_run_while_after_send_is_unknown() {
+        struct FullToggle {
+            inner: Arc<codepuppy_storage::CloudStateFileStore>,
+            full: AtomicBool,
+        }
+        impl codepuppy_cloud::CloudStoragePorts for FullToggle {
+            fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+                self.inner.read(file)
+            }
+            fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+                if self.full.load(Ordering::SeqCst) {
+                    return Err(MutationFailure::definite(StorageFailure::StorageFull));
+                }
+                codepuppy_cloud::CloudStoragePorts::write(self.inner.as_ref(), file, bytes)
+            }
+        }
+
+        const VISION_PATH: &str = "POST /v1/tools/vision";
+        let executed = Arc::new(AtomicUsize::new(0));
+        let exec_c = Arc::clone(&executed);
+        let cloud = Cloud::start(move |line| match line {
+            VISION_PATH => {
+                exec_c.fetch_add(1, Ordering::SeqCst);
+                (200, br#"{"text":"ok after space freed","model":"qwen","fallback_used":false}"#.to_vec())
+            }
+            DISPATCH => (500, Vec::new()),
+            _ => (404, Vec::new()),
+        });
+        let store_dir = Folder::new("order4-6-store");
+        let project = Folder::new("order4-6-proj");
+        let store = Arc::new(FullToggle { inner: folder_store(&store_dir.0), full: AtomicBool::new(true) });
+        let (host, epoch) =
+            connected_store(&cloud, Arc::clone(&store) as Arc<dyn codepuppy_cloud::CloudStoragePorts>, clock());
+        let vision_req = CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.0.to_str().unwrap().to_owned(),
+                session_id: String::from("ses_o4_6"),
+                agent: String::from("codepuppy-auto-vision"),
+                call_id: String::from("auto-vision:1:pic_full"),
+                message_id: String::from("turn-1"),
+            },
+            tool: CloudCallTool::CloudVision,
+            input: JsonDocument::from_json_text(
+                r#"{"image":"QUJD","mime":"image/png","model":"qwen","fallback_on_refusal":false}"#,
+            )
+            .unwrap(),
+        };
+
+        // 1. Disk full BEFORE first sending -> 0 POSTs, NotRun, retryable=true!
+        let pre_send_err = failure(host.call(epoch, &vision_req).reply);
+        assert_eq!((cloud.bodies(VISION_PATH).len(), executed.load(Ordering::SeqCst)), (0, 0));
+        assert_eq!(
+            pre_send_err.certainty,
+            Some(CloudCallCertainty::NotRun),
+            "disk full before FIRST send must report NotRun so turn is not frozen"
+        );
+        assert_eq!(pre_send_err.retryable, Some(true));
+
+        // Free space -> same turn's vision call succeeds!
+        store.full.store(false, Ordering::SeqCst);
+        let recovered = host.call(epoch, &vision_req).reply;
+        assert!(matches!(recovered, CloudCallReply::Succeeded { .. }), "expected success: {recovered:?}");
+        assert_eq!((cloud.bodies(VISION_PATH).len(), executed.load(Ordering::SeqCst)), (1, 1));
+
+        // 2. Disk full AFTER an ambiguous send (on repeated entry) -> OutcomeUnknown, retryable=false!
+        let dispatch_req = CloudCallRequest {
+            call: CloudCallContext {
+                directory: project.0.to_str().unwrap().to_owned(),
+                session_id: String::from("ses_o4_6"),
+                agent: String::from("build"),
+                call_id: String::from("call_o4_6_d"),
+                message_id: String::from("msg_o4_6_d"),
+            },
+            tool: CloudCallTool::CloudDispatch,
+            input: JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap(),
+        };
+        let first_d = failure(host.call(epoch, &dispatch_req).reply);
+        let orig_id = first_d.request_id.clone().unwrap();
+        store.full.store(true, Ordering::SeqCst);
+        let post_send_err = failure(host.call(epoch, &dispatch_req).reply);
+        assert_eq!(post_send_err.certainty, Some(CloudCallCertainty::OutcomeUnknown));
+        assert_eq!(post_send_err.retryable, Some(false));
+        assert_eq!(post_send_err.request_id.as_deref(), Some(orig_id.as_str()));
+    }
+
+    #[test]
+    fn i46_order4_7_stop_during_precommit_write_sends_zero_posts_and_reports_not_run() {
+        struct GateFirstWrite {
+            inner: Arc<codepuppy_storage::CloudStateFileStore>,
+            gate: Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>,
+            armed: AtomicBool,
+        }
+        impl codepuppy_cloud::CloudStoragePorts for GateFirstWrite {
+            fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+                self.inner.read(file)
+            }
+            fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    let (lock, cv) = &*self.gate;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    let (next, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.1).unwrap();
+                    assert!(next.1, "precommit write gate timed out");
+                }
+                codepuppy_cloud::CloudStoragePorts::write(self.inner.as_ref(), file, bytes)
+            }
+        }
+
+        for tool in [CloudCallTool::CloudImageGenerate, CloudCallTool::CloudDispatch] {
+            let wire = Arc::new(AtomicUsize::new(0));
+            let wire_c = Arc::clone(&wire);
+            let cloud = Cloud::start(move |_| {
+                wire_c.fetch_add(1, Ordering::SeqCst);
+                (200, br#"{"ok":true}"#.to_vec())
+            });
+            let store_dir = Folder::new(&format!("order4-7-{tool:?}"));
+            let project = Folder::new(&format!("order4-7-proj-{tool:?}"));
+            let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+            let store = Arc::new(GateFirstWrite {
+                inner: folder_store(&store_dir.0),
+                gate: Arc::clone(&gate),
+                armed: AtomicBool::new(true),
+            });
+            let (cloud_host, epoch) = connected_store(&cloud, store, clock());
+            let (host, _) = application(&format!("order4-7-app-{tool:?}"), (cloud_host, epoch));
+            let answers = host.sidecar_answers();
+            let engine = super::super::sidecar_answers::AskingEngine {
+                generation: GENERATION,
+                account_epoch: epoch,
+                fence: None,
+            };
+            let input = match tool {
+                CloudCallTool::CloudImageGenerate => r#"{"prompt":"cat"}"#,
+                _ => r#"{"kind":"code-review"}"#,
+            };
+            let req = CloudCallRequest {
+                call: CloudCallContext {
+                    directory: project.0.to_str().unwrap().to_owned(),
+                    session_id: String::from("ses_o4_7"),
+                    agent: String::from("build"),
+                    call_id: format!("call_o4_7_{tool:?}"),
+                    message_id: String::from("msg_o4_7"),
+                },
+                tool,
+                input: JsonDocument::from_json_text(input).unwrap(),
+            };
+            let (a1, e1) = (answers.clone(), engine.clone());
+            let h1 = std::thread::spawn(move || {
+                match a1.answer_request(&e1, 71, &codepuppy_engine::SidecarInbound::CloudCall(req)) {
+                    Some(codepuppy_engine::HostReply::CloudCall(r)) => r,
+                    other => panic!("unexpected reply: {other:?}"),
+                }
+            });
+            {
+                let (lock, cv) = &*gate;
+                let st = lock.lock().unwrap();
+                let (st, _) = cv.wait_timeout_while(st, Duration::from_secs(5), |s| !s.0).unwrap();
+                assert!(st.0, "{tool:?}: never entered precommit write");
+            }
+            // Cancel frame arrives WHILE pre-commit storage write is blocked, BEFORE first send!
+            answers.answer_request(&engine, 71, &codepuppy_engine::SidecarInbound::CloudCallCancelled { request: 71 });
+            {
+                let (lock, cv) = &*gate;
+                lock.lock().unwrap().1 = true;
+                cv.notify_all();
+            }
+            let reply = failure(h1.join().unwrap());
+            assert_eq!(wire.load(Ordering::SeqCst), 0, "{tool:?}: stopped before first send must send ZERO POSTs");
+            assert_eq!(reply.certainty, Some(CloudCallCertainty::NotRun), "{tool:?}: must report NotRun");
+            assert!(host.cloud_snapshot().unwrap().pending.is_empty(), "{tool:?}: unsent precommit removed");
+        }
     }
 }

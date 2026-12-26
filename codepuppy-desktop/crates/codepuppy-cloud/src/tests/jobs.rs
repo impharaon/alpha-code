@@ -165,7 +165,10 @@ fn a_task_nobody_knows_about_is_asked_for_under_its_key_until_the_cloud_answers_
     for failure in [CloudFailure::Unauthorized, CloudFailure::Forbidden, CloudFailure::RateLimited] {
         h.transport.answer(Err(MutationFailure::definite(failure.clone())));
         let request_id = first.request_id().clone();
-        assert_eq!(ask(&service, &dispatch_call()), Ok(DispatchOutcome::Refused { request_id, failure }));
+        assert_eq!(
+            ask(&service, &dispatch_call()),
+            Ok(DispatchOutcome::Refused { request_id, failure, prior_unconfirmed: true })
+        );
         assert!(matches!(service.runs()[0].state, PendingState::Unconfirmed { .. }), "{:?}", service.runs());
     }
 
@@ -478,6 +481,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         caller: None,
         extra_callers: Vec::new(),
         attempts: 0,
+        awaiting_handover: false,
     };
     let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
     let document = PendingRunsDocument {
@@ -792,17 +796,35 @@ fn i46_post_answer_storage_failure_preserves_answer_heals_on_recovery_and_never_
     assert!(service.snapshot().unsaved);
     assert_eq!((h.transport.send_count(), transport.effects.load(Ordering::SeqCst)), (1, 1));
 
-    // Crash/restart BEFORE disk heals -> disk still has PreCommitted -> same call looks up read-only (0 extra POSTs).
-    let restarted_video = CloudJobService::load(&storage).unwrap();
+    // Snapshot the unhealed disk bytes BEFORE live instance heals so restart-before-heal and live-heal
+    // are tested on completely independent stores (OBS 1).
+    let unhealed_bytes = h.storage.get(CloudStateFile::PendingRuns).expect("pre-committed run on disk");
+    let crashed_storage = super::MemoryStorage::default();
+    crashed_storage.put(CloudStateFile::PendingRuns, &unhealed_bytes);
+    let crashed_ctx = CloudContext {
+        transport: &transport,
+        storage: &crashed_storage,
+        ids: &h.ids,
+        clock: &h.clock,
+        account: h.account.as_ref(),
+    };
+    let restarted_video = CloudJobService::load(&crashed_storage).unwrap();
     h.transport.find(ReconcileFinding::Received { job: Some(job("job_v1")) });
-    let after_restart = restarted_video.ask_video(&video_call, clip, &planner, &ctx).unwrap();
+    let after_restart = restarted_video.ask_video(&video_call, clip, &planner, &crashed_ctx).unwrap();
     assert_eq!(after_restart, VideoAnswer::Running { job: job("job_v1") });
     assert_eq!((h.transport.send_count(), transport.effects.load(Ordering::SeqCst)), (1, 1));
 
-    // Also on the live in-memory instance (no restart): once storage works again, same call attaches AND heals disk!
+    // On the original live instance (whose `storage` was untouched by `restarted_video`!):
+    // once storage works again, same call attaches AND heals disk; a subsequent restart needs 0 lookups!
+    assert!(service.snapshot().unsaved, "live service is still unsaved before self-heal");
     let again = service.ask_video(&video_call, clip, &planner, &ctx).unwrap();
     assert_eq!(again, VideoAnswer::Running { job: job("job_v1") });
     assert!(!service.snapshot().unsaved, "same call once write works again must heal unsaved ledger");
+    let restarted_after_heal = CloudJobService::load(&storage).unwrap();
+    assert_eq!(
+        restarted_after_heal.ask_video(&video_call, clip, &planner, &ctx).unwrap(),
+        VideoAnswer::Running { job: job("job_v1") }
+    );
     assert_eq!((h.transport.send_count(), transport.effects.load(Ordering::SeqCst)), (1, 1));
 }
 

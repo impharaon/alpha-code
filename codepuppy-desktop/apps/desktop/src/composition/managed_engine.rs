@@ -850,7 +850,9 @@ impl Question {
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
             (asked, Some((answers, admitted)), Some(engine)) => {
-                answers.answer_admitted_request(admitted, &engine.asking(), self.reply.request(), asked)
+                let (known, handover) =
+                    answers.answer_admitted_pipe(admitted, &engine.asking(), self.reply.request(), asked);
+                return self.send_cloud(known, handover);
             }
             _ => None,
         };
@@ -859,9 +861,20 @@ impl Question {
 
     /// Tells the engine what is known, or that nobody can answer.
     fn send(self, known: Option<HostReply>) {
+        self.send_cloud(known, None);
+    }
+
+    fn send_cloud(self, known: Option<HostReply>, handover: Option<codepuppy_contracts::entities::RequestId>) {
         if let Some(answer) = known.or_else(|| not_served(&self.message)) {
-            // An engine that ended meanwhile needs no answer.
-            self.reply.send(&answer).ok();
+            let engine_alive = self.engine.as_ref().is_some_and(|engine| !engine.is_gone());
+            let answers = self.answers;
+            // An engine that ended meanwhile needs no answer, and a paid cloud answer stays in the ledger.
+            if self.reply.send(&answer).is_ok()
+                && engine_alive
+                && let (Some((answers, admitted)), Some(id)) = (answers, handover)
+            {
+                answers.note_cloud_handed_over(&admitted, &id);
+            }
         }
     }
 }

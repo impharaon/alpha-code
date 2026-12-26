@@ -216,7 +216,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
 
   return {
     /** P2 / P4:登记簿重建 + 拒绝结果的替换(所有模型)+ 看不了图时把图换成转写块、追加说明。绝不抛(抛出会打死这次请求)。 */
-    async context(event: ContextEvent): Promise<void> {
+    async context(event: ContextEvent, signal?: AbortSignal): Promise<void> {
       try {
         const session = sessionFor(event.sessionID)
         const readPaths = new Map<string, string>()
@@ -327,6 +327,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
               access: cloudVisionAccess(deps.bridge, autoCall(event.sessionID, slot.originTurn, slot.entry.hash)),
               log: deps.error,
               accountKey,
+              signal,
             }
             return transcribeEntry(session, slot.entry, td, slot.name, `auto:${slot.originTurn}`)
           }))

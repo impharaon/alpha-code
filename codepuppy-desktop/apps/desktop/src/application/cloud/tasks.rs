@@ -6,7 +6,9 @@
 
 use std::path::PathBuf;
 
-use codepuppy_cloud::{EnvelopeRefusal, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm, TaskOrder};
+use codepuppy_cloud::{
+    EnvelopeRefusal, PreparedTask, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm,
+};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::directory_identity;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message};
@@ -71,8 +73,8 @@ pub(crate) struct Admission {
 pub(crate) enum TaskStep {
     #[default]
     Open,
-    /// The user chooses the folder for the results of this `task`, which `account` pays for.
-    Choosing { task: Vec<u8>, kind: String, account: AccountId },
+    /// The user chooses the folder for the results of this domain-prepared task bound to its originating sign-in.
+    Choosing { prepared: PreparedTask },
     /// The task is on its way.
     Sending,
     /// The cloud took the task under this request of `account`.
@@ -352,14 +354,14 @@ impl HostCore {
         let Some(ShownTask { key, form }) = shown.filter(|_| self.task_gate() == CloudTaskGate::Ready) else {
             return Ok(());
         };
-        let Some(account) = self.cloud_account() else { return Ok(()) };
+        let current = AccountNow { epoch: self.account.epoch(), id: self.cloud_account() };
         let runs = self.runs_of_mine();
         let is_begun = self.on_task(window, &key, |page| {
             let is_busy = matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Sending)
                 || page.run_among(&runs).is_some_and(|run| !binding::is_over(run));
-            let Some(task) = form.compose(&page.typed).filter(|_| !is_busy) else { return false };
+            let Some(prepared) = form.prepare(&page.typed, &current).filter(|_| !is_busy) else { return false };
             let typed = std::mem::take(&mut page.typed);
-            let step = TaskStep::Choosing { task, kind: form.kind.clone(), account };
+            let step = TaskStep::Choosing { prepared };
             *page = TaskPage { typed, step, ..TaskPage::default() };
             true
         });
@@ -372,11 +374,11 @@ impl HostCore {
     /// The folder for the results of the task `key` was chosen, or none was.
     fn send_task(&mut self, window: WindowId, key: TaskKey, folder: Option<PathBuf>) -> Result<(), HostError> {
         let step = self.on_task(window, &key, |page| std::mem::take(&mut page.step));
-        let (Some(TaskStep::Choosing { task, kind, account }), Some(folder)) = (step, folder) else { return Ok(()) };
-        // Whoever signed in meanwhile did not ask for it.
-        if self.cloud_account().as_ref() != Some(&account) {
-            return Err(CloudError::StaleEpoch.into());
-        }
+        let (Some(TaskStep::Choosing { prepared }), Some(folder)) = (step, folder) else { return Ok(()) };
+        // `codepuppy-cloud` alone decides whether the originating account & epoch still authorize dispatch.
+        let current = AccountNow { epoch: self.account.epoch(), id: self.cloud_account() };
+        prepared.check_current(&current).map_err(HostError::Cloud)?;
+        let account = prepared.account().clone();
         let desk = self.cloud_desk()?;
         let catalog = I18nCatalog::new(self.kernel.locale);
         let work = move |desk: &CloudDesk| {
@@ -385,8 +387,10 @@ impl HostCore {
             let Some(folder) = real else {
                 return Sent::Failed(trouble(Message::CloudTaskNoFolder, None));
             };
-            let order = TaskOrder { kind: Some(kind), folder, session: None };
-            let call = CloudToolCall { order: Some(order), ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, task) };
+            let (_, call) = match prepared.authorize(&desk.current_account(), folder) {
+                Ok(authorized) => authorized,
+                Err(error) => return sent(Err(error), &catalog),
+            };
             sent(desk.send(&call), &catalog)
         };
         let (own_key, lost_key) = (key.clone(), key.clone());

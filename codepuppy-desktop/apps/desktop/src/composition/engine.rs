@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe};
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
-    PreviewResourceRef, ServerOwner, SessionId, StagedPromptRef,
+    PreviewResourceRef, ProjectId, ServerOwner, SessionId, StagedPromptRef,
 };
 use codepuppy_contracts::layout::{BuildChannel, ResolvedDataLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef};
@@ -199,9 +199,9 @@ pub trait EngineLivePort: Send + Sync {
     fn destinations(&self, _asked: &EngineApproval, _cwd: &CanonicalDirectory) -> Vec<Destination> {
         Vec::new()
     }
-    /// The user allowed `installs` for good, as their card showed them ([`Self::destinations`]). Writes that down, so
+    /// The user allowed `grant` for good, as its card showed it ([`Self::destinations`]). Writes that down, so
     /// never on the UI thread.
-    fn allowed_for_good(&self, _installs: &[Destination]) {}
+    fn allowed_for_good(&self, _grant: &AllowedInstallGrant<'_>) {}
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
     fn push_credentials(&self, _limit: Duration) -> RevisionDelivery {
@@ -212,6 +212,20 @@ pub trait EngineLivePort: Send + Sync {
     fn package_file_opened(&self, _open: PackageLanguageOpen) -> bool {
         false
     }
+}
+
+/// What one approved install card carried, so its allowed install is bound directly to its own
+/// project and command (never matched by words against another project's card).
+#[derive(Clone, Copy, Debug)]
+pub struct AllowedInstallGrant<'a> {
+    /// What the engine calls the card's project, when known; otherwise derived from `directory`.
+    pub project: Option<&'a ProjectId>,
+    /// The working directory of the card's workspace.
+    pub directory: Option<&'a CanonicalDirectory>,
+    /// The shell commands of the card's request (`facts.normalized_resources`).
+    pub commands: &'a [String],
+    /// The resolved install destinations shown on the card.
+    pub installs: &'a [Destination],
 }
 
 /// What became of the folders that were to be opened in the fence of a running engine.
@@ -2001,10 +2015,10 @@ impl LazyEngine {
             .unwrap_or_default()
     }
 
-    /// The user allowed `installs` of the engine of `generation` for good. See [`EngineLivePort::allowed_for_good`].
-    pub fn allowed_for_good(&self, generation: EngineGeneration, installs: &[Destination]) {
+    /// The user allowed `grant` of the engine of `generation` for good. See [`EngineLivePort::allowed_for_good`].
+    pub fn allowed_for_good(&self, generation: EngineGeneration, grant: &AllowedInstallGrant<'_>) {
         // Where the engine is gone, their folders are asked about again.
-        self.on_live_of(generation, "permissions.install", |live| live.allowed_for_good(installs));
+        self.on_live_of(generation, "permissions.install", |live| live.allowed_for_good(grant));
     }
 
     /// Gives the running engine of `purpose` the credentials that count now. See

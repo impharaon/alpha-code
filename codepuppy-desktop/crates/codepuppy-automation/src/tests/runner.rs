@@ -724,7 +724,7 @@ fn a_staged_run_is_only_steered_again_when_the_engine_says_it_still_waits() {
 fn what_is_due_is_known_before_an_engine_is_asked_for() {
     let harness = Harness::at(START);
     let ctx = harness.ctx();
-    let due = |service: &AutomationService| service.due_at(harness.clock.now_utc(), &harness.zone);
+    let due = |service: &AutomationService| service.due_at(&harness.clock, &harness.zone);
     let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     assert_eq!(due(&service), DueWork::Nothing);
     harness.clock.advance_millis(HOUR);
@@ -865,19 +865,16 @@ fn a_run_waits_on_record_until_an_engine_without_what_was_taken_back_takes_it() 
     let mut service = service_with(&harness, brief());
     harness.engine.has_taken_back.store(true, Ordering::SeqCst);
     harness.clock.advance_millis(HOUR);
-    assert_eq!(service.due_at(harness.clock.now_utc(), &harness.zone), DueWork::Start);
+    assert_eq!(service.due_at(&harness.clock, &harness.zone), DueWork::Start);
     let report = service.tick(&harness.ctx()).unwrap();
     let [begun] = report.started.as_slice() else { panic!("{report:?}") };
     let (run_id, phase) = started(begun);
-    assert_eq!(
-        (phase, service.due_at(harness.clock.now_utc(), &harness.zone)),
-        (&RunPhase::WaitsForEngine, DueWork::Waits)
-    );
+    assert_eq!((phase, service.due_at(&harness.clock, &harness.zone)), (&RunPhase::WaitsForEngine, DueWork::Waits));
     let due_at = harness.clock.now_utc();
 
     // A slot that comes due meanwhile starts no second run, and asking again writes nothing.
     harness.clock.advance_millis(HOUR);
-    assert_eq!(service.due_at(harness.clock.now_utc(), &harness.zone), DueWork::Waits);
+    assert_eq!(service.due_at(&harness.clock, &harness.zone), DueWork::Waits);
     let merged = BeginOutcome::Duplicate { run_id: run_id.clone(), phase: RunPhase::WaitsForEngine };
     assert_eq!(service.tick(&harness.ctx()).unwrap().started, std::slice::from_ref(&merged));
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
@@ -918,7 +915,7 @@ fn a_run_begins_in_the_place_of_the_record_that_it_could_not() {
     };
     let record = only(&service);
     assert_eq!((record.phase, record.was_accepted), (RunPhase::Failed { reason }, false));
-    assert_eq!(service.due_at(harness.clock.now_utc(), &harness.zone), DueWork::Start, "its slot stays due");
+    assert_eq!(service.due_at(&harness.clock, &harness.zone), DueWork::Start, "its slot stays due");
 
     harness.clock.advance_millis(60_000);
     service.tick(&harness.ctx()).unwrap();
@@ -1112,15 +1109,11 @@ fn a_task_that_asks_for_no_sandbox_is_refused_on_the_record_without_an_engine() 
         service_with(&harness, brief());
         let mut service = asks_to_run_as(&harness, agent);
         harness.clock.advance_millis(HOUR);
-        assert_eq!(
-            service.due_at(harness.clock.now_utc(), &harness.zone),
-            DueWork::Passed,
-            "no engine is started for it"
-        );
+        assert_eq!(service.due_at(&harness.clock, &harness.zone), DueWork::Passed, "no engine is started for it");
         service.tick(&harness.ctx()).unwrap();
         let refused = RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused };
         assert_eq!(service.snapshot().runs[0].phase, refused);
-        assert_eq!(service.due_at(harness.clock.now_utc(), &harness.zone), DueWork::Nothing, "the slot is used up");
+        assert_eq!(service.due_at(&harness.clock, &harness.zone), DueWork::Nothing, "the slot is used up");
         harness.clock.advance_millis(1);
         let by_hand = service.run_now(&automation("auto_brief"), &harness.ctx()).unwrap();
         assert_eq!(started(&by_hand).1, &refused);
@@ -1385,7 +1378,7 @@ fn a_removed_task_is_gone_from_disk_and_its_run_is_stopped_once_and_let_go() {
     assert_eq!(AutomationService::load(&harness.storage).unwrap().snapshot().runs, []);
 
     harness.clock.advance_millis(HOUR);
-    assert_eq!(service.due_at(harness.clock.now_utc(), &harness.zone), DueWork::Nothing);
+    assert_eq!(service.due_at(&harness.clock, &harness.zone), DueWork::Nothing);
     assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (2, 2));
 }
 
@@ -1420,7 +1413,7 @@ fn while_all_are_paused_none_is_due_and_what_passed_is_not_made_up_for() {
     let edit = TaskEdit { schedule: Some(ScheduleSpec::cron("5 * * * *").unwrap()), ..TaskEdit::default() };
     service.update_task(&automation("auto_nine"), edit, &harness.ctx()).unwrap();
     harness.clock.advance_millis(48 * 3_600_000);
-    assert_eq!(service.due_at(harness.clock.now_utc(), &harness.zone), DueWork::Nothing);
+    assert_eq!(service.due_at(&harness.clock, &harness.zone), DueWork::Nothing);
     assert_eq!(service.tick(&harness.ctx()).unwrap(), TickReport::default());
     // The user still starts one.
     assert!(matches!(service.run_now(&id, &harness.ctx()), Ok(BeginOutcome::Started { .. })));
@@ -1432,7 +1425,7 @@ fn while_all_are_paused_none_is_due_and_what_passed_is_not_made_up_for() {
     let now = harness.clock.now_utc();
     assert!(!service.paused());
     assert!(service.snapshot().tasks.iter().all(|task| task.next_due.is_some_and(|due| due > now)), "from now on");
-    assert_eq!(service.due_at(now, &harness.zone), DueWork::Nothing);
+    assert_eq!(service.due_at(&harness.clock, &harness.zone), DueWork::Nothing);
 }
 
 #[test]
@@ -1470,4 +1463,483 @@ fn in_another_time_zone_nine_is_nine_there_and_what_is_due_stays_due() {
     harness.zone = LocalZone::fixed(480);
     service.moved_to_zone(&harness.ctx());
     assert_eq!(due(&service, "auto_nine"), there, "it is due already");
+}
+
+#[test]
+fn i46_waiting_run_is_frozen_across_account_switch_and_resumes_only_for_original_account() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
+
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_one", CatchUpPolicy::SkipMissed));
+    service.upsert_task(hourly("auto_two", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+    service.upsert_task(hourly("auto_three", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+
+    // Account A occupies the single slot with auto_one, then claims auto_two -> Queued.
+    let active = service.run_now(&automation("auto_one"), &harness.ctx()).unwrap();
+    let active_id = started(&active).0.clone();
+    let active_staged = service.run(&active_id).unwrap().staged.clone();
+    let queued = service.run_now(&automation("auto_two"), &harness.ctx()).unwrap();
+    let (queued_id, queued_phase) = (started(&queued).0.clone(), started(&queued).1.clone());
+    assert_eq!(queued_phase, RunPhase::Queued);
+    assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1));
+
+    // Account A's active run finishes, engine is momentarily taking permissions back so auto_three waits for engine.
+    harness.engine.finish(&active_staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    harness.engine.has_taken_back.store(true, Ordering::SeqCst);
+    harness.clock.advance_millis(1_000);
+    let waiting_engine = service.run_now(&automation("auto_three"), &harness.ctx()).unwrap();
+    let waiting_engine_id = started(&waiting_engine).0.clone();
+    assert!(matches!(started(&waiting_engine).1, RunPhase::Queued | RunPhase::WaitsForEngine));
+
+    // Switch to Account B and restart engine (slot is free and engine takes runs).
+    harness.engine.set_account(Some(acct_b.clone()));
+    harness.engine.restart();
+
+    // Double wake under Account B MUST NOT start Account A's queued or engine-waiting runs!
+    service.tick(&harness.ctx()).unwrap();
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!(
+        (harness.engine.stage_count(), harness.engine.execution_count()),
+        (1, 1),
+        "Account B must never execute waiting runs claimed by Account A"
+    );
+    assert_eq!(service.run(&queued_id).unwrap().phase, RunPhase::Queued, "original run_id stays frozen");
+    assert!(service.run(&waiting_engine_id).unwrap().phase.is_waiting(), "engine-waiting run stays frozen");
+
+    // Stopping a waiting run is never refused based on account: B can stop waiting_engine_id,
+    // while un-stopped queued_id remains frozen until Account A returns.
+    assert_eq!(service.stop(&waiting_engine_id, &harness.ctx()), Ok(RunPhase::Cancelled));
+    assert_eq!(service.run(&queued_id).unwrap().phase, RunPhase::Queued);
+
+    // Account A signs back in -> A's un-stopped waiting run resumes with its original run_id and executes once!
+    harness.engine.set_account(Some(acct_a));
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (2, 2));
+    assert!(matches!(service.run(&queued_id).unwrap().phase, RunPhase::Running { .. }));
+}
+
+#[test]
+fn clock_setback_realigns_due_cursor_on_tick_and_startup_recovery() {
+    // 2026-12-27 10:00 UTC+8 (2026-12-27 02:00 UTC).
+    const DAY_MS: i64 = 24 * 3_600_000;
+    const DEC25_0900_CST_UTC: i64 = 1_798_160_400_000;
+    const DEC25_1000_CST_UTC: i64 = DEC25_0900_CST_UTC + 3_600_000;
+    const DEC26_0900_CST_UTC: i64 = DEC25_0900_CST_UTC + DAY_MS;
+    const DEC27_1000_CST_UTC: i64 = DEC25_1000_CST_UTC + 2 * DAY_MS;
+    const DEC28_0900_CST_UTC: i64 = DEC25_0900_CST_UTC + 3 * DAY_MS;
+
+    let harness = Harness::at(DEC27_1000_CST_UTC);
+    let mut service = service_with(&harness, at_nine("auto_daily"));
+    assert_eq!(service.task(&automation("auto_daily")).unwrap().next_due, Some(at(DEC28_0900_CST_UTC)));
+
+    // Set system wall clock back 2 days to 2026-12-25 10:00 UTC+8.
+    harness.clock.shift_wall_millis(-2 * DAY_MS);
+
+    // Path 1: Reload from disk and recover on startup must realign next_due to Dec 26 09:00.
+    let mut recovered = AutomationService::load(&harness.storage).unwrap();
+    recovered.recover_on_startup(&harness.ctx());
+    assert_eq!(recovered.task(&automation("auto_daily")).unwrap().next_due, Some(at(DEC26_0900_CST_UTC)));
+
+    // Path 2: Already running service detects stale future next_due via due_at_for and realigns on tick.
+    assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Passed);
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!(service.task(&automation("auto_daily")).unwrap().next_due, Some(at(DEC26_0900_CST_UTC)));
+    assert_eq!(
+        AutomationService::load(&harness.storage).unwrap().task(&automation("auto_daily")).unwrap().next_due,
+        Some(at(DEC26_0900_CST_UTC))
+    );
+
+    // Advancing to Dec 26 09:00 runs the plan on time.
+    harness.clock.advance_millis(23 * HOUR);
+    assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Start);
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!(harness.engine.execution_count(), 1);
+}
+
+#[test]
+fn clock_setback_does_not_extend_cloud_wait_slot_reservation() {
+    const MINUTE: u32 = 60_000;
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, hourly("auto_first", CatchUpPolicy::SkipMissed));
+    service.upsert_task(hourly("auto_second", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+
+    // First task starts (default 15 min limit), spawns a cloud job, and finishes its turn at +5 min.
+    let begun = service.run_now(&automation("auto_first"), &harness.ctx()).unwrap();
+    let first_id = started(&begun).0.clone();
+    let first_staged = service.run(&first_id).unwrap().staged.clone();
+    service
+        .record_cloud_job(&first_staged.session_id, reported("job_wait", CloudJobState::Running), &harness.ctx())
+        .unwrap();
+    harness.clock.advance_millis(5 * MINUTE);
+    harness.engine.finish(&first_staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+
+    // Wall clock is set back 2 hours while monotonic time keeps advancing.
+    harness.clock.shift_wall_millis(-2 * i64::from(HOUR));
+
+    // Queue second task now: only 5 min elapsed (< 15 min limit), so it still waits.
+    let queued = service.run_now(&automation("auto_second"), &harness.ctx()).unwrap();
+    assert_eq!(started(&queued).1, &RunPhase::Queued);
+
+    // 10 more real minutes pass (15 min total monotonic elapsed >= 15 min limit), even though wall clock
+    // is still 1h45m behind started_at: the cloud wait must release the slot and start auto_second.
+    harness.clock.advance_millis(10 * MINUTE);
+    assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Start);
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!(harness.engine.execution_count(), 2);
+}
+
+#[test]
+fn clock_setback_releases_old_slots_beyond_five_minutes_and_keeps_small_corrections() {
+    const DAY_MS: i64 = 24 * 3_600_000;
+    const DEC26_0900_CST_UTC: i64 = 1_798_160_400_000 + DAY_MS;
+    const DEC27_0900_CST_UTC: i64 = DEC26_0900_CST_UTC + DAY_MS;
+    const DEC28_0900_CST_UTC: i64 = DEC27_0900_CST_UTC + DAY_MS;
+
+    // 1. Daily plan ran at Dec 27 09:00, then wall clock is set back 1 day to Dec 26 08:50:
+    //    Dec 26 09:00 runs once, and Dec 27 09:00 ALSO runs once with a distinct run_id (old record stays).
+    {
+        let harness = Harness::at(DEC27_0900_CST_UTC - 60_000);
+        let mut service = service_with(&harness, at_nine("auto_daily"));
+        harness.clock.advance_millis(60_000);
+        let first_tick = service.tick(&harness.ctx()).unwrap();
+        let (first_id, _) = started(&first_tick.started[0]);
+        let first_id = first_id.clone();
+        let first_staged = service.run(&first_id).unwrap().staged.clone();
+        harness.engine.finish(&first_staged, TurnOutcome::Completed { report: report() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(harness.engine.execution_count(), 1);
+
+        // Set back 1 day + 10 min -> Dec 26 08:50 UTC+8.
+        harness.clock.shift_wall_millis(-(DAY_MS + 10 * 60_000));
+        assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Passed);
+        service.tick(&harness.ctx()).unwrap();
+        assert_eq!(service.task(&automation("auto_daily")).unwrap().next_due, Some(at(DEC26_0900_CST_UTC)));
+
+        // Dec 26 09:00 runs once.
+        harness.clock.advance_millis(10 * 60_000);
+        assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Start);
+        let dec26_tick = service.tick(&harness.ctx()).unwrap();
+        let dec26_id = started(&dec26_tick.started[0]).0.clone();
+        harness
+            .engine
+            .finish(&service.run(&dec26_id).unwrap().staged.clone(), TurnOutcome::Completed { report: report() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(harness.engine.execution_count(), 2);
+
+        // Dec 27 09:00 comes around again -> must run ONCE with a new run_id, keeping first_id in history!
+        harness.clock.advance_millis(24 * HOUR);
+        assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Start);
+        let dec27_tick = service.tick(&harness.ctx()).unwrap();
+        let (dec27_id, _) = started(&dec27_tick.started[0]);
+        assert_ne!(dec27_id, &first_id, "second run of released slot gets its own identity");
+        assert!(service.run(&first_id).is_some(), "original run record stays in history");
+        assert_eq!(harness.engine.execution_count(), 3);
+    }
+
+    // 2. Small correction (<= 5 min, here 5 seconds): slot already ran and does NOT run twice,
+    //    and due_at_for must NOT report DueWork::Start for a slot that will be refused.
+    {
+        let harness = Harness::at(DEC28_0900_CST_UTC - 60_000);
+        let mut service = service_with(&harness, at_nine("auto_small"));
+        harness.clock.advance_millis(60_000);
+        let first_tick = service.tick(&harness.ctx()).unwrap();
+        let first_id = started(&first_tick.started[0]).0.clone();
+        harness
+            .engine
+            .finish(&service.run(&first_id).unwrap().staged.clone(), TurnOutcome::Completed { report: report() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(harness.engine.execution_count(), 1);
+
+        // Set clock back 5 seconds to 08:59:55 -> realigns next_due to 09:00, then advance 5s to 09:00.
+        harness.clock.shift_wall_millis(-5_000);
+        service.tick(&harness.ctx()).unwrap();
+        harness.clock.advance_millis(5_000);
+        assert_ne!(
+            service.due_at_for(&harness.clock, &harness.zone, None),
+            DueWork::Start,
+            "no engine may be started for a slot that will be refused as Duplicate"
+        );
+        let second_tick = service.tick(&harness.ctx()).unwrap();
+        assert!(
+            second_tick.started.iter().all(|outcome| matches!(outcome, BeginOutcome::Duplicate { .. })),
+            "5-second correction must not run the slot twice: {second_tick:?}"
+        );
+        assert_eq!(harness.engine.execution_count(), 1);
+    }
+
+    // 3. Hourly interval plan: created at 10:00, ran at 11:00, 12:00, 13:00; at 13:05 set back 2 hours
+    //    to 11:05 -> 12:00 and 13:00 each run once again with distinct run_ids, old records stay.
+    {
+        let harness = Harness::at(START); // 10:00
+        let mut service = service_with(&harness, hourly("auto_interval", CatchUpPolicy::SkipMissed));
+        let mut old_ids = Vec::new();
+        for _ in 0..3 {
+            harness.clock.advance_millis(HOUR);
+            let tick = service.tick(&harness.ctx()).unwrap();
+            let id = started(&tick.started[0]).0.clone();
+            harness
+                .engine
+                .finish(&service.run(&id).unwrap().staged.clone(), TurnOutcome::Completed { report: report() });
+            service.follow(&BTreeSet::new(), &harness.ctx());
+            old_ids.push(id);
+        }
+        assert_eq!(harness.engine.execution_count(), 3);
+
+        // 13:05, then back 2 hours to 11:05.
+        harness.clock.advance_millis(5 * 60_000);
+        harness.clock.shift_wall_millis(-2 * i64::from(HOUR));
+        assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Passed);
+        service.tick(&harness.ctx()).unwrap();
+
+        // 12:00 runs again once with new identity.
+        harness.clock.advance_millis(55 * 60_000);
+        assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Start);
+        let tick_12 = service.tick(&harness.ctx()).unwrap();
+        let id_12 = started(&tick_12.started[0]).0.clone();
+        assert_ne!(id_12, old_ids[1]);
+        harness
+            .engine
+            .finish(&service.run(&id_12).unwrap().staged.clone(), TurnOutcome::Completed { report: report() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+
+        // 13:00 runs again once with new identity.
+        harness.clock.advance_millis(HOUR);
+        assert_eq!(service.due_at_for(&harness.clock, &harness.zone, None), DueWork::Start);
+        let tick_13 = service.tick(&harness.ctx()).unwrap();
+        let id_13 = started(&tick_13.started[0]).0.clone();
+        assert_ne!(id_13, old_ids[2]);
+        assert_eq!(harness.engine.execution_count(), 5);
+        for old in &old_ids {
+            assert!(service.run(old).is_some(), "old run {old:?} must stay in history");
+        }
+    }
+}
+
+#[test]
+fn run_without_resolved_model_is_never_handed_to_engine() {
+    let harness = Harness::at(START);
+    harness.engine.set_default_model(None);
+    let mut service = service_with(&harness, hourly("auto_no_model", CatchUpPolicy::SkipMissed));
+
+    let outcome = service.run_now(&automation("auto_no_model"), &harness.ctx()).unwrap();
+    let (run_id, phase) = started(&outcome);
+    assert_eq!(
+        *phase,
+        RunPhase::Failed { reason: RunFailureReason::EngineRefused },
+        "a run without any resolved model must fail without handing off to the engine"
+    );
+    assert_eq!(harness.engine.stage_count(), 0, "no prompt may be staged without a resolved model");
+    assert_eq!(harness.engine.execution_count(), 0);
+    assert_eq!(service.run(run_id).unwrap().phase, RunPhase::Failed { reason: RunFailureReason::EngineRefused });
+}
+
+#[test]
+fn pause_disable_and_delete_stop_waiting_runs_of_any_account_and_start_waiting_checks_paused_and_enabled() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+
+    // 1. A has one run at work and one waiting, signs out, everything is paused, A signs in -> nothing starts.
+    {
+        let harness = Harness::at(START);
+        harness.engine.set_account(Some(acct_a.clone()));
+        let mut service = service_with(&harness, hourly("auto_one", CatchUpPolicy::SkipMissed));
+        service.upsert_task(hourly("auto_two", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+
+        let active = service.run_now(&automation("auto_one"), &harness.ctx()).unwrap();
+        let active_id = started(&active).0.clone();
+        let active_staged = service.run(&active_id).unwrap().staged.clone();
+        let waiting = service.run_now(&automation("auto_two"), &harness.ctx()).unwrap();
+        let waiting_id = started(&waiting).0.clone();
+        assert_eq!(service.run(&waiting_id).unwrap().phase, RunPhase::Queued);
+
+        // A signs out, everything is paused.
+        harness.engine.set_account(None);
+        service.set_paused(true, &harness.ctx()).unwrap();
+        assert_eq!(
+            service.run(&waiting_id).unwrap().phase,
+            RunPhase::Cancelled,
+            "pausing must cancel waiting runs regardless of account"
+        );
+        // Stored on disk immediately.
+        assert_eq!(
+            AutomationService::load(&harness.storage).unwrap().run(&waiting_id).unwrap().phase,
+            RunPhase::Cancelled
+        );
+
+        // Active run finishes, A signs back in -> nothing starts.
+        harness.engine.finish(&active_staged, TurnOutcome::Completed { report: report() });
+        harness.engine.set_account(Some(acct_a.clone()));
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(service.due_at_for(&harness.clock, &harness.zone, Some(&acct_a)), DueWork::Nothing);
+        service.tick(&harness.ctx()).unwrap();
+        assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1));
+    }
+
+    // 2. Switching off or deleting an automation while signed out cancels/removes A's waiting run.
+    {
+        let harness = Harness::at(START);
+        harness.engine.set_account(Some(acct_a.clone()));
+        let mut service = service_with(&harness, hourly("auto_one", CatchUpPolicy::SkipMissed));
+        service.upsert_task(hourly("auto_off", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+        service.upsert_task(hourly("auto_del", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+
+        let active_id = started(&service.run_now(&automation("auto_one"), &harness.ctx()).unwrap()).0.clone();
+        let active_staged = service.run(&active_id).unwrap().staged.clone();
+        let off_id = started(&service.run_now(&automation("auto_off"), &harness.ctx()).unwrap()).0.clone();
+        let del_id = started(&service.run_now(&automation("auto_del"), &harness.ctx()).unwrap()).0.clone();
+
+        harness.engine.set_account(None);
+        service.set_enabled(&automation("auto_off"), false, &harness.ctx()).unwrap();
+        service.delete_task(&automation("auto_del"), &harness.ctx()).unwrap();
+        assert_eq!(service.run(&off_id).unwrap().phase, RunPhase::Cancelled);
+        assert!(service.run(&del_id).is_none());
+
+        harness.engine.finish(&active_staged, TurnOutcome::Completed { report: report() });
+        harness.engine.set_account(Some(acct_a.clone()));
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        service.tick(&harness.ctx()).unwrap();
+        assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1));
+    }
+
+    // 3. Defense-in-depth: even if a ledger on disk has a scheduled Queued run while paused or disabled,
+    //    due_at_for and start_waiting re-check paused and enabled and refuse to start it.
+    {
+        let harness = Harness::at(START);
+        harness.engine.set_account(Some(acct_a.clone()));
+        let mut service = service_with(&harness, hourly("auto_one", CatchUpPolicy::SkipMissed));
+        service.upsert_task(hourly("auto_two", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+        let active_id = started(&service.run_now(&automation("auto_one"), &harness.ctx()).unwrap()).0.clone();
+        let active_staged = service.run(&active_id).unwrap().staged.clone();
+        let queued_id = started(&service.begin(&slot("auto_two", START), &harness.ctx()).unwrap()).0.clone();
+        harness.engine.finish(&active_staged, TurnOutcome::Completed { report: report() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+
+        // Simulate a paused ledger containing an uncancelled Queued run on disk.
+        let mut doc: serde_json::Value = serde_json::from_slice(&harness.storage.get().unwrap()).unwrap();
+        doc["paused"] = serde_json::json!(true);
+        harness.storage.put(&serde_json::to_vec(&doc).unwrap());
+        let mut reloaded = AutomationService::load(&harness.storage).unwrap();
+        assert_ne!(reloaded.due_at_for(&harness.clock, &harness.zone, Some(&acct_a)), DueWork::Start);
+        reloaded.tick(&harness.ctx()).unwrap();
+        assert_eq!(reloaded.run(&queued_id).unwrap().phase, RunPhase::Queued);
+        assert_eq!(harness.engine.execution_count(), 1);
+
+        // Unpause, disable auto_two on disk -> still must not start.
+        doc["paused"] = serde_json::json!(false);
+        doc["tasks"][1]["enabled"] = serde_json::json!(false);
+        harness.storage.put(&serde_json::to_vec(&doc).unwrap());
+        let mut reloaded = AutomationService::load(&harness.storage).unwrap();
+        assert_ne!(reloaded.due_at_for(&harness.clock, &harness.zone, Some(&acct_a)), DueWork::Start);
+        reloaded.tick(&harness.ctx()).unwrap();
+        assert_eq!(reloaded.run(&queued_id).unwrap().phase, RunPhase::Queued);
+        assert_eq!(harness.engine.execution_count(), 1);
+    }
+}
+
+#[test]
+fn sent_run_is_followed_timed_out_stopped_and_reported_across_sign_in_changes() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
+
+    // Case 1: Started by A, then A signs out -> followed to end, timed out, stopped, run_now tells truth.
+    {
+        let harness = Harness::at(START);
+        harness.engine.set_account(Some(acct_a.clone()));
+        let mut service = service_with(&harness, hourly("auto_one", CatchUpPolicy::SkipMissed));
+        service.upsert_task(hourly("auto_two", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+
+        // 1a. Followed to completion after sign-out.
+        let run1_id = started(&service.run_now(&automation("auto_one"), &harness.ctx()).unwrap()).0.clone();
+        let run1_staged = service.run(&run1_id).unwrap().staged.clone();
+        harness.engine.set_account(None);
+        assert_eq!(service.run_now(&automation("auto_one"), &harness.ctx()), Err(DomainError::AlreadyRunning));
+        harness.engine.finish(&run1_staged, TurnOutcome::Completed { report: report() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(
+            service.run(&run1_id).unwrap().phase,
+            RunPhase::Succeeded { report: report() },
+            "sent run started by A must be followed to completion after sign-out"
+        );
+
+        // 1b. Time limit applies after sign-out.
+        harness.engine.set_account(Some(acct_a.clone()));
+        harness.clock.advance_millis(1_000);
+        let run2_id = started(&service.run_now(&automation("auto_one"), &harness.ctx()).unwrap()).0.clone();
+        harness.engine.set_account(None);
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        harness.clock.advance_millis(LIMIT + 1_000);
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(
+            service.run(&run2_id).unwrap().phase,
+            RunPhase::Failed { reason: RunFailureReason::TooLong },
+            "sent run started by A must hit its time limit after sign-out"
+        );
+
+        // 1c. Stop works after sign-out, and run_now succeeds afterwards.
+        harness.engine.set_account(Some(acct_a.clone()));
+        harness.clock.advance_millis(1_000);
+        let run3_id = started(&service.run_now(&automation("auto_one"), &harness.ctx()).unwrap()).0.clone();
+        harness.engine.set_account(None);
+        assert_eq!(stopped(&mut service, &run3_id, &harness), RunPhase::Cancelled);
+        harness.clock.advance_millis(1_000);
+        let run4 = service.run_now(&automation("auto_one"), &harness.ctx()).unwrap();
+        assert!(matches!(run4, BeginOutcome::Started { .. }));
+    }
+
+    // Case 2: Started signed out, then A signs in -> followed, stopped, run_now tells truth.
+    {
+        let harness = Harness::at(START);
+        harness.engine.set_account(None);
+        let mut service = service_with(&harness, hourly("auto_one", CatchUpPolicy::SkipMissed));
+
+        let run1_id = started(&service.run_now(&automation("auto_one"), &harness.ctx()).unwrap()).0.clone();
+        let run1_staged = service.run(&run1_id).unwrap().staged.clone();
+        harness.engine.set_account(Some(acct_a.clone()));
+        assert_eq!(service.run_now(&automation("auto_one"), &harness.ctx()), Err(DomainError::AlreadyRunning));
+        harness.engine.finish(&run1_staged, TurnOutcome::Completed { report: report() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(service.run(&run1_id).unwrap().phase, RunPhase::Succeeded { report: report() });
+
+        harness.engine.set_account(None);
+        harness.clock.advance_millis(1_000);
+        let run2_id = started(&service.run_now(&automation("auto_one"), &harness.ctx()).unwrap()).0.clone();
+        harness.engine.set_account(Some(acct_a.clone()));
+        assert_eq!(stopped(&mut service, &run2_id, &harness), RunPhase::Cancelled);
+        harness.clock.advance_millis(1_000);
+        assert!(matches!(
+            service.run_now(&automation("auto_one"), &harness.ctx()).unwrap(),
+            BeginOutcome::Started { .. }
+        ));
+    }
+
+    // Case 3: Waiting run claimed by A stays frozen under B even after A's sent run finishes under B.
+    {
+        let harness = Harness::at(START);
+        harness.engine.set_account(Some(acct_a.clone()));
+        let mut service = service_with(&harness, hourly("auto_one", CatchUpPolicy::SkipMissed));
+        service.upsert_task(hourly("auto_two", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+
+        let active_id = started(&service.run_now(&automation("auto_one"), &harness.ctx()).unwrap()).0.clone();
+        let active_staged = service.run(&active_id).unwrap().staged.clone();
+        let waiting_id = started(&service.run_now(&automation("auto_two"), &harness.ctx()).unwrap()).0.clone();
+        assert_eq!(service.run(&waiting_id).unwrap().phase, RunPhase::Queued);
+
+        harness.engine.set_account(Some(acct_b.clone()));
+        harness.engine.finish(&active_staged, TurnOutcome::Completed { report: report() });
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(service.run(&active_id).unwrap().phase, RunPhase::Succeeded { report: report() });
+        assert_ne!(service.due_at_for(&harness.clock, &harness.zone, Some(&acct_b)), DueWork::Start);
+        service.tick(&harness.ctx()).unwrap();
+        assert_eq!(service.run(&waiting_id).unwrap().phase, RunPhase::Queued);
+        assert_eq!(harness.engine.execution_count(), 1);
+    }
 }

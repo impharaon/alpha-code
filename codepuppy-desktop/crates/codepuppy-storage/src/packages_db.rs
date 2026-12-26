@@ -16,8 +16,8 @@ mod snapshot;
 mod tests;
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,6 +32,7 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
 use codepuppy_extensions::key::package_folder;
+use codepuppy_extensions::secrets::{MAX_SECRET_BYTES, PackageCredential, SecretNeed, SecretOutcome};
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -63,7 +64,10 @@ const SECRET_ENVELOPE_VERSION: u64 = 1;
 /// Purpose tag binding sealed package credentials to the package-secret store.
 const SECRET_ENVELOPE_PURPOSE: &str = "package-secret";
 /// Largest raw package credential value accepted (64 KiB, counted before sealing).
-pub const MAX_PACKAGE_SECRET_BYTES: usize = 64 * 1024;
+pub const MAX_PACKAGE_SECRET_BYTES: usize = MAX_SECRET_BYTES;
+/// Largest sealed credential file read from disk: accommodates a 64 KiB raw secret even under
+/// worst-case JSON escaping plus authenticated envelope and base64 overhead.
+const CREDENTIAL_CAP: u64 = 576 * 1024;
 
 /// Why a ledger operation did not happen. No variant carries a path, an SQL text or a stored value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -788,9 +792,10 @@ impl PackagesDb {
         saved
     }
 
-    /// The sealer protecting this ledger's package credentials.
-    pub fn sealer(&self) -> Arc<dyn CredentialSealer> {
-        Arc::clone(&self.sealer)
+    /// Prepares a lock-free batch that reads and opens `items` from this ledger's package-secret
+    /// store under its sealer without holding the extensions host lock.
+    pub fn secret_open_plan(&self, items: Vec<SecretNeed>) -> SecretOpenPlan {
+        SecretOpenPlan { sealer: Arc::clone(&self.sealer), store: self.package_secrets.clone(), items }
     }
 
     /// Seals a package credential with its purpose, package, scope and entry authenticated inside
@@ -1970,6 +1975,103 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Reads the raw sealed bytes `reference` names for the package `key`, whose credentials live
+/// below `store`.
+///
+/// Only the package's own file counts, spelled as it is there: a path that leaves the folder and
+/// comes back, one that is relative or has something to expand, one through a link and one in
+/// other letters name nothing here, and what they lead to is not opened.
+pub(crate) fn own_credential_bytes(
+    store: &Path,
+    key: &PackageKey,
+    reference: &str,
+) -> Option<(String, String, Vec<u8>)> {
+    let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
+    let package = package_folder(key.project(), key.id.as_str());
+    let own = store.join(&package);
+    let below = Path::new(path).strip_prefix(&own).ok()?;
+    let plain = |part: Component<'_>| matches!(part, Component::Normal(_));
+    let spelled: PathBuf = own.components().chain(below.components()).collect();
+    if below.as_os_str().is_empty() || !below.components().all(plain) || spelled.to_str() != Some(path) {
+        return None;
+    }
+    let inside = Path::new(&package).join(below);
+    // The store itself may be reached through a link of the system; nothing in it may.
+    let root = fs::canonicalize(store).ok()?;
+    let target = root.join(&inside);
+    let file = fs::canonicalize(&target).ok()?;
+    if file == root || !file.starts_with(&root) || file != target {
+        return None;
+    }
+    if !fs::symlink_metadata(&file).ok()?.is_file() {
+        return None;
+    }
+    let handle = fs::File::open(&file).ok()?;
+    if !handle.metadata().ok()?.is_file() || fs::canonicalize(&target).ok().as_deref() != Some(file.as_path()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    handle.take(CREDENTIAL_CAP.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    u64::try_from(bytes.len()).is_ok_and(|size| size <= CREDENTIAL_CAP).then_some((path.to_owned(), package, bytes))
+}
+
+/// A lock-free batch of package secret opens prepared from [`PackagesDb`] and executed without
+/// holding the extensions host lock.
+pub struct SecretOpenPlan {
+    sealer: Arc<dyn CredentialSealer>,
+    store: PathBuf,
+    items: Vec<SecretNeed>,
+}
+
+impl SecretOpenPlan {
+    /// Reads files and opens every valid sealed envelope in one pass against the key store.
+    pub fn run(self) -> SecretOutcome {
+        open_package_secrets(&self.store, self.sealer.as_ref(), &self.items)
+    }
+}
+
+/// Reads and opens a batch of enabled package credentials from `store` using at most one
+/// `sealer.open_many` pass.
+///
+/// Entries failing path, link, case or size checks are marked unreadable without touching the key
+/// store. If any well-formed sealed envelope requires an unavailable key store, those candidates
+/// return in [`SecretOutcome::KeyStoreUnavailable`] so already-opened entries stay in use.
+pub fn open_package_secrets(store: &Path, sealer: &dyn CredentialSealer, items: &[SecretNeed]) -> SecretOutcome {
+    let mut unreadable = Vec::new();
+    let mut candidates = Vec::new();
+    for item in items {
+        match own_credential_bytes(store, &item.key, &item.reference) {
+            Some((path, package, bytes)) => candidates.push((item, path, package, bytes)),
+            None => unreadable.push(item.clone()),
+        }
+    }
+    if candidates.is_empty() {
+        return SecretOutcome::Completed { opened: Vec::new(), unreadable };
+    }
+    let inputs: Vec<(&PackageKey, &str, &[u8])> =
+        candidates.iter().map(|(item, _, _, bytes)| (&item.key, item.entry.as_str(), bytes.as_slice())).collect();
+    match open_secrets_with(sealer, &inputs) {
+        Ok(results) => {
+            let mut opened = Vec::new();
+            for ((item, path, package, _), outcome) in candidates.into_iter().zip(results) {
+                match outcome {
+                    Ok(value) => opened.push((item.clone(), PackageCredential { path, package, value })),
+                    Err(_) => unreadable.push(item.clone()),
+                }
+            }
+            SecretOutcome::Completed { opened, unreadable }
+        }
+        Err(SealError::Unavailable) => {
+            let waiting = candidates.into_iter().map(|(item, ..)| item.clone()).collect();
+            SecretOutcome::KeyStoreUnavailable { waiting, unreadable }
+        }
+        Err(SealError::Unreadable) => {
+            unreadable.extend(candidates.into_iter().map(|(item, ..)| item.clone()));
+            SecretOutcome::Completed { opened: Vec::new(), unreadable }
+        }
+    }
+}
 
 /// Opens a batch of sealed package credential files with a single `sealer.open_many` pass,
 /// checking envelope shape before touching the key store and authenticating `(purpose, package,

@@ -274,9 +274,12 @@ mod tests {
             let lineage = vec![work.session.session.clone(), chat.clone()];
             (agent != "nobody").then(|| WorkOrigin { lineage, agent: agent.to_owned(), is_driven: true })
         };
-        for (first, then) in [(ASKS, None), (None, ASKS)] {
+        for ((first_tier, first), (then_tier, then)) in [
+            ((PermissionTier::Ask, ASKS), (PermissionTier::Auto, None)),
+            ((PermissionTier::Auto, None), (PermissionTier::Ask, ASKS)),
+        ] {
             let mut sessions = EngineSessions::default();
-            sessions.prompted(&chat, first, None);
+            sessions.prompted(&chat, Some(first_tier), first, None);
             let mut work = EngineWork::default();
             let first = tool(first.unwrap_or("build"), "ses_chat");
             let is_free = work.take(1, 1, WorkReport::All(vec![first.clone()]).traced(origin))
@@ -285,7 +288,7 @@ mod tests {
             let other = SessionId::new("ses_other").unwrap();
             assert_eq!((work.is_for(&chat), work.is_for(&other)), (true, false));
             // Submitted while the step runs, from another window.
-            sessions.prompted(&chat, then, None);
+            sessions.prompted(&chat, Some(then_tier), then, None);
             assert_eq!(work.basis_by_step(&sessions).is_some(), is_free, "it goes on as it began");
             let next = tool(then.unwrap_or("build"), "ses_child");
             assert!(work.take(1, 2, WorkReport::Began(next.clone()).traced(origin)));
@@ -298,8 +301,8 @@ mod tests {
 
         // What began by itself and runs on in the background, beside steps that ask, and one nobody can trace.
         let mut sessions = EngineSessions::default();
-        sessions.prompted(&chat, None, None);
-        sessions.prompted(&chat, ASKS, None);
+        sessions.prompted(&chat, Some(PermissionTier::Auto), None, None);
+        sessions.prompted(&chat, Some(PermissionTier::Ask), ASKS, None);
         let mut work = EngineWork::default();
         let server = shell("sh_1", "ses_chat");
         let all = vec![server.clone(), server, tool("codepuppy-ask", "ses_chat")];

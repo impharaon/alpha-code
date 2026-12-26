@@ -111,6 +111,37 @@ impl LocalZone {
         (i64::from(offset) * 1000, self.changes.get(passed).map(|(from, _)| *from))
     }
 
+    /// Index of the first offset transition at or after `from` (inclusive).
+    pub(crate) fn transition_index_from(&self, from: i64) -> usize {
+        self.changes.partition_point(|(at, _)| *at < from)
+    }
+
+    /// Offset in milliseconds held during `span_index` (before `changes[span_index]`).
+    pub(crate) fn offset_at_span(&self, span_index: usize) -> i64 {
+        let seconds =
+            span_index.checked_sub(1).and_then(|last| self.changes.get(last)).map_or(self.first, |(_, to)| *to);
+        i64::from(seconds) * 1000
+    }
+
+    /// The `index`-th transition `(utc_ms, new_offset_ms)`, if any.
+    pub(crate) fn transition(&self, index: usize) -> Option<(i64, i64)> {
+        self.changes.get(index).map(|&(at, seconds)| (at, i64::from(seconds) * 1000))
+    }
+
+    /// The highest wall-clock time reached at any transition strictly before `span_index`, so folded
+    /// fall-back wall times that already passed are never matched a second time.
+    pub(crate) fn seen_wall_before(&self, span_index: usize) -> Option<i64> {
+        let mut max_wall: Option<i64> = None;
+        let mut prev_offset = i64::from(self.first) * 1000;
+        for &(at, next_seconds) in self.changes.iter().take(span_index) {
+            if let Some(wall) = at.checked_add(prev_offset) {
+                max_wall = Some(max_wall.map_or(wall, |seen| seen.max(wall)));
+            }
+            prev_offset = i64::from(next_seconds) * 1000;
+        }
+        max_wall
+    }
+
     /// How many minutes the clock on the wall is ahead of UTC at `at`.
     pub fn offset_minutes(&self, at: UtcTimestamp) -> i16 {
         i16::try_from(self.span(at.epoch_millis()).0 / MINUTE_MS).unwrap_or_default()

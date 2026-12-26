@@ -26,6 +26,7 @@
 //! * [`project_extensions`]: what a project brings along that waits for the user, and when they are asked.
 //! * [`project_plugin`]: a plugin of a project as the package the ledger has of it.
 //! * [`reach`]: which services a connector that is on opens the way to.
+//! * [`secrets`]: custody state of sealed package credentials (I-44).
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
@@ -64,6 +65,7 @@ pub mod project_extensions;
 pub mod project_plugin;
 pub mod published;
 pub mod reach;
+pub mod secrets;
 pub mod settings;
 mod sha256;
 pub mod skill_consent;

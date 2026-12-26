@@ -64,3 +64,48 @@ fn one_package_for_two_projects_is_two_installs() {
     let all = [subject(None, "1"), subject(Some("/work/a"), "1"), subject(Some("/work/b"), "1"), subject(None, "2")];
     assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
 }
+
+#[test]
+fn waiting_installs_belong_to_the_account_that_asked_and_end_when_it_changes() {
+    let subject = |digest: &str| InstallSubject {
+        id: PackageId::new("package:notes").unwrap(),
+        digest: sha256(digest.as_bytes()),
+        project: None,
+    };
+    let (a, b, a_back) = (AccountEpoch::new(1), AccountEpoch::new(2), AccountEpoch::new(3));
+    let id_a = Some(AccountId::new("acct_alice").unwrap());
+    let id_b = Some(AccountId::new("acct_bob").unwrap());
+    let (one, two) = (subject("1"), subject("2"));
+    let mut accounts = InstallAccount::default();
+
+    assert_eq!(accounts.relation(a, &one, a, &one), InstallRelation::SameInstall);
+    assert_eq!(accounts.relation(a, &two, a, &one), InstallRelation::Different);
+    assert_eq!(accounts.relation(b, &one, a, &one), InstallRelation::OtherAccount);
+    assert_eq!(accounts.may_confirm(a, a), AccountStanding::Current);
+    assert_eq!(accounts.may_confirm(b, a), AccountStanding::Gone);
+
+    assert!(accounts.changed(a, None, id_a.clone(), false));
+    assert!(!accounts.changed(a, None, id_a.clone(), false));
+    assert_eq!(accounts.standing(a), AccountStanding::Current);
+    assert!(!accounts.has_ended_notice());
+
+    // Account changes to B while A had a waiting card: everything owned by A is gone, B sees no notice.
+    assert!(accounts.changed(b, id_a.clone(), id_b.clone(), true));
+    assert_eq!(accounts.standing(a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(a, a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(b, a), AccountStanding::Gone);
+    assert_eq!(accounts.relation(a, &one, a, &one), InstallRelation::OtherAccount);
+    assert_eq!(accounts.standing(b), AccountStanding::Current);
+    assert!(!accounts.has_ended_notice());
+    assert!(!accounts.take_ended_notice());
+
+    // Account A signs back in under a new epoch: its old card from epoch 1 stays gone, and it is told ONCE.
+    assert!(accounts.changed(a_back, id_b, id_a, false));
+    assert_eq!(accounts.standing(a), AccountStanding::Gone);
+    assert_eq!(accounts.may_confirm(a_back, a), AccountStanding::Gone);
+    assert!(accounts.has_ended_notice());
+    assert!(accounts.take_ended_notice());
+    assert!(!accounts.has_ended_notice());
+    assert!(!accounts.take_ended_notice());
+    assert_eq!(accounts.standing(a_back), AccountStanding::Current);
+}

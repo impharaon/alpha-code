@@ -84,21 +84,13 @@ enum RecoverAttempt {
     Invalid,
 }
 
-fn is_mountpoint(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Some(parent) = path.parent() else { return false };
-        let (Ok(meta), Ok(parent_meta)) = (fs::symlink_metadata(path), fs::symlink_metadata(parent)) else {
-            return false;
-        };
-        meta.dev() != parent_meta.dev()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
+/// Whether `path` is a separate filesystem mountpoint according to `files.object_facts` (`volume != parent.volume`).
+/// Returns `None` when the platform adapter does not supply volume identities.
+fn is_mountpoint(path: &Path, files: &dyn FolderFilesPort) -> Option<bool> {
+    let parent = path.parent()?;
+    let a = files.object_facts(path)?.identity?;
+    let b = files.object_facts(parent)?.identity?;
+    Some(a.volume != b.volume)
 }
 
 impl WorkspaceFileStore {
@@ -202,6 +194,7 @@ impl WorkspaceFileStore {
         kind: CommitKind,
         expected: &ExpectedTarget,
         desired: Option<RevisionToken>,
+        files: &dyn FolderFilesPort,
     ) -> Result<CommitRecord, FileFailure> {
         let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
         let mut records = self.read_journal();
@@ -235,7 +228,7 @@ impl WorkspaceFileStore {
             aside_name,
             expected: expected.clone(),
             desired,
-            was_mountpoint: is_mountpoint(Path::new(root.as_str())),
+            was_mountpoint: is_mountpoint(Path::new(root.as_str()), files) == Some(true),
         };
         records.push(record.clone());
         self.persist_journal(records)?;
@@ -316,6 +309,7 @@ impl WorkspaceFileStore {
             request.kind,
             &request.expected,
             initial_desired.clone(),
+            files,
         ) {
             Ok(started) => started,
             Err(failure) => return CommitOutcome::Failed(failure),
@@ -396,7 +390,7 @@ impl WorkspaceFileStore {
         if !record.is_well_formed() || is_protected_path(&record.root, &record.path, closes) {
             return RecoverAttempt::Invalid;
         }
-        if record.was_mountpoint && !is_mountpoint(Path::new(record.root.as_str())) {
+        if record.was_mountpoint && is_mountpoint(Path::new(record.root.as_str()), files) == Some(false) {
             return RecoverAttempt::Unreachable;
         }
         let (target, resolved_rel) = match resolve_commit_target(&record.root, &record.path, record.kind) {
@@ -1468,9 +1462,41 @@ mod tests {
         );
         assert!(!next_start.record_file().exists());
 
-        // 1b) Direct exFAT mountpoint root (empty stub dir remains on host FS after detach).
+        // 1b) Direct mountpoint root (empty stub dir remains on host FS after detach).
+        struct MountFacts {
+            mount: PathBuf,
+            attached: std::sync::atomic::AtomicBool,
+        }
+        impl FolderFilesPort for MountFacts {
+            fn list(
+                &self,
+                _: &CanonicalDirectory,
+                _: &BTreeSet<String>,
+                _: &TreeLimits,
+            ) -> Result<Vec<TreeRow>, FileFailure> {
+                Err(FileFailure::Device)
+            }
+            fn place(&self, _: &CanonicalDirectory, path: &str) -> Result<String, FileFailure> {
+                Ok(path.to_owned())
+            }
+            fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure> {
+                Ok(Path::new(root.as_str()).join(path))
+            }
+            fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
+                fs::read(Path::new(root.as_str()).join(path)).map_err(|error| FileFailure::from(classify(&error)))
+            }
+            fn object_facts(&self, path: &Path) -> Option<codepuppy_workspace::ObjectFacts> {
+                let volume = if path == self.mount && self.attached.load(Ordering::SeqCst) { 2 } else { 1 };
+                Some(codepuppy_workspace::ObjectFacts {
+                    kind: ObjectKind::Directory,
+                    identity: Some(ObjectIdentity { volume, object: 1 }),
+                    bytes: 0,
+                })
+            }
+        }
         let mount_real = fs::canonicalize(&exfat.mount).unwrap();
         let mount_root = CanonicalDirectory::new(mount_real.to_str().unwrap()).unwrap();
+        let mount_facts = MountFacts { mount: mount_real.clone(), attached: std::sync::atomic::AtomicBool::new(true) };
         fs::write(mount_real.join("root.txt"), "").unwrap();
         fs::write(mount_real.join(".codepuppy-stage-d1b"), "mine-root").unwrap();
         fs::write(mount_real.join(".codepuppy-aside-d1b"), "original-at-mount").unwrap();
@@ -1488,11 +1514,13 @@ mod tests {
             }])
             .unwrap();
         exfat.detach();
-        assert_eq!(next_start.recover_pending(&NoPlatformFacts, &open_all), vec![RecoveryVerdict::LeftUncertain]);
+        mount_facts.attached.store(false, Ordering::SeqCst);
+        assert_eq!(next_start.recover_pending(&mount_facts, &open_all), vec![RecoveryVerdict::LeftUncertain]);
         assert!(next_start.record_file().exists(), "record must stay when mountpoint is detached leaving empty stub");
         exfat.attach();
+        mount_facts.attached.store(true, Ordering::SeqCst);
         assert_eq!(
-            next_start.recover_pending_for(&mount_root, &NoPlatformFacts, &open_all),
+            next_start.recover_pending_for(&mount_root, &mount_facts, &open_all),
             vec![RecoveryVerdict::NotAppliedCleaned]
         );
         assert_eq!(fs::read_to_string(mount_real.join("root.txt")).unwrap(), "original-at-mount");

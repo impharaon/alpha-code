@@ -973,4 +973,52 @@ fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .any(|n| n.starts_with(codepuppy_workspace::COMMIT_TEMP_PREFIX) && n != ".codepuppy-commit-0-99")
     );
+
+    // Same with the direct exFAT mountpoint root (`was_mountpoint: true`) using real `PlatformWorkspaceFs::object_facts`.
+    let mount_real = fs::canonicalize(&vol.mount).unwrap();
+    let mount_root = CanonicalDirectory::new(mount_real.to_str().unwrap()).unwrap();
+    fs::write(mount_real.join("at-root.txt"), "").unwrap();
+    fs::write(mount_real.join(".codepuppy-stage-d00e"), "mine-root").unwrap();
+    fs::write(mount_real.join(".codepuppy-aside-d00e"), "orig-at-root").unwrap();
+    fs::write(
+        &record_file,
+        codepuppy_workspace::CommitJournal::new(vec![codepuppy_workspace::CommitRecord {
+            id: String::from("d00e"),
+            root: mount_root.clone(),
+            path: String::from("at-root.txt"),
+            kind: codepuppy_workspace::CommitKind::Save,
+            staged_name: String::from(".codepuppy-stage-d00e"),
+            aside_name: String::from(".codepuppy-aside-d00e"),
+            expected: codepuppy_workspace::ExpectedTarget::present_digest(
+                RevisionToken::of_bytes(b"orig-at-root"),
+                None,
+            ),
+            desired: Some(RevisionToken::of_bytes(b"mine-root")),
+            was_mountpoint: true,
+        }])
+        .encode(),
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(&vol.mount)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _host_detached_root = file_host(&comp, None, config(Locale::ZhCn));
+    assert!(record_file.exists(), "mountpoint root record stays when real exFAT drive is detached");
+    assert!(
+        std::process::Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint"])
+            .arg(&vol.mount)
+            .arg(&vol.dmg)
+            .status()
+            .unwrap()
+            .success()
+    );
+    open_disk.tree(&mount_root, &BTreeSet::new(), &limits, &|_| false).unwrap();
+    assert_eq!(fs::read_to_string(mount_real.join("at-root.txt")).unwrap(), "orig-at-root");
+    assert!(!record_file.exists(), "mountpoint root record removed once volume returns and folder opens");
 }

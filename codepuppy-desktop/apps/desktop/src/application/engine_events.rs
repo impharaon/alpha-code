@@ -3876,9 +3876,8 @@ mod tests {
         use codepuppy_ui::components::ApprovalTarget;
 
         let (host, engine, window) = chat("folder-symlink");
-        let root_path =
-            engine.tool_policy_dir.lock().unwrap().as_ref().unwrap().ancestors().nth(3).unwrap().to_path_buf();
         let project = host.core.borrow().workspace.snapshot().open[0].directory.clone();
+        let root_path = std::path::PathBuf::from(project.as_str());
         let real_folder = folder_beside(&host, "linked-real");
         let link_folder = format!("{}-linked-way", project.as_str());
         run_tool("/bin/ln", &["-s", &real_folder, &link_folder], &std::env::temp_dir());

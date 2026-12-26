@@ -19,6 +19,8 @@
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`foreign`]: reading and translating existing Claude Code and Codex setups (MCP servers,
 //!   agents, commands) with immediate secret separation (U-37).
+//! * [`foreign_import`]: pure naming, fingerprinting, idempotency, batch-failure and retry rules
+//!   for foreign-setup takeover imports (U-37).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
 //! * [`container`]: a connector that is a container image, as Docker is asked for it.
@@ -55,6 +57,7 @@ pub mod definition;
 pub mod encoding;
 pub mod facts;
 pub mod foreign;
+pub mod foreign_import;
 pub mod governance;
 pub mod host_code;
 pub mod kept_catalog;

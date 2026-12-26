@@ -557,8 +557,12 @@ function deriveLayoutTables(model: WorkspaceModel) {
   const policyDocToVariant = new Map<string, string>()
   const storage = model.packages.get("codepuppy-storage")
   if (!storage) return { layoutByVariant, policyDocToVariant }
-  const layoutOwners = (model.inputs.policy.configuration?.layoutOwners ?? {}) as Record<string, { kind?: string; writer?: string }>
+  const layoutOwners = (model.inputs.policy.configuration?.layoutOwners ?? {}) as Record<string, { kind?: string; writer?: string; path?: string; nativeOnly?: boolean }>
   const writers = (model.inputs.policy.writers ?? {}) as Record<string, string>
+  for (const [archKey, entry] of Object.entries(layoutOwners)) {
+    if (!entry.nativeOnly || !entry.path) continue
+    layoutByVariant.set(archKey, { variant: archKey, archKey, relativePath: entry.path, layoutKind: entry.kind, writer: entry.writer, owner: entry.writer ? writers[entry.writer] : undefined })
+  }
 
   const layoutFile = storage.dir + "/src/layout.rs"
   const layoutRaw = model.files.get(layoutFile)

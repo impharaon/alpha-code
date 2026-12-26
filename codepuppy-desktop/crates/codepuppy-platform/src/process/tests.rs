@@ -254,23 +254,73 @@ fn a_child_that_exited_is_not_reported_stopped_while_its_tree_may_run() {
 }
 
 #[test]
-fn only_success_and_no_such_process_count_as_an_ended_windows_tree() {
-    assert_eq!(taskkill_signal(Some(0)), TreeSignal::Delivered);
-    assert_eq!(taskkill_signal(Some(128)), TreeSignal::Gone);
-    for failed in [None, Some(1), Some(5), Some(255), Some(-1)] {
-        assert_eq!(taskkill_signal(failed), TreeSignal::Failed, "{failed:?}");
+fn a_leader_exiting_while_its_job_or_tree_still_runs_waits_for_the_tree_and_reports_unreaped_if_left() {
+    #[derive(Debug)]
+    struct JobStillOccupied {
+        active_members: u32,
+        clear_on_force: bool,
     }
-}
 
-#[test]
-fn the_windows_orphan_script_ends_only_children_of_this_leader_and_confirms_it() {
-    let script = windows_orphan_script(4242, 1_766_275_200_123);
-    assert!(script.contains("-Filter 'ParentProcessId=4242'"));
-    assert!(script.contains("FromUnixTimeMilliseconds(1766275200123)") && script.contains("-ge $since"));
-    assert!(script.contains("'\\System32\\taskkill.exe') /PID $child.ProcessId /T /F"));
-    assert!(script.contains("if (@(Left).Count -eq 0) { exit 0 }") && script.ends_with("exit 1"));
-    assert!(script.starts_with("$ErrorActionPreference='Stop';"), "a failed query is not an empty answer");
-    assert!(!script.contains('"') && !script.contains('\n'), "one argument without quoting of its own");
+    impl ProcessTree for JobStillOccupied {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            // Leader itself has already crashed/exited.
+            Ok(Some(ExitStatus::default()))
+        }
+
+        fn kill_leader(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn signal(&mut self, force: bool, _timeout: Duration) -> TreeSignal {
+            if self.active_members == 0 {
+                return TreeSignal::Gone;
+            }
+            if force {
+                if self.clear_on_force {
+                    self.active_members = 0;
+                    TreeSignal::Delivered
+                } else {
+                    TreeSignal::Failed
+                }
+            } else {
+                // Even if an exited leader gives no polite delivery, remaining job/tree members still run.
+                TreeSignal::Gone
+            }
+        }
+
+        fn is_left(&mut self, _timeout: Duration) -> bool {
+            self.active_members > 0
+        }
+    }
+
+    // When a leftover child remains in the job after leader exit and forced termination fails,
+    // `stop` must NOT report `AlreadyExited` early on `signal(false) == Gone`.
+    let mut stuck = ManagedChild {
+        tree: Box::new(JobStillOccupied { active_members: 1, clear_on_force: false }),
+        tracker: ProcessGroupTracker::default(),
+        pid: 42,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        exited: None,
+        tree_ended: false,
+        stop_failed: false,
+    };
+    assert_eq!(stuck.stop_within(SHORT, SHORT), StopOutcome::Unreaped);
+
+    // When forced job termination empties the job, `AlreadyExited` is reported only after confirmation.
+    let mut cleared = ManagedChild {
+        tree: Box::new(JobStillOccupied { active_members: 1, clear_on_force: true }),
+        tracker: ProcessGroupTracker::default(),
+        pid: 43,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        exited: None,
+        tree_ended: false,
+        stop_failed: false,
+    };
+    assert_eq!(cleared.stop_within(SHORT, SHORT), StopOutcome::AlreadyExited(ExitStatus::default()));
 }
 
 #[cfg(unix)]
@@ -388,10 +438,245 @@ fn a_tracked_group_whose_pid_was_reused_by_another_process_is_not_signalled() {
     unrelated.arg("30").process_group(0);
     let mut unrelated = unrelated.spawn().unwrap();
     let mut leader = ManagedChild::spawn(&ProcessSpec::new("/bin/sleep", std::env::temp_dir()).arg("30")).unwrap();
-    // Simulate a stale tracked group recorded 60 seconds before the unrelated process started.
-    leader.group_tracker().track_with_start(unrelated.id(), left_behind::now_ms().saturating_sub(60_000));
+    let mut unrelated_after = Command::new("/bin/sleep");
+    unrelated_after.arg("30").process_group(0);
+    let mut unrelated_after = unrelated_after.spawn().unwrap();
+    // Neither a stale recorded member with an earlier birth stamp on the same pid nor an unverified
+    // pid reported over the bridge without kernel descent may ever be signalled.
+    leader.group_tracker().insert_synthetic_historical(unrelated.id(), 1);
+    leader.group_tracker().observe_start(unrelated_after.id(), Some(unrelated_after.id()));
     assert!(matches!(leader.stop(Duration::from_secs(3)), StopOutcome::Drained(_)));
     assert!(alive(unrelated.id()), "a process started at another time must not be signalled");
+    assert!(alive(unrelated_after.id()), "an unrelated process without kernel descent must not be signalled");
     let _ = unrelated.kill();
     let _ = unrelated.wait();
+    let _ = unrelated_after.kill();
+    let _ = unrelated_after.wait();
+}
+
+#[cfg(unix)]
+fn node_on_path() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("node"))
+        .find(|file| file.is_file())
+        .unwrap_or_else(|| PathBuf::from("/Users/tide/.hermes/node/bin/node"))
+}
+
+#[cfg(unix)]
+fn ppid_of(pid: u32) -> Option<u32> {
+    let output = Command::new("/bin/ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+/// A launcher that spawns a grandchild in its own process group and exits before the engine stops
+/// must not let the grandchild escape; an unrelated process stays untouched. Also documents the
+/// exact Unix escape boundary: an unobserved native launcher that strips the inherited environment
+/// (`env -i`), creates a new process group, and exits before any snapshot cannot be guessed.
+#[cfg(unix)]
+#[test]
+fn a_launcher_that_exits_first_leaving_a_grandchild_in_its_own_group_still_ends_it() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = std::env::temp_dir().join(format!("cp-proc-exited-launcher-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = node_on_path();
+
+    let grand_pid_file = dir.join("grand.pid");
+    let grand_term_file = dir.join("grand.term");
+    let grand_js = dir.join("grand.mjs");
+    std::fs::write(
+        &grand_js,
+        format!(
+            "import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+             process.on('SIGTERM', () => {{ writeFileSync({grand_term_file:?}, 'term'); process.exit(0) }})\n\
+             writeFileSync({grand_pid_file:?} + '.tmp', String(process.pid))\n\
+             renameSync({grand_pid_file:?} + '.tmp', {grand_pid_file:?})\n\
+             setInterval(() => {{}}, 60_000)\n"
+        ),
+    )
+    .unwrap();
+    let launcher_js = dir.join("launcher.mjs");
+    std::fs::write(
+        &launcher_js,
+        format!(
+            "import {{ existsSync }} from 'node:fs'\n\
+             import {{ spawn }} from 'node:child_process'\n\
+             spawn(process.execPath, [{grand_js:?}], {{ detached: true, stdio: 'ignore' }}).unref()\n\
+             const wait = () => existsSync({grand_pid_file:?}) ? process.exit(0) : setTimeout(wait, 10)\n\
+             wait()\n"
+        ),
+    )
+    .unwrap();
+
+    let mut leader = ManagedChild::spawn(&ProcessSpec::new(&node, &dir).arg(&launcher_js).with_tree_mark()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let grand_pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&grand_pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "grandchild never wrote pid");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let _guard_leader = KillGroup(leader.pid());
+    let _guard_grand = KillGroup(grand_pid);
+    assert!(gone_within(leader.pid(), Duration::from_secs(3)), "launcher exited before stop");
+    let reparent_deadline = Instant::now() + Duration::from_secs(3);
+    while ppid_of(grand_pid) == Some(leader.pid()) && Instant::now() < reparent_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pgid_of(grand_pid), Some(grand_pid), "grandchild leads its own group");
+    assert_ne!(ppid_of(grand_pid), Some(leader.pid()), "launcher is already gone");
+    assert!(alive(grand_pid));
+
+    let mut bystander = Command::new("/bin/sleep");
+    bystander.arg("30").process_group(0);
+    let mut bystander = bystander.spawn().unwrap();
+
+    let outcome = leader.stop(Duration::from_secs(3));
+    assert!(matches!(outcome, StopOutcome::AlreadyExited(_) | StopOutcome::Drained(_)), "{outcome:?}");
+    assert!(gone_within(grand_pid, Duration::from_secs(3)), "grandchild in its own group outlived its exited launcher");
+    assert_eq!(
+        std::fs::read_to_string(&grand_term_file).unwrap_or_default(),
+        "term",
+        "grandchild must be asked with SIGTERM before SIGKILL"
+    );
+    assert!(alive(bystander.id()), "bystander must not be touched");
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+
+    // Documented Unix escape boundary: an unobserved native launcher that wipes its environment
+    // (`env -i`), puts a child in a new session/group, and exits before any observation leaves no
+    // kernel provenance tying that child to the tree; `ManagedChild` refuses to guess.
+    let escaped_pid_file = dir.join("escaped.pid");
+    let strip_script = format!(
+        "set -m; /usr/bin/env -i /bin/sh -c '/bin/sleep 30 >/dev/null 2>&1 & echo $! > \"{}.tmp\" && /bin/mv \"{}.tmp\" \"{}\"' </dev/null >/dev/null 2>&1 & exit 0",
+        escaped_pid_file.display(),
+        escaped_pid_file.display(),
+        escaped_pid_file.display(),
+    );
+    let mut stripped =
+        ManagedChild::spawn(&ProcessSpec::new("/bin/sh", &dir).arg("-c").arg(strip_script).with_tree_mark()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let escaped_pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&escaped_pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "escaped fixture never wrote pid");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let _guard_escaped = KillGroup(escaped_pid);
+    assert!(gone_within(stripped.pid(), Duration::from_secs(3)));
+    let _ = stripped.stop(Duration::from_millis(150));
+    assert!(alive(escaped_pid), "unproven process with wiped env and exited unobserved parent is never guessed");
+    drop(_guard_escaped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_grace_period_begins_after_each_terminate_request_is_sent_and_is_measured() {
+    #[derive(Debug)]
+    struct SlowAskTree {
+        ask_delay: Duration,
+        asked_at: Arc<Mutex<Option<Instant>>>,
+        forced_at: Arc<Mutex<Option<Instant>>>,
+        killed: bool,
+    }
+
+    impl ProcessTree for SlowAskTree {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            Ok(self.killed.then(ExitStatus::default))
+        }
+
+        fn kill_leader(&mut self) -> io::Result<()> {
+            self.killed = true;
+            Ok(())
+        }
+
+        fn signal(&mut self, force: bool, _timeout: Duration) -> TreeSignal {
+            if !force {
+                thread::sleep(self.ask_delay);
+                *self.asked_at.lock().unwrap() = Some(Instant::now());
+                TreeSignal::Delivered
+            } else {
+                *self.forced_at.lock().unwrap() = Some(Instant::now());
+                self.killed = true;
+                TreeSignal::Delivered
+            }
+        }
+
+        fn is_left(&mut self, _timeout: Duration) -> bool {
+            !self.killed
+        }
+    }
+
+    let asked_at = Arc::new(Mutex::new(None));
+    let forced_at = Arc::new(Mutex::new(None));
+    let tree = SlowAskTree {
+        ask_delay: Duration::from_millis(140),
+        asked_at: Arc::clone(&asked_at),
+        forced_at: Arc::clone(&forced_at),
+        killed: false,
+    };
+    let mut child = ManagedChild {
+        tree: Box::new(tree),
+        tracker: ProcessGroupTracker::default(),
+        pid: 1,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        exited: None,
+        tree_ended: false,
+        stop_failed: false,
+    };
+    let grace = Duration::from_millis(90);
+    assert_eq!(child.stop_within(grace, SHORT), StopOutcome::Killed);
+    let interval = forced_at.lock().unwrap().unwrap().duration_since(asked_at.lock().unwrap().unwrap());
+    assert!(
+        interval >= grace,
+        "grace expired during scan/ask before tree had its full time to end: interval={interval:?}, grace={grace:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("cp-proc-grace-measured-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let node = node_on_path();
+        let ready_file = dir.join("ready");
+        let term_at_file = dir.join("term_at");
+        let script = dir.join("stubborn.mjs");
+        std::fs::write(
+            &script,
+            format!(
+                "import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({term_at_file:?}, String(Date.now())) }})\n\
+                 writeFileSync({ready_file:?}, String(process.pid))\n\
+                 setInterval(() => {{}}, 60_000)\n"
+            ),
+        )
+        .unwrap();
+        let mut real = ManagedChild::spawn(&ProcessSpec::new(&node, &dir).arg(&script)).unwrap();
+        let _guard = KillGroup(real.pid());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.is_file() {
+            assert!(Instant::now() < deadline, "stubborn child never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let real_grace = Duration::from_millis(240);
+        assert_eq!(real.stop(real_grace), StopOutcome::Killed);
+        let stopped_ms = left_behind::now_ms();
+        let term_ms: u64 = std::fs::read_to_string(&term_at_file).unwrap().trim().parse().unwrap();
+        let measured_ms = stopped_ms.saturating_sub(term_ms);
+        assert!(
+            measured_ms >= 220,
+            "measured interval between SIGTERM delivery and SIGKILL ({measured_ms}ms) was shorter than grace"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

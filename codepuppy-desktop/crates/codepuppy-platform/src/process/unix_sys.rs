@@ -1,0 +1,351 @@
+//! Direct Unix kernel process table, inherited tree mark and identity-checked signalling.
+//!
+//! No signal is ever sent by a bare process or group number: right before every `kill(2)` call the
+//! kernel is asked again for that process's birth stamp (`proc_bsdinfo` + `rusage_info_v4` on
+//! macOS, `/proc/<pid>/stat` on Linux) so an exited and reused id is never touched.
+#![allow(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::ffi::c_int;
+use std::io;
+
+use super::TreeSignal;
+
+pub(super) const TREE_MARK_ENV: &str = "CODEPUPPY_PROCESS_TREE";
+
+const SIGTERM: c_int = 15;
+const SIGKILL: c_int = 9;
+const ESRCH: i32 = 3;
+
+unsafe extern "C" {
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+}
+
+/// Kernel birth identity of one Unix process incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ProcessStamp {
+    /// Monotonic kernel start ticks (`ri_proc_start_abstime` on macOS, `starttime` ticks on Linux).
+    pub abstime: Option<u64>,
+    /// Start timestamp in microseconds (macOS `p_start`) or clock ticks (Linux).
+    pub start_us: u64,
+}
+
+impl ProcessStamp {
+    pub fn matches(self, other: Self) -> bool {
+        if self.start_us != other.start_us {
+            return false;
+        }
+        match (self.abstime, other.abstime) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+
+    /// True unless `self` demonstrably started before `parent` (allowing 1s granularity slack on `start_us`).
+    pub fn not_before(self, parent: Self) -> bool {
+        if let (Some(own), Some(par)) = (self.abstime, parent.abstime) {
+            return own >= par;
+        }
+        self.start_us.saturating_add(1_000_000) >= parent.start_us
+    }
+}
+
+/// One live (non-zombie) Unix process observed in the kernel process table.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UnixProcess {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub stamp: ProcessStamp,
+    /// Approximate start in Unix seconds (on macOS) or monotonic ticks (on Linux), for fast filtering.
+    pub started_key: u64,
+}
+
+/// Looks up `(pid, expected)` in the kernel right before `kill(2)` and sends `SIGTERM` or `SIGKILL`
+/// only when the exact incarnation still runs.
+pub(super) fn signal_verified_process(pid: u32, expected: ProcessStamp, force: bool) -> TreeSignal {
+    if pid <= 1 || pid == std::process::id() {
+        return TreeSignal::Gone;
+    }
+    let Some(current) = process_of(pid) else {
+        return TreeSignal::Gone;
+    };
+    if !current.stamp.matches(expected) {
+        return TreeSignal::Gone;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return TreeSignal::Failed;
+    };
+    let sig = if force { SIGKILL } else { SIGTERM };
+    // SAFETY: `pid_i32 > 1`, is not this process, and its kernel birth stamp was verified right above.
+    let rc = unsafe { kill(pid_i32, sig) };
+    if rc == 0 {
+        TreeSignal::Delivered
+    } else if io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+        TreeSignal::Gone
+    } else {
+        TreeSignal::Failed
+    }
+}
+
+/// Signals `-pgid` only when every live member observed in `snapshot` belongs to `proven` with its
+/// matching birth stamp and `anchor` still belongs to `pgid` right before `kill(2)`.
+pub(super) fn signal_verified_group_if_pure(
+    pgid: u32,
+    host_pgid: Option<u32>,
+    snapshot: &[UnixProcess],
+    proven: &BTreeMap<u32, ProcessStamp>,
+    force: bool,
+) -> Option<TreeSignal> {
+    let host_pid = std::process::id();
+    if pgid <= 1 || pgid == host_pid || host_pgid.is_some_and(|own| pgid == own) {
+        return None;
+    }
+    let mut anchor: Option<(u32, ProcessStamp)> = None;
+    for row in snapshot.iter().filter(|row| row.pgid == pgid) {
+        if row.pid == host_pid {
+            return None;
+        }
+        let expected = proven.get(&row.pid)?;
+        if !row.stamp.matches(*expected) {
+            return None;
+        }
+        if anchor.is_none() || row.pid == pgid {
+            anchor = Some((row.pid, *expected));
+        }
+    }
+    let (anchor_pid, anchor_stamp) = anchor?;
+    let current = process_of(anchor_pid)?;
+    if !current.stamp.matches(anchor_stamp) || current.pgid != pgid {
+        return Some(TreeSignal::Gone);
+    }
+    let pgid_i32 = i32::try_from(pgid).ok()?;
+    let sig = if force { SIGKILL } else { SIGTERM };
+    // SAFETY: `pgid_i32 > 1`, is neither this process nor its group, every member in `snapshot`
+    // is proven ours, and `anchor` was re-verified in `pgid` immediately above.
+    let rc = unsafe { kill(-pgid_i32, sig) };
+    Some(if rc == 0 {
+        TreeSignal::Delivered
+    } else if io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+        TreeSignal::Gone
+    } else {
+        TreeSignal::Failed
+    })
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::ffi::{c_int, c_uint, c_void};
+
+    use super::{ProcessStamp, UnixProcess};
+
+    const PROC_UID_ONLY: u32 = 4;
+    const PROC_PIDTBSDINFO: c_int = 3;
+    const RUSAGE_INFO_V4: c_int = 4;
+    const BSDINFO_BYTES: usize = 136;
+    const RUSAGE_V4_BYTES: usize = 296;
+    const SZOMB: u32 = 5;
+
+    const OFFSET_STATUS: usize = 4;
+    const OFFSET_PID: usize = 12;
+    const OFFSET_PPID: usize = 16;
+    const OFFSET_PGID: usize = 100;
+    const OFFSET_START_SEC: usize = 120;
+    const OFFSET_START_USEC: usize = 128;
+    const OFFSET_BORN_ABSTIME: usize = 80;
+
+    const CTL_KERN: c_int = 1;
+    const KERN_PROCARGS2: c_int = 49;
+    const MAX_PROCARGS_BYTES: usize = 1024 * 1024;
+
+    unsafe extern "C" {
+        fn getuid() -> u32;
+        fn proc_listpids(which: u32, of: u32, buffer: *mut c_void, bytes: c_int) -> c_int;
+        fn proc_pidinfo(id: c_int, what: c_int, of: u64, buffer: *mut c_void, bytes: c_int) -> c_int;
+        fn proc_pid_rusage(id: c_int, version: c_int, buffer: *mut c_void) -> c_int;
+        fn sysctl(
+            name: *const c_int,
+            namelen: c_uint,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_ne_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+    }
+
+    fn born_abstime(id: c_int) -> Option<u64> {
+        let mut aligned = [0u64; RUSAGE_V4_BYTES.div_ceil(8)];
+        // SAFETY: `aligned` is 8-byte aligned and holds `RUSAGE_V4_BYTES` (296) writable bytes.
+        let rc = unsafe { proc_pid_rusage(id, RUSAGE_INFO_V4, aligned.as_mut_ptr().cast()) };
+        if rc != 0 {
+            return None;
+        }
+        let raw: Vec<u8> = aligned.iter().flat_map(|w| w.to_ne_bytes()).take(RUSAGE_V4_BYTES).collect();
+        u64_at(&raw, OFFSET_BORN_ABSTIME).filter(|&t| t != 0)
+    }
+
+    pub(in crate::process) fn process_of(pid: u32) -> Option<UnixProcess> {
+        let id = c_int::try_from(pid).ok().filter(|&id| id > 0)?;
+        let mut aligned = [0u64; BSDINFO_BYTES.div_ceil(8)];
+        let len = c_int::try_from(BSDINFO_BYTES).ok()?;
+        // SAFETY: `aligned` is 8-byte aligned and holds at least `BSDINFO_BYTES` writable bytes.
+        let written = unsafe { proc_pidinfo(id, PROC_PIDTBSDINFO, 0, aligned.as_mut_ptr().cast(), len) };
+        if usize::try_from(written).ok() != Some(BSDINFO_BYTES) {
+            return None;
+        }
+        let raw: Vec<u8> = aligned.iter().flat_map(|w| w.to_ne_bytes()).take(BSDINFO_BYTES).collect();
+        if u32_at(&raw, OFFSET_STATUS)? == SZOMB || u32_at(&raw, OFFSET_PID)? != pid {
+            return None;
+        }
+        let ppid = u32_at(&raw, OFFSET_PPID)?;
+        let pgid = u32_at(&raw, OFFSET_PGID)?;
+        let tvsec = u64_at(&raw, OFFSET_START_SEC)?;
+        let tvusec = u64_at(&raw, OFFSET_START_USEC)?;
+        let start_us = tvsec.saturating_mul(1_000_000).saturating_add(tvusec);
+        let stamp = ProcessStamp { abstime: born_abstime(id), start_us };
+        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: tvsec })
+    }
+
+    pub(in crate::process) fn processes() -> Option<Vec<UnixProcess>> {
+        // SAFETY: `getuid()` takes no arguments and cannot fail.
+        let uid = unsafe { getuid() };
+        // SAFETY: null buffer queries byte count needed for the PID list.
+        let needed = unsafe { proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+        let needed = usize::try_from(needed).ok().filter(|&n| n > 0)?;
+        let cap = (needed / size_of::<c_int>()).saturating_add(256);
+        let mut pids = vec![0 as c_int; cap];
+        let byte_cap = c_int::try_from(pids.len().saturating_mul(size_of::<c_int>())).ok()?;
+        // SAFETY: `pids` is valid for `byte_cap` writable bytes.
+        let written = unsafe { proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), byte_cap) };
+        let count = usize::try_from(written).ok()? / size_of::<c_int>();
+        let mut out = Vec::with_capacity(count);
+        for &id in pids.get(..count)? {
+            if let Ok(pid) = u32::try_from(id)
+                && pid > 0
+                && let Some(proc_info) = process_of(pid)
+            {
+                out.push(proc_info);
+            }
+        }
+        Some(out)
+    }
+
+    pub(in crate::process) fn has_tree_mark(pid: u32, expected_entry: &[u8]) -> bool {
+        let Ok(id) = c_int::try_from(pid) else {
+            return false;
+        };
+        let mib = [CTL_KERN, KERN_PROCARGS2, id];
+        let mut size: usize = 0;
+        // SAFETY: queries required buffer length for `KERN_PROCARGS2`.
+        if unsafe { sysctl(mib.as_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null(), 0) } != 0 || size < 5 {
+            return false;
+        }
+        let alloc = size.saturating_add(4096).min(MAX_PROCARGS_BYTES);
+        let mut buf = vec![0u8; alloc];
+        let mut actual = buf.len();
+        // SAFETY: `buf` is valid for `actual` writable bytes.
+        if unsafe { sysctl(mib.as_ptr(), 3, buf.as_mut_ptr().cast(), &mut actual, std::ptr::null(), 0) } != 0 {
+            return false;
+        }
+        let Some(data) = buf.get(..actual).filter(|d| d.len() >= 5) else {
+            return false;
+        };
+        let Some(argc_bytes) = data.get(0..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+            return false;
+        };
+        let Ok(argc) = usize::try_from(i32::from_ne_bytes(argc_bytes)) else {
+            return false;
+        };
+        // Skip `argc` (4 bytes), `exec_path\0`, alignment NULs, and `argc` argv strings.
+        let Some(exec_end) = data.get(4..).and_then(|rest| rest.iter().position(|&b| b == 0)).map(|p| 4 + p) else {
+            return false;
+        };
+        let mut pos = exec_end + 1;
+        while data.get(pos) == Some(&0) {
+            pos += 1;
+        }
+        for _ in 0..argc {
+            let Some(rel_end) = data.get(pos..).and_then(|rest| rest.iter().position(|&b| b == 0)) else {
+                return false;
+            };
+            pos = pos + rel_end + 1;
+        }
+        let Some(env_region) = data.get(pos..) else {
+            return false;
+        };
+        env_region.split(|&b| b == 0).any(|entry| entry == expected_entry)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::fs;
+
+    use super::{ProcessStamp, UnixProcess};
+
+    pub(in crate::process) fn process_of(pid: u32) -> Option<UnixProcess> {
+        if pid == 0 {
+            return None;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = stat.rfind(')')?;
+        let mut fields = stat.get(close + 1..)?.split_whitespace();
+        let state = fields.next()?;
+        if state.starts_with('Z') {
+            return None;
+        }
+        let ppid: u32 = fields.next()?.parse().ok()?;
+        let pgid: u32 = fields.next()?.parse().ok()?;
+        // Field 22 of `/proc/<pid>/stat` is 19 fields after `state` (field 3): `ppid`(4), `pgrp`(5), then 16 more.
+        let starttime: u64 = fields.nth(16)?.parse().ok()?;
+        let stamp = ProcessStamp { abstime: Some(starttime), start_us: starttime };
+        Some(UnixProcess { pid, ppid, pgid, stamp, started_key: starttime })
+    }
+
+    pub(in crate::process) fn processes() -> Option<Vec<UnixProcess>> {
+        let entries = fs::read_dir("/proc").ok()?;
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok())
+                && let Some(proc_info) = process_of(pid)
+            {
+                out.push(proc_info);
+            }
+        }
+        Some(out)
+    }
+
+    pub(in crate::process) fn has_tree_mark(pid: u32, expected_entry: &[u8]) -> bool {
+        fs::read(format!("/proc/{pid}/environ"))
+            .ok()
+            .is_some_and(|bytes| bytes.split(|&b| b == 0).any(|entry| entry == expected_entry))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod imp {
+    use super::{ProcessStamp, UnixProcess};
+
+    pub(in crate::process) fn process_of(_pid: u32) -> Option<UnixProcess> {
+        let _ = ProcessStamp { abstime: None, start_us: 0 };
+        None
+    }
+
+    pub(in crate::process) fn processes() -> Option<Vec<UnixProcess>> {
+        None
+    }
+
+    pub(in crate::process) fn has_tree_mark(_pid: u32, _expected_entry: &[u8]) -> bool {
+        false
+    }
+}
+
+pub(super) use imp::{has_tree_mark, process_of, processes};

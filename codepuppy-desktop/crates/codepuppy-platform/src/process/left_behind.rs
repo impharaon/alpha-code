@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{REAP_TIMEOUT, SIGNAL_TIMEOUT, TreeSignal, group_is_left, signal_group, signal_windows_tree};
+use super::{REAP_TIMEOUT, SIGNAL_TIMEOUT, TreeSignal, group_is_left, signal_verified_leftover_group};
 use crate::subprocess::{RunOutput, ToolRun, run, windows_system_tool};
 
 /// Between two looks whether they have gone.
@@ -50,11 +50,7 @@ impl StartedProcess {
     }
 
     fn signal(&self, force: bool) -> TreeSignal {
-        if cfg!(target_os = "windows") {
-            signal_windows_tree(self.pid, u128::from(self.started_ms), force, SIGNAL_TIMEOUT)
-        } else {
-            signal_group(self.pid, force, SIGNAL_TIMEOUT)
-        }
+        signal_verified_leftover_group(self.pid, self.started_ms, force, SIGNAL_TIMEOUT)
     }
 }
 
@@ -130,12 +126,8 @@ fn marked(row: &str, mark: &str, own: u32, now: u64) -> Option<(u32, u64)> {
 }
 
 fn print(program: &Path, args: &[&str]) -> Option<RunOutput> {
-    print_within(program, args, SIGNAL_TIMEOUT)
-}
-
-pub(super) fn print_within(program: &Path, args: &[&str], timeout: Duration) -> Option<RunOutput> {
     let args = args.iter().map(OsString::from).collect();
-    let tool = ToolRun { program, args, stdin: Vec::new(), timeout, stdout_cap: PRINTED_CAP };
+    let tool = ToolRun { program, args, stdin: Vec::new(), timeout: SIGNAL_TIMEOUT, stdout_cap: PRINTED_CAP };
     run(tool).ok().filter(|printed| !printed.truncated)
 }
 
@@ -183,7 +175,7 @@ fn started_of(row: &str, now: u64) -> Option<(u32, u64)> {
 }
 
 /// `[[days-]hours:]minutes:seconds`.
-pub(super) fn elapsed_seconds(printed: &str) -> Option<u64> {
+fn elapsed_seconds(printed: &str) -> Option<u64> {
     let (days, time) = printed.split_once('-').unwrap_or(("0", printed));
     let within = time.split(':').try_fold(0, |larger, part| Some(larger * 60 + part.parse::<u64>().ok()?));
     Some(days.parse::<u64>().ok()? * 86_400 + within?)

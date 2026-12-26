@@ -1835,6 +1835,7 @@ fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text()
         }];
         pkg
     };
+    let pkg_id = PackageId::new("pkg.skills").unwrap();
 
     // 1. Install v1 with real skill text, publish and finish.
     let v1 = skill_pkg(10);
@@ -1846,13 +1847,38 @@ fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text()
     let committed_v1 =
         store.existing().unwrap().unwrap().commit_package_files(&v1, &[v1_tree], None, |_| Ok(()), AT).unwrap();
     let read_v1 = store.read_committed(1).unwrap().unwrap();
-    store.publish(committed_v1.proof(), &read_v1.snapshot).unwrap();
+    let out_v1 = store.publish(committed_v1.proof(), &read_v1.snapshot).unwrap();
+    assert!(out_v1.quarantined_packages.is_empty());
     store.existing().unwrap().unwrap().finish(committed_v1, AT).unwrap();
     let projected_skill = PathBuf::from(&read_v1.snapshot.enabled_skill_dirs[0].dir).join("SKILL.md");
     assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v1\n");
-    let snap_v1_bytes = fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap();
 
-    // 2. Update to v2, commit, then crash before publish.
+    // 2. Updating THIS package right now with a missing skill file fails BEFORE commit, keeping v1 intact.
+    let v_bad = skill_pkg(15);
+    let v_bad_root = layout.path(LayoutKey::Packages).join(digest(115).to_hex());
+    let v_bad_files = BTreeMap::from([(String::from("manifest.json"), v_bad.manifest_json.as_bytes().to_vec())]);
+    let v_bad_tree = PackageTree { root: v_bad_root.clone(), files: &v_bad_files, programs: BTreeSet::new() };
+    let err = store
+        .existing()
+        .unwrap()
+        .unwrap()
+        .commit_package_files(&v_bad, &[v_bad_tree], None, |_| Ok(()), AT)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PackageCommitError::SkillsUnreadable(vec![MissingSkill {
+            package_id: pkg_id.clone(),
+            scope: InstallScope::Global,
+            entry_id: String::from("skill:greet"),
+            source: v_bad_root.join("skills/greet/SKILL.md"),
+            reason: MissingSkillReason::Missing,
+        }])
+    );
+    assert!(!v_bad_root.exists(), "refused update sweeps its unreferenced tree");
+    assert_eq!(store.existing().unwrap().unwrap().installed_packages().unwrap()[0].generation, 1);
+    assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v1\n");
+
+    // 3. Valid v2 commits, then crashes before publish; v2's skill source disappears before restart.
     let v2 = skill_pkg(20);
     let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
     let v2_source = v2_root.join("skills/greet/SKILL.md");
@@ -1864,61 +1890,196 @@ fn a_missing_or_unreadable_updated_skill_source_is_not_published_with_old_text()
     drop(committed_v2);
     drop(store);
 
-    // 3a. Missing v2 skill file inside v2_root: publish returns typed MissingSkill and leaves v1 snapshot.
+    // 3a. Missing v2 skill file: recovery publishes with skill excluded (tripped), sweeps stale v1
+    // SKILL.md so v1 text is never published as v2, names the package quarantined, and finishes tx2.
     fs::remove_file(&v2_source).unwrap();
     let mut store = open_store();
     let recovered = store.recover(AT, true, 1).unwrap();
     assert_eq!(recovered.pending.len(), 1);
+    let out = store.publish(&recovered.proof, &recovered.read.snapshot).unwrap();
+    assert!(out.snapshot.enabled_skill_dirs.is_empty(), "unreadable skill must not be in enabledSkillDirs");
+    assert!(out.snapshot.packages[0].entries[0].tripped && !out.snapshot.packages[0].entries[0].live());
+    assert!(!projected_skill.exists(), "stale v1 SKILL.md must be swept, never published as v2");
+    assert_eq!(out.quarantined_packages, vec![(pkg_id.clone(), InstallScope::Global)]);
     assert_eq!(
-        store.publish(&recovered.proof, &recovered.read.snapshot),
-        Err(PublishError::SkillsUnreadable(vec![MissingSkill {
-            package_id: String::from("pkg.skills"),
+        out.unreadable_skills,
+        vec![MissingSkill {
+            package_id: pkg_id.clone(),
+            scope: InstallScope::Global,
             entry_id: String::from("skill:greet"),
             source: v2_source.clone(),
             reason: MissingSkillReason::Missing,
-        }]))
+        }]
     );
-    assert_eq!(fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap(), snap_v1_bytes);
-    store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
-    assert_eq!(store.recovery().republished, 0);
-    assert_eq!(tx_state(store.existing().unwrap().unwrap(), &tx_v2), "committed");
-
-    // 3b. Unreadable v2 skill path (directory instead of file): typed Unreadable(NotAFile).
-    fs::create_dir_all(&v2_source).unwrap();
-    assert_eq!(
-        store.publish(&recovered.proof, &recovered.read.snapshot),
-        Err(PublishError::SkillsUnreadable(vec![MissingSkill {
-            package_id: String::from("pkg.skills"),
-            entry_id: String::from("skill:greet"),
-            source: v2_source.clone(),
-            reason: MissingSkillReason::Unreadable(StorageFailure::NotAFile),
-        }]))
-    );
-
-    // 3c. Entire v2_root missing while v1 projection exists on disk: still refused!
-    fs::remove_dir_all(&v2_root).unwrap();
-    assert_eq!(
-        store.publish(&recovered.proof, &recovered.read.snapshot),
-        Err(PublishError::SkillsUnreadable(vec![MissingSkill {
-            package_id: String::from("pkg.skills"),
-            entry_id: String::from("skill:greet"),
-            source: v2_source.clone(),
-            reason: MissingSkillReason::Missing,
-        }]))
-    );
-    assert_eq!(fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap(), snap_v1_bytes);
-
-    // 4. Once v2 skill source is restored, recovery publishes v2 text and finishes the committed tx.
-    fs::create_dir_all(v2_source.parent().unwrap()).unwrap();
-    fs::write(&v2_source, b"# greet v2\n").unwrap();
-    drop(store);
-    let mut store = open_store();
-    let recovered = store.recover(AT, true, 1).unwrap();
     store.finish_pending(recovered.pending, &recovered.read.snapshot, AT);
     assert_eq!(store.recovery().republished, 1);
     assert_eq!(tx_state(store.existing().unwrap().unwrap(), &tx_v2), "done");
+
+    // 3b. Unreadable v2 skill path (directory instead of file): still excluded with typed NotAFile.
+    fs::create_dir_all(&v2_source).unwrap();
+    let out = store.republish(&recovered.read.snapshot).unwrap();
+    assert!(out.snapshot.enabled_skill_dirs.is_empty());
+    assert_eq!(out.unreadable_skills[0].reason, MissingSkillReason::Unreadable(StorageFailure::NotAFile));
+
+    // 3c. Once v2 skill source is restored, the next publish brings v2 back cleanly and clears quarantine.
+    fs::remove_dir_all(&v2_source).unwrap();
+    fs::write(&v2_source, b"# greet v2\n").unwrap();
+    let out = store.republish(&recovered.read.snapshot).unwrap();
+    assert!(out.quarantined_packages.is_empty());
+    assert!(out.unreadable_skills.is_empty());
+    assert_eq!(out.snapshot.enabled_skill_dirs.len(), 1);
+    assert!(out.snapshot.packages[0].entries[0].live());
     assert_eq!(fs::read(&projected_skill).unwrap(), b"# greet v2\n");
-    assert_ne!(fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap(), snap_v1_bytes);
+}
+
+#[test]
+fn one_unreadable_skill_does_not_block_other_packages_and_recovers_when_file_returns() {
+    let (_root, layout, hardening, db) = open("db-skill-isolated-quarantine");
+    drop(db);
+    let open_store = || {
+        let snapshot = crate::ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone());
+        let existing = PackagesDb::open_existing_with_sealer(&layout, hardening.clone(), test_sealer());
+        let layout_owned = layout.clone();
+        let hardening_owned = hardening.clone();
+        PackagesLedgerStore::open(
+            existing,
+            Box::new(move || PackagesDb::open_with_sealer(&layout_owned, hardening_owned.clone(), test_sealer())),
+            snapshot,
+            Some(layout.path(LayoutKey::Packages).to_path_buf()),
+        )
+    };
+    let skill_pkg = |id: &str, skill_name: &str, manifest: u8| {
+        let mut pkg = install(id, LedgerScope::Global, manifest);
+        let directory = format!("skills/{skill_name}");
+        let source_path = format!("{directory}/SKILL.md");
+        let entry_id = format!("skill:{source_path}");
+        pkg.manifest_json = serde_json::json!({
+            "id": id,
+            "provider": "acme",
+            "name": skill_name,
+            "entries": [{
+                "kind": "skill",
+                "id": entry_id,
+                "sourcePath": source_path,
+                "sourceName": skill_name,
+                "directory": directory,
+                "instruction": [format!("# {skill_name}\n")],
+                "invocation": {
+                    "fork": false,
+                    "userInvocable": true,
+                    "implicitInvocation": true,
+                    "allowedTools": [],
+                    "deniedTools": [],
+                    "arguments": [],
+                    "argumentSyntax": "claude",
+                    "paths": [],
+                    "preloadSkills": []
+                },
+                "display": {},
+                "dependencies": [],
+                "mcpDependencies": []
+            }],
+            "secrets": [],
+        })
+        .to_string();
+        pkg.components = vec![ComponentRecord {
+            kind: LedgerComponentKind::Skill,
+            name: skill_name.to_owned(),
+            entry_id,
+            component_digest: digest(manifest),
+            enabled: true,
+            policy_resources_json: None,
+            runtime: None,
+        }];
+        pkg
+    };
+    let install_with_skill = |store: &mut PackagesLedgerStore, id: &str, name: &str, manifest: u8, text: &[u8]| {
+        let pkg = skill_pkg(id, name, manifest);
+        let root_dir = layout.path(LayoutKey::Packages).join(digest(manifest.wrapping_add(100)).to_hex());
+        let rel = format!("skills/{name}/SKILL.md");
+        let files = BTreeMap::from([(rel.clone(), text.to_vec())]);
+        let tree = PackageTree { root: root_dir.clone(), files: &files, programs: BTreeSet::new() };
+        let committed =
+            store.existing().unwrap().unwrap().commit_package_files(&pkg, &[tree], None, |_| Ok(()), AT).unwrap();
+        let read = store.read_committed(1).unwrap().unwrap();
+        let outcome = store.publish(committed.proof(), &read.snapshot).unwrap();
+        store.existing().unwrap().unwrap().finish(committed, AT).unwrap();
+        (root_dir.join(rel), outcome)
+    };
+    let live_ids = || -> BTreeSet<String> {
+        let published = crate::runtime_snapshot::read_published(layout.path(LayoutKey::RuntimeSnapshot)).unwrap();
+        assert!(published.refused.is_empty(), "published snapshot must be valid: {:?}", published.refused);
+        let ids: BTreeSet<String> = published
+            .packages
+            .iter()
+            .filter(|pkg| pkg.live("skill").next().is_some())
+            .map(|pkg| pkg.id().to_owned())
+            .collect();
+        assert_eq!(published.skill_folders().len(), ids.len());
+        ids
+    };
+
+    let mut store = open_store();
+    let _ = store.recover(AT, true, 1).unwrap();
+    let (a_source, out_a) = install_with_skill(&mut store, "pkg.a", "alpha", 10, b"# alpha v1\n");
+    let a_projected = PathBuf::from(&out_a.snapshot.enabled_skill_dirs[0].dir).join("SKILL.md");
+    let (_b_source, _) = install_with_skill(&mut store, "pkg.b", "beta", 20, b"# beta v1\n");
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.a"), String::from("pkg.b")]));
+
+    // 1. Remove A's skill file: installing C succeeds, snapshot holds B + C, A is excluded & named.
+    fs::remove_file(&a_source).unwrap();
+    let (_c_source, out_c) = install_with_skill(&mut store, "pkg.c", "gamma", 30, b"# gamma v1\n");
+    let a_id = PackageId::new("pkg.a").unwrap();
+    assert_eq!(out_c.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(store.quarantined_skills(), &[(a_id.clone(), InstallScope::Global)]);
+    assert!(!a_projected.exists(), "stale projection of A is swept");
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
+
+    // 2. Switching B off succeeds while A is still broken: snapshot holds C alone, A stays named.
+    let key_b = key("pkg.b", &LedgerScope::Global);
+    let committed_off = store.existing().unwrap().unwrap().set_package_enabled_tx(&key_b, false, AT).unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let out_off = store.publish(committed_off.proof(), &read.snapshot).unwrap();
+    store.existing().unwrap().unwrap().finish(committed_off, AT).unwrap();
+    assert_eq!(out_off.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.c")]));
+
+    // 3. Restart (finish_pending) while A is broken and B is being switched back on: finishes cleanly,
+    // snapshot holds B + C, A stays excluded & named.
+    let committed_on = store.existing().unwrap().unwrap().set_package_enabled_tx(&key_b, true, AT).unwrap();
+    drop(committed_on);
+    drop(store);
+    let mut store = open_store();
+    let recovered = store.recover(AT, true, 1).unwrap();
+    assert_eq!(recovered.pending.len(), 1);
+    let last = store.finish_pending(recovered.pending, &recovered.read.snapshot, AT).unwrap();
+    assert_eq!(store.recovery().republished, 1);
+    assert_eq!(last.quarantined_packages, vec![(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(store.quarantined_skills(), &[(a_id.clone(), InstallScope::Global)]);
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
+
+    // 4. Putting A's skill file back: A comes back by itself at the next publish and clears quarantine.
+    fs::write(&a_source, b"# alpha repaired\n").unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let out_back = store.republish(&read.snapshot).unwrap();
+    assert!(out_back.quarantined_packages.is_empty());
+    assert!(store.quarantined_skills().is_empty());
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.a"), String::from("pkg.b"), String::from("pkg.c")]));
+    assert_eq!(fs::read(&a_projected).unwrap(), b"# alpha repaired\n");
+
+    // 5. Removing A while A's skill file is missing succeeds and leaves B + C clean with no quarantine.
+    fs::remove_file(&a_source).unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let _ = store.republish(&read.snapshot).unwrap();
+    assert_eq!(store.quarantined_skills(), &[(a_id, InstallScope::Global)]);
+    let key_a = key("pkg.a", &LedgerScope::Global);
+    let committed_rm = store.existing().unwrap().unwrap().uninstall_package_tx(&key_a, AT).unwrap();
+    let read = store.read_committed(1).unwrap().unwrap();
+    let out_rm = store.publish(committed_rm.proof(), &read.snapshot).unwrap();
+    store.existing().unwrap().unwrap().finish(committed_rm, AT).unwrap();
+    assert!(out_rm.quarantined_packages.is_empty());
+    assert!(store.quarantined_skills().is_empty());
+    assert_eq!(live_ids(), BTreeSet::from([String::from("pkg.b"), String::from("pkg.c")]));
 }
 
 #[test]

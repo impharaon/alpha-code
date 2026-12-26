@@ -11,10 +11,12 @@ use std::path::PathBuf;
 use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_extensions::recovery::{SkillPublishDecision, UnreadableSkill, decide_skill_publication};
 
+use super::files::exclude_unreadable_skills;
 use super::{
     CommittedTx, ConnectionRecord, HostCodeAttemptRecord, LedgerCommit, LedgerPackage, MissingSkill, PackagesDb,
-    PackagesDbError, QuarantinedPackage, RuntimeSnapshotInputs, SkillProjectionError, TrustDecision,
+    PackagesDbError, QuarantinedPackage, RuntimeSnapshotInputs, TrustDecision,
 };
 use crate::domain_stores::ExtensionRuntimeSnapshotStore;
 use crate::runtime_snapshot::ExtensionRuntimeSnapshotV1;
@@ -59,8 +61,16 @@ pub enum LedgerStoreError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishError {
     FilesUnwritten(MutationFailure<StorageFailure>),
-    SkillsUnreadable(Vec<MissingSkill>),
     SnapshotUnpublished,
+}
+
+/// Outcome of publishing a runtime snapshot: all readable packages are published, while any
+/// unreadable skill entries were excluded and their packages held as quarantined by the domain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublishOutcome {
+    pub snapshot: ExtensionRuntimeSnapshotV1,
+    pub quarantined_packages: Vec<(PackageId, InstallScope)>,
+    pub unreadable_skills: Vec<MissingSkill>,
 }
 
 enum Ledger {
@@ -77,6 +87,8 @@ pub struct PackagesLedgerStore {
     plugin_data: Option<PathBuf>,
     recovery: LedgerRecovery,
     manifest_scans: Cell<u64>,
+    quarantined_skills: Vec<(PackageId, InstallScope)>,
+    unreadable_skills: Vec<MissingSkill>,
 }
 
 impl PackagesLedgerStore {
@@ -99,6 +111,8 @@ impl PackagesLedgerStore {
             plugin_data,
             recovery: LedgerRecovery::default(),
             manifest_scans: Cell::new(0),
+            quarantined_skills: Vec::new(),
+            unreadable_skills: Vec::new(),
         }
     }
 
@@ -127,6 +141,17 @@ impl PackagesLedgerStore {
 
     pub const fn manifest_scans(&self) -> u64 {
         self.manifest_scans.get()
+    }
+
+    /// Packages currently held as quarantined by the extensions domain because one or more of
+    /// their live skill files could not be read at the latest publication.
+    pub fn quarantined_skills(&self) -> &[(PackageId, InstallScope)] {
+        &self.quarantined_skills
+    }
+
+    /// Detailed storage facts for the unreadable skills excluded at the latest publication.
+    pub fn unreadable_skills(&self) -> &[MissingSkill] {
+        &self.unreadable_skills
     }
 
     /// The open ledger, or `None` when this data root has none yet.
@@ -239,33 +264,61 @@ impl PackagesLedgerStore {
         Some(RecoveredLedger { read, proof, pending, quarantined, left_attempts })
     }
 
-    /// Projects live skills, publishes the committed runtime snapshot, and sweeps stale skill dirs.
-    pub fn publish(&self, proof: &LedgerCommit, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), PublishError> {
+    /// Projects readable live skills, asks the extensions domain how to exclude any unreadable
+    /// ones, publishes the resulting runtime snapshot, and sweeps stale skill dirs (including any
+    /// old projection of an excluded skill).
+    pub fn publish(
+        &mut self,
+        proof: &LedgerCommit,
+        snapshot: &ExtensionRuntimeSnapshotV1,
+    ) -> Result<PublishOutcome, PublishError> {
         let Ledger::Open(db) = &self.ledger else { return Err(PublishError::SnapshotUnpublished) };
-        db.project_skills(snapshot).map_err(|error| match error {
-            SkillProjectionError::Missing(missing) => PublishError::SkillsUnreadable(missing),
-            SkillProjectionError::FilesUnwritten(failure) => PublishError::FilesUnwritten(failure),
-        })?;
-        self.snapshot.publish_typed(proof, snapshot).map_err(|_| PublishError::SnapshotUnpublished)?;
-        db.sweep_skills(snapshot);
-        Ok(())
+        let report = db.project_skills(snapshot).map_err(PublishError::FilesUnwritten)?;
+        let unreadable: Vec<UnreadableSkill> = report.missing.iter().map(MissingSkill::to_domain).collect();
+        let (published, quarantined) = match decide_skill_publication(&unreadable, None) {
+            SkillPublishDecision::PublishAll => (snapshot.clone(), Vec::new()),
+            SkillPublishDecision::PublishExcluding { quarantined, entries } => {
+                (exclude_unreadable_skills(snapshot, &entries), quarantined)
+            }
+            SkillPublishDecision::RefuseChange { .. } => return Err(PublishError::SnapshotUnpublished),
+        };
+        self.snapshot.publish_typed(proof, &published).map_err(|_| PublishError::SnapshotUnpublished)?;
+        db.sweep_skills(&published);
+        self.quarantined_skills = quarantined.clone();
+        self.unreadable_skills = report.missing.clone();
+        Ok(PublishOutcome { snapshot: published, quarantined_packages: quarantined, unreadable_skills: report.missing })
     }
 
-    /// Republishes and finishes every committed transaction returned by recovery.
+    /// Republishes committed rows from an already-recovered ledger (for example after the user
+    /// repairs a damaged skill file and triggers a retry).
+    pub fn republish(&mut self, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<PublishOutcome, PublishError> {
+        let proof = match &self.ledger {
+            Ledger::Open(db) => db.recovered_proof().map_err(|_| PublishError::SnapshotUnpublished)?,
+            Ledger::NotCreated | Ledger::Unavailable(_) => return Err(PublishError::SnapshotUnpublished),
+        };
+        self.publish(&proof, snapshot)
+    }
+
+    /// Republishes and finishes every committed transaction returned by recovery, returning the
+    /// last published outcome when at least one pending transaction succeeded.
     pub fn finish_pending(
         &mut self,
         pending: Vec<CommittedTx>,
         snapshot: &ExtensionRuntimeSnapshotV1,
         at: UtcTimestamp,
-    ) {
+    ) -> Option<PublishOutcome> {
+        let mut last = None;
         for committed in pending {
-            if self.publish(committed.proof(), snapshot).is_ok()
-                && let Ledger::Open(db) = &self.ledger
-                && db.finish(committed, at).is_ok()
-            {
-                self.recovery.republished += 1;
+            if let Ok(outcome) = self.publish(committed.proof(), snapshot) {
+                last = Some(outcome);
+                if let Ledger::Open(db) = &self.ledger
+                    && db.finish(committed, at).is_ok()
+                {
+                    self.recovery.republished += 1;
+                }
             }
         }
+        last
     }
 
     /// Publishes an empty snapshot when no ledger has been created yet.

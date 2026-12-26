@@ -4,7 +4,7 @@
 //! Storage finds what was left behind on disk and in SQLite; this module decides what each left-over
 //! means (undo, finish, or tell the host-code supervisor) without touching any file or database.
 
-use codepuppy_contracts::entities::PackageId;
+use codepuppy_contracts::entities::{InstallScope, PackageId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 
 use crate::supervisor::{BeginAttempt, HostCodeSupervisor, QuarantineState, SupervisorEvent, TripReason};
@@ -93,6 +93,73 @@ pub fn settle_left_over_attempts(
         return Vec::new();
     }
     supervisor.left_under_way(left, now)
+}
+
+/// One live skill whose source file could not be read from disk during projection or commit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UnreadableSkill {
+    pub package_id: PackageId,
+    pub scope: InstallScope,
+    pub entry_id: String,
+}
+
+/// How the extensions domain settles a runtime-snapshot publication when storage reports
+/// unreadable skill files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillPublishDecision {
+    /// Every live skill was readable; publish the full snapshot and clear file-read quarantines.
+    PublishAll,
+    /// The package being installed or updated right now has unreadable skills; refuse that
+    /// operation so the prior version stays in place.
+    RefuseChange { entries: Vec<UnreadableSkill> },
+    /// Publish every other readable package while excluding the unreadable skill entries and
+    /// quarantining their packages under the existing quarantine state.
+    PublishExcluding { quarantined: Vec<(PackageId, InstallScope)>, entries: Vec<UnreadableSkill> },
+}
+
+/// Pure domain rule: storage reports which live skills could not be read; the domain decides
+/// whether to refuse an in-progress install/update of that package or publish every other
+/// readable package while holding damaged ones in the existing quarantine state.
+pub fn decide_skill_publication(
+    unreadable: &[UnreadableSkill],
+    changing_package: Option<(&PackageId, &InstallScope)>,
+) -> SkillPublishDecision {
+    if unreadable.is_empty() {
+        return SkillPublishDecision::PublishAll;
+    }
+    if let Some((pkg_id, scope)) = changing_package {
+        let own: Vec<UnreadableSkill> =
+            unreadable.iter().filter(|item| item.package_id == *pkg_id && item.scope == *scope).cloned().collect();
+        if !own.is_empty() {
+            return SkillPublishDecision::RefuseChange { entries: own };
+        }
+    }
+    let mut quarantined = Vec::new();
+    for item in unreadable {
+        let key = (item.package_id.clone(), item.scope.clone());
+        if !quarantined.contains(&key) {
+            quarantined.push(key);
+        }
+    }
+    SkillPublishDecision::PublishExcluding { quarantined, entries: unreadable.to_vec() }
+}
+
+/// Effective quarantine state of `package`: either a persisted host-code crash quarantine from the
+/// supervisor or a temporary file-read quarantine (reusing [`QuarantineState::Tripped`] — no second
+/// state). Clears automatically as soon as `quarantined_skills` no longer names `package`.
+pub fn effective_quarantine(
+    supervisor: QuarantineState,
+    package: (&PackageId, &InstallScope),
+    quarantined_skills: &[(PackageId, InstallScope)],
+    at: UtcTimestamp,
+) -> QuarantineState {
+    if matches!(supervisor, QuarantineState::Tripped { .. }) {
+        return supervisor;
+    }
+    if quarantined_skills.iter().any(|(id, scope)| id == package.0 && scope == package.1) {
+        return QuarantineState::Tripped { reason: TripReason::ImportCrash, tripped_at: at, attempts: 1 };
+    }
+    QuarantineState::Clear
 }
 
 #[cfg(test)]
@@ -189,5 +256,64 @@ mod tests {
             supervisor.quarantine_state(&left_pkg),
             QuarantineState::Tripped { reason: TripReason::IncompleteStart, .. }
         ));
+    }
+
+    #[test]
+    fn unreadable_skills_exclude_only_damaged_packages_except_during_their_own_change() {
+        use codepuppy_contracts::entities::ProjectId;
+
+        let a = PackageId::new("acme:alpha").unwrap();
+        let c = PackageId::new("acme:gamma").unwrap();
+        let project = InstallScope::Project { project_id: ProjectId::new("prj-1").unwrap() };
+        let bad_a = UnreadableSkill {
+            package_id: a.clone(),
+            scope: InstallScope::Global,
+            entry_id: String::from("skill:alpha"),
+        };
+
+        // 1. Readable set -> PublishAll.
+        assert_eq!(decide_skill_publication(&[], Some((&c, &InstallScope::Global))), SkillPublishDecision::PublishAll);
+
+        // 2. A is damaged while installing/updating C -> publish excluding A (quarantine A).
+        assert_eq!(
+            decide_skill_publication(std::slice::from_ref(&bad_a), Some((&c, &InstallScope::Global))),
+            SkillPublishDecision::PublishExcluding {
+                quarantined: vec![(a.clone(), InstallScope::Global)],
+                entries: vec![bad_a.clone()],
+            }
+        );
+
+        // 3. A itself is being installed/updated -> refuse A's change so prior version stays.
+        assert_eq!(
+            decide_skill_publication(std::slice::from_ref(&bad_a), Some((&a, &InstallScope::Global))),
+            SkillPublishDecision::RefuseChange { entries: vec![bad_a.clone()] }
+        );
+
+        // 4. Different scope of A is unaffected when Global A is damaged.
+        assert_eq!(
+            decide_skill_publication(std::slice::from_ref(&bad_a), Some((&a, &project))),
+            SkillPublishDecision::PublishExcluding {
+                quarantined: vec![(a.clone(), InstallScope::Global)],
+                entries: vec![bad_a],
+            }
+        );
+
+        // 5. effective_quarantine reuses QuarantineState::Tripped for damaged scope only and clears when fixed.
+        let quarantined = [(a.clone(), InstallScope::Global)];
+        assert!(matches!(
+            effective_quarantine(QuarantineState::Clear, (&a, &InstallScope::Global), &quarantined, AT),
+            QuarantineState::Tripped { .. }
+        ));
+        assert_eq!(
+            effective_quarantine(QuarantineState::Clear, (&a, &project), &quarantined, AT),
+            QuarantineState::Clear
+        );
+        assert_eq!(
+            effective_quarantine(QuarantineState::Clear, (&a, &InstallScope::Global), &[], AT),
+            QuarantineState::Clear
+        );
+        let crash =
+            QuarantineState::Tripped { reason: TripReason::RepeatedCrashThreshold, tripped_at: AT, attempts: 2 };
+        assert_eq!(effective_quarantine(crash, (&a, &InstallScope::Global), &quarantined, AT), crash);
     }
 }

@@ -44,10 +44,12 @@ use rusqlite::{
 };
 
 pub use files::{
-    MissingSkill, MissingSkillReason, PackageCommitError, PackageTree, SkillProjectionError, project_skills, write_tree,
+    MissingSkill, MissingSkillReason, PackageCommitError, PackageTree, SkillProjectionReport, project_skills,
+    write_tree,
 };
 pub use ledger::{
-    CommittedLedgerRead, LedgerRecovery, LedgerStoreError, PackagesLedgerStore, PublishError, RecoveredLedger,
+    CommittedLedgerRead, LedgerRecovery, LedgerStoreError, PackagesLedgerStore, PublishError, PublishOutcome,
+    RecoveredLedger,
 };
 pub use ports::{LedgerConsents, LedgerMarks};
 pub use records::{
@@ -713,6 +715,12 @@ impl PackagesDb {
 
     fn require_recovered(&self) -> Result<(), PackagesDbError> {
         if self.recovered.load(Ordering::SeqCst) { Ok(()) } else { Err(PackagesDbError::NotRecovered) }
+    }
+
+    /// Proof for republishing committed rows from an already-recovered ledger.
+    pub(super) fn recovered_proof(&self) -> Result<LedgerCommit, PackagesDbError> {
+        self.require_recovered()?;
+        Ok(LedgerCommit(()))
     }
 
     /// Exclusively claims `prepared` and verifies its `tx_log` row is still `prepared` before any

@@ -414,8 +414,7 @@ impl ApprovalDesk {
     /// waits, none for one that no longer does. Returns whether any card came or went.
     pub fn follow_held(&mut self, shown: &BTreeSet<SessionId>, fence: &EpochFence, clock: &dyn ClockPort) -> bool {
         let Some(egress) = &self.egress else { return false };
-        egress.set_has_viewer(!shown.is_empty());
-        let held = egress.held();
+        let held = egress.held_for(!shown.is_empty());
         let card = |pending: &PendingApproval| pending.asker == ApprovalAsker::Egress;
         let cards = |pending: &[PendingApproval]| -> Vec<(ApprovalRequestId, SessionId)> {
             let cards = pending.iter().filter(|pending| card(pending));
@@ -1163,6 +1162,8 @@ struct Question {
     proxy: usize,
     fence: ProxyFence,
     waiting: usize,
+    /// True once at least one open chat has been shown a card for this question (`network-egress-approval.ts:294`).
+    seen: bool,
     allowed: Option<bool>,
 }
 
@@ -1218,9 +1219,6 @@ struct EgressState {
     revision: u64,
     /// The last change of the sites did not reach the disk.
     is_unsaved: bool,
-    /// Whether at least one visible surface can currently display a held network approval card.
-    /// `None` before any host reports visibility.
-    has_viewer: Option<bool>,
 }
 
 /// The egress policy of this computer. It serves the engines' proxies on loopback ports, lets through
@@ -1309,8 +1307,8 @@ impl EgressState {
         }
     }
 
-    /// One connection stops waiting for `request`. An unanswered question stays open for the user
-    /// even when no connection is currently waiting on it; answered or stale ones leave once empty.
+    /// One connection stops waiting for `request`. An unanswered question that a chat saw stays open for
+    /// the user even when no connection is currently waiting on it; unseen, answered or stale ones leave once empty.
     fn leave(&mut self, request: &ApprovalRequestId) {
         for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
             question.waiting = question.waiting.saturating_sub(1);
@@ -1318,8 +1316,38 @@ impl EgressState {
         let open_fences: Vec<_> = self.served.iter().map(|served| served.proxy.current_fence()).collect();
         self.questions.retain(|question| {
             question.waiting > 0
-                || (question.allowed.is_none() && open_fences.get(question.proxy).copied() == Some(question.fence))
+                || (question.seen
+                    && question.allowed.is_none()
+                    && open_fences.get(question.proxy).copied() == Some(question.fence))
         });
+    }
+
+    /// Settles any open question (including waiterless timed-out cards) whose destination is now allowed by a
+    /// remembered site or this-run lease (`network-egress-approval.ts:216-221`).
+    fn settle_allowed(&mut self) {
+        let mut waiterless = Vec::new();
+        for question in &mut self.questions {
+            if question.allowed.is_some() {
+                continue;
+            }
+            let Some(served) = self.served.get(question.proxy) else { continue };
+            if served.proxy.current_fence() != question.fence {
+                continue;
+            }
+            let destination = &question.held.destination;
+            let allowed = served.policy.effective_effect(destination) == Some(RuleEffect::Allow)
+                || served.policy.is_approved(destination);
+            if allowed {
+                question.allowed = Some(true);
+                if question.waiting == 0 {
+                    waiterless.push(question.held.request.clone());
+                }
+            }
+        }
+        for request in waiterless {
+            self.say(&request, EgressWord::Allowed);
+        }
+        self.questions.retain(|question| question.waiting > 0 || (question.seen && question.allowed.is_none()));
     }
 
     /// `sites` are the ones that hold now. What a site that went had allowed ends with it.
@@ -1336,6 +1364,7 @@ impl EgressState {
             }
         }
         self.sites = Some(sites);
+        self.settle_allowed();
         self.revision += 1;
     }
 }
@@ -1370,19 +1399,23 @@ impl EgressDesk {
         self.known.set(known).ok();
     }
 
-    /// Reports whether any visible surface can currently show a held network approval card.
-    /// When `false`, waiting connections fail immediately with `ApprovalUnavailable`.
-    pub fn set_has_viewer(&self, has_viewer: bool) {
-        let mut state = lock(&self.state);
-        if state.has_viewer != Some(has_viewer) {
-            state.has_viewer = Some(has_viewer);
-            self.changed.notify_all();
-        }
-    }
-
     /// The connections that wait for the user now, oldest first.
     pub fn held(&self) -> Vec<HeldConnection> {
         self.open_questions(&lock(&self.state))
+    }
+
+    /// Like [`Self::held`], marking open questions as seen when at least one chat is showing cards.
+    fn held_for(&self, has_shown_chat: bool) -> Vec<HeldConnection> {
+        let mut state = lock(&self.state);
+        if has_shown_chat {
+            let open_fences: Vec<_> = state.served.iter().map(|served| served.proxy.current_fence()).collect();
+            for question in &mut state.questions {
+                if question.allowed.is_none() && open_fences.get(question.proxy).copied() == Some(question.fence) {
+                    question.seen = true;
+                }
+            }
+        }
+        self.open_questions(&state)
     }
 
     fn open_questions(&self, state: &EgressState) -> Vec<HeldConnection> {
@@ -1457,7 +1490,7 @@ impl EgressDesk {
             for question in state.questions.iter_mut().filter(|question| &question.held.request == request) {
                 question.allowed = Some(true);
             }
-            state.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
+            state.settle_allowed();
             state.revision += 1;
             self.changed.notify_all();
             return true;
@@ -1479,7 +1512,7 @@ impl EgressDesk {
         });
         if approved && let Some(question) = state.questions.get_mut(index) {
             question.allowed = Some(true);
-            state.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
+            state.settle_allowed();
             state.revision += 1;
             self.changed.notify_all();
         }
@@ -1559,9 +1592,6 @@ impl EgressDesk {
         let started = self.clock.monotonic();
         let request = {
             let mut state = lock(&self.state);
-            if state.has_viewer == Some(false) {
-                return denied(EgressDenyReason::ApprovalUnavailable);
-            }
             let same = |question: &Question| {
                 question.proxy == proxy && question.fence == fence && question.held.destination == *destination
             };
@@ -1575,7 +1605,7 @@ impl EgressDesk {
                 };
                 let held = HeldConnection { request: request.clone(), destination: destination.clone() };
                 let told = EgressTold::new(request.clone(), destination.clone());
-                state.questions.push(Question { held, told, proxy, fence, waiting: 1, allowed: None });
+                state.questions.push(Question { held, told, proxy, fence, waiting: 1, seen: false, allowed: None });
                 request
             };
             // It is told before its client can give up.
@@ -1590,14 +1620,10 @@ impl EgressDesk {
             let expired = self.clock.monotonic().saturating_elapsed_since(started) >= HELD_CONNECTION_MILLIS * 1_000_000;
             let answer = question.map_or(Some(false), |question| question.allowed);
             let is_last = question.is_none_or(|question| question.waiting == 1);
-            let unavailable = state.has_viewer == Some(false);
             let judged = state.judge(proxy, fence, destination);
             let decision = match (answer, judged) {
                 _ if !wanted => Some(denied(EgressDenyReason::Unregistered)),
                 (Some(false), _) => Some(denied(EgressDenyReason::UserDenied)),
-                (_, EgressDecision::NeedsApproval { .. }) if unavailable => {
-                    Some(denied(EgressDenyReason::ApprovalUnavailable))
-                }
                 (_, EgressDecision::NeedsApproval { .. }) => expired.then(|| denied(EgressDenyReason::ApprovalTimeout)),
                 (_, decided) => Some(decided),
             };
@@ -1610,11 +1636,6 @@ impl EgressDesk {
                     }
                     EgressDecision::Deny { .. } => state.say(&request, EgressWord::TimedOut),
                     _ => state.say(&request, EgressWord::Allowed),
-                }
-                if decision == denied(EgressDenyReason::ApprovalUnavailable) {
-                    for question in state.questions.iter_mut().filter(|question| question.held.request == request) {
-                        question.allowed.get_or_insert(false);
-                    }
                 }
                 state.leave(&request);
                 return decision;
@@ -2416,5 +2437,185 @@ mod tests {
         assert_eq!(run_decide(&mut desk, &ruleset), Err(ApprovalError::Permissions(PermissionsError::SaveFailed)));
         let no_digest = ask_tool(&mut desk, "per_nodigest", "plugin:acme:tool", true, None);
         assert_eq!(run_decide(&mut desk, &no_digest), Err(ApprovalError::Permissions(PermissionsError::SaveFailed)));
+    }
+
+    #[test]
+    fn failed_folder_save_or_ambiguous_fence_still_accepts_deny_and_once_and_leaves_clean_journal() {
+        use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+        use codepuppy_contracts::primitives::AmbiguousCause;
+        use codepuppy_permissions::directory_fence::{
+            DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, DirectoryTargets, FenceGrantFailure,
+        };
+        use codepuppy_permissions::rules::CapabilityRule;
+
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
+        let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-desk-journal-{started}-{n}"))).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+        let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let policy = composed.policy;
+        let journal = composed.approval_journal;
+
+        struct FaultyDir {
+            /// 0 = ok, 1 = persist SaveFailed, 2 = grant Ambiguous
+            mode: AtomicU8,
+        }
+        impl DirectoryApprovalPorts for FaultyDir {
+            fn restat(&self, path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
+                Ok(DirectoryStat {
+                    canonical_dir: CanonicalDirectory::new(path).unwrap(),
+                    device_id: 1,
+                    inode_id: 2,
+                    is_there: true,
+                })
+            }
+            fn grant_fence_directories(
+                &self,
+                _: &[CanonicalDirectory],
+                _: &EpochFence,
+            ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+                if self.mode.load(Ordering::SeqCst) == 2 {
+                    Err(MutationFailure::Ambiguous {
+                        correlation_id: String::from("fence-1"),
+                        cause: AmbiguousCause::Timeout,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            fn persist_folder_rules(
+                &self,
+                _: &ApprovalScope,
+                _: &[CapabilityRule],
+            ) -> Result<(), MutationFailure<StorageFailure>> {
+                if self.mode.load(Ordering::SeqCst) == 1 {
+                    Err(MutationFailure::definite(StorageFailure::StorageFull))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
+        let replies = Arc::new(Replies::default());
+        let port: Arc<dyn ApprovalReplyPort> = replies.clone();
+        let mut desk = ApprovalDesk::new(host_fence(), Some(journal.clone()));
+        let dir_ports = FaultyDir { mode: AtomicU8::new(0) };
+        let protected = ProtectedRoots::default();
+        let always = || ApprovalChoice::Always {
+            project: ProjectId::new("prj_1").unwrap(),
+            workspace_key: String::from("wsp_1"),
+        };
+        let ask_dir = |desk: &mut ApprovalDesk, id: &str| {
+            let target = DirectoryTargetIdentity {
+                requested_path: String::from("/work/out"),
+                canonical_dir: CanonicalDirectory::new("/work/out").unwrap(),
+                device_id: 1,
+                inode_id: 2,
+                is_there: true,
+                is_protected_subpath: false,
+            };
+            let facts = ApprovalFacts {
+                canonical_tool_id: CanonicalToolId::new("builtin::write").unwrap(),
+                origin: ToolOrigin::Builtin,
+                namespace: None,
+                action: ApprovalAction::Write,
+                normalized_resources: vec![String::from("/work/out/*")],
+                binding_evidence_digest: None,
+                workspace_directory: None,
+                target_identity: DirectoryTargets::new(vec![target]),
+            };
+            let request = ApprovalRequestId::new(id).unwrap();
+            desk.ask(request, session("ses_a"), facts, id.to_owned(), host_fence(), &clock).unwrap();
+            desk.pending().last().unwrap().presented()
+        };
+
+        for (label, fault_mode, expected_err) in [
+            ("save_fail", 1, PermissionsError::SaveFailed),
+            ("ambiguous_fence", 2, PermissionsError::FenceGrantUnconfirmed),
+        ] {
+            // Case A: failed Always -> restart journal is clean -> Deny still works.
+            let card_deny = ask_dir(&mut desk, &format!("per_{label}_deny"));
+            dir_ports.mode.store(fault_mode, Ordering::SeqCst);
+            let stores = DecisionStores { policy: &policy, replies: Some(&port), directory: &dir_ports, protected: &protected };
+            assert_eq!(
+                desk.decide(&card_deny, always(), &DecisionContext { account: None }, &stores, &clock, &*IDS),
+                Err(ApprovalError::Permissions(expected_err.clone())),
+                "{label}/deny initial always"
+            );
+            let restarted = ApprovalDesk::new(host_fence(), Some(journal.clone()));
+            assert_eq!(
+                restarted.journaled(&card_deny.request),
+                None,
+                "{label}/deny: after restart journal must not claim an unconfirmed decision"
+            );
+            dir_ports.mode.store(0, Ordering::SeqCst);
+            assert_eq!(
+                desk.decide(&card_deny, ApprovalChoice::Deny, &DecisionContext { account: None }, &stores, &clock, &*IDS),
+                Ok(None),
+                "{label}/deny: Deny must still be accepted after pre-reply failure"
+            );
+            assert_eq!(lock(&replies.sent).last(), Some(&"reject"));
+
+            // Case B: failed Always -> restart journal is clean -> Once still works.
+            let card_once = ask_dir(&mut desk, &format!("per_{label}_once"));
+            dir_ports.mode.store(fault_mode, Ordering::SeqCst);
+            assert_eq!(
+                desk.decide(&card_once, always(), &DecisionContext { account: None }, &stores, &clock, &*IDS),
+                Err(ApprovalError::Permissions(expected_err)),
+                "{label}/once initial always"
+            );
+            let restarted = ApprovalDesk::new(host_fence(), Some(journal.clone()));
+            assert_eq!(
+                restarted.journaled(&card_once.request),
+                None,
+                "{label}/once: after restart journal must not claim an unconfirmed decision"
+            );
+            dir_ports.mode.store(0, Ordering::SeqCst);
+            let receipt = desk
+                .decide(&card_once, ApprovalChoice::Once, &DecisionContext { account: None }, &stores, &clock, &*IDS)
+                .unwrap_or_else(|err| panic!("{label}/once: Once must still be accepted: {err:?}"))
+                .expect("Once receipt");
+            assert_eq!(receipt.scope, ApprovalScope::Once);
+            assert_eq!(lock(&replies.sent).last(), Some(&"once"));
+        }
+    }
+
+    #[test]
+    fn waiterless_egress_card_is_settled_when_another_answer_allows_its_destination() {
+        let egress = Egress::new();
+        let a = to("a.example.com", 443);
+        let b = to("b.example.com", 443);
+
+        // Card A times out at 45s and remains open with zero waiters.
+        let conn_a = egress.connect(&a);
+        egress.held(1);
+        let mut desk = egress.cards();
+        egress.clock.advance_millis(45_000);
+        assert_eq!(conn_a.join().unwrap(), TIMED_OUT);
+        assert_eq!(egress.desk.held().len(), 1, "card A stays open with zero waiters");
+
+        // Card B for another host of the same site (`example.com`) arrives and is answered AlwaysEverywhere.
+        let conn_b = egress.connect(&b);
+        egress.held(1);
+        assert!(egress.follow(&mut desk));
+        let card_b = desk
+            .pending()
+            .iter()
+            .find(|card| card.title == "b.example.com:443")
+            .expect("card B")
+            .presented();
+        egress.answer(&mut desk, &card_b, ApprovalChoice::AlwaysEverywhere).unwrap();
+        assert_eq!(conn_b.join().unwrap(), ALLOWED);
+
+        // Waiterless card A is now covered by `example.com` and must be settled automatically.
+        assert!(
+            egress.desk.held().is_empty(),
+            "waiterless card A must be settled once example.com is allowed, left: {:?}",
+            egress.desk.held()
+        );
+        egress.follow(&mut desk);
+        assert!(desk.pending().is_empty(), "settled waiterless card must vanish from every chat");
     }
 }

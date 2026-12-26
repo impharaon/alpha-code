@@ -596,11 +596,7 @@ impl HostCore {
         if self.kernel.lanes.decision.pending() > 0 {
             return;
         }
-        let chats = self
-            .windows
-            .values()
-            .filter(|state| state.shows(Surface::Conversation))
-            .filter_map(|state| state.chat.as_ref());
+        let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
         let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
         let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let (changed, answered) = {
@@ -1679,10 +1675,13 @@ pub(super) mod tests {
         assert_eq!(kept, Ok(RawReadOutcome::Bytes(b"{ \"version\": 99 }".to_vec())));
     }
 
-    /// Item 8: a chat in a window showing another page (e.g. Settings) must not count as on-screen,
-    /// so held egress connections fail immediately with `ApprovalUnavailable` instead of hanging 45s.
+    /// Repair Item 5 (SPEC-tool-network-egress BR-11, AC-14 / U-43):
+    /// with no open chat, no card appears and the connection waits its full 45s then fails with timeout;
+    /// opening a chat before 45s shows the card; switching a chat window to Settings keeps the card visible
+    /// via `ApprovalsView::shown_in` and never destroys the waiting connection.
     #[test]
-    fn egress_connection_fails_fast_when_only_chat_window_is_on_another_page() {
+    fn egress_connection_waits_45s_without_chat_shows_when_opened_and_survives_switching_to_settings() {
+        use std::sync::mpsc;
         use std::time::Duration;
 
         use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
@@ -1693,7 +1692,7 @@ pub(super) mod tests {
         use crate::application::approval_desk::EgressDesk;
         use crate::composition::egress::EgressListener;
 
-        let folder = repository("egress-hidden-chat");
+        let folder = repository("egress-br11-ac14");
         let layout = DataRootLayout {
             channel: BuildChannel::Dev,
             root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
@@ -1706,7 +1705,8 @@ pub(super) mod tests {
         let host = composition.desktop_host(config, environment);
 
         let ids = Arc::new(SequentialIdMint::default());
-        let desk = EgressDesk::new(composition.policy.clone(), clock, ids, Arc::new(DirectDialer::default()), [9; 16]);
+        let desk =
+            EgressDesk::new(composition.policy.clone(), clock.clone(), ids, Arc::new(DirectDialer::default()), [9; 16]);
         let fence = ProxyFence {
             account_epoch: host.core.borrow().fence().account_epoch,
             engine_generation: host.core.borrow().fence().engine_generation,
@@ -1715,46 +1715,90 @@ pub(super) mod tests {
         desk.listen(&proxy, fence).unwrap();
         host.serve_egress(Arc::clone(&desk));
 
-        let session = SessionId::new("ses_hidden").unwrap();
+        // 1) No window has an open chat: connection must wait 45s (NOT fail fast) with no card, then time out.
+        let settings_only = host.open_window(Surface::Settings).window();
+        host.core.borrow_mut().windows.get_mut(&settings_only).unwrap().chat = None;
+        host.poll_background();
+
+        let (tx1, rx1) = mpsc::channel();
+        let desk1 = Arc::clone(&desk);
+        let t1 = std::thread::spawn(move || {
+            let outcome = desk1.await_for_test(fence, "nobody-watching.example.com", 443, &|| true);
+            tx1.send(outcome).ok();
+        });
+        let started = std::time::Instant::now();
+        while desk.held().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "connection never entered gate");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        clock.advance_millis(44_999);
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "BR-11/AC-14: with no chat open, connection must wait its full 45s, not fail immediately"
+        );
+        host.poll_background();
+        assert!(host.pending_approvals().is_empty(), "BR-11: no card when nobody looks at a chat");
+        clock.advance_millis(1);
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(5)),
+            Ok(EgressDecision::Deny { reason: EgressDenyReason::ApprovalTimeout }),
+            "BR-11: after 45s timeout without viewer, connection fails with ApprovalTimeout"
+        );
+        t1.join().unwrap();
+
+        // 2) Opening a chat before 45s shows the card; switching to Settings keeps it visible and waiting.
+        let (tx2, rx2) = mpsc::channel();
+        let desk2 = Arc::clone(&desk);
+        let t2 = std::thread::spawn(move || {
+            let outcome = desk2.await_for_test(fence, "opens-before-deadline.example.com", 443, &|| true);
+            tx2.send(outcome).ok();
+        });
+        let started = std::time::Instant::now();
+        while desk.held().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "second connection never held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        clock.advance_millis(10_000);
+        host.poll_background();
+        assert!(host.pending_approvals().is_empty(), "still no chat open at 10s");
+
+        let session = SessionId::new("ses_opened_in_time").unwrap();
         let rt = chat_window(&host, &session);
         let window = rt.state.window();
+        host.poll_background();
+        assert_eq!(host.pending_approvals().len(), 1, "opening a chat before 45s shows the card");
+
+        // Switching the window to Settings must NOT destroy the card or fail the waiting connection.
         host.set_surface(window, Surface::Settings);
-        assert!(!host.shows(window, Surface::Conversation));
-        assert!(host.core.borrow().windows.get(&window).unwrap().chat.is_some());
         host.poll_background();
-
-        let started = std::time::Instant::now();
-        let hidden = desk.await_for_test(fence, "hidden.example.com", 443, &|| true);
-        assert!(started.elapsed() < Duration::from_secs(2), "hidden chat must not hang waiting for 45s");
         assert_eq!(
-            hidden,
-            EgressDecision::Deny { reason: EgressDenyReason::ApprovalUnavailable },
-            "hidden chat on Settings must fail fast with ApprovalUnavailable"
+            rx2.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "switching to Settings must not destroy a waiting connection"
         );
-        host.poll_background();
-        assert!(host.pending_approvals().is_empty(), "hidden chat must not receive an egress approval card");
-
-        // Returning to Conversation makes the chat visible again so the next connection gets a card.
-        host.set_surface(window, Surface::Conversation);
-        host.poll_background();
-        let desk_wait = Arc::clone(&desk);
-        let waiting =
-            std::thread::spawn(move || desk_wait.await_for_test(fence, "visible.example.com", 443, &|| true));
-        let started = std::time::Instant::now();
-        while host.pending_approvals().is_empty() {
-            assert!(started.elapsed() < Duration::from_secs(5), "visible chat never received card");
-            std::thread::sleep(Duration::from_millis(10));
-            host.poll_background();
+        assert_eq!(host.pending_approvals().len(), 1, "card stays pending while on Settings");
+        {
+            let core = host.core.borrow();
+            let state = core.windows.get(&window).unwrap();
+            let request = &host.pending_approvals()[0].request;
+            assert!(
+                core.approvals.view.is_visible_in(core.conversation.snapshot(), state, request),
+                "ApprovalsView::is_visible_in governs card visibility on Settings"
+            );
+            assert!(
+                core.shown_approval(state).is_some(),
+                "ApprovalsView::shown_in shows the card on Settings"
+            );
         }
-        assert_eq!(host.pending_approvals()[0].session, session);
 
-        // Switching away while a connection waits fails it fast with ApprovalUnavailable too.
-        host.set_surface(window, Surface::Settings);
-        host.poll_background();
+        // Approving lets the waiting connection through.
+        host.answer_approval(window, ApprovalAnswer::AllowOnce).unwrap();
         assert_eq!(
-            waiting.join().unwrap(),
-            EgressDecision::Deny { reason: EgressDenyReason::ApprovalUnavailable },
-            "switching away from Conversation must fail waiting connection fast"
+            rx2.recv_timeout(Duration::from_secs(5)),
+            Ok(EgressDecision::Approved),
+            "answering the card lets the waiting connection through"
         );
+        t2.join().unwrap();
     }
 }

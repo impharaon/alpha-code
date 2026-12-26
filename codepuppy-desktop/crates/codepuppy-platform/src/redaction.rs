@@ -68,9 +68,66 @@ fn quote_at(bytes: &[u8], at: usize) -> Option<(u8, usize)> {
     }
 }
 
+fn in_url_token(input: &str, start: usize) -> bool {
+    let prefix = &input[..start];
+    let token_start =
+        prefix.rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>')).map_or(0, |idx| idx + 1);
+    let token = &prefix[token_start..];
+    first_of(token, &BEFORE_HOST).is_some()
+}
+
+/// Scans an unquoted path or private-field value to its end: stops at `\r`/`\n`, the next ` key=`,
+/// an inline `:line` marker, hard quote/angle delimiters, URL `&`/`#` separators when inside a URL token,
+/// or an unmatched closing `)`/`]`/`}` from outside the token. Valid filename characters (`&`, `#`, `,`,
+/// `;`, `?`, spaces, CJK, matched `(1)`/`[...]`) stay inside the token.
+fn unquoted_token_end(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let in_url = in_url_token(input, start);
+    let (mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize);
+    let mut cursor = start;
+    while cursor < input.len() {
+        if next_key_value_at(bytes, cursor) {
+            break;
+        }
+        if bytes[cursor] == b':' && line_marker_ahead(bytes, cursor) {
+            break;
+        }
+        let Some(ch) = input[cursor..].chars().next() else { break };
+        match ch {
+            '\r' | '\n' | '"' | '\'' | '`' | '<' | '>' => break,
+            '&' | '#' if in_url => break,
+            '(' => parens += 1,
+            '[' => brackets += 1,
+            '{' => braces += 1,
+            ')' => {
+                if parens == 0 {
+                    break;
+                }
+                parens -= 1;
+            }
+            ']' => {
+                if brackets == 0 {
+                    break;
+                }
+                brackets -= 1;
+            }
+            '}' => {
+                if braces == 0 {
+                    break;
+                }
+                braces -= 1;
+            }
+            _ => {}
+        }
+        cursor += ch.len_utf8();
+    }
+    cursor
+}
+
 /// Index after a value starting at `start`: a quoted value runs to its closing quote, an
 /// unquoted one as far as `extent` says.
-fn value_end(bytes: &[u8], start: usize, extent: Extent) -> usize {
+fn value_end(input: &str, start: usize, extent: Extent) -> usize {
+    let bytes = input.as_bytes();
     let Some(&first) = bytes.get(start) else { return start };
     if let Some((quote, 2)) = quote_at(bytes, start) {
         let rest = bytes.get(start + 2..).unwrap_or_default();
@@ -91,18 +148,16 @@ fn value_end(bytes: &[u8], start: usize, extent: Extent) -> usize {
         }
         return bytes.len();
     }
+    if extent == Extent::PrivateField {
+        return trim_path_tail(input, start, unquoted_token_end(input, start));
+    }
     let stop = |byte: u8| matches!(byte, b'&' | b',' | b';' | b'}' | b')' | b']' | b'"' | b'\'' | b'\n' | b'\r');
     let mut index = start;
     while let Some(&byte) = bytes.get(index) {
         let ends = match extent {
             Extent::Word => stop(byte) || byte.is_ascii_whitespace(),
             Extent::Phrase => stop(byte),
-            Extent::PrivateField => {
-                stop(byte)
-                    || matches!(byte, b'`' | b'<' | b'>' | b'?' | b'#')
-                    || (byte == b':' && line_marker_ahead(bytes, index))
-                    || next_key_value_at(bytes, index)
-            }
+            Extent::PrivateField => unreachable!(),
             Extent::Line => matches!(byte, b'"' | b'\'' | b'\n' | b'\r'),
         };
         if ends {
@@ -149,17 +204,22 @@ fn scrub_key_values(input: &str, is_secret: impl Fn(&str) -> bool) -> String {
         while matches!(bytes.get(cursor), Some(byte) if *byte == b' ' || *byte == b'\t') {
             cursor += 1;
         }
-        if input[cursor..].starts_with(REDACTED) {
+        let extent = Extent::of(word);
+        if extent != Extent::PrivateField && input[cursor..].starts_with(REDACTED) {
             index = cursor + REDACTED.len();
             continue;
         }
-        let stop = value_end(bytes, cursor, Extent::of(word));
+        let stop = value_end(input, cursor, extent);
         if stop == cursor {
             index = end;
             continue;
         }
-        out.push_str(&input[copied..cursor]);
         let quote = quote_at(bytes, cursor).map_or("", |(_, length)| &input[cursor..cursor + length]);
+        if input.get(cursor + quote.len()..stop.saturating_sub(quote.len())) == Some(REDACTED) {
+            index = stop;
+            continue;
+        }
+        out.push_str(&input[copied..cursor]);
         for part in [quote, REDACTED, quote] {
             out.push_str(part);
         }
@@ -288,16 +348,19 @@ impl KnownPrivate {
     }
 
     fn compile(&self) -> Vec<KnownNeedle> {
-        let mut seen: HashSet<(String, bool)> = HashSet::new();
+        let mut seen: HashSet<(String, KnownKind)> = HashSet::new();
         let mut needles = Vec::new();
-        let mut push = |text: String, require_word_boundary: bool| {
-            let trimmed = text.trim_end_matches(['/', '\\']).to_owned();
-            if trimmed.len() < 3 {
+        let mut push = |text: String, kind: KnownKind| {
+            let trimmed = match kind {
+                KnownKind::Path => text.trim_end_matches(['/', '\\']).to_owned(),
+                KnownKind::Name => text.trim().to_owned(),
+            };
+            if trimmed.is_empty() || (kind == KnownKind::Path && trimmed.len() < 2) {
                 return;
             }
-            let key = (trimmed.to_ascii_lowercase(), require_word_boundary);
+            let key = (trimmed.to_ascii_lowercase(), kind);
             if seen.insert(key) {
-                needles.push(KnownNeedle { needle: trimmed, require_word_boundary });
+                needles.push(KnownNeedle { needle: trimmed, kind });
             }
         };
 
@@ -306,7 +369,7 @@ impl KnownPrivate {
             .as_deref()
             .and_then(Path::to_str)
             .map(|home| home.replace('\\', "/").trim_end_matches('/').to_owned())
-            .filter(|home| home.len() >= 3);
+            .filter(|home| home.len() >= 2);
 
         let mut all_paths: Vec<&Path> = Vec::new();
         if let Some(home) = &self.home {
@@ -318,35 +381,35 @@ impl KnownPrivate {
         for path in all_paths {
             let Some(raw) = path.to_str() else { continue };
             let trimmed = raw.trim_end_matches(['/', '\\']);
-            if trimmed.len() < 3 || !trimmed.contains(['/', '\\']) {
+            if trimmed.len() < 2 || !trimmed.contains(['/', '\\']) {
                 continue;
             }
             let fwd = trimmed.replace('\\', "/");
             let back = trimmed.replace('/', "\\");
             let mut add_path_spellings = |base_fwd: &str, base_back: &str| {
-                push(base_fwd.to_owned(), false);
-                push(base_back.to_owned(), false);
-                push(base_back.replace('\\', r"\\"), false);
-                push(base_back.replace('\\', r"\\\\"), false);
-                push(base_fwd.replace('/', r"\/"), false);
+                push(base_fwd.to_owned(), KnownKind::Path);
+                push(base_back.to_owned(), KnownKind::Path);
+                push(base_back.replace('\\', r"\\"), KnownKind::Path);
+                push(base_back.replace('\\', r"\\\\"), KnownKind::Path);
+                push(base_fwd.replace('/', r"\/"), KnownKind::Path);
                 if base_fwd.contains(' ') {
-                    push(base_fwd.replace(' ', "%20"), false);
-                    push(base_back.replace(' ', "%20"), false);
-                    push(base_back.replace('\\', r"\\").replace(' ', "%20"), false);
+                    push(base_fwd.replace(' ', "%20"), KnownKind::Path);
+                    push(base_back.replace(' ', "%20"), KnownKind::Path);
+                    push(base_back.replace('\\', r"\\").replace(' ', "%20"), KnownKind::Path);
                 }
-                push(percent_encode_all(base_fwd), false);
-                push(percent_encode_all(base_back), false);
+                push(percent_encode_all(base_fwd), KnownKind::Path);
+                push(percent_encode_all(base_back), KnownKind::Path);
                 let url_body = base_fwd.trim_start_matches('/');
                 let url_body_enc = percent_encode_url_path(url_body);
                 let base_fwd_enc = percent_encode_url_path(base_fwd);
                 for (prefix, prefix_body, prefix_enc) in
                     [("file:///", url_body, url_body_enc.as_str()), ("file://", base_fwd, base_fwd_enc.as_str())]
                 {
-                    push(format!("{prefix}{prefix_body}"), false);
-                    push(format!("{prefix}{prefix_enc}"), false);
+                    push(format!("{prefix}{prefix_body}"), KnownKind::Path);
+                    push(format!("{prefix}{prefix_enc}"), KnownKind::Path);
                 }
-                push(format!("file%3A%2F%2F%2F{}", percent_encode_all(url_body)), false);
-                push(format!("file%3A%2F%2F{}", percent_encode_all(base_fwd)), false);
+                push(format!("file%3A%2F%2F%2F{}", percent_encode_all(url_body)), KnownKind::Path);
+                push(format!("file%3A%2F%2F{}", percent_encode_all(base_fwd)), KnownKind::Path);
             };
             add_path_spellings(&fwd, &back);
             if let Some(home) = &home_fwd
@@ -356,14 +419,14 @@ impl KnownPrivate {
             {
                 let rel = &fwd[home.len() + 1..];
                 let rel_back = rel.replace('/', "\\");
-                push(format!("~/{rel}"), false);
-                push(format!("~\\{rel_back}"), false);
-                push(format!("~\\\\{}", rel.replace('/', r"\\")), false);
-                push(format!("~\\/{}", rel.replace('/', r"\/")), false);
+                push(format!("~/{rel}"), KnownKind::Path);
+                push(format!("~\\{rel_back}"), KnownKind::Path);
+                push(format!("~\\\\{}", rel.replace('/', r"\\")), KnownKind::Path);
+                push(format!("~\\/{}", rel.replace('/', r"\/")), KnownKind::Path);
                 if rel.contains(' ') {
-                    push(format!("~/{}", rel.replace(' ', "%20")), false);
+                    push(format!("~/{}", rel.replace(' ', "%20")), KnownKind::Path);
                 }
-                push(format!("~%2F{}", percent_encode_all(rel)), false);
+                push(format!("~%2F{}", percent_encode_all(rel)), KnownKind::Path);
             }
         }
 
@@ -373,28 +436,36 @@ impl KnownPrivate {
         }
         for name in names {
             let trimmed = name.trim();
-            if trimmed.len() < 3 {
+            if trimmed.is_empty() {
                 continue;
             }
-            push(trimmed.to_owned(), true);
+            push(trimmed.to_owned(), KnownKind::Name);
             let encoded = percent_encode_all(trimmed);
             if encoded != trimmed {
-                push(encoded, true);
+                push(encoded, KnownKind::Name);
             }
             if trimmed.contains(' ') {
-                push(trimmed.replace(' ', "%20"), true);
+                push(trimmed.replace(' ', "%20"), KnownKind::Name);
             }
         }
 
-        needles.sort_by(|a, b| b.needle.len().cmp(&a.needle.len()).then_with(|| a.needle.cmp(&b.needle)));
+        needles.sort_by(|a, b| {
+            a.kind.cmp(&b.kind).then_with(|| b.needle.len().cmp(&a.needle.len())).then_with(|| a.needle.cmp(&b.needle))
+        });
         needles
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum KnownKind {
+    Path,
+    Name,
 }
 
 #[derive(Clone, Debug)]
 struct KnownNeedle {
     needle: String,
-    require_word_boundary: bool,
+    kind: KnownKind,
 }
 
 fn percent_encode_url_path(input: &str) -> String {
@@ -423,9 +494,20 @@ fn percent_encode_all(input: &str) -> String {
     out
 }
 
+fn is_name_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn continues_as_subpath(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    bytes.first() == Some(&b'/')
+        || (bytes.first() == Some(&b'\\') && !matches!(bytes.get(1), Some(b'"' | b'\'')))
+        || bytes.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"%2F") || p.eq_ignore_ascii_case(b"%5C"))
+}
+
 fn scrub_known(input: &str, needles: &[KnownNeedle]) -> String {
     let mut current = input.to_owned();
-    for KnownNeedle { needle, require_word_boundary } in needles {
+    for KnownNeedle { needle, kind } in needles {
         let len = needle.len();
         if len == 0 || current.len() < len {
             continue;
@@ -441,14 +523,26 @@ fn scrub_known(input: &str, needles: &[KnownNeedle]) -> String {
                 continue;
             }
             if bytes[i..i + len].eq_ignore_ascii_case(needle_bytes) {
-                let boundary_ok = !*require_word_boundary
-                    || ((i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-                        && (i + len == bytes.len() || !bytes[i + len].is_ascii_alphanumeric()));
+                let boundary_ok = match kind {
+                    KnownKind::Path => true,
+                    KnownKind::Name => {
+                        let before_ok = current[..i].chars().next_back().is_none_or(|c| !is_name_word_char(c))
+                            && (needle_bytes[0] == b'%' || i == 0 || bytes[i - 1] != b'%');
+                        let after_ok = current[i + len..].chars().next().is_none_or(|c| !is_name_word_char(c));
+                        before_ok && after_ok
+                    }
+                };
                 if boundary_ok {
+                    let match_end = if *kind == KnownKind::Path && continues_as_subpath(&current[i + len..]) {
+                        let quoted = enclosing_quote(&current, i);
+                        trim_path_tail(&current, i, path_span_end(&current, i + len, quoted)).max(i + len)
+                    } else {
+                        i + len
+                    };
                     let buf = out.get_or_insert_with(|| String::with_capacity(current.len()));
                     buf.push_str(&current[copied..i]);
                     buf.push_str(REDACTED);
-                    i += len;
+                    i = match_end;
                     copied = i;
                     continue;
                 }
@@ -1040,14 +1134,9 @@ fn next_key_value_at(bytes: &[u8], cursor: usize) -> bool {
     bytes.get(p) == Some(&b'=')
 }
 
-fn is_unquoted_path_stop_char(c: char) -> bool {
-    matches!(c, '\r' | '\n' | '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | ',' | ';' | '&' | '?' | '#')
-}
-
 /// Byte index where a path starting before `cursor` ends. Inside matching quotes, spaces are allowed until the
-/// closing quote or an inline `:line` marker. Outside quotes, an unknown path extends until the next ` key=`,
-/// a `:line` marker, a closing structural delimiter, or end of line so spaces in user or project names never
-/// leave half a name behind.
+/// closing quote or an inline `:line` marker. Outside quotes, a path token extends until the next ` key=`,
+/// a `:line` marker, an unmatched closing delimiter, or end of line.
 fn path_span_end(input: &str, mut cursor: usize, quoted: Option<QuoteKind>) -> usize {
     let bytes = input.as_bytes();
     match quoted {
@@ -1083,22 +1172,7 @@ fn path_span_end(input: &str, mut cursor: usize, quoted: Option<QuoteKind>) -> u
             }
             cursor
         }
-        None => {
-            while cursor < input.len() {
-                if next_key_value_at(bytes, cursor) {
-                    break;
-                }
-                if bytes[cursor] == b':' && line_marker_ahead(bytes, cursor) {
-                    break;
-                }
-                let Some(ch) = input[cursor..].chars().next() else { break };
-                if is_unquoted_path_stop_char(ch) {
-                    break;
-                }
-                cursor += ch.len_utf8();
-            }
-            cursor
-        }
+        None => unquoted_token_end(input, cursor),
     }
 }
 
@@ -1393,5 +1467,30 @@ mod tests {
         for (line, expected) in cases {
             assert_eq!(text.scrub(line), expected, "{line}");
         }
+    }
+
+    #[test]
+    fn known_folder_subfiles_special_chars_and_short_account_names_are_redacted_whole() {
+        let known = KnownPrivate {
+            home: Some(PathBuf::from("/Users/li")),
+            account_names: vec![String::from("Li")],
+            folders: vec![PathBuf::from("/Users/li/nebula")],
+        };
+        let mut text = SharedText::with_known(&known);
+        // #7: file below a known folder (both key=value and bare path).
+        let subfile = text.scrub("INFO formatter file=/Users/li/nebula/payroll.ts");
+        assert_eq!(subfile, "INFO formatter file=[REDACTED]", "subfile leaked: {subfile}");
+        let bare_sub = text.scrub("INFO formatted /Users/li/nebula/src/payroll.ts:42 status=200");
+        assert_eq!(bare_sub, "INFO formatted [REDACTED]:42 status=200", "bare subfile leaked: {bare_sub}");
+
+        // #8: unquoted path with `&`, `#`, `,`, `;`, `(1)` and CJK up to next ` key=`.
+        let ampersand = text.scrub("WARN file=/Volumes/Work/R&D/客户报价.ts status=500");
+        assert_eq!(ampersand, "WARN file=[REDACTED] status=500", "ampersand path leaked: {ampersand}");
+        let punctuation = text.scrub("WARN opening /Volumes/Work/R&D/报价#1,v2;final (1).ts status=500");
+        assert_eq!(punctuation, "WARN opening [REDACTED] status=500", "special chars leaked: {punctuation}");
+
+        // #9: 2-byte known account name redacted as whole word without corrupting words like Linux/Limit.
+        let short_name = text.scrub("INFO auth signed in as Li on Linux Limit=10");
+        assert_eq!(short_name, "INFO auth signed in as [REDACTED] on Linux Limit=10", "short name: {short_name}");
     }
 }

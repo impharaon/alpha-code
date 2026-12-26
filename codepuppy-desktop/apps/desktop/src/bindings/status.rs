@@ -33,7 +33,7 @@ use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryErr
 use crate::application::approval_desk::ApprovalError;
 use crate::application::automation_host::AutomationError;
 use crate::application::extensions_host::CustomizationError;
-use crate::application::{ClearPart, HostError};
+use crate::application::{ClearPart, ClearWriterKind, HostError};
 use crate::bindings::workspace;
 use crate::runtime::TaskSubmitError;
 
@@ -50,13 +50,19 @@ pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
 
 /// [`window_error`] with the name it is about, when it is about one.
 pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> ChoiceLabel {
+    let sep = match catalog.locale() {
+        codepuppy_ui::Locale::ZhCn => "、",
+        codepuppy_ui::Locale::EnUs => ", ",
+    };
+    if let HostError::ClearNotStopped(writers) = failure
+        && !writers.is_empty()
+    {
+        let joined = writers.iter().map(|kind| catalog.text(clear_writer(*kind))).collect::<Vec<_>>().join(sep);
+        return ChoiceLabel::Text(catalog.filled(Message::SettingsClearWritersRunning, &joined));
+    }
     if let HostError::ClearStayed(stayed) = failure {
         let parts = stayed.parts();
         if !parts.is_empty() {
-            let sep = match catalog.locale() {
-                codepuppy_ui::Locale::ZhCn => "、",
-                codepuppy_ui::Locale::EnUs => ", ",
-            };
             let joined = parts.into_iter().map(|part| catalog.text(clear_part(part))).collect::<Vec<_>>().join(sep);
             return ChoiceLabel::Text(catalog.filled(Message::SettingsClearPartsStay, &joined));
         }
@@ -82,6 +88,17 @@ const fn clear_part(part: ClearPart) -> Message {
         ClearPart::Connectors => Message::SettingsClearPartConnectors,
         ClearPart::Wallet => Message::SettingsClearPartWallet,
         ClearPart::Wakes => Message::SettingsClearPartWakes,
+    }
+}
+
+const fn clear_writer(writer: ClearWriterKind) -> Message {
+    match writer {
+        ClearWriterKind::Download => Message::SettingsClearWriterDownload,
+        ClearWriterKind::Shell => Message::SettingsClearWriterShell,
+        ClearWriterKind::Engine => Message::SettingsClearWriterEngine,
+        ClearWriterKind::Terminal => Message::SettingsClearWriterTerminal,
+        ClearWriterKind::Log => Message::SettingsClearWriterLog,
+        ClearWriterKind::Storage => Message::SettingsClearWriterStorage,
     }
 }
 
@@ -117,6 +134,13 @@ pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_settings::DomainError as SettingsError;
     match error {
         HostError::OperationRefused(message) => *message,
+        HostError::ClearNotStopped(writers) => {
+            if writers.is_empty() {
+                Message::SettingsClearNotStarted
+            } else {
+                Message::SettingsClearWritersRunning
+            }
+        }
         HostError::ClearStayed(_) => Message::SettingsClearPartsStay,
         HostError::FileRefused(file) => file_refused(file.why),
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
@@ -826,19 +850,20 @@ mod tests {
             wallet: true,
             wakes: true,
         });
-        let zh = I18nCatalog::new(codepuppy_ui::Locale::ZhCn);
-        assert_eq!(
-            failure_words(&stayed, &zh),
-            ChoiceLabel::Text(String::from(
-                "应用数据、登录凭证或密钥、钱包网页的登录信息、定时启动没有清完，还在这台电脑上，请再清一次"
-            ))
-        );
-        let en = I18nCatalog::new(codepuppy_ui::Locale::EnUs);
-        assert_eq!(
-            failure_words(&stayed, &en),
-            ChoiceLabel::Text(String::from(
-                "Still on this computer: app data, sign-ins or keys, wallet page sign-in, scheduled starts. Clear again."
-            ))
-        );
+        for (locale, sep) in [(codepuppy_ui::Locale::ZhCn, "、"), (codepuppy_ui::Locale::EnUs, ", ")] {
+            let catalog = I18nCatalog::new(locale);
+            let expected_list = [
+                Message::SettingsClearPartData,
+                Message::SettingsClearPartCredentials,
+                Message::SettingsClearPartWallet,
+                Message::SettingsClearPartWakes,
+            ]
+            .map(|msg| catalog.text(msg))
+            .join(sep);
+            assert_eq!(
+                failure_words(&stayed, &catalog),
+                ChoiceLabel::Text(catalog.filled(Message::SettingsClearPartsStay, &expected_list))
+            );
+        }
     }
 }

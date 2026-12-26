@@ -49,8 +49,8 @@ use codepuppy_ui::{
 };
 use codepuppy_workspace::{
     AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
-    Command as WorkspaceCommand, DataClearCoordinator, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions,
-    Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
+    Command as WorkspaceCommand, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions, Ingested, MemoryEntryId,
+    MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
 };
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
@@ -224,44 +224,7 @@ pub enum LinkOutcome {
     SigningIn,
 }
 
-/// One independent part of what a clear removes, when it stayed on this computer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClearPart {
-    Data,
-    Credentials,
-    Connectors,
-    Wallet,
-    Wakes,
-}
-
-/// Every part that stayed behind after an attempted clear, one flag per part so none hides another.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ClearLeftBehind {
-    pub data: bool,
-    pub credentials: bool,
-    pub connectors: bool,
-    pub wallet: bool,
-    pub wakes: bool,
-}
-
-impl ClearLeftBehind {
-    pub const fn is_empty(self) -> bool {
-        !(self.data || self.credentials || self.connectors || self.wallet || self.wakes)
-    }
-
-    pub fn parts(self) -> Vec<ClearPart> {
-        [
-            (self.data, ClearPart::Data),
-            (self.credentials, ClearPart::Credentials),
-            (self.connectors, ClearPart::Connectors),
-            (self.wallet, ClearPart::Wallet),
-            (self.wakes, ClearPart::Wakes),
-        ]
-        .into_iter()
-        .filter_map(|(stayed, part)| stayed.then_some(part))
-        .collect()
-    }
-}
+pub use codepuppy_storage::data_clear::{ClearLeftBehind, ClearPart, ClearWriterKind};
 
 /// Failure of a forwarded action. Every case leaves the domains as they were.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -284,6 +247,8 @@ pub enum HostError {
     Memory(#[from] codepuppy_workspace::MemoryError),
     #[error(transparent)]
     Clear(#[from] ClearError),
+    #[error("writers did not stop before clear deadline: {0:?}")]
+    ClearNotStopped(BTreeSet<ClearWriterKind>),
     #[error("some cleared parts stayed on this computer: {0:?}")]
     ClearStayed(ClearLeftBehind),
     #[error("the window has no chat workspace")]
@@ -472,7 +437,7 @@ impl DesktopHost {
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
-        let root_writes = crate::composition::local::register_root_writes(wiper.root(), Arc::clone(&writes));
+        let data_clear = ClearScope::start(wiper, engine_database);
         let settings =
             SettingsScope::start(settings, app_state.clone(), memory, system_language, &diagnostics, &writes);
         let models = ModelsScope::start(
@@ -550,7 +515,7 @@ impl DesktopHost {
             palette: PaletteScope::default(),
             sites: SitesScope::default(),
             tool_rules: ToolRulesScope::default(),
-            data_clear: ClearScope::start(wiper, engine_database, root_writes),
+            data_clear,
             system,
             runtimes: RuntimesScope::start(runtimes),
         };

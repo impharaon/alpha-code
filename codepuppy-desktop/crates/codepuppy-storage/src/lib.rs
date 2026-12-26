@@ -8,6 +8,7 @@ pub mod approval_journal;
 pub mod capability_store;
 pub mod chats;
 pub mod custom_providers_document;
+pub mod data_clear;
 pub mod data_wipe;
 pub mod domain_stores;
 pub mod engine_inputs;
@@ -39,7 +40,8 @@ pub use custom_providers_document::{
     CUSTOM_PROVIDERS_VERSION, CustomProviderCompat, CustomProviderRecordV1, CustomProvidersDocumentV1,
     CustomProvidersInvalid,
 };
-pub use data_wipe::{DataRootWiper, DataWipeError};
+pub use data_clear::{ClearGate, ClearLeftBehind, ClearPart, ClearWriterGuard, ClearWriterKind, DataClearState};
+pub use data_wipe::{DataRootWiper, DataWipeError, RootWipeOutcome, RootWipePort, WipeReport};
 pub use domain_stores::{
     AutomationRunFile, AutomationsFileStore, CloudStateFileStore, CustomProvidersDocumentError,
     CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores, UnsavedFilesStore,

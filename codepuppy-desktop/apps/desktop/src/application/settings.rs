@@ -714,6 +714,9 @@ impl HostCore {
 
     /// `window` went to the settings page: it shows what is there now, and of what is looked up for its section.
     pub(super) fn settings_page_opened(&mut self, window: WindowId) {
+        if let Some(error) = self.data_clear.take_unshown_error() {
+            self.windows.tell(window, error);
+        }
         self.settings.writer.read_again(window);
         if let Some(section) = self.windows.get(&window).map(|state| state.parts.settings().section) {
             self.look_for(section);
@@ -1500,7 +1503,7 @@ mod tests {
             host.clear_as_asked(window, ClearLevel::Data).unwrap();
             host.flush_background();
             assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
-            let not_started = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearNotStarted);
+            let not_started = HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Terminal]));
             assert_eq!(host.job_error(window), Some(if stays { not_started } else { HostError::Interrupted }));
             assert_eq!(root.is_filled(), Some(true), "nothing goes while something may still write");
             if !stays {

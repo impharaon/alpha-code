@@ -21,10 +21,11 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_platform::assets::{AssetFault, ExpectedFile, Unpacking, copy_file, place_file, unpack};
 use codepuppy_platform::network::http::HttpUrl;
 use codepuppy_platform::{FileFetch, FileFetchFailure, FileFetchPort};
-use codepuppy_storage::{read_raw, relative_path};
+use codepuppy_storage::{ClearWriterGuard, ClearWriterKind, read_raw, relative_path};
+use codepuppy_workspace::ClearLevel;
 use serde::{Deserialize, Serialize};
 
-use super::local::{RootWriteTicket, begin_root_write, wait_root_writes};
+use super::local::clear_gate_for_root;
 
 /// The manifest's name beside the engine's entry.
 pub const PINNED_FILES_MANIFEST: &str = "pinned-files.json";
@@ -282,9 +283,9 @@ impl PinnedFiles {
             drop(state);
             return Ok(Some(Arc::clone(known)));
         }
+        let writer = clear_gate_for_root(&self.root).enter(ClearWriterKind::Download).ok_or(NotThere::CANCELLED)?;
         let on_its_way = Arc::new(OnItsWay::default());
         on_its_way.state().waiting = 1;
-        let writer = begin_root_write(&self.root);
         let (files, brought, file, id) = (Arc::clone(self), Arc::clone(&on_its_way), file.clone(), file.id.clone());
         let bring = move || {
             let ended = files.bring(&file, &writer, &mut |received| {
@@ -306,14 +307,16 @@ impl PinnedFiles {
 
     /// Cancels all in-flight downloads for this data root and waits until `deadline` for their threads to exit.
     pub fn stop_and_wait(&self, deadline: Instant) -> bool {
-        wait_root_writes(&self.root, deadline)
+        let gate = clear_gate_for_root(&self.root);
+        gate.cancel_scope(ClearLevel::Data);
+        !gate.wait_for_scope(ClearLevel::Data, deadline).contains(&ClearWriterKind::Download)
     }
 
     /// Has `file` at its place, from here or from one of its two sources.
     fn bring(
         &self,
         file: &PinnedFile,
-        writer: &RootWriteTicket,
+        writer: &ClearWriterGuard,
         goes_on: &mut dyn FnMut(u64) -> bool,
     ) -> Result<(PathBuf, PinnedFileSource), NotThere> {
         let invalid = || NotThere::unknown("the pinned file manifest is not valid");
@@ -322,20 +325,28 @@ impl PinnedFiles {
         let relayed = format!("https://{GITHUB_RELAY_HOST}/{}", path.ok_or_else(invalid)?.1);
         let mut ended = Err(NotThere::CANCELLED);
         for source in [relayed.as_str(), &file.origin_url] {
-            let mut via = PinnedFileSource::Cache;
-            let Some(placed) = writer.write_if_current(|| {
-                place_file(&self.root, &place, &file.expected(), |into| {
-                    let Some(fetcher) = &self.fetcher else {
-                        return Err(NotThere::from(FileFetchFailure::Unreachable));
-                    };
-                    let url = HttpUrl::parse(source).map_err(|_| invalid())?;
-                    let from = fetcher.fetch_file(FileFetch { url: &url, into, bytes: file.bytes }, goes_on)?;
-                    via = if from == GITHUB_RELAY_HOST { PinnedFileSource::Relay } else { PinnedFileSource::Origin };
-                    Ok(())
-                })
-            }) else {
+            if !writer.is_current() {
                 return Err(NotThere::CANCELLED);
-            };
+            }
+            let mut via = PinnedFileSource::Cache;
+            let placed = place_file(&self.root, &place, &file.expected(), |into| {
+                if !writer.is_current() {
+                    return Err(NotThere::CANCELLED);
+                }
+                let Some(fetcher) = &self.fetcher else {
+                    return Err(NotThere::from(FileFetchFailure::Unreachable));
+                };
+                let url = HttpUrl::parse(source).map_err(|_| invalid())?;
+                let from = fetcher.fetch_file(FileFetch { url: &url, into, bytes: file.bytes }, goes_on)?;
+                if !writer.is_current() {
+                    return Err(NotThere::CANCELLED);
+                }
+                via = if from == GITHUB_RELAY_HOST { PinnedFileSource::Relay } else { PinnedFileSource::Origin };
+                Ok(())
+            });
+            if !writer.is_current() {
+                return Err(NotThere::CANCELLED);
+            }
             ended = placed.map(|(path, _)| (path, via));
             if ended.as_ref().map_or_else(NotThere::ends_the_search, |_| true) {
                 break;
@@ -350,11 +361,11 @@ impl PinnedFiles {
 
     /// Copies the delivered `file` to `place`, a path below the data root.
     pub fn copy_to(&self, file: &PinnedFile, delivered: &Path, place: &Path) -> Result<PathBuf, NotThere> {
-        let writer = begin_root_write(&self.root);
+        let writer = clear_gate_for_root(&self.root).enter(ClearWriterKind::Download).ok_or(NotThere::CANCELLED)?;
         let turn = self.turn(&file.id);
         let _one = lock(&turn);
         writer
-            .write_if_current(|| copy_file(&self.root, place, &file.expected(), delivered))
+            .run_if_current(|| copy_file(&self.root, place, &file.expected(), delivered))
             .ok_or(NotThere::CANCELLED)?
             .map_err(NotThere::from)
     }
@@ -386,12 +397,12 @@ impl PinnedFiles {
             made_from: &made_from,
         };
         let entry = {
-            let writer = begin_root_write(&self.root);
+            let writer = clear_gate_for_root(&self.root).enter(ClearWriterKind::Download).ok_or(NotThere::CANCELLED)?;
             let turn = self.turn(&file.id);
             let _one = lock(&turn);
             let beside = archive.parent().unwrap_or(&self.root);
             writer
-                .write_if_current(|| {
+                .run_if_current(|| {
                     unpack(&self.root, &entries.join(file.id.as_str()).join(recipe_sha256), beside, &what)
                 })
                 .ok_or(NotThere::CANCELLED)??

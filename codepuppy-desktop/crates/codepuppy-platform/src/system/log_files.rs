@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -43,6 +44,9 @@ pub trait LogPort: Send + Sync {
     /// open: whoever empties the folder does it meanwhile.
     fn hold(&self);
 
+    /// Like [`Self::hold`], waiting at most `within`. Returns whether the log closed its files in time.
+    fn hold_within(&self, within: Duration) -> bool;
+
     fn go_on(&self);
 }
 
@@ -55,8 +59,8 @@ enum Order {
     Begin,
     /// Answered as soon as its turn comes.
     Settle(SyncSender<()>),
-    /// Answered once every file is closed.
-    Hold(SyncSender<()>),
+    /// Answered once every file is closed, unless `go_on` superseded `token` meanwhile.
+    Hold(u64, SyncSender<()>),
     GoOn,
 }
 
@@ -65,6 +69,7 @@ pub struct LogFiles {
     clock: Arc<dyn ClockPort>,
     orders: Option<SyncSender<Order>>,
     lost: Arc<Mutex<u64>>,
+    hold_token: Arc<AtomicU64>,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -75,17 +80,19 @@ impl LogFiles {
         let begun = clock.now_utc();
         let (orders, received) = sync_channel(WAITING);
         let lost = Arc::<Mutex<u64>>::default();
+        let hold_token = Arc::new(AtomicU64::new(0));
         let writer = Writer {
             root: root.to_path_buf(),
             run: root.join(name_of(begun)),
             begun,
             files: BTreeMap::new(),
             early: Some(Vec::new()),
-            is_held: false,
+            held_at: None,
+            hold_token: Arc::clone(&hold_token),
             lost: Arc::clone(&lost),
         };
         let writer = std::thread::Builder::new().name(String::from("log")).spawn(move || writer.run(&received))?;
-        Ok(Self { clock, orders: Some(orders), lost, writer: Some(writer) })
+        Ok(Self { clock, orders: Some(orders), lost, hold_token, writer: Some(writer) })
     }
 
     fn order(&self, order: Order) {
@@ -113,17 +120,35 @@ impl LogPort for LogFiles {
     }
 
     fn hold(&self) {
+        let _ = self.hold_within(Duration::from_secs(20));
+    }
+
+    fn hold_within(&self, within: Duration) -> bool {
+        let Some(orders) = &self.orders else { return true };
+        let deadline = Instant::now() + within;
+        let token = self.hold_token.fetch_add(1, Ordering::SeqCst) + 1;
         let (closed, waits) = sync_channel(1);
-        if let Some(orders) = &self.orders
-            && orders.send(Order::Hold(closed)).is_ok()
-        {
-            waits.recv().ok();
+        let mut order = Order::Hold(token, closed);
+        loop {
+            match orders.try_send(order) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return true,
+                Err(TrySendError::Full(back)) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    order = back;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
         }
+        waits.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
     }
 
     fn go_on(&self) {
+        self.hold_token.fetch_add(1, Ordering::SeqCst);
         if let Some(orders) = &self.orders {
-            orders.send(Order::GoOn).ok();
+            orders.try_send(Order::GoOn).ok();
         }
     }
 }
@@ -161,11 +186,16 @@ struct Writer {
     files: BTreeMap<&'static str, Part>,
     /// What was given before the log began.
     early: Option<Vec<(UtcTimestamp, &'static str, String)>>,
-    is_held: bool,
+    held_at: Option<u64>,
+    hold_token: Arc<AtomicU64>,
     lost: Arc<Mutex<u64>>,
 }
 
 impl Writer {
+    fn is_held(&self) -> bool {
+        self.held_at.is_some_and(|token| self.hold_token.load(Ordering::SeqCst) == token)
+    }
+
     fn run(mut self, orders: &Receiver<Order>) {
         while let Ok(order) = orders.recv() {
             match order {
@@ -173,7 +203,7 @@ impl Writer {
                     self.early.get_or_insert_default().push((at, part, text));
                 }
                 // A disk that takes nothing leaves nobody to tell: the application goes on without a log.
-                Order::Line { at, part, text } if !self.is_held => {
+                Order::Line { at, part, text } if !self.is_held() => {
                     self.begin();
                     let lost = std::mem::take(&mut *self.lost.lock().unwrap_or_else(PoisonError::into_inner));
                     if lost > 0 {
@@ -187,13 +217,15 @@ impl Writer {
                     self.begin();
                     written.send(()).ok();
                 }
-                Order::Hold(closed) => {
+                Order::Hold(token, closed) => {
                     self.begin();
                     self.files.clear();
-                    self.is_held = true;
+                    if self.hold_token.load(Ordering::SeqCst) == token {
+                        self.held_at = Some(token);
+                    }
                     closed.send(()).ok();
                 }
-                Order::GoOn => self.is_held = false,
+                Order::GoOn => self.held_at = None,
             }
         }
         self.begin();

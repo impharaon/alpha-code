@@ -189,7 +189,7 @@ export function createSecretMask(
     }
   }
   // The engine's decline class, from a rejection of the engine's own permission assert (see `engineDecline`).
-  let declinePrototype: object | undefined
+  const declinePrototypes = new Set<object>()
   const permissionCause = (cause: unknown, mode: "mask" | "hide", seen = new Set<object>()): unknown => {
     if (!cause || typeof cause !== "object" || seen.has(cause)) return undefined
     seen.add(cause)
@@ -198,7 +198,7 @@ export function createSecretMask(
     // learned from the engine's own assert (`engineDecline`), is kept — rebuilt, so nothing a tool attached survives; a
     // tag string alone proves nothing and is dropped.
     if (source._tag === "Permission.DeclinedError")
-      return declinePrototype !== undefined && Object.getPrototypeOf(cause) === declinePrototype ? Object.create(declinePrototype, { _tag: { value: source._tag, enumerable: true, configurable: true, writable: true } }) : undefined
+      return declinePrototypes.has(Object.getPrototypeOf(cause)) ? Object.create(Object.getPrototypeOf(cause), { _tag: { value: source._tag, enumerable: true, configurable: true, writable: true } }) : undefined
     if (source._tag !== "Permission.BlockedError" && source._tag !== "Permission.CorrectedError")
       return permissionCause(source.error, mode, seen)
     const fields = mode === "hide"
@@ -674,9 +674,9 @@ export function createSecretMask(
           draft.execute = wrapped
         })
     },
-    /** A rejection of the engine's own permission assert: its plain decline teaches the class `error` may keep. */
+    /** A rejection of the engine's own permission assert, here or in a tool of its own: its plain decline teaches the class `error` may keep. */
     engineDecline: (error: unknown) => {
-      if (error && typeof error === "object" && (error as { _tag?: unknown })._tag === "Permission.DeclinedError") declinePrototype ??= Object.getPrototypeOf(error)
+      if (error && typeof error === "object" && (error as { _tag?: unknown })._tag === "Permission.DeclinedError") declinePrototypes.add(Object.getPrototypeOf(error))
     },
     /**
      * The engine's terminal event. It can arrive before `execute.after` masks the result (§4.4.2 point 6), so the state is

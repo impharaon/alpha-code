@@ -11,10 +11,16 @@
 //!   threshold quarantines it with [`TripReason::RepeatedCrashThreshold`].
 //! * A planned stop (restart, generation drain, user disable) never counts as a crash, and
 //!   attempts stopped as collateral of another package's failure are planned stops too.
+//! * An attempt the last run of the host left under way quarantines its package at once
+//!   ([`TripReason::IncompleteStart`]): that run went without ending its engine.
 //! * A quarantined package stays excluded from every later engine generation until the user
 //!   re-enables it or a new version replaces it.
+//! * Code that does not return holds up everything of its engine, which gives no sign of life any more.
+//!   Whoever looks after the engine ends it for that, and it counts here like a crash of the engine
+//!   ([`TripReason::HeartbeatStall`]).
 //! * While the system sleeps nothing is judged; after wake every deadline is extended past a
-//!   grace window so a closed lid never looks like a stalled import or a lost heartbeat.
+//!   grace window so a closed lid never looks like a stalled import. A host that did not look for as
+//!   long as that window slept too, whether or not it was told.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +32,8 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TripReason {
     ImportCrash,
+    /// The host went while it was under way ([`HostCodeSupervisor::left_under_way`]).
+    IncompleteStart,
     UncaughtException,
     SidecarUnexpectedExit,
     HandshakeTimeout,
@@ -68,7 +76,6 @@ pub enum QuarantineState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SupervisorPolicy {
     pub handshake_timeout_ms: i64,
-    pub heartbeat_stall_ms: i64,
     pub healthy_after_ms: i64,
     pub resume_grace_ms: i64,
     pub crash_window_ms: i64,
@@ -79,7 +86,6 @@ impl Default for SupervisorPolicy {
     fn default() -> Self {
         Self {
             handshake_timeout_ms: 60_000,
-            heartbeat_stall_ms: 30_000,
             healthy_after_ms: 60_000,
             resume_grace_ms: 30_000,
             crash_window_ms: 600_000,
@@ -116,9 +122,10 @@ pub struct AttemptRecord {
     pub active_since: Option<UtcTimestamp>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GenerationRecord {
-    last_heartbeat: UtcTimestamp,
+    /// Nothing is asked of one that does not run, or not yet.
+    runs: bool,
     planned: bool,
     failed: bool,
 }
@@ -179,7 +186,8 @@ pub struct HostCodeSupervisor {
     crashes: BTreeMap<PackageId, Vec<UtcTimestamp>>,
     quarantine: BTreeMap<PackageId, QuarantineState>,
     suspended: bool,
-    grace_until: Option<UtcTimestamp>,
+    /// When the host looked last ([`Self::look`]).
+    looked_at: Option<UtcTimestamp>,
 }
 
 impl Default for HostCodeSupervisor {
@@ -198,7 +206,7 @@ impl HostCodeSupervisor {
             crashes: BTreeMap::new(),
             quarantine: BTreeMap::new(),
             suspended: false,
-            grace_until: None,
+            looked_at: None,
         }
     }
 
@@ -225,14 +233,14 @@ impl HostCodeSupervisor {
         self.quarantine.keys().cloned().collect()
     }
 
-    /// Records that an engine generation started; its heartbeat clock starts now.
-    pub fn engine_started(&mut self, generation: EngineGeneration, clock: &dyn ClockPort) {
-        let now = clock.now_utc();
-        self.generations.entry(generation).or_insert(GenerationRecord {
-            last_heartbeat: now,
-            planned: false,
-            failed: false,
-        });
+    /// Whether the engine of `generation` has code of a package in it, or is loading some.
+    pub fn runs_code(&self, generation: EngineGeneration) -> bool {
+        self.attempts.values().any(|item| item.generation == generation && item.phase.live())
+    }
+
+    /// Records that an engine generation started.
+    pub fn engine_started(&mut self, generation: EngineGeneration) {
+        self.generations.entry(generation).or_insert(GenerationRecord { runs: true, ..GenerationRecord::default() });
     }
 
     pub fn begin_attempt(&mut self, command: BeginAttempt) -> Result<(), SupervisorError> {
@@ -242,14 +250,15 @@ impl HostCodeSupervisor {
         if self.attempts.contains_key(&command.attempt_id) {
             return Err(SupervisorError::DuplicateAttempt);
         }
-        let generation = self.generations.entry(command.generation).or_insert(GenerationRecord {
-            last_heartbeat: command.started_at,
-            planned: false,
-            failed: false,
-        });
+        let generation = self.generations.entry(command.generation).or_default();
         if generation.planned || generation.failed {
             return Err(SupervisorError::GenerationUnavailable);
         }
+        self.import(command);
+        Ok(())
+    }
+
+    fn import(&mut self, command: BeginAttempt) {
         let import_deadline = after(command.started_at, self.policy.handshake_timeout_ms);
         self.attempts.insert(
             command.attempt_id,
@@ -262,7 +271,23 @@ impl HostCodeSupervisor {
                 active_since: None,
             },
         );
-        Ok(())
+    }
+
+    /// The attempts the last run of the host left under way, importing or not healthy yet. Of an engine it has end the
+    /// host says that this was planned ([`Self::planned_stop`]), so that run went without a word and nobody knows what
+    /// broke: their packages are held back like one that breaks while it is imported.
+    pub fn left_under_way(
+        &mut self,
+        attempts: impl IntoIterator<Item = BeginAttempt>,
+        now: UtcTimestamp,
+    ) -> Vec<SupervisorEvent> {
+        let mut events = Vec::new();
+        for left in attempts {
+            let attempt = left.attempt_id.clone();
+            self.import(left);
+            self.fail_attempt(attempt, TripReason::IncompleteStart, now, &mut events);
+        }
+        events
     }
 
     /// The plugin finished importing and setting up: `Importing → Active`.
@@ -280,26 +305,10 @@ impl HostCodeSupervisor {
         Ok(())
     }
 
-    /// An engine heartbeat. During the grace window the heartbeat basis stays at its end.
-    pub fn heartbeat(&mut self, generation: EngineGeneration, clock: &dyn ClockPort) {
-        if self.suspended {
-            return;
-        }
-        let now = clock.now_utc();
-        let basis = self.grace_until.map_or(now, |grace| later(now, grace));
-        if let Some(record) = self.generations.get_mut(&generation)
-            && !record.planned
-            && !record.failed
-        {
-            record.last_heartbeat = basis;
-        }
-    }
-
-    /// A planned stop of a generation: every live attempt ends without penalty.
+    /// A planned stop of a generation: every live attempt ends without penalty, and until it has stopped it begins no
+    /// other, whether or not it had begun any so far.
     pub fn planned_stop(&mut self, generation: EngineGeneration) {
-        if let Some(record) = self.generations.get_mut(&generation) {
-            record.planned = true;
-        }
+        self.generations.entry(generation).or_default().planned = true;
         for record in self.attempts.values_mut() {
             if record.generation == generation && record.phase.live() {
                 record.phase = AttemptPhase::PlannedStop;
@@ -332,8 +341,21 @@ impl HostCodeSupervisor {
         events
     }
 
-    /// Evaluates deadlines. Nothing is judged while suspended; after wake every deadline already
-    /// lies past the grace window (see [`Self::notify_system_wake`]).
+    /// The host looks at the packages in the engine that is `running`, and does so again and again.
+    pub fn look(&mut self, running: Option<EngineGeneration>, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
+        let now = clock.now_utc();
+        let unseen = |before: UtcTimestamp| now.epoch_millis().saturating_sub(before.epoch_millis());
+        if self.looked_at.replace(now).is_some_and(|before| unseen(before) >= self.policy.resume_grace_ms) {
+            self.notify_system_wake(clock);
+        }
+        for (generation, record) in &mut self.generations {
+            record.runs = running == Some(*generation);
+        }
+        self.tick(clock)
+    }
+
+    /// Evaluates the deadlines of the engine that runs. Nothing is judged while suspended; after wake every
+    /// deadline already lies past the grace window (see [`Self::notify_system_wake`]).
     pub fn tick(&mut self, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
         let now = clock.now_utc();
         if self.suspended {
@@ -343,7 +365,7 @@ impl HostCodeSupervisor {
         let generations: Vec<(EngineGeneration, GenerationRecord)> =
             self.generations.iter().map(|(generation, record)| (*generation, *record)).collect();
         for (generation, record) in generations {
-            if record.planned || record.failed {
+            if record.planned || record.failed || !record.runs {
                 continue;
             }
             let stalled_imports: Vec<HostCodeAttemptId> = self
@@ -361,14 +383,6 @@ impl HostCodeSupervisor {
                     self.fail_attempt(attempt, TripReason::HandshakeTimeout, now, &mut events);
                 }
                 self.stop_collateral(generation, TripReason::HandshakeTimeout, &mut events);
-                continue;
-            }
-            let has_active = self.attempts.values().any(|item| {
-                item.generation == generation && matches!(item.phase, AttemptPhase::Active | AttemptPhase::Healthy)
-            });
-            let silence = now.epoch_millis().saturating_sub(record.last_heartbeat.epoch_millis());
-            if has_active && silence >= self.policy.heartbeat_stall_ms {
-                self.fail_generation(generation, TripReason::HeartbeatStall, now, &mut events);
                 continue;
             }
             for (id, item) in &mut self.attempts {
@@ -390,15 +404,11 @@ impl HostCodeSupervisor {
     }
 
     /// The system woke: resume judging after a grace window. Imports restart their handshake
-    /// window, heartbeats and the healthy timer are measured from the end of the grace window.
+    /// window, the healthy timer is measured from the end of the grace window.
     pub fn notify_system_wake(&mut self, clock: &dyn ClockPort) {
         let now = clock.now_utc();
         let grace = after(now, self.policy.resume_grace_ms);
         self.suspended = false;
-        self.grace_until = Some(grace);
-        for record in self.generations.values_mut() {
-            record.last_heartbeat = later(record.last_heartbeat, grace);
-        }
         for record in self.attempts.values_mut() {
             match record.phase {
                 AttemptPhase::Importing => {

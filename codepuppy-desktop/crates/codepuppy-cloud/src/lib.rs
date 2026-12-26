@@ -9,6 +9,10 @@
 //!   so a billable request is charged at most once (AC-13).
 //! - [`envelope`]: the last check of a dispatched task before it leaves the machine (ADR-021#data).
 //! - [`native_call`]: a model's tool call as the request document the cloud takes.
+//! - [`schedules`]: what the cloud starts by itself, and the jobs that ran since.
+//! - [`tasks`]: the form of a cloud ability and the task it becomes, and [`preflight`], whether the account
+//!   may send it now.
+//! - [`delivery`]: how what a task made gets to this computer.
 //! - [`activity`]: what the cloud reports about a job, and how a run is shown.
 //! - [`video_archive`]: video job recovery and the video questions of engines, the chat archive
 //!   cursor, moderation keywords and the wallet session ticket.
@@ -20,35 +24,51 @@
 
 pub mod activity;
 pub mod artifact;
+pub mod delivery;
 pub mod envelope;
 pub mod jobs;
 pub mod limits;
 pub mod native_call;
+pub mod outcome;
+pub mod preflight;
+pub mod schedules;
+pub mod tasks;
 pub mod tools;
 pub mod video_archive;
 
-pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase};
+pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Stopping};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage};
+pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
-    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, Fenced, PendingRun, PendingRunsDocument,
-    PendingState, ReconcileFinding, RecoveryReport, SettledRun,
+    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DispatchOutcome, LostResult,
+    PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport, SettledRun,
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
 pub use native_call::InputRefusal;
+pub use outcome::{CallCertainty, CloudCallFailure, CloudCallNext};
+pub use preflight::{TaskAdmission, Verdict};
+pub use schedules::{
+    FiredJob, KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
+};
+pub use tasks::{Lacks, PreparedTask, TaskControl, TaskField, TaskForm, TaskOrder};
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,
 };
 pub use video_archive::{
     ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
-    ContentBlockSource, CutClip, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerPage, LedgerTransaction,
-    ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh, ModerationVerdict,
-    SourceRange, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure, VideoPlan, VideoSource,
-    VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
+    ContentBlockSource, CutClip, DaySpend, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerKind, LedgerPage,
+    LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh,
+    ModerationVerdict, PendingArchive, PendingArchiveState, SourceRange, SpendSource, VideoAction, VideoAnswer,
+    VideoAsk, VideoCloudRecovery, VideoFailure, VideoPlan, VideoSource, VideoStanding, VideoState, VideoTranscript,
+    WalletSessionGrant, WalletTicketExchange, daily_spend, decode_ledger_page, spend_sources,
 };
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode, CloudJobId, IdError, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{MutationFailure, Redacted};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
@@ -56,7 +76,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Every run the ledger still tracks, frozen runs of earlier accounts included.
+    /// Every run the ledger still tracks, whichever account it is of.
     pub pending: Vec<PendingRun>,
     /// True when the last ledger change is not yet known to be on disk.
     pub unsaved: bool,
@@ -65,12 +85,10 @@ pub struct Snapshot {
 /// State changes the composition root applies to the cloud domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// The account changed; runs of every other epoch are frozen and never resumed.
+    /// The account changed; what was read for the one before is not used any more.
     AccountChanged(AccountEpoch),
     /// A job reached a terminal state; its run leaves the ledger.
     JobSettled { job: CloudJobId },
-    /// The user discarded runs of earlier accounts.
-    DiscardFrozen,
 }
 
 /// Why the cloud domain refused or could not finish an operation.
@@ -166,15 +184,149 @@ pub trait CloudStoragePorts: Send + Sync {
     fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
-/// The current account epoch as the account domain owns it (writer `account-epoch`).
+/// Who is signed in, both read at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountNow {
+    /// The number of the sign-in. A request on its way goes by it. It starts anew with the application, so
+    /// nothing that is kept does.
+    pub epoch: AccountEpoch,
+    /// Whose everything in the cloud is, for good; `None` while nobody is signed in.
+    pub id: Option<AccountId>,
+}
+
+impl AccountNow {
+    pub(crate) fn is(&self, account: &AccountId) -> bool {
+        self.id.as_ref() == Some(account)
+    }
+}
+
+/// The current account as the account domain owns it (writer `account-epoch`).
 pub trait AccountEpochPort: Send + Sync {
-    fn current_epoch(&self) -> AccountEpoch;
+    fn current(&self) -> AccountNow;
+
+    fn current_epoch(&self) -> AccountEpoch {
+        self.current().epoch
+    }
+}
+
+/// One sign-in, whoever is signed in by now. It says not whose it was, so nothing is kept or paid for under it.
+impl AccountEpochPort for AccountEpoch {
+    fn current(&self) -> AccountNow {
+        AccountNow { epoch: *self, id: None }
+    }
+}
+
+/// Slice length used while waiting between domain-authorized dispatch attempts so an account switch
+/// interrupts waiting promptly.
+const WAIT_SLICE: Duration = Duration::from_millis(25);
+
+/// Cooperative cancellation handle standing beside [`CloudTransportPort::wait`]: interrupts retry
+/// waits and look-ups immediately without polling sleeps.
+#[derive(Clone, Debug, Default)]
+pub struct CancelSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl CancelSignal {
+    /// Creates an uncancelled signal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals cancellation and wakes every waiter immediately.
+    pub fn cancel(&self) {
+        let (lock, cv) = &*self.0;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+
+    /// Whether this signal has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `self` and `other` point to the same underlying signal.
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Waits up to `duration`, returning `false` immediately when cancelled or `keep_going` turns `false`.
+    pub fn wait_unless(&self, duration: Duration, mut keep_going: impl FnMut() -> bool) -> bool {
+        let (lock, cv) = &*self.0;
+        let mut cancelled = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if *cancelled || !keep_going() {
+                return false;
+            }
+            let slice = remaining.min(WAIT_SLICE);
+            let (guard, waited) = cv.wait_timeout(cancelled, slice).unwrap_or_else(PoisonError::into_inner);
+            cancelled = guard;
+            if *cancelled || !keep_going() {
+                return false;
+            }
+            remaining = remaining.saturating_sub(if waited.timed_out() { slice } else { Duration::from_millis(1) });
+        }
+        !*cancelled && keep_going()
+    }
+}
+
+/// Which credential family to renew after a definite 401 refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RenewTarget {
+    Route(CloudRoute),
+    Artifact,
+}
+
+/// Raw facts reported by one single HTTP send attempt (no domain decision).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendObservation {
+    pub answer: Result<CloudAnswer, MutationFailure<CloudFailure>>,
+    pub retry_after_s: Option<u64>,
+    /// True when the transport proved the request never reached the server
+    /// (e.g. DNS failure or TCP connection refused before bytes were sent).
+    pub never_sent: bool,
 }
 
 /// Sends direct HTTP cloud requests. Only [`DirectCloudHttpRequest`]s cross this port.
+/// Adapters execute one attempt and report facts; `codepuppy-cloud` owns every retry, budget,
+/// renewal-followup and backoff decision (I-46).
 pub trait CloudTransportPort: Send + Sync {
-    /// Sends `request` once. The adapter never retries a mutating request with another key.
+    /// Sends `request` once. The adapter never retries or loops.
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>>;
+    /// Sends `request` once and reports any `Retry-After` seconds value returned with HTTP 429.
+    fn send_observing_retry_after(
+        &self,
+        request: &DirectCloudHttpRequest,
+    ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
+        (self.send(request), None)
+    }
+    /// Sends `request` once and reports raw transport facts (`Retry-After` on 429 and whether the
+    /// transport proved the request never reached the server).
+    fn send_observed(&self, request: &DirectCloudHttpRequest) -> SendObservation {
+        let (answer, retry_after_s) = self.send_observing_retry_after(request);
+        SendObservation { answer, retry_after_s, never_sent: false }
+    }
+    /// The computer the requests go to, by its name. `None` while there is none to send to.
+    fn host(&self) -> Option<String> {
+        None
+    }
+    /// The credential a request on `route` is sent with for the account of `epoch`; `None` once that has left.
+    fn credential(&self, _epoch: AccountEpoch, _route: CloudRoute) -> Option<Redacted<String>> {
+        None
+    }
+    /// Renews credentials for `epoch` and `target` once after a definite 401. Returns `true` only
+    /// when a fresh credential is now held for the same `epoch`; never sends any cloud request.
+    fn renew(&self, _epoch: AccountEpoch, _target: RenewTarget) -> bool {
+        false
+    }
+    /// Waits `duration` before an allowed same-key dispatch attempt, returning `false` when the
+    /// account changed or the operation was cancelled.
+    fn wait(&self, _epoch: AccountEpoch, _duration: std::time::Duration) -> bool {
+        true
+    }
+    /// Whether the caller has cancelled this cloud call.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
     /// Whether the cloud can say what it recorded for a request id. Without it an unknown outcome
     /// stays unknown: nothing asks for it, and only the user can find out.
     fn looks_up_requests(&self) -> bool {
@@ -188,6 +340,14 @@ pub trait CloudTransportPort: Send + Sync {
         &self,
         _artifact: &ArtifactRef,
         _bearer: Redacted<String>,
+    ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
+        Err(MutationFailure::definite(CloudFailure::ContractIncompatible))
+    }
+    /// Reads the bytes of `artifact` once for `epoch` using its current artifact credential.
+    fn read_artifact(
+        &self,
+        _epoch: AccountEpoch,
+        _artifact: &ArtifactRef,
     ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
         Err(MutationFailure::definite(CloudFailure::ContractIncompatible))
     }

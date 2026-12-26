@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::Command as AccountCommand;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InstallScope, MessageId, RequestId,
@@ -61,7 +61,7 @@ use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostError, LaunchMode, LaunchOptions, Surface, WindowShell, claim_data_root,
 };
 use codepuppy_engine::EngineLiveNotification;
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{HandedLaunch, HostTarget, InstanceClaim, claim_instance, host_target};
@@ -432,10 +432,14 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
         poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         let restored = host.manifest_scans();
         assert_eq!(restored, count, "each committed manifest is read once, after the first frame");
-        for kind in ResourceKind::ALL {
+        // The engine is warmed up, with packages and without, and the three messages go to that one.
+        let engines = |host: &DesktopHost| host.resource_states(ResourceKind::Engine);
+        poll_until(&host, "the warm-up", |host| engines(host) == [RuntimeState::Ready]);
+        for kind in ResourceKind::ALL.into_iter().filter(|kind| *kind != ResourceKind::Engine) {
             assert_eq!(host.resource_states(kind), [], "{kind:?} started with {count} idle packages");
         }
-        assert_eq!(outside.engine.start_count(), started);
+        assert_eq!(outside.engine.start_count(), started + 1);
+        assert_eq!(engine_asked_for(&host), [ActivationReason::Prewarm]);
 
         save_own_key(&host);
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
@@ -534,6 +538,7 @@ fn a_change_is_what_the_next_send_goes_out_on_and_costs_nothing_else() {
             messages: Vec::new(),
             execution: HistoryExecution::Idle,
             inbox: Vec::new(),
+            checkpoint: None,
             last_agent: None,
             last_model: None,
         };
@@ -672,17 +677,16 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
+    after_the_warm_up(&host, &outside);
     sign_in(&host, &outside, window, "acct_g7");
     pick_platform_model(&host, window);
     press_send(&host, window, "work");
     host.flush_background();
 
-    // The engine loaded the package's committed content.
     let kit = PackageKey { id: pid("acme:kit"), scope: InstallScope::Global };
     host.install_package(&install(&definition("kit"), false, false)).unwrap();
-    host.extensions_loaded(HashMap::from([(kit.clone(), content(&definition("kit")))]));
     let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
-    let generation = outside.engine.starts.lock().unwrap()[0].generation;
+    let generation = outside.engine.started()[0].generation;
     let ended = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
     host.session_live_event(session, ended);
     host.conversation_action(window, feature_conversation::FeatureAction::EditDraft(String::from("half a thought")))
@@ -723,12 +727,13 @@ fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
+    after_the_warm_up(&host, &outside);
     sign_in(&host, &outside, window, "acct_g7");
     pick_platform_model(&host, window);
     press_send(&host, window, "work");
     host.flush_background();
     let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
-    let generation = outside.engine.starts.lock().unwrap()[0].generation;
+    let generation = outside.engine.started()[0].generation;
     let says =
         |seq, event| host.session_live_event(session.clone(), LiveEvent { generation, seq: EventSeq::new(seq), event });
     says(1, TimelineEvent::ExecutionStarted { turn_id: None });
@@ -762,6 +767,7 @@ fn an_end_of_an_earlier_engine_or_one_already_known_leaves_the_running_turn_its_
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
+    after_the_warm_up(&host, &outside);
     sign_in(&host, &outside, window, "acct_g7");
     pick_platform_model(&host, window);
     let send = |text| {
@@ -782,7 +788,7 @@ fn an_end_of_an_earlier_engine_or_one_already_known_leaves_the_running_turn_its_
 
     // One engine: the end of the first turn is reported a second time while the second turn runs.
     let session = send("first");
-    let first = outside.engine.starts.lock().unwrap()[0].generation;
+    let first = outside.engine.started()[0].generation;
     assert_eq!(says(&session, first, 1, started()), LiveOutcome::Applied);
     assert_eq!(says(&session, first, 2, TimelineEvent::ExecutionIdle), LiveOutcome::Applied);
     assert_eq!(send("second"), session);
@@ -795,7 +801,7 @@ fn an_end_of_an_earlier_engine_or_one_already_known_leaves_the_running_turn_its_
     // Two engines: the first one's last word arrives while the second one runs a turn.
     poll_until(&host, "dormancy", |host| host.resource_states(ResourceKind::Engine) != [RuntimeState::Stopping]);
     assert_eq!(send("third"), session);
-    let second = outside.engine.starts.lock().unwrap()[1].generation;
+    let second = outside.engine.started()[1].generation;
     assert!(second > first);
     assert_ne!(says(&session, first, 4, TimelineEvent::ExecutionIdle), LiveOutcome::Buffered);
     assert!(kept(), "an end the first engine reported ended a turn of the second");
@@ -997,6 +1003,7 @@ fn submission(session: &SessionId) -> PromptSubmissionSnapshot {
         text: String::from("asked under the earlier account"),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -1023,7 +1030,7 @@ fn an_account_change_takes_the_engine_from_a_waiter_that_did_not_look_and_from_a
     let told = engine.poll(&unclaimed);
     assert!(matches!(told, EnginePoll::Failed(_)), "the earlier account's engine was handed out: {told:?}");
     let session = SessionId::new("ses_1").unwrap();
-    let receipt = engine.send(already_held, &submission(&session));
+    let receipt = engine.send(already_held, &submission(&session), None);
     assert_eq!(activator.prompts.submitted().len(), 0, "a prompt reached the engine of the earlier account");
     assert_eq!(receipt, PromptReceipt::unanswered());
     assert!(engine.running_turns().is_empty(), "nothing runs for it");
@@ -1046,7 +1053,7 @@ fn a_prompt_nobody_knows_the_engine_took_keeps_the_engine_until_that_is_known() 
         let held = engine.request_blocking(window(1), EngineDemand::user("conversation.send")).unwrap();
         let generation = held.ports().generation;
         let message_id = MessageId::new(message).unwrap();
-        engine.send(held, &PromptSubmissionSnapshot { message_id, ..submission(&session) });
+        engine.send(held, &PromptSubmissionSnapshot { message_id, ..submission(&session) }, None);
         generation
     };
     let look = |message| engine.probe_admitted(&session, &MessageId::new(message).unwrap());
@@ -1107,7 +1114,7 @@ fn an_engine_that_calls_models_the_earlier_way_finishes_its_work_and_the_next_pr
     let chat = SessionId::new("ses_chat").unwrap();
     let first = engine.request_blocking(window(1), prompt()).unwrap();
     let earlier = first.ports().generation;
-    assert_eq!(engine.send(first, &submission(&chat)).admission, PromptAdmission::Admitted);
+    assert_eq!(engine.send(first, &submission(&chat), None).admission, PromptAdmission::Admitted);
     assert_eq!(engine.running_turns(), std::slice::from_ref(&chat));
 
     activator.change_access();
@@ -1192,6 +1199,42 @@ fn an_engine_of_scheduled_work_is_replaced_between_its_runs() {
     assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
+/// The user's own configuration was written by another program. A turn, of the user or of an automation, begins on
+/// an engine that knows it, unless others still run on the one there is; whatever else asks takes no engine away.
+#[test]
+fn a_turn_begins_by_the_configuration_as_it_is_now_unless_the_engine_is_at_work() {
+    let scheduled = || EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+    for demand in [scheduled(), EngineDemand::user("conversation.send")] {
+        let activator = CountingEngine::managed();
+        let engine = lazy(&activator);
+        let request = |demand| {
+            let held = engine.request_blocking(window(1), demand).unwrap();
+            let generation = held.ports().generation;
+            engine.give_back(held);
+            generation
+        };
+        let first = request(demand);
+        let written = |is_written| activator.is_configured_anew.store(is_written, Ordering::SeqCst);
+        written(true);
+        assert_eq!(request(EngineDemand::user("conversation.open")), first, "nothing begins");
+        let running = SessionId::new("ses_run").unwrap();
+        assert!(engine.turn_started_in(&running, first));
+        let EngineAnswer::Ready(joined) = engine.request(window(1), demand).unwrap() else {
+            panic!("it waited for a turn that has nothing to do with it")
+        };
+        assert_eq!(joined.ports().generation, first);
+        engine.give_back(joined);
+        engine.work_settled(&running);
+        engine.turn_ended_in(&running, first);
+        let second = request(demand);
+        assert!(second > first);
+        // That one was started with it.
+        written(false);
+        assert_eq!((request(demand), activator.start_count(), activator.stop_count()), (second, 2, 1));
+        assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+    }
+}
+
 // ── a live application: its ticker, its links and its windows ──────────────────────────────
 
 /// An automation that is due every hour from now on.
@@ -1202,11 +1245,9 @@ fn hourly_brief(outside: &Outside) -> AutomationTask {
         prompt: String::from("写一份晨报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -1218,6 +1259,7 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     let outside = Outside::new(CountingEngine::managed());
     let host = outside.start(&root);
     let (window, rt) = open_drawn(&host, Surface::Automations);
+    after_the_warm_up(&host, &outside);
     host.upsert_automation(hourly_brief(&outside)).unwrap();
     host.flush_background();
     drop(rt);
@@ -1355,7 +1397,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     let host = outside.start(&root);
     let (first, mut live) = Live::start(&host, &root, Surface::Conversation);
     host.run_command(first, Command::ThemeToggle).unwrap();
-    live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD });
+    live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD.union(Mods::SHIFT) });
     live.rt.frame(0.1);
     let others = |host: &DesktopHost| {
         host.open_windows().into_iter().filter(|shell| shell.window() != first).collect::<Vec<WindowShell>>()
@@ -1363,6 +1405,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     assert_eq!(others(&host).len(), 1, "one press opens one window");
     let shell = others(&host).remove(0);
     let second = shell.window();
+    assert_eq!(host.window(second).unwrap().surface, Surface::Conversation, "it begins at home");
     assert!(host.window(first).unwrap().theme.is_some());
     assert_eq!(host.window(second).unwrap().theme, None, "the switch was of the first window only");
     let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
@@ -1419,7 +1462,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     let (window, mut live) = Live::start(&host, &root, Surface::Models);
     let link = linked_beside(&root.path);
     let spellings = [
-        (format!("{plain}/"), "models", SettingsSectionTab::Models),
+        (format!("{plain}/"), "diagnostics", SettingsSectionTab::Diagnostics),
         (link.path.to_str().unwrap().to_owned(), "notifications", SettingsSectionTab::Notifications),
         (plain.clone(), "memory", SettingsSectionTab::Memory),
     ];

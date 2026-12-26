@@ -7,22 +7,25 @@ use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, ElicitationRequestId, EngineGeneration, InboxItemId,
     MessageId, PartId, SessionId,
 };
-use codepuppy_contracts::primitives::EpochFence;
+use codepuppy_contracts::primitives::{EpochFence, UtcTimestamp};
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
 use codepuppy_session::InboxEvent;
 use codepuppy_session::timeline::{
-    CompactionSummaryPart, EventSeq, HistoryMessage, LiveEvent, MessageRole, PartPayload, TimelineEvent,
+    CompactionSummaryPart, EventSeq, HistoryMessage, LiveEvent, MessageFacts, MessageRole, PartPayload, Span,
+    TimelineEvent,
 };
 use codepuppy_session::tool_display::ToolCallStatus;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::phase::Phases;
 use super::{ApprovalSource, EngineApproval, EngineElicitation, EngineLiveNotification};
+use crate::connection::history::{helper_of, is_of_a_run};
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
-    ToolDisplay, ToolDisplays, TurnTracker, delivered_message, delivery_of, error_part_id, error_payload,
-    message_id_of_event, project_message, queued_prompt, reasoning_payload, text, text_payload, tool_part_id,
-    tool_payload,
+    ToolDisplay, ToolDisplays, ToolReport, TurnTracker, answer_facts, checkpoint, delivered_message, delivery_of,
+    error_part_id, error_payload, failed, message_id_of_event, moment, project_message, queued_prompt,
+    reasoning_payload, text, text_payload, tool_part_id, tool_payload,
 };
 
 /// Most approvals whose session is remembered while they wait, and as many questions with their folder.
@@ -33,6 +36,26 @@ const MAX_OPEN_REQUESTS: usize = 4096;
 struct OpenTool {
     name: String,
     input: Value,
+    metadata: Value,
+    began: Option<UtcTimestamp>,
+}
+
+/// Merges metadata entries from `next` into `into`. Returns true when a subagent fact (`sessionID` or
+/// `codepuppyWorkModel`) was added or changed.
+fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
+    let Some(incoming) = next.and_then(Value::as_object) else { return false };
+    if !into.is_object() {
+        *into = Value::Object(serde_json::Map::new());
+    }
+    let Some(target) = into.as_object_mut() else { return false };
+    let mut has_new_fact = false;
+    for (key, value) in incoming {
+        if matches!(key.as_str(), "sessionID" | "codepuppyWorkModel") && target.get(key) != Some(value) {
+            has_new_fact = true;
+        }
+        target.insert(key.clone(), value.clone());
+    }
+    has_new_fact
 }
 
 #[derive(Debug, Default)]
@@ -43,10 +66,15 @@ struct SessionState {
     tools: BTreeMap<String, OpenTool>,
     /// The running compaction's message.
     compaction: Option<String>,
-    /// Running shell commands: the message each one is shown as.
-    shells: BTreeMap<String, String>,
+    /// Running shell commands: the message each one is shown as, and when it began.
+    shells: BTreeMap<String, (String, Value)>,
     /// Assistant messages showing an error, which a retried step takes back.
     failed: BTreeSet<String>,
+    /// Its own: every session numbers its calls as its model does.
+    displays: ToolDisplays,
+    /// The assistant message that is written.
+    written: Option<MessageId>,
+    phases: Phases,
 }
 
 /// The one projection of a connection's events.
@@ -59,7 +87,6 @@ pub(crate) struct EventProjector {
     sessions: BTreeMap<String, SessionState>,
     /// Every session this engine was seen to have, deleted ones included.
     seen: BTreeSet<SessionId>,
-    displays: ToolDisplays,
     /// The session each waiting approval belongs to; a reply must name both.
     approvals: BTreeMap<ApprovalRequestId, SessionId>,
     /// The folder each waiting question that belongs to no session was asked in, as the engine names it; an
@@ -69,14 +96,16 @@ pub(crate) struct EventProjector {
 
 fn message_events(messages: Vec<HistoryMessage>) -> impl Iterator<Item = TimelineEvent> {
     messages.into_iter().flat_map(|message| {
-        let HistoryMessage { id, role, turn_id, parts } = message;
+        let HistoryMessage { id, role, turn_id, facts, parts } = message;
         let started = TimelineEvent::MessageStarted { message_id: id.clone(), role, turn_id };
+        let known =
+            (facts != MessageFacts::default()).then(|| TimelineEvent::MessageFacts { message_id: id.clone(), facts });
         let parts = parts.into_iter().map(move |part| TimelineEvent::PartUpserted {
             message_id: id.clone(),
             part_id: part.id,
             part: part.payload,
         });
-        std::iter::once(started).chain(parts)
+        [started].into_iter().chain(known).chain(parts)
     })
 }
 
@@ -96,7 +125,6 @@ impl EventProjector {
             seq: 0,
             sessions: BTreeMap::new(),
             seen: BTreeSet::new(),
-            displays: ToolDisplays::default(),
             approvals: BTreeMap::new(),
             elicitations: BTreeMap::new(),
         }
@@ -107,8 +135,9 @@ impl EventProjector {
         EventSeq::new(self.seq)
     }
 
-    pub const fn displays(&self) -> &ToolDisplays {
-        &self.displays
+    /// Whose tool each running call of `session` is.
+    pub fn displays(&self, session: &SessionId) -> ToolDisplays {
+        self.sessions.get(session.as_str()).map(|state| state.displays.clone()).unwrap_or_default()
     }
 
     /// Whether the engine had this session once, so its absence means it was deleted.
@@ -158,6 +187,11 @@ impl EventProjector {
                 .get("resources")
                 .and_then(Value::as_array)
                 .map(|resources| resources.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default(),
+            save: request
+                .get("save")
+                .and_then(Value::as_array)
+                .map(|save| save.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                 .unwrap_or_default(),
             source: request.get("source").and_then(|source| {
                 let message = MessageId::new(text(source, "messageID")?).ok()?;
@@ -232,6 +266,8 @@ impl EventProjector {
             "model.updated" | "provider.updated" | "integration.updated" | "models-dev.refreshed" => {
                 vec![EngineLiveNotification::ModelsChanged]
             }
+            "mcp.status.changed" => vec![EngineLiveNotification::ConnectorsChanged],
+            "project.updated" => vec![EngineLiveNotification::ChatsChanged],
             _ => {
                 let Some(session_kind) = kind.strip_prefix("session.") else { return Vec::new() };
                 let Some(session) = text(data, "sessionID").and_then(|id| SessionId::new(id).ok()) else {
@@ -258,21 +294,44 @@ impl EventProjector {
             "inbox.delivered" => {
                 let Some(id) = text(data, "inboxID") else { return Vec::new() };
                 if let Some(item) = state.inbox.remove(id) {
-                    state.deliver(id, &item, &self.displays)
+                    state.deliver(id, &item, event)
                 } else {
                     // Queued before this connection saw it: only the history has its content.
                     notifications.push(history_required());
                     inbox_event(id, |id| InboxEvent::Delivered { id }).into_iter().collect()
                 }
             }
-            "message.content.updated" | "revert.committed" => {
+            "message.content.updated" => {
                 return vec![history_required()];
+            }
+            "created" => {
+                // What a subagent or an automation works in is no conversation of the user.
+                let started = match helper_of(session, data) {
+                    Some(helper) => Some(EngineLiveNotification::HelperStarted(helper)),
+                    None => (!is_of_a_run(data.get("metadata"))).then_some(EngineLiveNotification::ChatsChanged),
+                };
+                return started.into_iter().collect();
+            }
+            "unarchived" | "moved" => return vec![EngineLiveNotification::ChatsChanged],
+            "renamed" => {
+                let name = text(data, "title").map(str::to_owned);
+                let renamed = |name| EngineLiveNotification::ChatRenamed { session: session.clone(), name };
+                return name.map(renamed).into_iter().collect();
+            }
+            "archived" => {
+                return vec![EngineLiveNotification::ChatGone { session: session.clone(), is_deleted: false }];
+            }
+            "revert.committed" => {
+                // What waited in the inbox since then is gone with it.
+                notifications.push(history_required());
+                let from = text(data, "to").and_then(|id| MessageId::new(id).ok());
+                from.map(|message_id| TimelineEvent::HistoryCut { message_id }).into_iter().collect()
             }
             "deleted" => {
                 self.sessions.remove(session.as_str());
-                return Vec::new();
+                return vec![EngineLiveNotification::ChatGone { session: session.clone(), is_deleted: true }];
             }
-            _ => state.apply(kind, event, data, &mut self.displays),
+            _ => state.apply(kind, event, data),
         };
         if events.is_empty() && notifications.is_empty() {
             return notifications;
@@ -299,18 +358,19 @@ fn inbox_event(id: &str, event: impl FnOnce(InboxItemId) -> InboxEvent) -> Optio
 
 impl SessionState {
     /// A queued item became a message, or did its work without one.
-    fn deliver(&mut self, id: &str, item: &Value, displays: &ToolDisplays) -> Vec<TimelineEvent> {
+    fn deliver(&mut self, id: &str, item: &Value, event: &Value) -> Vec<TimelineEvent> {
         let mut events = Vec::new();
-        if let Some(message) = delivered_message(id, item) {
-            events.extend(self.prompt_message(id, &message, displays));
+        if let Some(mut message) = delivered_message(id, item) {
+            message["time"] = json!({ "created": event.get("created") });
+            events.extend(self.prompt_message(id, &message));
         }
         events.extend(inbox_event(id, |id| InboxEvent::Delivered { id }));
         events
     }
 
     /// A prompt in the timeline. The first one of a turn names the turn that runs.
-    fn prompt_message(&mut self, id: &str, message: &Value, displays: &ToolDisplays) -> Vec<TimelineEvent> {
-        let projected = project_message(message, None, displays);
+    fn prompt_message(&mut self, id: &str, message: &Value) -> Vec<TimelineEvent> {
+        let projected = project_message(message, None, &self.displays);
         if projected.is_empty() {
             return Vec::new();
         }
@@ -325,25 +385,50 @@ impl SessionState {
     }
 
     /// The card of a call once its provenance is known; the first one shown is final.
-    fn tool(&self, data: &Value, call: &str, status: ToolCallStatus, displays: &ToolDisplays) -> Option<TimelineEvent> {
-        let tool = self.tools.get(call)?;
-        let payload = tool_payload(&tool.name, displays.get(call), Some(&tool.input), status, data.get("error"))?;
-        upsert(text(data, "assistantMessageID")?, tool_part_id(call), payload)
+    fn tool(
+        &self,
+        data: &Value,
+        call: &str,
+        (status, ended): (ToolCallStatus, Option<UtcTimestamp>),
+    ) -> Option<TimelineEvent> {
+        let OpenTool { name, input, metadata, began } = self.tools.get(call)?;
+        let (display, time) = (self.displays.get(call), Span { began: *began, ended });
+        let report = ToolReport {
+            name,
+            display,
+            input: Some(input),
+            metadata: Some(metadata),
+            status,
+            time,
+            error: data.get("error"),
+        };
+        upsert(text(data, "assistantMessageID")?, tool_part_id(call), tool_payload(report)?)
     }
 
-    fn apply(&mut self, kind: &str, event: &Value, data: &Value, displays: &mut ToolDisplays) -> Vec<TimelineEvent> {
-        self.apply_one(kind, event, data, displays).unwrap_or_default()
+    /// The end of an assistant message, and what it took.
+    fn ended(&mut self, message_id: MessageId, at: Option<UtcTimestamp>, data: &Value) -> TimelineEvent {
+        self.written.take_if(|written| *written == message_id);
+        let time = Span { began: None, ended: at };
+        let facts = MessageFacts { tokens: answer_facts(data, time).tokens, time, ..MessageFacts::default() };
+        TimelineEvent::MessageFacts { message_id, facts }
+    }
+
+    /// The end of the message that is written, when nothing more is said of it.
+    fn settled(&mut self, at: Option<UtcTimestamp>) -> Option<TimelineEvent> {
+        let message_id = self.written.clone()?;
+        Some(self.ended(message_id, at, &Value::Null))
+    }
+
+    fn apply(&mut self, kind: &str, event: &Value, data: &Value) -> Vec<TimelineEvent> {
+        let mut events = self.apply_one(kind, event, data).unwrap_or_default();
+        events.extend(moment(event, "created").and_then(|since| self.phases.after(kind, data, since)));
+        events
     }
 
     /// `None` for an event that lacks what it needs.
-    fn apply_one(
-        &mut self,
-        kind: &str,
-        event: &Value,
-        data: &Value,
-        displays: &mut ToolDisplays,
-    ) -> Option<Vec<TimelineEvent>> {
+    fn apply_one(&mut self, kind: &str, event: &Value, data: &Value) -> Option<Vec<TimelineEvent>> {
         let own_message = || text(event, "id").and_then(message_id_of_event);
+        let at = moment(event, "created");
         let assistant = text(data, "assistantMessageID");
         let ordinal = || data.get("ordinal").and_then(Value::as_u64);
         let one = |event: Option<TimelineEvent>| Some(event.into_iter().collect::<Vec<_>>());
@@ -362,6 +447,9 @@ impl SessionState {
             "inbox.cancelled" => {
                 let id = text(data, "inboxID")?;
                 self.inbox.remove(id);
+                if !self.inbox.values().any(|item| text(item, "type") == Some("user")) {
+                    self.phases.rests();
+                }
                 one(inbox_event(id, |id| InboxEvent::Cancelled { id }))
             }
 
@@ -371,47 +459,70 @@ impl SessionState {
             }
             "execution.succeeded" => {
                 self.turns.idle();
-                Some(vec![TimelineEvent::ExecutionIdle])
+                Some(self.settled(at).into_iter().chain([TimelineEvent::ExecutionIdle]).collect())
             }
             "execution.failed" => {
                 let turn = self.turns.current().cloned();
-                let mut events = Vec::new();
+                let mut events: Vec<_> = self.settled(at).into_iter().collect();
                 if !self.turns.idle()
                     && let Some(id) = own_message()
                 {
-                    let marker = json!({ "id": id, "type": "idle", "error": data.get("error") });
-                    events.extend(message_events(project_message(&marker, turn.as_ref(), displays)));
+                    let time = json!({ "created": event.get("created") });
+                    let marker = json!({ "id": id, "type": "idle", "error": data.get("error"), "time": time });
+                    events.extend(message_events(project_message(&marker, turn.as_ref(), &self.displays)));
                 }
                 events.push(TimelineEvent::ExecutionIdle);
                 Some(events)
             }
             "execution.interrupted" => {
-                // After a shutdown the engine resumes the same turn.
-                if text(data, "reason") != Some("shutdown") {
-                    self.turns.idle();
+                // The turn is not over for an engine that is shut down: whoever goes on with it goes on with the same.
+                if text(data, "reason") == Some("shutdown") {
+                    return Some(vec![TimelineEvent::ExecutionCutOff]);
                 }
-                Some(vec![TimelineEvent::ExecutionInterrupted])
+                self.turns.idle();
+                Some(self.settled(at).into_iter().chain([TimelineEvent::ExecutionInterrupted]).collect())
             }
+
+            "revert.staged" => {
+                let message_id = Some(checkpoint(data)?);
+                Some(vec![TimelineEvent::CheckpointMoved { message_id }])
+            }
+            "revert.cleared" => Some(vec![TimelineEvent::CheckpointMoved { message_id: None }]),
 
             // ── the assistant's steps ──
             "step.started" => {
                 let id = assistant?;
                 let message_id = MessageId::new(id).ok()?;
                 let turn_id = self.turns.current().cloned();
-                let mut events =
-                    vec![TimelineEvent::MessageStarted { message_id, role: MessageRole::Assistant, turn_id }];
+                let mut events = Vec::new();
+                if self.written.as_ref().is_some_and(|written| *written != message_id) {
+                    events.extend(self.settled(at));
+                }
+                self.written = Some(message_id.clone());
+                let time = Span { began: moment(data, "started").or(at), ended: None };
+                let known =
+                    TimelineEvent::MessageFacts { message_id: message_id.clone(), facts: answer_facts(data, time) };
+                events.push(TimelineEvent::MessageStarted { message_id, role: MessageRole::Assistant, turn_id });
+                events.push(known);
                 if self.failed.remove(id) {
                     let (message_id, part_id) = (MessageId::new(id).ok()?, PartId::new(error_part_id(id)).ok()?);
                     events.push(TimelineEvent::PartRemoved { message_id, part_id });
                 }
                 Some(events)
             }
+            "step.ended" => {
+                let message_id = MessageId::new(assistant?).ok()?;
+                Some(vec![self.ended(message_id, at, data)])
+            }
             "step.failed" => {
-                let error = error_payload(data.get("error"))?;
                 let id = assistant?;
-                self.turns.error_reported();
-                self.failed.insert(id.to_owned());
-                one(upsert(id, error_part_id(id), error))
+                let mut events = vec![self.ended(MessageId::new(id).ok()?, at, data)];
+                if let Some(error) = error_payload(data.get("error")) {
+                    self.turns.error_reported();
+                    self.failed.insert(id.to_owned());
+                    events.extend(upsert(id, error_part_id(id), error));
+                }
+                Some(events)
             }
             "text.delta" | "reasoning.delta" => {
                 let channel = kind.split('.').next()?;
@@ -428,47 +539,68 @@ impl SessionState {
             )),
             // A delta alone would open a text part.
             "reasoning.started" => {
-                one(upsert(assistant?, format!("{}:reasoning:{}", assistant?, ordinal()?), reasoning_payload("")))
+                let payload = reasoning_payload("", Span { began: at, ended: None });
+                one(upsert(assistant?, format!("{}:reasoning:{}", assistant?, ordinal()?), payload))
             }
             "reasoning.ended" => {
-                let payload = reasoning_payload(text(data, "text")?);
+                let payload = reasoning_payload(text(data, "text")?, Span { began: None, ended: at });
                 one(upsert(assistant?, format!("{}:reasoning:{}", assistant?, ordinal()?), payload))
             }
 
             // ── tool calls ──
             "tool.input.started" => {
-                let name = text(data, "name")?.to_owned();
-                self.tools.insert(text(data, "id")?.to_owned(), OpenTool { name, input: Value::Null });
+                let (call, name) = (text(data, "id")?, text(data, "name")?.to_owned());
+                // A call of before under this number may have been left without an end.
+                self.displays.forget(call);
+                self.tools
+                    .insert(call.to_owned(), OpenTool { name, input: Value::Null, metadata: Value::Null, began: at });
                 None
             }
             "tool.called" => {
                 let call = text(data, "id")?;
-                self.tools.get_mut(call)?.input = data.get("input").cloned().unwrap_or_default();
+                let tool = self.tools.get_mut(call)?;
+                tool.input = data.get("input").cloned().unwrap_or_default();
+                tool.began = at.or(tool.began);
                 // Shown now only if its provenance is known already; the extension states it next.
-                displays.get(call)?;
-                one(self.tool(data, call, ToolCallStatus::Running, displays))
+                self.displays.get(call)?;
+                one(self.tool(data, call, (ToolCallStatus::Running, None)))
             }
             "tool.progress" => {
                 let call = text(data, "id")?;
-                if displays.get(call).is_none()
+                let has_new_fact = self
+                    .tools
+                    .get_mut(call)
+                    .is_some_and(|tool| merge_metadata(&mut tool.metadata, data.get("metadata")));
+                if self.displays.get(call).is_none()
                     && let Some(display) = ToolDisplay::of_metadata(data.get("metadata"))
                 {
-                    displays.remember(call, display);
-                    return one(self.tool(data, call, ToolCallStatus::Running, displays));
+                    self.displays.remember(call, display);
+                    return one(self.tool(data, call, (ToolCallStatus::Running, None)));
+                }
+                if self.displays.get(call).is_some() && has_new_fact {
+                    return one(self.tool(data, call, (ToolCallStatus::Running, None)));
                 }
                 None
             }
             "tool.success" | "tool.failed" => {
                 let call = text(data, "id")?;
-                if displays.get(call).is_none()
+                if let Some(tool) = self.tools.get_mut(call) {
+                    merge_metadata(&mut tool.metadata, data.get("metadata"));
+                }
+                if self.displays.get(call).is_none()
                     && let Some(display) = ToolDisplay::of_metadata(data.get("metadata"))
                 {
-                    displays.remember(call, display);
+                    self.displays.remember(call, display);
                 }
-                let status = if kind == "tool.success" { ToolCallStatus::Completed } else { ToolCallStatus::Error };
-                let card = self.tool(data, call, status, displays);
+                let status = if kind == "tool.success" {
+                    ToolCallStatus::Completed
+                } else {
+                    // One that is still written has no input yet.
+                    failed(self.tools.get(call).is_some_and(|tool| !tool.input.is_null()), data.get("error"))
+                };
+                let card = self.tool(data, call, (status, at));
                 self.tools.remove(call);
-                displays.forget(call);
+                self.displays.forget(call);
                 one(card)
             }
 
@@ -478,22 +610,26 @@ impl SessionState {
                 let mut message = data.as_object()?.clone();
                 message.insert(String::from("id"), Value::from(id.as_str()));
                 message.insert(String::from("type"), Value::from("synthetic"));
-                Some(self.prompt_message(&id, &Value::Object(message), displays))
+                message.insert(String::from("time"), json!({ "created": event.get("created") }));
+                Some(self.prompt_message(&id, &Value::Object(message)))
             }
             "shell.started" | "shell.ended" => {
                 let shell = data.get("shell")?;
                 let run = text(shell, "id")?.to_owned();
-                let id = if kind == "shell.started" {
+                let now = event.get("created").cloned().unwrap_or_default();
+                let (id, time) = if kind == "shell.started" {
                     let id = own_message()?;
-                    self.shells.insert(run, id.clone());
-                    id
+                    self.shells.insert(run, (id.clone(), now.clone()));
+                    (id, json!({ "created": now }))
                 } else {
-                    self.shells.remove(&run)?
+                    let (id, began) = self.shells.remove(&run)?;
+                    (id, json!({ "created": began, "completed": now }))
                 };
                 let message = json!({
                     "id": id, "type": "shell", "command": shell.get("command"), "output": data.get("output"),
+                    "time": time,
                 });
-                Some(message_events(project_message(&message, self.turns.current(), displays)).collect())
+                Some(message_events(project_message(&message, self.turns.current(), &self.displays)).collect())
             }
             "compaction.started" => {
                 self.compaction = text(data, "inputID").map(str::to_owned).or_else(own_message);

@@ -28,7 +28,7 @@ use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{
     A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalDirectory, CanonicalToolId, CloudJobId,
     MessageId, PartId, PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId,
-    WebSurfaceProfile,
+    WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -40,19 +40,23 @@ use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::{DesktopHost, HostConfig, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::account_partition;
-use codepuppy_preview::{Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewStatus};
+use codepuppy_preview::{
+    Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewRequestId, PreviewStatus,
+    ReadCheck,
+};
 use codepuppy_session::timeline::{
-    EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageRole,
-    PartPayload, TextPart, TimelineEvent,
+    EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageFacts,
+    MessageRole, PartPayload, TextPart, TimelineEvent,
 };
 use codepuppy_session::tool_display::{
-    ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding, TrustedBindingSet,
+    CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding, TrustedBindingSet,
 };
 use codepuppy_session::{AttachmentRef, MediaKind, PrefetchKey, TranscriptPrefetchState};
 use codepuppy_storage::PolicyDocument;
+use codepuppy_ui::components::{AttachmentChip, Markdown, QuestionBubble, StepDetail, TurnStep};
 use codepuppy_ui::host::Runtime;
-use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, approval_part_key};
-use feature_conversation::{COMPOSER, TimelineScroll};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
+use feature_conversation::{ATTACHED_FILES, COMPOSER};
 use feature_workspace::{ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, UnifiedDiffHunkView};
 use fixtures::*;
 use support::*;
@@ -74,20 +78,29 @@ fn digest(byte: u8) -> Sha256Digest {
     Sha256Digest::from_bytes([byte; 32])
 }
 
-/// The badge text a page node shows under `key`.
-fn badge(page: &Node, key: &str) -> Option<String> {
-    match page.find(key)? {
-        Node::Badge { label: ChoiceLabel::Message(message), .. } => Some((*message).to_owned()),
-        Node::Badge { label: ChoiceLabel::Text(text), .. } => Some(text.clone()),
-        _ => None,
+/// What the questions and answers on `page` read, from the top to the bottom.
+fn said(page: &Node) -> Vec<&str> {
+    if let Ok(question) = <&QuestionBubble>::try_from(page) {
+        return vec![&question.text];
     }
+    if let Ok(answer) = <&Markdown>::try_from(page) {
+        return vec![&answer.text];
+    }
+    page.children().iter().flat_map(said).collect()
 }
 
-/// The slot of the first timeline row whose body or title reads `text`.
-fn row_with(page: &Node, text: &str) -> Option<String> {
-    (0..24)
-        .map(|slot| format!("conversation/item-{slot:02}"))
-        .find(|row| matches!(page.find(&format!("{row}:body")), Some(Node::Text { text: shown, .. }) if shown == text))
+/// The line of the tool call `part` on `page`.
+fn step<'a>(page: &'a Node, part: &str) -> &'a TurnStep {
+    page.component::<TurnStep>(&format!("conversation/item-{part}")).unwrap()
+}
+
+/// Whose `step` says its tool is.
+fn origin(step: &TurnStep) -> &str {
+    let origin = step.detail.iter().find_map(|detail| match detail {
+        StepDetail::Origin(ChoiceLabel::Text(origin)) => Some(origin.split(" · ").next().unwrap()),
+        _ => None,
+    });
+    origin.unwrap()
 }
 
 fn tool_report(origin: ToolOrigin, claimed: ToolAuthority, title: &str, summary: &str) -> ReportedToolCall {
@@ -100,6 +113,7 @@ fn tool_report(origin: ToolOrigin, claimed: ToolAuthority, title: &str, summary:
         status: ToolCallStatus::Running,
         title: title.to_owned(),
         summary: summary.to_owned(),
+        facts: CallFacts::default(),
     }
 }
 
@@ -131,24 +145,20 @@ fn write_facts(workspace: codepuppy_contracts::entities::CanonicalDirectory, tar
     }
 }
 
-fn fetch_of(effects: &[Effect]) -> (codepuppy_preview::PreviewRequestId, codepuppy_contracts::entities::WindowId) {
+fn fetch_of(effects: Vec<Effect>) -> (PreviewRequestId, WindowId, ReadCheck) {
     effects
-        .iter()
+        .into_iter()
         .find_map(|effect| match effect {
-            Effect::Fetch { request, window, .. } => Some((*request, *window)),
+            Effect::Fetch { request, window, check, .. } => Some((request, window, check)),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no fetch in {effects:?}"))
+        .expect("a read is asked for")
 }
 
-/// Delivers a read the preview domain asked for, chunk by chunk, as the read adapter would.
+/// Delivers a read the preview domain asked for, as the read adapter would.
 fn deliver(host: &DesktopHost, chunks: &[Vec<u8>]) {
-    let (request, window) = fetch_of(&host.take_preview_effects());
-    for (index, bytes) in chunks.iter().enumerate() {
-        let index = u32::try_from(index).unwrap();
-        host.preview_command(PreviewCommand::ChunkArrived { window, request, index, bytes: bytes.clone() }).unwrap();
-    }
-    host.preview_command(PreviewCommand::FetchFinished { window, request }).unwrap();
+    let (request, window, check) = fetch_of(host.take_preview_effects());
+    host.preview_command(PreviewCommand::ReadEnded { window, request, read: check.check(chunks) }).unwrap();
 }
 
 struct Journey {
@@ -224,9 +234,11 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
 
     // AC-07 / #233: a video starts its transcript at once and the ready transcript is bound into
     // the send right after the file.
+    let clip = root.path.join("meeting.mp4");
+    std::fs::write(&clip, b"a clip").unwrap();
     let video = AttachmentRef {
         mime: String::new(),
-        url: String::from("file:///tmp/cp-t05-workspace/会议.mp4"),
+        url: format!("file://{}", clip.display()),
         filename: Some(String::from("会议.mp4")),
     };
     host_of(&rt).attach_to_draft(window, video.clone(), Some(digest(0x33))).unwrap();
@@ -249,9 +261,10 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         .unwrap();
     refresh(&mut rt);
     let page = host_of(&rt).page(window).unwrap();
-    assert_eq!(badge(&page, "conversation/chip-0").as_deref(), Some("会议.mp4"));
-    assert_eq!(badge(&page, "conversation/chip-0:status").as_deref(), Some(Message::ConversationTranscriptReady.key()));
-    assert!(element(&rt, "conversation/chip-0").is_some(), "the chip is drawn");
+    let chip_key = format!("{ATTACHED_FILES}#0");
+    let chip = page.component::<AttachmentChip>(&chip_key).unwrap();
+    assert_eq!((chip.name.as_str(), &chip.detail), ("会议.mp4", &Some(Message::ConversationTranscriptReady.into())));
+    assert!(element(&rt, &chip_key).is_some(), "the chip is drawn");
 
     press(&mut rt, COMPOSER);
     type_text(&mut rt, PROMPT);
@@ -330,8 +343,8 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     );
     refresh(&mut rt);
     let page = host_of(&rt).page(window).unwrap();
-    assert!(row_with(&page, "需求一：导出报表").is_some(), "the streamed text is one growing row");
-    assert!(element(&rt, "conversation/streaming").is_some());
+    assert_eq!(said(&page), ["需求一：导出报表"], "the streamed text is one growing answer");
+    assert!(element(&rt, "conversation/stop").is_some());
 
     // AC-09 / ADR-041 / #587: a verified first-party tool keeps its badge and summary; a third
     // party claiming the same authority with an unverified digest is drawn metadata-only.
@@ -374,25 +387,16 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     );
     refresh(&mut rt);
     let page = host_of(&rt).page(window).unwrap();
-    let verified = (0..24)
-        .map(|slot| format!("conversation/item-{slot:02}"))
-        .find(|row| matches!(page.find(&format!("{row}:body")), Some(Node::Text { text, .. }) if text == "云端搜索"))
-        .unwrap();
-    assert_eq!(badge(&page, &format!("{verified}:provenance")).as_deref(), Some(Message::ToolProvenanceCloud.key()));
-    assert!(
-        matches!(page.find(&format!("{verified}:detail")), Some(Node::Text { text, .. }) if text == "关键词：季度营收")
-    );
-    let spoofed = (0..24)
-        .map(|slot| format!("conversation/item-{slot:02}"))
-        .find(|row| matches!(page.find(&format!("{row}:body")), Some(Node::Text { text, .. }) if text == "冒充的搜索"))
-        .unwrap();
-    assert_eq!(
-        badge(&page, &format!("{spoofed}:provenance")).as_deref(),
-        Some(Message::ToolProvenanceThirdParty.key())
-    );
-    assert!(page.find(&format!("{spoofed}:detail")).is_none(), "a downgraded card shows no call content");
+    let catalog = I18nCatalog::new(Locale::ZhCn);
+    let verified = step(&page, "prt_tool_cloud");
+    assert_eq!(origin(verified), catalog.text(Message::StepFromCloud));
+    assert_eq!(verified.object.as_deref(), Some("关键词：季度营收"));
+    let spoofed = step(&page, "prt_tool_spoof");
+    assert_eq!(origin(spoofed), catalog.text(Message::StepFromThirdParty));
+    assert_eq!(spoofed.object.as_deref(), Some("web_search"), "it is called what the engine calls it");
+    assert!(!format!("{page:?}").contains("hunter2"), "a downgraded call shows nothing of what it was given");
     let rendered: String = rendered(&rt).iter().filter_map(|drawn| drawn.text.clone()).collect();
-    assert!(!rendered.contains("hunter2"), "nothing of a downgraded call is drawn");
+    assert!(rendered.contains("关键词：季度营收") && !rendered.contains("hunter2"), "{rendered}");
 
     // AC-08 / #1478: an approval bar that blocks nothing. Tabs switch, the timeline stays, the
     // composer takes text, and only then is it answered.
@@ -405,7 +409,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     press(&mut rt, "nav/workspace");
     assert!(host_of(&rt).shows(window, Surface::Workspace), "the rail opens beside the chat");
     assert!(element(&rt, "conversation/approval").is_some(), "the request is still waiting");
-    assert!(row_with(&host_of(&rt).page(window).unwrap(), "需求一：导出报表").is_some());
+    assert!(said(&host_of(&rt).page(window).unwrap()).contains(&"需求一：导出报表"));
     press(&mut rt, COMPOSER);
     type_text(&mut rt, "先写一点");
     assert_eq!(host_of(&rt).draft(window), "先写一点");
@@ -500,6 +504,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
                 id: user_message.clone(),
                 role: MessageRole::User,
                 turn_id: Some(turn.clone()),
+                facts: MessageFacts::default(),
                 parts: vec![HistoryPart {
                     id: id(PartId::new("prt_user")),
                     payload: PartPayload::Text(TextPart { text: PROMPT.to_owned() }),
@@ -509,6 +514,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
                 id: answer.clone(),
                 role: MessageRole::Assistant,
                 turn_id: Some(turn.clone()),
+                facts: MessageFacts::default(),
                 parts: vec![HistoryPart {
                     id: text_part.clone(),
                     payload: PartPayload::Text(TextPart { text: String::from("需求一：导出报表") }),
@@ -517,6 +523,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         ],
         execution: HistoryExecution::Running { turn_id: Some(turn.clone()) },
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };
@@ -528,68 +535,71 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert_eq!(host_of(&rt).session_snapshot().timelines[&session].status(), &ExecutionStatus::Idle);
     refresh(&mut rt);
     let page = host_of(&rt).page(window).unwrap();
-    assert_eq!(
-        (0..24).filter(|slot| {
-            matches!(page.find(&format!("conversation/item-{slot:02}:body")), Some(Node::Text { text, .. }) if text == PROMPT)
-        }).count(),
-        1,
-        "the admitted prompt is shown once"
-    );
+    assert_eq!(said(&page), [PROMPT, "需求一：导出报表"], "the admitted prompt is shown once");
 
-    // A long answer: more rows than the timeline shows. The user scrolls back, switches to the
-    // settings page and returns to the same place, then goes back to the newest message.
+    // A long chat: more turns than the page has. The user scrolls back, switches to the settings page
+    // and returns to the same place, then goes back to the newest message.
     let mut seq = 9;
-    for reply in 0..30 {
-        let message = id(MessageId::new(format!("msg_long_{reply:02}")));
-        for event in [
-            TimelineEvent::MessageStarted { message_id: message.clone(), role: MessageRole::Assistant, turn_id: None },
-            TimelineEvent::TextDelta {
-                message_id: message,
-                part_id: id(PartId::new(format!("prt_long_{reply:02}"))),
-                delta: format!("第{reply:02}条"),
-            },
+    for number in 0..60 {
+        for (role, name, text) in [
+            (MessageRole::User, "asked", format!("第{number:02}问")),
+            (MessageRole::Assistant, "answered", format!("第{number:02}条")),
         ] {
-            seq += 1;
-            host_of(&rt).session_live_event(session.clone(), live(seq, event));
+            let message = id(MessageId::new(format!("msg_{name}_{number:02}")));
+            for event in [
+                TimelineEvent::MessageStarted { message_id: message.clone(), role, turn_id: None },
+                TimelineEvent::TextDelta {
+                    message_id: message,
+                    part_id: id(PartId::new(format!("prt_{name}_{number:02}"))),
+                    delta: text,
+                },
+            ] {
+                seq += 1;
+                host_of(&rt).session_live_event(session.clone(), live(seq, event));
+            }
         }
     }
     refresh(&mut rt);
-    let newest = |rt: &Runtime<codepuppy_desktop::WindowShell>| row_with(&host_of(rt).page(window).unwrap(), "第29条");
-    assert!(newest(&rt).is_some(), "the timeline follows the newest message");
-    assert!(element(&rt, "conversation/history").is_some(), "a history longer than the view can be scrolled");
-    press(&mut rt, "conversation/history-older");
+    let newest = |rt: &Runtime<codepuppy_desktop::WindowShell>| {
+        said(&host_of(rt).page(window).unwrap()).last().copied() == Some("第59条")
+    };
+    let next = |rt: &mut Runtime<codepuppy_desktop::WindowShell>| {
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    };
+    assert!(newest(&rt), "the page follows the newest message");
+    let [left, top, width, height] = element(&rt, "conversation/root:log").unwrap().rect;
+    for turned in 0.. {
+        assert!(turned < 200, "scrolling back leaves the newest message");
+        rt.wheel(left + width / 2.0, top + height / 2.0, 240.0);
+        next(&mut rt);
+        if !newest(&rt) {
+            break;
+        }
+    }
     let scrolled = host_of(&rt).page(window).unwrap();
-    assert!(row_with(&scrolled, "第29条").is_none(), "scrolling back leaves the newest message");
-    let first_shown = (0..24)
-        .find_map(|slot| match scrolled.find(&format!("conversation/item-{slot:02}:body")) {
-            Some(Node::Text { text, .. }) => Some(text.clone()),
-            _ => None,
-        })
-        .unwrap();
     host_of(&rt).set_surface(window, Surface::Settings);
-    refresh(&mut rt);
+    next(&mut rt);
+    assert!(element(&rt, "conversation/root:log").is_none());
     host_of(&rt).set_surface(window, Surface::Conversation);
-    refresh(&mut rt);
+    next(&mut rt);
     let back = host_of(&rt).page(window).unwrap();
-    assert!(
-        matches!(back.find("conversation/item-00:body"), Some(Node::Text { text, .. }) if text == &first_shown),
-        "the place in the history outlives the page switch"
-    );
-    assert!(row_with(&back, "第29条").is_none());
-    host_of(&rt).scroll_conversation(window, TimelineScroll::Latest).unwrap();
-    refresh(&mut rt);
-    assert!(newest(&rt).is_some(), "back to the newest message");
+    assert_eq!(said(&back), said(&scrolled), "the place in the history outlives the page switch");
+    press(&mut rt, "conversation/root:log:jump");
+    assert!(newest(&rt), "back to the newest message");
 
     // AC-20: the workspace diff, a file preview read chunk by chunk and verified.
     let host = host_of(&rt);
     let diff = WorkspaceFacts {
-        files: Vec::new(),
-        changes: vec![ChangedFileView {
+        changes: Some(vec![ChangedFileView {
             path: String::from("src/report.rs"),
             kind: ChangeKind::Modified,
             additions: 1,
             deletions: 1,
-        }],
+            seen: None,
+        }]),
+        is_git_asked: true,
         hunks: [(
             String::from("src/report.rs"),
             vec![UnifiedDiffHunkView {
@@ -601,17 +611,20 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             }],
         )]
         .into(),
+        ..WorkspaceFacts::default()
     };
     host.report_workspace(chat.workspace.clone(), diff);
     let file_chunks =
         previews.serve_file(&chat.workspace, &chat.directory, "src/report.rs", b"fn report() -> Csv {}\n");
     host.set_surface(window, Surface::Workspace);
     refresh(&mut rt);
-    press(&mut rt, "workspace/tab-changes");
+    let all = feature_workspace::FeatureAction::ShowReview(feature_workspace::ReviewShown::All);
+    host_of(&rt).workspace_action(window, all).unwrap();
+    refresh(&mut rt);
     press(&mut rt, &codepuppy_ui::action_list_key("workspace/changes", 0, "open"));
     assert!(element(&rt, "workspace/hunks").is_some(), "the selected change's hunks are drawn");
-    let hunks = text_of(&rt, &codepuppy_ui::action_list_key("workspace/hunks", 2, "text"));
-    assert_eq!(hunks.as_deref(), Some("+fn report() -> Csv {}"));
+    let is_drawn = |line| rt.elements().iter().any(|info| info.text.as_deref() == Some(line));
+    assert!(is_drawn("fn report() {}") && is_drawn("fn report() -> Csv {}"), "what went and what came");
     deliver(host_of(&rt), &file_chunks);
     let pane = host_of(&rt).preview_pane(window).unwrap();
     assert!(
@@ -661,7 +674,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     refresh(&mut rt);
     assert_eq!(host_of(&rt).take_preview_effects(), [Effect::HideNative { window }], "leaving chat mode hides it");
     world.gateway.will_grant(grant("b", Edition::Cn, None));
-    browser_sign_in(&mut rt, &world.gateway, "account/switch", "code-b");
+    browser_sign_in(&mut rt, &world.gateway, OTHER_ACCOUNT, "code-b");
     let host = host_of(&rt);
     let second_epoch = host.account_snapshot().unwrap().epoch;
     assert!(second_epoch > first_epoch);
@@ -854,7 +867,7 @@ fn a_workspace_file_is_read_from_the_workspace_itself_off_the_frame_and_never_on
     host.flush_background();
     let pane = host.preview_pane(window).unwrap();
     assert!(
-        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if shown == &text)),
+        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if **shown == *text)),
         "{:?}",
         pane.status
     );

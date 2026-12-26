@@ -20,9 +20,9 @@ use codepuppy_contracts::session::{
 use codepuppy_models::RegistrationSource;
 use codepuppy_permissions::unfence::UnfenceRefusal;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
-use codepuppy_platform::{ProcessSpec, SystemClock};
+use codepuppy_platform::{PackageLease, ProcessSpec, SystemClock};
 use codepuppy_session::timeline::{PartPayload, TextPart, TimelineEvent};
-use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
 use serde_json::{Value, json};
 
 use super::*;
@@ -32,11 +32,12 @@ use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
 use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, EgressProxyEnv, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
-    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease,
-    PackageManagerReply, PermissionCache, PermissionOutcome, ShellPrivateInput, SidecarInbound, SkillConsentCommand,
-    SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
+    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
+    EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostCodeError, HostReply,
+    HubInstallReply, HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply,
+    PackageManagerReply, PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound,
+    SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply,
+    kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -96,16 +97,27 @@ struct Host {
     holds: AtomicBool,
     held: Mutex<Vec<SidecarReply>>,
     received: Mutex<Vec<SidecarInbound>>,
+    beats: Mutex<Vec<EngineHeartbeat>>,
     streams: Mutex<Vec<EngineStreamChannel>>,
     steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
+    printed: Mutex<Vec<(EngineGeneration, String)>>,
     /// The credentials that count now.
     table: Mutex<Option<CredentialsTable>>,
 }
 
 impl SidecarHost for Host {
+    fn printed(&self, generation: EngineGeneration, line: &str) {
+        lock(&self.printed).push((generation, line.to_owned()));
+    }
+
     fn receive(&self, call: SidecarCall) {
-        let Some(reply) = call.reply else { return lock(&self.received).push(call.message) };
+        let Some(reply) = call.reply else {
+            return match call.message {
+                SidecarInbound::Heartbeat(beat) => lock(&self.beats).push(beat),
+                message => lock(&self.received).push(message),
+            };
+        };
         let answer = match &call.message {
             SidecarInbound::Credentials => HostReply::Credentials(
                 lock(&self.table).clone().map_or(CredentialsReply::Unavailable, CredentialsReply::Current),
@@ -126,13 +138,15 @@ impl SidecarHost for Host {
                 HostReply::VideoUnderstand(VideoUnderstandReply::failed("unavailable"))
             }
             SidecarInbound::PackageManager(_) => {
-                HostReply::PackageManager(PackageManagerReply::leased(PackageManagerLease {
+                let lease = PackageLease {
                     execution_id: "e".into(),
                     nodes: Vec::new(),
+                    awaited: false,
                     helper_service: "helper".into(),
-                    execution_source: "run".into(),
-                    shell_private_input: ShellPrivateInput::new(3, &[0, 255, 65]).unwrap(),
-                }))
+                    helper: "/helper".into(),
+                    proofs: Redacted::new("\0ÿA".into()),
+                };
+                HostReply::PackageManager(PackageManagerReply::leased(lease, None).unwrap())
             }
             SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
                 view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },
@@ -224,6 +238,17 @@ fn group_runs(leader: u32) -> bool {
     Command::new("/bin/kill").args(["-0", "--", &format!("-{leader}")]).output().unwrap().status.success()
 }
 
+/// The leader of a group nobody else ends: its desktop is gone.
+struct EndsWithItsTest(u32);
+
+impl Drop for EndsWithItsTest {
+    fn drop(&mut self) {
+        if group_runs(self.0) {
+            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", self.0)]).output();
+        }
+    }
+}
+
 fn listens(connection: &EngineConnectionHandle) -> bool {
     let port = connection.identity().key.endpoint.as_str().rsplit(':').next().unwrap().parse::<u16>().unwrap();
     std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
@@ -260,6 +285,7 @@ fn submission(id: &str, text: &str) -> PromptSubmissionSnapshot {
         text: text.to_owned(),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -290,13 +316,15 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !inherited("CARGO_MANIFEST_DIR"), "{log}");
     assert!(inherited("PATH") && !inherited("ELECTRON_RUN_AS_NODE"), "{log}");
 
-    eventually("a heartbeat", || started.process.heartbeat().is_some());
+    eventually("a heartbeat", || started.process.heartbeats() == 1);
     assert_eq!(started.process.bridge_checks(), 2, "one before it was ready, one for the heartbeat");
     // All were printed to stdout, which is the pipe.
     let output = started.process.output();
     for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
         assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
     }
+    let told: Vec<_> = output.into_iter().map(|line| (EngineGeneration::new(1), line)).collect();
+    assert_eq!(*lock(&bench.host.printed), told, "the host hears the same, and no secret either");
 }
 
 /// A clock that moves on by a millisecond at every look, so that two looks never tell the same time.
@@ -357,6 +385,35 @@ fn an_event_stream_that_opens_late_does_not_make_the_extension_late() {
     let waited = Duration::from_nanos(usable_at.saturating_elapsed_since(extension_ready_at));
     assert!(waited >= SLOW_EVENTS, "the extension was at work {waited:?} before the events arrived");
     assert!(started.http_ready_at <= extension_ready_at, "{started:?}");
+}
+
+/// An option another version of the runtime has would keep the engine from starting, and one that loads a file
+/// would load it into the process that holds the credentials.
+#[test]
+fn the_options_of_the_users_own_programs_are_for_those_and_not_for_the_engine() {
+    let bench = Bench::new("options");
+    let mut spec = bench.spec();
+    spec.entry = bench.entry(
+        "process.parentPort.on('message', () => {
+           console.log([process.env.NODE_OPTIONS, 'CODEPUPPY_NODE_OPTIONS' in process.env].join())
+           process.exit()
+         })",
+    );
+    for (options, said) in [(Some("--no-such-option"), "--no-such-option,false\n"), (None, ",false\n")] {
+        let variable = |name: &str| match name {
+            "NODE_OPTIONS" => options.map(Into::into),
+            _ => std::env::var_os(name),
+        };
+        let mut child = ManagedChild::spawn(&environment::process_of(&spec, PARENT_PORT_BRIDGE, variable)).unwrap();
+        let start = json!({ "v": 1, "generation": 1, "requestId": 1, "kind": "start" }).to_string();
+        let start = PipeFrame::control(start.into_bytes()).unwrap().encode().unwrap();
+        let mut stdin = child.take_stdin().unwrap();
+        // One that does not start does not read it either.
+        io::Write::write_all(&mut stdin, &start).ok();
+        let mut printed = String::new();
+        io::Read::read_to_string(&mut child.take_stderr().unwrap(), &mut printed).unwrap();
+        assert_eq!(printed, said);
+    }
 }
 
 #[test]
@@ -442,7 +499,8 @@ fn a_late_stop_of_a_replaced_engine_leaves_its_successor_running() {
     assert_eq!(stop(1), None);
     assert_eq!(second.state(), RuntimeState::Ready);
     assert!(stop(2).unwrap().is_released());
-    assert!(!group_runs(second.pid()));
+    // What was killed is there until the system has taken it away.
+    eventually("nothing of it is left", || !group_runs(second.pid()));
 }
 
 // ── working ─────────────────────────────────────────────────────────────────────────────────
@@ -516,6 +574,7 @@ fn an_automation_prompt_waits_until_it_is_steered() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -687,6 +746,8 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
            const bytes = data.result?.lease?.shellPrivateInput.data
            const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
            if (data.type === 'egress-proxy') console.log(told)
+           if (data.type === 'codepuppy.reload.request') port.postMessage({ type: 'codepuppy.reload.report',
+             generation: data.generation, scope: data.scope, outcome: 'reloaded', directories: [] })
            console.log('said', told.replaceAll('@', ' at '))
          })
          const session = { generation: 1, sessionID: 'ses_1', directory: '/work/repo' }
@@ -719,7 +780,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
             json!({ "type": "codepuppy.hub.install.reply", "id": 1, "accepted": true }),
             json!({ "type": "codepuppy.skill-consent.reply", "id": 1, "reply": { "ok": false, "reason": "store-unavailable" } }),
             json!({ "type": "codepuppy.video.understand.reply", "id": 1, "ok": false, "error": "unavailable" }),
-            json!(["codepuppy.package-manager.reply", 1, true, [0, 255, 65]]),
+            json!(["codepuppy.package-manager.reply", 1, true, [0, 195, 191, 65]]),
         ]
     );
     let observed = lock(&bench.host.received).iter().find_map(|message| match message {
@@ -730,7 +791,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     assert_eq!(observation.skill_md_bytes.map(|bytes| bytes.0), Some(vec![0, 255, 65]));
 
     process.notify(&HostNotice::NetworkAttached).unwrap();
-    process.notify(&HostNotice::Reload(CredentialReload { generation: 9 })).unwrap();
+    process.notify(&HostNotice::Reload(EngineReload::Packages { change: 4 })).unwrap();
     let proxy = "http://me:t22@127.0.0.1:3128";
     let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
     process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
@@ -739,7 +800,10 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     let notices = said(&process).split_off(7);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
-    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!(9), &json!("credential-recovery")));
+    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!((1u64 << 32) + 4), &json!("ledger-commit")));
+    let request = EngineReload::Packages { change: 4 };
+    let report = SidecarInbound::Reloaded(ReloadReport { request, outcome: ReloadOutcome::Reloaded });
+    eventually("the report", || lock(&bench.host.received).contains(&report));
     // The proxy of the user, for programs that read its name either way; then the user has none any more. What
     // the engine prints of it is kept out of its output.
     assert!(!process.output().iter().any(|line| line.contains("t22@")));
@@ -898,6 +962,64 @@ fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
     assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
 }
 
+/// A signal that says the process is broken comes from the very instruction it goes back to once somebody listened:
+/// an engine that lets anybody listen takes a whole core and neither works nor ends.
+#[test]
+fn a_signal_that_says_the_engine_is_broken_ends_it_whoever_listens() {
+    let bench = Bench::new("broken");
+    let signals = [("SIGILL", 4), ("SIGTRAP", 5), ("SIGABRT", 6), ("SIGFPE", 8), ("SIGBUS", 10), ("SIGSEGV", 11)];
+    for (generation, (name, number)) in (1..).zip(signals.into_iter().chain([("SIGSYS", 12)])) {
+        let spec = ManagedEngineSpec { generation: EngineGeneration::new(generation), ..bench.spec() };
+        let started = bench.supervisor.start(&spec).unwrap();
+        let broken = EngineRequest::post(&["test", "broken"], &json!({ "signal": name }));
+        assert!(started.connection.send(&broken).is_err(), "{name}");
+        eventually(name, || !lock(&bench.host.lost).is_empty());
+        let lost = lock(&bench.host.lost).pop().unwrap();
+        let StopOutcome::AlreadyExited(status) = lost.report.process else { panic!("{name}: {lost:?}") };
+        let signal = format!("signal: {number} ({name})");
+        assert!(status.to_string().starts_with(&signal), "{signal}: {lost:?}");
+        assert!(!group_runs(started.process.pid()), "{name}");
+    }
+}
+
+/// Nothing in it hears a request to stop, and its pipe stays open for as long as it runs.
+#[test]
+fn an_engine_that_hangs_is_ended_from_outside_and_reported_as_any_other_loss() {
+    let bench = Bench::new("hangs");
+    let hangs = |started: &StartedEngine| {
+        eventually("a heartbeat", || started.process.heartbeats() == 1);
+        let asking = thread::spawn({
+            let connection = started.connection.clone();
+            move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+        });
+        eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+        asking
+    };
+    let started = bench.start();
+    let asking = hangs(&started);
+    assert!(lock(&bench.host.lost).is_empty() && group_runs(started.process.pid()), "it does not end by itself");
+
+    let asked = Instant::now();
+    started.process.give_up();
+    eventually("the loss is reported", || !lock(&bench.host.lost).is_empty());
+    assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+    assert!(asking.join().unwrap(), "what it was asked fails");
+    assert_eq!(lock(&bench.host.lost).len(), 1);
+    assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
+    assert!(bench.connections.is_empty() && !group_runs(started.process.pid()));
+
+    // Whoever stops one that was given up gives it no time to end by itself either.
+    let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    let next = bench.supervisor.start(&next).unwrap();
+    assert_eq!(next.process.state(), RuntimeState::Ready);
+    let asking = hangs(&next);
+    let asked = Instant::now();
+    next.process.give_up();
+    let stopped = bench.supervisor.stop_generation(next.process.purpose(), next.process.generation(), SOON).unwrap();
+    assert!(stopped.is_released() && asked.elapsed() < Duration::from_secs(4), "{stopped:?} {:?}", asked.elapsed());
+    assert!(asking.join().unwrap() && !group_runs(next.process.pid()));
+}
+
 #[test]
 fn an_engine_ends_itself_when_the_desktop_is_gone() {
     let bench = Bench::new("orphan");
@@ -909,12 +1031,43 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
         stdout: child.take_stdout().unwrap(),
         stderr: child.take_stderr().unwrap(),
     };
-    let (link, _calls) = Link::open(spec.generation, pipes).unwrap();
+    let groups = child.group_tracker();
+    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone(), groups).unwrap();
     link.start(&launch.command).unwrap();
     eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
     // Closes the engine's input, as the end of this process would.
     link.end();
     eventually("it exits", || matches!(child.try_status(), Ok(Some(status)) if status.success()));
+}
+
+/// The desktop was killed while the engine runs a loop of a plugin: no message and no timer of that thread is handled any
+/// more, and nobody is left to end it from outside.
+#[test]
+fn an_engine_that_stands_still_does_not_outlive_the_desktop() {
+    let bench = Bench::new("orphan-stands");
+    let pid = bench.root.join("pid");
+    let entry = bench.entry(&format!(
+        "import {{ spawn }} from 'node:child_process'
+         import {{ writeFileSync }} from 'node:fs'
+         spawn(process.execPath, ['--eval', 'setTimeout(() => {{}}, 600000)'], {{ stdio: 'ignore' }})
+         writeFileSync({pid:?}, String(process.pid))
+         for (;;);"
+    ));
+    let mut desktop = RawBridge::under_a_desktop_of_its_own(&entry);
+    let leader = || std::fs::read_to_string(&pid).ok()?.parse::<u32>().ok();
+    eventually("the engine runs", || leader().is_some());
+    let leader = leader().unwrap();
+    let _left = EndsWithItsTest(leader);
+    // As long as the desktop is there it may stand as long as it likes: only the desktop says when that is too long.
+    thread::sleep(HOST_GONE_GRACE * 4);
+    assert!(group_runs(leader));
+
+    let killed = Instant::now();
+    desktop.child.kill().unwrap();
+    desktop.child.wait().unwrap();
+    drop(desktop.child.stdin.take());
+    eventually("nothing of it is left", || !group_runs(leader));
+    assert!(killed.elapsed() >= HOST_GONE_GRACE, "it had its time to end by itself: {:?}", killed.elapsed());
 }
 
 #[test]
@@ -969,15 +1122,33 @@ struct RawBridge {
     frames: std::sync::mpsc::Receiver<PipeFrame>,
 }
 
+/// How long an engine without a desktop has in [`RawBridge::under_a_desktop_of_its_own`].
+const HOST_GONE_GRACE: Duration = Duration::from_millis(200);
+
 impl RawBridge {
     fn start(entry: &Path) -> Self {
-        let mut child = Command::new(on_path("node"))
-            .args(["--eval", PARENT_PORT_BRIDGE, "--"])
-            .arg(entry)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut node = Command::new(on_path("node"));
+        Self::of(node.args(["--eval", PARENT_PORT_BRIDGE, "--"]).arg(entry))
+    }
+
+    /// The same below a process that stands for the desktop: it leads the engine's group no more than the real one does,
+    /// and a test can kill it. The engine waits a shorter time than in earnest, and looks for the desktop more often.
+    fn under_a_desktop_of_its_own(entry: &Path) -> Self {
+        let mut bridge = PARENT_PORT_BRIDGE.to_owned();
+        for (name, value) in [("HOST_GONE_GRACE_MS", HOST_GONE_GRACE.as_millis()), ("HOST_LOOK_MS", 20)] {
+            let at = bridge.find(&format!("const {name} = ")).unwrap_or_else(|| panic!("the bridge has no {name}"));
+            let end = at + bridge[at..].find('\n').unwrap();
+            bridge.replace_range(at..end, &format!("const {name} = {value}"));
+        }
+        let mut shell = Command::new("/bin/sh");
+        // With job control what it starts leads a group of its own.
+        shell.args(["-c", "set -m; \"$@\" & wait", "desktop"]).arg(on_path("node"));
+        Self::of(shell.args(["--eval", &bridge, "--"]).arg(entry))
+    }
+
+    fn of(command: &mut Command) -> Self {
+        let mut child =
+            command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         let (sender, frames) = std::sync::mpsc::channel();
         thread::spawn(move || {
@@ -1239,6 +1410,41 @@ fn an_engine_tells_of_each_model_step_once_and_only_a_host_that_reads_it() {
     assert_eq!(printed(&engine, "[codepuppy] a diagnostic was not sent: the pipe is full"), 1, "{:?}", engine.output());
 }
 
+/// The entry says it with every beat (`packages/ext/host/main/sidecar.ts`), and nobody else knows it.
+#[test]
+fn a_beat_says_which_plugins_the_engine_would_not_run_and_which_list_of_the_packages_it_goes_by() {
+    let bench = Bench::new("refusals");
+    let process = start_with(
+        &bench,
+        &bench.supervisor,
+        "const refused = { packageId: 'com.example.notes', scopeKey: 'global', entryId: 'main', directory: '/work/repo' }
+         const beat = (refusals, revision) => port.postMessage({ type: 'engine.heartbeat', refusals, revision })
+         told('refused', () => beat([{ ...refused, code: 'policy-denied' }], 7))
+         told('runs again', () => beat([]))",
+    );
+    let says = |what: &str| {
+        let beats = process.heartbeats();
+        tell(&process, what, None);
+        eventually(what, || process.heartbeats() > beats);
+        said_with_life(&bench, &process)
+    };
+    eventually("a heartbeat", || process.heartbeats() == 1);
+    let refused = says("refused");
+    assert_eq!(
+        refused.refusals.iter().map(|one| (one.package_id.as_str(), one.code)).collect::<Vec<_>>(),
+        [("com.example.notes", HostCodeError::PolicyDenied)]
+    );
+    assert_eq!(refused.revision, Some(7));
+    let runs_again = says("runs again");
+    assert_eq!((runs_again.refusals, runs_again.revision), (vec![], None));
+}
+
+/// What the host was told with the last sign of life of `process`, the only engine of `bench`.
+fn said_with_life(bench: &Bench, process: &ManagedEngineProcess) -> EngineHeartbeat {
+    eventually("the host is told", || lock(&bench.host.beats).len() as u64 == process.heartbeats());
+    lock(&bench.host.beats).last().cloned().unwrap()
+}
+
 /// How often the engine printed `line`.
 fn printed(process: &ManagedEngineProcess, line: &str) -> usize {
     process.output().iter().filter(|known| *known == line).count()
@@ -1385,7 +1591,7 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
          refused.on('close', (reason) => console.log('refused', reason))
          refused.start()
          told('take', (lines) => {
-           lines.on('message', ({ data }) => lines.postMessage(data.message === 'bye' ? { close: true } : { message: `<${data.message}>` }))
+           lines.on('message', ({ data }) => data.end ? console.log('ended', JSON.stringify(data)) : lines.postMessage({ message: `<${data.message}>` }))
            lines.on('close', () => console.log('lines closed'))
            lines.start()
          })",
@@ -1402,8 +1608,12 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
     let lines = "<early>\n<in two parts>\n<caf\u{e9}>\n";
     assert_eq!(String::from_utf8(read(&named, lines.len())).unwrap(), lines);
     assert_eq!(brought(&unnamed), Err(StreamEnded(StreamCloseReason::Cancelled)));
-    named.send(b"bye\n").unwrap();
+    // What the host says itself is no message of the connector, nor is what it had begun.
+    named.send(b"half a mess\0{\"exitCode\":3,\"stderrTail\":\"no key\"}\n").unwrap();
+    named.close(StreamCloseReason::Eof);
     assert_eq!(brought(&named), Err(StreamEnded(StreamCloseReason::Eof)), "the named one was not cancelled");
+    let ended = "ended {\"end\":{\"exitCode\":3,\"stderrTail\":\"no key\"}}";
+    eventually("the end is told", || printed(&engine, ended) == 1);
     supervisor.stop_all();
     assert_eq!((printed(&engine, "refused cancelled"), printed(&engine, "lines closed")), (1, 1));
 }
@@ -1514,7 +1724,8 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let selected =
         EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("m").unwrap() };
     assert_eq!(registered.generation, spec.generation);
-    eventually("a heartbeat", || process.heartbeat().is_some_and(|beat| beat.active_turns == 0));
+    eventually("a heartbeat", || process.heartbeats() > 0);
+    assert_eq!(said_with_life(&bench, &process).active_turns, 0);
     assert!(
         matches!(&registered.facts, EngineModelFacts::Ready(models) if models.contains(&selected)),
         "{registered:?}"
@@ -1585,6 +1796,32 @@ fn the_engine_of_this_repository_works_through_every_port() {
     assert_eq!(engine.probe_admitted(&session(), &message("msg_01first")), ReconcileOutcome::Accepted);
     assert_eq!(engine.probe_admitted(&session(), &message("msg_01other")), ReconcileOutcome::Absent);
 
+    // A command has no id of ours. What it made is known by not having been there, a message as well as a notice.
+    let command = |text: &str| PromptSubmissionSnapshot {
+        directory: directory.clone(),
+        ..submission("msg_01a2961cce80_000000000000001f_000000000009", text)
+    };
+    let run = |name: &str, said: &str| {
+        let sent = command(&format!("/{name} {said}"));
+        assert_eq!(engine.called(&directory, name, None), Ok(Some(CallKind::Command)), "{name}");
+        let before = engine.before_command(&sent, name).unwrap();
+        assert_eq!(engine.probe_command(&sent, &before), ReconcileOutcome::Absent, "{name}");
+        let admission = engine.call(&sent, &SlashCall { kind: CallKind::Command, name, said });
+        (admission, engine.probe_command(&sent, &before))
+    };
+    let invalid = PromptAdmission::Rejected { failure: SendFailure::definite(DefiniteSendError::InvalidRequest) };
+    assert_eq!(run("goal", "pause"), (invalid, ReconcileOutcome::Absent), "there is none, says the engine");
+    assert_eq!(run("init", ""), (PromptAdmission::Admitted, ReconcileOutcome::Accepted));
+    let idle = || {
+        while !matches!(next(&events), EngineLiveNotification::SessionEvent { event, .. }
+        if event.event == TimelineEvent::ExecutionIdle)
+        {}
+    };
+    idle();
+    assert_eq!(run("goal", "tidy up"), (PromptAdmission::Admitted, ReconcileOutcome::Accepted));
+    assert_eq!(run("goal", "clear").0, PromptAdmission::Admitted);
+    idle();
+
     let staged = StagedPromptRef {
         run_id: AutomationRunId::new("run_1").unwrap(),
         session_id: SessionId::new("ses_automation").unwrap(),
@@ -1595,6 +1832,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -1611,4 +1849,375 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
     assert!(matches!(report.process, StopOutcome::AlreadyExited(status) if status.success()), "{report:?}");
     assert!(!group_runs(process.pid()) && !listens(&engine));
+}
+
+struct NodeProcessGuard {
+    node: PathBuf,
+    pid: u32,
+}
+
+impl Drop for NodeProcessGuard {
+    fn drop(&mut self) {
+        if self.pid > 0 {
+            let script = format!(
+                "try {{ process.kill(-{}, 'SIGKILL') }} catch {{}} try {{ process.kill({}, 'SIGKILL') }} catch {{}}",
+                self.pid, self.pid
+            );
+            let _ = Command::new(&self.node).args(["--eval", &script]).output();
+        }
+    }
+}
+
+fn port_open(port: u16) -> bool {
+    std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+fn within(limit: Duration, what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} did not happen within {limit:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn node_pid_alive(node: &Path, pid: u32) -> bool {
+    let script = format!(
+        "try {{ process.kill({pid}, 0); process.exit(0) }} catch (e) {{ process.exit(e && e.code === 'ESRCH' ? 1 : 0) }}"
+    );
+    Command::new(node).args(["--eval", &script]).status().is_ok_and(|s| s.success())
+}
+
+/// Connectors, plug-in hosts and shell commands run in detached process groups below the engine.
+/// Across planned end (including a launcher that already exited leaving a grandchild in its own
+/// group), crash and silence they are asked first and killed after the engine's own grace period
+/// if they ignore it, while unrelated processes stay untouched. Uses cross-platform Node doubles.
+#[test]
+fn an_engine_ending_ends_its_detached_child_and_grandchild_first_asked_then_killed() {
+    let bench = Bench::new("descendants");
+    let node = on_path("node");
+    let is_unix = std::env::consts::FAMILY == "unix";
+    let mut bystander = Command::new(&node).args(["--eval", "setInterval(() => {}, 60_000)"]).spawn().unwrap();
+
+    // First prove a launcher that spawns a grandchild in its own group and exits before stop.
+    {
+        let case_dir = bench.root.join("launcher-exited-first");
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let pids_path = case_dir.join("pids.json");
+        let grand_term = case_dir.join("grand-term");
+        let grand_file = case_dir.join("grand.mjs");
+        std::fs::write(
+            &grand_file,
+            format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({grand_term:?}, 'term'); process.exit(0) }})\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => {{\n\
+                   const tmp = {pids_path:?} + '.tmp'\n\
+                   writeFileSync(tmp, JSON.stringify({{ child: Number(process.env.CHILD_PID), grand: process.pid, grandPort: srv.address().port }}))\n\
+                   renameSync(tmp, {pids_path:?})\n\
+                 }})\n\
+                 setInterval(() => {{}}, 60_000)"
+            ),
+        )
+        .unwrap();
+        let child_file = case_dir.join("child.mjs");
+        std::fs::write(
+            &child_file,
+            format!(
+                "import {{ existsSync }} from 'node:fs'\n\
+                 import {{ spawn }} from 'node:child_process'\n\
+                 spawn(process.execPath, [{grand_file:?}], {{ detached: true, stdio: 'ignore', env: {{ ...process.env, CHILD_PID: String(process.pid) }} }}).unref()\n\
+                 const poll = () => existsSync({pids_path:?}) ? process.exit(0) : setTimeout(poll, 10)\n\
+                 poll()"
+            ),
+        )
+        .unwrap();
+        let entry = bench.entry(&format!(
+            "import {:?}\n\
+             import {{ spawn }} from 'node:child_process'\n\
+             process.parentPort.on('message', ({{ data }}) => {{\n\
+               if (data.told === 'spawn-tree') spawn(process.execPath, [{child_file:?}], {{ detached: true, stdio: 'ignore' }}).unref()\n\
+             }})",
+            format!("file://{}", fixture("protocol-engine.mjs").display()),
+        ));
+        let spec = ManagedEngineSpec { generation: EngineGeneration::new(100), entry, ..bench.spec() };
+        let started = bench.supervisor.start(&spec).unwrap();
+        tell(&started.process, "spawn-tree", None);
+        eventually("grandchild listening", || pids_path.is_file());
+        let pids: Value = serde_json::from_slice(&std::fs::read(&pids_path).unwrap()).unwrap();
+        let child_pid = pids["child"].as_u64().unwrap() as u32;
+        let grand_pid = pids["grand"].as_u64().unwrap() as u32;
+        let grand_port = pids["grandPort"].as_u64().unwrap() as u16;
+        let _child_guard = NodeProcessGuard { node: node.clone(), pid: child_pid };
+        let _grand_guard = NodeProcessGuard { node: node.clone(), pid: grand_pid };
+        eventually("launcher exited before stop", || !node_pid_alive(&node, child_pid));
+        assert!(port_open(grand_port), "grandchild still runs after launcher exited");
+
+        let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
+        assert!(report.is_released(), "launcher-exited-first: {report:?}");
+        within(Duration::from_secs(5), "grandchild ended", || {
+            !port_open(grand_port) && !node_pid_alive(&node, grand_pid)
+        });
+        if is_unix {
+            assert_eq!(std::fs::read_to_string(&grand_term).unwrap_or_default(), "term");
+        }
+        assert!(bystander.try_wait().unwrap().is_none(), "bystander untouched");
+    }
+
+    let mut generation = 100u64;
+    for ending in ["planned", "crash", "silent"] {
+        for stubborn in [false, true] {
+            generation += 1;
+            let case_dir = bench.root.join(format!("{ending}-{stubborn}"));
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let pids_path = case_dir.join("pids.json");
+            let child_term = case_dir.join("child-term");
+            let grand_term = case_dir.join("grand-term");
+            let grand_js = format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({grand_term:?}, 'term'); if (!{stubborn}) process.exit(0) }})\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => {{\n\
+                   const tmp = {pids_path:?} + '.tmp'\n\
+                   writeFileSync(tmp, JSON.stringify({{\n\
+                     child: Number(process.env.CHILD_PID),\n\
+                     childPort: Number(process.env.CHILD_PORT),\n\
+                     grandchild: process.pid,\n\
+                     grandPort: srv.address().port,\n\
+                   }}))\n\
+                   renameSync(tmp, {pids_path:?})\n\
+                 }})\n\
+                 setInterval(() => {{}}, 60_000)"
+            );
+            let grand_file = case_dir.join("grand.mjs");
+            std::fs::write(&grand_file, grand_js).unwrap();
+            let child_js = format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ spawn }} from 'node:child_process'\n\
+                 import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({child_term:?}, 'term'); if (!{stubborn}) process.exit(0) }})\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => {{\n\
+                   spawn(process.execPath, [{grand_file:?}], {{\n\
+                     stdio: 'ignore',\n\
+                     env: {{ ...process.env, CHILD_PID: String(process.pid), CHILD_PORT: String(srv.address().port) }},\n\
+                   }})\n\
+                 }})\n\
+                 setInterval(() => {{}}, 60_000)"
+            );
+            let child_file = case_dir.join("child.mjs");
+            std::fs::write(&child_file, child_js).unwrap();
+            let entry = bench.entry(&format!(
+                "import {:?}\n\
+                 import {{ spawn }} from 'node:child_process'\n\
+                 process.parentPort.on('message', ({{ data }}) => {{\n\
+                   if (data.told === 'spawn-tree') spawn(process.execPath, [{child_file:?}], {{ detached: true, stdio: 'ignore' }}).unref()\n\
+                 }})",
+                format!("file://{}", fixture("protocol-engine.mjs").display()),
+            ));
+            let spec = ManagedEngineSpec { generation: EngineGeneration::new(generation), entry, ..bench.spec() };
+            let started = bench.supervisor.start(&spec).unwrap();
+            tell(&started.process, "spawn-tree", None);
+            eventually("child and grandchild wrote pids", || pids_path.is_file());
+            let pids: Value = serde_json::from_slice(&std::fs::read(&pids_path).unwrap()).unwrap();
+            let child_pid = pids["child"].as_u64().unwrap() as u32;
+            let child_port = pids["childPort"].as_u64().unwrap() as u16;
+            let grand_pid = pids["grandchild"].as_u64().unwrap() as u32;
+            let grand_port = pids["grandPort"].as_u64().unwrap() as u16;
+            let _child_guard = NodeProcessGuard { node: node.clone(), pid: child_pid };
+            let _grand_guard = NodeProcessGuard { node: node.clone(), pid: grand_pid };
+            assert_ne!(child_pid, started.process.pid());
+            assert!(port_open(child_port) && port_open(grand_port), "{ending}/{stubborn}: both run");
+
+            let before_lost = lock(&bench.host.lost).len();
+            let begun = Instant::now();
+            match ending {
+                "planned" => {
+                    let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
+                    assert!(report.is_released(), "{ending}/{stubborn}: {report:?}");
+                }
+                "crash" => {
+                    assert!(started.connection.send(&EngineRequest::get(&["test", "exit"])).is_err());
+                    eventually("crash reported", || lock(&bench.host.lost).len() > before_lost);
+                }
+                "silent" => {
+                    let asking = thread::spawn({
+                        let connection = started.connection.clone();
+                        move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+                    });
+                    eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+                    started.process.give_up();
+                    eventually("silence reported", || lock(&bench.host.lost).len() > before_lost);
+                    assert!(asking.join().unwrap());
+                }
+                _ => unreachable!(),
+            }
+            let elapsed = begun.elapsed();
+            assert!(!listens(&started.connection), "{ending}/{stubborn}: engine gone");
+            eventually("detached child ended", || !port_open(child_port) && !node_pid_alive(&node, child_pid));
+            eventually("grandchild ended", || !port_open(grand_port) && !node_pid_alive(&node, grand_pid));
+            if is_unix {
+                assert_eq!(
+                    std::fs::read_to_string(&child_term).unwrap_or_default(),
+                    "term",
+                    "{ending}/{stubborn}: child must receive SIGTERM first"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&grand_term).unwrap_or_default(),
+                    "term",
+                    "{ending}/{stubborn}: grandchild must receive SIGTERM first"
+                );
+                if stubborn {
+                    assert!(
+                        elapsed >= TERMINATE_GRACE,
+                        "{ending}/{stubborn}: stubborn descendants must get engine grace ({elapsed:?})"
+                    );
+                }
+            }
+            assert!(bystander.try_wait().unwrap().is_none(), "{ending}/{stubborn}: unrelated process untouched");
+        }
+    }
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+}
+
+#[test]
+fn when_the_desktop_dies_detached_descendants_are_asked_first_whether_the_engine_stops_or_stands_still() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    let bench = Bench::new("desktop-dies-descendants");
+    let node = on_path("node");
+
+    for mode in ["responsive-exit", "frozen-loop"] {
+        let dir = bench.root.join(mode);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pids_file = dir.join("pids.json");
+        let polite_note = dir.join("polite-note");
+        let stubborn_note = dir.join("stubborn-note");
+        let polite_js = dir.join("polite.mjs");
+        std::fs::write(
+            &polite_js,
+            format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => setTimeout(() => {{ writeFileSync({polite_note:?}, 'drained'); process.exit(0) }}, 60))\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => console.log(srv.address().port))\n\
+                 setInterval(() => {{}}, 60_000)"
+            ),
+        )
+        .unwrap();
+        let stubborn_js = dir.join("stubborn.mjs");
+        std::fs::write(
+            &stubborn_js,
+            format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => writeFileSync({stubborn_note:?}, 'asked'))\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => console.log(srv.address().port))\n\
+                 setInterval(() => {{}}, 60_000)"
+            ),
+        )
+        .unwrap();
+        let body = if mode == "responsive-exit" {
+            "process.parentPort.on('message', ({ data }) => { if (data?.type === 'stop') setImmediate(() => process.exit(0)) })\n\
+             setInterval(() => {}, 60_000)"
+        } else {
+            "for (;;);"
+        };
+        let entry = bench.entry(&format!(
+            "import {{ spawn }} from 'node:child_process'\n\
+             import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+             function start(script) {{\n\
+               return new Promise((resolve) => {{\n\
+                 const c = spawn(process.execPath, [script], {{ detached: true, stdio: ['ignore', 'pipe', 'ignore'] }})\n\
+                 c.stdout.once('data', (chunk) => {{ c.stdout.destroy(); c.unref(); resolve({{ pid: c.pid, port: Number(String(chunk).trim()) }}) }})\n\
+               }})\n\
+             }}\n\
+             const polite = await start({polite_js:?})\n\
+             const stubborn = await start({stubborn_js:?})\n\
+             writeFileSync({pids_file:?} + '.tmp', JSON.stringify({{ leader: process.pid, polite, stubborn }}))\n\
+             renameSync({pids_file:?} + '.tmp', {pids_file:?})\n\
+             {body}"
+        ));
+        let mut desktop = RawBridge::under_a_desktop_of_its_own(&entry);
+        eventually("engine spawned detached groups", || pids_file.is_file());
+        let pids: Value = serde_json::from_slice(&std::fs::read(&pids_file).unwrap()).unwrap();
+        let leader = pids["leader"].as_u64().unwrap() as u32;
+        let polite_pid = pids["polite"]["pid"].as_u64().unwrap() as u32;
+        let polite_port = pids["polite"]["port"].as_u64().unwrap() as u16;
+        let stubborn_pid = pids["stubborn"]["pid"].as_u64().unwrap() as u32;
+        let stubborn_port = pids["stubborn"]["port"].as_u64().unwrap() as u16;
+        let _g_leader = NodeProcessGuard { node: node.clone(), pid: leader };
+        let _g_polite = NodeProcessGuard { node: node.clone(), pid: polite_pid };
+        let _g_stubborn = NodeProcessGuard { node: node.clone(), pid: stubborn_pid };
+        assert!(port_open(polite_port) && port_open(stubborn_port));
+
+        let _ = desktop.child.kill();
+        let _ = desktop.child.wait();
+        drop(desktop.child.stdin.take());
+
+        within(Duration::from_secs(5), &format!("{mode}: polite child drained"), || !node_pid_alive(&node, polite_pid));
+        within(Duration::from_secs(5), &format!("{mode}: stubborn child killed after grace"), || {
+            !node_pid_alive(&node, stubborn_pid)
+        });
+        within(Duration::from_secs(5), &format!("{mode}: engine ended"), || !node_pid_alive(&node, leader));
+        assert_eq!(
+            std::fs::read_to_string(&polite_note).unwrap_or_default(),
+            "drained",
+            "{mode}: polite detached child must finish draining on SIGTERM before cleaner exits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&stubborn_note).unwrap_or_default(),
+            "asked",
+            "{mode}: stubborn detached child must be asked with SIGTERM before SIGKILL"
+        );
+    }
+}
+
+#[test]
+fn more_than_256_detached_groups_are_tracked_and_ended_groups_leave_the_record() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    let bench = Bench::new("over-256-groups");
+    let node = on_path("node");
+    let pids_file = bench.root.join("pids.json");
+    let entry = bench.entry(&format!(
+        "import {{ spawn }} from 'node:child_process'\n\
+         import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+         for (let i = 0; i < 40; i += 1) {{\n\
+           const transient = spawn('/usr/bin/true', [], {{ detached: true, stdio: 'ignore' }})\n\
+           await new Promise((resolve) => transient.once('close', resolve))\n\
+         }}\n\
+         const live = []\n\
+         for (let i = 0; i < 265; i += 1) {{\n\
+           const c = spawn('/bin/sleep', ['30'], {{ detached: true, stdio: 'ignore' }})\n\
+           c.unref()\n\
+           live.push(c.pid)\n\
+         }}\n\
+         writeFileSync({pids_file:?} + '.tmp', JSON.stringify({{ leader: process.pid, live }}))\n\
+         renameSync({pids_file:?} + '.tmp', {pids_file:?})\n\
+         for (;;);"
+    ));
+    let mut desktop = RawBridge::under_a_desktop_of_its_own(&entry);
+    eventually("265 detached groups running", || pids_file.is_file());
+    let pids: Value = serde_json::from_slice(&std::fs::read(&pids_file).unwrap()).unwrap();
+    let leader = pids["leader"].as_u64().unwrap() as u32;
+    let live: Vec<u32> = pids["live"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    assert_eq!(live.len(), 265);
+    let _g_leader = NodeProcessGuard { node: node.clone(), pid: leader };
+    let _guards: Vec<_> = live.iter().map(|&pid| NodeProcessGuard { node: node.clone(), pid }).collect();
+
+    let _ = desktop.child.kill();
+    let _ = desktop.child.wait();
+    drop(desktop.child.stdin.take());
+
+    within(Duration::from_secs(5), "all 265 detached groups ended with desktop", || {
+        !node_pid_alive(&node, leader) && live.iter().all(|&pid| !node_pid_alive(&node, pid))
+    });
 }

@@ -2,7 +2,7 @@
 // (上次验签通过的缓存)→ builtin(随包内置,永不空白 B20)。模块级 signal,use-extensions 与
 // extension-hub 共同消费;refreshCatalog() 在 hub 打开时调用(main 侧另有启动预热)。
 import { createSignal } from "solid-js"
-import snapshot from "../../../resources/catalog-v2/snapshot.json"
+import snapshot from "../../../../ext/resources/catalog-v2/snapshot.json"
 import { decodePluginCatalogV2 } from "@codepuppy/kernel"
 import { catalogEntryViews } from "./catalog-entry-views"
 import type { Catalog, CatalogEntry } from "./catalog-types"

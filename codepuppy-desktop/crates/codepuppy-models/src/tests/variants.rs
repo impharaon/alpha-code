@@ -137,6 +137,7 @@ fn switching_to_a_model_without_the_variant_resets_it() {
             catalog: Some(catalog()),
             configured_providers: Vec::new(),
             local_keyed_byok_providers: Vec::new(),
+            ..CatalogFacts::default()
         }))
         .unwrap();
     let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };

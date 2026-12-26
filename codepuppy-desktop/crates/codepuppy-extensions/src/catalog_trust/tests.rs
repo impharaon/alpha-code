@@ -331,6 +331,45 @@ fn keys_rotate_through_the_committed_trust_and_revocation_holds_offline() {
     w.advance(&by_b.candidate(false)).unwrap();
 }
 
+/// Without the network there is only what was kept: the root signed none of it.
+#[test]
+fn a_kept_set_of_a_key_that_came_later_holds_through_the_trust_that_named_it() {
+    let mut w = world().committed();
+    let named = |w: &World, signer: &Key, sequence| {
+        signer.sign(&trust_doc(sequence, signer, vec![w.a.entry(false), w.b.entry(false)], vec![]))
+    };
+    let trust2 = named(&w, &w.a, 2);
+    w.advance(&w.next(trust2.clone(), 2, &w.b.clone()).candidate(true)).unwrap();
+    let trust3 = named(&w, &w.b, 3);
+    let mut last = w.next(trust3, 3, &w.b.clone());
+    (last.seq, last.adv_seq) = (3, 3);
+    let kept = last.candidate(true);
+    w.advance(&kept).unwrap();
+    assert_eq!(w.state.anchor(), Some(&trust2), "the last one the root signed");
+
+    let now = w.clock.now_utc();
+    let fresh = || CatalogTrustState::new(vec![w.a.root()]);
+    // One the root did not sign vouches for nobody.
+    let stranger = named(&w, &w.b, 2);
+    for anchor in [None, Some(&stranger)] {
+        let mut state = fresh();
+        let refused = CatalogTrustError::SignatureInvalid { document: CatalogDocument::Trust };
+        assert_eq!(state.restore(&kept, anchor, now, &FakeEd25519), Err(refused));
+        assert!(state == fresh());
+    }
+    let mut state = fresh();
+    state.restore(&kept, Some(&trust2), now, &FakeEd25519).unwrap();
+    assert_eq!(state.committed_trust().unwrap().document.sequence, 3);
+    assert_eq!(state.anchor(), Some(&trust2), "it is kept with the next one too");
+
+    // The root took the key back since, as an app says that was published later.
+    let mut state = fresh();
+    let without_b = w.a.sign(&trust_doc(4, &w.a, vec![w.a.entry(false), w.b.entry(true)], vec![]));
+    let trust = state.verify_trust(&without_b, now, CACHED, &FakeEd25519).unwrap();
+    state.commit_trust(trust);
+    assert!(state.restore(&kept, Some(&trust2), now, &FakeEd25519).is_err());
+}
+
 #[test]
 fn a_cached_set_signed_by_a_now_revoked_key_is_no_longer_served() {
     let mut w = world().committed();
@@ -844,4 +883,17 @@ fn the_bundled_production_set_verifies_under_the_built_in_key() {
     let set = CatalogTrustState::new(vec![root]).verify(&candidate, &clock, &verifier).unwrap();
     let payload: Value = serde_json::from_slice(&set.payload.body).unwrap();
     assert_eq!(payload["version"].as_str(), Some(set.metadata.target.catalog_version.as_str()));
+
+    // Kept, it is still there long after it expired; it is never taken for a fresh one, and a broken one is none.
+    let root = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY).unwrap();
+    let late = UtcTimestamp::from_epoch_millis(metadata.expires_at.epoch_millis() + 10 * 365 * 86_400_000);
+    let mut state = CatalogTrustState::new(vec![root]);
+    let expired = state.verify(&candidate, &ManualClock::starting_at(late), &verifier);
+    assert!(matches!(expired, Err(CatalogTrustError::DocumentExpired { .. })), "{expired:?}");
+    let mut broken = candidate.clone();
+    broken.payload.body.push(b' ');
+    assert!(state.restore(&broken, None, late, &verifier).is_err());
+    assert!(state.committed_trust().is_none() && state.committed_channel(ReleaseChannel::Stable).is_none());
+    assert_eq!(state.restore(&candidate, None, late, &verifier).as_ref(), Ok(&set));
+    assert!(state.last_known_good(ReleaseChannel::Stable, &ManualClock::starting_at(late), &verifier).is_ok());
 }

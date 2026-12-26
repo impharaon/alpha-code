@@ -30,12 +30,13 @@ import { DECISIONS_NOTE, capabilitiesText, criteriaText, decisionsOf, decisionsT
 import { EVIDENCE_FILE, SAMPLES, UPGRADE_FILE } from "./release"
 import { REPORT_FILE } from "./run-benchmarks"
 import { CASES_FILE } from "./verify-cases"
+import { EVIDENCE_FILE as SERVICES_FILE } from "./verify-services"
 import { EVIDENCE_FILE as JOURNEY_FILE } from "./verify-t22-t25"
 
 /** Where each finding is kept in this repository. */
 const placeOf = (receipt: string) => join(repository, dirname(receiptOf(receipt)))
 const RECORDS = {
-  ...Object.fromEntries([EVIDENCE_FILE, SAMPLES, UPGRADE_FILE].map((name) => [name, placeOf(EVIDENCE_FILE)])),
+  ...Object.fromEntries([EVIDENCE_FILE, SAMPLES, UPGRADE_FILE, SERVICES_FILE].map((name) => [name, placeOf(EVIDENCE_FILE)])),
   ...Object.fromEntries([JOURNEY_FILE, REPORT_FILE].map((name) => [name, placeOf(name)])),
   [CASES_FILE]: join(repository, dirname(CASES)),
 }
@@ -184,6 +185,7 @@ async function main() {
     if (!(await step("build", "build-candidate.ts", "--out", out, "--channel", values.channel, "--build", build))) return steps
     const bundle = join(out, build, appBundle(values.channel as Channel))
     await step("verify", "verify-candidate.ts", "--bundle", bundle, "--evidence", evidence)
+    await step("services", "verify-services.ts", "--bundle", bundle, "--evidence", evidence)
     await step("upgrade", "verify-upgrade.ts", "--released", released, "--bundle", bundle, "--evidence", join(evidence, UPGRADE_FILE))
     if (values.records && build === SHIPPED) {
       // What other checkouts have is copied from the main one, as `bin/setup` does it.

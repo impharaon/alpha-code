@@ -7,7 +7,8 @@
 //! changed by hand is refused instead of overwriting it.
 //!
 //! The user may also edit the document as the text it is ([`CapabilityEditService::replace`]): what
-//! they typed is stored byte for byte, under the same queue, revision guard and plugin seal.
+//! they typed is stored byte for byte, under the same queue and plugin seal. What was stored since
+//! they read it is brought together with it, and never written over unseen.
 //!
 //! The engine loads every entry of `plugin` and `plugins` into its own process, so no edit adds
 //! one (ADR-040#host-code); taking entries away is always allowed.
@@ -21,10 +22,15 @@ use std::sync::{Mutex, PoisonError};
 
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::jsonc::{EditError, JsoncError, parse_object, remove_member, set_member};
 use crate::sha256::revision_of;
+
+mod merge;
+
+pub use merge::ClashingPlace;
+use merge::Merged;
 
 /// The top-level capability members an edit may touch, spelled as OpenCode 2 reads them. The
 /// retired singular `agent` is never written: the engine projection reports it as a legacy
@@ -165,7 +171,24 @@ impl std::fmt::Debug for CapabilityDocument {
     }
 }
 
-/// Why an edit or read was refused. No variant carries document contents.
+/// A text that was typed over an earlier document, and what was stored since: both changed the same places.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CapabilityClash {
+    /// The document as it is stored.
+    pub stored: String,
+    /// It with every change of what was typed: in the clashing places it says what was typed. Typed over
+    /// [`Self::stored`], it is the answer to them.
+    pub text: String,
+    pub places: Vec<ClashingPlace>,
+}
+
+impl std::fmt::Debug for CapabilityClash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapabilityClash").field("places", &self.places).finish_non_exhaustive()
+    }
+}
+
+/// Why an edit or read was refused. None shows document contents when it is printed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CapabilityEditError {
     #[error("the value for `{}` does not have the required shape", key.member())]
@@ -187,6 +210,8 @@ pub enum CapabilityEditError {
     /// `current` is `None` when what is stored now has no members to show.
     #[error("the capability document changed since it was read")]
     RevisionConflict { current: Option<Box<CapabilityConfigView>> },
+    #[error("the capability document changed in the same places since it was read")]
+    Clash(Box<CapabilityClash>),
     /// `failure` is `None` when the disk said nothing and holds something else.
     #[error("the capability document could not be written")]
     WriteFailed { persisted: Option<RevisionToken>, failure: Option<MutationFailure<StorageFailure>> },
@@ -223,15 +248,27 @@ fn view_of(loaded: &Loaded) -> Result<CapabilityConfigView, CapabilityEditError>
         JsoncError::Malformed => CapabilityEditError::Malformed { revision: loaded.revision.clone() },
         JsoncError::NotAnObject => CapabilityEditError::NotAnObject { revision: loaded.revision.clone() },
     })?;
-    let values = CapabilityKey::ALL
-        .into_iter()
-        .filter_map(|key| members.get(key.member()).map(|value| (key, value.clone())))
-        .collect();
     Ok(CapabilityConfigView {
         revision: loaded.revision.clone(),
         exists: loaded.raw != RawReadOutcome::Missing,
-        values,
+        values: values_of(&members),
     })
+}
+
+fn values_of(members: &Map<String, Value>) -> BTreeMap<CapabilityKey, Value> {
+    let value = |key: CapabilityKey| members.get(key.member()).map(|value| (key, value.clone()));
+    CapabilityKey::ALL.into_iter().filter_map(value).collect()
+}
+
+/// The capability members of `text`, which is to be stored. Named twice, two readers of the file could each
+/// take another one.
+fn typed_values(text: &str) -> Result<BTreeMap<CapabilityKey, Value>, CapabilityEditError> {
+    let members = parse_object(text).map_err(|_| CapabilityEditError::InvalidText)?;
+    let is_twice = |key: CapabilityKey| matches!(remove_member(text, key.member()), Err(EditError::Duplicate(_)));
+    if CapabilityKey::ALL.into_iter().any(is_twice) {
+        return Err(CapabilityEditError::InvalidText);
+    }
+    Ok(values_of(&members))
 }
 
 fn shown(loaded: Loaded) -> CapabilityDocument {
@@ -341,29 +378,30 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         self.load().map(shown)
     }
 
-    /// Replaces the whole document with `text`, byte for byte, against `expected`. The text must be
-    /// one JSONC object, and a capability member it changes must have the shape the engine reads;
-    /// what was already stored in another shape may stay. No text gains a plugin entry: against a
-    /// stored document that cannot be parsed, every entry counts as gained.
-    pub fn replace(&self, expected: &RevisionToken, text: &str) -> Result<CapabilityDocument, CapabilityEditError> {
+    /// Stores `text`, which was typed over `base`: byte for byte while `base` is what is stored. Of what was
+    /// stored since, everything stays that `text` did not change as well; where both changed the same place
+    /// nothing is stored, and the answer says what is there. The text must be one JSONC object, and a
+    /// capability member it changes must have the shape the engine reads; what was already stored in another
+    /// shape may stay. No text gains a plugin entry: against a stored document that cannot be parsed, every
+    /// entry counts as gained.
+    pub fn replace(&self, base: &str, text: &str) -> Result<CapabilityDocument, CapabilityEditError> {
         let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let loaded = self.load()?;
-        let stored = view_of(&loaded);
-        if loaded.revision != *expected {
-            // Broken by hand since it was read, there is no view to show.
-            return Err(CapabilityEditError::RevisionConflict { current: stored.ok().map(Box::new) });
-        }
         if text == loaded.text {
             return Ok(shown(loaded));
         }
-        let stored = stored.map(|view| view.values).unwrap_or_default();
-        let next = view_of(&Loaded { raw: loaded.raw, text: text.to_owned(), revision: loaded.revision })
-            .map_err(|_| CapabilityEditError::InvalidText)?
-            .values;
-        for (key, value) in &next {
-            if matches!(remove_member(text, key.member()), Err(EditError::Duplicate(_))) {
-                return Err(CapabilityEditError::InvalidText);
+        let mut next = typed_values(text)?;
+        let mut text = text.to_owned();
+        if base != loaded.text {
+            let Merged { text: merged, places } = merge::merged(base, &text, &loaded.text);
+            if !places.is_empty() {
+                let clash = CapabilityClash { stored: loaded.text, text: merged, places };
+                return Err(CapabilityEditError::Clash(Box::new(clash)));
             }
+            (next, text) = (typed_values(&merged)?, merged);
+        }
+        let stored = view_of(&loaded).map(|view| view.values).unwrap_or_default();
+        for (key, value) in &next {
             if stored.get(key) != Some(value) && !key.accepts(value) {
                 return Err(CapabilityEditError::InvalidValue { key: *key });
             }
@@ -371,7 +409,7 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         if let Some(key) = added_plugin(&stored, &next) {
             return Err(CapabilityEditError::PluginAdditionRefused { key });
         }
-        self.commit(text.to_owned()).map(shown)
+        self.commit(text).map(shown)
     }
 }
 
@@ -704,18 +742,18 @@ mod tests {
         let shown = service.read_document().unwrap();
         assert_eq!(shown.text, USER_DOC);
         let typed = USER_DOC.replace("// pinned", "// 固定版本").replace("\"manual\"", "\"auto\"");
-        let saved = service.replace(&shown.revision, &typed).unwrap();
+        let saved = service.replace(&shown.text, &typed).unwrap();
         assert_eq!((saved.text.as_str(), service.ports.text().as_deref()), (typed.as_str(), Some(typed.as_str())));
         assert_eq!(saved.revision, revision_of(typed.as_bytes()));
         // Saving what is stored writes nothing.
-        assert_eq!(service.replace(&saved.revision, &typed).unwrap(), saved);
+        assert_eq!(service.replace(&saved.text, &typed).unwrap(), saved);
         assert_eq!(service.ports.commits(), 1);
         assert!(!format!("{saved:?}").contains("docs"), "a printed document shows none of its text");
 
         // The first save creates the document.
         let missing = CapabilityEditService::new(Memory::default());
         let empty = missing.read_document().unwrap();
-        missing.replace(&empty.revision, r#"{ "permission": "ask" }"#).unwrap();
+        missing.replace(&empty.text, r#"{ "permission": "ask" }"#).unwrap();
         assert_eq!(missing.ports.text().as_deref(), Some(r#"{ "permission": "ask" }"#));
     }
 
@@ -736,28 +774,51 @@ mod tests {
         ] {
             let service = CapabilityEditService::new(Memory::with(sealed));
             let shown = service.read_document().unwrap();
-            let refused = service.replace(&shown.revision, typed).unwrap_err();
+            let refused = service.replace(&shown.text, typed).unwrap_err();
             assert_eq!(refused, expected, "{typed}");
             assert_eq!((service.ports.text().as_deref(), service.ports.commits()), (Some(sealed), 0), "{typed}");
         }
     }
 
     #[test]
-    fn a_replacement_guards_the_revision_and_keeps_a_shape_that_was_already_stored() {
+    fn a_replacement_writes_over_nothing_unseen_and_keeps_a_shape_that_was_already_stored() {
         // The user's own retired spelling stays while they edit something else.
         let service = CapabilityEditService::new(Memory::with(r#"{ "mcp": { "docs": {} } }"#));
         let shown = service.read_document().unwrap();
         let typed = r#"{ "mcp": { "docs": {} }, "permission": "ask" }"#;
-        let saved = service.replace(&shown.revision, typed).unwrap();
-        let stale = service.replace(&shown.revision, "{}").unwrap_err();
-        let CapabilityEditError::RevisionConflict { current: Some(current) } = stale else { panic!("{stale:?}") };
-        assert_eq!((current.revision, service.ports.text().as_deref()), (saved.revision.clone(), Some(typed)));
+        let saved = service.replace(&shown.text, typed).unwrap();
+        assert_eq!((saved.text.as_str(), service.ports.text().as_deref()), (typed, Some(typed)));
 
         // Broken since it was read, it is as much a change nobody here saw, and is not written over.
         *service.ports.file.lock().unwrap() = Some(b"{ broken".to_vec());
-        let stale = service.replace(&saved.revision, "{}");
-        assert_eq!(stale, Err(CapabilityEditError::RevisionConflict { current: None }));
+        let refused = service.replace(&saved.text, "{}").unwrap_err();
+        let CapabilityEditError::Clash(clash) = &refused else { panic!("{refused:?}") };
+        assert_eq!((clash.stored.as_str(), clash.text.as_str(), clash.places.len()), ("{ broken", "{}", 1));
         assert_eq!(service.ports.text().as_deref(), Some("{ broken"));
+        assert!(!format!("{refused:?}").contains("broken"), "a printed refusal shows none of its text");
+        // Whoever saw it answers it.
+        service.replace(&clash.stored, &clash.text).unwrap();
+        assert_eq!(service.ports.text().as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn what_was_stored_since_the_document_was_read_stays() {
+        let service = CapabilityEditService::new(Memory::with(USER_DOC));
+        let base = service.read_document().unwrap().text;
+        let theirs = USER_DOC.replace(" // pinned", " // pinned\n    \"timeout\": 5000,");
+        service.replace(&base, &theirs).unwrap();
+        let saved = service.replace(&base, &USER_DOC.replace("\"manual\"", "\"auto\"")).unwrap();
+        assert_eq!(saved.text, theirs.replace("\"manual\"", "\"auto\""));
+        assert_eq!(service.ports.text(), Some(saved.text));
+
+        // A plugin the other one took out does not come back with it.
+        let service = CapabilityEditService::new(Memory::with(r#"{ "plugin": ["a@1"], "share": "manual" }"#));
+        let base = service.read_document().unwrap().text;
+        service.replace(&base, r#"{ "plugin": [], "share": "manual" }"#).unwrap();
+        let saved = service.replace(&base, r#"{ "plugin": ["a@1"], "share": "auto" }"#).unwrap();
+        assert_eq!(saved.text, r#"{ "plugin": [], "share": "auto" }"#);
+        let clash = service.replace(&base, r#"{ "share": "manual" }"#).unwrap_err();
+        assert!(matches!(clash, CapabilityEditError::Clash(_)), "{clash:?}");
     }
 
     #[test]
@@ -767,10 +828,10 @@ mod tests {
         let shown = service.read_document().unwrap();
         assert_eq!(shown.text, broken);
         // What a broken document listed cannot be proven.
-        let refused = service.replace(&shown.revision, r#"{ "plugin": ["a@1"] }"#);
+        let refused = service.replace(&shown.text, r#"{ "plugin": ["a@1"] }"#);
         assert_eq!(refused, Err(CapabilityEditError::PluginAdditionRefused { key: CapabilityKey::Plugin }));
         assert_eq!(service.ports.commits(), 0);
-        let mended = service.replace(&shown.revision, r#"{ "permission": "ask" }"#).unwrap();
+        let mended = service.replace(&shown.text, r#"{ "permission": "ask" }"#).unwrap();
         assert_eq!(service.read().unwrap().revision, mended.revision);
     }
 

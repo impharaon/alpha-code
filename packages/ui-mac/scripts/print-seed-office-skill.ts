@@ -9,7 +9,7 @@ import { readPreinstallSeed, seedPackageFiles } from "../src/main/first-party-se
 const OFFICE_PACKAGE = "package:office"
 const OFFICE_DOCS = "office-docs"
 
-const resources = resolve(import.meta.dir, "../resources")
+const resources = resolve(import.meta.dir, "../../ext/resources")
 const item = readPreinstallSeed(resources).packages.find((entry) => entry.id === OFFICE_PACKAGE)
 const skill = item?.manifest.entries.find((entry) => entry.kind === "skill" && entry.sourceName === OFFICE_DOCS)
 if (!item || !skill) {

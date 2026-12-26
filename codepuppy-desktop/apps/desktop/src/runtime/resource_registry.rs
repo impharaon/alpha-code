@@ -1707,9 +1707,11 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         state.slots.iter().filter(|(key, _)| key.kind() == kind).map(|(_, slot)| slot.state()).collect()
     }
 
-    /// Whether no resource of `kind` runs, starts or stops.
+    /// Whether no resource of `kind` runs, starts or stops. One whose start failed and that left nothing behind
+    /// is none of these.
     pub fn is_dormant(&self, kind: ResourceKind) -> bool {
-        self.states(kind).iter().all(|state| *state == RuntimeState::Dormant)
+        let state = self.lock();
+        !state.slots.iter().any(|(key, slot)| key.kind() == kind && slot.may_be_alive())
     }
 
     // ── effects ──────────────────────────────────────────────────────────────────────────────

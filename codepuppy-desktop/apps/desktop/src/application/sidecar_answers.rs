@@ -15,7 +15,7 @@
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, TryLockError, Weak};
+use std::sync::{Condvar, Weak};
 use std::time::{Duration, Instant};
 
 use codepuppy_automation::{CloudJobState, LinkedCloudJob};
@@ -24,14 +24,14 @@ use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
-    CloudCallReply, CloudCallRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
-    PackageManagerControl, PackageManagerReply, ProjectConfigSections, SkillConsentFailure, SkillConsentReply,
-    SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction,
-    VideoUnderstandReply, VideoUnderstandRequest,
+    CloudCallReply, CloudCallRequest, EngineHeartbeat, HubInstallRefusal, HubInstallReply, HubInstallRequest,
+    JsonDocument, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
+    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
-use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
+use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::cloud::{EngineCloudCall, EngineVideoAnswer, JobNews};
@@ -186,6 +186,14 @@ pub(super) struct AnswerNotes {
     extensions: AtomicBool,
     automations: AtomicBool,
     account: AtomicBool,
+    tool_rules: AtomicBool,
+}
+
+impl AnswerNotes {
+    /// Whether the rules of the tools were written since this was asked last.
+    pub(super) fn take_tool_rules(&self) -> bool {
+        self.tool_rules.swap(false, Ordering::SeqCst)
+    }
 }
 
 // ── questions other domains answer ───────────────────────────────────────────────────────────
@@ -202,11 +210,6 @@ pub trait DelegatedAnswers: Send + Sync {
 
     /// What the user decided about a skill of a connector. Never a decision of its own.
     fn skill_consent(&self, _engine: &AskingEngine, _request: &SkillConsentRequest) -> Option<SkillConsentReply> {
-        None
-    }
-
-    /// Whether the host runs the package managers of a command, or notes how that command goes.
-    fn package_manager(&self, _engine: &AskingEngine, _request: &PackageManagerControl) -> Option<PackageManagerReply> {
         None
     }
 
@@ -229,6 +232,12 @@ impl InstalledPackages {
         self.restore.run(&host);
         let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
         Some(ask(&mut host))
+    }
+
+    /// The same without a wait. `None` while somebody else asks.
+    fn glance<T>(&self, ask: impl FnOnce(&ExtensionsHost) -> T) -> Option<T> {
+        let host = self.host.upgrade()?;
+        host.try_lock().ok().map(|host| ask(&host))
     }
 }
 
@@ -284,14 +293,6 @@ impl DelegatedAnswers for HostDomains {
         let at = self.clock.now_utc();
         let reply = self.packages(|host| host.skill_consent(command, at))?;
         self.notes.extensions.store(true, Ordering::SeqCst);
-        Some(reply)
-    }
-
-    fn package_manager(&self, _engine: &AskingEngine, request: &PackageManagerControl) -> Option<PackageManagerReply> {
-        let reply = self.packages(|host| host.package_manager(request))?;
-        if matches!(request, PackageManagerControl::Authorize { .. }) {
-            self.notes.extensions.store(true, Ordering::SeqCst);
-        }
         Some(reply)
     }
 
@@ -398,15 +399,21 @@ impl SidecarAnswers {
         Self { delegated, ..self }
     }
 
-    /// The credentials of the installed packages as they count now, from memory. `None` as long as a staged
-    /// start has not read them: they are unknown then, and not none.
+    /// The credentials of the installed packages as they count now. `None` while a staged start has
+    /// not read them, the ledger is unreadable, or an enabled package secret still waits on the key store.
     pub fn package_credentials(&self) -> Option<Vec<PackageCredential>> {
-        let due = match self.packages.restore.due.try_lock() {
-            Ok(due) => *due,
-            Err(TryLockError::Poisoned(due)) => *due.into_inner(),
-            Err(TryLockError::WouldBlock) => true,
-        };
-        (!due).then(|| self.credentials.held())
+        if self.packages.restore.due.try_lock().map_or(true, |due| *due) {
+            return None;
+        }
+        if let Some(host) = self.packages.host.upgrade() {
+            let plan = host.lock().unwrap_or_else(PoisonError::into_inner).plan_secret_opens();
+            if let Some(plan) = plan {
+                host.lock().unwrap_or_else(PoisonError::into_inner).apply_secret_opens(plan.run());
+            }
+            let view = host.lock().unwrap_or_else(PoisonError::into_inner).view();
+            (!view.is_unreadable && !view.key_store_unavailable).then_some(())?;
+        }
+        Some(self.credentials.held())
     }
 
     /// The connectors that are on, with what each is started from. Waits for a staged start to read them.
@@ -415,16 +422,42 @@ impl SidecarAnswers {
         self.packages.ask(|host| host.launches())
     }
 
+    /// Whether a connector of an installed package runs in a container, whether that package is on or not.
+    pub(crate) fn has_a_contained_connector(&self) -> bool {
+        self.packages.ask(|host| host.has_a_contained_connector()) == Some(true)
+    }
+
+    /// The programs of the user the installed `package` says it needs.
+    pub(crate) fn programs_needed_by(&self, package: &codepuppy_storage::RuntimePackage) -> Vec<String> {
+        self.packages.ask(|host| host.programs_needed_by(package)).unwrap_or_default()
+    }
+
     /// Calls `moved` whenever a credential of the packages is added, replaced or taken away. It must not
     /// wait for anything.
     pub fn watch_package_credentials(&self, moved: impl Fn() + Send + Sync + 'static) {
         self.credentials.watch(moved);
     }
 
-    /// Opens the ledger of the packages for an engine that starts before the host needed it. Reads the
-    /// disk, so never on the UI thread.
-    pub fn read_packages(&self, admitted: &AdmittedAnswer) {
-        self.extensions(admitted, |_| ());
+    /// What the user changed about the abilities the engine brings itself, as its configuration says it. Opens
+    /// the ledger of the packages for an engine that starts before the host needed it. Reads the disk, so never
+    /// on the UI thread.
+    pub fn builtin_config(&self, admitted: &AdmittedAnswer) -> Map<String, Value> {
+        self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
+    }
+
+    /// See [`ExtensionsHost::tell_nothing_installed`].
+    pub fn tell_nothing_installed(&self, admitted: &AdmittedAnswer) {
+        self.extensions(admitted, |host| host.tell_nothing_installed());
+    }
+
+    /// Every engine that runs works by the packages as they were with `change`, or none runs.
+    pub fn packages_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
+        self.take_in(admitted, |host| host.engine_loaded(change));
+    }
+
+    /// An engine that runs could not load the packages as they were with `change`.
+    pub fn packages_not_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
+        self.take_in(admitted, |host| host.engine_failed(change));
     }
 
     /// The leave to answer a question that arrives now; `None` while the data root is cleared.
@@ -436,7 +469,17 @@ impl SidecarAnswers {
     /// answer, the host is gone or its data root is being cleared. A cloud tool is answered once the
     /// cloud has.
     pub fn answer(&self, engine: &AskingEngine, asked: &SidecarInbound) -> Option<HostReply> {
-        self.answer_admitted(&self.admit()?, engine, asked)
+        self.answer_request(engine, 0, asked)
+    }
+
+    /// [`Self::answer`] carrying the wire frame id `request_id` so an in-flight cloud call can be
+    /// cancelled by `(engine.generation, request_id)`.
+    pub fn answer_request(&self, engine: &AskingEngine, request_id: u64, asked: &SidecarInbound) -> Option<HostReply> {
+        if let SidecarInbound::CloudCallCancelled { request } = asked {
+            self.cancel_cloud_call(engine.generation, *request);
+            return None;
+        }
+        self.answer_admitted_request(&self.admit()?, engine, request_id, asked)
     }
 
     /// [`Self::answer`] to a question that was admitted as it arrived.
@@ -446,17 +489,57 @@ impl SidecarAnswers {
         engine: &AskingEngine,
         asked: &SidecarInbound,
     ) -> Option<HostReply> {
+        self.answer_admitted_request(admitted, engine, 0, asked)
+    }
+
+    /// [`Self::answer_admitted`] carrying the wire frame id `request_id`.
+    pub fn answer_admitted_request(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: &AskingEngine,
+        request_id: u64,
+        asked: &SidecarInbound,
+    ) -> Option<HostReply> {
+        let (reply, handover) = self.answer_admitted_pipe(admitted, engine, request_id, asked);
+        if let Some(id) = handover {
+            self.note_cloud_handed_over(admitted, &id);
+        }
+        reply
+    }
+
+    /// [`Self::answer_admitted_request`] for a real sidecar pipe caller, returning any paid cloud
+    /// request id whose removal from `PendingRuns` must wait until `SidecarReply::send` succeeds.
+    pub fn answer_admitted_pipe(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: &AskingEngine,
+        request_id: u64,
+        asked: &SidecarInbound,
+    ) -> (Option<HostReply>, Option<RequestId>) {
+        if let SidecarInbound::CloudCall(request) = asked {
+            let (reply, handover) = self.cloud_call(admitted, engine, request_id, request);
+            return (Some(HostReply::CloudCall(reply)), handover);
+        }
+        (self.answer_admitted_non_cloud(admitted, engine, asked), None)
+    }
+
+    /// Marks a paid synchronous cloud answer as handed over once the engine pipe accepted the reply.
+    pub fn note_cloud_handed_over(&self, admitted: &AdmittedAnswer, request_id: &RequestId) {
+        if admitted.is_current() {
+            admitted.answering(|| self.cloud.note_handed_over(request_id));
+        }
+    }
+
+    fn answer_admitted_non_cloud(
+        &self,
+        admitted: &AdmittedAnswer,
+        engine: &AskingEngine,
+        asked: &SidecarInbound,
+    ) -> Option<HostReply> {
         let fence = engine.fence.as_ref();
         Some(match asked {
             SidecarInbound::WriteProbe(probe) => HostReply::WriteProbe(self.writes.write_probe(probe, fence)),
             SidecarInbound::WriteScope(request) => HostReply::WriteScope(self.writes.write_scope(request, fence)),
-            SidecarInbound::ProjectConfigView(request) => {
-                // The host reads none of a project's own configuration, so it has no section to hand on.
-                let sections = ProjectConfigSections::default();
-                HostReply::ProjectConfigView(
-                    self.extensions(admitted, |host| host.project_config_view(&request.directory, sections))?,
-                )
-            }
             SidecarInbound::HostCodeBegin(request) => {
                 let at = self.clock.now_utc();
                 let reply = self.extensions(admitted, |host| host.host_code_begin(engine.generation, request, at))?;
@@ -483,24 +566,30 @@ impl SidecarAnswers {
                 HostReply::PackageSource(self.extensions(admitted, |host| host.package_source())?)
             }
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
-            SidecarInbound::CloudCall(request) => HostReply::CloudCall(self.cloud_call(admitted, engine, request)),
+            SidecarInbound::CloudCall(_) => return None,
+            SidecarInbound::CloudCallCancelled { request } => {
+                self.cancel_cloud_call(engine.generation, *request);
+                return None;
+            }
             SidecarInbound::HubInstall(request) => {
                 HostReply::HubInstall(admitted.answering(|| self.delegated.install(engine, request))?)
             }
             SidecarInbound::SkillConsent(request) => {
                 HostReply::SkillConsent(admitted.answering(|| self.delegated.skill_consent(engine, request))?)
             }
-            SidecarInbound::PackageManager(request) => {
-                HostReply::PackageManager(admitted.answering(|| self.delegated.package_manager(engine, request))?)
-            }
             SidecarInbound::VideoUnderstand(request) => {
                 HostReply::VideoUnderstand(admitted.answering(|| self.delegated.video(engine, request))?)
             }
             // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
+            | SidecarInbound::Document(_)
+            | SidecarInbound::DocumentCancelled { .. }
+            | SidecarInbound::OfficeTried(_)
+            | SidecarInbound::CheckAdmitted { .. }
             | SidecarInbound::Credentials
             | SidecarInbound::Unfence(_)
             | SidecarInbound::NetworkActivity(_)
+            | SidecarInbound::PackageManager(_)
             | SidecarInbound::ToolPolicyWrite(_)
             | SidecarInbound::Ready(_)
             | SidecarInbound::Heartbeat(_)
@@ -508,25 +597,31 @@ impl SidecarAnswers {
             | SidecarInbound::UnattendedAck(_)
             | SidecarInbound::CredentialsUnavailable
             | SidecarInbound::CredentialsPublished(_)
+            | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
-            | SidecarInbound::FolderReady(_) => return None,
+            | SidecarInbound::FolderReady(_)
+            // The start of a connector is the composition's: it knows the installation and the way out.
+            | SidecarInbound::ConnectorLaunch(_)
+            | SidecarInbound::LaunchChanged(_)
+            | SidecarInbound::LaunchEnded { .. }
+            | SidecarInbound::PinnedFileCancelled { .. } => return None,
         })
     }
 
-    /// Whether the one call `request` asks about leaves the fence of `engine`. `lineage` is the session
-    /// that makes the call and the ones it works for, as the engine itself names them, or `None` when it
-    /// does not; `sessions` is what the host knows of them by the time they are known.
+    /// Whether the one call `request` asks about leaves the fence of `engine`. `origin` is the step it goes back to as
+    /// the engine itself names it, or `None` when it does not; `sessions` is what the host knows of its chat by then.
     pub fn unfence(
         &self,
         admitted: &AdmittedAnswer,
         engine: &AskingEngine,
         request: &UnfenceRequest,
-        lineage: impl FnOnce() -> Option<Vec<SessionId>>,
+        origin: impl FnOnce() -> Option<WorkOrigin>,
         sessions: impl FnOnce() -> EngineSessions,
     ) -> UnfenceReply {
-        let registered = request.session.generation == engine.generation.get();
-        let lineage = if registered { lineage() } else { None };
-        let decided = sessions().may_leave_fence(&request.tool, &lineage.unwrap_or_default());
+        let is_its_own = request.session.generation == engine.generation.get();
+        let origin = is_its_own.then(origin).flatten().ok_or(UnfenceRefusal::UnknownSession);
+        // What the host knows of the chat is looked at last: the user may have taken it back meanwhile.
+        let decided = origin.and_then(|origin| sessions().may_step_leave_fence(&request.tool, &origin));
         // The data root may have been emptied, and every choice with it.
         UnfenceReply(decided.and(if admitted.is_current() { Ok(()) } else { Err(UnfenceRefusal::UnknownSession) }))
     }
@@ -541,24 +636,68 @@ impl SidecarAnswers {
         if !admitted.is_current() {
             return ToolPolicyWriteReply::failed("the data of this application was reset meanwhile");
         }
-        write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening)
+        let written = write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening);
+        self.notes.tool_rules.store(true, Ordering::SeqCst);
+        written
     }
 
-    /// The engine of `generation` ended without being asked to. What it had loaded of the packages
-    /// may have brought it down, and one that keeps doing so is not loaded again.
-    pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
-        // While the data root is cleared there is nothing of a package left to find.
+    /// Whether the engine of `generation` has code of a package in it. Waits for nothing: `None` when that cannot be told
+    /// at this moment.
+    pub fn runs_code(&self, generation: EngineGeneration) -> Option<bool> {
+        self.packages.glance(|host| host.runs_code(generation))
+    }
+
+    /// Stops waiting on retries and look-ups for one in-flight cloud call identified by `(generation, request_id)`.
+    pub fn cancel_cloud_call(&self, generation: EngineGeneration, request_id: u64) {
+        self.cloud.cancel_call(generation, request_id);
+    }
+
+    /// Stops waiting on retries and look-ups for every in-flight cloud call of `generation`.
+    pub fn cancel_engine_cloud_calls(&self, generation: EngineGeneration) {
+        self.cloud.cancel_engine(generation);
+    }
+
+    /// The host has the engine of `generation` end. Whatever becomes of what it had loaded of the packages, none of
+    /// them is to blame.
+    pub fn engine_let_go(&self, generation: EngineGeneration) {
+        self.cloud.cancel_engine(generation);
+        // A clear takes what is recorded about it along.
         if let Some(admitted) = self.admit() {
-            self.engine_broke_admitted(&admitted, generation, reason);
+            self.extensions(&admitted, |host| host.host_code_let_go(generation));
         }
     }
 
-    /// [`Self::engine_broke`] for an end that was admitted as it was heard of.
-    pub fn engine_broke_admitted(&self, admitted: &AdmittedAnswer, generation: EngineGeneration, reason: TripReason) {
+    /// The engine of `generation` ended without being asked to, or nothing came from it any more. What it had loaded of
+    /// the packages may have done that, and one that keeps doing so is not loaded again.
+    pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
+        self.cloud.cancel_engine(generation);
+        // While the data root is cleared there is nothing of a package left to find.
+        let Some(admitted) = self.admit() else { return };
         let report = CrashReport { generation, attempt: None, reason };
-        if self.extensions(admitted, |host| host.host_code_crashed(&report, self.clock.as_ref())).is_some() {
+        if self.extensions(&admitted, |host| host.host_code_crashed(&report, self.clock.as_ref())).is_some() {
             self.notes.extensions.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// `engine` says with a sign of life which published list of the packages it goes by and which plugins it did not
+    /// run. Returns whether the host could take it in.
+    pub fn engine_says(&self, admitted: &AdmittedAnswer, engine: EngineGeneration, beat: &EngineHeartbeat) -> bool {
+        self.take_in(admitted, |host| {
+            beat.refusals.iter().fold(host.list_read(engine, beat.revision), |is_news, one| {
+                let code = (&one.package_id, one.scope_key.as_str(), one.entry_id.as_str());
+                host.code_refused(engine, code, one.code) || is_news
+            })
+        })
+    }
+
+    /// Has the packages `take` in what an engine says of them. The pages hear of it when it is news. Returns whether
+    /// they could.
+    fn take_in(&self, admitted: &AdmittedAnswer, take: impl FnOnce(&mut ExtensionsHost) -> bool) -> bool {
+        let is_news = self.extensions(admitted, take);
+        if is_news == Some(true) {
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
+        is_news.is_some()
     }
 
     fn extensions<T>(&self, admitted: &AdmittedAnswer, ask: impl FnOnce(&mut ExtensionsHost) -> T) -> Option<T> {
@@ -569,11 +708,12 @@ impl SidecarAnswers {
         &self,
         admitted: &AdmittedAnswer,
         engine: &AskingEngine,
+        request_id: u64,
         request: &CloudCallRequest,
-    ) -> CloudCallReply {
+    ) -> (CloudCallReply, Option<RequestId>) {
         // The cloud domain sends and records on this thread.
-        let called = admitted.answering(|| self.cloud.call(engine.account_epoch, request));
-        let EngineCloudCall { reply, news, credentials_moved } = called;
+        let EngineCloudCall { reply, news, credentials_moved, handover } =
+            admitted.answering(|| self.cloud.call_for(engine.generation, request_id, engine.account_epoch, request));
         if let Some(news) = news
             && admitted.is_current()
         {
@@ -584,7 +724,7 @@ impl SidecarAnswers {
         if credentials_moved {
             self.notes.account.store(true, Ordering::SeqCst);
         }
-        reply
+        (reply, handover)
     }
 
     fn record_job(&self, session: &str, news: JobNews) {
@@ -594,13 +734,12 @@ impl SidecarAnswers {
         // What could not be written stays part of the state and is written with the next change.
         match news {
             JobNews::Accepted(job) => {
-                let Ok(session) = SessionId::new(session) else { return };
-                let job = LinkedCloudJob { job, state: CloudJobState::Queued, steps: None };
-                host.record_cloud_job(&session, job, ids, clock).ok();
+                if let Ok(session) = SessionId::new(session) {
+                    let linked = LinkedCloudJob { job, state: CloudJobState::Queued, steps: None };
+                    drop(host.record_cloud_job(&session, linked, ids, clock));
+                }
             }
-            JobNews::Status(status) => {
-                host.record_cloud_progress(&linked(&status), ids, clock).ok();
-            }
+            JobNews::Status(status) => drop(host.record_cloud_progress(&linked(&status), ids, clock)),
         }
         self.notes.automations.store(true, Ordering::SeqCst);
     }
@@ -654,11 +793,11 @@ impl HostCore {
     /// Shows what engines were told since the last look. Returns whether anything changed already.
     pub(super) fn show_answered(&mut self) -> bool {
         self.reread_ledgers();
-        let account = self.cloud.answered().account.swap(false, Ordering::SeqCst);
-        if account {
+        let moved = self.cloud.answered().account.swap(false, Ordering::SeqCst);
+        if moved {
             self.publish_account();
         }
-        account
+        moved
     }
 
     /// Reads the ledgers again that are not what the windows show any more, each on its own lane and in
@@ -666,7 +805,6 @@ impl HostCore {
     pub(super) fn reread_ledgers(&mut self) -> bool {
         let notes = Arc::clone(self.cloud.answered());
         if notes.extensions.swap(false, Ordering::SeqCst) {
-            // A lane that is full is asked again.
             notes.extensions.fetch_or(!self.reread_extensions(), Ordering::SeqCst);
         }
         if notes.automations.swap(false, Ordering::SeqCst) {
@@ -801,10 +939,6 @@ mod tests {
             self.1.lock().unwrap().push(ANSWERING.get());
             Some(HubInstallReply::ACCEPTED)
         }
-
-        fn package_manager(&self, _: &AskingEngine, request: &PackageManagerControl) -> Option<PackageManagerReply> {
-            matches!(request, PackageManagerControl::Finish { .. }).then_some(PackageManagerReply::NOTED)
-        }
     }
 
     fn install() -> SidecarInbound {
@@ -813,10 +947,6 @@ mod tests {
             "ref": { "kind": "id", "id": "package:video" }, "scope": "all-projects",
         });
         SidecarInbound::HubInstall(serde_json::from_value(request).unwrap())
-    }
-
-    fn package_manager(request: serde_json::Value) -> SidecarInbound {
-        SidecarInbound::PackageManager(serde_json::from_value(request).unwrap())
     }
 
     fn video(action: serde_json::Value) -> SidecarInbound {
@@ -845,16 +975,9 @@ mod tests {
     #[test]
     fn what_belongs_to_another_domain_is_answered_by_it_for_the_data_root_it_was_asked_about() {
         let host = host(&place("delegated"));
-        let finish = package_manager(serde_json::json!({ "op": "finish", "executionID": "x" }));
-        let bind = package_manager(serde_json::json!({ "op": "bind", "executionID": "x", "pid": 7 }));
         let packages = Arc::<Packages>::default();
         let answers = host.sidecar_answers().delegating_to(packages.clone());
         assert_eq!(answers.answer(&engine(), &install()), Some(HostReply::HubInstall(HubInstallReply::ACCEPTED)));
-        assert_eq!(
-            answers.clone().answer(&engine(), &finish),
-            Some(HostReply::PackageManager(PackageManagerReply::NOTED))
-        );
-        assert_eq!(answers.answer(&engine(), &bind), None);
         assert_eq!(*packages.0.lock().unwrap(), ["install_0001 for 3"]);
         answers.gate.shut().data_root_emptied();
         answers.answer(&engine(), &install()).unwrap();
@@ -885,44 +1008,6 @@ mod tests {
         answers.gate.shut().data_root_emptied();
         assert_eq!(answers.answer_admitted(&before, &engine(), &video(cut(|_| ()))), None);
         assert_eq!(answers.answer_admitted(&before, &engine(), &install()), None);
-    }
-
-    #[test]
-    fn a_shell_command_keeps_its_fence_and_one_the_user_approved_for_outside_is_named() {
-        let host = host(&place("package-manager"));
-        let answers = host.sidecar_answers();
-        // `PackageManagerAuthorization` of `packages/plugin/src/codepuppy-package-manager.ts`.
-        let authorize = |approved: serde_json::Value| {
-            package_manager(serde_json::json!({ "op": "authorize", "input": {
-                "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "fenced": true,
-                "command": "npm install -g typescript", "cwd": "/work/repo", "shell": "/bin/zsh",
-                "approvedCommands": approved,
-            } }))
-        };
-        let answer = |asked: &SidecarInbound| match answers.answer(&engine(), asked) {
-            Some(HostReply::PackageManager(reply)) => reply,
-            other => panic!("{other:?}"),
-        };
-        let shown = || {
-            host.flush_background();
-            host.core.borrow().extensions.view().unserved_shell.clone()
-        };
-        assert_eq!(answer(&authorize(serde_json::json!([]))), PackageManagerReply::UNAVAILABLE);
-        assert_eq!(shown(), None, "nothing was to run outside");
-        let approved = serde_json::json!([["npm", "install", "-g", "typescript"]]);
-        assert_eq!(answer(&authorize(approved)), PackageManagerReply::UNAVAILABLE);
-        assert_eq!(shown().as_deref(), Some("npm install -g typescript"));
-        let window = host.open_window(Surface::Customization).window();
-        host.customization_action(window, CustomizationAction::DismissUnserved).unwrap();
-        assert_eq!(shown(), None, "the user read it");
-        let bind = package_manager(serde_json::json!({ "op": "bind", "executionID": "x", "pid": 7 }));
-        assert_eq!(answer(&bind), PackageManagerReply::UNAVAILABLE, "nothing was handed out to bind to");
-        for ended in [
-            serde_json::json!({ "op": "finish", "executionID": "x" }),
-            serde_json::json!({ "op": "cancel", "executionID": "x", "reason": "timeout" }),
-        ] {
-            assert_eq!(answer(&package_manager(ended)), PackageManagerReply::NOTED);
-        }
     }
 
     #[test]
@@ -1001,13 +1086,27 @@ mod tests {
         };
         let unfence = |admitted: &AdmittedAnswer, generation: u64| {
             let mut sessions = EngineSessions::default();
-            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT));
+            sessions.prompted(
+                &chat,
+                Some(codepuppy_contracts::permissions::PermissionTier::FullUnsandboxed),
+                Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT),
+                None,
+            );
             let request: UnfenceRequest = serde_json::from_value(serde_json::json!({
                 "id": "u-1", "messageID": "msg_1", "callID": "call_1", "tool": "shell",
                 "session": { "generation": generation, "sessionID": "ses_1", "directory": "/work" },
             }))
             .unwrap();
-            answers.unfence(admitted, &engine(), &request, || Some(vec![chat.clone()]), || sessions).0
+            let origin = |agent: &str| {
+                Some(WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true, prompt: None })
+            };
+            let by_step = |origin: Option<WorkOrigin>| {
+                answers.unfence(admitted, &engine(), &request, || origin, || sessions.clone()).0
+            };
+            // `steps`: a step from before the user took the chat out, and one the engine does not name.
+            assert!(by_step(origin("codepuppy-ask")).is_err());
+            assert_eq!(by_step(None), Err(UnfenceRefusal::UnknownSession));
+            by_step(origin(codepuppy_permissions::unfence::UNSANDBOXED_AGENT))
         };
         let before = answers.admit().unwrap();
         assert_eq!((unfence(&before, 3), unfence(&before, 2)), (Ok(()), Err(UnfenceRefusal::UnknownSession)));

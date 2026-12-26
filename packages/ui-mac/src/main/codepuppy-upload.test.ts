@@ -343,7 +343,7 @@ describe("main upload admission and one-shot consent", () => {
 
 test("video uses the same sender and tenant bound consent state and retains the original sensitive path",async()=>{
   const {createVideoUploadSnapshot}=await import("./codepuppy-upload-manifest")
-  const {fileDigest}=await import("../../resources/video-mcp/cache")
+  const {fileDigest}=await import("../../../ext/resources/video-mcp/cache")
   const file=join(import.meta.dir,"fixtures/video/platform-sample.mp4")
   const snapshot=await createVideoUploadSnapshot({directory:"/project",path:file,originalPath:"/project/.ssh/recording.mp4",bytes:await Bun.file(file).size,sha256:await fileDigest(file),mime:"video/mp4"},"tenant-a")
   let tenant="tenant-a",sent=0

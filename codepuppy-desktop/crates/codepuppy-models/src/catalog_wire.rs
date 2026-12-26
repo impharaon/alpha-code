@@ -232,6 +232,8 @@ pub fn byok_adapter(id: &str) -> Option<&'static ByokAdapter> {
 /// Per-model facts the picker shows next to a model.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelTraits {
+    /// The vendor whose mark it has, as the catalog names it.
+    pub brand: Option<String>,
     /// The reasoning badge.
     pub reasoning: bool,
     pub image_input: bool,
@@ -643,6 +645,49 @@ pub fn decode_byok_catalog_v2(text: &str) -> Result<ByokCatalogV2, CatalogWireEr
     Ok(ByokCatalogV2 { catalog_version: wire.catalog_version, published_at: wire.published_at, providers })
 }
 
+/// The list of direct providers this build comes with, for the time before a newer one was fetched.
+pub fn packaged_byok_catalog() -> Option<ByokCatalogV2> {
+    decode_byok_catalog_v2(include_str!("../assets/byok-catalog.json")).ok().map(ByokCatalogV2::with_adapters_only)
+}
+
+impl PlatformCatalogV4 {
+    /// The model that is called `id`.
+    pub fn model(&self, id: &str) -> Option<&PlatformModelV4> {
+        self.models.iter().find(|model| model.id.as_str() == id)
+    }
+}
+
+impl ByokCatalogEntryV2 {
+    /// The model that is called `id`.
+    pub fn model(&self, id: &str) -> Option<&ByokModelV2> {
+        self.models.iter().find(|model| model.id.as_str() == id)
+    }
+
+    /// The one a test of the provider asks.
+    pub fn tested(&self) -> Option<&ModelId> {
+        self.models.first().map(|model| &model.id)
+    }
+}
+
+impl ByokCatalogV2 {
+    /// The provider that is called `id`.
+    pub fn provider(&self, id: &str) -> Option<&ByokCatalogEntryV2> {
+        self.providers.iter().find(|provider| provider.id.as_str() == id)
+    }
+
+    /// Without the providers this build has no adapter for: no key of theirs could go anywhere.
+    fn with_adapters_only(mut self) -> Self {
+        self.providers.retain(|provider| byok_adapter(provider.id.as_str()).is_some());
+        self
+    }
+
+    /// This list as it is taken in the place of `current`; `None` when it is not newer than that one.
+    pub fn in_place_of(self, current: Option<&Self>) -> Option<Self> {
+        let is_newer = current.is_none_or(|current| self.catalog_version > current.catalog_version);
+        is_newer.then(|| self.with_adapters_only())
+    }
+}
+
 // ── projection onto the resolution inputs ───────────────────────────────────────────────────
 
 /// BYOK catalog providers that have a built-in adapter, with their per-model variant names.
@@ -693,6 +738,7 @@ pub fn model_traits_index(platform: Option<&PlatformCatalogV4>, byok: Option<&By
     let mut index = ModelTraitsIndex::default();
     for model in platform.map(|platform| platform.models.as_slice()).unwrap_or_default() {
         let traits = ModelTraits {
+            brand: Some(model.brand.clone()),
             reasoning: model.reasoning_badge,
             image_input: model.capabilities.image_input,
             limits: Some(model.limits),
@@ -702,8 +748,12 @@ pub fn model_traits_index(platform: Option<&PlatformCatalogV4>, byok: Option<&By
     let providers = byok.map(|byok| byok.providers.as_slice()).unwrap_or_default();
     for provider in providers.iter().filter(|provider| byok_adapter(provider.id.as_str()).is_some()) {
         for model in &provider.models {
-            let traits =
-                ModelTraits { reasoning: model.reasoning, image_input: model.image_input, limits: Some(model.limits) };
+            let traits = ModelTraits {
+                brand: Some(provider.brand.clone()),
+                reasoning: model.reasoning,
+                image_input: model.image_input,
+                limits: Some(model.limits),
+            };
             index.byok.insert((provider.id.clone(), model.id.clone()), traits);
         }
     }

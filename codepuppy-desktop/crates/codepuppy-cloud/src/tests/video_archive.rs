@@ -5,7 +5,7 @@ use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor, Redacted, Sha256Digest, UtcTimestamp};
 
-use super::{FakeAccount, Harness, epoch, job};
+use super::{FakeAccount, Harness, account, epoch, job};
 use crate::DomainError;
 use crate::jobs::{CloudAnswer, CloudJobService, DispatchOutcome, ReconcileFinding};
 use crate::limits::{CheckedLimits, PayloadRejection};
@@ -16,9 +16,10 @@ use crate::tools::{
 use crate::video_archive::{
     ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass,
     ChatArchiveCoordinator, ChatArchiveTurn, ContentBlockSource, CursorStep, KeywordHit, LedgerAmount, LedgerCursor,
-    LedgerKind, ModerationKeyword, ModerationKeywordStore, ModerationRefresh, ModerationVerdict, SourceRange,
-    VideoCloudRecovery, VideoPlan, VideoSource, WalletTicketExchange, classify_archive_response, classify_content,
-    decode_keywords_response, decode_ledger_page, match_keywords,
+    LedgerKind, LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationRefresh, ModerationVerdict,
+    SourceRange, SpendSource, VideoCloudRecovery, VideoPlan, VideoSource, WalletTicketExchange,
+    classify_archive_response, classify_content, daily_spend, decode_keywords_response, decode_ledger_page,
+    match_keywords, spend_sources,
 };
 
 /// `vendor/alpha-platform/contracts/v1/fixtures/video-understanding/result.json` (`value`).
@@ -83,10 +84,10 @@ fn video_jobs_resume_after_a_restart_and_finished_footage_is_not_paid_for_twice(
 
     let mut recovery = VideoCloudRecovery::new(8);
     let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
-    let resumable = recovery.resumable(&restarted, epoch(1));
+    let resumable = recovery.resumable(&restarted, &account(1));
     assert_eq!(resumable.len(), 1);
     assert_eq!((resumable[0].job.clone(), resumable[0].source), (job("job_video"), clip()));
-    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
+    assert_eq!(recovery.plan(&restarted, &account(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
 
     let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
     let mismatched = VIDEO_RESULT.replace("\"end_ms\": 3000", "\"end_ms\": 1000");
@@ -99,8 +100,8 @@ fn video_jobs_resume_after_a_restart_and_finished_footage_is_not_paid_for_twice(
     let transcript = recovery.complete(&restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
     assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
     assert!(restarted.runs().is_empty());
-    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::UseCached(transcript));
-    assert_eq!(recovery.plan(&restarted, epoch(1), &other_range), VideoPlan::Dispatch);
+    assert_eq!(recovery.plan(&restarted, &account(1), &clip()), VideoPlan::UseCached(transcript));
+    assert_eq!(recovery.plan(&restarted, &account(1), &other_range), VideoPlan::Dispatch);
     assert_eq!(h.transport.send_count(), 1);
 }
 
@@ -118,14 +119,14 @@ fn another_accounts_video_job_is_never_resumed() {
     let mut recovery = VideoCloudRecovery::new(1);
     let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
     restarted.recover_on_startup(&h.ctx());
-    assert!(recovery.resumable(&restarted, epoch(2)).is_empty());
-    assert_eq!(recovery.plan(&restarted, epoch(2), &clip()), VideoPlan::Dispatch);
+    assert!(recovery.resumable(&restarted, &account(2)).is_empty());
+    assert_eq!(recovery.plan(&restarted, &account(2), &clip()), VideoPlan::Dispatch);
     assert_eq!(
         recovery.complete(&restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()),
         Err(DomainError::StaleEpoch)
     );
-    assert!(recovery.cached(epoch(1), &clip()).is_none());
-    assert!(recovery.cached(epoch(2), &clip()).is_none());
+    assert!(recovery.cached(&account(1), &clip()).is_none());
+    assert!(recovery.cached(&account(2), &clip()).is_none());
 }
 
 fn ambiguous_timeout() -> Result<CloudAnswer, codepuppy_contracts::primitives::MutationFailure<crate::CloudFailure>> {
@@ -156,12 +157,16 @@ fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatc
         VideoPlan::ReconcileByRequestId { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() };
 
     let recovery = VideoCloudRecovery::new(8);
-    assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), reconcile, "asking again never mints a billable request");
+    assert_eq!(recovery.plan(&jobs, &account(1), &clip()), reconcile, "asking again never mints a billable request");
     let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
-    assert_eq!(VideoCloudRecovery::new(8).plan(&restarted, epoch(1), &clip()), reconcile, "nor after a restart");
+    assert_eq!(VideoCloudRecovery::new(8).plan(&restarted, &account(1), &clip()), reconcile, "nor after a restart");
     let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
-    assert_eq!(recovery.plan(&restarted, epoch(1), &other_range), VideoPlan::Dispatch);
-    assert_eq!(recovery.plan(&restarted, epoch(2), &clip()), VideoPlan::Dispatch, "another account owns nothing here");
+    assert_eq!(recovery.plan(&restarted, &account(1), &other_range), VideoPlan::Dispatch);
+    assert_eq!(
+        recovery.plan(&restarted, &account(2), &clip()),
+        VideoPlan::Dispatch,
+        "another account owns nothing here"
+    );
 
     // Only a read-only lookup proving the platform never received the request allows a resend,
     // and the resend keeps the request id and the idempotency key.
@@ -171,14 +176,14 @@ fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatc
         DispatchOutcome::NotReceived { request_id: request_id.clone() }
     );
     assert_eq!(
-        recovery.plan(&restarted, epoch(1), &clip()),
+        recovery.plan(&restarted, &account(1), &clip()),
         VideoPlan::ResendNotReceived { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() }
     );
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
-    restarted.resend_not_received(&request_id, &video_call(clip()), &planner, &h.ctx()).unwrap();
+    restarted.send_again(&request_id, &video_call(clip()), &planner, &h.ctx()).unwrap();
     let resent = h.transport.sent(1);
     assert_eq!((resent.request_id(), resent.idempotency_key()), (&request_id, Some(&idempotency_key)));
-    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
+    assert_eq!(recovery.plan(&restarted, &account(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
     assert_eq!(h.transport.send_count(), 2);
     assert_eq!(h.transport.lookup_count(), 2);
 }
@@ -191,7 +196,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
     let document = PendingRunsDocument {
         runs: vec![PendingRun {
             request_id: request_id.clone(),
-            epoch: epoch(1),
+            account: account(1),
             tool: FirstPartyCloudTool::VideoUnderstand,
             idempotency_key: IdempotencyKey::for_request(&request_id),
             created_at: UtcTimestamp::from_epoch_millis(1),
@@ -199,13 +204,19 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             state: PendingState::PreCommitted,
             video: Some(clip()),
             asked_by: Vec::new(),
+            order: None,
+            stop_wanted: false,
+            caller: None,
+            extra_callers: Vec::new(),
+            attempts: 0,
+            awaiting_handover: false,
         }],
         ..PendingRunsDocument::default()
     };
     h.storage.put(CloudStateFile::PendingRuns, &serde_json::to_vec(&document).unwrap());
     let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
     assert_eq!(
-        VideoCloudRecovery::new(1).plan(&jobs, epoch(1), &clip()),
+        VideoCloudRecovery::new(1).plan(&jobs, &account(1), &clip()),
         VideoPlan::ReconcileByRequestId {
             request_id: request_id.clone(),
             idempotency_key: IdempotencyKey::for_request(&request_id)
@@ -226,18 +237,14 @@ fn a_transcript_is_only_served_to_the_account_that_paid_for_it() {
     let mut recovery = VideoCloudRecovery::new(8);
     let transcript = recovery.complete(&jobs, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
 
-    assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), VideoPlan::UseCached(transcript.clone()));
+    assert_eq!(recovery.plan(&jobs, &account(1), &clip()), VideoPlan::UseCached(transcript.clone()));
     assert_eq!(
-        recovery.plan(&jobs, epoch(2), &clip()),
+        recovery.plan(&jobs, &account(2), &clip()),
         VideoPlan::Dispatch,
         "account B never sees account A's footage"
     );
-    assert!(recovery.cached(epoch(2), &clip()).is_none());
-    assert_eq!(recovery.cached(epoch(1), &clip()), Some(&transcript));
-
-    h.account.switch_to(2);
-    recovery.account_changed(epoch(2));
-    assert!(recovery.cached(epoch(1), &clip()).is_none(), "an earlier account's transcripts are dropped");
+    assert!(recovery.cached(&account(2), &clip()).is_none());
+    assert_eq!(recovery.cached(&account(1), &clip()), Some(&transcript));
 }
 
 fn turn(text: &str) -> ChatArchiveTurn {
@@ -491,6 +498,108 @@ fn ledger_pages_decode_into_integer_money_and_page_by_sequence() {
     );
 }
 
+/// The parameters `GET /v1/billing/transactions` of the account service knows.
+#[test]
+fn a_ledger_page_is_asked_for_as_the_statement_and_goes_on_before_the_last_entry() {
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let asked = |cursor: LedgerCursor| {
+        let request = cursor.plan(&planner, RequestId::new("request-1").unwrap(), 200).unwrap();
+        assert_eq!((request.route(), request.auth()), (CloudRoute::LedgerPage, CloudAuthMode::PlatformAccess));
+        request.query().iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("&")
+    };
+    assert_eq!(asked(LedgerCursor::first(epoch(4))), "view=statement&limit=200");
+    let next = LedgerCursor { epoch: epoch(4), before_seq: Some(42) };
+    assert_eq!(asked(next), "view=statement&limit=200&before=42");
+}
+
+/// An entry of a ledger, made `day` days after 2026-12-04 at 10:00 UTC, for `action` under `hold`.
+fn entry(
+    kind: LedgerKind,
+    amount: LedgerAmount,
+    day: i64,
+    action: Option<&str>,
+    hold: Option<&str>,
+) -> LedgerTransaction {
+    LedgerTransaction {
+        seq: 1,
+        op_id: String::from("op"),
+        kind,
+        amount,
+        created_at: UtcTimestamp::from_epoch_millis(1_796_342_400_000 + day * 86_400_000 + 10 * 3_600_000),
+        action_id: action.map(str::to_owned),
+        reservation_id: hold.map(str::to_owned),
+        window_id: None,
+        external_ref: None,
+    }
+}
+
+/// The cases of the released client (`packages/ui-mac/src/main/codepuppy-account.test.ts`, #2000).
+#[test]
+fn a_charge_is_for_the_action_of_its_hold_and_no_money_is_left_out() {
+    let fen = |amount| LedgerAmount::Wallet(MoneyMinor::new(amount, CurrencyCode::parse("CNY").unwrap()));
+    let (hold, charge) = (LedgerKind::ReservationCreated, LedgerKind::UsageSettled);
+    let page = [
+        entry(hold, fen(-1000), 0, Some("model.invoke.chat"), Some("r1")),
+        entry(charge, fen(-284), 0, None, Some("r1")),
+        entry(hold, fen(-50), 0, Some("tool.web_fetch"), Some("r2")),
+        entry(charge, fen(-12), 0, None, Some("r2")),
+        entry(hold, fen(-50), 0, Some("tool.something_new"), Some("r3")),
+        entry(charge, fen(-7), 0, None, Some("r3")),
+        entry(charge, fen(-100), 0, None, Some("gone")),
+    ];
+    let (chat, web, other) = (Some(SpendSource::Chat), Some(SpendSource::Web), Some(SpendSource::Other));
+    assert_eq!(spend_sources(&page), [chat, chat, web, web, other, other, None]);
+    let today = daily_spend(&page, 7, page[0].created_at).pop().unwrap();
+    assert_eq!(today.total(), 403);
+    let by_source = [(SpendSource::Chat, 284), (SpendSource::Web, 12), (SpendSource::Other, 107)];
+    assert_eq!(today.by_source.into_iter().collect::<Vec<_>>(), by_source);
+}
+
+#[test]
+fn the_days_of_utc_count_what_was_charged_to_the_wallet_and_nothing_else() {
+    let fen = |amount| LedgerAmount::Wallet(MoneyMinor::new(amount, CurrencyCode::parse("CNY").unwrap()));
+    let page = [
+        entry(LedgerKind::UsageSettled, fen(-284), 0, None, None),
+        entry(LedgerKind::DebtIncurred, fen(-12), 0, None, None),
+        entry(LedgerKind::ReservationSettled, fen(-220), -1, None, None),
+        entry(LedgerKind::PaymentCredited, fen(50_000), -3, None, None),
+        entry(LedgerKind::ReservationCreated, fen(-1000), 0, None, None),
+        entry(LedgerKind::AllowanceConsumed, LedgerAmount::Allowance(-77), 0, None, None),
+        entry(LedgerKind::UsageSettled, fen(-999), -7, None, None),
+    ];
+    let now = UtcTimestamp::from_epoch_millis(1_796_342_400_000 + 15 * 3_600_000);
+    let days = daily_spend(&page, 7, now);
+    assert_eq!(days.iter().map(crate::video_archive::DaySpend::total).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 220, 296]);
+    assert_eq!(crate::video_archive::spend::first_of_days(7, now), days[0].day);
+    let began: Vec<i64> = days.iter().map(|day| (day.day.epoch_millis() - 1_796_342_400_000) / 86_400_000).collect();
+    assert_eq!(began, [-6, -5, -4, -3, -2, -1, 0]);
+}
+
+#[test]
+fn ledger_paging_continues_until_the_window_boundary_or_the_last_page() {
+    use crate::video_archive::LedgerPage;
+    use crate::video_archive::spend::first_of_days;
+    let fen = |amount| LedgerAmount::Wallet(MoneyMinor::new(amount, CurrencyCode::parse("CNY").unwrap()));
+    let now = UtcTimestamp::from_epoch_millis(1_796_342_400_000 + 15 * 3_600_000);
+    let since = first_of_days(7, now);
+    let next = Some(LedgerCursor { epoch: epoch(1), before_seq: Some(10) });
+    let within = LedgerPage {
+        epoch: epoch(1),
+        transactions: vec![entry(LedgerKind::UsageSettled, fen(-100), -6, None, None)],
+        next,
+    };
+    assert_eq!(within.next_from(since), next, "oldest entry is still inside the seven days");
+    let past = LedgerPage {
+        epoch: epoch(1),
+        transactions: vec![entry(LedgerKind::UsageSettled, fen(-100), -7, None, None)],
+        next,
+    };
+    assert_eq!(past.next_from(since), None, "oldest entry is before the first of the seven days");
+    let last = LedgerPage { next: None, ..within };
+    assert_eq!(last.next_from(since), None, "no next cursor means the ledger ended");
+}
+
 /// `value` of `vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json`.
 const VIDEO_JOB_RESULT: &str = r#"{
   "schema_version": 1,
@@ -542,15 +651,12 @@ fn a_video_job_that_outlived_the_app_is_followed_to_its_transcript_and_never_pai
     assert_eq!(jobs.runs().len(), 1);
 
     jobs.record_status(&video_status("completed", VIDEO_JOB_RESULT), &h.ctx()).unwrap();
-    let transcript = jobs.transcript(epoch(1), &clip()).unwrap();
+    let transcript = jobs.transcript(&account(1), &clip()).unwrap();
     assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
     let again = jobs.ask_video(&call, clip_bytes, &planner, &h.ctx()).unwrap();
     assert_eq!(again, VideoAnswer::Transcript(transcript));
     assert_eq!((h.transport.send_count(), jobs.runs().len()), (1, 0));
-
-    h.account.switch_to(2);
-    jobs.apply(crate::Command::AccountChanged(epoch(2)), &h.ctx()).unwrap();
-    assert_eq!(jobs.transcript(epoch(1), &clip()), None, "an earlier account's transcript is dropped");
+    assert_eq!(jobs.transcript(&account(2), &clip()), None);
 }
 
 #[test]
@@ -614,27 +720,140 @@ fn keywords_are_read_with_the_archive_credential_and_belong_to_one_account() {
 
 #[test]
 fn a_turn_is_archived_once_and_a_late_or_lost_answer_does_not_move_the_cursor() {
+    use crate::jobs::ReconcileFinding;
     use crate::video_archive::ArchiveTurnOutcome;
     let h = Harness::new(1);
     let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
     let planner = CloudRequestPlanner::new(&limits, &consents);
     let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
-    let account = AccountId::new("acc_a").unwrap();
+    let account = account(1);
     let turn = turn("帮我看看这段代码");
     let enabled = h.clock.now_utc();
     let later = UtcTimestamp::from_epoch_millis(enabled.epoch_millis() + 1);
-    let archive = |at| jobs.archive_turn(&account, &turn, at, &planner, &h.ctx());
 
-    assert_eq!(archive(enabled), Ok(ArchiveTurnOutcome::NotDue), "history is not backfilled");
+    assert_eq!(
+        jobs.archive_turn(&account, &turn, enabled, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::NotDue),
+        "history is not backfilled"
+    );
+    // Ambiguous send + lookup NotReceived keeps original request_id and does not move the cursor.
     h.transport.answer(ambiguous_timeout());
+    h.transport.find(ReconcileFinding::NotReceived);
     let retry = ArchiveResponseClass::RetryLater { after_ms: None };
-    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::Sent(retry)));
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::Sent(retry)));
+    let first_id = h.transport.sent(0).request_id().clone();
+
+    // Account switch in flight freezes without advancing cursor.
     h.transport.switch_account_during_next_send();
-    assert_eq!(archive(later), Err(DomainError::StaleEpoch));
-    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived)));
-    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::NotDue));
-    assert_eq!(h.transport.send_count(), 3);
-    assert_eq!(h.transport.sent(2).auth(), CloudAuthMode::ArchiveAccess);
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Err(DomainError::StaleEpoch));
+    assert_eq!(h.transport.sent(1).request_id(), &first_id, "reuses original request id after NotReceived");
+
+    // Account 1 returns: read-only reconcile confirms receipt -> cursor advances with 0 extra POSTs.
+    h.account.becomes(3, Some(account.clone()));
+    h.transport.find(ReconcileFinding::Received { job: None });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived))
+    );
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::NotDue));
+    assert_eq!(h.transport.send_count(), 2);
+    assert_eq!(h.transport.sent(1).auth(), CloudAuthMode::ArchiveAccess);
+}
+
+#[test]
+fn i46_archive_turn_unconfirmed_reconciles_read_only_and_never_mints_new_request() {
+    use crate::jobs::ReconcileFinding;
+    use crate::video_archive::ArchiveTurnOutcome;
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    let h = Harness::new(1);
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let account = account(1);
+    let turn = turn("带附件的回合");
+    let enabled = h.clock.now_utc();
+    let later = UtcTimestamp::from_epoch_millis(enabled.epoch_millis() + 1);
+
+    // Server receives the upload (effect = 1) but answer is lost; first lookup is unreachable.
+    h.transport.answer(ambiguous_timeout());
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }))
+    );
+    let first_id = h.transport.sent(0).request_id().clone();
+
+    // Next attempt reconciles read-only by the original request_id instead of minting a 2nd POST!
+    h.transport.find(ReconcileFinding::Received { job: None });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived))
+    );
+    assert_eq!(h.transport.send_count(), 1, "unconfirmed archive upload must never send a second POST");
+    assert!(
+        h.transport.lookups.lock().unwrap().iter().all(|(_, id)| id == &first_id) && h.transport.lookup_count() >= 1,
+        "must reconcile by original request_id"
+    );
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::NotDue));
+}
+
+#[test]
+fn i46_archive_distinguishes_not_received_unclear_and_per_session_backoff() {
+    use crate::jobs::CloudFailure;
+    use crate::video_archive::{ArchiveTurnOutcome, PendingArchiveState};
+    use codepuppy_contracts::entities::SessionId;
+    use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+
+    let h = Harness::new(1);
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let account = account(1);
+    let enabled = h.clock.now_utc();
+    let later = UtcTimestamp::from_epoch_millis(enabled.epoch_millis() + 1);
+
+    let mut turn_a = turn("chat a");
+    turn_a.session = SessionId::new("ses_a").unwrap();
+    let mut turn_b = turn("chat b");
+    turn_b.session = SessionId::new("ses_b").unwrap();
+
+    // Case (a): transport proves never_sent (e.g. connection refused) -> recorded as NotReceived with 0 lookups.
+    h.transport.answer_observed(crate::SendObservation {
+        answer: Err(MutationFailure::Ambiguous {
+            correlation_id: String::from("req_000000000001"),
+            cause: AmbiguousCause::Transport,
+        }),
+        retry_after_s: None,
+        never_sent: true,
+    });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn_a, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }))
+    );
+    assert_eq!(h.transport.lookup_count(), 0, "never_sent needs no lookup");
+    let cursor = ChatArchiveCoordinator::open(h.storage.as_ref(), Some(&account), &h.clock).unwrap();
+    assert_eq!(cursor.cursor().pending[&turn_a.session].state, PendingArchiveState::NotReceived);
+    let req_a = h.transport.sent(0).request_id().clone();
+
+    // Case (a) 429 Retry-After on session A must NOT block session B!
+    h.transport.answer_observed(crate::SendObservation {
+        answer: Err(MutationFailure::definite(CloudFailure::RateLimited)),
+        retry_after_s: Some(30),
+        never_sent: false,
+    });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn_a, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: Some(30_000) }))
+    );
+    assert_eq!(h.transport.sent(1).request_id(), &req_a, "reuses original request id after NotReceived");
+
+    // Session B uploads immediately while Session A waits for its 30s Retry-After!
+    h.transport.answer(Ok(CloudAnswer::Body(b"{}".to_vec())));
+    assert_eq!(
+        jobs.archive_turn(&account, &turn_b, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived))
+    );
+    assert_eq!(h.transport.send_count(), 3, "session B is not blocked by session A's backoff");
 }
 
 /// A question about the clip, whose bytes are `clip.mp4`, that the user agreed to.

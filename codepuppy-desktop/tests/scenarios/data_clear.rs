@@ -22,34 +22,52 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_account::AuthState;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
-use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
+use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::application::{ClearLeftBehind, ClearWriterKind};
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY};
+use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{AccountEpochSink, CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::web_surface::{BackendOperation, EpochWipeReport, WalletOwner};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_session::AttachmentRef;
-use codepuppy_ui::Message;
-use codepuppy_ui::host::Ime;
-use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope};
+use codepuppy_ui::frame::{SIDEBAR_EDGE_KEY, SIDEBAR_KEY};
+use codepuppy_ui::host::{Ime, Key, Mods};
+use codepuppy_workspace::{
+    ClearAbortReason, ClearLevel, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope,
+};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
+use feature_conversation::FeatureAction as ConversationAction;
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{CustomProviderField, FeatureAction as ModelsAction, PickerAction};
-use feature_settings::{FeatureAction as SettingsAction, FontSlot};
+use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use production::*;
 use support::*;
 
 const SUBJECT: &str = "acct_user_1";
-/// What a window shows of a clear that removed nothing, and of one that left something behind.
-const NOT_STARTED: HostError = HostError::OperationRefused(Message::SettingsClearNotStarted);
-const INCOMPLETE: HostError = HostError::OperationRefused(Message::SettingsClearIncomplete);
+/// What a window shows when app data or wallet state stayed behind.
+const DATA_STAYED: HostError = HostError::ClearStayed(ClearLeftBehind {
+    data: true,
+    credentials: false,
+    connectors: false,
+    wallet: false,
+    wakes: false,
+});
+const WALLET_STAYED: HostError = HostError::ClearStayed(ClearLeftBehind {
+    data: false,
+    credentials: false,
+    connectors: false,
+    wallet: true,
+    wakes: false,
+});
 
 fn hourly_brief(outside: &Outside) -> AutomationTask {
     AutomationTask {
@@ -58,11 +76,9 @@ fn hourly_brief(outside: &Outside) -> AutomationTask {
         prompt: String::from("写一份晨报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -154,7 +170,7 @@ fn start(outside: &Outside, root: &TempRoot, terminals: &Arc<Terminals>) -> (Des
     composed.environment.pty = Some(terminals.clone());
     let host = composed.desktop_host(outside.config());
     let (window, rt) = open_drawn(&host, Surface::Settings);
-    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    after_the_warm_up(&host, outside);
     (host, window, rt)
 }
 
@@ -169,7 +185,11 @@ fn unheard_wipe(host: &DesktopHost) -> bool {
 
 /// Presses for a data clear in `window` and waits for its end, which it returns.
 fn clear(host: &DesktopHost, window: WindowId) -> ClearPhase {
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    clear_of(host, window, ClearLevel::Data)
+}
+
+fn clear_of(host: &DesktopHost, window: WindowId, level: ClearLevel) -> ClearPhase {
+    host.clear_as_asked(window, level).unwrap();
     poll_until(host, "the clear", is_over);
     host.clear_phase()
 }
@@ -177,16 +197,28 @@ fn clear(host: &DesktopHost, window: WindowId) -> ClearPhase {
 /// Presses for a data clear in `window` and stops it as it begins to remove. It goes on once what this
 /// returns was told.
 fn hold_the_wipe(host: &DesktopHost, window: WindowId, terminals: &Terminals) -> Sender<()> {
+    hold_the_wipe_behind(host, window, terminals, || {})
+}
+
+/// The same with `meanwhile`, which is done while the clear still ends what runs.
+fn hold_the_wipe_behind(
+    host: &DesktopHost,
+    window: WindowId,
+    terminals: &Terminals,
+    meanwhile: impl FnOnce(),
+) -> Sender<()> {
+    let mut meanwhile = Some(meanwhile);
     let (mut tell, told) = channel();
     *terminals.told.lock().unwrap() = Some(told);
     let before = terminals.looks.load(Ordering::SeqCst);
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     // It may look at the terminals more than once before it removes anything, and does as it begins to.
     for looks in before + 1.. {
         poll_until(host, "the next step of the clear", |_| terminals.looks.load(Ordering::SeqCst) == looks);
         if matches!(host.clear_phase(), ClearPhase::Wiping { .. }) {
             break;
         }
+        meanwhile.take().into_iter().for_each(|meanwhile| meanwhile());
         let (next, told) = channel();
         *terminals.told.lock().unwrap() = Some(told);
         tell.send(()).unwrap();
@@ -246,7 +278,7 @@ fn the_first_choice_after_a_clear_is_saved_like_any_other() {
     let outside = Outside::new(CountingEngine::managed());
     let (host, first, rt) = start(&outside, &root, &Arc::default());
     let second = host.open_window(Surface::Settings).window();
-    let mono = |family: &str| SettingsAction::SetFont(FontSlot::Mono, family.to_owned());
+    let opens_with = |editor: &str| SettingsAction::SetOpenFilesWith(editor.to_owned());
     let save = |window, action| {
         host.settings_action(window, action).unwrap();
         host.flush_settings();
@@ -254,19 +286,19 @@ fn the_first_choice_after_a_clear_is_saved_like_any_other() {
     // Each window saves for the first time where there are no settings yet.
     save(first, SettingsAction::SetFontSize(19));
     assert!(matches!(clear(&host, first), ClearPhase::Completed { .. }) && is_empty(&root));
-    save(second, mono("Menlo"));
+    save(second, opens_with("com.microsoft.VSCode"));
     assert!(matches!(clear(&host, second), ClearPhase::Completed { .. }) && is_empty(&root));
 
     save(first, SettingsAction::SetFontSize(19));
     let size = || host.settings_snapshot().ui.unwrap().value.appearance.font_size;
     assert_eq!(size(), 19);
     assert!(matches!(clear(&host, first), ClearPhase::Completed { .. }) && is_empty(&root));
-    save(second, mono("Monaco"));
-    let saved = host.settings_snapshot().ui.unwrap().value.appearance;
-    assert_eq!((saved.font_size, saved.mono.as_str()), (14, "Monaco"));
+    save(second, opens_with("com.apple.dt.Xcode"));
+    let saved = host.settings_snapshot().ui.unwrap().value;
+    assert_eq!((saved.appearance.font_size, saved.general.open_files_with.as_str()), (14, "com.apple.dt.Xcode"));
     drop((rt, host));
     let (reopened, _, _rt) = start(&outside, &root, &Arc::default());
-    assert_eq!(reopened.settings_snapshot().ui.unwrap().value.appearance, saved);
+    assert_eq!(reopened.settings_snapshot().ui.unwrap().value, saved);
 }
 
 /// Everything had ended, and something runs again as the clear begins to remove: nothing goes while that
@@ -276,11 +308,20 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
     let root = TempRoot::new("clear-returns", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let terminals = Arc::new(Terminals { returns: AtomicBool::new(true), ..Terminals::default() });
-    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (host, window, mut rt) = start(&outside, &root, &terminals);
     sign_in(&host, &outside, window, SUBJECT);
     host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
     host.flush_settings();
     host.conversation_action(window, ConversationAction::EditDraft(String::from("typed before"))).unwrap();
+    let sidebar = |rt: &mut Drawn| {
+        refresh(rt);
+        element(rt, SIDEBAR_KEY).unwrap().rect[2]
+    };
+    let at_first = sidebar(&mut rt);
+    tab_to(&mut rt, SIDEBAR_EDGE_KEY);
+    key(&mut rt, Key::Right, Mods::NONE);
+    let wider = sidebar(&mut rt);
+    assert!(wider > at_first);
     let layout = root.compose().layout;
     let kept = || [LayoutKey::Settings, LayoutKey::Auth].map(|key| fs::read(layout.path(key)).ok());
     let before = kept();
@@ -289,14 +330,37 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
     let ended = clear(&host, window);
     assert_eq!(kept(), before, "{ended:?}");
     assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
-    assert_eq!(host.job_error(window), Some(NOT_STARTED));
+    assert_eq!(host.job_error(window), Some(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Terminal]))));
     assert_eq!(account_of(&host).as_deref(), Some(SUBJECT));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
     assert_eq!(host.draft(window), "typed before");
+    assert_eq!(sidebar(&mut rt), wider);
 
     terminals.left.store(0, Ordering::SeqCst);
     assert!(matches!(clear(&host, window), ClearPhase::Completed { .. }) && is_empty(&root));
+    assert_eq!(sidebar(&mut rt), at_first);
     assert_eq!(account_of(&host), None);
+}
+
+/// An engine that did not come up runs nothing. Whoever clears because of that is not kept waiting for its end.
+#[test]
+fn an_engine_that_could_not_start_holds_up_no_clear() {
+    for level in [ClearLevel::Credentials, ClearLevel::Data] {
+        let root = TempRoot::new("clear-no-engine", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let (host, window, _rt) = start(&outside, &root, &Arc::default());
+        sign_in(&host, &outside, window, SUBJECT);
+        pick_platform_model(&host, window);
+        outside.engine.fail_next_start("engine-exited");
+        press_send(&host, window, "never sent");
+        poll_until(&host, "the refusal", |host| host.pending_background_jobs() == 0);
+        assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Degraded]);
+
+        host.clear_as_asked(window, level).unwrap();
+        poll_until(&host, "the clear", is_over);
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+        assert_eq!(account_of(&host), None);
+    }
 }
 
 /// An engine that an earlier process left on the data root. It ends with the test.
@@ -348,8 +412,8 @@ fn an_engine_left_behind_that_cannot_be_ended_keeps_everything_until_it_has_gone
     host.flush_settings();
     let before = files(&root.path);
 
-    for level in [SettingsAction::ClearData, SettingsAction::ClearCredentials] {
-        host.settings_action(window, level).unwrap();
+    for level in [ClearLevel::Data, ClearLevel::Credentials] {
+        host.clear_as_asked(window, level).unwrap();
         // It is given the time every engine has to end.
         let deadline = Instant::now() + Duration::from_secs(60);
         while !is_over(&host) {
@@ -359,7 +423,7 @@ fn an_engine_left_behind_that_cannot_be_ended_keeps_everything_until_it_has_gone
         }
         let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
         assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason, .. } if reason == stopped_at));
-        assert_eq!(host.job_error(window), Some(NOT_STARTED));
+        assert_eq!(host.job_error(window), Some(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Engine]))));
         assert_eq!(files(&root.path), before);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
     }
@@ -435,7 +499,7 @@ fn an_account_that_signs_in_while_the_data_root_is_emptied_is_gone_with_it() {
             std::thread::sleep(Duration::from_millis(1));
         }
     };
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the wipe", |host| matches!(host.clear_phase(), ClearPhase::Wiping { .. }));
     // The step that empties the data root ends; the host hears of it once it looks again, which it does
     // not before the account is signed in.
@@ -457,8 +521,8 @@ fn an_account_that_signs_in_while_the_data_root_is_emptied_is_gone_with_it() {
 }
 
 /// The files are gone and the host has not heard of it when another window goes on: what it typed until the
-/// wipe goes, and what it types from then on is not of the data root that went. So it is when something was
-/// saved beside, which has the data root emptied once more.
+/// wipe goes, and what it types from then on is not of the data root that went: it is kept as any text that
+/// was not sent. So it is when something was saved beside, which has the data root emptied once more.
 #[test]
 fn what_is_typed_after_the_data_root_was_emptied_stays() {
     for saves in [false, true] {
@@ -474,7 +538,7 @@ fn what_is_typed_after_the_data_root_was_emptied_stays() {
         poll_until(&host, "the project", |host| host.chat(other).is_some());
         let type_in = |text: &str| host.conversation_action(other, ConversationAction::EditDraft(text.to_owned()));
         type_in("before the wipe").unwrap();
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         poll_until(&host, "the wipe", |host| matches!(host.clear_phase(), ClearPhase::Wiping { .. }));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !unheard_wipe(&host) {
@@ -489,7 +553,12 @@ fn what_is_typed_after_the_data_root_was_emptied_stays() {
         host.flush_background();
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
         assert_eq!(host.draft(other), "after the wipe", "saves: {saves}");
-        assert!(is_empty(&root));
+        // Nothing is written again but what the next start finds in the new chat.
+        let left = files(&root.path).into_iter().map(|(path, text)| (path, String::from_utf8(text).unwrap()));
+        let left: Vec<_> = left.collect();
+        let [(kept, text)] = left.as_slice() else { panic!("{left:?}") };
+        assert!(kept.ends_with("state/drafts.json") && text.contains("after the wipe"), "{left:?}");
+        assert!(!text.contains("before the wipe"), "{text}");
     }
 }
 
@@ -499,6 +568,7 @@ fn what_is_typed_after_the_data_root_was_emptied_stays() {
 fn a_run_a_wake_was_starting_is_recorded_before_the_data_root_is_emptied_and_goes_with_it() {
     let root = TempRoot::new("clear-wake", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
+    outside.give_own_model();
     let (host, window, _rt) = start(&outside, &root, &Arc::default());
     host.upsert_automation(hourly_brief(&outside)).unwrap();
     host.flush_background();
@@ -507,7 +577,7 @@ fn a_run_a_wake_was_starting_is_recorded_before_the_data_root_is_emptied_and_goe
     assert!(host.on_system_wake(), "the run is due");
     poll_until(&host, "the hand-over", |_| handing_over.entered() == 1);
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     let pressed = Instant::now();
     poll_until(&host, "the clear goes on", |host| {
         let phase = host.clear_phase();
@@ -537,14 +607,14 @@ fn a_clear_that_could_not_finish_says_so_after_an_account_change_and_finishes_th
     host.flush_background();
 
     *terminals.told.lock().unwrap() = Some(told);
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     sign_out(&host, window);
     assert!(matches!(host.clear_phase(), ClearPhase::Quiescing { .. }), "{:?}", host.clear_phase());
     tell.send(()).unwrap();
     poll_until(&host, "the clear", is_over);
     let stuck = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
     assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason, .. } if reason == stuck));
-    assert_eq!(host.job_error(window), Some(NOT_STARTED));
+    assert_eq!(host.job_error(window), Some(HostError::ClearNotStopped(BTreeSet::from([ClearWriterKind::Terminal]))));
     assert!(!is_empty(&root) && host.settings_snapshot().ui.unwrap().value.appearance.font_size == 19);
 
     terminals.left.store(0, Ordering::SeqCst);
@@ -572,7 +642,7 @@ fn a_clear_that_left_something_behind_takes_it_the_next_time() {
     let ended = clear(&host, window);
     allow(0o700);
     assert!(matches!(ended, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{ended:?}");
-    assert_eq!(host.job_error(window), Some(INCOMPLETE));
+    assert_eq!(host.job_error(window), Some(DATA_STAYED));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 14, "what went is not shown");
     assert!(kept.join("one").exists());
 
@@ -589,21 +659,31 @@ fn a_folder_that_is_left_while_a_clear_removes_is_noted_only_when_nothing_went()
         let terminals = Arc::<Terminals>::default();
         let (host, window, _rt) = start(&outside, &root, &terminals);
         let (other, _drawn) = window_beside(&host, &outside, "other", Surface::Settings);
-        let is_noted =
-            || files(&root.path).into_values().any(|bytes| String::from_utf8_lossy(&bytes).contains("/other\""));
+        // The next start goes there. The list of all that were opened keeps it.
+        let is_last = |line: &str| line.contains("\"lastActiveWorkspace\"") && line.contains("/other\"");
+        let is_noted = || {
+            let stored = files(&root.path).into_values();
+            stored.into_iter().any(|bytes| String::from_utf8_lossy(&bytes).lines().any(is_last))
+        };
         poll_until(&host, "the note of the folder", |host| is_noted() && host.pending_background_jobs() == 0);
 
         let wipe = hold_the_wipe(&host, window, &terminals);
         let before = files(&root.path);
         host.workspace_action(other, WorkspaceAction::CloseWorkspace).unwrap();
         poll_until(&host, "all but the clear", |host| host.pending_background_jobs() == 1);
+        go_to_folder(&host, &outside, other, "third");
+        host.run_due_work();
         assert!(files(&root.path) == before, "written while the clear removes");
         terminals.left.store(usize::from(stays), Ordering::SeqCst);
         wipe.send(()).unwrap();
         poll_until(&host, "the clear", is_over);
         if stays {
             assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
-            poll_until(&host, "the note of what was left", |_| !is_noted());
+            // The projects are those that are open: the one that was closed is none any more.
+            let open = [other, window].map(|window| host.chat(window).unwrap().directory);
+            poll_until(&host, "the note of what was left", |_| {
+                !is_noted() && root.compose().projects.folders() == open
+            });
         } else {
             assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
             host.run_due_work();
@@ -672,7 +752,6 @@ fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
     assert_eq!(host.draft(other), "");
     act(ConversationAction::EditDraft(String::from("typed meanwhile")));
     act(ConversationAction::SelectTier(PermissionTier::ReadOnly));
-    type_into(&host, other, ATTACHMENT_INPUT, "/a path");
     attach("after.md");
     let model = model_key(ModelSource::Byok, BYOK, "deepseek-reasoner");
     host.models_action(other, ModelsAction::Select(model.clone())).unwrap();
@@ -687,7 +766,6 @@ fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
     assert_eq!((draft.text.as_str(), names), ("typed before\n\ntyped meanwhile", vec!["before.md", "after.md"]));
     assert_eq!(kept.tier(&key), Some(PermissionTier::ReadOnly));
     assert_eq!(kept.picked_models.get(&key).map(|pick| &pick.model), Some(&model));
-    assert!(format!("{:?}", host.page(other).unwrap()).contains("/a path"));
 }
 
 /// A window that went to another folder while the clear began to remove stays there when nothing goes. What it
@@ -705,26 +783,23 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     let act = |action| host.conversation_action(other, action).unwrap();
     host.open_chat_session(other, Some(session.clone())).unwrap();
     act(ConversationAction::EditDraft(String::from("of one")));
-    type_into(&host, other, ATTACHMENT_INPUT, "/of one");
     let notes = outside.folder.path.join("one/notes");
     fs::create_dir_all(&notes).unwrap();
     fs::write(notes.join("inner.md"), "in a folder of it").unwrap();
-    let opens = WorkspaceAction::ToggleFolder { path: String::from("notes"), expand: true };
+    let opens = WorkspaceAction::ShowFolder { path: String::from("notes") };
     host.workspace_action(other, opens).unwrap();
 
     let wipe = hold_the_wipe(&host, window, &terminals);
     go_to_folder(&host, &outside, other, "two");
     act(ConversationAction::EditDraft(String::from("of two")));
-    type_into(&host, other, ATTACHMENT_INPUT, "/of two");
     terminals.left.store(1, Ordering::SeqCst);
     wipe.send(()).unwrap();
     poll_until(&host, "the clear", is_over);
     assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
     let chat = host.chat(other).unwrap();
     assert!(chat.directory.as_str().ends_with("/two"));
-    assert_eq!((chat.session, host.draft(other).as_str()), (None, "of two"));
-    let page = format!("{:?}", host.page(other).unwrap());
-    assert!(page.contains("/of two") && !page.contains("/of one"), "what was typed since is not written over");
+    let kept = (chat.session, host.draft(other));
+    assert_eq!(kept, (None, String::from("of two")), "what was typed since is not written over");
 
     go_to_folder(&host, &outside, other, "one");
     host.open_chat_session(other, Some(session)).unwrap();
@@ -757,26 +832,44 @@ fn goes_with_the_clear(
             load.is_held || load.held() == 0
         });
     }
+    // A page that shows the models asks an engine for them again once the clear is over, and what that says is kept.
+    let starts = outside.engine.hold_starts();
     wipe.send(()).unwrap();
     poll_until(&host, "the clear", is_over);
     assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{name}: {:?}", host.clear_phase());
     host.run_due_work();
     host.flush_background();
     assert!(!is_there(&host), "{name}: a window still shows it");
-    assert!(is_empty(&root), "{name}: {:?}", files(&root.path).keys());
+    // A text that was not taken is where it was written, and kept as any that was not sent.
+    let (text, left) = (host.draft(other), files(&root.path));
+    let left: Vec<_> = left.into_iter().map(|(file, text)| (file, String::from_utf8(text).unwrap())).collect();
+    match left.as_slice() {
+        [(file, kept)] if !text.is_empty() => {
+            assert!(file.ends_with("state/drafts.json") && kept.contains(&text), "{name}: {left:?}");
+        }
+        _ => assert!(is_empty(&root) && text.is_empty(), "{name}: {left:?}"),
+    }
+    starts.release(usize::MAX);
+    poll_until(&host, "the engine that was asked for", |host| {
+        !host.resource_states(ResourceKind::Engine).contains(&RuntimeState::Starting)
+    });
     drop((rt, drawn, host));
+    outside.engine.count_from_here();
     let (reopened, _, _rt) = start(&outside, &root, &Arc::default());
     assert!(!is_there(&reopened), "{name}: the next run has it");
 }
 
 #[test]
 fn an_automation_made_while_a_clear_removes_goes_with_it() {
-    let make = AutomationAction::Create { instructions: String::from("写一份晨报"), schedule: 0 };
     goes_with_the_clear(
         "automation",
         "automation",
         |_, _| {},
-        |host, window| host.automation_action(window, make).unwrap(),
+        |host, window| {
+            for press in [AutomationAction::StartNew, AutomationAction::UseTemplate(0), AutomationAction::Create] {
+                host.automation_action(window, press).unwrap();
+            }
+        },
         |host| host.automation_snapshot().is_some_and(|automations| !automations.tasks.is_empty()),
     );
 }
@@ -825,36 +918,60 @@ fn the_last_folder_opened_while_a_clear_removes_goes_with_it() {
     );
 }
 
-#[test]
-fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
-    let fields = [
+/// `window` adds a service of its own on the models page.
+fn save_an_endpoint(host: &DesktopHost, window: WindowId) {
+    host.set_surface(window, Surface::Models);
+    host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
+    for (field, text) in [
         (CustomProviderField::Id, "acme"),
         (CustomProviderField::Name, "Acme"),
         (CustomProviderField::BaseUrl, "https://api.acme.test/v1"),
         (CustomProviderField::Model, "acme-large"),
-    ];
-    goes_with_the_clear(
-        "endpoint",
-        "host",
-        |_, _| {},
-        |host, window| {
-            host.set_surface(window, Surface::Models);
-            host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
-            for (field, text) in fields {
-                type_into(host, window, field.key(), text);
-            }
-            host.picker_action(window, PickerAction::SaveCustomProvider).unwrap();
-        },
-        |host| host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty()),
-    );
+    ] {
+        type_into(host, window, field.key(), text);
+    }
+    host.picker_action(window, PickerAction::SaveCustomProvider).unwrap();
 }
 
-/// The sign-in pages of the wallet are not in the data root. They go before it does; when the system keeps one,
-/// the window hears that something is left, and the next clear removes it.
+fn has_an_endpoint(host: &DesktopHost) -> bool {
+    host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty())
+}
+
 #[test]
-fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could_not() {
-    let root = TempRoot::new("clear-wallet", BuildChannel::Dev);
+fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
+    goes_with_the_clear("endpoint", "host", |_, _| {}, save_an_endpoint, has_an_endpoint);
+}
+
+/// An engine that is to register the models of an endpoint starts on the data root. While a clear runs nobody
+/// starts one; when the clear could not remove anything it starts behind it.
+#[test]
+fn an_endpoint_saved_while_a_clear_fails_is_registered_behind_it() {
+    let root = TempRoot::new("clear-endpoint-stays", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
+    outside.engine.registers(&[("deepseek", "deepseek-chat")]);
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "other", Surface::Models);
+    // The page has what it asks an engine for by itself.
+    poll_until(&host, "the models", |host| host.models_snapshot().engine.facts != EngineModelFacts::NotReady);
+    let before = outside.engine.start_count();
+    let wipe = hold_the_wipe_behind(&host, window, &terminals, || {
+        save_an_endpoint(&host, other);
+        // Only the step of the clear is still to come.
+        poll_until(&host, "the endpoint", |host| has_an_endpoint(host) && host.pending_background_jobs() == 1);
+    });
+    assert_eq!(outside.engine.start_count(), before, "an engine started meanwhile");
+    terminals.left.store(1, Ordering::SeqCst);
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+    poll_until(&host, "the engine that registers it", |_| outside.engine.start_count() == before + 1);
+    assert!(has_an_endpoint(&host));
+}
+
+/// The Production host of `root` with a window on the settings, and what the pages of the wallet stored with the
+/// system, which does not let go of it yet.
+fn start_with_wallet(outside: &Outside, root: &TempRoot) -> (DesktopHost, WindowId, Drawn, Arc<WalletPages>) {
     let partitions = root.path.join("Partitions");
     fs::create_dir_all(partitions.join("wallet-epoch-1-a")).unwrap();
     let pages = Arc::new(WalletPages {
@@ -864,17 +981,27 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
         is_owned: true.into(),
         refuses: true.into(),
     });
-    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    let mut composed = outside.compose(root, CompositionProfile::Production).unwrap();
     composed.environment.pty = Some(Arc::<Terminals>::default());
     composed.environment.web_surfaces = Some(pages.clone());
     let host = composed.desktop_host(outside.config());
-    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    let (window, rt) = open_drawn(&host, Surface::Settings);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    (host, window, rt, pages)
+}
+
+/// The sign-in pages of the wallet are not in the data root. They go before it does; when the system keeps one,
+/// the window hears that something is left, and the next clear removes it.
+#[test]
+fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could_not() {
+    let root = TempRoot::new("clear-wallet", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt, pages) = start_with_wallet(&outside, &root);
 
     let kept = clear(&host, window);
     host.flush_background();
     assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
-    assert_eq!(host.job_error(window), Some(INCOMPLETE));
+    assert_eq!(host.job_error(window), Some(WALLET_STAYED));
     assert!(pages.is_before.load(Ordering::SeqCst), "the data root was emptied first");
     assert_eq!((pages.stored.lock().unwrap().len(), is_empty(&root)), (1, true), "all that can go is gone");
 
@@ -884,4 +1011,287 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
     assert!(pages.stored.lock().unwrap().is_empty(), "nothing is left as it says so");
     host.flush_background();
     assert_eq!(host.job_error(window), None);
+}
+
+/// The credentials are all that is cleared, and those of the pages of the wallet are among them: they have gone when
+/// the clear is over, or the window names them as what is left. The next clear removes them.
+#[test]
+fn a_clear_of_the_credentials_takes_what_the_wallet_stored_with_the_system() {
+    let root = TempRoot::new("clear-wallet-credentials", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, mut rt, pages) = start_with_wallet(&outside, &root);
+    host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+    host.flush_background();
+
+    let kept = clear_of(&host, window, ClearLevel::Credentials);
+    assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
+    assert_eq!(host.job_error(window), Some(WALLET_STAYED));
+    assert_eq!(pages.stored.lock().unwrap().len(), 1);
+
+    pages.refuses.store(false, Ordering::SeqCst);
+    host.run_command(window, codepuppy_ui::Command::ClearData).unwrap();
+    rt.invalidate();
+    rt.frame(0.0);
+    press_only(&mut rt, CLEAR_CREDENTIALS_KEY);
+    press_only(&mut rt, CLEAR_CONFIRM_KEY);
+    poll_until(&host, "the clear", is_over);
+    let cleared = host.clear_phase();
+    assert!(matches!(cleared, ClearPhase::Completed { .. }), "{cleared:?}");
+    assert!(pages.stored.lock().unwrap().is_empty(), "nothing is left as it says so");
+    host.flush_background();
+    assert_eq!(host.job_error(window), None);
+    assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size), Some(19), "the rest stays");
+}
+
+/// Clearing only the credentials leaves chats and files alone: quitting before the clear finishes still writes
+/// out unsent drafts and unsaved editor text so reopening the application keeps them.
+#[test]
+fn quitting_during_a_credentials_clear_keeps_unsent_drafts_and_unsaved_files() {
+    let root = TempRoot::new("clear-credentials-quit", BuildChannel::Dev);
+    let engine_db = root.path.join("opencode/data/opencode/opencode.db");
+    fs::create_dir_all(engine_db.parent().unwrap()).unwrap();
+    fs::write(&engine_db, b"").unwrap();
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "notes", Surface::Workspace);
+    let project = host.chat(other).unwrap().directory;
+    fs::write(Path::new(project.as_str()).join("notes.txt"), "original\n").unwrap();
+    host.workspace_action(other, WorkspaceAction::OpenFile { path: String::from("notes.txt") }).unwrap();
+    for _ in 0..3 {
+        host.poll_background();
+        host.flush_background();
+    }
+    host.workspace_action(other, WorkspaceAction::EditFile).unwrap();
+    for _ in 0..3 {
+        host.poll_background();
+        host.flush_background();
+    }
+    host.workspace_action(other, WorkspaceAction::EditLine { index: 0 }).unwrap();
+
+    // Hold the engine start that removes connector sign-ins so the credentials clear stays in flight while we quit.
+    let starts = outside.engine.hold_starts();
+    host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
+    poll_until(&host, "the credentials clear in flight", |host| {
+        matches!(host.clear_phase(), ClearPhase::Wiping { level: ClearLevel::Credentials, .. })
+    });
+    host.conversation_action(other, ConversationAction::EditDraft(String::from("draft during credentials clear")))
+        .unwrap();
+    type_into(&host, other, feature_workspace::FOLDER_INPUT_KEY, "edited during credentials clear");
+
+    // Hold the engine start past shutdown's deadline, as a slow connector sign-out does while the user quits.
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2200));
+        starts.open();
+    });
+    host.shutdown(Duration::from_secs(2));
+    release.join().unwrap();
+    drop((_rt, _drawn, host));
+
+    let drafts = fs::read_to_string(root.path.join("state/drafts.json")).unwrap_or_default();
+    assert!(drafts.contains("draft during credentials clear"), "{drafts}");
+    let unsaved = fs::read_to_string(root.path.join("state/unsaved-files.json")).unwrap_or_default();
+    assert!(unsaved.contains("edited during credentials clear"), "{unsaved}");
+
+    outside.engine.count_from_here();
+    let (reopened, window2, _rt2) = start(&outside, &root, &Arc::default());
+    assert_eq!(reopened.draft(window2), "draft during credentials clear");
+}
+
+/// Clearing all data stops any in-flight runtime fetch and refreshes runtime statuses so cleared components
+/// no longer claim to be Ready once their files are gone from the data root.
+#[test]
+fn a_data_clear_stops_running_runtime_fetches_and_refreshes_runtime_status() {
+    use codepuppy_settings::runtimes::{
+        Declared, FetchEnd, OnDisk, RuntimeFetch, RuntimeId, RuntimeState as FetchedState, RuntimesPort,
+    };
+
+    struct DiskRuntimes {
+        root: PathBuf,
+        hold_documents: Arc<AtomicBool>,
+        documents_stopped: Arc<AtomicBool>,
+        documents_started: Arc<AtomicBool>,
+    }
+
+    impl DiskRuntimes {
+        fn file(&self, id: RuntimeId) -> PathBuf {
+            let name = match id {
+                RuntimeId::Documents => "documents.bin",
+                RuntimeId::Speech => "speech.bin",
+            };
+            self.root.join("runtimes/pinned-files").join(name)
+        }
+    }
+
+    impl RuntimesPort for DiskRuntimes {
+        fn look(&self, id: RuntimeId) -> Option<(Declared, OnDisk)> {
+            let on_disk = if self.file(id).exists() { OnDisk::Whole(128) } else { OnDisk::Nothing };
+            Some((Declared { version: String::from("1.0.0"), bytes: 128 }, on_disk))
+        }
+
+        fn fetch(&self, fetch: RuntimeFetch) {
+            let path = self.file(fetch.id());
+            let hold = Arc::clone(&self.hold_documents);
+            let stopped = Arc::clone(&self.documents_stopped);
+            let started = Arc::clone(&self.documents_started);
+            std::thread::spawn(move || {
+                started.store(true, Ordering::SeqCst);
+                while hold.load(Ordering::SeqCst) {
+                    if !fetch.goes_on(64) {
+                        stopped.store(true, Ordering::SeqCst);
+                        fetch.ends(FetchEnd::Stopped);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if !fetch.goes_on(128) {
+                    stopped.store(true, Ordering::SeqCst);
+                    fetch.ends(FetchEnd::Stopped);
+                    return;
+                }
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).ok();
+                }
+                fs::write(&path, b"resurrected").ok();
+                fetch.ends(FetchEnd::There);
+            });
+        }
+    }
+
+    let root = TempRoot::new("clear-runtimes", BuildChannel::Dev);
+    let speech_file = root.path.join("runtimes/pinned-files/speech.bin");
+    fs::create_dir_all(speech_file.parent().unwrap()).unwrap();
+    fs::write(&speech_file, b"speech-model").unwrap();
+
+    let hold_documents = Arc::new(AtomicBool::new(true));
+    let documents_stopped = Arc::new(AtomicBool::new(false));
+    let documents_started = Arc::new(AtomicBool::new(false));
+    let port = Arc::new(DiskRuntimes {
+        root: root.path.clone(),
+        hold_documents: Arc::clone(&hold_documents),
+        documents_stopped: Arc::clone(&documents_stopped),
+        documents_started: Arc::clone(&documents_started),
+    });
+
+    let outside = Outside::new(CountingEngine::managed());
+    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    composed.environment.pty = Some(Arc::<Terminals>::default());
+    composed.environment.runtimes = Some(port);
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    after_the_warm_up(&host, &outside);
+
+    host.look_at_runtimes().unwrap();
+    poll_until(&host, "initial runtimes look", |host| !host.runtimes().is_empty());
+    let state_of =
+        |id: RuntimeId| host.runtimes().into_iter().find(|status| status.id == id).map(|status| status.state);
+    assert_eq!(state_of(RuntimeId::Speech), Some(FetchedState::Ready));
+    assert_eq!(state_of(RuntimeId::Documents), Some(FetchedState::Missing));
+
+    assert!(host.fetch_runtime(window, RuntimeId::Documents));
+    poll_until(&host, "documents fetch started", |_| documents_started.load(Ordering::SeqCst));
+
+    let done = clear(&host, window);
+    assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
+    hold_documents.store(false, Ordering::SeqCst);
+    assert!(
+        documents_stopped.load(Ordering::SeqCst),
+        "data clear must wait for in-flight runtime fetch to stop before reporting Completed"
+    );
+    host.flush_background();
+    let refresh_by = Instant::now() + Duration::from_secs(2);
+    while state_of(RuntimeId::Speech) != Some(FetchedState::Missing) && Instant::now() < refresh_by {
+        host.poll_background();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state_of(RuntimeId::Speech), Some(FetchedState::Missing), "cleared runtime must not stay Ready");
+    assert!(!speech_file.exists());
+    assert!(!root.path.join("runtimes/pinned-files/documents.bin").exists());
+}
+
+/// #1: While ClearLevel::Data is active, another window cannot start a runtime download.
+#[test]
+fn another_window_cannot_start_a_download_during_a_data_clear() {
+    use codepuppy_settings::runtimes::{Declared, OnDisk, RuntimeFetch, RuntimeId, RuntimesPort};
+
+    struct SimpleRuntimes;
+    impl RuntimesPort for SimpleRuntimes {
+        fn look(&self, _: RuntimeId) -> Option<(Declared, OnDisk)> {
+            Some((Declared { version: String::from("1.0.0"), bytes: 64 }, OnDisk::Nothing))
+        }
+        fn fetch(&self, fetch: RuntimeFetch) {
+            std::thread::spawn(move || {
+                let _ = fetch.goes_on(64);
+                fetch.ends(codepuppy_settings::runtimes::FetchEnd::There);
+            });
+        }
+    }
+
+    let root = TempRoot::new("clear-blocks-other-win-fetch", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    composed.environment.pty = Some(Arc::clone(&terminals) as _);
+    composed.environment.runtimes = Some(Arc::new(SimpleRuntimes));
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    let (other, _rt2) = open_drawn(&host, Surface::Settings);
+    after_the_warm_up(&host, &outside);
+    host.look_at_runtimes().unwrap();
+    poll_until(&host, "runtimes looked", |host| !host.runtimes().is_empty());
+
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    let allowed = host.fetch_runtime(other, RuntimeId::Speech);
+    wipe.send(()).unwrap();
+    poll_until(&host, "clear finishes", is_over);
+    assert!(!allowed, "another window must not start a download while a data clear is running");
+}
+
+/// #3: When connector secrets under `credentials/packages` cannot be deleted during a data clear,
+/// `Connectors` is named as left behind.
+#[cfg(unix)]
+#[test]
+fn a_data_clear_names_connector_credentials_that_could_not_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempRoot::new("clear-connector-keys-stay", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = start(&outside, &root, &Arc::default());
+    let pkg_dir = root.path.join("credentials/packages/mcp-test");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(pkg_dir.join("TOKEN"), b"sealed").unwrap();
+    fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let ended = clear(&host, window);
+    fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
+    let err = host.job_error(window);
+    assert!(
+        matches!(&err, Some(HostError::ClearStayed(left)) if left.connectors),
+        "stayed connector keys must set connectors=true: {err:?}"
+    );
+}
+
+/// #6: When the data root directory is moved aside and another directory takes its path, clearing all data
+/// deletes nothing in the foreign directory and reports the refusal.
+#[test]
+fn a_data_clear_never_deletes_a_foreign_directory_placed_at_the_data_root_path() {
+    let root = TempRoot::new("clear-foreign-root", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = start(&outside, &root, &Arc::default());
+
+    // Move the owned data root aside to a backup path and place a foreign folder at `root.path`.
+    let backup = root.path.with_extension("backup");
+    let _ = fs::remove_dir_all(&backup);
+    fs::rename(&root.path, &backup).unwrap();
+    fs::create_dir_all(&root.path).unwrap();
+    let foreign_file = root.path.join("foreign-document.txt");
+    fs::write(&foreign_file, b"precious user file").unwrap();
+
+    let ended = clear(&host, window);
+    let foreign_survived = foreign_file.exists();
+    let _ = fs::remove_dir_all(&backup);
+    assert!(foreign_survived, "data clear deleted files inside a foreign directory!");
+    assert!(!matches!(ended, ClearPhase::Completed { .. }), "clear must abort on foreign root: {ended:?}");
+    assert!(host.job_error(window).is_some(), "window must report why foreign root was not cleared");
 }

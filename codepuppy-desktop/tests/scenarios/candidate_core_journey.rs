@@ -30,6 +30,8 @@ mod home;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/sockets.rs"]
 mod sockets;
 #[path = "../support/desktop.rs"]
@@ -38,8 +40,10 @@ mod support;
 mod wave2;
 
 use std::collections::BTreeSet;
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -47,11 +51,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, MessageId, SessionId};
+use codepuppy_automation::RunPhase;
+use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, InstallScope, MessageId, PackageId, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, EngineStoragePaths, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::runtime::StartupPhase;
+use codepuppy_contracts::runtime::{ActivationReason, StartupPhase};
 use codepuppy_desktop::composition::PlatformWriteHardening;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::runtime::ResourceKind;
@@ -59,14 +64,16 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
-use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, Node, action_list_key};
+use codepuppy_ui::components::{ConsentDialog, Picture, PreviewPicture, Text, open_key};
+use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, Message, list_item_key};
 use entrypoints::*;
-use feature_conversation::{
-    ATTACH, ATTACHMENT_INPUT, CHAT_SEARCH, CHATS, CHATS_BUTTON, COMPOSER, ELICITATION_SUBMIT, TIER_BADGE, TIER_BUTTON,
-    elicitation_input,
-};
-use production::{CountingKeys, account_of};
+use feature_automation::{FeatureAction as AutomationAction, TextInput};
+use feature_conversation::{COMPOSER, ELICITATION_SUBMIT, elicitation_input};
+use feature_customization::{ItemRef, REQUEST_KEY, installed_key};
+use feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT};
+use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
+use production::{CountingKeys, account_of, poll_until};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sockets::*;
@@ -86,12 +93,25 @@ const COMMAND: &str = "echo t22-allowed";
 const FLASH: &str = "DeepSeek V4 Flash";
 const LARGE: &str = "lab-large";
 const FONT_SIZE: u32 = 17;
-/// Where the models of the user's own are, and the keys the user types for them.
 /// What the file of credentials in the project holds.
 const SECRET: &str = "t22-4fQ9wLz7-in-a-file";
 /// The proxy of the user, which every program they start goes through, without its port, and what none does.
 const USER_PROXY: &str = "http://me:t22-way-out@127.0.0.1";
 const NOT_PROXIED: &str = "intranet.example.test";
+/// What stands in for `brew`: it notes what it is asked for beside itself, where nothing in a fence writes, and
+/// ends like no other program. The name of what it is asked for says how long it takes: one that `stays` starts a
+/// program of its own and never ends by itself, one that `waits` ends when the file `go-on` is there.
+const BREW: &str = r#"#!/bin/sh
+prefix=${0%/bin/brew}
+if ! { echo "$*" >>"$prefix/ran"; } 2>/dev/null; then echo 'kept inside'; exit 5; fi
+case $2 in
+  *-stays) sleep 600 & echo $$ >"$prefix/$2"; wait ;;
+  *-waits) echo $$ >"$prefix/$2"; until [ -e "$prefix/go-on" ]; do sleep 0.1; done ;;
+esac
+mkdir -p "$prefix/Cellar/$2" && echo "poured $2 from $PWD"
+exit 3
+"#;
+/// Where the models of the user's own are, and the keys the user types for them.
 const LAB: (&str, &str) = ("lab.example.test", "sk-t22-lab");
 const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-t22-own");
 
@@ -131,6 +151,8 @@ struct Shared {
     far_end: SocketAddr,
     /// The port of the user's own proxy.
     user_proxy: u16,
+    /// Where an application that was started from the Finder is told that the programs are.
+    path: String,
 }
 
 impl Shared {
@@ -145,7 +167,16 @@ impl Shared {
         world.clock.advance_millis((phase - 1) * 3_600_000);
         let clock = world.clock.clone();
         let gateway = Gateway::of(self.gateway, self.script.clone());
-        Machine::behind(gateway, world, &self.folder, clock, u64::from(phase) - 1)
+        let mut machine = Machine::behind(gateway, world, &self.folder, clock, u64::from(phase) - 1);
+        machine.homebrew.push(self.homebrew());
+        machine.asks_login_shell = true;
+        machine
+    }
+
+    /// Where the [stand-in](BREW) for Homebrew is. Its programs come first on the path of a terminal of the user,
+    /// and only a terminal has them there.
+    fn homebrew(&self) -> PathBuf {
+        self.outside.join("homebrew")
     }
 
     /// Every connector writes its name here when it is started.
@@ -187,8 +218,24 @@ fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+/// The packages the application on `machine` brings along, which its first start installs. Only a packaged one has any.
+fn shipped(machine: &Machine) -> BTreeSet<String> {
+    let all = ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"];
+    all.into_iter().filter(|_| machine.source == "candidate").map(str::to_owned).collect()
+}
+
+/// The connector the user took over from another tool last, as the page lists it.
+fn imported(machine: &Machine) -> Option<String> {
+    installed(machine).into_iter().find(|id| id.starts_with("local:"))
+}
+
+/// The card of the package `id` on the page of the extensions, once it is installed for every project.
+fn card_of(id: &str) -> String {
+    installed_key(&ItemRef { id: PackageId::new(id).unwrap(), scope: InstallScope::Global })
+}
+
 /// The packages the ledger of `machine` has, by their ids.
-fn installed(machine: &Machine) -> Vec<String> {
+fn installed(machine: &Machine) -> BTreeSet<String> {
     let layout = machine.world.root.compose().layout;
     let ledger = PackagesDb::open_existing(&layout, Arc::new(PlatformWriteHardening)).unwrap();
     let packages = ledger.map(|ledger| ledger.installed_packages().unwrap()).unwrap_or_default();
@@ -312,21 +359,7 @@ impl Run<'_> {
 
     /// Picks `tier` next to the composer. The next prompt goes out in it.
     fn choose_tier(&mut self, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
-        press(&mut self.rt, TIER_BUTTON);
-        press(&mut self.rt, choice);
-        assert_eq!(self.tier(), Some(Message::permission_tier(tier).key()));
-        assert!(element(&self.rt, choice).is_none(), "the selector closes with the choice");
-    }
-
-    /// The tier the next prompt goes out in, as the badge next to the composer says it.
-    fn tier(&self) -> Option<&'static str> {
-        badge(&self.rt, TIER_BADGE)
+        choose_tier(&mut self.rt, tier);
     }
 
     /// Picks the model `name` of `kind` on the page of the models and comes back to the chat.
@@ -361,9 +394,38 @@ impl Run<'_> {
         self.told()
     }
 
-    /// What came of the last tool the model asked for, as it was told.
+    /// What came of the last tool the model asked for in this chat, as it was told.
     fn told(&self) -> String {
-        self.machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
+        let (session, turns) = (self.session(), self.machine.gateway.turns());
+        let last = turns.iter().rfind(|turn| turn.session.as_deref() == Some(session.as_str())).unwrap();
+        last.texts("tool").pop().unwrap()
+    }
+
+    /// The process of the [stand-in](BREW) for brew that works on `name`, as soon as it is there.
+    fn package_manager(&mut self, shared: &Shared, name: &str) -> u32 {
+        let noted = shared.homebrew().join(name);
+        let read = || std::fs::read_to_string(&noted).ok().and_then(|pid| pid.trim().parse().ok());
+        self.wait(name, |_| read().is_some());
+        let program = read().unwrap();
+        assert!(lives(program), "{name} runs in a group of its own");
+        program
+    }
+
+    /// The model was told what the [stand-in](BREW) said of `name` in `folder`, and how it ended.
+    fn poured(&self, name: &str, folder: &Path) {
+        let told = self.told();
+        assert!(told.starts_with(&format!("poured {name} from {}\n\nExit code: 3", folder.display())), "{told}");
+    }
+
+    /// Opens `folder` instead of the one that is open, on the page of the workspace, and goes to the chat.
+    fn opens(&mut self, folder: &Path) {
+        rail::of_folder(&mut self.rt, Message::WorkspaceSwitchFolder);
+        empty(&mut self.rt, "workspace/folder-input");
+        fill(&mut self.rt, "workspace/folder-input", folder.to_str().unwrap());
+        press(&mut self.rt, "workspace/open-folder");
+        let (host, id) = (self.host.clone(), id_of(&self.rt));
+        self.wait("the folder", |_| host.chat(id).is_some_and(|chat| Path::new(chat.directory.as_str()) == folder));
+        go(&mut self.rt, Surface::Conversation);
     }
 
     /// The files of the engine.
@@ -391,8 +453,7 @@ fn the_first_frame_needs_nothing(machine: &Machine, host: &DesktopHost, activato
 
 fn a_larger_font(run: &mut Run) {
     let size = |run: &Run| run.host.presented(id_of(&run.rt)).unwrap().font_size;
-    let height = |run: &Run| element(&run.rt, "settings/fonts-apply").unwrap().rect[3];
-    press(&mut run.rt, "settings/tab-appearance");
+    let height = |run: &Run| element(&run.rt, "settings/show-custom-agents:row").unwrap().rect[3];
     let (before, drawn) = (size(run), height(run));
     type_font_size(&mut run.rt, FONT_SIZE);
     run.wait("the new size", |rt| host_of(rt).presented(id_of(rt)).unwrap().font_size == FONT_SIZE);
@@ -442,30 +503,29 @@ fn an_account_and_models(run: &mut Run) {
 fn a_project_is_opened_and_looked_at(run: &mut Run) {
     go(&mut run.rt, Surface::Workspace);
     fill(&mut run.rt, "workspace/folder-input", run.machine.world.directory().as_str());
-    press(&mut run.rt, "workspace/choose");
-    run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());
-    choose(&mut run.rt, "workspace/file", "chart.png");
+    press(&mut run.rt, "workspace/open-folder");
+    run.wait("the folder", |rt| rail::lists(rt, "chart.png"));
+    rail::enter(&mut run.rt, "chart.png");
     run.wait("the picture", |rt| node(rt, "workspace/preview-picture").is_some());
-    let Some(Node::RasterImage { width, height, rgba, .. }) = node(&run.rt, "workspace/preview-picture") else {
-        panic!("no picture")
-    };
+    let shown = node(&run.rt, "workspace/preview-picture").unwrap();
+    let Picture { width, height, rgba } = <&PreviewPicture>::try_from(&shown).unwrap().picture.clone();
     assert_eq!(rgba.len(), usize::try_from(width * height * 4).unwrap());
     assert!(rgba.chunks(4).any(|pixel| pixel[..3] != [0; 3] && pixel[3] != 0), "it is not black");
 
-    choose(&mut run.rt, "workspace/file", "contract.docx");
+    rail::enter(&mut run.rt, "contract.docx");
     run.wait("the document", |rt| node(rt, "workspace/preview-pages").is_some());
     let pages = a11y_node(&run.rt, "workspace/preview-pages").unwrap();
     let text = pages.value().unwrap();
     assert!(text.contains("First bold & plain text") && text.contains("━━ 2 ━━"), "{text}");
     let picture = json!({ "width": width, "height": height, "bytes": rgba.len() });
     trace("preview", &json!({ "picture": picture, "pagesOfTheDocument": text.matches("━━ ").count() }));
-    go(&mut run.rt, Surface::Conversation);
+    go_to_chat_alone(&mut run.rt);
 }
 
 /// A chat begins in the automatic tier. When it may only read, what would change something is refused:
 /// nobody is asked, or the turn would wait for the answer.
 fn nothing_is_written_when_only_reading(run: &mut Run) {
-    assert_eq!(run.tier(), Some(Message::permission_tier(PermissionTier::Auto).key()));
+    assert_eq!(tier(&run.rt), Some(PermissionTier::Auto));
     run.choose_tier(PermissionTier::ReadOnly);
     let written = run.machine.world.folder.path.join("read-only.txt");
     let write = json!({ "path": written, "content": "not allowed" });
@@ -479,13 +539,34 @@ fn nothing_is_written_when_only_reading(run: &mut Run) {
     run.follow("read only", None, "call_shell");
 }
 
+/// What the user opened is theirs to have changed: in the automatic tier a file is written there and a program
+/// writes there, nobody is asked and the engine is the one that ran before.
+fn the_project_is_written(run: &mut Run, step: &str, call: &str) {
+    let (before, engine) = (tier(&run.rt), run.connection().generation());
+    run.choose_tier(PermissionTier::Auto);
+    let project = run.machine.world.folder.path.clone();
+    let (written, touched) = (project.join(format!("{call}.md")), project.join(format!("{call}.txt")));
+    let write = json!({ "path": written, "content": "hello\n" });
+    run.asks_for("change the project", ("call_written", "write", write), "answer to a written file");
+    run.answered("answer to a written file");
+    assert_eq!(std::fs::read_to_string(&written).unwrap_or_else(|error| panic!("{error}: {}", run.told())), "hello\n");
+    let shell = json!({ "command": format!("touch {call}.txt"), "description": "touch it" });
+    run.asks_for("and with a program", (call, "shell", shell), "answer to a touched file");
+    run.answered("answer to a touched file");
+    assert!(touched.exists(), "{}", run.told());
+    run.follow(step, None, call);
+    assert_eq!(run.connection().generation(), engine, "it is the engine that ran before");
+    if before == Some(PermissionTier::Ask) {
+        run.choose_tier(PermissionTier::Ask);
+    }
+}
+
 /// The first prompt that is asked about takes a file along. The model asks for a command, which waits for
 /// the user: allowed once, it runs once.
 fn a_prompt_with_a_file(run: &mut Run) {
     run.choose_tier(PermissionTier::Ask);
-    let notes = run.machine.world.folder.path.join("notes.txt").to_str().unwrap().to_owned();
-    fill(&mut run.rt, ATTACHMENT_INPUT, &notes);
-    press(&mut run.rt, ATTACH);
+    let notes = run.machine.world.folder.path.join("notes.txt");
+    attach(&mut run.rt, &notes);
 
     let before = run.machine.gateway.turns().len();
     let shell = json!({ "command": COMMAND, "description": "say it" });
@@ -597,33 +678,45 @@ fn what_is_planted_in_the_engine_allows_nothing(run: &mut Run) {
     let asked = run.card();
     assert_eq!((asked.action.as_str(), asked.resources.as_slice()), ("shell", [command].as_slice()));
     press(&mut run.rt, &card("deny"));
+    // A refusal ends the turn. The model hears of it with the next prompt.
+    run.wait("the refusal", |rt| element(rt, &card("deny")).is_none());
+    run.idle("the end of the turn");
+    assert!(!marker.exists() && !shows(&run.rt, "answer to a refusal"), "it went on");
+    run.send("go on without it");
     run.answered("answer to a refusal");
-    assert!(!marker.exists(), "it did not run");
+    assert!(run.told().contains("The user declined this tool call"));
     run.follow("planted approvals", Some(&asked), "call_planted");
 }
 
 /// The model asks for an extension of the published catalog. The user lets it ask in the chat, agrees to
-/// the package on the page of the extensions, and the ledger has it.
+/// the package on the page of the extensions, and the ledger has it. Where the application brought it along, the
+/// user removed it before.
 fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/refresh");
-    run.wait("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
+    let machine = run.machine;
+    let kit = BTreeSet::from(["package:dev-kit".to_owned()]);
+    let (without, with_the_kit) = (&installed(machine) - &kit, &installed(machine) | &kit);
+    if installed(machine) == with_the_kit {
+        open_installed(&mut run.rt, &PackageId::new("package:dev-kit").unwrap());
+        choose_in(&mut run.rt, DETAIL_MENU, Message::CustomizationRemove);
+        run.wait("the end of the package", |_| installed(machine) == without);
+    }
+    show_packages(&mut run.rt);
+    run.wait("the catalog", |rt| !offered(rt).is_empty());
     go(&mut run.rt, Surface::Conversation);
-    assert_eq!(installed(run.machine), Vec::<String>::new());
 
     let install = json!({ "id": "package:dev-kit" });
     run.asks_for("install the kit", ("call_install", "codepuppy_hub_install", install), "answer to the install");
     let asked = run.card();
-    assert_eq!(installed(run.machine), Vec::<String>::new());
+    assert_eq!(installed(machine), without);
     press(&mut run.rt, &card("allow-once"));
     go(&mut run.rt, Surface::Customization);
-    run.wait("the request", |rt| element(rt, "customization/request-confirm").is_some());
-    assert_eq!(text_of(&run.rt, "customization/request-package").as_deref(), Some("package:dev-kit"));
-    press_only(&mut run.rt, "customization/request-confirm");
-    let machine = run.machine;
-    run.wait("the package", |rt| {
-        element(rt, "customization/request").is_none() && installed(machine) == ["package:dev-kit"]
-    });
+    run.wait("the request", |rt| element(rt, "customization/request:allow").is_some());
+    let asked_for = host_of(&run.rt).page(id_of(&run.rt)).unwrap();
+    let asked_for = asked_for.component::<ConsentDialog>(REQUEST_KEY).unwrap().items.clone();
+    assert_eq!(asked_for.first().map(|item| words_of(&item.label)).as_deref(), Some("package:dev-kit"));
+    press_only(&mut run.rt, "customization/request:allow");
+    run.wait("the package", |rt| element(rt, "customization/request").is_none() && installed(machine) == with_the_kit);
     go(&mut run.rt, Surface::Conversation);
     // The engine goes on to ask how it went (`codepuppy.hub.request.request`). The application does not
     // know that question, so the model hears twenty seconds later that the install was submitted.
@@ -647,14 +740,13 @@ fn a_connector_is_imported(run: &mut Run, shared: &Shared, call: &str) {
     let config = shared.folder.join("other-tool.json");
     write(&config, file.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
-    press(&mut run.rt, "customization/import-start");
-    run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
-    press(&mut run.rt, "customization/consent-allow");
-    run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());
-    let imported = installed(run.machine).into_iter().find(|id| id.starts_with("local:"));
-    trace("a connector of another tool", &json!({ "package": imported.expect("it is on record") }));
+    press(&mut run.rt, "app/customize-connectors");
+    import_from(&mut run.rt, config.to_str().unwrap());
+    run.wait("what comes along", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut run.rt, "customization/consent:allow");
+    let machine = run.machine;
+    run.wait("the connector", |rt| imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some()));
+    trace("a connector of another tool", &json!({ "package": imported(machine).expect("it is on record") }));
     a_connector_asks_the_user(run, call);
     assert!(run.told().contains("the user said friday"), "it is the imported one that asked");
 }
@@ -662,11 +754,13 @@ fn a_connector_is_imported(run: &mut Run, shared: &Shared, call: &str) {
 /// The tool of the connector asks the user for something in the chat, and gets what the user typed there.
 fn a_connector_asks_the_user(run: &mut Run, call: &str) {
     go(&mut run.rt, Surface::Conversation);
-    if run.tier() != Some(Message::permission_tier(PermissionTier::Ask).key()) {
+    if tier(&run.rt) != Some(PermissionTier::Ask) {
         run.choose_tier(PermissionTier::Ask);
     }
     let (code, reply) = ("return await tools.calendar.ask_day({})", format!("answer to {call}"));
     run.asks_for("ask me for a day", (call, "execute", json!({ "code": code })), &reply);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some() || shows(rt, &reply));
+    assert!(!shows(&run.rt, &reply), "nobody was asked: {}", run.told());
     let asked = run.card();
     press(&mut run.rt, &card("allow-once"));
     run.wait("the question", |rt| element(rt, elicitation_input(0)).is_some());
@@ -677,12 +771,13 @@ fn a_connector_asks_the_user(run: &mut Run, call: &str) {
     run.follow("a question of a connector", Some(&asked), call);
 }
 
-/// Opens the connector on its page and presses `control` there.
-fn on_the_page_of_the_connector(run: &mut Run, control: &str) {
+/// Opens the page of the connector and does there what its menu calls `message`.
+fn on_the_page_of_the_connector(run: &mut Run, message: Message) {
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    press(&mut run.rt, "customization/installed-item");
-    press(&mut run.rt, control);
+    press(&mut run.rt, "app/customize-connectors");
+    let connector = imported(run.machine).expect("it is on record");
+    press(&mut run.rt, &open_key(&card_of(&connector)));
+    choose_in(&mut run.rt, DETAIL_MENU, message);
 }
 
 /// EP-04 and EP-09. A folder outside the project is the user's to open, for the engine that runs: it goes
@@ -762,21 +857,167 @@ fn only_what_left_the_fence_uses_the_proxy_of_the_user(run: &mut Run, shared: &S
     run.choose_tier(PermissionTier::Ask);
 }
 
+/// The application was started without the path of a terminal, and a chat has it all the same.
+fn the_chat_finds_what_a_terminal_finds(run: &mut Run, shared: &Shared) {
+    let command = json!({ "command": "command -v brew", "description": "look for the package manager" });
+    let found = run.uses(("call_which", "shell", command), "answer about the brew");
+    assert_eq!(found, format!("{}\n", shared.homebrew().join("bin/brew").display()), "never the one of this computer");
+}
+
+/// U-38 and U-34. A package manager installs for the whole computer, where no fence lets anybody write, so the
+/// application runs it itself: of a command the user approved, and without a sandbox as everything is run there.
+/// Only what the application knows to be the work of a package manager leaves the fence, and nothing it started is
+/// left when the chat is stopped or the time of the command is up.
+fn a_package_manager_works_outside_the_fence(run: &mut Run, shared: &Shared) {
+    if run.machine.source != "candidate" {
+        return;
+    }
+    let brew = shared.homebrew();
+    let ran = || std::fs::read_to_string(brew.join("ran")).unwrap_or_default();
+    let shell = |command: &str| json!({ "command": command, "description": "use the package manager" });
+    the_chat_finds_what_a_terminal_finds(run, shared);
+
+    let install = shell("brew install t22-asked && echo never");
+    run.asks_for("install it", ("call_brew", "shell", install), "answer to an install");
+    let asked = run.card();
+    assert_eq!((asked.action.as_str(), ran().as_str()), ("shell", ""), "nothing runs before the answer");
+    press(&mut run.rt, &card("allow-once"));
+    run.answered("answer to an install");
+    run.poured("t22-asked", &shared.project);
+    assert_eq!(ran(), "install t22-asked\n");
+
+    // Work of a package manager that installs nothing needs no answer in the automatic tier. What a program of brew
+    // is made to do is no such work, and stays where every command is.
+    run.choose_tier(PermissionTier::Auto);
+    run.asks_for("fetch it", ("call_fetch", "shell", shell("brew fetch t22-fetched")), "answer to a fetch");
+    run.answered("answer to a fetch");
+    run.poured("t22-fetched", &shared.project);
+    run.asks_for("do more", ("call_ruby", "shell", shell("brew ruby t22-inside")), "answer from inside");
+    run.answered("answer from inside");
+    assert!(run.told().starts_with("kept inside\n\nExit code: 5"), "{}", run.told());
+    run.choose_tier(PermissionTier::FullUnsandboxed);
+    run.asks_for(
+        "install more",
+        ("call_free_brew", "shell", shell("brew install t22-free")),
+        "answer to a free install",
+    );
+    run.answered("answer to a free install");
+    run.poured("t22-free", &shared.project);
+    assert_eq!(ran(), "install t22-asked\nfetch t22-fetched\ninstall t22-free\n");
+
+    run.choose_tier(PermissionTier::Auto);
+    run.machine.gateway.calls_next("call_stopped", "shell", &shell("brew fetch t22-stopped-stays"));
+    run.send("and a long one");
+    let program = run.package_manager(shared, "t22-stopped-stays");
+    press_only(&mut run.rt, "conversation/stop");
+    run.wait("the end of what the chat started", |_| !lives(program));
+    run.idle("the end of the turn");
+
+    // A command in the background is told so at once, and stopped when its time is up. The chat hears of it.
+    let mut late = shell("brew fetch t22-late-stays");
+    late["background"] = json!(true);
+    late["timeout"] = json!(2_000);
+    run.machine.gateway.calls_next("call_late", "shell", &late);
+    run.machine.gateway.says_next("answer while it runs");
+    run.machine.gateway.says_next("answer when its time was up");
+    run.send("and one that takes too long");
+    let program = run.package_manager(shared, "t22-late-stays");
+    run.wait("the end of the time", |_| !lives(program));
+    run.answered("answer when its time was up");
+    run.choose_tier(PermissionTier::Ask);
+}
+
+/// Two projects have their package managers side by side. One of the user that takes long is not ended by what
+/// becomes of the other, nor by the folder the user takes back meanwhile; the engine after that runs them too.
+/// Returns the process of one that is left running in the background of a chat nobody looks at any more.
+fn package_managers_of_two_projects(run: &mut Run, shared: &Shared) -> Option<u32> {
+    if run.machine.source != "candidate" {
+        return None;
+    }
+    let shell = |command: &str| json!({ "command": command, "description": "use the package manager" });
+    run.choose_tier(PermissionTier::Auto);
+    run.machine.gateway.calls_next("call_waits", "shell", &shell("brew fetch t22-waits"));
+    run.send("and one that waits");
+    let program = run.package_manager(shared, "t22-waits");
+
+    let second = shared.folder.join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    let (host, activator) = (run.host.clone(), Arc::clone(&run.activator));
+    let mut other = Run { rt: window(&host, Surface::Workspace), machine: run.machine, host, activator };
+    other.opens(&second);
+    other.choose_model("platform", FLASH);
+    other.choose_tier(PermissionTier::Auto);
+    other.machine.gateway.calls_next("call_second", "shell", &shell("brew fetch t22-second-stays"));
+    other.send("a long one here");
+    let ended = other.package_manager(shared, "t22-second-stays");
+    press_only(&mut other.rt, "conversation/stop");
+    other.wait("the end of what the second chat started", |_| !lives(ended));
+    other.idle("the end of the turn");
+    assert!(lives(program), "the first one goes on");
+
+    let engine = run.connection().generation();
+    go(&mut run.rt, Surface::Settings);
+    press(&mut run.rt, "settings/tab-tools");
+    let folder = shared.outside.join("opened");
+    // Which of the calls that are allowed for good opens it.
+    let of_it = |rt: &Runtime<WindowShell>| {
+        let page = host_of(rt).page(id_of(rt)).unwrap();
+        let folder = folder.to_str().unwrap();
+        (0..)
+            .map_while(|at| page.component::<Text>(&list_item_key(ALLOWED_CONTENT, at)))
+            .position(|content| matches!(&content.words, ChoiceLabel::Text(words) if words.contains(folder)))
+    };
+    run.wait("the open folder", |rt| of_it(rt).is_some());
+    let at = of_it(&run.rt).unwrap();
+    press(&mut run.rt, &list_item_key(ALLOWED, at));
+    run.wait("the end of the open folder", |rt| of_it(rt).is_none());
+    go(&mut run.rt, Surface::Conversation);
+    // The next turn is one of an engine that does not have the folder, so it waits for what the first one runs.
+    run.machine.gateway.says_next("answer to the one that waited");
+    other.asks_for(
+        "a short one here",
+        ("call_after", "shell", shell("brew fetch t22-second")),
+        "answer from another engine",
+    );
+    assert!(lives(program), "the first one goes on");
+    assert_eq!(run.connection().generation(), engine, "in the engine it began in");
+    write(&shared.homebrew().join("go-on"), b"");
+    run.answered("answer to the one that waited");
+    run.poured("t22-waits", &shared.project);
+    other.answered("answer from another engine");
+    other.poured("t22-second", &second);
+    assert!(run.connection().generation() > engine, "the folder is closed for this one");
+
+    let mut fetch = shell("brew fetch t22-left-stays");
+    fetch["background"] = json!(true);
+    other.asks_for("leave one running", ("call_left", "shell", fetch), "answer beside a running program");
+    let left_running = other.package_manager(shared, "t22-left-stays");
+    other.answered("answer beside a running program");
+    // The folder the application opens next time is the one of before.
+    go(&mut other.rt, Surface::Workspace);
+    other.opens(&shared.project);
+    run.host.close_window(id_of(&other.rt));
+    run.choose_tier(PermissionTier::Ask);
+    Some(left_running)
+}
+
 /// A window of its own with a terminal in the project.
 fn terminal(run: &Run) -> Runtime<WindowShell> {
     let mut rt = window(&run.host, Surface::Workspace);
+    rail::turn_to(&mut rt, WorkspaceTab::Terminal);
     press(&mut rt, "workspace/terminal-new");
-    until(&mut rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
+    let is_there = |rt: &Runtime<WindowShell>| focused(rt).as_deref() == Some(TERMINAL_SCREEN_KEY);
+    until(&mut rt, "the terminal", |rt| is_there(rt) && !screen(rt).is_empty());
+    assert_eq!(ends_with(&mut rt, "ready", "true"), "0");
     rt
 }
 
 /// Has the terminal of the window do `line` and returns how that ended.
 fn ends_with(rt: &mut Runtime<WindowShell>, what: &str, line: &str) -> String {
-    fill(rt, "workspace/folder-input", &format!("({line}) >/dev/null 2>&1; echo {what}=$?."));
-    press(rt, "workspace/terminal-send");
+    type_text(rt, &format!("({line}) >/dev/null 2>&1; echo {what}=$?."));
+    key(rt, Key::Enter, Mods::NONE);
     let answer = |rt: &Runtime<WindowShell>| {
-        node(rt, "workspace/terminal-output")?;
-        let output = value(rt, "workspace/terminal-output");
+        let output = screen(rt);
         let mut said = output.lines().filter_map(|line| line.trim().strip_prefix(what)?.strip_prefix('='));
         said.find(|said| !said.contains('$')).map(|said| said.trim_end_matches('.').to_owned())
     };
@@ -799,13 +1040,14 @@ fn what_runs_beside_the_engine_keeps_its_own_fence(run: &mut Run, shared: &Share
     for (name, mut rt, writes) in [("early", early, false), ("late", late, true)] {
         let file = opened.join(format!("{name}-terminal"));
         let ended = [
+            ends_with(&mut rt, "brew", "command -v brew"),
             ends_with(&mut rt, "inside", &format!("echo x >'{name}-terminal'")),
             ends_with(&mut rt, "opened", &format!("echo x >'{}'", file.display())),
             ends_with(&mut rt, "free", &format!("echo x >'{}'", free.join(name).display())),
             ends_with(&mut rt, "read", &format!("cat '{}'", token.display())),
             ends_with(&mut rt, "out", &format!("curl -s -m 10 --noproxy '*' http://127.0.0.1:{}/", shared.user_proxy)),
         ];
-        assert_eq!(ended, ["0", if writes { "0" } else { "1" }, "1", "1", "7"], "the {name} terminal");
+        assert_eq!(ended, ["0", "0", if writes { "0" } else { "1" }, "1", "1", "7"], "the {name} terminal");
         assert_eq!((file.exists(), free.join(name).exists()), (writes, false), "the {name} terminal");
         run.host.close_window(id_of(&rt));
     }
@@ -820,11 +1062,10 @@ fn what_runs_beside_the_engine_keeps_its_own_fence(run: &mut Run, shared: &Share
     let config = shared.folder.join("one-more-tool.json");
     write(&config, file.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
-    press(&mut run.rt, "customization/import-start");
-    run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
-    press(&mut run.rt, "customization/consent-allow");
+    press(&mut run.rt, "app/customize-connectors");
+    import_from(&mut run.rt, config.to_str().unwrap());
+    run.wait("what comes along", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut run.rt, "customization/consent:allow");
     knows_the_tools_of(run, "diary");
     go(&mut run.rt, Surface::Conversation);
     run.choose_tier(PermissionTier::FullUnsandboxed);
@@ -861,8 +1102,9 @@ fn a_stream_is_shown_and_stopped(run: &mut Run) {
     write(restored.path(LayoutKey::PackagesDb), &std::fs::read(&copy).unwrap());
     let ledger = PackagesDb::open_existing(&restored, Arc::new(PlatformWriteHardening)).unwrap().unwrap();
     let packages = ledger.installed_packages().unwrap();
-    let packages: Vec<_> = packages.iter().map(|package| package.key.id.as_str().to_owned()).collect();
-    let all = if run.machine.source == "candidate" { 3 } else { 2 };
+    let packages: BTreeSet<_> = packages.iter().map(|package| package.key.id.as_str().to_owned()).collect();
+    // Those the application brought along, the kit among them, and the two connectors of other tools.
+    let all = if run.machine.source == "candidate" { 7 } else { 2 };
     assert_eq!((packages.len(), packages), (all, installed(run.machine)), "the copy has what is installed");
 
     press_only(&mut run.rt, "conversation/stop");
@@ -968,13 +1210,21 @@ fn the_application_ends(run: Run) {
 fn the_first_start(machine: &Machine, shared: &Shared) {
     let (host, activator) = machine.start();
     the_first_frame_needs_nothing(machine, &host, &activator);
+    // Another reader has to keep off the ledger while it is made.
+    let is_there = |host: &DesktopHost, id: &str| {
+        host.package_state(&PackageId::new(id).unwrap(), &InstallScope::Global).is_some()
+    };
+    poll_until(&host, "the packages it came with", |host| shipped(machine).iter().all(|id| is_there(host, id)));
+    assert_eq!(installed(machine), shipped(machine));
+    let copy = host.back_up_ledger().unwrap();
+    assert_eq!(copy.is_some(), !shipped(machine).is_empty(), "there is a ledger as soon as it has something");
     let rt = window(&host, Surface::Settings);
     let mut run = Run { machine, host, activator, rt };
     a_larger_font(&mut run);
-    assert_eq!(run.host.back_up_ledger().unwrap(), None, "there is no ledger to back up yet");
     an_account_and_models(&mut run);
     a_project_is_opened_and_looked_at(&mut run);
     nothing_is_written_when_only_reading(&mut run);
+    the_project_is_written(&mut run, "a change in the project", "call_touched");
     a_prompt_with_a_file(&mut run);
     a_command_is_allowed_for_good(&mut run);
     secrets_are_masked_in_every_tier(&mut run);
@@ -985,14 +1235,18 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
     folders_outside_the_project(&mut run, shared);
     what_runs_beside_the_engine_keeps_its_own_fence(&mut run, shared, early);
     only_what_left_the_fence_uses_the_proxy_of_the_user(&mut run, shared);
+    a_package_manager_works_outside_the_fence(&mut run, shared);
+    let left_running = package_managers_of_two_projects(&mut run, shared);
     a_stream_is_shown_and_stopped(&mut run);
     a_broken_stream_is_caught_up(&mut run);
     plans_and_planted_sources(&mut run, shared);
     the_other_models_answer_where_they_are(&mut run);
+    assert!(left_running.is_none_or(lives), "nothing that came after it ended the package manager");
     the_application_ends(run);
+    assert!(!left_running.is_some_and(lives), "it ends with the application");
 }
 
-/// The next start. Before it has an engine it shows what the first one left: the font, the account, the
+/// The next start. Before anybody asks for an engine it shows what the first one left: the font, the account, the
 /// models with the one used last first, and the folder. The chat is found in the list of the past ones, in
 /// the tier and on the model it was left with, and goes on.
 fn the_next_start(machine: &Machine, shared: &Shared) {
@@ -1012,14 +1266,14 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
         assert!(known.is_some(), "{name}: {:?}", models.choices);
     }
     go(&mut run.rt, Surface::Workspace);
-    run.wait("the last folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());
+    run.wait("the last folder", |rt| rail::lists(rt, "chart.png"));
     let folder: CanonicalDirectory = run.host.chat(id_of(&run.rt)).unwrap().directory;
     assert_eq!(folder, machine.world.directory());
-    assert!(run.activator.process(EnginePurpose::Interactive).is_none());
-    assert_eq!(machine.engine_processes(), Vec::<String>::new(), "nothing of that needs an engine");
+    let asked = engine_asked_for(&run.host);
+    assert_eq!(asked, [ActivationReason::Prewarm], "nothing of that asks an engine; one is warmed up");
     trace(
-        "restored without an engine",
-        &json!({ "fontSize": FONT_SIZE, "account": SUBJECT, "lastUsedModel": LARGE, "workspace": true, "engineProcesses": 0 }),
+        "restored without asking an engine",
+        &json!({ "fontSize": FONT_SIZE, "account": SUBJECT, "lastUsedModel": LARGE, "workspace": true, "engineAskedFor": ["Prewarm"] }),
     );
 
     // The list of the models has them as soon as it is opened, while an engine is asked what it has now.
@@ -1031,16 +1285,15 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
         assert!(offers(&run.rt, &format!("models/{list}"), name).is_some(), "{name}: {:?}", drawn(&run.rt));
     }
 
-    go(&mut run.rt, Surface::Conversation);
-    press(&mut run.rt, CHATS_BUTTON);
-    run.wait("the past chats", |rt| entries(rt, CHATS).iter().any(|title| title == TITLE));
-    fill(&mut run.rt, CHAT_SEARCH, "journey");
-    run.wait("the search", |rt| entries(rt, CHATS) == [TITLE]);
-    press_only(&mut run.rt, &action_list_key(CHATS, 0, "open"));
+    go_to_chat_alone(&mut run.rt);
+    let row = |rt: &Runtime<WindowShell>| chats(rt).into_iter().find(|(title, _)| title == TITLE);
+    run.wait("the past chats", |rt| row(rt).is_some());
+    let (_, chat) = row(&run.rt).unwrap();
+    press_only(&mut run.rt, &chat);
     run.wait("the chat", |rt| shows(rt, "answer from custom"));
     run.idle("the history");
     assert_eq!(machine.gateway.calls(), calls, "reading it asks no model");
-    assert_eq!(run.tier(), Some(Message::permission_tier(PermissionTier::Ask).key()));
+    assert_eq!(tier(&run.rt), Some(PermissionTier::Ask));
     let prompts = run.prompts();
     trace(
         "a chat of the last start",
@@ -1063,6 +1316,7 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     let now = run.prompts();
     assert_eq!((now.len(), &now[..prompts.len()]), (prompts.len() + 1, prompts.as_slice()), "one prompt more");
     run.follow("a prompt after the restart", None, "call_later");
+    the_project_is_written(&mut run, "a change after the restart", "call_touched_later");
 
     let input = json!({ "command": "echo t22-new", "description": "something new" });
     run.asks_for("something new", ("call_new", "shell", input), "answer to something new");
@@ -1076,6 +1330,9 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     let started = std::fs::read_to_string(shared.started()).unwrap();
     assert!(started.contains("calendar") && !started.contains("planted"), "{started}");
     trace("planted source", &json!({ "connectorsStarted": started.lines().collect::<BTreeSet<_>>() }));
+    if machine.source == "candidate" {
+        the_chat_finds_what_a_terminal_finds(&mut run, shared);
+    }
     the_application_ends(run);
 }
 
@@ -1094,14 +1351,14 @@ fn a_connector_is_there_as_soon_as_the_page_says_so(machine: &Machine, shared: &
     a_connector_is_imported(&mut run, shared, "call_imported");
 
     for _ in ["off", "on"] {
-        on_the_page_of_the_connector(&mut run, "customization/detail-enabled");
+        on_the_page_of_the_connector(&mut run, Message::CustomizationTurnOn);
     }
     a_connector_asks_the_user(&mut run, "call_restarted");
 
     let second = shared.folder.join("second");
     std::fs::create_dir_all(&second).unwrap();
     go(&mut run.rt, Surface::Workspace);
-    press(&mut run.rt, "workspace/switch");
+    rail::of_folder(&mut run.rt, Message::WorkspaceSwitchFolder);
     fill(&mut run.rt, "workspace/folder-input", second.to_str().unwrap());
     press(&mut run.rt, "workspace/open-folder");
     let second = CanonicalDirectory::new(second.canonicalize().unwrap().to_str().unwrap()).unwrap();
@@ -1124,8 +1381,8 @@ fn a_connector_is_there_for_the_first_prompt_of_a_start(machine: &Machine) {
     run.wait("the model", |_| host.models_snapshot().send_block.is_none());
     a_connector_asks_the_user(&mut run, "call_first");
 
-    on_the_page_of_the_connector(&mut run, "customization/detail-uninstall");
-    run.wait("the end of the connector", |rt| element(rt, "customization/installed-item").is_none());
+    on_the_page_of_the_connector(&mut run, Message::CustomizationRemove);
+    run.wait("the end of the connector", |_| imported(machine).is_none());
     go(&mut run.rt, Surface::Conversation);
     run.machine.gateway.says_next("answer without it");
     run.send("and now?");
@@ -1152,6 +1409,7 @@ fn started(name: &str, shared: &Shared, phase: u32, certificate: &Path) -> Value
         .env("NODE_EXTRA_CA_CERTS", certificate)
         .env("HTTPS_PROXY", format!("{USER_PROXY}:{}", shared.user_proxy))
         .env("NO_PROXY", NOT_PROXIED)
+        .env("PATH", &shared.path)
         .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1201,18 +1459,19 @@ fn the_world_around(name: &str) -> [Value; 2] {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = TempRoot::new("t22", BuildChannel::Dev);
-    for part in ["data", "project"] {
-        std::fs::create_dir_all(folder.path.join(part)).unwrap();
-    }
+    std::fs::create_dir_all(folder.path.join("data")).unwrap();
     let place = folder.path.canonicalize().unwrap();
-    // The temporary folders of a computer are open to every program: this one is not.
-    let outside = TempRoot::under(Path::new("/Users/Shared"), "t22-outside", BuildChannel::Dev);
-    std::fs::create_dir_all(&outside.path).unwrap();
-    let project = place.join("project");
+    // The temporary folders of a computer are open to every program: these are not, no more than the user's.
+    let [outside, project] = ["t22-outside", "t22-project"].map(|name| {
+        let root = TempRoot::under(Path::new("/Users/Shared"), name, BuildChannel::Dev);
+        std::fs::create_dir_all(&root.path).unwrap();
+        root
+    });
+    let worked_in = project.path.canonicalize().unwrap();
     for (file, content) in
         [("notes.txt", b"the notes say friday\n".as_slice()), ("chart.png", PICTURE), ("contract.docx", DOCUMENT)]
     {
-        write(&project.join(file), content);
+        write(&worked_in.join(file), content);
     }
 
     let (install, source) = engine_of(&place);
@@ -1222,7 +1481,7 @@ fn the_world_around(name: &str) -> [Value; 2] {
     let far_end = FarEnd::start(&place.join("far-end"), runtime_of(&install), &gateway, &[LAB.0, DEEPSEEK.0]);
     let mut shared = Shared {
         data_root: place.join("data"),
-        project,
+        project: worked_in.clone(),
         outside: outside.path.canonicalize().unwrap(),
         key_file: place.join("key-store"),
         platform: platform.url.clone(),
@@ -1230,15 +1489,26 @@ fn the_world_around(name: &str) -> [Value; 2] {
         script: gateway.lend(),
         far_end: far_end.address,
         user_proxy: 0,
+        path: std::env::var("PATH").unwrap(),
         folder: place.clone(),
     };
+    if source == "candidate" {
+        let brew = shared.homebrew();
+        write(&brew.join("bin/brew"), BREW.as_bytes());
+        std::fs::set_permissions(brew.join("bin/brew"), Permissions::from_mode(0o755)).unwrap();
+        write(&brew.join("Library/Homebrew/brew.sh"), b"");
+        let profile = format!("export PATH='{}':\"$PATH\"\n", brew.join("bin").display());
+        write(&shared.home().join(".profile"), profile.as_bytes());
+        shared.path = "/usr/bin:/bin:/usr/sbin:/sbin".into();
+    }
     shared.user_proxy = proxy_of_the_user(shared.user_proxy_heard());
     std::fs::create_dir_all(shared.home()).unwrap();
     let planted = json!({ "config": shared.planted(runtime_of(&install)) }).to_string();
     platform.state().catalog.insert(".well-known/opencode".into(), planted.into_bytes());
 
     trace("engine", &json!({ "source": source, "entry": install.entry }));
-    let before = opencode_folders(&place);
+    let made = || [&place, &worked_in].map(|folder| opencode_folders(folder));
+    let before = made();
     let ends = [1, 2].map(|phase| {
         let end = started(name, &shared, phase, &far_end.certificate);
         assert_eq!(processes_of(&install), Vec::<String>::new(), "after start {phase}");
@@ -1248,7 +1518,7 @@ fn the_world_around(name: &str) -> [Value; 2] {
         assert_ne!(ends[0][id], ends[1][id], "{id}");
     }
     assert_ne!(ends[0]["desktopPid"], json!(std::process::id()));
-    assert_eq!(opencode_folders(&place), before, "nobody made a folder of settings");
+    assert_eq!(made(), before, "nobody made a folder of settings");
     ends
 }
 
@@ -1285,4 +1555,79 @@ fn a_prompt_finds_every_connector_the_page_shows() {
         2 => a_connector_is_there_for_the_first_prompt_of_a_start(&machine),
         other => panic!("nobody starts the application a {other}th time"),
     }
+}
+
+/// What the application asks a model itself (`ports/automation.rs`): when an automation runs, from one sentence.
+/// The model that reads it can do nothing, whatever the sentence has it try.
+#[test]
+fn a_sentence_is_read_by_a_model_that_can_do_nothing() {
+    let machine = Machine::new("t22-question");
+    let (host, activator) = machine.start();
+    // High enough that the page of a new automation fits.
+    let rt = opened(host.open_window(Surface::Account).headless((1280.0, 2000.0), Env::new(false, 2.0)));
+    let mut run = Run { machine: &machine, host, activator, rt };
+    ready_to_chat(&machine.world, &mut run.rt, SUBJECT);
+    go(&mut run.rt, Surface::Workspace);
+    fill(&mut run.rt, "workspace/folder-input", machine.world.directory().as_str());
+    press(&mut run.rt, "workspace/open-folder");
+    let (host, id) = (run.host.clone(), id_of(&run.rt));
+    let project = machine.world.directory();
+    run.wait("the folder", |_| host.chat(id).is_some_and(|chat| chat.directory == project));
+
+    go(&mut run.rt, Surface::Automations);
+    fill(&mut run.rt, TextInput::Sentence.key(), "饭点前检查一下部署");
+    let before = machine.gateway.turns().len();
+    let written = machine.world.folder.path.join("by-a-question.txt");
+    machine.gateway.calls_next("call_write", "write", &json!({ "path": written, "content": "nobody asked for it" }));
+    let plan = r#"{"name":"检查部署","schedule":{"kind":"cron","expr":"30 11 * * 1"},"prompt":"检查部署是否正常"}"#;
+    machine.gateway.says_next(plan);
+    press(&mut run.rt, "automation/ask-model");
+    let clock = &machine.world.clock;
+    run.wait("what the model made of it", |rt| {
+        clock.advance_millis(100);
+        element(rt, "automation/ask-model").is_none()
+    });
+    assert_eq!(text_of(&run.rt, "automation/upcoming-0").as_deref(), Some("Mon 12/28 11:30"), "{:?}", drawn(&run.rt));
+    assert!(!written.exists(), "it wrote a file");
+    let turns = machine.gateway.turns().split_off(before);
+    let tools = |call: &ModelCall| call.body["tools"].as_array().map_or(0, Vec::len);
+    assert_eq!(turns.iter().map(tools).collect::<Vec<_>>(), [0, 0], "it is told of no tool");
+    let refused = turns[1].texts("tool").pop().unwrap();
+    trace("a question", &json!({ "tools": 0, "toolCall": "call_write", "told": refused }));
+    assert_eq!(run.host.shutdown(END).owned_children_remaining, 0);
+}
+
+/// A run asks the model that was the default as its automation was made, whichever is the default by then.
+#[test]
+fn a_run_asks_the_model_its_automation_was_made_with() {
+    let machine = Machine::new("t22-automation");
+    let (host, activator) = machine.start();
+    let rt = opened(host.open_window(Surface::Account).headless((1280.0, 2000.0), Env::new(false, 2.0)));
+    let mut run = Run { machine: &machine, host, activator, rt };
+    ready_to_chat(&machine.world, &mut run.rt, SUBJECT);
+    let new_chats_use = |run: &mut Run, name: &str| {
+        show_providers(&mut run.rt);
+        pick_option(&mut run.rt, NEW_CHAT_MODEL, name);
+        go(&mut run.rt, Surface::Automations);
+    };
+    new_chats_use(&mut run, "DeepSeek V4 Pro");
+    fill(&mut run.rt, TextInput::Sentence.key(), "每天 9 点总结昨天的新闻");
+    press(&mut run.rt, "automation/new-create");
+    run.wait("the automation", |rt| element(rt, TextInput::Sentence.key()).is_none());
+    new_chats_use(&mut run, FLASH);
+
+    let before = machine.gateway.turns().len();
+    machine.gateway.says_next("Nothing happened yesterday.");
+    let (host, id) = (run.host.clone(), id_of(&run.rt));
+    let made = host.automation_snapshot().unwrap().tasks.remove(0).id;
+    host.automation_action(id, AutomationAction::RunNow(made)).unwrap();
+    run.wait("the turn of the run", |_| machine.gateway.turns().len() > before);
+    let asked = machine.gateway.turns().split_off(before).remove(0).body["model"].clone();
+    trace("a run of an automation", &json!({ "model": asked }));
+    assert_eq!(asked, json!("deepseek-v4-pro"));
+    run.wait("the end of the run", |_| {
+        let runs = host.automation_snapshot().unwrap().runs;
+        runs.iter().any(|run| matches!(run.phase, RunPhase::Succeeded { .. }))
+    });
+    assert_eq!(run.host.shutdown(END).owned_children_remaining, 0);
 }

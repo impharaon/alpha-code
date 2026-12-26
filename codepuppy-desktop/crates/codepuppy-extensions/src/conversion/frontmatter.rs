@@ -5,7 +5,7 @@
 use serde_json::{Map, Number, Value};
 
 /// The fields before the text; none when there is no frontmatter, `None` when it cannot be read.
-pub(super) fn frontmatter(content: &str) -> Option<Map<String, Value>> {
+pub(crate) fn frontmatter(content: &str) -> Option<Map<String, Value>> {
     let Some(rest) = content.strip_prefix("---").filter(|rest| !rest.starts_with('-')) else {
         return Some(Map::new());
     };

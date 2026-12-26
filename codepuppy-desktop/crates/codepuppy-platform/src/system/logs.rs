@@ -4,18 +4,21 @@
 //! It hands the files on as they are. Here every line goes through [`SharedText`] first, and a file that is
 //! no text, which nothing can be taken out of, is only named.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use codepuppy_contracts::ports::ClockPort;
 use serde::Serialize;
 
+use super::files::CopyPlace;
 use super::new_file::{own_names, with_own_name};
 use super::{SystemFailure, files};
-use crate::redaction::SharedText;
+use crate::redaction::{KnownPrivate, SharedText};
 use crate::subprocess::{ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target, restrict_directory_to_owner};
 
@@ -28,12 +31,13 @@ const BEGINNING: usize = 8 * 1024;
 /// Hands the logs on. Used on a lane.
 pub trait LogArchivePort: Send + Sync {
     /// Packs the logs of `folders`, each under its name, and `about` into the file `to`, in the place of
-    /// what is there. A folder that does not exist has no logs.
+    /// what was there. A folder that does not exist has no logs. `Taken`: something came there since the user
+    /// chose, and stays.
     fn export(
         &self,
         folders: &[(&str, &Path)],
         about: &BTreeMap<&str, String>,
-        to: &Path,
+        to: &CopyPlace,
     ) -> Result<ExportedLogs, SystemFailure>;
 }
 
@@ -42,7 +46,7 @@ pub trait LogArchivePort: Send + Sync {
 #[serde(rename_all = "camelCase")]
 pub struct ExportedLogs {
     pub files: Vec<String>,
-    /// Those that are no text, and the files and folders that could not be read.
+    /// Those that are no text or too large, and the files and folders that could not be read.
     pub left_out: Vec<String>,
 }
 
@@ -53,17 +57,34 @@ struct Manifest<'a> {
     logs: &'a ExportedLogs,
 }
 
-/// Packs with the archiver of this system. The Windows side has not run yet.
-#[derive(Debug)]
-pub struct SystemLogArchive<C> {
-    scratch: PathBuf,
-    clock: C,
+thread_local! {
+    static EXPORT_KNOWN: RefCell<Option<KnownPrivate>> = const { RefCell::new(None) };
 }
 
-impl<C: ClockPort> SystemLogArchive<C> {
+/// Runs `f` with additional known private values (account names, project folders, data root) applied by
+/// [`SystemLogArchive`] on the current thread during diagnostic export.
+pub fn with_export_known<R>(known: KnownPrivate, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<KnownPrivate>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXPORT_KNOWN.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = EXPORT_KNOWN.with(|slot| slot.borrow_mut().replace(known));
+    let _reset = Reset(previous);
+    f()
+}
+
+/// Packs with the archiver of this system. The Windows side has not run yet.
+pub struct SystemLogArchive {
+    scratch: PathBuf,
+    clock: Arc<dyn ClockPort>,
+}
+
+impl SystemLogArchive {
     /// `scratch` is a folder of the application alone, in which every export has one of its own. What is
     /// written there has been gone through already, and does not stay.
-    pub fn new(scratch: PathBuf, clock: C) -> Self {
+    pub fn new(scratch: PathBuf, clock: Arc<dyn ClockPort>) -> Self {
         Self { scratch, clock }
     }
 
@@ -73,12 +94,24 @@ impl<C: ClockPort> SystemLogArchive<C> {
         own: &Path,
         folders: &[(&str, &Path)],
         about: &BTreeMap<&str, String>,
-        to: &Path,
+        to: &CopyPlace,
     ) -> Result<ExportedLogs, SystemFailure> {
         let staged = own.join("staged");
         fs::create_dir(&staged)?;
         let now = Duration::from_millis(u64::try_from(self.clock.now_utc().epoch_millis()).unwrap_or(0));
         let since = UNIX_EPOCH + now.saturating_sub(WINDOW);
+        let mut known = KnownPrivate::from_os();
+        if let Some(root) = self.scratch.parent().and_then(Path::parent) {
+            known.folders.push(root.to_path_buf());
+        }
+        for (_, folder) in folders {
+            known.folders.push((*folder).to_path_buf());
+        }
+        EXPORT_KNOWN.with(|slot| {
+            if let Some(extra) = slot.borrow().clone() {
+                known.merge(extra);
+            }
+        });
         let mut logs = ExportedLogs::default();
         for (name, folder) in folders {
             let place_of = |found: &Path| {
@@ -86,20 +119,20 @@ impl<C: ClockPort> SystemLogArchive<C> {
                 inner.map_or_else(|| PathBuf::from(name), |inner| Path::new(name).join(inner))
             };
             let shown = |found: &Path| place_of(found).to_string_lossy().replace('\\', "/");
-            let Recent { files, unreadable } = recent_below(folder, since);
-            logs.left_out.extend(unreadable.iter().map(|folder| shown(folder)));
+            let Recent { files, left_out } = recent_below(folder, since);
+            logs.left_out.extend(left_out.iter().map(|left| shown(left)));
             for file in files {
                 let (place, shown) = (place_of(&file), shown(&file));
                 match File::open(&file).and_then(open_text) {
                     Ok(Some(text)) => {
-                        write_scrubbed(text, &staged.join(&place))?;
+                        write_scrubbed(text, &staged.join(&place), &known)?;
                         logs.files.push(shown);
                     }
                     Ok(None) | Err(_) => logs.left_out.push(shown),
                 }
             }
         }
-        let about = about.iter().map(|(name, text)| (*name, scrubbed(text))).collect();
+        let about = about.iter().map(|(name, text)| (*name, scrubbed(text, &known))).collect();
         let manifest = serde_json::to_vec_pretty(&Manifest { about, logs: &logs });
         fs::write(staged.join("manifest.json"), manifest.map_err(|_| SystemFailure::Unknown)?)?;
         let archive = own.join("packed.zip");
@@ -109,12 +142,12 @@ impl<C: ClockPort> SystemLogArchive<C> {
     }
 }
 
-impl<C: ClockPort> LogArchivePort for SystemLogArchive<C> {
+impl LogArchivePort for SystemLogArchive {
     fn export(
         &self,
         folders: &[(&str, &Path)],
         about: &BTreeMap<&str, String>,
-        to: &Path,
+        to: &CopyPlace,
     ) -> Result<ExportedLogs, SystemFailure> {
         fs::create_dir_all(&self.scratch)?;
         restrict_directory_to_owner(&self.scratch)?;
@@ -126,7 +159,7 @@ impl<C: ClockPort> LogArchivePort for SystemLogArchive<C> {
     }
 }
 
-impl<C> SystemLogArchive<C> {
+impl SystemLogArchive {
     /// Exports that were broken off, which ended with their process.
     fn clear_what_others_left(&self) -> io::Result<()> {
         for left in fs::read_dir(&self.scratch)? {
@@ -146,8 +179,8 @@ impl<C> SystemLogArchive<C> {
 }
 
 /// `text` gone through as one: a private key has several lines.
-fn scrubbed(text: &str) -> String {
-    let mut shared = SharedText::default();
+fn scrubbed(text: &str, known: &KnownPrivate) -> String {
+    let mut shared = SharedText::with_known(known);
     text.lines().map(|line| shared.scrub(line)).collect::<Vec<_>>().join("\n")
 }
 
@@ -155,8 +188,8 @@ fn scrubbed(text: &str) -> String {
 #[derive(Default)]
 struct Recent {
     files: Vec<PathBuf>,
-    /// The folders nobody may look into, and what cannot be asked how old it is.
-    unreadable: Vec<PathBuf>,
+    /// The logs above [`LARGEST`], the folders nobody may look into, and what cannot be asked how old it is.
+    left_out: Vec<PathBuf>,
 }
 
 /// The logs below `folder` that were written after `since`, by name. A link is not followed: it may lead to
@@ -168,7 +201,7 @@ fn recent_below(folder: &Path, since: std::time::SystemTime) -> Recent {
         let entries = match fs::read_dir(&folder).and_then(Iterator::collect::<io::Result<Vec<_>>>) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => {
-                found.unreadable.push(folder);
+                found.left_out.push(folder);
                 continue;
             }
             Ok(entries) => entries,
@@ -177,7 +210,7 @@ fn recent_below(folder: &Path, since: std::time::SystemTime) -> Recent {
             let about = match fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => {
-                    found.unreadable.push(path);
+                    found.left_out.push(path);
                     continue;
                 }
                 Ok(about) => about,
@@ -186,13 +219,13 @@ fn recent_below(folder: &Path, since: std::time::SystemTime) -> Recent {
             let is_snapshot = path.extension().is_some_and(|extension| extension == "heapsnapshot");
             if about.is_dir() {
                 folders.push(path);
-            } else if about.is_file() && is_recent && !is_snapshot && about.len() <= LARGEST {
-                found.files.push(path);
+            } else if about.is_file() && is_recent && !is_snapshot {
+                if about.len() <= LARGEST { &mut found.files } else { &mut found.left_out }.push(path);
             }
         }
     }
     found.files.sort();
-    found.unreadable.sort();
+    found.left_out.sort();
     found
 }
 
@@ -203,12 +236,12 @@ fn open_text(file: File) -> io::Result<Option<BufReader<File>>> {
     Ok(is_text.then_some(text))
 }
 
-fn write_scrubbed(mut text: BufReader<File>, to: &Path) -> io::Result<()> {
+fn write_scrubbed(mut text: BufReader<File>, to: &Path, known: &KnownPrivate) -> io::Result<()> {
     if let Some(folder) = to.parent() {
         fs::create_dir_all(folder)?;
     }
     let mut out = BufWriter::new(File::create(to)?);
-    let mut shared = SharedText::default();
+    let mut shared = SharedText::with_known(known);
     let mut line = Vec::new();
     while text.read_until(b'\n', &mut line)? > 0 {
         let whole = String::from_utf8_lossy(&line);
@@ -268,8 +301,9 @@ mod tests {
         fn export(&self, to: &Path) -> Result<ExportedLogs, SystemFailure> {
             let (host, none) = (self.0.join("host"), self.0.join("none"));
             let about = BTreeMap::from([("version", String::from("0.4.0")), ("user", String::from("13800138000"))]);
-            let archive = SystemLogArchive::new(self.0.join("scratch"), SystemClock::new());
-            let exported = archive.export(&[("host", &host), ("engine", &none)], &about, to);
+            let archive = SystemLogArchive::new(self.0.join("scratch"), Arc::new(SystemClock::new()));
+            let to = CopyPlace::chosen_now(to.to_owned());
+            let exported = archive.export(&[("host", &host), ("engine", &none)], &about, &to);
             assert_eq!(fs::read_dir(self.0.join("scratch")).unwrap().count(), 0, "nothing is left behind");
             exported
         }
@@ -299,7 +333,7 @@ mod tests {
         fs::write(&to, "an older one").unwrap();
         let exported = root.export(&to).unwrap();
         assert_eq!(exported.files, ["host/main.log", "host/run-1/engine.log"]);
-        assert_eq!(exported.left_out, ["host/closed.log", "host/dump.dmp"]);
+        assert_eq!(exported.left_out, ["host/endless.log", "host/closed.log", "host/dump.dmp"]);
 
         let opened = root.0.join("opened");
         let ditto = Command::new("/usr/bin/ditto").args(["-x", "-k"]).args([&to, &opened]).status();
@@ -310,10 +344,43 @@ mod tests {
         assert_eq!(engine, "GET https://[REDACTED]@a.example/v1 failed: Bearer [REDACTED]");
         let manifest: serde_json::Value = serde_json::from_str(&read("manifest.json")).unwrap();
         assert_eq!(manifest["about"], serde_json::json!({ "version": "0.4.0", "user": "[REDACTED]" }));
-        assert_eq!(manifest["leftOut"], serde_json::json!(["host/closed.log", "host/dump.dmp"]));
+        assert_eq!(manifest["leftOut"], serde_json::json!(exported.left_out));
         let mut names: Vec<_> = fs::read_dir(&opened).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["host", "manifest.json"]);
+    }
+
+    #[test]
+    fn an_archive_leaves_no_user_name_project_path_or_file_name_anywhere() {
+        let root = Root::new("redacted-paths");
+        root.write(
+            "host/main.log",
+            "failed at /Users/zora_kestrel/nebula-ledger/quarterly-plan.md:12: for zora.kestrel@acme.example\n",
+        );
+        root.write(
+            "host/run-1/engine.log",
+            r#"{"cwd":"/Users/zora_kestrel/nebula-ledger","file":"quarterly-plan.md","user":"zora_kestrel"}"#,
+        );
+        let to = root.0.join("diag.zip");
+        let (host, none) = (root.0.join("host"), root.0.join("none"));
+        let about = BTreeMap::from([
+            ("version", String::from("0.4.0")),
+            ("account", String::from("zora.kestrel@acme.example")),
+            ("workspace", String::from("/Users/zora_kestrel/nebula-ledger")),
+        ]);
+        let archive = SystemLogArchive::new(root.0.join("scratch"), Arc::new(SystemClock::new()));
+        archive.export(&[("host", &host), ("engine", &none)], &about, &CopyPlace::chosen_now(to.clone())).unwrap();
+
+        let opened = root.0.join("opened");
+        let ditto = Command::new("/usr/bin/ditto").args(["-x", "-k"]).args([&to, &opened]).status();
+        assert!(ditto.unwrap().success());
+        for rel in ["host/main.log", "host/run-1/engine.log", "manifest.json"] {
+            let text = fs::read_to_string(opened.join(rel)).unwrap();
+            for leak in ["zora_kestrel", "zora.kestrel@acme.example", "nebula-ledger", "quarterly-plan.md"] {
+                assert!(!text.contains(leak), "{rel} leaked {leak:?}:\n{text}");
+            }
+        }
+        assert!(fs::read_to_string(opened.join("host/main.log")).unwrap().contains("[REDACTED]:12:"));
     }
 
     #[test]
@@ -340,8 +407,8 @@ mod tests {
         let scratch = roots[0].0.join("scratch");
         let exported: Vec<ExportedLogs> = std::thread::scope(|scope| {
             let started = roots.each_ref().map(|root| {
-                let archive = SystemLogArchive::new(scratch.clone(), SystemClock::new());
-                let (host, to) = (root.0.join("host"), root.0.join("logs.zip"));
+                let archive = SystemLogArchive::new(scratch.clone(), Arc::new(SystemClock::new()));
+                let (host, to) = (root.0.join("host"), CopyPlace::chosen_now(root.0.join("logs.zip")));
                 scope.spawn(move || archive.export(&[("host", host.as_path())], &BTreeMap::new(), &to).unwrap())
             });
             started.into_iter().map(|one| one.join().unwrap()).collect()
@@ -387,7 +454,8 @@ mod tests {
         let key = "seen:\n-----BEGIN PRIVATE KEY-----\nMIIEvgIBADAN\n-----END PRIVATE KEY-----\nend";
         let about = BTreeMap::from([("diagnosis", key.to_owned())]);
         let to = root.0.join("logs.zip");
-        SystemLogArchive::new(root.0.join("scratch"), SystemClock::new()).export(&[], &about, &to).unwrap();
+        let archive = SystemLogArchive::new(root.0.join("scratch"), Arc::new(SystemClock::new()));
+        archive.export(&[], &about, &CopyPlace::chosen_now(to.clone())).unwrap();
         let opened = root.0.join("opened");
         let ditto = Command::new("/usr/bin/ditto").args(["-x", "-k"]).args([&to, &opened]).status();
         assert!(ditto.unwrap().success());

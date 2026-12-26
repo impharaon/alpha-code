@@ -54,6 +54,7 @@ fn props() -> PickerProps {
         variant_choices: vec![variant("低"), variant("高")],
         variant: Some(variant("高")),
         send_block: None,
+        misses_key: false,
         recovery: None,
         custom_providers: vec![custom("lab", "实验室网关", true), custom("home-lab", "家里的节点", false)],
         byok_providers: vec![byok("deepseek", true), byok("zhipuai", false), byok("minimax", false)],
@@ -439,6 +440,7 @@ fn page() -> crate::ViewProps {
         rows: Vec::new(),
         selected: None,
         selected_invalid: None,
+        misses_key: false,
         preflight: None,
         picker_open: true,
         draft: String::new(),
@@ -673,7 +675,7 @@ fn the_key_form_takes_one_key_shows_it_as_dots_and_asks_for_its_own_save() {
     assert_eq!(picker_intent_action(&saving, save), None, "it is on its way");
     assert!(matches!(view_picker(&saving).find("models/byok-save"), Some(Node::Button { enabled: false, .. })));
     for problem in [FormProblem::Refused(CustomProviderField::ApiKey), NOT_SAVED, FormProblem::Unconfirmed] {
-        let mut refused = CustomProviderForm { problem: Some(problem), ..form.clone() };
+        let mut refused = CustomProviderForm { problem: Some(problem.clone()), ..form.clone() };
         assert!(view_form(&refused).find("models/custom-problem").is_some(), "{problem:?}");
         refused.set_text(CustomProviderField::ApiKey, String::from("sk-2"));
         assert!(view_form(&refused).find("models/custom-problem").is_none(), "{problem:?}");

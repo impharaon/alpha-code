@@ -9,7 +9,7 @@ use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, 
 use super::*;
 use crate::commands::{Command, CommandRegistry};
 use crate::frame::{
-    BODY_KEY, FRAME_KEY, FrameIntent, ModeButton, NAV_KEY, PageSlot, SURFACE_KEY, WindowFrame, window_frame,
+    BODY_KEY, FRAME_KEY, FrameIntent, ModeButton, NAV_KEY, PageRoom, PageSlot, SURFACE_KEY, WindowFrame, window_frame,
 };
 use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::icons::IconName;
@@ -100,7 +100,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         icon,
         label: catalog.text(label),
         shortcut: None,
-        count: 0,
+        attention: None,
         is_selected: shell.surface == surface,
         is_last: false,
     });
@@ -128,7 +128,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         .child(status)
         .child(switch_control(
             "settings/auto-save",
-            catalog.text(Message::SettingsAutoSaveLabel),
+            catalog.text(Message::SettingsReleaseNotes),
             shell.auto_save,
             &theme,
             |s: &mut Shell| s.auto_save = !s.auto_save,
@@ -163,16 +163,19 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let frame = WindowFrame {
         modes_label: catalog.text(Message::NavLabel),
         modes: &modes,
-        account: ("U", "u"),
+        account: Some(action_button("app/account", "u", true, false, &theme, |_: &mut Shell| {})),
         controls_end: 0.0,
+        title_within: None,
         title: "",
+        title_status: None,
+        is_narrow: false,
         tools: None,
         rail_toggle: None,
         sidebar: None,
-        page: PageSlot { key: shell.surface.key(), body, is_subtle: false },
+        page: PageSlot { key: shell.surface.key(), body, is_subtle: false, room: PageRoom::Column },
         rail: None,
         notice: None,
-        dialog: None,
+        over: Vec::new(),
     };
     window_frame(frame, &theme, |s: &mut Shell, intent| {
         if let FrameIntent::Pressed(key) = intent
@@ -233,19 +236,19 @@ fn assert_accessible(rt: &Runtime<Shell>) -> Vec<String> {
 fn switch_toggles_from_a_pointer_press_and_paints_its_state() {
     let mut rt = runtime(Shell::new(), true);
     let switch = element(&rt, "settings/auto-save");
-    assert_eq!((switch.role, switch.label.as_deref(), switch.focusable), ("switch", Some("自动保存"), true));
+    assert_eq!((switch.role, switch.label.as_deref(), switch.focusable), ("switch", Some("更新后显示版本说明"), true));
     press_at(&mut rt, "settings/auto-save");
     assert!(rt.state.auto_save);
     let palette = Palette::DARK;
     let elements = rt.elements();
     let index = elements.iter().position(|info| info.key.as_deref() == Some("settings/auto-save")).unwrap();
     let track = elements.iter().find(|info| info.parent == Some(index) && info.role != "text").unwrap();
-    assert_eq!(track.fill, palette.accent_solid.color());
+    assert_eq!(track.fill, palette.primary.color());
     press_at(&mut rt, "settings/auto-save");
     assert!(!rt.state.auto_save);
     let elements = rt.elements();
     let track = elements.iter().find(|info| info.parent == Some(index) && info.role != "text").unwrap();
-    assert_eq!(track.fill, palette.border_strong.color());
+    assert_eq!(track.fill, palette.inset_background.color());
 }
 
 #[test]
@@ -288,8 +291,8 @@ fn choice_pills_form_a_radio_group_and_disabled_buttons_ignore_presses() {
     assert_eq!((steer.role, steer.label.as_deref()), ("radio", Some("插入")));
     press_at(&mut rt, "settings/followup-steer");
     assert_eq!(rt.state.followup, PromptDelivery::Steer);
-    assert_eq!(element(&rt, "settings/followup-steer").fill, Palette::LIGHT.accent_subtle.color());
-    assert_eq!(element(&rt, "settings/followup-queue").fill, Palette::LIGHT.muted_background.color());
+    assert_eq!(element(&rt, "settings/followup-steer").fill, Palette::LIGHT.primary.color());
+    assert_eq!(element(&rt, "settings/followup-queue").fill, Color::TRANSPARENT);
     let send = element(&rt, "conversation/send");
     assert_eq!((send.role, send.disabled), ("button", true));
     press_at(&mut rt, "conversation/send");
@@ -302,7 +305,7 @@ fn the_modes_switch_surfaces_and_the_status_banner_is_announced() {
     assert_eq!(element(&rt, NAV_KEY).role, "navigation");
     assert_eq!(element(&rt, BODY_KEY).role, "main");
     let mode = element(&rt, "nav/models");
-    assert_eq!((mode.role, mode.label.as_deref()), ("button", Some("模型与服务商")));
+    assert_eq!((mode.role, mode.label.as_deref()), ("button", Some("模型")));
     press_at(&mut rt, "nav/models");
     assert_eq!(rt.state.surface, Surface::Models);
     press_at(&mut rt, "nav/settings");
@@ -414,7 +417,7 @@ fn settings_page(followup: PromptDelivery, auto_save: bool) -> Node {
             },
             Node::Switch {
                 key: "settings/auto-save",
-                message: "settings.auto-save.label",
+                message: "settings.release-notes",
                 on: auto_save,
                 command: "theme.toggle",
             },
@@ -687,4 +690,45 @@ fn a_long_draft_wraps_inside_its_field_with_its_caret() {
             }
         }
     }
+}
+
+#[test]
+fn the_caret_and_the_composition_follow_the_last_letter_of_a_draft_of_several_lines() {
+    const FIELD: &str = "conversation/composer";
+    let drawn = |value: &str, preedit: Option<&str>| {
+        let mut shell = Shell::new();
+        shell.node = Some(Node::Textbox {
+            key: FIELD,
+            message: "conversation.composer.label",
+            value: value.to_owned(),
+            preedit: preedit.map(str::to_owned),
+        });
+        let mut rt = page_runtime(shell, VIEWPORT);
+        settle(&mut rt);
+        rt
+    };
+    let place = |rt: &Runtime<Shell>, key: String| element(rt, &key).rect;
+    let last = "最后补一句下周要做什么。";
+    let longer = "把三件事改成一段话，语气平实一点，再说说为什么要这样改，";
+    let wide = "帮我重构这个函数，并补上测试；".repeat(5);
+    for preedit in [None, Some("ni hao")] {
+        // What stands behind the last line when there is no other.
+        let alone = drawn(last, preedit);
+        let line = place(&alone, preview_text_key(FIELD))[3];
+        for before in [format!("{longer}\n"), format!("{longer}\n\n"), String::from("好\n"), format!("{wide}\n")] {
+            let rt = drawn(&format!("{before}{last}"), preedit);
+            let text = place(&rt, preview_text_key(FIELD));
+            for key in [Some(caret_key(FIELD)), preedit.map(|_| preedit_text_key(FIELD))].into_iter().flatten() {
+                let (wanted, stands) = (place(&alone, key.clone()), place(&rt, key.clone()));
+                assert!((stands[0] - wanted[0]).abs() < 1.0, "{key} after {before:?}: {stands:?}, alone {wanted:?}");
+                let above = text[1] + text[3] - line;
+                assert!(stands[1] >= above - 0.5, "{key} after {before:?}: {stands:?} is over the last line, {above}");
+            }
+        }
+    }
+    // Return begins a line, and the caret stands at its beginning.
+    let rt = drawn(&format!("{longer}\n"), None);
+    let (text, caret) = (place(&rt, preview_text_key(FIELD)), place(&rt, caret_key(FIELD)));
+    assert!((caret[0] - text[0]).abs() < 1.0, "{caret:?} in {text:?}");
+    assert!(caret[1] > place(&drawn(longer, None), caret_key(FIELD))[1] + 10.0, "{caret:?}");
 }

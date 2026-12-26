@@ -4,7 +4,10 @@
 
 use std::fmt;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
+use codepuppy_permissions::egress_documents::EgressSessionRef;
+use codepuppy_permissions::egress_notice::{EgressNotice, EgressWord};
+use codepuppy_permissions::network_activity::{RunningWork, WorkKind, WorkReport};
 use codepuppy_permissions::tool_policy::{ToolPolicyPartition, ToolPolicyRecord};
 use codepuppy_permissions::unfence::UnfenceRefusal;
 use serde::{Deserialize, Serialize};
@@ -144,44 +147,79 @@ impl UnfenceReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkActivityReport {
     pub seq: u64,
-    /// The session each of them belongs to. What it is is not modelled here yet.
-    pub sessions: Vec<EngineSessionRef>,
+    pub work: WorkReport,
 }
 
-#[derive(Deserialize)]
+/// `NetworkActivity` of `network-egress-wire.ts`.
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum NetworkActivity {
     Tool {
+        #[serde(rename = "invocationID")]
+        invocation: String,
         #[serde(rename = "ref")]
         call: ToolRef,
+        tool: String,
     },
     Shell {
-        session: EngineSessionRef,
+        session: EgressSessionRef,
+        #[serde(rename = "shellID")]
+        shell: String,
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ToolRef {
     generation: u64,
     #[serde(rename = "sessionID")]
-    session_id: String,
-    directory: String,
+    session: SessionId,
+    directory: CanonicalDirectory,
+    #[serde(rename = "messageID")]
+    message: MessageId,
+    #[serde(rename = "callID")]
+    call: String,
 }
 
-impl NetworkActivity {
-    fn session(self) -> EngineSessionRef {
-        match self {
-            Self::Tool { call: ToolRef { generation, session_id, directory } } => {
-                EngineSessionRef { generation, session_id, directory }
+impl From<NetworkActivity> for RunningWork {
+    fn from(activity: NetworkActivity) -> Self {
+        match activity {
+            NetworkActivity::Tool {
+                invocation,
+                tool,
+                call: ToolRef { generation, session, directory, message, call },
+            } => {
+                let session = EgressSessionRef { generation, session, directory };
+                Self::new(WorkKind::Tool { invocation, message, call, tool }, session)
             }
-            Self::Shell { session } => session,
+            NetworkActivity::Shell { session, shell } => Self::new(WorkKind::Shell(shell), session),
+        }
+    }
+}
+
+impl From<&RunningWork> for NetworkActivity {
+    fn from(RunningWork { kind, session, .. }: &RunningWork) -> Self {
+        let session = session.clone();
+        match kind.clone() {
+            WorkKind::Tool { invocation, message, call, tool } => {
+                let EgressSessionRef { generation, session, directory } = session;
+                Self::Tool { invocation, tool, call: ToolRef { generation, session, directory, message, call } }
+            }
+            WorkKind::Shell(shell) => Self::Shell { session, shell },
         }
     }
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NetworkOp {
+    Enter,
+    Leave,
+}
+
+#[derive(Deserialize)]
 pub(super) struct NetworkActivityBody {
     seq: u64,
+    op: NetworkOp,
     activity: NetworkActivity,
 }
 
@@ -192,14 +230,18 @@ pub(super) struct NetworkSnapshotBody {
 }
 
 impl From<NetworkActivityBody> for NetworkActivityReport {
-    fn from(NetworkActivityBody { seq, activity }: NetworkActivityBody) -> Self {
-        Self { seq, sessions: vec![activity.session()] }
+    fn from(NetworkActivityBody { seq, op, activity }: NetworkActivityBody) -> Self {
+        let work = match op {
+            NetworkOp::Enter => WorkReport::Began(activity.into()),
+            NetworkOp::Leave => WorkReport::Ended(activity.into()),
+        };
+        Self { seq, work }
     }
 }
 
 impl From<NetworkSnapshotBody> for NetworkActivityReport {
     fn from(NetworkSnapshotBody { seq, activities }: NetworkSnapshotBody) -> Self {
-        Self { seq, sessions: activities.into_iter().map(NetworkActivity::session).collect() }
+        Self { seq, work: WorkReport::All(activities.into_iter().map(RunningWork::from).collect()) }
     }
 }
 
@@ -217,6 +259,58 @@ pub(super) struct NetworkAttachedMessage {
     #[serde(rename = "type")]
     pub message_type: &'static str,
     pub generation: u64,
+}
+
+/// `EgressNotice` of `network-egress-wire.ts`.
+#[derive(Serialize)]
+pub(super) struct EgressNoticeMessage<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    #[serde(rename = "requestID")]
+    request: &'a str,
+    destination: NoticeDestination<'a>,
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'static str>,
+    sessions: Vec<&'a EgressSessionRef>,
+    activities: Vec<NetworkActivity>,
+    /// Never known, and never claimed.
+    attribution: &'static str,
+}
+
+#[derive(Serialize)]
+struct NoticeDestination<'a> {
+    host: &'a str,
+    port: u16,
+}
+
+impl<'a> From<&'a EgressNotice> for EgressNoticeMessage<'a> {
+    fn from(EgressNotice { request, destination, word, to }: &'a EgressNotice) -> Self {
+        let (state, detail) = match word {
+            EgressWord::Waiting => ("waiting", None),
+            EgressWord::UserDenied => ("denied", Some("user-denied")),
+            EgressWord::NonPublic => ("denied", Some("non-public")),
+            EgressWord::ThisComputer => ("denied", Some("this-computer")),
+            EgressWord::TimedOut => ("timed-out", None),
+            EgressWord::Allowed => ("allowed", None),
+        };
+        let mut sessions: Vec<&EgressSessionRef> = Vec::new();
+        for session in to.iter().map(RunningWork::session) {
+            if !sessions.contains(&session) {
+                sessions.push(session);
+            }
+        }
+        Self {
+            message_type: kind::NETWORK_NOTICE,
+            request: request.as_str(),
+            destination: NoticeDestination { host: destination.host(), port: destination.port() },
+            state,
+            detail,
+            sessions,
+            activities: to.iter().map(NetworkActivity::from).collect(),
+            attribution: "unknown",
+        }
+    }
 }
 
 // ── credentials ─────────────────────────────────────────────────────────────────────────────
@@ -263,12 +357,42 @@ pub struct CredentialsPublished {
     pub revision: u64,
 }
 
-/// Asks the engine to load its configuration again as soon as nothing runs in it (`ReloadRequestMessage`
-/// of origin `credential-recovery`), after it had to load without credentials.
+/// Asks the engine to load its configuration again as soon as nothing runs in it (`ReloadRequestMessage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EngineReload {
+    /// It had to load without credentials, and has the table of this revision now.
+    Credentials { revision: u64 },
+    /// What is installed, or what the user changed about its own abilities, is not what it loaded any more.
+    Packages { change: u64 },
+}
+
+/// How the extension did what an [`EngineReload`] asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CredentialReload {
-    /// Names the request. The extension takes two of one name for the same.
-    pub generation: u64,
+pub struct ReloadReport {
+    pub request: EngineReload,
+    pub outcome: ReloadOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReloadOutcome {
+    Reloaded,
+    /// It tries again a few times by itself.
+    Failed,
+    /// Something runs in it.
+    Waiting,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReloadReportBody {
+    generation: u64,
+    outcome: ReloadOutcome,
+}
+
+impl From<ReloadReportBody> for ReloadReport {
+    fn from(body: ReloadReportBody) -> Self {
+        Self { request: EngineReload::of(body.generation), outcome: body.outcome }
+    }
 }
 
 #[derive(Serialize)]
@@ -282,16 +406,32 @@ pub(super) struct ReloadRequestMessage {
     reason: &'static str,
 }
 
-impl CredentialReload {
-    pub(super) fn message(self) -> ReloadRequestMessage {
-        ReloadRequestMessage {
-            message_type: kind::RELOAD_REQUEST,
-            generation: self.generation,
-            origin: "credential-recovery",
-            scope: "global",
-            items: [],
-            reason: "credential recovery",
+impl EngineReload {
+    /// The number the extension tells the requests by. It takes two of one number for the same, so those for the
+    /// packages are above any revision.
+    const PACKAGES: u64 = 1 << 32;
+
+    const fn generation(self) -> u64 {
+        match self {
+            Self::Credentials { revision } => revision,
+            Self::Packages { change } => Self::PACKAGES + change,
         }
+    }
+
+    const fn of(generation: u64) -> Self {
+        match generation.checked_sub(Self::PACKAGES) {
+            Some(change) => Self::Packages { change },
+            None => Self::Credentials { revision: generation },
+        }
+    }
+
+    pub(super) fn message(self) -> ReloadRequestMessage {
+        let (origin, reason) = match self {
+            Self::Credentials { .. } => ("credential-recovery", "credential recovery"),
+            Self::Packages { .. } => ("ledger-commit", "package ledger committed"),
+        };
+        let (message_type, generation) = (kind::RELOAD_REQUEST, self.generation());
+        ReloadRequestMessage { message_type, generation, origin, scope: "global", items: [], reason }
     }
 }
 

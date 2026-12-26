@@ -5,9 +5,12 @@
 mod claims;
 mod credentials;
 mod environments;
+mod overview;
+mod renewal;
 mod service;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
@@ -41,13 +44,14 @@ pub(crate) fn account(value: &str) -> AccountId {
     AccountId::new(value).unwrap()
 }
 
-/// A complete issued bundle whose raw values all start with `tag` so leaks are easy to spot.
+/// A complete bundle issued at `T0` whose raw values all start with `tag` so leaks are easy to spot.
 pub(crate) fn issued(tag: &str, expires_at: UtcTimestamp, archive: bool) -> IssuedCredentials {
     let platform: BTreeMap<_, _> = PlatformPurposeScope::ROUTE_BUNDLE
         .into_iter()
         .map(|scope| (scope, AccessToken::new(secret(&format!("{tag}-{}", scope.wire())), expires_at).unwrap()))
         .collect();
     IssuedCredentials {
+        issued_at: at(0),
         platform,
         archive: archive.then(|| AccessToken::new(secret(&format!("{tag}-archive")), expires_at).unwrap()),
         refresh_token: secret(&format!("{tag}-refresh")),
@@ -115,6 +119,8 @@ pub(crate) enum StoreEvent {
         refresh: Option<String>,
     },
     Cleared(CredentialSlot),
+    /// A stored sign-in of an epoch before this one is over.
+    NotedOver(AccountEpoch),
     /// The platform endpoint of a kept discovery.
     Discovery(String),
 }
@@ -123,6 +129,8 @@ pub(crate) enum StoreEvent {
 pub(crate) struct FakeStore {
     events: Mutex<Vec<StoreEvent>>,
     failure: Mutex<Option<MutationFailure<StorageFailure>>>,
+    /// Nothing can be removed.
+    keeps: AtomicBool,
 }
 
 impl FakeStore {
@@ -132,6 +140,10 @@ impl FakeStore {
 
     pub(crate) fn fail_with(&self, failure: Option<MutationFailure<StorageFailure>>) {
         *self.failure.lock().unwrap() = failure;
+    }
+
+    pub(crate) fn keep(&self, keeps: bool) {
+        self.keeps.store(keeps, Ordering::SeqCst);
     }
 
     fn outcome(&self) -> Persisted {
@@ -148,9 +160,7 @@ impl Ports for Arc<FakeStore> {
             CredentialRecord::Auth { epoch, table, .. } => {
                 (Some(epoch), table.refresh_token().map(|token| token.expose_secret().clone()))
             }
-            CredentialRecord::Pkce(_) | CredentialRecord::ByokKeys(_) | CredentialRecord::EnvAllowlist(_) => {
-                (None, None)
-            }
+            CredentialRecord::Pkce(_) | CredentialRecord::ByokKeys(_) => (None, None),
         };
         let outcome = self.outcome();
         if outcome.is_ok() {
@@ -160,8 +170,19 @@ impl Ports for Arc<FakeStore> {
     }
 
     fn clear(&self, slot: CredentialSlot) -> Persisted {
+        if self.keeps.load(Ordering::SeqCst) {
+            return Err(MutationFailure::definite(StorageFailure::PermissionDenied));
+        }
         self.events.lock().unwrap().push(StoreEvent::Cleared(slot));
         Ok(())
+    }
+
+    fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted {
+        let outcome = self.outcome();
+        if outcome.is_ok() {
+            self.events.lock().unwrap().push(StoreEvent::NotedOver(epoch));
+        }
+        outcome
     }
 
     fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted {

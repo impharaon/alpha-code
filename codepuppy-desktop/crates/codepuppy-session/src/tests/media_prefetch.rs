@@ -8,6 +8,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptPartSnapshotV1};
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
+use crate::composer::{Mention, Mentioned, Picked, Then};
 use crate::media_prefetch::{
     AttachmentClass, MediaKind, PrefetchEffect, PrefetchKey, TranscriptPrefetchState, classify_attachment,
 };
@@ -107,7 +108,7 @@ fn removing_the_last_holder_before_send_cancels_the_prefetch() {
     );
     sessions.apply(Command::RemoveDraftAttachment { key: a.clone(), url: video().url }).unwrap();
     assert!(sessions.take_effects().is_empty(), "window B still holds it");
-    sessions.apply(Command::DiscardDraft { key: b.clone() }).unwrap();
+    sessions.apply(Command::WindowClosed { window: b.window }).unwrap();
     assert_eq!(
         sessions.take_effects(),
         [SessionEffect::Prefetch(PrefetchEffect::Cancel { key: prefetch(0x01), job_id: Some(job()) })]
@@ -142,7 +143,7 @@ fn a_ready_transcript_is_bound_into_the_first_send_and_is_not_cancelled_after() 
     let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Absent);
     let outcome =
         sessions.submit_prompt(&a, dir(), PromptOrigin::Composer, &engine, &SequentialIdMint::default()).unwrap();
-    assert!(matches!(outcome, SubmitOutcome::Admitted { draft_cleared: true, .. }));
+    assert!(matches!(outcome, SubmitOutcome::Admitted { .. }));
     let sent = engine.sent.lock().unwrap()[0].parts.clone();
     assert_eq!(sent.len(), 2);
     assert_eq!(
@@ -240,7 +241,7 @@ fn a_transcript_under_way_follows_its_draft_into_the_session_a_new_chat_became()
     attach(&mut sessions, &slot, audio(), 0x08);
     sessions.take_effects();
     sessions.bind_chat(&slot, &codepuppy_contracts::entities::SessionId::new("ses_1").unwrap());
-    sessions.apply(Command::DiscardDraft { key: slot }).unwrap();
+    sessions.apply(Command::SetDraftAttachments { key: slot, attachments: Vec::new() }).unwrap();
     assert!(sessions.take_effects().is_empty(), "the transcript is not cancelled");
     assert!(sessions.snapshot().media.held_by(&key(1, Some("ses_1")), &audio().url).is_some());
 }
@@ -263,10 +264,13 @@ fn a_file_attached_again_with_other_content_lets_go_of_its_earlier_transcript() 
 fn what_was_done_while_the_chats_were_put_aside_is_added_to_them() {
     let (mut before, mut since) = (SessionService::new(), SessionService::new());
     let (draft, other) = (key(1, None), key(2, None));
-    let edit = |sessions: &mut SessionService, draft: &DraftKey, text: &str| {
-        sessions.apply(Command::EditDraft { key: draft.clone(), text: text.to_owned() }).unwrap();
+    let write = |sessions: &mut SessionService, text: &str, file: &str| {
+        let of = Mentioned::File { url: format!("file:///{file}"), name: file.to_owned() };
+        let mention = Some(Mention { written: format!("@{file}"), of });
+        let picked = Picked { text: format!("{text} @{file}"), mention, then: Then::Type };
+        sessions.apply(Command::PickOffer { key: draft.clone(), picked }).unwrap();
     };
-    edit(&mut before, &draft, "先写的");
+    write(&mut before, "先写的", "a.rs");
     attach(&mut before, &draft, video(), 0x01);
     attach(&mut before, &draft, audio(), 0x02);
     let ready = TranscriptPrefetchState::Ready { transcript_summary: String::from("开场"), segment_count: 2 };
@@ -275,7 +279,7 @@ fn what_was_done_while_the_chats_were_put_aside_is_added_to_them() {
     before.take_effects();
 
     // The clip has other words by now, the recording is the one that was heard already, and a third is new.
-    edit(&mut since, &draft, "后写的");
+    write(&mut since, "后写的", "b.rs");
     attach(&mut since, &draft, video(), 0x03);
     attach(&mut since, &draft, audio(), 0x02);
     since.apply(Command::AttachUnread { key: other.clone(), attachment: video() }).unwrap();
@@ -285,7 +289,9 @@ fn what_was_done_while_the_chats_were_put_aside_is_added_to_them() {
 
     before.go_on_after(since);
     let now = before.snapshot();
-    assert_eq!(now.drafts[&draft].text, "先写的\n\n后写的");
+    assert_eq!(now.drafts[&draft].text, "先写的 @a.rs\n\n后写的 @b.rs");
+    let named: Vec<_> = now.drafts[&draft].mentions.iter().map(|mention| mention.written.as_str()).collect();
+    assert_eq!(named, ["@a.rs", "@b.rs"]);
     assert_eq!(now.drafts[&draft].attachments, [video(), audio()]);
     assert_eq!(now.media.held_by(&draft, &video().url).map(|(key, _)| key), Some(&prefetch(0x03)));
     assert_eq!(now.media.held_by(&draft, &audio().url).map(|(_, entry)| &entry.state), Some(&ready));

@@ -195,11 +195,27 @@ function literal(node, ui) {
 }
 const { authority, configuration, writers } = load("architecture.json")
 const paths = literal(initializer(configuration.paths, "LAYER_LAYOUT"))
+const sharedLayoutKeys = Object.entries(configuration.layoutOwners)
+  .filter(([, spec]) => !spec.nativeOnly)
+  .map(([key]) => key)
+  .sort()
 assert.deepEqual(
-  Object.keys(configuration.layoutOwners).sort(),
+  sharedLayoutKeys,
   Object.keys(paths).sort(),
   "LAYER_LAYOUT keys drifted from architecture.json layoutOwners",
 )
+const nativePaths = new Set()
+for (const [key, spec] of Object.entries(configuration.layoutOwners)) {
+  if (spec.writer) assert(Object.hasOwn(writers, spec.writer), "unknown layout writer: " + key)
+  if (!spec.nativeOnly) continue
+  assert(
+    typeof spec.path === "string" && spec.path && !spec.path.startsWith("/") && !spec.path.split("/").includes(".."),
+    "invalid native layout path: " + key,
+  )
+  assert(!nativePaths.has(spec.path), "duplicate native layout path: " + spec.path)
+  nativePaths.add(spec.path)
+  if (spec.kind !== "directory") assert(spec.writer, "native layout entry missing writer: " + key)
+}
 const names = Object.keys(configuration.resources).map(key => paths[key])
 assert(names.every(Boolean) && new Set(names).size === names.length, "missing or aliased layout role")
 assert.equal(paths.settings, "settings.json", "unexpected preference path")
@@ -224,6 +240,32 @@ assert.deepEqual(
 )
 const defaults = literal(initializer(contracts.SettingsWriteResult.source, "CODEPUPPY_SETTINGS_DEFAULTS"))
 const document = initializer(contracts[configuration.document].source, "defaults", "readUserSettingsFile")
+// 原生端的设置文档比旧端少这 16 个字段：15 个在正式版只校验、不使用；autoApprove 在正式版有效，按 U-27 移除。
+// 旧端生产者不改，所以先从它的默认值里去掉这些字段，再逐项比较留下的字段；旧端多出别的字段仍会失败。
+const retired = {
+  general: [
+    "autoSave", "showFileTree", "showNavigation", "showSearch", "showStatus", "showTerminal",
+    "showReasoningSummaries", "shellToolPartsExpanded", "editToolPartsExpanded", "showSessionProgressBar",
+    "mobileTitlebarPosition", "shouldDisplayTabsToast",
+  ],
+  appearance: ["mono", "sans", "terminal"],
+  permissions: ["autoApprove"],
+}
+for (const [group, fields] of Object.entries(retired)) {
+  for (const field of fields) {
+    assert(field in defaults[group], "retired setting unknown to the producer: " + group + "." + field)
+    delete defaults[group][field]
+  }
+  if (!Object.keys(defaults[group]).length) delete defaults[group]
+}
+// 正式版第一次启动时会把这几项写成与字面默认值不同的值，用户装好后看到的就是这里的值。原生端没有「先写字面值、
+// 启动后再改一遍」这一步，所以它的默认值直接等于改过之后的值。旧端不再这样写，或字面默认值已经相同，这里都会失败。
+const firstStart = read("packages/ui-mac/src/main/codepuppy-defaults.ts")
+for (const [group, field, value] of [["general", "showCustomAgents", true]]) {
+  assert(firstStart.includes(`next.${group}.${field} = ${value}\n`), "setting is not written at the first start: " + group + "." + field)
+  assert.notEqual(defaults[group][field], value, "first start writes the literal default: " + group + "." + field)
+  defaults[group][field] = value
+}
 assert.deepEqual(load(configuration.example), literal(document, defaults), "settings sample drift")
 
 // Full 88-entry authority registry verification + mandatory desktop Rust binding for every packages/ui-mac/ entry.

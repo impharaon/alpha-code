@@ -18,9 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_account::Edition;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration, SessionId, ToolOrigin,
+    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, CloudJobId, EngineGeneration, SessionId,
+    ToolOrigin,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -91,11 +92,9 @@ fn hourly(name: &str) -> AutomationTask {
         prompt: String::from("brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -219,7 +218,7 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     host.flush_background();
     let shown = |status: &PreviewStatus| match status {
         PreviewStatus::Ready(ready) => match &ready.body {
-            PreviewBody::Text { text, .. } => Some(text.clone()),
+            PreviewBody::Text { text, .. } => Some(text.to_string()),
             _ => None,
         },
         _ => None,
@@ -227,10 +226,10 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     let pane = host.preview_pane(id).unwrap();
     assert_eq!(shown(&pane.status).as_deref(), Some("read from the linked folder"), "{:?}", pane.status);
 
-    // Leaving that workspace takes its file off the pane: it was authorised for the other one.
+    // Leaving that workspace takes its file off the pane, and its tab with it.
     assert_eq!(link(&other), Ok(LinkOutcome::Delivered(id)));
     host.flush_background();
-    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::BlockedNotAuthorised);
+    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::Empty);
 }
 
 #[test]
@@ -374,11 +373,11 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     // The automations have a lane of their own: a run is started while the decisions still wait.
     let staging = inbox.hold();
     let id = AutomationId::new("auto-full").unwrap();
-    host.automation_action(w2, AutomationAction::RunNow(id.clone())).unwrap();
+    host.automation_action(w2, AutomationAction::RunNow(id)).unwrap();
     staging.wait_entered(1);
     assert_eq!((load("automation").running, load("decision")), (1, full));
-    let toggle = AutomationAction::SetEnabled { id, enabled: true };
-    (1..PLACES).for_each(|_| host.automation_action(w2, toggle.clone()).unwrap());
+    let elsewhere = SessionId::new("ses_elsewhere").unwrap();
+    (1..PLACES).for_each(|_| host.automation_cloud_job(&elsewhere, elsewhere_report()).unwrap());
 
     // The next answer is refused at once: the card and the draft stay and the window says why.
     let refused = Some(HostError::Busy(TaskSubmitError::QueueFull));
@@ -404,6 +403,13 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     assert!(pending(&host).is_empty());
     let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
     assert_eq!(answered, asked.iter().map(|name| request(name)).collect::<Vec<_>>());
+}
+
+/// What the cloud says of a job that no automation here has: work for the lane of the automations that changes
+/// nothing.
+fn elsewhere_report() -> LinkedCloudJob {
+    let job = CloudJobId::new("job_elsewhere").unwrap();
+    LinkedCloudJob { job, state: CloudJobState::Running, steps: None }
 }
 
 /// Files that are read when the gate lets them.
@@ -568,10 +574,10 @@ fn quit_with_a_full_host(root: &TempRoot) -> serde_json::Value {
     asked.iter().for_each(|name| ask(&host, name, &session, &directory));
 
     let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    let elsewhere = SessionId::new("ses_elsewhere").unwrap();
     let mut taken = 0;
-    for turn in 0..1_024 {
-        let set = AutomationAction::SetEnabled { id: AutomationId::new("auto-many").unwrap(), enabled: turn % 2 == 0 };
-        taken += usize::from(host.automation_action(window, set).is_ok());
+    for _ in 0..1_024 {
+        taken += usize::from(host.automation_cloud_job(&elsewhere, elsewhere_report()).is_ok());
         assert!(load("automation").held() <= PLACES, "{:?}", load("automation"));
     }
     assert_eq!(taken, PLACES, "nobody took an end back, however fast the worker was");
@@ -637,6 +643,7 @@ fn a_worker_that_dies_inside_a_decision_is_named_and_the_card_comes_back() {
     let directory = host.chat(window).unwrap().directory;
     ask(&host, "apr_died", &session, &directory);
     ask(&host, "apr_next", &session, &directory);
+    host.flush_background();
 
     let gate = replies.hold();
     replies.die.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -812,7 +819,7 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
     let admitted =
         |host: &DesktopHost| host.session_snapshot().admitted.values().flatten().cloned().collect::<Vec<_>>();
     assert!(admitted(&host).is_empty(), "the press did not wait for the engine");
-    assert_eq!(host.draft(w1), "take your time", "the draft stays until the engine admitted it");
+    assert_eq!((host.draft(w1).as_str(), on_its_way(&host, w1)), ("", vec![String::from("take your time")]));
     assert_eq!(host.job_error(w1), None);
 
     // Window two types and draws, and takes an approval request, while the prompt is on its way.
@@ -828,9 +835,14 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
     ask(&host, "apr_meanwhile", &session, &host.chat(w2).unwrap().directory);
     assert_eq!(pending(&host), [request("apr_meanwhile")]);
     assert!(admitted(&host).is_empty(), "an engine event does not wait for the prompt either");
-    // Pressing send again sends nothing again: this very prompt is already on its way.
+    // Pressing send again sends nothing again: this very prompt is already on its way, and is all that is left
+    // once what window two typed is kept on the disk.
     press_only(&mut rt1, "models/send");
-    assert_eq!((host.pending_background_jobs(), host.job_error(w1)), (1, None));
+    wait_until("the end of everything but the prompt", || {
+        host.poll_background();
+        host.pending_background_jobs() == 1
+    });
+    assert_eq!(host.job_error(w1), None);
 
     gate.open();
     host.flush_background();
@@ -843,7 +855,8 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
 }
 
 /// A send the prompt queue cannot take leaves the draft where it was and says so; when the worker
-/// ends, every prompt it had accepted stays checkable and none is sent again.
+/// ends, every prompt it had accepted stays checkable and none is sent again on its own: what they said is in the
+/// composer again, in its order and before what was typed since.
 #[test]
 fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_sent_again() {
     let root = TempRoot::new("c1-prompts", BuildChannel::Dev);
@@ -887,7 +900,8 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
     assert!(session.admitted.is_empty());
     assert_eq!(transport.submitted().len(), 1, "nothing is sent again on its own");
     // What the user sends next goes out: another worker is there.
-    let next = format!("waiting {waiting}");
+    let said = std::iter::once(String::from("first")).chain((0..=waiting).map(|at| format!("waiting {at}")));
+    let next = said.collect::<Vec<_>>().join("\n\n");
     assert_eq!(host.draft(window), next);
     host.conversation_action(window, ConversationAction::Send).unwrap();
     host.flush_background();
@@ -985,7 +999,7 @@ fn a_prompt_is_admitted_by_its_id_whatever_became_of_its_engine_its_folder_and_i
 }
 
 /// Three prompts leave a new chat before any is answered. Each settles by its own id: the refusal of
-/// the first, whose draft is gone by then, is named in the window; the second starts the session the
+/// the first is named in the window, whose composer has its text again; the second starts the session the
 /// window shows; the third follows it there and is admitted once, whoever reports it first.
 #[test]
 fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() {
@@ -1012,7 +1026,7 @@ fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() 
     assert_eq!(sent.iter().map(|sent| sent.text.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
     assert_eq!(host.job_error(window), Some(HostError::PromptRefused(DefiniteSendError::InvalidRequest)));
     assert_eq!(host.chat(window).unwrap().session, sent[1].session_id);
-    assert_eq!(host.draft(window), "three", "the draft of the prompt still on its way moved along");
+    assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", vec![String::from("three")]));
 
     // The event stream reports the third before its own answer arrives.
     let session = sent[1].session_id.clone().unwrap();
@@ -1020,7 +1034,7 @@ fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() 
     let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
     let event = LiveEvent { generation: GENERATION, seq: EventSeq::new(1), event };
     assert_eq!(host.session_live_event(session.clone(), event), LiveOutcome::Applied);
-    assert_eq!(host.draft(window), "");
+    assert_eq!((host.draft(window).as_str(), on_its_way(&host, window)), ("one", Vec::new()));
     let settled = host.session_snapshot();
     assert_eq!(settled.admitted[&session], [sent[1].message_id.clone(), sent[2].message_id.clone()]);
     assert!(settled.submissions.is_empty() && settled.latest.is_empty());

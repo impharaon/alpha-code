@@ -1,12 +1,15 @@
 //! HTTP/1.1 framing: request bytes, the response head and a body reader shared by one-shot
 //! answers and the event stream. Nothing here knows the engine's routes.
 
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use codepuppy_platform::ManagedChild;
+
+use super::NotSentReason;
 
 /// Longest accepted response head, interim (1xx) heads included.
 const MAX_HEAD_BYTES: u64 = 64 * 1024;
@@ -34,6 +37,8 @@ pub(super) enum ReadLimit {
     Until(Instant),
     /// A stream may stay silent this long.
     Idle(Duration),
+    /// The answer comes when it does; only the end of the connection ends the wait for it.
+    Unlimited,
 }
 
 /// Where response bytes come from.
@@ -52,13 +57,14 @@ impl Read for Source {
             Self::Pipe(pipe) => pipe.read(out),
             Self::Socket { socket, limit } => {
                 let wait = match limit {
-                    ReadLimit::Until(deadline) => deadline.saturating_duration_since(Instant::now()),
-                    ReadLimit::Idle(idle) => *idle,
+                    ReadLimit::Until(deadline) => Some(deadline.saturating_duration_since(Instant::now())),
+                    ReadLimit::Idle(idle) => Some(*idle),
+                    ReadLimit::Unlimited => None,
                 };
-                if wait.is_zero() {
+                if wait.is_some_and(|wait| wait.is_zero()) {
                     return Err(timed_out());
                 }
-                socket.set_read_timeout(Some(wait))?;
+                socket.set_read_timeout(wait)?;
                 socket.read(out).map_err(|error| match error.kind() {
                     io::ErrorKind::WouldBlock => timed_out(),
                     _ => error,
@@ -274,12 +280,21 @@ impl AbortHandle {
     }
 }
 
+struct OpenExchange {
+    id: u64,
+    /// What it is ended by from outside; only one that lasts has a name.
+    name: Option<String>,
+    handle: Option<AbortHandle>,
+}
+
 #[derive(Default)]
 struct ExchangeTable {
     closed: bool,
     aborting: bool,
     next: u64,
-    open: Vec<(u64, Option<AbortHandle>)>,
+    open: Vec<OpenExchange>,
+    /// The names of those that were ended before there was anything to abort.
+    ended: BTreeSet<String>,
 }
 
 /// The exchanges in progress on one connection, so stopping it is bounded: it refuses new ones,
@@ -293,14 +308,34 @@ pub(crate) struct Exchanges {
 impl Exchanges {
     /// Registers an exchange before it does anything; `None` once closed.
     pub(super) fn begin(self: &Arc<Self>) -> Option<ExchangeTicket> {
+        self.begin_named(None).ok()
+    }
+
+    /// [`Self::begin`] for one that lasts as `name`, unless it was ended already.
+    pub(super) fn begin_named(self: &Arc<Self>, name: Option<&str>) -> Result<ExchangeTicket, NotSentReason> {
         let mut table = lock(&self.table);
         if table.closed {
-            return None;
+            return Err(NotSentReason::Closed);
+        }
+        if name.is_some_and(|name| table.ended.remove(name)) {
+            return Err(NotSentReason::Ended);
         }
         table.next += 1;
         let id = table.next;
-        table.open.push((id, None));
-        Some(ExchangeTicket { owner: Arc::clone(self), id })
+        table.open.push(OpenExchange { id, name: name.map(str::to_owned), handle: None });
+        Ok(ExchangeTicket { owner: Arc::clone(self), id })
+    }
+
+    /// Ends the exchange that lasts as `name`, or keeps it from beginning.
+    pub(super) fn end(&self, name: &str) {
+        let mut table = lock(&self.table);
+        let open = table.open.iter_mut().find(|open| open.name.as_deref() == Some(name));
+        let handle = open.and_then(|open| open.handle.take());
+        if handle.is_none() {
+            table.ended.insert(name.to_owned());
+        }
+        drop(table);
+        handle.iter().for_each(AbortHandle::abort);
     }
 
     /// How many exchanges were registered so far, the ended ones included.
@@ -313,17 +348,22 @@ impl Exchanges {
         lock(&self.table).closed = true;
     }
 
-    /// Closes, waits up to `grace` for the open exchanges and ends the rest. Returns how many were
-    /// ended before their answer.
+    /// Closes, waits up to `grace` for the open exchanges and ends the rest. One that lasts is ended at once, for
+    /// no grace says when it would be over. Returns how many were ended before their answer.
     pub(crate) fn drain(&self, grace: Duration) -> usize {
         let deadline = Instant::now() + grace;
         let mut table = lock(&self.table);
         table.closed = true;
-        table = self.wait_empty(table, deadline);
-        let cut = table.open.len();
-        if cut > 0 {
+        let lasting = table.open.iter_mut().filter(|open| open.name.is_some());
+        let lasting: Vec<_> = lasting.filter_map(|open| Some((open.id, open.handle.take()?))).collect();
+        drop(table);
+        lasting.iter().for_each(|(_, handle)| handle.abort());
+        let mut table = self.wait_empty(lock(&self.table), deadline);
+        let is_new = |open: &&OpenExchange| lasting.iter().all(|(id, _)| *id != open.id);
+        let cut = lasting.len() + table.open.iter().filter(is_new).count();
+        if !table.open.is_empty() {
             table.aborting = true;
-            let handles: Vec<_> = table.open.iter_mut().filter_map(|(_, handle)| handle.take()).collect();
+            let handles: Vec<_> = table.open.iter_mut().filter_map(|open| open.handle.take()).collect();
             drop(table);
             handles.iter().for_each(AbortHandle::abort);
             drop(self.wait_empty(lock(&self.table), Instant::now() + ABORT_UNWIND));
@@ -357,11 +397,13 @@ impl ExchangeTicket {
     /// Makes the exchange abortable. An exchange already being aborted ends at once.
     pub fn attach(&self, handle: AbortHandle) {
         let mut table = lock(&self.owner.table);
-        if table.aborting {
+        let ExchangeTable { aborting, open, ended, .. } = &mut *table;
+        let Some(open) = open.iter_mut().find(|open| open.id == self.id) else { return };
+        if *aborting || open.name.as_ref().is_some_and(|name| ended.contains(name)) {
             drop(table);
             handle.abort();
-        } else if let Some(entry) = table.open.iter_mut().find(|(id, _)| *id == self.id) {
-            entry.1 = Some(handle);
+        } else {
+            open.handle = Some(handle);
         }
     }
 }
@@ -369,7 +411,10 @@ impl ExchangeTicket {
 impl Drop for ExchangeTicket {
     fn drop(&mut self) {
         let mut table = lock(&self.owner.table);
-        let ended = table.open.iter().position(|(id, _)| *id == self.id).map(|at| table.open.swap_remove(at));
+        let ended = table.open.iter().position(|open| open.id == self.id).map(|at| table.open.swap_remove(at));
+        if let Some(name) = ended.as_ref().and_then(|ended| ended.name.as_ref()) {
+            table.ended.remove(name);
+        }
         drop(table);
         self.owner.changed.notify_all();
         // Outside the lock: a tool still running is ended here.

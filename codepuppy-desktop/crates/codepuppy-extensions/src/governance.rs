@@ -1,27 +1,12 @@
-//! Package and connector runtime state (writers `mcp-governance`, `packages-ledger`).
-//!
-//! One pure projection decides each package's effective [`PackageRuntimeState`] from the ledger
-//! record and the facts that gate it. The runtime snapshot handed to the engine and every
-//! Customization Center channel read this same projection, so no surface can disagree about
-//! whether a package runs (AC-14). Only committed ledger rows take part, and the next engine
-//! generation receives only rows that are `Active` or waiting to load their committed content.
-//!
-//! What becomes of an install that is asked for is decided here too, by [`decide_install`]: the page and
-//! a chat that ask for the same package get the same answer.
+//! What becomes of an install that is asked for (writers `mcp-governance`, `packages-ledger`): [`decide_install`] gives
+//! the page and a chat that ask for the same package the same answer, and [`InstallAccount`] binds waiting cards and
+//! in-flight installs to the account that asked so another account never takes them over or shares their result. How a
+//! package stands once it is installed is in [`crate::standing`].
 
-use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, InstallScope, PackageId};
+use std::collections::BTreeSet;
+
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
-
-use crate::InstalledPackage;
-use crate::supervisor::{QuarantineState, TripReason};
-
-/// Whether the ledger transaction that wrote a row has committed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LedgerCommit {
-    Committed,
-    /// Prepared but not committed; invisible to every reader.
-    Uncommitted,
-}
 
 /// Project trust for project-scoped packages; global packages need none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,131 +26,112 @@ pub enum McpSkillConsentState {
     Denied,
 }
 
-/// Connection state of a package's connector, when it has one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ConnectorHealth {
-    NotApplicable,
-    Connected,
-    Starting,
-    /// No instance runs because nobody uses it. That says nothing about its authorization
-    /// (ADR-059#runtime): the next use starts it again.
-    Dormant,
-    NeedsAuth,
-    Failed,
-}
-
-/// The one effective state every reader shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PackageRuntimeState {
-    Active,
-    Disabled,
-    NeedsAuth,
-    NeedsConsent,
-    Quarantined(TripReason),
-    /// Committed but the engine has not loaded this content yet.
-    PendingReload,
-}
-
-/// Facts about one ledger row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageRuntimeInputs {
-    pub package: InstalledPackage,
-    pub commit: LedgerCommit,
-    pub trust: ProjectTrustState,
-    pub consent: McpSkillConsentState,
-    pub quarantine: QuarantineState,
-    pub connector: ConnectorHealth,
-    /// Content digest the current engine generation loaded for this package, if any.
-    pub loaded: Option<ContentDigest>,
-}
-
-/// Effective state of one row, or `None` when the row is not committed and so does not exist
-/// for any reader. Precedence: disabled, quarantined, project trust, consent, connector auth,
-/// reload, active.
-pub fn project_package_state(inputs: &PackageRuntimeInputs) -> Option<PackageRuntimeState> {
-    if inputs.commit == LedgerCommit::Uncommitted {
-        return None;
-    }
-    let package = &inputs.package;
-    if !package.enabled {
-        return Some(PackageRuntimeState::Disabled);
-    }
-    if let QuarantineState::Tripped { reason, .. } = inputs.quarantine {
-        return Some(PackageRuntimeState::Quarantined(reason));
-    }
-    let trusted = match (&package.scope, inputs.trust) {
-        (InstallScope::Global, _) => true,
-        (InstallScope::Project { .. }, trust) => trust == ProjectTrustState::Trusted,
-    };
-    if !trusted || matches!(inputs.consent, McpSkillConsentState::Pending | McpSkillConsentState::Denied) {
-        return Some(PackageRuntimeState::NeedsConsent);
-    }
-    if inputs.connector == ConnectorHealth::NeedsAuth {
-        return Some(PackageRuntimeState::NeedsAuth);
-    }
-    if inputs.loaded != Some(package.content) {
-        return Some(PackageRuntimeState::PendingReload);
-    }
-    Some(PackageRuntimeState::Active)
-}
-
-/// One projected row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectedPackage {
-    pub package: InstalledPackage,
-    pub state: PackageRuntimeState,
-}
-
-/// The canonical extension runtime view: every committed package with its state, and the
-/// subset the engine may load.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExtensionRuntimeProjection {
-    pub packages: Vec<ProjectedPackage>,
-}
-
-impl ExtensionRuntimeProjection {
-    /// Packages the next engine generation loads: committed, enabled, unquarantined, trusted,
-    /// consented and authenticated. A `PendingReload` package is admitted so the reload can
-    /// pick up its committed content.
-    pub fn runtime_packages(&self) -> Vec<&InstalledPackage> {
-        self.packages
-            .iter()
-            .filter(|row| matches!(row.state, PackageRuntimeState::Active | PackageRuntimeState::PendingReload))
-            .map(|row| &row.package)
-            .collect()
-    }
-
-    pub fn state_of(&self, package: &InstalledPackage) -> Option<PackageRuntimeState> {
-        self.packages.iter().find(|row| &row.package == package).map(|row| row.state)
-    }
-}
-
-fn sort_key(package: &InstalledPackage) -> (String, u8, String) {
-    match &package.scope {
-        InstallScope::Global => (package.id.as_str().to_owned(), 0, String::new()),
-        InstallScope::Project { project_id } => (package.id.as_str().to_owned(), 1, project_id.as_str().to_owned()),
-    }
-}
-
-/// Projects every row; the result is ordered by package id, then scope.
-pub fn project_runtime(rows: &[PackageRuntimeInputs]) -> ExtensionRuntimeProjection {
-    let mut packages: Vec<ProjectedPackage> = rows
-        .iter()
-        .filter_map(|row| {
-            project_package_state(row).map(|state| ProjectedPackage { package: row.package.clone(), state })
-        })
-        .collect();
-    packages.sort_by_key(|row| sort_key(&row.package));
-    ExtensionRuntimeProjection { packages }
-}
-
 /// What an install is about: the package as the very definition `digest` names, for `project` or, without
-/// one, for all of them. Two that are about the same are one install, whoever asks for it and wherever.
+/// one, for all of them. Within one account ([`InstallAccount`]), two requests for the same subject are one install.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InstallSubject {
     pub id: PackageId,
     pub digest: Sha256Digest,
     pub project: Option<CanonicalDirectory>,
+}
+
+/// Whether a waiting card or running install still belongs to the active account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccountStanding {
+    /// Still owned by the active account and may go on.
+    Current,
+    /// The account changed or another account asked: this waiting card or install is gone.
+    Gone,
+}
+
+/// How a new install request relates to one that is already waiting or running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallRelation {
+    /// Owned by another account (or already ended by an account change): never join, take over,
+    /// or share its result.
+    OtherAccount,
+    /// The same active account asks for the exact same package definition and project.
+    SameInstall,
+    /// A different package, definition, or project for the same active account.
+    Different,
+}
+
+/// Binds waiting install cards and running installs to the account epoch that asked for them,
+/// and remembers which account had waiting requests ended by an account change so it is told once
+/// when that account comes back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstallAccount {
+    current: Option<AccountEpoch>,
+    current_identity: Option<AccountId>,
+    /// Accounts whose waiting install request(s) ended when the account changed, until told once
+    /// after that account comes back.
+    ended_for: BTreeSet<Option<AccountId>>,
+}
+
+impl InstallAccount {
+    /// The active account changed to `epoch` (from `previous` to `current`). `had_waiting` is true
+    /// when at least one waiting install card belonged to an earlier account and was ended by this
+    /// change. Returns `true` when earlier accounts' waiting cards and running installs must be dropped.
+    pub fn changed(
+        &mut self,
+        epoch: AccountEpoch,
+        previous: Option<AccountId>,
+        current: Option<AccountId>,
+        had_waiting: bool,
+    ) -> bool {
+        if self.current == Some(epoch) {
+            return false;
+        }
+        let departed = self.current_identity.clone().or(previous);
+        self.current = Some(epoch);
+        self.current_identity = current;
+        if had_waiting && departed != self.current_identity {
+            self.ended_for.insert(departed);
+        }
+        true
+    }
+
+    /// Whether the active account should be told that its earlier waiting install request ended.
+    pub fn has_ended_notice(&self) -> bool {
+        self.ended_for.contains(&self.current_identity)
+    }
+
+    /// Consumes the ended-by-account-change notice for the active account so it is shown once.
+    pub fn take_ended_notice(&mut self) -> bool {
+        self.ended_for.remove(&self.current_identity)
+    }
+
+    /// Whether an operation started under `owner` still counts for the active account.
+    pub const fn standing(&self, owner: AccountEpoch) -> AccountStanding {
+        match self.current {
+            Some(current) if current.get() != owner.get() => AccountStanding::Gone,
+            _ => AccountStanding::Current,
+        }
+    }
+
+    /// Whether `caller` asking for `subject` shares one install with a waiting card or running
+    /// install owned by `(owner, held)`.
+    pub fn relation(
+        &self,
+        caller: AccountEpoch,
+        subject: &InstallSubject,
+        owner: AccountEpoch,
+        held: &InstallSubject,
+    ) -> InstallRelation {
+        if self.standing(owner) == AccountStanding::Gone || caller != owner {
+            return InstallRelation::OtherAccount;
+        }
+        if subject == held { InstallRelation::SameInstall } else { InstallRelation::Different }
+    }
+
+    /// Whether `caller` may confirm or continue a waiting card owned by `owner`.
+    pub const fn may_confirm(&self, caller: AccountEpoch, owner: AccountEpoch) -> AccountStanding {
+        if matches!(self.standing(owner), AccountStanding::Gone) || caller.get() != owner.get() {
+            AccountStanding::Gone
+        } else {
+            AccountStanding::Current
+        }
+    }
 }
 
 /// What the user of this app agreed to of an install.

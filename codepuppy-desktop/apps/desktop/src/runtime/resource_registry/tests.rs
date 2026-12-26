@@ -195,7 +195,9 @@ fn a_failed_start_wakes_everyone_and_the_next_request_starts_again() {
         );
     }
     assert_eq!(bench.state(&key), RuntimeState::Degraded);
+    assert!(bench.registry.is_dormant(ResourceKind::Engine), "nothing of it runs");
     let retry = bench.waiting(&key, window(1));
+    assert!(!bench.registry.is_dormant(ResourceKind::Engine));
     bench.executor.run_all();
     assert_eq!(bench.leased(retry).handle, 1);
 }
@@ -210,7 +212,9 @@ fn a_failed_start_with_leftovers_blocks_a_new_one_until_its_owner_confirms() {
     assert!(matches!(bench.registry.poll(waiter), WaiterPoll::Failed(AcquireError::StartFailed(_))));
     assert_eq!(bench.registry.acquire(request(&key, window(1))).unwrap_err(), AcquireError::Quarantined);
     assert_eq!(bench.registry.confirm_released(&key, false), Err(TransitionError::UnconfirmedRelease));
+    assert!(!bench.registry.is_dormant(ResourceKind::Engine), "what it left may still run");
     bench.registry.confirm_released(&key, true).unwrap();
+    assert!(bench.registry.is_dormant(ResourceKind::Engine));
     let retry = bench.waiting(&key, window(1));
     bench.executor.run_all();
     assert_eq!(bench.leased(retry).handle, 1);

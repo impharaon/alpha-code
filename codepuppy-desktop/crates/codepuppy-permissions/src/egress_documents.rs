@@ -2,7 +2,7 @@
 //!
 //! **Sites** (`EgressSitesDocument` in `network-egress-wire.ts`): the destinations the user allowed for
 //! good, one [`EgressGrantRecord`] each. **Passes** (`EgressPass`): one line for every connection that
-//! nobody authorised by name and that a session policy let through.
+//! nobody authorised by name and that a session policy let through, and one for what became of it.
 //!
 //! Both are read strictly. A document this build cannot read is an error and never an empty list, so
 //! its owner never writes over it.
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 
 use crate::egress_cua::{EgressDestination, EgressSiteRule, normalize_egress_host};
+use crate::public_suffix::registered_domain;
 use crate::rules::{RuleEffect, SavedAt};
 
 /// The only supported version of the sites document.
@@ -61,6 +62,15 @@ impl TryFrom<SiteWire> for EgressSite {
 }
 
 impl EgressSite {
+    /// The site that allowing `host` for good covers: the domain its owner registered with every name below it,
+    /// or `host` alone where there is none.
+    pub fn of(host: &str) -> Result<Self, EgressDocumentError> {
+        match registered_domain(host) {
+            Some(domain) => Self::new(EgressSiteKind::Domain, domain),
+            None => Self::new(EgressSiteKind::Host, host),
+        }
+    }
+
     /// A site of a host as it is compared: lower case, no port. An IPv6 address has no spelling the
     /// document accepts.
     pub fn new(kind: EgressSiteKind, host: &str) -> Result<Self, EgressDocumentError> {
@@ -79,11 +89,13 @@ impl EgressSite {
         &self.value
     }
 
-    /// The rule this site admits connections by, on every port. A domain admits its own name only:
-    /// which subdomains belong to the same owner takes the public suffix list, and without it a
-    /// remembered `amazonaws.com` would admit everybody's bucket. Its subdomains are asked about.
+    /// The rule this site admits connections by, on every port.
     pub fn rule(&self) -> Result<EgressSiteRule, EgressDocumentError> {
-        EgressSiteRule::new(&self.value, None, RuleEffect::Allow).map_err(|_| EgressDocumentError::InvalidSite)
+        let rule = match self.kind {
+            EgressSiteKind::Domain => EgressSiteRule::whole_site(&self.value),
+            EgressSiteKind::Host => EgressSiteRule::new(&self.value, None, RuleEffect::Allow),
+        };
+        rule.map_err(|_| EgressDocumentError::InvalidSite)
     }
 }
 
@@ -233,6 +245,13 @@ impl TryFrom<DestinationWire> for PassDestination {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PassEnd {
+    /// A proxy carries it by its name. That it ends at a public address was not shown.
+    Unseen,
+}
+
 /// The audit record of one connection a policy let through.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -245,6 +264,16 @@ pub struct EgressPassRecord {
     attribution: PassAttribution,
     sessions: Vec<EgressPassSession>,
     tier_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<PassEnd>,
+}
+
+/// The id of connection `number` of the run `run`, sixteen bytes that name it.
+fn id_of(run: [u8; 16], number: u64) -> String {
+    let hex: String = run.iter().map(|byte| format!("{byte:02x}")).collect();
+    let part = |from: usize, to: usize| hex.get(from..to).unwrap_or_default();
+    let run = [part(0, 8), part(8, 12), part(12, 16), part(16, 20), part(20, 32)].join("-");
+    format!("{run}:{number}")
 }
 
 /// `<uuid>:<n>`: the run and the number of the connection in it.
@@ -261,7 +290,7 @@ fn pass_id(text: &str) -> bool {
 }
 
 impl EgressPassRecord {
-    /// The record of connection `number` of the run `run`, sixteen bytes that name it.
+    /// The record of connection `number` of the run `run`.
     pub fn new(
         run: [u8; 16],
         number: u64,
@@ -269,19 +298,27 @@ impl EgressPassRecord {
         destination: &EgressDestination,
         basis: &EgressPassBasis,
     ) -> Self {
-        let hex: String = run.iter().map(|byte| format!("{byte:02x}")).collect();
-        let part = |from: usize, to: usize| hex.get(from..to).unwrap_or_default();
-        let run = [part(0, 8), part(8, 12), part(12, 16), part(16, 20), part(20, 32)].join("-");
         Self {
             event: PassEvent::PolicyPass,
-            id: format!("{run}:{number}"),
+            id: id_of(run, number),
             at,
             destination: PassDestination { host: destination.host().to_owned(), port: destination.port() },
             basis: PassGround::AllowAll,
             attribution: PassAttribution::Unknown,
             sessions: basis.sessions.clone(),
             tier_revision: basis.tier_revision,
+            end: None,
         }
+    }
+
+    /// The same, of a connection whose end nobody here sees.
+    #[must_use]
+    pub fn to_an_unseen_end(self) -> Self {
+        Self { end: Some(PassEnd::Unseen), ..self }
+    }
+
+    pub const fn is_end_unseen(&self) -> bool {
+        self.end.is_some()
     }
 
     pub fn id(&self) -> &str {
@@ -296,38 +333,137 @@ impl EgressPassRecord {
         self.destination.port
     }
 
+    pub const fn at(&self) -> &SavedAt {
+        &self.at
+    }
+
     fn sound(&self) -> bool {
         pass_id(&self.id) && utc_time(&self.at) && !self.sessions.is_empty()
     }
 }
 
-/// The passes a log holds. An unfinished last line is what a crash left of a write: it is dropped, and
-/// everything before it stands.
-pub fn read_passes(log: &[u8]) -> Result<Vec<EgressPassRecord>, EgressDocumentError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum DialEvent {
+    #[serde(rename = "egress.connect")]
+    Connect,
+}
+
+/// What became of a connection that was let through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EgressDialResult {
+    Connected,
+    Unreachable,
+    TimedOut,
+    ProxyUnreachable,
+    ProxyRefused,
+    ProxyLogin,
+    ProxyUnsupported,
+    ProxyLoop,
+}
+
+/// What became of the connection whose pass has the same id.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressDialRecord {
+    event: DialEvent,
+    id: String,
+    result: EgressDialResult,
+}
+
+impl EgressDialRecord {
+    /// Of connection `number` of the run `run`.
+    pub fn new(run: [u8; 16], number: u64, result: EgressDialResult) -> Self {
+        Self { event: DialEvent::Connect, id: id_of(run, number), result }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub const fn result(&self) -> EgressDialResult {
+        self.result
+    }
+}
+
+/// One line of the log.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EgressLogRecord {
+    Pass(EgressPassRecord),
+    Dial(EgressDialRecord),
+}
+
+impl EgressLogRecord {
+    pub const fn as_pass(&self) -> Option<&EgressPassRecord> {
+        match self {
+            Self::Pass(pass) => Some(pass),
+            Self::Dial(_) => None,
+        }
+    }
+
+    fn sound(&self) -> bool {
+        match self {
+            Self::Pass(pass) => pass.sound(),
+            Self::Dial(dial) => pass_id(&dial.id),
+        }
+    }
+
+    /// What no other line has.
+    fn key(&self) -> (bool, &str) {
+        match self {
+            Self::Pass(pass) => (true, &pass.id),
+            Self::Dial(dial) => (false, &dial.id),
+        }
+    }
+}
+
+/// The lines of a log. An unfinished last one is what a crash left of a write: it is dropped, and everything before
+/// it stands.
+pub fn read_log(log: &[u8]) -> Result<Vec<EgressLogRecord>, EgressDocumentError> {
     let complete = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
     let lines = log.get(..complete).unwrap_or_default().split_inclusive(|byte| *byte == b'\n');
     lines
-        .map(|line| serde_json::from_slice::<EgressPassRecord>(line).ok().filter(EgressPassRecord::sound))
+        .map(|line| serde_json::from_slice::<EgressLogRecord>(line).ok().filter(EgressLogRecord::sound))
         .collect::<Option<_>>()
         .ok_or(EgressDocumentError::Unreadable)
 }
 
-/// The log with `records` added; those it holds already are not added again.
-pub fn append_passes(log: &[u8], records: &[EgressPassRecord]) -> Result<Vec<u8>, EgressDocumentError> {
-    let known: BTreeSet<String> = read_passes(log)?.into_iter().map(|record| record.id).collect();
-    let complete = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
-    let mut bytes = log.get(..complete).unwrap_or_default().to_vec();
-    for record in records.iter().filter(|record| !known.contains(&record.id)) {
-        serde_json::to_writer(&mut bytes, record).map_err(|_| EgressDocumentError::Unreadable)?;
-        bytes.push(b'\n');
+/// The passes among them.
+pub fn read_passes(log: &[u8]) -> Result<Vec<EgressPassRecord>, EgressDocumentError> {
+    Ok(read_log(log)?.iter().filter_map(EgressLogRecord::as_pass).cloned().collect())
+}
+
+/// What makes a log hold more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLines {
+    /// How many bytes of the log are whole records. What follows them goes.
+    pub end: usize,
+    /// What is written after them.
+    pub lines: Vec<u8>,
+}
+
+/// The lines that add `records` to `log`; those it holds already are not added again.
+pub fn log_lines(log: &[u8], records: &[EgressLogRecord]) -> Result<LogLines, EgressDocumentError> {
+    let held = read_log(log)?;
+    let known: BTreeSet<_> = held.iter().map(EgressLogRecord::key).collect();
+    let end = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+    let mut lines = Vec::new();
+    for record in records.iter().filter(|record| !known.contains(&record.key())) {
+        serde_json::to_writer(&mut lines, record).map_err(|_| EgressDocumentError::Unreadable)?;
+        lines.push(b'\n');
     }
-    Ok(bytes)
+    Ok(LogLines { end, lines })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+    use codepuppy_contracts::primitives::EpochFence;
+
     use super::*;
+    use crate::egress_cua::EgressPolicy;
 
     const AT: &str = "2026-12-22T09:11:45.120Z";
 
@@ -375,10 +511,43 @@ mod tests {
         }
     }
 
+    /// The samples of `network-egress-sites.test.ts`.
     #[test]
-    fn a_remembered_site_admits_its_own_name_on_every_port_and_no_other() {
-        let rule = EgressSite::new(EgressSiteKind::Domain, "amazonaws.com").unwrap().rule().unwrap();
-        assert_eq!((rule.host(), rule.port(), rule.effect), ("amazonaws.com", None, RuleEffect::Allow));
+    fn a_remembered_site_admits_every_name_of_its_owner_and_no_other() {
+        let (account_epoch, engine_generation) = (AccountEpoch::new(1), EngineGeneration::new(1));
+        let fence = EpochFence { account_epoch, engine_generation, workspace_id: None };
+        let admits = |allowed: &str, host: &str| {
+            let rule = EgressSite::of(allowed).unwrap().rule().unwrap();
+            let policy = EgressPolicy::new(fence.clone(), [rule], 1).unwrap();
+            [443, 8443].map(|port| {
+                let effect = policy.effective_effect(&EgressDestination::new(host, port).unwrap());
+                effect == Some(RuleEffect::Allow)
+            }) == [true; 2]
+        };
+        for (allowed, host) in [
+            ("a.example.com", "b.example.com"),
+            ("a.example.com", "example.com"),
+            ("a.example.com", "A.EXAMPLE.COM"),
+            ("sts.amazonaws.com", "amazonaws.com"),
+            ("www.alice.github.io", "alice.github.io"),
+            ("8.8.8.8", "8.8.8.8"),
+            ("localhost", "localhost"),
+        ] {
+            assert!(admits(allowed, host), "{allowed} covers {host}");
+        }
+        for (allowed, host) in [
+            ("a.example.com", "otherexample.com"),
+            ("alice.github.io", "bob.github.io"),
+            ("alice.github.io", "github.io"),
+            ("github.io", "alice.github.io"),
+            ("com.cn", "example.com.cn"),
+            ("sts.amazonaws.com", "victim.s3.amazonaws.com"),
+            ("8.8.8.8", "a.8.8.8.8"),
+        ] {
+            assert!(!admits(allowed, host), "{allowed} does not cover {host}");
+        }
+        let kinds = ["a.example.com", "github.io"].map(|host| EgressSite::of(host).unwrap().kind());
+        assert_eq!(kinds, [EgressSiteKind::Domain, EgressSiteKind::Host]);
     }
 
     fn basis() -> EgressPassBasis {
@@ -395,9 +564,13 @@ mod tests {
         EgressPassRecord::new([0xab; 16], number, at(AT), &destination, &basis())
     }
 
+    /// The log after `records`, and it alone.
+    fn log(records: impl IntoIterator<Item = EgressPassRecord>) -> Vec<u8> {
+        log_lines(b"", &records.into_iter().map(EgressLogRecord::Pass).collect::<Vec<_>>()).unwrap().lines
+    }
+
     #[test]
     fn a_pass_is_one_line_as_v1_writes_it() {
-        let log = append_passes(b"", &[pass(1)]).unwrap();
         let line = concat!(
             r#"{"event":"egress.policy-pass","id":"abababab-abab-abab-abab-abababababab:1","at":"2026-12-22T09:11:45.120Z","#,
             r#""destination":{"host":"example.com","port":443},"basis":"allow-all","attribution":{"kind":"unknown"},"#,
@@ -405,22 +578,41 @@ mod tests {
             r#""tierRevision":7}"#,
             "\n"
         );
-        assert_eq!(String::from_utf8(log.clone()).unwrap(), line);
-        assert_eq!(read_passes(&log).unwrap(), [pass(1)]);
+        assert_eq!(String::from_utf8(log([pass(1)])).unwrap(), line);
+        assert_eq!(read_passes(line.as_bytes()).unwrap(), [pass(1)]);
         assert!(EgressPassBasis::new(Vec::new(), 7).is_none(), "nothing vouches without a session");
+    }
+
+    /// An end nobody here saw is said, and what became of the connection is a line of its own.
+    #[test]
+    fn an_unseen_end_and_what_became_of_a_connection_are_written_beside_the_pass() {
+        let unseen = pass(1).to_an_unseen_end();
+        let dial = EgressDialRecord::new([0xab; 16], 1, EgressDialResult::ProxyUnreachable);
+        let records = [EgressLogRecord::Pass(unseen.clone()), EgressLogRecord::Dial(dial)];
+        let log = log_lines(b"", &records).unwrap().lines;
+        let text = String::from_utf8(log.clone()).unwrap();
+        let (first, second) = text.split_once('\n').unwrap();
+        assert!(first.ends_with(r#""tierRevision":7,"end":"unseen"}"#), "{first}");
+        let result =
+            r#"{"event":"egress.connect","id":"abababab-abab-abab-abab-abababababab:1","result":"proxy-unreachable"}"#;
+        assert_eq!(second, format!("{result}\n"));
+        assert_eq!(read_log(&log).unwrap(), records);
+        assert_eq!(read_passes(&log).unwrap(), [unseen], "a result is no second pass");
+        assert!(log_lines(&log, &records).unwrap().lines.is_empty(), "each is known by itself");
+        let half = log_lines(first.as_bytes(), &records[1..]).unwrap();
+        assert_eq!((half.end, half.lines.is_empty()), (0, false));
     }
 
     #[test]
     fn an_unfinished_last_line_is_repaired_and_a_broken_record_never_overwritten() {
-        let mut log = append_passes(b"", &[pass(1), pass(2)]).unwrap();
-        let whole = log.clone();
-        log.extend_from_slice(br#"{"event":"egress.pol"#);
-        assert_eq!(read_passes(&log).unwrap().len(), 2);
-        let repaired = append_passes(&log, &[pass(2), pass(3)]).unwrap();
-        assert_eq!(read_passes(&repaired).unwrap(), [pass(1), pass(2), pass(3)], "a known pass is not added again");
-        assert!(repaired.starts_with(&whole));
+        let whole = log([pass(1), pass(2)]);
+        let torn = [&whole, br#"{"event":"egress.pol"#.as_slice()].concat();
+        assert_eq!(read_passes(&torn).unwrap().len(), 2);
+        let added = log_lines(&torn, &[pass(2), pass(3)].map(EgressLogRecord::Pass)).unwrap();
+        assert_eq!(added.end, whole.len(), "what a crash left goes");
+        assert_eq!(read_passes(&added.lines).unwrap(), [pass(3)], "a known pass is not added again");
 
-        let line = String::from_utf8(append_passes(b"", &[pass(1)]).unwrap()).unwrap();
+        let line = String::from_utf8(log([pass(1)])).unwrap();
         for broken in [
             String::from("{}\n"),
             line.replace("\"port\":443", "\"port\":0"),
@@ -428,7 +620,8 @@ mod tests {
             line.replace("\"tierRevision\"", "\"other\""),
             line.replace("\"tier\":\"allow\"", "\"tier\":\"ask\""),
         ] {
-            assert_eq!(append_passes(broken.as_bytes(), &[pass(9)]), Err(EgressDocumentError::Unreadable), "{broken}");
+            let added = log_lines(broken.as_bytes(), &[EgressLogRecord::Pass(pass(9))]);
+            assert_eq!(added, Err(EgressDocumentError::Unreadable), "{broken}");
         }
     }
 }

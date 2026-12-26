@@ -8,21 +8,29 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
+    AccountEpoch, AutomationId, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
 use codepuppy_session::DraftKey;
+use codepuppy_session::composer::Offer;
+use codepuppy_settings::DocumentState;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
+use feature_customization::{PageDialog, Shown};
 use feature_models::CustomProviderField;
+use feature_models::providers::PLATFORM_SEARCH_KEY;
+use feature_settings::ProblemView;
 
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
+use crate::application::tool_rules::RulesOf;
 use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
+use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
+use crate::runtime::RuntimeDiagnostics;
 use crate::shell::SystemAsk;
 
 /// Window size of a real window, in points.
@@ -36,7 +44,17 @@ pub struct WindowSummary {
     /// What the window was switched to for now; without it the window follows the settings.
     pub theme: Option<ThemeChoice>,
     pub locale: Locale,
+    /// The list of the models is open on their page, which keeps it while the window is elsewhere.
     pub picker_open: bool,
+    /// The same list is open over the composer, until the window leaves the chat.
+    pub composer_picker_open: bool,
+}
+
+impl WindowSummary {
+    /// Whether the list of the models is open on the page the window shows.
+    pub fn picks_model(&self) -> bool {
+        if self.surface == Surface::Conversation { self.composer_picker_open } else { self.picker_open }
+    }
 }
 
 /// The workspace page a window drew. A press on it means the rows and terminals drawn here, whatever
@@ -52,13 +70,22 @@ pub struct PresentedWorkspace {
 /// shown in detail. It means the entry drawn there, whatever another window changed since.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresentedPage {
+    /// The page of a chat, or the first one.
+    Conversation(Box<feature_conversation::ViewProps>),
     Settings(Box<PresentedSettings>),
+    /// The page of the models with the picker.
     Models(Box<feature_models::ViewProps>),
+    /// The page 「模型与服务商」, in the same place.
+    Providers(Box<feature_models::providers::ProvidersProps>),
     Customization(Box<feature_customization::ViewProps>),
     Automations(Box<feature_automation::ViewProps>),
 }
 
 impl PresentedPage {
+    pub(crate) fn conversation(&self) -> Option<&feature_conversation::ViewProps> {
+        if let Self::Conversation(page) = self { Some(page) } else { None }
+    }
+
     pub(crate) fn settings(&self) -> Option<&PresentedSettings> {
         if let Self::Settings(page) = self { Some(page) } else { None }
     }
@@ -81,6 +108,8 @@ impl PresentedPage {
 pub struct PresentedSettings {
     /// The rules it listed, with where they are saved; `None` until they were read.
     pub(crate) rules: Option<SavedRules>,
+    /// Whose rules of the tools it showed.
+    pub(crate) tools: Option<RulesOf>,
     pub props: feature_settings::ViewProps,
 }
 
@@ -92,6 +121,8 @@ pub struct Presented {
     pub system_dark: bool,
     /// The settings authority the window showed: its edit base.
     pub settings: Option<SettingsAuthority>,
+    /// What the document of the settings was then.
+    pub document: DocumentState,
     /// The account epoch the window showed; its account presses carry it, so a press in a window
     /// still showing an earlier account is dropped.
     pub account_epoch: AccountEpoch,
@@ -103,12 +134,14 @@ pub struct Presented {
     pub approval: Option<PresentedApproval>,
     /// The question the window drew, if any: its card settles exactly this one.
     pub elicitation: Option<ElicitationRequestId>,
-    /// The past chats the window listed: a press finds its chat by position.
-    pub chats: Option<Vec<feature_conversation::ChatView>>,
     /// The draft of the chat the window was in: a notice about a message that went nowhere was of that chat.
     pub draft: Option<DraftKey>,
     /// Where the entries of the sidebar led.
     pub sidebar: Sidebar,
+    /// What does not work, as the title bar listed it: a press finds its problem by position.
+    pub problems: Vec<ProblemView>,
+    /// The lines of the list the composer had open: a press finds its line by position.
+    pub offers: Option<Vec<Offer>>,
     /// What the rail beside the chat was drawn from while it was open.
     pub workspace: Option<PresentedWorkspace>,
     /// What the page in the middle was drawn from; `None` for one whose presses do not go by it.
@@ -134,9 +167,12 @@ pub struct ChatSlot {
 /// Something a window was asked to open and has not opened yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Opening {
-    /// The folder the window starts in.
-    Folder(CanonicalDirectory),
-    Link(DeepLinkRoute),
+    /// The folder the window starts in. `by_user` says that they named it.
+    Folder { directory: CanonicalDirectory, by_user: bool },
+    /// The page a link names. A chat of another folder the user goes to themselves (`by_user`) is one too.
+    Link { route: DeepLinkRoute, by_user: bool },
+    /// The file at `path` of `folder`, which the user has the window go to work in.
+    File { folder: CanonicalDirectory, path: String },
 }
 
 /// What is shown of `typed` in a field for a key: a dot for each character.
@@ -144,13 +180,18 @@ pub(crate) fn dots(typed: &str) -> String {
     "•".repeat(typed.chars().count())
 }
 
-/// A single-line text field of a page whose text is the window's own draft.
+/// A text field of a page whose text is the window's own draft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
+    /// The search over the models of the platform.
+    PlatformSearch,
     WorkspaceFolder,
+    /// What is written about a line of the changes.
+    LineComment,
     Attachment,
-    AutomationPrompt,
+    /// What a window writes for an automation.
+    Automation(feature_automation::TextInput),
     /// The search of the past chats.
     ChatSearch,
     /// The field at this index of the question the conversation page shows. Its text is kept with the
@@ -158,12 +199,27 @@ pub(crate) enum PageTextField {
     Elicitation(usize),
     /// The path of a file to import into the extensions.
     Import,
+    /// The search of the Customization Center.
+    PackageSearch,
     /// The option at this index of the entry the Customization Center shows; `secret` for one whose value
     /// is never shown.
     Option {
         field: usize,
         secret: bool,
     },
+    /// The field at this index of the forms the Customization Center shows for tasks in the cloud.
+    CloudTask {
+        field: usize,
+        is_long: bool,
+    },
+    /// The words the user puts in place of those of an ability of the engine.
+    Builtin,
+    /// What the chat is to be called that the dialog asks about.
+    ChatName,
+    /// The search over everything.
+    Palette,
+    /// The search of the tools in the settings.
+    ToolSearch,
 }
 
 impl PageTextField {
@@ -171,13 +227,31 @@ impl PageTextField {
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::CustomProvider(field) => field.key(),
+            Self::PlatformSearch => PLATFORM_SEARCH_KEY,
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
+            Self::LineComment => feature_workspace::TURN_COMMENT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
-            Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
+            Self::Automation(input) => input.key(),
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
+            Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
+            Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
+            Self::ChatName => dialog::NAME_KEY,
+            Self::Palette => palette::PALETTE,
+            Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
+        }
+    }
+
+    /// Whether Return begins another line in it.
+    pub(crate) const fn is_multiline(self) -> bool {
+        match self {
+            Self::Automation(input) => input.is_multiline(),
+            Self::CloudTask { is_long, .. } => is_long,
+            Self::Builtin | Self::LineComment => true,
+            _ => false,
         }
     }
 
@@ -187,6 +261,24 @@ impl PageTextField {
     }
 }
 
+/// What the text of a field is of, where that of another one stands under the same key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TextOwner {
+    Question(ElicitationRequestId),
+    Automation(AutomationId),
+    /// Of this dialog of the Customization Center, about what it shows there.
+    Dialog(Shown, PageDialog),
+}
+
+/// What the input method composes in a text field that is no draft and no setting.
+pub(crate) struct PageComposition {
+    /// The key of the field.
+    pub(crate) field: &'static str,
+    /// The composition as it shows.
+    pub(crate) shown: String,
+    pub(crate) owner: Option<TextOwner>,
+}
+
 /// Everything one window owns.
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
@@ -194,9 +286,8 @@ pub(crate) struct WindowState {
     pub(crate) columns: Columns,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
-    /// The input method's open composition in a page text field or the picker's search, as it shows,
-    /// and the key of the field it is in.
-    pub(crate) page_composing: Option<(&'static str, String)>,
+    /// The input method's open composition in a page text field or the picker's search.
+    pub(crate) page_composing: Option<PageComposition>,
     /// The window took the deep-link stream on its first frame.
     pub(crate) links_ready: bool,
     /// What the window still has to open, in the order it was asked.
@@ -266,15 +357,36 @@ impl WindowState {
 
     /// The page text field keyed `key` with its text, when a page the window shows has it now.
     pub(crate) fn page_text(&self, key: &str) -> Option<(PageTextField, &str)> {
-        Surface::ALL.into_iter().filter(|page| self.shows(*page)).find_map(|page| self.text_on(page, key))
+        self.text_among(Surface::ALL.into_iter().filter(|page| self.shows(*page)), key)
+    }
+
+    /// [`Self::page_text`], whether the window shows its page or not.
+    pub(crate) fn kept_text(&self, key: &str) -> Option<(PageTextField, &str)> {
+        self.text_among(Surface::ALL, key)
+    }
+
+    fn text_among(&self, pages: impl IntoIterator<Item = Surface>, key: &str) -> Option<(PageTextField, &str)> {
+        if key == dialog::NAME_KEY {
+            return self.parts.shell().typed_name().map(|name| (PageTextField::ChatName, name));
+        }
+        if key == palette::PALETTE {
+            return self.parts.palette().query().map(|query| (PageTextField::Palette, query));
+        }
+        pages.into_iter().find_map(|page| self.text_on(page, key))
     }
 
     fn text_on(&self, page: Surface, key: &str) -> Option<(PageTextField, &str)> {
         match page {
+            Surface::Models if key == PLATFORM_SEARCH_KEY => {
+                Some((PageTextField::PlatformSearch, self.parts.models().platform_query()))
+            }
             Surface::Models => {
                 let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;
                 Some((PageTextField::CustomProvider(field), form.text(field)))
+            }
+            Surface::Workspace if key == feature_workspace::TURN_COMMENT_KEY => {
+                self.parts.workspace().comment_text().map(|text| (PageTextField::LineComment, text))
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
                 .then_some((PageTextField::WorkspaceFolder, self.parts.workspace().typed())),
@@ -283,11 +395,21 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
-            Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
-                .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
-            Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
-                .then_some((PageTextField::Import, self.parts.extensions().import_input())),
-            Surface::Settings | Surface::Account => None,
+            Surface::Settings => (key == feature_settings::tool_rules::TOOL_SEARCH)
+                .then_some((PageTextField::ToolSearch, self.parts.tool_rules().query())),
+            Surface::Customization => match key {
+                feature_customization::IMPORT_INPUT_KEY => {
+                    Some((PageTextField::Import, self.parts.extensions().import_input()))
+                }
+                feature_customization::SEARCH_KEY => {
+                    Some((PageTextField::PackageSearch, self.parts.extensions().search()))
+                }
+                feature_customization::BUILTIN_TEXT_KEY => {
+                    Some((PageTextField::Builtin, self.parts.extensions().builtin_text()))
+                }
+                _ => None,
+            },
+            Surface::Automations | Surface::Account => None,
         }
     }
 
@@ -326,6 +448,11 @@ impl WindowState {
         }
     }
 
+    /// Whether the window went to a chat the engine does not have.
+    pub(crate) fn misses_chat(&self) -> bool {
+        self.parts.shell().misses(self.chat.as_ref().and_then(|chat| chat.session.as_ref()))
+    }
+
     /// The chat of the window returns to the new-chat slot.
     pub(crate) fn leave_session(&mut self) {
         if let Some(chat) = self.chat.as_mut() {
@@ -349,14 +476,19 @@ impl LeftInWindow {
 }
 
 /// The open windows.
-#[derive(Default)]
 pub(crate) struct WindowManager {
     windows: BTreeMap<WindowId, WindowState>,
     /// How often something changed that not every window shows.
     changes: u64,
+    /// Has the log of what the windows said.
+    diagnostics: Arc<RuntimeDiagnostics>,
 }
 
 impl WindowManager {
+    pub(crate) fn new(diagnostics: Arc<RuntimeDiagnostics>) -> Self {
+        Self { windows: BTreeMap::new(), changes: 0, diagnostics }
+    }
+
     pub(crate) fn insert(&mut self, window: WindowId, state: WindowState) {
         self.windows.insert(window, state);
     }
@@ -381,6 +513,13 @@ impl WindowManager {
         self.windows.keys().copied().collect()
     }
 
+    /// `window` has the system do `ask` with its next poll.
+    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.asks.push(ask);
+        }
+    }
+
     /// Something changed that `window` alone shows: its page and look, where it is scrolled, what is typed in it.
     pub(crate) fn redraw(&mut self, window: WindowId) {
         self.changes += 1;
@@ -397,14 +536,6 @@ impl WindowManager {
         }
     }
 
-    /// Something of the folder `directory` changed that every window in it shows.
-    pub(crate) fn redraw_folder(&mut self, directory: &CanonicalDirectory) {
-        self.changes += 1;
-        for state in self.windows.values_mut() {
-            state.is_changed |= state.chat.as_ref().is_some_and(|chat| chat.directory == *directory);
-        }
-    }
-
     pub(crate) const fn changes(&self) -> u64 {
         self.changes
     }
@@ -418,18 +549,25 @@ impl WindowManager {
         self.windows.values()
     }
 
-    /// `window` has the system do `ask` with its next poll.
-    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.asks.push(ask);
-        }
-    }
-
     /// `window` says why something failed, until a later press of it is accepted.
     pub(crate) fn tell(&mut self, window: WindowId, error: HostError) {
         if let Some(state) = self.windows.get_mut(&window) {
+            self.diagnostics.note(|| format!("window {} says: {error}", window.get()));
             state.job_error = Some(error);
             self.redraw(window);
+        }
+    }
+
+    /// `window` says why a press of it failed; a press that was taken takes back what an earlier one said.
+    pub(crate) fn answer(&mut self, window: WindowId, result: Result<(), HostError>) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        match result.err() {
+            error if error == state.job_error => {}
+            Some(error) => self.tell(window, error),
+            None => {
+                state.job_error = None;
+                self.redraw(window);
+            }
         }
     }
 
@@ -444,10 +582,13 @@ impl WindowManager {
         }
     }
 
-    /// The model picker of `window` is open, or not.
+    /// The list of the models is open on the page `window` shows, or not.
     pub(crate) fn show_picker(&mut self, window: WindowId, is_open: bool) {
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.summary.picker_open = is_open;
+        let Some(summary) = self.windows.get_mut(&window).map(|state| &mut state.summary) else { return };
+        if summary.surface == Surface::Conversation {
+            summary.composer_picker_open = is_open;
+        } else {
+            summary.picker_open = is_open;
         }
     }
 

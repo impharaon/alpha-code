@@ -357,7 +357,7 @@ fn send_misses(send: impl Fn(&dyn Ports, &PromptSubmissionSnapshot) -> PromptRec
 
 #[test]
 fn an_unanswered_send_is_only_looked_up_and_the_vectors_notice_a_resend_or_a_missing_look_up() {
-    assert_eq!(send_misses(send_prepared), Vec::<String>::new());
+    assert_eq!(send_misses(|ports, submission| send_prepared(ports, submission, None)), Vec::<String>::new());
     let unanswered = |receipt: &PromptReceipt| {
         matches!(receipt.admission, PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } })
     };
@@ -370,11 +370,10 @@ fn an_unanswered_send_is_only_looked_up_and_the_vectors_notice_a_resend_or_a_mis
         "server-error-not-found",
     ];
     let resending = send_misses(|ports, submission| {
-        let receipt = send_prepared(ports, submission);
-        if unanswered(&receipt) { send_prepared(ports, submission) } else { receipt }
+        let receipt = send_prepared(ports, submission, None);
+        if unanswered(&receipt) { send_prepared(ports, submission, None) } else { receipt }
     });
     assert_eq!(resending, every_ambiguous);
-    let not_looking =
-        send_misses(|ports, submission| PromptReceipt { admission: ports.submit(submission), probed: None });
+    let not_looking = send_misses(|ports, submission| PromptReceipt::from(ports.submit(submission)));
     assert_eq!(not_looking, every_ambiguous);
 }

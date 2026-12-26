@@ -22,7 +22,7 @@ const claimed = (change: (receipt: any) => void) =>
 
 test("the receipt says of each consumer what it was held to", () => {
   expect(collectT08Violations(real)).toEqual([])
-  expect(checkT08(real)).toEqual({ definitions: 89, differences: 10, reader: { valid: 22, malformed: 6, leftOut: 3, loaded: 3 } })
+  expect(checkT08(real)).toEqual({ definitions: 89, differences: 9, reader: { valid: 22, malformed: 6, leftOut: 3, loaded: 3 } })
 })
 
 test("the conclusion is what the corpus gives, of each consumer by itself", () => {
@@ -44,7 +44,7 @@ test("the conclusion is what the corpus gives, of each consumer by itself", () =
     ["跳过 3 份，读入 3 份", "全部跳过"],
     ["整份语料：89 份定义", "整份语料：86 份定义"],
     ["与前两者不等价", "与前两者等价"],
-    ["10 处具名差异除外", "没有例外"],
+    ["9 处具名差异除外", "没有例外"],
   ] as const)
     expect(rewritten(PAGE, (text) => text.replace(from, to)), to).toContain("does not hold the conclusion that follows from the receipt")
 })
@@ -109,11 +109,11 @@ test("a receipt of another corpus is refused", () => {
   })
   expect(grown).toContain("the receipt is of another definitions.json")
   expect(grown).toContain('the receipt counts {"definitions":89')
-  // An eleventh difference is a finding and no matter of the receipt alone.
+  // A tenth difference is a finding and no matter of the receipt alone.
   const another = rewritten(DEFINITIONS, (text) => {
     const value = JSON.parse(text)
     Object.assign(value.cases[0], { native: "Unreadable(entries)", why: "nobody knows" })
     return JSON.stringify(value)
   })
-  expect(another).toContain("the corpus names 11 differences of the desktop, and 10 are known")
+  expect(another).toContain("the corpus names 10 differences of the desktop, and 9 are known")
 })

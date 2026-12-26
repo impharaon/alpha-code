@@ -86,6 +86,27 @@ pub struct OfferedRelease {
     manifest: ReleaseManifestV1,
 }
 
+impl OfferedRelease {
+    /// What `manifest` has for this computer.
+    pub fn of(manifest: ReleaseManifestV1) -> Result<Self, ReleaseVerifyError> {
+        let arch = if cfg!(target_arch = "aarch64") { ArtifactArch::Arm64 } else { ArtifactArch::X64 };
+        let archive = manifest.artifacts.iter().find(|artifact| {
+            artifact.kind == ArtifactKind::UpdaterArchive
+                && !artifact.manual_download_only
+                && Some(artifact.platform) == host_artifact_platform()
+                && artifact.arch == arch
+        });
+        let archive = archive.ok_or(ReleaseVerifyError::ArtifactUnknown)?;
+        Ok(OfferedRelease {
+            version: manifest.version.clone(),
+            size_bytes: archive.size_bytes,
+            digest: *archive.digest.digest(),
+            filename: archive.filename.clone(),
+            manifest,
+        })
+    }
+}
+
 /// Why there is no update. The way out is another one for each.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum UpdateFailure {
@@ -213,21 +234,7 @@ impl AppUpdates {
             installed: installed.clone(),
             offered: manifest.version.clone(),
         })?;
-        let arch = if cfg!(target_arch = "aarch64") { ArtifactArch::Arm64 } else { ArtifactArch::X64 };
-        let archive = manifest.artifacts.iter().find(|artifact| {
-            artifact.kind == ArtifactKind::UpdaterArchive
-                && !artifact.manual_download_only
-                && Some(artifact.platform) == host_artifact_platform()
-                && artifact.arch == arch
-        });
-        let archive = archive.ok_or(ReleaseVerifyError::ArtifactUnknown)?;
-        Ok(Some(OfferedRelease {
-            version: manifest.version.clone(),
-            size_bytes: archive.size_bytes,
-            digest: *archive.digest.digest(),
-            filename: archive.filename.clone(),
-            manifest,
-        }))
+        Ok(Some(OfferedRelease::of(manifest)?))
     }
 
     /// Has the archive of `release` in `archive`, from `origin` as far as it is not there, and checked.

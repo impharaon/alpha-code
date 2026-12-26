@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { packageManagerScannerCode } from "../../../ext/scripts/package-manager-build"
-import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../shared/connector-launchers-manifest"
+import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../../../ext/host/shared/connector-launchers-manifest"
 import { fileWorkerLaunch, withLocalReach } from "../../../ext/host/main/execution-spawn-floor"
 import { ProcessFenceError } from "../../../ext/host/main/process-fence-apply"
 import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
@@ -315,7 +315,7 @@ async function driveFloorOnBundledNode(input: { node: string; worker?: string })
 test.skipIf(process.platform !== "darwin")(
   "with the bundled Node launcher the floor never runs process.execPath: probe, every primitive, fork and the file worker",
   async () => {
-    const node = resolve(import.meta.dir, "../..", CONNECTOR_LAUNCHER_BUILD_DIR, "mac-arm64", "node/bin/node")
+    const node = resolve(import.meta.dir, "../../../ext", CONNECTOR_LAUNCHER_BUILD_DIR, "mac-arm64", "node/bin/node")
     expect(existsSync(node), "run bin/setup (scripts/native-prepare.sh prebuilds the connector launchers)").toBe(true)
     await driveFloorOnBundledNode({ node })
   },

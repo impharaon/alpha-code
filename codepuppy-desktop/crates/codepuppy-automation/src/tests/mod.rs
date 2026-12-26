@@ -2,22 +2,28 @@
 //! manual clock and sequential ids.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod cloud;
 mod runner;
 mod schedule;
+mod summary;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, MessageId, StagedPromptRef, TurnId};
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::entities::{
+    AccountId, AutomationId, CanonicalDirectory, MessageId, PreviewResourceRef, StagedPromptRef, TurnId,
+};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
+use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
+use crate::local_time::LocalZone;
 use crate::{
-    AutomationContext, AutomationEnginePort, AutomationStoragePort, EngineRefusal, StageRequest, StagedProbe,
-    TurnOutcome, UnattendedRun, UnattendedRunsPort,
+    AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, EngineRefusal, RunRecord,
+    StageRequest, StagedProbe, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 
 /// Compile check: any type with both automation ports is a [`crate::Ports`], usable as `dyn Ports`.
@@ -86,9 +92,10 @@ enum Item {
 }
 
 /// A session inbox model: admitted items, the turns they started, and every call made.
-#[derive(Default)]
 pub(crate) struct ModelEngine {
     items: Mutex<HashMap<MessageId, Item>>,
+    /// What it answers every run.
+    pub answer: Mutex<Option<String>>,
     stage_script: Mutex<VecDeque<StageScript>>,
     pub stages: Mutex<Vec<StageRequest>>,
     pub steers: AtomicUsize,
@@ -99,6 +106,7 @@ pub(crate) struct ModelEngine {
     unreachable_probes: AtomicUsize,
     steer_ignored: AtomicBool,
     steer_receipt_lost: AtomicBool,
+    cancel_lost: AtomicBool,
     /// The runs it knows as unattended.
     known: Mutex<Vec<UnattendedRun>>,
     /// How many engines ended before this one.
@@ -111,9 +119,50 @@ pub(crate) struct ModelEngine {
     ends_before_steer: Mutex<Option<usize>>,
     /// It has a permission the user took back.
     pub has_taken_back: AtomicBool,
+    /// Who is signed in right now in the test environment.
+    account: Mutex<Option<AccountId>>,
+    /// The resolved default model for `自动` automations.
+    default_model: Mutex<Option<EngineModelRef>>,
+}
+
+impl Default for ModelEngine {
+    fn default() -> Self {
+        Self {
+            items: Mutex::default(),
+            answer: Mutex::default(),
+            stage_script: Mutex::default(),
+            stages: Mutex::default(),
+            steers: AtomicUsize::default(),
+            cancels: AtomicUsize::default(),
+            probes: AtomicUsize::default(),
+            executions: AtomicUsize::default(),
+            unreachable_probes: AtomicUsize::default(),
+            steer_ignored: AtomicBool::default(),
+            steer_receipt_lost: AtomicBool::default(),
+            cancel_lost: AtomicBool::default(),
+            known: Mutex::default(),
+            ended: AtomicUsize::default(),
+            attended: AtomicUsize::default(),
+            unconfirmed_lists: AtomicUsize::default(),
+            ends_before_steer: Mutex::default(),
+            has_taken_back: AtomicBool::default(),
+            account: Mutex::default(),
+            default_model: Mutex::new(Some(EngineModelRef {
+                provider_id: ProviderId::new("test-byok").unwrap(),
+                model_id: ModelId::new("test-model").unwrap(),
+            })),
+        }
+    }
 }
 
 impl ModelEngine {
+    pub fn set_account(&self, account: Option<AccountId>) {
+        *self.account.lock().unwrap() = account;
+    }
+
+    pub fn set_default_model(&self, model: Option<EngineModelRef>) {
+        *self.default_model.lock().unwrap() = model;
+    }
     pub fn script_stage(&self, script: StageScript) {
         self.stage_script.lock().unwrap().push_back(script);
     }
@@ -131,6 +180,11 @@ impl ModelEngine {
     /// The next steer takes effect but its receipt is lost.
     pub fn lose_next_steer_receipt(&self) {
         self.steer_receipt_lost.store(true, Ordering::SeqCst);
+    }
+
+    /// The next cancel is lost before it takes effect.
+    pub fn lose_next_cancel(&self) {
+        self.cancel_lost.store(true, Ordering::SeqCst);
     }
 
     /// The next `count` lists of unattended runs are not confirmed, and not taken in.
@@ -197,6 +251,14 @@ impl UnattendedRunsPort for ModelEngine {
 
     fn tell(&self, runs: &[UnattendedRun]) {
         *self.known.lock().unwrap() = runs.to_vec();
+    }
+
+    fn current_account(&self) -> Option<AccountId> {
+        self.account.lock().unwrap().clone()
+    }
+
+    fn default_model(&self) -> Option<EngineModelRef> {
+        self.default_model.lock().unwrap().clone()
     }
 }
 
@@ -307,6 +369,9 @@ impl AutomationEnginePort for ModelEngine {
 
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
         self.cancels.fetch_add(1, Ordering::SeqCst);
+        if self.cancel_lost.swap(false, Ordering::SeqCst) {
+            return Err(lost());
+        }
         let mut items = self.items.lock().unwrap();
         match items.get(&staged.message_id) {
             Some(Item::Pending(_)) => {
@@ -336,14 +401,49 @@ impl AutomationEnginePort for ModelEngine {
             },
         }
     }
+
+    fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
+        self.answer.lock().unwrap().clone()
+    }
+}
+
+/// A manual clock whose wall clock can also jump independently of its monotonic half.
+pub(crate) struct AdjustableClock {
+    base: ManualClock,
+    wall_shift_ms: AtomicI64,
+}
+
+impl AdjustableClock {
+    pub fn starting_at(start: UtcTimestamp) -> Self {
+        Self { base: ManualClock::starting_at(start), wall_shift_ms: AtomicI64::new(0) }
+    }
+
+    pub fn advance_millis(&self, millis: u32) {
+        self.base.advance_millis(millis);
+    }
+
+    pub fn shift_wall_millis(&self, delta_ms: i64) {
+        self.wall_shift_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl ClockPort for AdjustableClock {
+    fn now_utc(&self) -> UtcTimestamp {
+        UtcTimestamp::from_epoch_millis(self.base.now_utc().epoch_millis() + self.wall_shift_ms.load(Ordering::SeqCst))
+    }
+
+    fn monotonic(&self) -> MonotonicInstant {
+        self.base.monotonic()
+    }
 }
 
 /// Every port of one test.
 pub(crate) struct Harness {
     pub storage: MemoryStorage,
     pub engine: ModelEngine,
-    pub clock: ManualClock,
+    pub clock: AdjustableClock,
     pub ids: SequentialIdMint,
+    pub zone: LocalZone,
 }
 
 impl Harness {
@@ -351,19 +451,35 @@ impl Harness {
         Self {
             storage: MemoryStorage::default(),
             engine: ModelEngine::default(),
-            clock: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(millis)),
+            clock: AdjustableClock::starting_at(UtcTimestamp::from_epoch_millis(millis)),
             ids: SequentialIdMint::default(),
+            zone: LocalZone::fixed(480),
         }
     }
 
     pub fn ctx(&self) -> AutomationContext<'_> {
         let (engine, storage) = (&self.engine, &self.storage);
-        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock }
+        AutomationContext {
+            engine,
+            unattended: engine,
+            storage,
+            ids: &self.ids,
+            clock: &self.clock,
+            zone: &self.zone,
+            is_sign_in_unreadable: false,
+        }
     }
 }
 
 pub(crate) fn automation(id: &str) -> AutomationId {
     AutomationId::new(id).unwrap()
+}
+
+impl AutomationService {
+    /// The runs made here of one task, oldest first.
+    fn history(&self, id: &AutomationId) -> Vec<&RunRecord> {
+        self.runs().iter().filter(|run| &run.automation == id).collect()
+    }
 }
 
 pub(crate) fn at(millis: i64) -> UtcTimestamp {

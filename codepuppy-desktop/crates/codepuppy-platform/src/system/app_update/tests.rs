@@ -262,6 +262,36 @@ fn a_release_is_handed_over_once_however_often_that_is_asked_for() {
     assert_eq!(helpers(), 1);
 }
 
+/// Whoever cleans the disk takes the unpacked application, or what is known of it. Neither is ready then, and
+/// the release can be fetched once more by the same process.
+#[test]
+fn a_release_whose_files_are_gone_is_not_ready_once_it_was_to_be_handed_over() {
+    for (name, takes) in [("staged-bundle.json", false), ("unpacked", true)] {
+        let root = Folder::new();
+        let [here, there] = ["here", "there"].map(|name| root.path.join(name));
+        let (app, folder) = (application(&here, IDENTIFIER, "1.0.0", 0), root.path.join("updates"));
+        let archive = archived(&application(&there, IDENTIFIER, "1.1.0", 1000));
+        let (text, signature) = manifest(&NEWER, &archive);
+        let said = || [whole(&text), whole(&signature), file(&archive, archive.len())];
+        let server = TestServer::start(said().into_iter().chain(said()).collect());
+        let updated = updates(&app, &folder, &[&server]);
+        let release = updated.check().unwrap().unwrap();
+        updated.prepare(&release, &mut |_| true).unwrap();
+        assert_eq!(updated.prepared().as_ref(), Some(&release.version));
+        let find = Command::new("/usr/bin/find").arg(&root.path).args(["-name", name]).output().unwrap();
+        let found = String::from_utf8(find.stdout).unwrap();
+        let gone = Path::new(found.lines().next().expect("it is there"));
+        if takes { fs::remove_dir_all(gone) } else { fs::remove_file(gone) }.unwrap();
+
+        assert!(updated.install_after_quit().is_err(), "{name}");
+        assert_eq!(updated.prepared(), None, "{name}");
+        let release = updated.check().unwrap().unwrap();
+        updated.prepare(&release, &mut |_| true).unwrap();
+        assert_eq!(updated.install_after_quit(), Ok(()), "{name}");
+        is_as_it_was(&app);
+    }
+}
+
 /// The name of a download is known before it: what is there under it is no file of ours to go on with.
 #[test]
 fn a_release_is_fetched_through_no_link() {

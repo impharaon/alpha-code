@@ -4,7 +4,7 @@
 //! "Try again" is for what is over with the next press, and says nothing to anybody else.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError};
+use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError, SignInLeft};
 use codepuppy_automation::DomainError as AutomationDomainError;
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 use codepuppy_contracts::primitives::MutationFailure;
@@ -21,16 +21,19 @@ use codepuppy_models::custom_providers::CustomProviderError;
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_permissions::egress_cua::ComputerUseError;
 use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
+use codepuppy_session::FileRefusal;
 use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
-use codepuppy_ui::{Message, Node};
+use codepuppy_ui::components::{InlineNotice, Toast, ToastLook, Toasts};
+use codepuppy_ui::theme::Tone;
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
-use crate::application::HostError;
 use crate::application::approval_desk::ApprovalError;
 use crate::application::automation_host::AutomationError;
 use crate::application::extensions_host::CustomizationError;
+use crate::application::{ClearPart, ClearWriterKind, HostError};
 use crate::bindings::workspace;
 use crate::runtime::TaskSubmitError;
 
@@ -38,8 +41,90 @@ use crate::runtime::TaskSubmitError;
 pub const WINDOW_ERROR_KEY: &str = "app/window-error";
 
 /// What a window says of `failure`.
-pub fn view(failure: &HostError) -> Node {
-    Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(failure).key() }
+pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
+    match failure_words(failure, catalog) {
+        ChoiceLabel::Message(message) => Node::Alert { key: WINDOW_ERROR_KEY, message },
+        named => InlineNotice::new(WINDOW_ERROR_KEY, Tone::Danger, named).into(),
+    }
+}
+
+/// [`window_error`] with the name it is about, when it is about one.
+pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> ChoiceLabel {
+    let sep = match catalog.locale() {
+        codepuppy_ui::Locale::ZhCn => "、",
+        codepuppy_ui::Locale::EnUs => ", ",
+    };
+    if let HostError::ClearNotStopped(writers) = failure
+        && !writers.is_empty()
+    {
+        let joined = writers.iter().map(|kind| catalog.text(clear_writer(*kind))).collect::<Vec<_>>().join(sep);
+        return ChoiceLabel::Text(catalog.filled(Message::SettingsClearWritersRunning, &joined));
+    }
+    if let HostError::ClearStayed(stayed) = failure {
+        let parts = stayed.parts();
+        if !parts.is_empty() {
+            let joined = parts.into_iter().map(|part| catalog.text(clear_part(part))).collect::<Vec<_>>().join(sep);
+            return ChoiceLabel::Text(catalog.filled(Message::SettingsClearPartsStay, &joined));
+        }
+    }
+    let message = window_error(failure);
+    let name = if let HostError::FileRefused(file) = failure {
+        &file.name
+    } else if let HostError::Automation(AutomationError::Domain(
+        AutomationDomainError::OfAnotherAccount(name) | AutomationDomainError::FilesOfAnotherAccount(name),
+    )) = failure
+    {
+        name
+    } else {
+        return message.into();
+    };
+    ChoiceLabel::Text(catalog.filled(message, name))
+}
+
+const fn clear_part(part: ClearPart) -> Message {
+    match part {
+        ClearPart::Data => Message::SettingsClearPartData,
+        ClearPart::Credentials => Message::SettingsClearPartCredentials,
+        ClearPart::Connectors => Message::SettingsClearPartConnectors,
+        ClearPart::Wallet => Message::SettingsClearPartWallet,
+        ClearPart::Wakes => Message::SettingsClearPartWakes,
+    }
+}
+
+const fn clear_writer(writer: ClearWriterKind) -> Message {
+    match writer {
+        ClearWriterKind::Download => Message::SettingsClearWriterDownload,
+        ClearWriterKind::Shell => Message::SettingsClearWriterShell,
+        ClearWriterKind::Engine => Message::SettingsClearWriterEngine,
+        ClearWriterKind::Terminal => Message::SettingsClearWriterTerminal,
+        ClearWriterKind::Log => Message::SettingsClearWriterLog,
+        ClearWriterKind::Storage => Message::SettingsClearWriterStorage,
+    }
+}
+
+/// Why a file does not go along with a message, in words around its name.
+const fn file_refused(why: FileRefusal) -> Message {
+    match why {
+        FileRefusal::Gone => Message::ConversationFileGone,
+        FileRefusal::NoPermission => Message::ConversationFileNoPermission,
+        FileRefusal::TooLarge => Message::ConversationFileTooLarge,
+        FileRefusal::Credentials => Message::ConversationFileCredentials,
+        FileRefusal::Unusable => Message::ConversationAttachmentUnusable,
+        FileRefusal::Unread => Message::ConversationFileUnread,
+    }
+}
+
+/// Key of what a window says for a moment.
+pub const TOAST_KEY: &str = "app/toast";
+
+/// What a window says of something that went well and shows nowhere else.
+pub fn done(message: Message) -> Toast {
+    Toast::new(TOAST_KEY, ToastLook::Success, message)
+}
+
+/// `toast` in the corner of the window.
+pub fn toasts(toast: Toast) -> Node {
+    Toasts::new("app/toasts", vec![toast]).into()
 }
 
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
@@ -49,14 +134,23 @@ pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_settings::DomainError as SettingsError;
     match error {
         HostError::OperationRefused(message) => *message,
+        HostError::ClearNotStopped(writers) => {
+            if writers.is_empty() {
+                Message::SettingsClearNotStarted
+            } else {
+                Message::SettingsClearWritersRunning
+            }
+        }
+        HostError::ClearStayed(_) => Message::SettingsClearPartsStay,
+        HostError::FileRefused(file) => file_refused(file.why),
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline
         }
         // Nothing was accepted; what was typed or chosen is still there.
-        HostError::Busy(TaskSubmitError::QueueFull)
-        | HostError::Session(SessionError::SubmissionInFlight)
+        HostError::Busy(TaskSubmitError::QueueFull | TaskSubmitError::Clearing)
         | HostError::DeepLink(DeepLinkError::QueueFull)
-        | HostError::Clear(ClearError::AlreadyRunning) => Message::AppBusy,
+        | HostError::Clear(ClearError::AlreadyRunning)
+        | HostError::Control(ControlFailure::Busy) => Message::AppBusy,
         HostError::DeepLink(_) => Message::AppLinkUnusable,
         HostError::Busy(TaskSubmitError::WorkerStopped) => Message::AppWorkerStopped,
         // It was accepted, and nobody can say what became of it.
@@ -125,6 +219,7 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
         | CapabilityEditError::AmbiguousKey { .. } => Message::SettingsCapabilityInvalid,
         CapabilityEditError::PluginAdditionRefused { .. } => Message::SettingsCapabilityNoPlugins,
         CapabilityEditError::RevisionConflict { .. } => Message::SettingsErrorRevisionConflict,
+        CapabilityEditError::Clash(_) => Message::SettingsCapabilityClash,
         CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
         CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
     }
@@ -174,6 +269,8 @@ const fn models_error(error: &ModelsError) -> Message {
             CustomProviderError::NotLoaded => Message::AppBusy,
             CustomProviderError::Unreadable => Message::ModelsCustomUnreadable,
             CustomProviderError::Damaged => Message::ModelsCustomDamaged,
+            CustomProviderError::Changed(clash) if clash.stored.is_none() => Message::ModelsCustomGone,
+            CustomProviderError::Changed(_) => Message::ModelsCustomClash,
             CustomProviderError::InvalidId
             | CustomProviderError::ReservedId(_)
             | CustomProviderError::MissingName
@@ -292,7 +389,10 @@ const fn customization_error(error: &CustomizationError) -> Message {
             Message::CustomizationNeedsAuth
         }
         CustomizationError::Setting(SettingRefusal::Invalid(_)) => Message::SettingsErrorInvalidInput,
-        CustomizationError::ImportUnread(PreviewReadError::NotFound) => Message::WorkspaceFileGone,
+        CustomizationError::ImportUnread(PreviewReadError::NotFound) | CustomizationError::PluginGone => {
+            Message::WorkspaceFileGone
+        }
+        CustomizationError::CodeNotAllowed => Message::CustomizationCodeNotAllowed,
         CustomizationError::ImportUnread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
         CustomizationError::ImportUnread(_) | CustomizationError::Import(_) | CustomizationError::ImportUnfit(_) => {
             Message::CustomizationImportFailed
@@ -312,11 +412,12 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
         | ClearAbortReason::QuiesceTimedOut { .. }
         | ClearAbortReason::Cancelled => Message::SettingsClearNotStarted,
         ClearAbortReason::WipeFailed => Message::SettingsClearIncomplete,
+        ClearAbortReason::WakesLeft => Message::SettingsClearWakesLeft,
     }
 }
 
 /// Nothing was stored.
-const fn storage_error(failure: StorageFailure) -> Message {
+pub(crate) const fn storage_error(failure: StorageFailure) -> Message {
     match failure {
         StorageFailure::StorageFull => Message::WorkspaceDiskFull,
         StorageFailure::PermissionDenied => Message::AppDataNoPermission,
@@ -339,6 +440,14 @@ pub const fn sign_in_not_kept(failure: &MutationFailure<StorageFailure>) -> Mess
         | StorageFailure::Unreadable
         | StorageFailure::Interrupted
         | StorageFailure::Other => Message::AccountNotKept,
+    }
+}
+
+/// What a window says of a sign-in that is over here and could not be removed from this computer.
+pub const fn sign_in_left(left: SignInLeft) -> Message {
+    match left {
+        SignInLeft::Noted => Message::AccountSignInLeft,
+        SignInLeft::Unnoted => Message::AccountSignInMayReturn,
     }
 }
 
@@ -395,7 +504,7 @@ const fn cloud_error(error: &CloudError) -> Message {
     match error {
         CloudError::Unreachable => Message::CloudUnreachable,
         CloudError::Refused(CloudFailure::Unauthorized) => Message::AccountReauthRequired,
-        CloudError::Refused(CloudFailure::PaymentRequired) => Message::ModelsSelectedNeedsCredit,
+        CloudError::Refused(CloudFailure::PaymentRequired { .. }) => Message::ModelsSelectedNeedsCredit,
         CloudError::Refused(CloudFailure::RateLimited) => Message::CloudRateLimited,
         CloudError::Payload(_) => Message::CloudOverLimit,
         // The limits this build was made with contradict each other.
@@ -436,6 +545,8 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
         AutomationDomainError::Storage(failure) => storage_error(*failure),
         AutomationDomainError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
         AutomationDomainError::CorruptState => Message::AppRecordUnreadable,
+        AutomationDomainError::OfAnotherAccount(_) => Message::AutomationCloudElsewhere,
+        AutomationDomainError::FilesOfAnotherAccount(_) => Message::AutomationCloudFilesElsewhere,
         AutomationDomainError::UnknownAutomation
         | AutomationDomainError::UnknownRun
         | AutomationDomainError::InvalidState
@@ -447,6 +558,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
 mod tests {
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::settings::SettingsWriteError;
+    use codepuppy_session::RefusedFile;
     use codepuppy_settings::DomainError as SettingsError;
 
     use super::*;
@@ -500,7 +612,7 @@ mod tests {
         };
         let file = |error: FileError| HostError::Workspace(error.into());
         let git = |error: GitError| HostError::Workspace(error.into());
-        let domains: [Vec<HostError>; 12] = [
+        let domains: [Vec<HostError>; 13] = [
             vec![
                 file(FileError::Protected),
                 file(FileError::NotInFolder),
@@ -517,8 +629,9 @@ mod tests {
                 git(GitError::Refused),
                 git(GitError::TimedOut),
                 git(GitError::TooLarge),
+                git(GitError::Changed),
                 WorkspaceError::TerminalNotStarted.into(),
-                WorkspaceError::TerminalEnded.into(),
+                WorkspaceError::UnknownLease.into(),
                 WorkspaceError::ReleaseFailed.into(),
                 HostError::NoWorkspace,
             ],
@@ -578,10 +691,12 @@ mod tests {
                 CustomizationError::ImportUnread(PreviewReadError::Io).into(),
                 CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
                 CustomizationError::Untestable.into(),
+                CustomizationError::CodeNotAllowed.into(),
             ],
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),
                 HostError::OperationRefused(clear_error(&ClearAbortReason::WipeFailed)),
+                HostError::OperationRefused(clear_error(&ClearAbortReason::WakesLeft)),
                 ClearError::AlreadyRunning.into(),
             ],
             vec![DeepLinkError::QueueFull.into(), DeepLinkError::UnknownRoute.into()],
@@ -599,7 +714,7 @@ mod tests {
             vec![
                 CloudError::Unreachable.into(),
                 CloudError::Refused(CloudFailure::Unauthorized).into(),
-                CloudError::Refused(CloudFailure::PaymentRequired).into(),
+                CloudError::Refused(CloudFailure::PaymentRequired { code: None }).into(),
                 CloudError::Refused(CloudFailure::RateLimited).into(),
                 CloudError::Refused(CloudFailure::Forbidden).into(),
                 CloudError::StaleEpoch.into(),
@@ -617,7 +732,19 @@ mod tests {
                 AutomationDomainError::StorageUnconfirmed.into_host(),
                 AutomationDomainError::CorruptState.into_host(),
                 AutomationDomainError::UnknownAutomation.into_host(),
+                AutomationDomainError::OfAnotherAccount(String::from("138****0000")).into_host(),
+                AutomationDomainError::FilesOfAnotherAccount(String::from("138****0000")).into_host(),
             ],
+            [
+                FileRefusal::Gone,
+                FileRefusal::NoPermission,
+                FileRefusal::TooLarge,
+                FileRefusal::Credentials,
+                FileRefusal::Unusable,
+                FileRefusal::Unread,
+            ]
+            .map(|why| HostError::FileRefused(RefusedFile { name: String::from("a.txt"), why }))
+            .to_vec(),
             vec![
                 HostError::Busy(TaskSubmitError::QueueFull),
                 HostError::Busy(TaskSubmitError::WorkerStopped),
@@ -628,6 +755,7 @@ mod tests {
                 ControlFailure::EngineOffline.into(),
                 ControlFailure::Unconfirmed.into(),
                 ControlFailure::Refused.into(),
+                ControlFailure::Busy.into(),
                 HostError::NoChatSession,
                 codepuppy_session::DomainError::UnknownSession.into(),
             ],
@@ -711,6 +839,33 @@ mod tests {
     impl IntoHost for AutomationDomainError {
         fn into_host(self) -> HostError {
             AutomationError::from(self).into()
+        }
+    }
+
+    #[test]
+    fn clear_stayed_names_every_part_in_one_sentence() {
+        use crate::application::ClearLeftBehind;
+        let stayed = HostError::ClearStayed(ClearLeftBehind {
+            data: true,
+            credentials: true,
+            connectors: false,
+            wallet: true,
+            wakes: true,
+        });
+        for (locale, sep) in [(codepuppy_ui::Locale::ZhCn, "、"), (codepuppy_ui::Locale::EnUs, ", ")] {
+            let catalog = I18nCatalog::new(locale);
+            let expected_list = [
+                Message::SettingsClearPartData,
+                Message::SettingsClearPartCredentials,
+                Message::SettingsClearPartWallet,
+                Message::SettingsClearPartWakes,
+            ]
+            .map(|msg| catalog.text(msg))
+            .join(sep);
+            assert_eq!(
+                failure_words(&stayed, &catalog),
+                ChoiceLabel::Text(catalog.filled(Message::SettingsClearPartsStay, &expected_list))
+            );
         }
     }
 }

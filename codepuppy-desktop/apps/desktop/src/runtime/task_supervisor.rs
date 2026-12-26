@@ -27,7 +27,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,9 @@ pub enum TaskSubmitError {
     /// The lane has no worker: it was stopped, or none can be started.
     #[error("the background worker is not running; nothing was accepted")]
     WorkerStopped,
+    /// It is work nobody pressed for, and a clear empties the data root. It is offered again once that is over.
+    #[error("what is stored is being cleared; nothing was accepted")]
+    Clearing,
     /// The account or the data root the work was for is gone.
     #[error("what the work was for is over; nothing was accepted")]
     Superseded,
@@ -64,6 +67,14 @@ pub enum LaneOutcome<T, M> {
     Aborted { meta: M },
     /// The lane was stopped before the work was begun: nothing of it ran, and nothing ever will.
     NotBegun { meta: M },
+}
+
+impl<T, M> LaneOutcome<T, M> {
+    pub const fn meta(&self) -> &M {
+        match self {
+            Self::Completed { meta, .. } | Self::Aborted { meta } | Self::NotBegun { meta } => meta,
+        }
+    }
 }
 
 /// What the lanes had left when the application quit.
@@ -122,6 +133,30 @@ impl LaneLoad {
     }
 }
 
+/// Has whoever takes the results look at them now. Until it is told how, nobody is woken: what ended waits
+/// for the next look.
+#[derive(Clone, Default)]
+pub struct Waker(Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>);
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Waker").field(&self.0.get().is_some()).finish()
+    }
+}
+
+impl Waker {
+    /// `wake` is called from now on, on whichever thread has news. The first one stays.
+    pub fn wakes(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.0.set(Box::new(wake)).ok();
+    }
+
+    pub fn wake(&self) {
+        if let Some(wake) = self.0.get() {
+            wake();
+        }
+    }
+}
+
 /// Counts where the work of one lane is, readable on any thread without the lane.
 #[derive(Debug, Default)]
 pub struct LaneGauge {
@@ -163,13 +198,13 @@ struct Worker<T> {
 
 impl<T: Send + 'static> Worker<T> {
     /// A worker that cannot be started takes no work.
-    fn start(name: &str, gauge: &Arc<LaneGauge>, gate: Option<&Arc<WriteGate>>) -> Self {
+    fn start(name: &str, gauge: &Arc<LaneGauge>, gate: Option<&Arc<WriteGate>>, waker: &Waker) -> Self {
         let (jobs, inbox) = mpsc::channel::<LaneWork<T>>();
         // The worker never waits for whoever takes the results: the places of the lane bound both.
         let (results, done) = mpsc::channel::<T>();
         let (alive, ended) = mpsc::channel::<()>();
         let (counts, is_stopped) = (Arc::clone(gauge), Arc::new(Mutex::new(false)));
-        let (stopped, gate) = (Arc::clone(&is_stopped), gate.cloned());
+        let (stopped, gate, waker) = (Arc::clone(&is_stopped), gate.cloned(), waker.clone());
         let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
             let _alive = alive;
             for work in inbox {
@@ -189,6 +224,7 @@ impl<T: Send + 'static> Worker<T> {
                 if results.send(result).is_err() {
                     break;
                 }
+                waker.wake();
             }
         });
         let (jobs, thread) = match spawned {
@@ -223,6 +259,7 @@ pub struct SerialLane<T: Send + 'static, M> {
     /// How the items before those ended, for whoever takes it back.
     unread: Vec<LaneOutcome<T, M>>,
     gauge: Arc<LaneGauge>,
+    waker: Waker,
     /// The places [`Self::submit`] leaves for [`Self::submit_kept`].
     kept: usize,
 }
@@ -236,10 +273,16 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
 
     /// [`Self::start`] for work that passes `gate`, each item of it.
     pub fn start_behind(name: &str, capacity: usize, gate: Option<Arc<WriteGate>>) -> SerialLane<T, M> {
+        Self::start_waking(name, capacity, gate, &Waker::default())
+    }
+
+    /// [`Self::start_behind`] of a lane that wakes `waker` whenever work of it came back.
+    pub fn start_waking(name: &str, capacity: usize, gate: Option<Arc<WriteGate>>, waker: &Waker) -> SerialLane<T, M> {
         let gauge = Arc::new(LaneGauge { capacity, ..LaneGauge::default() });
-        let worker = Worker::start(name, &gauge, gate.as_ref());
+        let worker = Worker::start(name, &gauge, gate.as_ref(), waker);
         let (accepted, unread) = (VecDeque::new(), Vec::new());
-        SerialLane { name: name.to_owned(), worker, gate, is_open: true, accepted, unread, gauge, kept: 0 }
+        let (name, waker) = (name.to_owned(), waker.clone());
+        SerialLane { name, worker, gate, is_open: true, accepted, unread, gauge, waker, kept: 0 }
     }
 
     /// The same lane with `kept` of its places set aside for [`Self::submit_kept`].
@@ -375,7 +418,7 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
         self.end_rest();
         self.gauge.steps.store(2 * self.gauge.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
         if self.is_open {
-            self.worker = Worker::start(&self.name, &self.gauge, self.gate.as_ref());
+            self.worker = Worker::start(&self.name, &self.gauge, self.gate.as_ref(), &self.waker);
         }
     }
 
@@ -503,6 +546,24 @@ mod tests {
         assert_eq!(first, second, "one worker ran them");
         assert_ne!(*first, std::thread::current().id(), "off the submitting thread");
         assert_eq!(lane.pending(), 0);
+    }
+
+    #[test]
+    fn whoever_takes_the_results_is_woken_once_each_of_them_can_be_taken() {
+        let (waker, (wake, woken)) = (Waker::default(), mpsc::channel());
+        let mut lane: SerialLane<u32, ()> = SerialLane::start_waking("test-waking", 4, None, &waker);
+        lane.submit((), || 1).unwrap();
+        assert_eq!(lane.finish(), [completed((), 1)], "nobody has to be woken");
+        waker.wakes(move || wake.send(()).unwrap());
+        for result in [2, 3] {
+            lane.submit((), move || result).unwrap();
+            // The wake of an earlier one may come late, and finds nothing: its own comes when it can be taken.
+            let taken = std::iter::repeat_with(|| {
+                woken.recv_timeout(Duration::from_secs(20)).unwrap();
+                lane.drain()
+            });
+            assert_eq!(taken.take(2).find(|taken| !taken.is_empty()), Some(vec![completed((), result)]));
+        }
     }
 
     #[test]

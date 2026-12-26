@@ -12,12 +12,13 @@
 //! or a bounded session, lives in memory only (a restart starts with none), and is revoked at once
 //! on an emergency stop, an identity change, a locked screen or an occluded window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::{ApprovalRequestId, DecisionId};
+use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, DecisionId, SessionId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, UtcTimestamp};
 
+use crate::public_suffix::registered_domain;
 use crate::rules::{CapabilityRule, ExecutionContext, PolicySelector, RuleEffect};
 
 // ── egress ─────────────────────────────────────────────────────────────────────────────────
@@ -84,6 +85,8 @@ impl EgressDestination {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EgressSiteRule {
     host: String,
+    /// `host` is a registered domain, and the rule covers every name of its owner.
+    is_domain: bool,
     port: Option<u16>,
     pub effect: RuleEffect,
 }
@@ -93,7 +96,13 @@ impl EgressSiteRule {
         if port == Some(0) {
             return Err(EgressError::InvalidPort);
         }
-        Ok(Self { host: normalize_egress_host(host)?, port, effect })
+        Ok(Self { host: normalize_egress_host(host)?, is_domain: false, port, effect })
+    }
+
+    /// Lets a whole site through, on every port: `domain`, which its owner registered, and every name below it.
+    /// Names that others hold below it (`bucket.s3.amazonaws.com` below `amazonaws.com`) are sites of their own.
+    pub fn whole_site(domain: &str) -> Result<Self, EgressError> {
+        Ok(Self { is_domain: true, ..Self::new(domain, None, RuleEffect::Allow)? })
     }
 
     pub fn host(&self) -> &str {
@@ -113,7 +122,7 @@ impl EgressSiteRule {
         }
     }
 
-    /// The capability rule that persists this site rule.
+    /// The capability rule that persists this site rule. It names one host, so of a whole site the domain alone.
     pub fn to_capability_rule(&self) -> CapabilityRule {
         CapabilityRule {
             selector: PolicySelector::EgressHost { host: self.host.clone(), port: self.port },
@@ -123,11 +132,12 @@ impl EgressSiteRule {
     }
 
     fn covers(&self, destination: &EgressDestination) -> bool {
-        self.host == destination.host && self.port.is_none_or(|port| port == destination.port)
+        let site = if self.is_domain { registered_domain(&destination.host) } else { Some(destination.host()) };
+        site == Some(self.host.as_str()) && self.port.is_none_or(|port| port == destination.port)
     }
 
-    fn same_key(&self, host: &str, port: Option<u16>) -> bool {
-        self.host == host && self.port == port
+    fn same_key(&self, other: &Self) -> bool {
+        (&self.host, self.is_domain, self.port) == (&other.host, other.is_domain, other.port)
     }
 }
 
@@ -147,6 +157,7 @@ pub struct EgressPass {
     pub destination: EgressDestination,
     pub basis: PassBasis,
     pub fence: EpochFence,
+    pub issued_at: UtcTimestamp,
     pub expires_at: UtcTimestamp,
 }
 
@@ -290,6 +301,7 @@ impl EgressPolicy {
             destination: destination.clone(),
             basis,
             fence: self.fence.clone(),
+            issued_at: clock.now_utc(),
             expires_at: self.expiry(clock),
         };
         self.passes.insert(lease, pass.clone());
@@ -297,7 +309,7 @@ impl EgressPolicy {
     }
 
     fn upsert(&mut self, rule: EgressSiteRule) {
-        match self.rules.iter_mut().find(|existing| existing.same_key(&rule.host, rule.port)) {
+        match self.rules.iter_mut().find(|existing| existing.same_key(&rule)) {
             Some(existing) => existing.effect = rule.effect,
             None => self.rules.push(rule),
         }
@@ -328,11 +340,10 @@ impl EgressPolicy {
         self.revalidate()
     }
 
-    /// Removes a site rule; returns the leases whose tunnels must close.
-    pub fn revoke_rule(&mut self, host: &str, port: Option<u16>) -> Result<Vec<LeaseId>, EgressError> {
-        let host = normalize_egress_host(host)?;
-        self.rules.retain(|rule| !rule.same_key(&host, port));
-        Ok(self.revalidate())
+    /// Removes the rule for what `site` names; returns the leases whose tunnels must close.
+    pub fn revoke_rule(&mut self, site: &EgressSiteRule) -> Vec<LeaseId> {
+        self.rules.retain(|rule| !rule.same_key(site));
+        self.revalidate()
     }
 
     /// Whether the user approved this destination under the current identity and nothing ended that.
@@ -346,18 +357,17 @@ impl EgressPolicy {
                 .any(|pass| pass.destination == *destination && matches!(pass.basis, PassBasis::Approval { .. }))
     }
 
-    /// Takes back everything the user allowed for `host`, on every port: its host-wide rule and the
-    /// approvals of its destinations. Returns the leases whose tunnels must close.
-    pub fn withdraw_host(&mut self, host: &str) -> Result<Vec<LeaseId>, EgressError> {
-        let normal = normalize_egress_host(host)?;
-        let mut ended = self.revoke_rule(&normal, None)?;
-        let approved = self.passes.values().filter(|pass| pass.destination.host == normal);
+    /// Takes back everything the user allowed for `site`: its rule and the approvals of the destinations
+    /// it covers. Returns the leases whose tunnels must close.
+    pub fn withdraw_site(&mut self, site: &EgressSiteRule) -> Vec<LeaseId> {
+        let mut ended = self.revoke_rule(site);
+        let approved = self.passes.values().filter(|pass| site.covers(&pass.destination));
         let approved: Vec<LeaseId> = approved.map(|pass| pass.lease).collect();
         for lease in approved {
             self.passes.remove(&lease);
             ended.push(lease);
         }
-        Ok(ended)
+        ended
     }
 
     /// A new identity: every pass of the old one ends; returns their leases.
@@ -366,6 +376,11 @@ impl EgressPolicy {
             return Vec::new();
         }
         self.fence = fence;
+        std::mem::take(&mut self.passes).into_keys().collect()
+    }
+
+    /// Ends every active pass under the current identity (used on an explicit data clear); returns their leases.
+    pub fn clear_passes(&mut self) -> Vec<LeaseId> {
         std::mem::take(&mut self.passes).into_keys().collect()
     }
 
@@ -599,6 +614,92 @@ impl ComputerUsePolicy {
             self.grants.remove(lease);
         }
         expired
+    }
+}
+
+/// Session-indexed in-memory computer-use grants over [`ComputerUsePolicy`].
+///
+/// Tracks which chat session holds each lease, prefers a session-wide grant over a single-use
+/// grant, and revokes all grants on emergency stop, screen occlusion/lock, or fence change.
+#[derive(Clone, Debug)]
+pub struct ComputerUseGrants {
+    policy: ComputerUsePolicy,
+    sessions: BTreeMap<LeaseId, SessionId>,
+    next: u64,
+}
+
+impl ComputerUseGrants {
+    pub const fn new(fence: EpochFence) -> Self {
+        Self { policy: ComputerUsePolicy::new(fence), sessions: BTreeMap::new(), next: 0 }
+    }
+
+    /// The approval of `session` its next call is made under: one for the session before a single one.
+    fn of(&mut self, session: &SessionId, clock: &dyn ClockPort) -> Option<(LeaseId, EpochFence)> {
+        self.policy.expire(clock);
+        let held: BTreeSet<LeaseId> = self.policy.grants().map(|grant| grant.lease).collect();
+        self.sessions.retain(|lease, _| held.contains(lease));
+        let own = self.policy.grants().filter(|grant| self.sessions.get(&grant.lease) == Some(session));
+        own.min_by_key(|grant| grant.scope == ComputerUseScope::Once).map(|grant| (grant.lease, grant.fence.clone()))
+    }
+
+    /// Authorizes one driver call for `session`. A single-use grant is consumed.
+    pub fn authorize(&mut self, session: &SessionId, clock: &dyn ClockPort) -> Result<(), ComputerUseError> {
+        let (lease, fence) = self.of(session, clock).ok_or(ComputerUseError::NoGrant)?;
+        self.policy.authorize(lease, &fence, clock)
+    }
+
+    /// Emergency stop: revokes every active grant across all sessions and returns how many ended.
+    pub fn stop(&mut self) -> usize {
+        let ended = self.policy.revoke_all_computer_use().len();
+        self.sessions.clear();
+        ended
+    }
+
+    /// Screen visibility signal: out of sight revokes every grant and returns how many ended.
+    pub fn screen(&mut self, signal: ScreenSignal) -> usize {
+        self.policy.on_screen_signal(signal).len()
+    }
+
+    /// Fence change: revokes grants of the previous account, workspace or engine generation.
+    pub fn fence_changed(&mut self, fence: &EpochFence) -> usize {
+        self.policy.on_fence_changed(fence.clone()).len()
+    }
+
+    /// Whether `session` currently holds an unexpired session-scoped computer-use grant.
+    pub fn session_allowed(&mut self, session: &SessionId, clock: &dyn ClockPort) -> bool {
+        let lease = self.of(session, clock).map(|(lease, _)| lease);
+        self.policy.grants().any(|grant| Some(grant.lease) == lease && grant.scope != ComputerUseScope::Once)
+    }
+
+    /// Grants `session` computer use for `scope`; returns `Ok(None)` when `session` already has a session grant.
+    pub fn grant(
+        &mut self,
+        session: &SessionId,
+        scope: &ApprovalScope,
+        confirmation: InteractiveConfirmation,
+        fence: &EpochFence,
+        clock: &dyn ClockPort,
+    ) -> Result<Option<LeaseId>, ComputerUseError> {
+        if self.session_allowed(session, clock) {
+            return Ok(None);
+        }
+        let kind = match scope {
+            ApprovalScope::Session => {
+                ComputerUseGrantKind::Session { lifetime_millis: MAX_COMPUTER_USE_SESSION_MILLIS }
+            }
+            _ => ComputerUseGrantKind::Once,
+        };
+        self.next += 1;
+        let lease = LeaseId::new(self.next);
+        self.policy.grant(lease, kind, confirmation, &ExecutionContext::Interactive, fence, clock)?;
+        self.sessions.insert(lease, session.clone());
+        Ok(Some(lease))
+    }
+
+    /// Revokes one minted lease (e.g. when replying to the engine failed).
+    pub fn revoke(&mut self, lease: LeaseId) -> bool {
+        self.sessions.remove(&lease);
+        self.policy.revoke(lease)
     }
 }
 

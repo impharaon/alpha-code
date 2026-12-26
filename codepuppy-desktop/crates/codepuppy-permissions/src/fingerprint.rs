@@ -458,6 +458,56 @@ pub fn classify_risk(facts: &ApprovalFacts) -> RiskClassification {
     base.max(probed)
 }
 
+/// The request metadata key carrying the engine extension's risk classification (`packages/ext/src/policy/risk.ts`).
+pub const RISK_METADATA_KEY: &str = "codepuppyRisk";
+
+const RISK_KINDS: [&str; 14] = [
+    "workspace-read",
+    "workspace-write",
+    "external-path",
+    "network-read",
+    "network-egress",
+    "exfiltration",
+    "credential-probing",
+    "security-weakening",
+    "destructive",
+    "shell",
+    "third-party-tool",
+    "delegation",
+    "session-internal",
+    "unknown",
+];
+
+/// Reads the engine extension's `metadata.codepuppyRisk` classification (`readRiskClassification` of
+/// `packages/ext/src/policy/risk.ts`), mapping its level (`low`, `medium`, `high`, `critical`) onto
+/// [`RiskClassification`]. Missing or malformed metadata returns `None`.
+pub fn risk_from_metadata(metadata: &serde_json::Value) -> Option<RiskClassification> {
+    let value = metadata.get(RISK_METADATA_KEY)?.as_object()?;
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    let kind = value.get("kind").and_then(serde_json::Value::as_str)?;
+    if !RISK_KINDS.contains(&kind) {
+        return None;
+    }
+    if !value.get("rules").is_some_and(serde_json::Value::is_array) {
+        return None;
+    }
+    match value.get("level").and_then(serde_json::Value::as_str)? {
+        "low" => Some(RiskClassification::Low),
+        "medium" => Some(RiskClassification::Mid),
+        "high" | "critical" => Some(RiskClassification::High),
+        _ => None,
+    }
+}
+
+/// The risk shown on an approval card: the engine extension's `metadata.codepuppyRisk` is the single
+/// judge; [`classify_risk`] is used only when the request carries no valid classification (such as
+/// host-held egress connections).
+pub fn effective_risk(facts: &ApprovalFacts, declared: Option<RiskClassification>) -> RiskClassification {
+    declared.unwrap_or_else(|| classify_risk(facts))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;

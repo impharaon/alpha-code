@@ -1,11 +1,14 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_session::ExecutionStatus;
-use codepuppy_session::timeline::{EventSeq, HistoryExecution, SessionTimeline};
-use codepuppy_session::tool_display::TrustedToolBindings;
+use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_permissions::tool_policy::ToolPolicyState;
+use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistoryPart, PartPayload, SessionTimeline};
+use codepuppy_session::tool_display::{ToolCallStatus, TrustedToolBindings};
+use codepuppy_session::{ExecutionStatus, Helper, ListedProject};
+use codepuppy_workspace::{GitChangeKind, ToolWrite, WriteKind};
 use serde_json::{Value, json};
 
 use super::*;
@@ -27,7 +30,7 @@ fn identity(url: &str, owner: ServerOwner, generation: u64) -> ConnectionIdentit
     }
 }
 
-fn external(server: &LoopbackServer, generation: u64) -> ConnectionSpec {
+pub(super) fn external(server: &LoopbackServer, generation: u64) -> ConnectionSpec {
     ConnectionSpec::new(identity(&server.url(), ServerOwner::External, generation), None)
 }
 
@@ -210,6 +213,39 @@ fn a_history_snapshot_holds_every_message_once_with_what_is_queued_and_running()
     assert_eq!(handle.fetch_history_snapshot(&session("ses_gone")), Err(EngineReadError::SessionNotFound));
 }
 
+/// What was sent out while the stream was broken is found by what runs, and what one asked by its own name.
+#[test]
+fn a_session_is_read_with_everybody_it_works_for() {
+    let server = LoopbackServer::start(|request| {
+        let info = |parent: Option<&str>| {
+            let id = request.target.rsplit('/').next().unwrap();
+            Reply::Json(200, json!({ "data": { "id": id, "parentID": parent, "title": format!("task of {id}") } }))
+        };
+        match request.target.as_str() {
+            "/api/session/active" => Reply::Json(200, json!({ "data": { "ses_1": {}, "ses_b": {}, "ses_ended": {} } })),
+            "/api/session/ses_1" => info(None),
+            "/api/session/ses_a" => info(Some("ses_1")),
+            "/api/session/ses_b" => info(Some("ses_a")),
+            _ => error(404, "SessionNotFoundError"),
+        }
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let helper = |of: &str, works_for: &str| Helper {
+        session: session(of),
+        works_for: session(works_for),
+        title: Some(format!("task of {of}")),
+    };
+    let line = |of: &str, line: Vec<Helper>, runs| SessionLine { session: session(of), line, runs };
+    let (a, b) = (helper("ses_a", "ses_1"), helper("ses_b", "ses_a"));
+    let asked = BTreeSet::from([session("ses_a"), session("ses_gone")]);
+    let lines = handle.session_lines(&asked).unwrap();
+    assert_eq!(
+        lines,
+        [line("ses_1", vec![], true), line("ses_a", vec![a.clone()], false), line("ses_b", vec![b, a], true),]
+    );
+}
+
 /// EP-08: the messages are those the engine writes (`packages/schema/src/session-message.ts`): a user
 /// message names no agent, a switch and an answer do.
 #[test]
@@ -295,24 +331,138 @@ fn a_history_says_which_agent_the_last_prompt_of_the_user_went_to() {
     }
 }
 
+/// HC-05: an engine that was gone before a turn was done left no end of it. The next one tells that by when the last
+/// turn began and when the last one ended (`time` of `Session.Info`, `packages/schema/src/session.ts`), and knows of
+/// no turn that runs. Nobody works on the calls of that turn any more, and nobody knows what became of them.
+#[test]
+fn a_turn_without_an_end_that_nobody_runs_was_cut_off() {
+    type Moments = (Option<u64>, Option<u64>);
+    // What the first and the second look at the session say, and whether each finds it at work.
+    let cases: [(&str, [Moments; 2], [bool; 2], bool); 8] = [
+        ("cut off", [(Some(5), Some(3)); 2], [false; 2], true),
+        ("its first turn", [(Some(5), None); 2], [false; 2], true),
+        ("it came to its end", [(Some(5), Some(7)); 2], [false; 2], false),
+        ("it ended as it was read", [(Some(5), Some(3)), (Some(5), Some(7))], [false; 2], false),
+        ("the next one began meanwhile", [(Some(9), Some(7)); 2], [false, true], false),
+        ("the next one came and went", [(Some(5), Some(3)), (Some(9), Some(8))], [false; 2], false),
+        ("no turn was ever noted", [(None, None); 2], [false; 2], false),
+        ("it runs", [(Some(5), Some(3)); 2], [true; 2], false),
+    ];
+    for (name, moments, active, is_cut_off) in cases {
+        let looks = [const { AtomicUsize::new(0) }; 2];
+        let server = LoopbackServer::start(move |request| {
+            let look = |at: usize| looks[at].fetch_add(1, Ordering::SeqCst).min(1);
+            match request.target.split('?').next().unwrap_or_default() {
+                "/api/session/active" if active[look(0)] => Reply::Json(200, json!({ "data": { "ses_1": {} } })),
+                "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+                "/api/session/ses_1/inbox" => Reply::Json(200, json!({ "data": [] })),
+                "/api/session/ses_1/message" => {
+                    let state = json!({ "status": "running", "input": { "command": "sleep 45" } });
+                    let call = json!({ "type": "tool", "id": "call_1", "name": "shell", "state": state });
+                    let answer =
+                        json!({ "id": "msg_2", "type": "assistant", "time": { "created": 1 }, "content": [call] });
+                    let asked = json!({ "id": "msg_1", "type": "user", "text": "wait" });
+                    Reply::Json(200, json!({ "data": [answer, asked], "cursor": {} }))
+                }
+                "/api/session/ses_1" => {
+                    let mut time = json!({ "created": 1, "updated": 9 });
+                    let (busy, idle) = moments[look(1)];
+                    for (moment, at) in [("busy", busy), ("idle", idle)] {
+                        if let Some(at) = at {
+                            time[moment] = json!(at);
+                        }
+                    }
+                    Reply::Json(200, json!({ "data": { "id": "ses_1", "time": time } }))
+                }
+                _ => error(404, "SessionNotFoundError"),
+            }
+        });
+        let connections = EngineConnections::new();
+        let handle = connections.open(external(&server, 1)).unwrap();
+        let snapshot = handle.fetch_history_snapshot(&session("ses_1")).unwrap();
+        assert_eq!(snapshot.execution == HistoryExecution::CutOff, is_cut_off, "{name}: {:?}", snapshot.execution);
+        let calls =
+            snapshot.messages.iter().flat_map(|message| &message.parts).filter_map(|part| match &part.payload {
+                PartPayload::ToolCall(call) => Some(call.status),
+                _ => None,
+            });
+        // Of a call at work the live stream says whose tool it is.
+        let over = is_cut_off.then_some(ToolCallStatus::Unknown);
+        assert_eq!(calls.collect::<Vec<_>>(), Vec::from_iter(over), "{name}");
+    }
+}
+
+/// The next engine gives a call up that has no end, in words of its own (`settleStaleToolCalls`,
+/// `packages/core/src/session/runner/llm.ts`). That one had begun, so nobody knows what became of it. One that never
+/// began did nothing, and one the user stopped or that failed says so itself.
+#[test]
+fn a_call_that_was_given_up_is_unknown_once_it_had_begun() {
+    let (error, given_up) = (ToolCallStatus::Error, "Tool execution interrupted: shell");
+    for (name, kind, said, ran, status) in [
+        ("given up", "aborted", given_up, true, ToolCallStatus::Unknown),
+        ("never begun", "aborted", given_up, false, error),
+        ("stopped by the user", "aborted", "Tool execution interrupted", true, error),
+        ("failed with these words", "tool.execution", given_up, true, error),
+    ] {
+        let mut time = json!({ "created": 1, "completed": 9 });
+        if ran {
+            time["ran"] = json!(2);
+        }
+        let state = json!({ "status": "error", "input": { "command": "make deploy" },
+            "error": { "type": kind, "message": said } });
+        let call = json!({ "type": "tool", "id": "call_1", "name": "shell", "time": time, "state": state });
+        let answer =
+            json!({ "id": "msg_2", "type": "assistant", "time": { "created": 1, "completed": 9 }, "content": [call] });
+        let server = LoopbackServer::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or_default();
+            let data = match path {
+                "/api/session/ses_1/message" => json!([answer]),
+                "/api/session/ses_1/inbox" => json!([]),
+                _ => json!({}),
+            };
+            Reply::Json(200, json!({ "data": data, "cursor": {} }))
+        });
+        let connections = EngineConnections::new();
+        let handle = connections.open(external(&server, 1)).unwrap();
+        let snapshot = handle.fetch_history_snapshot(&session("ses_1")).unwrap();
+        let parts: Vec<_> = snapshot.messages.iter().flat_map(|message| &message.parts).collect();
+        let [HistoryPart { payload: PartPayload::ToolCall(call), .. }] = parts.as_slice() else { panic!("{parts:?}") };
+        // The words of the engine say that it was interrupted, which is not what is known.
+        let words = (status != ToolCallStatus::Unknown).then_some(said);
+        assert_eq!((call.status, call.facts.error.as_deref()), (status, words), "{name}");
+        assert_eq!(call.summary, "make deploy", "{name}: what it was about");
+    }
+}
+
 /// P0-07: the sessions are as the engine lists them (`Session.Info`, `packages/schema/src/session.ts`).
 #[test]
-fn the_conversations_of_a_folder_are_listed_page_by_page_without_what_is_none() {
+fn the_projects_and_conversations_are_listed_page_by_page_without_what_is_none() {
     let info = |id: usize, title: Option<&str>| {
         let time = json!({ "created": 1, "updated": 10_000 - id, "busy": 2 });
-        json!({ "id": format!("ses_{id:03}"), "title": title, "location": { "directory": "/work/a" }, "time": time })
+        let location = json!({ "directory": if id.is_multiple_of(2) { "/work/a" } else { "/work/a/sub" } });
+        json!({ "id": format!("ses_{id:03}"), "projectID": "prj_a", "title": title, "location": location, "time": time })
     };
     let mut sessions: Vec<Value> = (0..230).map(|id| info(id, Some("chat"))).collect();
     sessions[1] = info(1, None);
     sessions[2] = info(2, Some("⏱ 自动化 · brief"));
     sessions[3]["metadata"] = json!({ "codepuppyAutomationRunId": "run_1" });
     sessions[4] = json!({ "id": "ses_004", "location": {}, "time": { "created": 1, "updated": 1 } });
+    let projects = json!([
+        { "id": "prj_a", "canonical": "/work/a", "name": " ", "sandboxes": [], "time": {} },
+        { "id": "global", "canonical": "/", "sandboxes": [], "time": {} },
+        { "id": "prj_b", "canonical": "/work/b", "name": "小店", "sandboxes": [], "time": {} },
+        { "canonical": "/work/without-an-id" },
+    ]);
     let server = LoopbackServer::start(move |request| {
         let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        if path == "/api/project" {
+            return Reply::Json(200, projects.clone());
+        }
         assert_eq!(path, "/api/session");
-        for asked in ["directory=%2Fwork%2Fa", "parentID=null", "archived=false", "order=desc", "limit=200"] {
+        for asked in ["parentID=null", "archived=false", "order=desc", "limit=200"] {
             assert!(query.split('&').any(|part| part == asked), "{asked} in {query}");
         }
+        assert!(!query.contains("directory="), "a folder that is named is opened: {query}");
         let from = query.split("cursor=").nth(1).map_or(0, |cursor| cursor.parse::<usize>().unwrap());
         let page: Vec<_> = sessions.iter().skip(from).take(200).collect();
         let next = (from + 200 < sessions.len()).then(|| (from + 200).to_string());
@@ -320,10 +470,211 @@ fn the_conversations_of_a_folder_are_listed_page_by_page_without_what_is_none() 
     });
     let connections = EngineConnections::new();
     let handle = connections.open(external(&server, 1)).unwrap();
-    let chats = handle.list_chats(&CanonicalDirectory::new("/work/a").unwrap()).unwrap();
+    let listing = handle.list_chats().unwrap();
+    let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+    let known = |id: &str, path: Option<&str>, name: Option<&str>| ListedProject {
+        id: id.to_owned(),
+        folder: path.map(folder),
+        name: name.map(str::to_owned),
+    };
+    let projects = [
+        known("prj_a", Some("/work/a"), None),
+        known("global", None, None),
+        known("prj_b", Some("/work/b"), Some("小店")),
+    ];
+    assert_eq!((listing.projects.as_slice(), listing.default_folder), (projects.as_slice(), None));
+    let chats = listing.chats;
     let shown: Vec<_> = chats.iter().take(3).map(|chat| (chat.session.as_str(), chat.title.as_deref())).collect();
     assert_eq!(shown, [("ses_000", Some("chat")), ("ses_001", None), ("ses_005", Some("chat"))]);
-    assert_eq!((chats.len(), chats[0].updated_ms, server.lines().len()), (227, 10_000, 2));
+    assert_eq!((chats.len(), chats[0].updated_ms, server.lines().len()), (227, 10_000, 3));
+    assert_eq!((&chats[1].directory, chats[1].project.as_deref()), (&folder("/work/a/sub"), Some("prj_a")));
+}
+
+/// The files are as the engine names them (`FileDiff.Info`, `packages/schema/src/file-diff.ts`).
+#[test]
+fn the_changes_of_the_last_turn_are_read_whole_and_a_file_without_a_name_is_none() {
+    let data = json!([
+        { "file": "site/a.rs", "patch": "@@ -1 +1 @@\n-a\n+b\n", "additions": 1, "deletions": 1, "status": "modified" },
+        { "file": "site/new.png", "patch": "", "additions": 0, "deletions": 0, "status": "added" },
+        { "file": "gone", "patch": "@@ -1 +0,0 @@\n-a\n", "additions": 0, "deletions": 1, "status": "deleted" },
+        { "file": "", "patch": "", "additions": 0, "deletions": 0 },
+        { "patch": "@@ -1 +0,0 @@\n-a\n" },
+        { "file": "odd", "additions": -1, "deletions": 1.5 },
+    ]);
+    let server = LoopbackServer::start(move |request| match request.target.as_str() {
+        "/api/session/ses_1/diff?from=msg_1" => Reply::Json(200, json!({ "data": data })),
+        asked if asked.starts_with("/api/session/ses_1/message") => {
+            Reply::Json(200, json!({ "data": [{ "id": "msg_1", "type": "user", "text": "x" }] }))
+        }
+        _ => Reply::Json(404, json!({ "_tag": "SessionNotFoundError", "message": "" })),
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let changed = |id: &str| handle.turn_changes(&session(id));
+    let turn = changed("ses_1").unwrap();
+    assert_eq!(turn.opened, Some(MessageId::new("msg_1").unwrap()));
+    let shown: Vec<_> = turn
+        .files
+        .into_iter()
+        .map(|file| (file.path, file.kind, file.additions, file.deletions, file.patch.len()))
+        .collect();
+    let expected = [
+        ("site/a.rs", GitChangeKind::Modified, 1, 1, 18),
+        ("site/new.png", GitChangeKind::Added, 0, 0, 0),
+        ("gone", GitChangeKind::Deleted, 0, 1, 17),
+        ("odd", GitChangeKind::Modified, 0, 0, 0),
+    ];
+    assert_eq!(shown, expected.map(|(path, kind, came, went, patch)| (path.to_owned(), kind, came, went, patch)));
+    assert_eq!(changed("ses_2"), Err(EngineReadError::SessionNotFound));
+}
+
+/// A turn opens with what the user wrote, or with what the engine writes itself once the turn before has ended,
+/// as when a subagent comes back that went on in the background. The engine compares from the message it is
+/// named, and from the last one of the user when it is named none (`packages/core/src/session/diff.ts`).
+#[test]
+fn the_changes_are_those_of_the_turn_that_ran_last_whoever_opened_it() {
+    let said = |id: &str, kind: &str| json!({ "id": id, "type": kind, "text": "x", "description": "x", "content": [] });
+    let (asked, ended) = (said("msg_1", "user"), said("msg_3", "idle"));
+    let opened = [asked.clone(), said("msg_2", "assistant"), ended.clone(), said("msg_4", "synthetic")];
+    // Newest first: the turn the subagent opened runs, has ended, and is followed by one of the user.
+    let running = opened.iter().cloned().chain([said("msg_5", "assistant")]).rev().collect::<Vec<_>>();
+    let over = [vec![said("msg_6", "idle")], running.clone()].concat();
+    let next = [vec![said("msg_7", "user")], over.clone()].concat();
+    // What the engine tells the model within a turn of the user opens none, and what nobody is shown neither.
+    let within = vec![said("msg_4", "synthetic"), said("msg_2", "assistant"), asked.clone()];
+    let mut unseen = over.clone();
+    unseen[2]["description"] = json!("");
+    // A command the user ran themselves is no turn of the assistant.
+    let shell = [vec![said("msg_8", "shell")], next.clone()].concat();
+    let chats = [
+        ("ses_running", running),
+        ("ses_over", over),
+        ("ses_next", next),
+        ("ses_within", within),
+        ("ses_unseen", unseen),
+        ("ses_shell", shell),
+        ("ses_empty", Vec::new()),
+    ];
+    let server = LoopbackServer::start(move |request| {
+        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        let [_, _, _, id, what] = path.split('/').collect::<Vec<_>>()[..] else { panic!("{path}") };
+        let messages = &chats.iter().find(|(known, _)| *known == id).unwrap().1;
+        if what == "message" {
+            // Two to a page, as a long turn is many.
+            let from =
+                query.split('&').find_map(|part| part.strip_prefix("cursor=")).map_or(0, |at| at.parse().unwrap());
+            let page = messages.iter().skip(from).take(2).cloned().collect::<Vec<_>>();
+            let more = (from + 2 < messages.len()).then(|| (from + 2).to_string());
+            return Reply::Json(200, json!({ "data": page, "cursor": { "next": more } }));
+        }
+        let file = match query.strip_prefix("from=") {
+            Some(from) => format!("of {from}"),
+            None => String::from("of the last prompt"),
+        };
+        Reply::Json(200, json!({ "data": [{ "file": file, "patch": "", "status": "added" }] }))
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let changed = |id: &str| {
+        let changed = handle.turn_changes(&session(id)).unwrap();
+        changed.files.into_iter().map(|file| file.path).collect::<Vec<_>>()
+    };
+    assert_eq!(changed("ses_running"), ["of msg_4"], "the turn of the subagent");
+    assert_eq!(changed("ses_over"), ["of msg_4"]);
+    assert_eq!(changed("ses_next"), ["of msg_7"]);
+    assert_eq!(changed("ses_within"), ["of msg_1"]);
+    assert_eq!(changed("ses_unseen"), ["of msg_1"]);
+    assert_eq!(changed("ses_shell"), Vec::<String>::new());
+    assert_eq!(changed("ses_empty"), Vec::<String>::new());
+}
+
+/// The calls are as the engine keeps them (`packages/schema/src/session-message.ts`) with the metadata its
+/// tools give (`packages/core/src/tool/plugin/{write,patch,subagent}.ts`), the document tool of the
+/// application (`packages/util/src/codepuppy-document.ts`) and the provenance it adds
+/// (`packages/ext/src/policy/display.ts`).
+#[test]
+fn what_a_chat_and_its_subagents_wrote_is_read_from_the_calls_of_the_application_s_own_tools() {
+    let call = |source: &str, name: &str, authority: Value, at: u32, state: Value| {
+        let mut state = state;
+        // The document tool is the only one the user reads by another name.
+        let readable = (name == "codepuppy_document").then_some("codepuppy:document");
+        state["metadata"]["codepuppyDisplay"] = json!({
+            "identity": { "source": source, "origin": "", "name": name }, "technicalId": name,
+            "authority": authority, "location": { "kind": "local" }, "readable": readable,
+        });
+        let time = json!({ "created": 1, "ran": 2, "completed": at });
+        json!({ "type": "tool", "id": format!("call_{at}"), "name": name, "time": time, "state": state })
+    };
+    let ours = |name: &str, at: u32, state: Value| call("builtin", name, json!({ "kind": "not-asserted" }), at, state);
+    let done = |input: Value, metadata: Value| {
+        let content = json!([{ "type": "text", "text": "ok" }]);
+        json!({ "status": "completed", "input": input, "metadata": metadata, "content": content })
+    };
+    let (source, artifact) = ("a".repeat(64), "b".repeat(64));
+    let of = |kind: &str| json!({ "kind": kind, "bindingId": "b", "evidenceDigest": format!("sha256:{source}") });
+    let (bundled, cloud) = (of("codepuppy-bundled"), of("codepuppy-cloud"));
+    let document = |outcome: &str| {
+        let artifact = json!({
+            "checkId": "check_1", "kind": "docx", "sourcePath": "/work/make.docx", "sourceSha256": source,
+            "artifactPath": "/work/out/plan.docx", "artifactSha256": artifact,
+        });
+        json!({ "codepuppyDocument": { "schemaVersion": 1, "artifact": artifact, "outcome": outcome } })
+    };
+    let changed = json!({ "files": [
+        { "file": "new.md", "status": "added", "additions": 1, "deletions": 0, "patch": "+a" },
+        { "file": "old.md", "status": "modified", "additions": 1, "deletions": 1, "patch": "+a" },
+    ] });
+    let saved = json!({ "saved_path": "/work/.codepuppy/runs/1/artifacts/image.png", "sha256": artifact }).to_string();
+    let mut picture = done(json!({}), json!({}));
+    picture["content"][0]["text"] = json!(saved);
+    let running = json!({ "status": "running", "input": { "path": "half.md" }, "metadata": {} });
+    let failed = json!({ "status": "error", "input": { "path": "none.md" }, "metadata": {}, "content": [] });
+    let sent = |child: &str| done(json!({}), json!({ "sessionID": child }));
+    let messages = json!({
+        "ses_1": [
+            { "id": "msg_1", "type": "user", "text": "write it" },
+            { "id": "msg_2", "type": "assistant", "content": [
+                { "type": "text", "text": "I wrote claims.md" },
+                ours("write", 10, done(json!({ "path": "/work/notes.md", "content": "x" }), json!({}))),
+                ours("write", 11, running), ours("write", 12, failed),
+                call("mcp", "write", json!({ "kind": "not-asserted" }), 13, done(json!({ "path": "mcp.md" }), json!({}))),
+                ours("patch", 20, done(json!({}), changed)),
+                ours("subagent", 30, sent("ses_2")),
+            ] },
+        ],
+        "ses_2": [{ "id": "msg_3", "type": "assistant", "content": [
+            call("plugin", "codepuppy_document", bundled, 40, done(json!({}), document("rendered"))),
+            call("plugin", "image_generate", cloud, 50, picture),
+            // One that names where it came from is read once.
+            ours("subagent", 60, sent("ses_1")),
+        ] }],
+        "ses_3": [{ "id": "msg_4", "type": "assistant", "content": [ours("subagent", 70, sent("ses_gone"))] }],
+    });
+    let server = LoopbackServer::start(move |request| {
+        let path = request.target.split('?').next().unwrap_or_default().to_owned();
+        let session = path.strip_prefix("/api/session/").and_then(|rest| rest.strip_suffix("/message"));
+        match session.and_then(|session| messages.get(session)) {
+            Some(messages) => Reply::Json(200, json!({ "data": messages, "cursor": {} })),
+            None => Reply::Json(404, json!({ "_tag": "SessionNotFoundError", "message": "" })),
+        }
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let mut writes = handle.tool_writes(&session("ses_1")).unwrap();
+    writes.sort_by_key(|write| write.at);
+    let (source, artifact) = (Sha256Digest::parse_hex(&source).unwrap(), Sha256Digest::parse_hex(&artifact).unwrap());
+    let passed = |digest| WriteKind::Document { passed: Some(digest) };
+    let expected = [
+        ("/work/notes.md", 10, WriteKind::Whole),
+        ("new.md", 20, WriteKind::Whole),
+        ("old.md", 20, WriteKind::Changed),
+        ("/work/make.docx", 40, passed(source)),
+        ("/work/out/plan.docx", 40, passed(artifact)),
+        ("/work/.codepuppy/runs/1/artifacts/image.png", 50, passed(artifact)),
+    ];
+    assert_eq!(writes, expected.map(|(path, at, kind)| ToolWrite { path: path.to_owned(), at, kind }));
+    // A subagent whose chat is gone wrote something nobody can name.
+    assert_eq!(handle.tool_writes(&session("ses_3")), Err(EngineReadError::SessionNotFound));
 }
 
 #[test]
@@ -520,7 +871,7 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
     assert_eq!(engine.connector("absent", Some(&CanonicalDirectory::new("/a").unwrap())), Ok(None));
     let here = engine.connector("notes", Some(&CanonicalDirectory::new("/a").unwrap())).unwrap().unwrap();
     assert_eq!(here.state, ConnectorState::Disabled);
-    assert_eq!(engine.start_sign_in(&here), Err(EngineReadError::Refused), "nothing to sign in to");
+    assert_eq!(engine.start_sign_in(&here), Err(EngineReadError::Refused.into()), "nothing to sign in to");
     engine.disconnect_connector(&here).unwrap();
     assert_eq!(switched_off.load(Ordering::SeqCst), 1, "in the folder it was found in");
 
@@ -534,4 +885,153 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Pending));
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Complete));
     engine.cancel_sign_in(&sign_in).unwrap();
+}
+
+/// Paths and answers as `packages/protocol/src/groups/credential.ts` declares them.
+#[test]
+fn every_sign_in_an_engine_keeps_is_removed_and_one_that_stays_is_seen() {
+    let kept = Mutex::new(vec!["cred_1", "cred_2", "cred_3"]);
+    let clings = Arc::new(AtomicBool::new(true));
+    let holds = Arc::clone(&clings);
+    let server = LoopbackServer::start(move |request| {
+        let line = request.line();
+        let mut kept = kept.lock().unwrap();
+        match line.as_str() {
+            "GET /api/credential" => {
+                let value = json!({ "type": "oauth", "methodID": "oauth", "access": "FAKE" });
+                let row = |id: &&str| json!({ "id": id, "integrationID": "mcp_1", "label": "default", "value": value, "active": true });
+                Reply::Json(200, json!({ "data": kept.iter().map(row).collect::<Vec<_>>() }))
+            }
+            "DELETE /api/credential/cred_2" if holds.load(Ordering::SeqCst) => error(500, "UnknownError"),
+            _ => {
+                let id = line.strip_prefix("DELETE /api/credential/").unwrap_or_else(|| panic!("{line}"));
+                kept.retain(|kept| *kept != id);
+                Reply::Json(204, Value::Null)
+            }
+        }
+    });
+    let connections = EngineConnections::new();
+    let engine = connections.open(external(&server, 1)).unwrap();
+    assert_eq!(engine.forget_sign_ins(), Ok(false), "the second one is still there");
+    clings.store(false, Ordering::SeqCst);
+    assert_eq!(engine.forget_sign_ins(), Ok(true));
+    let asked = |line: &str| server.lines().iter().filter(|asked| *asked == line).count();
+    let removed = ["cred_1", "cred_2", "cred_3"].map(|id| asked(&format!("DELETE /api/credential/{id}")));
+    assert_eq!(removed, [1, 2, 1], "the others went the first time");
+}
+
+/// The connection of the user to `server`, which lasts as long as the first of both.
+pub(super) fn connect(server: &LoopbackServer) -> (EngineConnections, EngineConnectionHandle) {
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(server, 1)).unwrap();
+    (connections, handle)
+}
+
+/// Shapes of `Integration.Info`, `Integration.Attempt` and `Integration.AttemptStatus`.
+#[test]
+fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign_ins_with_it() {
+    let begins = AtomicUsize::new(0);
+    let server = LoopbackServer::start(move |request| {
+        let line = request.line();
+        match line.split('?').next().unwrap() {
+            "GET /api/mcp" => {
+                let status = json!({ "status": "needs_auth", "error": "[codepuppy:auth] sign in first" });
+                Reply::Json(200, json!({ "data": [{ "name": "notes", "status": status, "integrationID": "mcp_1" }] }))
+            }
+            "GET /api/integration/mcp_1" => {
+                let held = json!([
+                    { "type": "credential", "id": "cred_1", "method": "oauth", "status": "expired" },
+                    { "type": "credential", "id": "cred_key", "method": "key" },
+                    { "type": "env", "name": "NOTES" },
+                ]);
+                let methods = json!([{ "type": "oauth", "id": "m1" }]);
+                Reply::Json(200, json!({ "data": { "id": "mcp_1", "methods": methods, "connections": held } }))
+            }
+            "POST /api/integration/mcp_1/connect/oauth" if begins.fetch_add(1, Ordering::SeqCst) == 0 => {
+                let message = "[codepuppy:invalid_client] Client registration rejected (HTTP 400)";
+                Reply::Json(400, json!({ "_tag": "InvalidRequestError", "message": message }))
+            }
+            "POST /api/integration/mcp_1/connect/oauth" => {
+                let attempt = json!({ "attemptID": "con_1", "url": "https://sign.in/", "paste": true });
+                Reply::Json(200, json!({ "data": attempt }))
+            }
+            "POST /api/integration/mcp_1/connect/oauth/con_1/complete"
+                if request.json() == json!({ "code": "http://127.0.0.1:1/back?code=c" }) =>
+            {
+                Reply::Json(204, Value::Null)
+            }
+            "GET /api/integration/mcp_1/connect/oauth/con_1" => {
+                let message = "[codepuppy:access_denied] The user said no";
+                Reply::Json(200, json!({ "data": { "status": "failed", "message": message } }))
+            }
+            "DELETE /api/credential/cred_1" => Reply::Json(204, Value::Null),
+            _ => error(404, "NotFound"),
+        }
+    });
+    let (_connections, engine) = connect(&server);
+    let found = engine.connector("notes", Some(&CanonicalDirectory::new("/a").unwrap())).unwrap().unwrap();
+    assert_eq!(found.why(), Some("[codepuppy:auth] sign in first"));
+    assert_eq!(engine.is_signed_in(&found), Ok(false), "what expired signs nobody in");
+
+    let refused =
+        Err(SignInRefusal::NotBegun("[codepuppy:invalid_client] Client registration rejected (HTTP 400)".into()));
+    assert_eq!(engine.start_sign_in(&found), refused);
+    let sign_in = engine.start_sign_in(&found).unwrap();
+    assert!(sign_in.takes_page);
+    engine.hand_in_page(&sign_in, "http://127.0.0.1:1/back?code=c").unwrap();
+    let denied = SignInState::Failed("[codepuppy:access_denied] The user said no".into());
+    assert_eq!(engine.sign_in_state(&sign_in), Ok(denied));
+
+    engine.sign_out(&found).unwrap();
+    let deleted: Vec<_> = server.lines().into_iter().filter(|line| line.contains("DELETE")).collect();
+    assert_eq!(deleted, ["DELETE /api/credential/cred_1"]);
+}
+
+/// A reduced answer of the real extension (`packages/ext/src/policy/inventory.ts`).
+#[test]
+fn the_tools_of_the_connectors_are_read_with_the_rule_each_goes_by() {
+    let server = LoopbackServer::start(|request| {
+        assert_eq!(request.line(), "POST /api/rpc/codepuppy.tool-policy/inventory?location%5Bdirectory%5D=%2Fa");
+        let tool = |source: &str, origin: &str, name: &str, state: &str| {
+            json!({
+                "canonical": format!("{source}:{origin}:{name}"), "technicalId": name,
+                "identity": { "source": source, "origin": origin, "name": name },
+                "effective": { "state": state, "reason": { "kind": "default" } },
+            })
+        };
+        let service =
+            |source: &str, origin: &str, tools: Value| json!({ "source": source, "origin": origin, "tools": tools });
+        let services = json!([
+            service("builtin", "codepuppy", json!([tool("builtin", "codepuppy", "read", "enabled")])),
+            service(
+                "mcp",
+                "notes",
+                json!([tool("mcp", "notes", "search", "ask"), tool("mcp", "notes", "drop", "disabled")])
+            ),
+        ]);
+        Reply::Json(200, json!({ "output": { "services": services } }))
+    });
+    let (_connections, engine) = connect(&server);
+    let tools = engine.connector_tools(&CanonicalDirectory::new("/a").unwrap()).unwrap();
+    let told: Vec<_> = tools["notes"].iter().map(|tool| (tool.name.as_str(), tool.rule)).collect();
+    assert_eq!(told, [("search", ToolPolicyState::Ask), ("drop", ToolPolicyState::Disabled)]);
+    assert_eq!(tools.len(), 1, "the tools of the engine are no connector's");
+}
+
+#[test]
+fn files_are_searched_by_name_in_the_folder_of_the_window() {
+    let server = LoopbackServer::start(|request| {
+        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        assert_eq!(path, "/api/fs/find");
+        for asked in ["query=week%20plan", "type=file", "limit=20", "location%5Bdirectory%5D=%2Fwork%2Fa"] {
+            assert!(query.split('&').any(|part| part == asked), "{asked} in {query}");
+        }
+        let found =
+            [json!({ "path": "docs/week plan.md", "type": "file" }), json!({ "path": "plan.txt", "type": "file" })];
+        Reply::Json(200, json!({ "location": { "directory": "/work/a" }, "data": found }))
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let folder = CanonicalDirectory::new("/work/a").unwrap();
+    assert_eq!(handle.files_named(&folder, "week plan").unwrap(), ["docs/week plan.md", "plan.txt"]);
 }

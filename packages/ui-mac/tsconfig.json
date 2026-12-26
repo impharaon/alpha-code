@@ -20,6 +20,6 @@
     "types": ["vite/client", "node", "electron"]
   },
   "files": ["src/renderer/env.d.ts"],
-  "include": ["resources/video-mcp/**/*.ts", "src", "benchmarks", "package.json"],
+  "include": ["src", "benchmarks", "package.json"],
   "exclude": ["src/**/*.test.ts", "src/**/*.cases.ts", "benchmarks/**/dist"]
 }

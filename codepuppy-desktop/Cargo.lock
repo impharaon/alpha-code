@@ -16,6 +16,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -126,6 +132,7 @@ dependencies = [
  "codepuppy-account",
  "codepuppy-automation",
  "codepuppy-contracts",
+ "codepuppy-extensions",
  "codepuppy-models",
  "codepuppy-permissions",
  "codepuppy-platform",
@@ -146,6 +153,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -163,6 +171,7 @@ name = "codepuppy-permissions"
 version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
+ "psl",
  "serde",
  "serde_json",
  "thiserror",
@@ -229,6 +238,7 @@ dependencies = [
  "codepuppy-contracts",
  "codepuppy-extensions",
  "codepuppy-permissions",
+ "codepuppy-session",
  "codepuppy-settings",
  "codepuppy-workspace",
  "rusqlite",
@@ -244,6 +254,7 @@ dependencies = [
  "codepuppy-contracts",
  "rune",
  "rune-headless",
+ "rune-markdown",
 ]
 
 [[package]]
@@ -254,6 +265,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "vt100",
 ]
 
 [[package]]
@@ -461,6 +473,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "psl"
+version = "2.1.284"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1efa97a61df3b3d545f834703de3e5557f9f3669f7795e66c7bbac012a89afe"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -492,6 +519,7 @@ dependencies = [
  "procwatch",
  "raw-window-handle",
  "rune-a11y",
+ "rune-codecs",
  "rune-core",
  "rune-cpu-boot",
  "rune-dbus",
@@ -544,6 +572,14 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
 
 [[package]]
+name = "rune-codecs"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
+dependencies = [
+ "rune-deflate",
+]
+
+[[package]]
 name = "rune-core"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
@@ -593,6 +629,7 @@ dependencies = [
  "bytemuck",
  "libc",
  "procwatch",
+ "rune-codecs",
  "rune-core",
  "rune-el",
  "rune-gpu",
@@ -690,6 +727,7 @@ dependencies = [
  "procwatch",
  "raw-window-handle",
  "rune-a11y",
+ "rune-codecs",
  "rune-core",
  "rune-cpu-boot",
  "rune-dbus",
@@ -722,6 +760,7 @@ version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
 dependencies = [
  "procwatch",
+ "rune-codecs",
  "rune-core",
  "rune-deflate",
  "rune-objc",
@@ -742,6 +781,11 @@ source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884
 [[package]]
 name = "rune-layout"
 version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
+
+[[package]]
+name = "rune-markdown"
+version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
 
 [[package]]
@@ -1062,6 +1106,7 @@ source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884
 dependencies = [
  "js-sys",
  "libc",
+ "rune-codecs",
  "rune-core",
  "rune-image",
  "rune-json",
@@ -1242,6 +1287,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1302,10 +1356,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "winnow",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "vcpkg"
@@ -1318,6 +1409,27 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vt100"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
+]
 
 [[package]]
 name = "wasm-bindgen"
@@ -1372,6 +1484,12 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "zerocopy"

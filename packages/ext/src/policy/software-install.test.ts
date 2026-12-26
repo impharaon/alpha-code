@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { ShellScan } from "../../../core/src/shell/scan"
-import { declaredAddonResources, isSoftwareInstall } from "./software-install"
+import { declaredAddonResources, isSoftwareInstall, sameInstall } from "./software-install"
 import { staticWord } from "../../host/shared/software-install-command"
 
 // The classifier reads the resources the engine's shell tool asserts: one per scanned command, as `ShellParse.scan` lists them.
@@ -178,6 +178,26 @@ describe("#2000 C1 review: effective global mode and static quoting", () => {
     const raw = scanned.commands[0]!.rawWords
     const decoded = raw.map(staticWord)
     expect(decoded.every((word) => word !== undefined) ? decoded : undefined).toEqual(words)
+  })
+
+  // INSTALL: 始终允许 for one spelling is the user's word for the same install in the others, and for nothing else.
+  test.each([
+    ["npm i -g x", "npm install --global x", true],
+    ["npm i -g x", "npm install 'x' --location=global", true],
+    ["npm i -g x@1", "npm --location global add x@1", true],
+    ["pnpm add -g x", "pnpm i --global x", true],
+    ["bun add -g x", "bun install -g x", true],
+    ["npm i -g x", "npm i -g x@2", false],
+    ["npm i -g x", "npm i -g x y", false],
+    ["npm i -g x", "npm i -g --registry https://other.example x", false],
+    ["npm i -g x", "npm i x", false],
+    ["npm i -g x", "npm uninstall -g x", false],
+    ["npm i -g x", "sudo npm install -g x", false],
+    ["npm i -g x", "npm install -g $NAME", false],
+    ["npm i -g x", "pnpm add -g x", false],
+    ["brew install x", "brew reinstall x", false],
+  ])("%s is also %s: %p", (allowed, command, same) => {
+    expect(sameInstall(allowed, command)).toBe(same)
   })
 
   test("a declared add-on command matches however its static words are quoted", () => {

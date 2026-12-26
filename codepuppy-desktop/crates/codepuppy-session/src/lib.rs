@@ -6,24 +6,33 @@
 #![forbid(unsafe_code)]
 
 pub mod chats;
+pub mod comments;
+pub mod composer;
 pub mod dock;
 pub mod elicitation;
 pub mod engine_control;
+pub mod fence_handover;
+pub mod helpers;
 pub mod media_prefetch;
+pub mod on_its_way;
+pub mod projects;
 pub mod prompt;
+pub mod record;
 pub mod recovery;
 pub mod service;
 pub mod timeline;
 pub mod tool_display;
+pub mod unsent;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId,
-    WorkspaceId,
+    CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, PartId, SessionId,
+    WindowId, WorkspaceId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     AmbiguousSendCause, DefiniteSendError, ElicitationPrompt, ElicitationResolution, PromptAdmission,
@@ -31,20 +40,30 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
-pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
+pub use comments::{ReviewComment, said};
+pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
+pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
+pub use fence_handover::{KeptQueuedSubmission, QueuedMoveEvent, QueuedMovePhase, QueuedMoveStep, QueuedProbe};
+pub use helpers::Helper;
 pub use media_prefetch::{
-    AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
-    TranscriptPrefetchState, classify_attachment,
+    AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
+    TranscriptBinding, TranscriptPrefetchState, classify_attachment,
 };
-pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
+pub use on_its_way::{OnItsWay, OnItsWayPlace, send_what_did_not_arrive};
+pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
+pub use prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
-pub use service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, probe_submission, send_prepared};
+pub use service::{
+    FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_submission,
+    send_prepared,
+};
 pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
-pub use tool_display::{ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
+pub use tool_display::{OwnTools, ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
+pub use unsent::UnsentTexts;
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
 /// never overwrite or clear each other's drafts.
@@ -72,9 +91,50 @@ pub struct Draft {
     pub agent: Option<String>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
+    /// What was picked from the list for the text, the last pick at the end. It goes along where the text says it,
+    /// so what the user takes out and brings back goes along again.
+    pub mentions: Vec<composer::Mention>,
+    /// Content revisions of attachments in this draft, by attachment URL.
+    pub(crate) revisions: BTreeMap<String, Sha256Digest>,
 }
 
 impl Draft {
+    /// Whether the user sees nothing in it that they wrote or chose.
+    pub fn is_blank(&self) -> bool {
+        let Self { text, attachments, agent, model, variant, mentions: _, revisions: _ } = self;
+        text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
+    }
+
+    /// `mention` was picked.
+    pub(crate) fn mention(&mut self, mention: composer::Mention) {
+        self.mentions.retain(|known| *known != mention);
+        self.mentions.push(mention);
+    }
+
+    /// What was written before goes before what is here.
+    pub(crate) fn put_before(
+        &mut self,
+        text: &str,
+        mut attachments: Vec<AttachmentRef>,
+        mentions: Vec<composer::Mention>,
+        revisions: BTreeMap<String, Sha256Digest>,
+    ) {
+        self.text = on_its_way::joined(text, &self.text);
+        self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
+        attachments.append(&mut self.attachments);
+        self.attachments = attachments;
+        mentions.into_iter().for_each(|mention| self.mention(mention));
+        for (url, digest) in revisions {
+            self.revisions.entry(url).or_insert(digest);
+        }
+        self.prune_revisions();
+    }
+
+    /// Drops content revisions of attachments no longer in the draft.
+    pub(crate) fn prune_revisions(&mut self) {
+        self.revisions.retain(|url, _| self.attachments.iter().any(|file| &file.url == url));
+    }
+
     /// The attachments as submission file parts, in draft order.
     pub fn parts(&self) -> Vec<PromptPartSnapshotV1> {
         self.attachments
@@ -99,14 +159,39 @@ pub enum SubmissionState {
     Unconfirmed { cause: AmbiguousSendCause },
 }
 
-/// A submission not admitted (yet), with the draft content it was sent from.
+/// A submission not admitted (yet), with the draft content it was sent from. While it is on its way that is in no
+/// draft; when it did not arrive, as far as anybody knows, it is in the one of its chat again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmissionRecord {
     pub key: DraftKey,
     pub submission: PromptSubmissionSnapshot,
-    /// The draft at send time; only this exact draft is cleared once admitted.
+    /// The draft at send time.
     pub confirmed: Draft,
     pub state: SubmissionState,
+    /// How sending this very message ended before, when nobody knows that yet.
+    pub unconfirmed: Option<AmbiguousSendCause>,
+    /// Monotonic sequence number of when this submission attempt was sent.
+    pub(crate) seq: u64,
+    /// The submission actually sent in an earlier unconfirmed attempt of this same id, kept while a retry is
+    /// on its way so finding it already admitted settles the tier and execution agent that really ran.
+    pub(crate) sent_before: Option<PromptSubmissionSnapshot>,
+    /// Sequence number of the earlier unconfirmed attempt in `sent_before` (or `prior_unconfirmed_tier`).
+    pub(crate) sent_before_seq: Option<u64>,
+    /// Widest tier of any earlier unconfirmed attempt of this same message id, preserved even if a retry also
+    /// ends unconfirmed so a narrower unanswered retry never hides a wider earlier attempt.
+    pub(crate) prior_unconfirmed_tier: Option<PermissionTier>,
+    /// The command that may have run, to be looked for.
+    pub command: Option<SentCommand>,
+    /// The messages that came back whose words it repeats.
+    repeats: Vec<on_its_way::Repeated>,
+    /// Those of them nobody knew the outcome of as it was sent.
+    unclear: Vec<on_its_way::Unclear>,
+    /// It was made of an old message, whose edit is over once the engine has it.
+    ends_edit: bool,
+    /// The user stopped it while it was on its way.
+    pub is_stopped: bool,
+    /// The comments on lines that went along.
+    comments: comments::Claim,
 }
 
 impl SubmissionRecord {
@@ -117,6 +202,36 @@ impl SubmissionRecord {
             SubmissionState::Rejected { error } => definite_recovery(error),
             SubmissionState::Unconfirmed { cause } => ambiguous_recovery(cause),
         }
+    }
+
+    /// The tier this message runs in if the engine has it. An attempt before under the same id may have arrived: that
+    /// one comes first until it is known.
+    pub(crate) fn went_out_in(&self) -> Option<PermissionTier> {
+        tier_of_submission(self.sent_before.as_ref().unwrap_or(&self.submission))
+    }
+}
+
+/// Ordering of permission tiers from narrowest to widest (`ReadOnly < Ask < Auto < FullUnsandboxed`).
+const fn tier_rank(tier: PermissionTier) -> u8 {
+    match tier {
+        PermissionTier::ReadOnly => 0,
+        PermissionTier::Ask => 1,
+        PermissionTier::Auto => 2,
+        PermissionTier::FullUnsandboxed => 3,
+    }
+}
+
+/// The permission tier `submission` names or implies for the engine.
+pub(crate) fn tier_of_submission(submission: &PromptSubmissionSnapshot) -> Option<PermissionTier> {
+    submission.tier.or_else(|| submission.agent.as_deref().map(|agent| PermissionTier::from_agent_name(Some(agent))))
+}
+
+/// The wider of two optional permission tiers.
+pub(crate) fn wider_tier(a: Option<PermissionTier>, b: Option<PermissionTier>) -> Option<PermissionTier> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if tier_rank(x) >= tier_rank(y) { x } else { y }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
     }
 }
 
@@ -151,16 +266,78 @@ pub struct StartedChat {
     pub session: SessionId,
 }
 
+/// Where a pending go-back (`Revert`) or undo (`Unrevert`) request stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovingPhase {
+    /// Request is currently in flight to the engine.
+    InFlight,
+    /// Engine answered `Busy`; waiting for the engine's turn-ended event (never on a timer).
+    WaitingForTurnEnd,
+    /// Answer was lost (`Unconfirmed`); waiting for a chat history read to see whether it took effect.
+    ReconcilingUnconfirmed,
+}
+
+/// A chat that goes back to one of its messages, or to its end again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovingChat {
+    /// The draft of the window that asked for it.
+    pub key: DraftKey,
+    /// Target message id for a `Revert` wish (`None` for `Unrevert`).
+    pub(crate) message: Option<MessageId>,
+    /// What takes the place of that draft once the engine did it, which is what the message said and took along, and
+    /// the draft it is meant to take the place of. `None` leaves the draft.
+    pub edited: Option<(Draft, Draft)>,
+    /// Review comments restored from the edited message.
+    pub(crate) edited_comments: Vec<comments::RestoredComment>,
+    /// Review comments that were over the composer when the edit was requested.
+    pub(crate) before_comments: Vec<ReviewComment>,
+    /// Current phase of the go-back / undo wish.
+    pub(crate) phase: MovingPhase,
+    /// Engine generation of the timeline when the wish was created.
+    pub(crate) generation: Option<EngineGeneration>,
+    /// Number of retries already sent for this wish (at most 1 total across `Busy` and `Unconfirmed`).
+    pub(crate) retries: u8,
+}
+
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub drafts: BTreeMap<DraftKey, Draft>,
+    /// What was written on lines of the changes and goes along with the next message, by the draft of that.
+    comments: BTreeMap<DraftKey, Vec<ReviewComment>>,
+    /// What was typed in each chat and is not sent, as it outlives the application.
+    pub unsent: UnsentTexts,
+    /// The drafts whose place the text of an old message took.
+    aside: BTreeMap<DraftKey, unsent::Aside>,
+    /// The messages that were sent and are not handed to the engine yet.
+    waiting: BTreeMap<MessageId, on_its_way::WaitingMessage>,
+    /// Returned messages of chats that had no open window when they came back; restored when opened again.
+    pub(crate) closed_chat_drafts: BTreeMap<SessionId, on_its_way::ClosedChatDraft>,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
+    /// Full fixed submissions kept in memory from admission until delivered or cancelled, so a queued
+    /// prompt can move intact off a retiring engine fence (EP, I-41).
+    pub(crate) kept_queued: BTreeMap<MessageId, KeptQueuedSubmission>,
+    /// Queued prompts currently being withdrawn/probed to move off a retiring engine fence.
+    pub(crate) queued_moves: BTreeMap<(SessionId, InboxItemId), fence_handover::QueuedMove>,
+    /// Queued prompts with no kept submission that stay in the retiring engine generation.
+    pub(crate) stays_in_old_fence: BTreeMap<(SessionId, InboxItemId), EngineGeneration>,
+    /// The commands that went out, by the messages they are here, each with its chat and what that had before it:
+    /// the engine makes messages of its own of them.
+    commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
+    /// Monotonic counter ordering sends and confirmed tier switches.
+    tier_seq: u64,
+    /// Sequence number of the latest confirmed tier on each session (admitted tier-naming prompt, confirmed
+    /// `SendNow`, or confirmed `Compact`). Unanswered sends at or before this sequence are superseded.
+    confirmed_tier_seq: BTreeMap<SessionId, u64>,
+    /// Pending `SendNow` tier switches, keyed by `(session, item)`, recording their `tier_seq`.
+    pending_send_now_seq: BTreeMap<(SessionId, InboxItemId), u64>,
+    /// Pending `Compact` tier switches, keyed by `session`, recording `(key, tier_seq)`.
+    pending_compact_tier: BTreeMap<SessionId, (DraftKey, u64)>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its
@@ -179,13 +356,36 @@ pub struct Snapshot {
     pub media: MediaPrefetchCoordinator,
     /// The chats this host sent to or opened, whichever window did, and those the engine keeps.
     pub chats: BTreeMap<SessionId, KnownChat>,
+    /// Chats that were here and are not any more. One that comes back is not among them.
+    pub gone: BTreeSet<SessionId>,
+    /// The sessions that work for another one, by whom they are.
+    helpers: BTreeMap<SessionId, Helper>,
+    /// The projects those chats stand in.
+    pub projects: Projects,
     /// The questions that wait for the user, oldest first, and those that waited too long.
     pub elicitations: BTreeMap<ElicitationRequestId, Elicitation>,
+    /// The chats the engine is being asked to take back or forward again.
+    pub moving: BTreeMap<SessionId, MovingChat>,
 }
 
 impl Snapshot {
     pub fn latest_submission(&self, key: &DraftKey) -> Option<&SubmissionRecord> {
         self.latest.get(key).and_then(|message_id| self.submissions.get(message_id))
+    }
+
+    /// The session of the chat `key`: a new one has it once its first message is on its way.
+    pub fn session_of(&self, key: &DraftKey) -> Option<SessionId> {
+        key.session.clone().or_else(|| self.latest_submission(key)?.submission.session_id.clone())
+    }
+
+    /// The message that is on its way to `session` for what it calls. The engine answers one when that is done,
+    /// which may take long and wait for the user; until then its chat is at work.
+    pub fn call_in(&self, session: &SessionId) -> Option<&SubmissionRecord> {
+        self.submissions.values().find(|record| {
+            record.state == SubmissionState::Sending
+                && record.submission.session_id.as_ref() == Some(session)
+                && slash_call(&record.submission.text).is_some()
+        })
     }
 
     /// Submissions that ended without a known outcome.
@@ -197,27 +397,114 @@ impl Snapshot {
         self.admitted_in(message_id).is_some()
     }
 
+    /// Whether `item` in `session` has no kept submission and therefore remains in a retiring engine fence.
+    pub fn stays_in_old_fence(&self, session: &SessionId, item: &InboxItemId) -> bool {
+        self.stays_in_old_fence.contains_key(&(session.clone(), item.clone()))
+    }
+
+    /// Number of queued items currently marked as staying in a retiring engine fence.
+    pub fn stays_in_old_fence_count(&self) -> usize {
+        self.stays_in_old_fence.len()
+    }
+
+    /// Whether any chat has a queued item not yet tracked in `queued_moves` or `stays_in_old_fence`.
+    pub fn has_untracked_queued(&self) -> bool {
+        self.timelines.iter().any(|(session, timeline)| {
+            timeline.dock().queue().iter().any(|queued| {
+                let key = (session.clone(), queued.id.clone());
+                !self.queued_moves.contains_key(&key) && !self.stays_in_old_fence.contains_key(&key)
+            })
+        })
+    }
+
+    /// The retiring engine generation whose queued items wait for the unsent store to commit before `Withdraw`.
+    pub fn saving_unsent_generation(&self) -> Option<EngineGeneration> {
+        self.queued_moves
+            .values()
+            .find(|moving| moving.phase == QueuedMovePhase::SavingUnsent)
+            .map(|moving| moving.generation)
+    }
+
     /// The session that admitted `message_id`.
     pub fn admitted_in(&self, message_id: &MessageId) -> Option<&SessionId> {
         self.admitted.iter().find(|(_, messages)| messages.contains(message_id)).map(|(session, _)| session)
+    }
+
+    /// The message the user sent from here that `message` of `session` is: itself, or the command the engine made
+    /// it of. That is the last one that went out while the chat did not have it. `None` for one that was not sent
+    /// from here.
+    pub fn sent_as<'a>(&'a self, session: &SessionId, message: &'a MessageId) -> Option<&'a MessageId> {
+        if self.is_admitted(message) {
+            return Some(message);
+        }
+        // One of ours that this host did not send: of an earlier run, or of an automation.
+        if TimestampedIdMint::is_formed_here(message.as_str()) {
+            return None;
+        }
+        let mut commands = self.commands.iter().rev().filter(|(_, (chat, _))| chat == session);
+        let made_it = commands.find(|(_, (_, before))| !before.contains(message.as_str()));
+        made_it.map(|(command, _)| command).filter(|command| self.is_admitted(command))
     }
 
     /// The permission tier the next prompt of `key` goes out in: the one chosen for it, else the one of
     /// the chat's last user message. A new chat is [`PermissionTier::Auto`]. `None` for a session whose
     /// last message this host does not know: it goes on as the engine has it until a tier is chosen.
     pub fn tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        if let Some(chosen) = self.chosen_tiers.get(key) {
-            return Some(*chosen);
+        self.chosen_tiers.get(key).copied().or_else(|| self.submitted_tier(key))
+    }
+
+    /// The narrowest and widest permission tiers the engine may currently be in for the chat of `key`.
+    /// Every unanswered (sending or unconfirmed) submission after the last confirmed tier counts as possibly
+    /// taken by the engine: the wider tier is assumed for what may run, and any turn start switches the engine
+    /// whenever this range is not guaranteed to be exactly the user's choice.
+    pub(crate) fn engine_tier_bounds(&self, key: &DraftKey) -> Option<(PermissionTier, PermissionTier)> {
+        let session = key.session.as_ref();
+        let confirmed_seq = session.and_then(|session| self.confirmed_tier_seq.get(session).copied()).unwrap_or(0);
+        let mut bounds: Option<(PermissionTier, PermissionTier)> = None;
+        let mut include = |tier: PermissionTier| {
+            bounds = Some(match bounds {
+                None => (tier, tier),
+                Some((narrow, wide)) => (
+                    if tier_rank(tier) < tier_rank(narrow) { tier } else { narrow },
+                    if tier_rank(tier) > tier_rank(wide) { tier } else { wide },
+                ),
+            });
+        };
+        if let Some(last) = session.and_then(|session| self.last_agents.get(session)) {
+            include(PermissionTier::from_agent_name(last.agent.as_deref()));
         }
-        if let Some(agent) = self.latest_submission(key).and_then(|record| record.submission.agent.as_deref()) {
-            return Some(PermissionTier::from_agent_name(Some(agent)));
-        }
-        match &key.session {
-            None => Some(PermissionTier::Auto),
-            Some(session) => {
-                self.last_agents.get(session).map(|last| PermissionTier::from_agent_name(last.agent.as_deref()))
+        let for_chat = |record: &&SubmissionRecord| {
+            !matches!(record.state, SubmissionState::Rejected { .. })
+                && (record.key == *key
+                    || session.is_some_and(|session| record.submission.session_id.as_ref() == Some(session)))
+        };
+        for record in self.submissions.values().filter(for_chat) {
+            if record.seq > confirmed_seq
+                && let Some(tier) = tier_of_submission(&record.submission)
+            {
+                include(tier);
+            }
+            if record.sent_before_seq.unwrap_or(record.seq) > confirmed_seq
+                && let Some(tier) =
+                    record.sent_before.as_ref().and_then(tier_of_submission).or(record.prior_unconfirmed_tier)
+            {
+                include(tier);
             }
         }
+        bounds.or_else(|| key.session.is_none().then_some((PermissionTier::Auto, PermissionTier::Auto)))
+    }
+
+    /// Whether the engine must be told to switch to `want` before starting a turn in `key`. True whenever the
+    /// engine is not guaranteed to be in `want` (and only `want`).
+    pub(crate) fn needs_tier_switch(&self, key: &DraftKey, want: PermissionTier) -> bool {
+        self.engine_tier_bounds(key) != Some((want, want))
+    }
+
+    /// The widest permission tier the engine may currently be in for the chat of `key`, whatever was chosen for
+    /// the next prompt since. An unanswered send counts as possibly taken (the wider tier is assumed); a
+    /// definitely refused prompt does not, nor does an unanswered attempt superseded by a later confirmed switch.
+    pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
+        self.engine_tier_bounds(key).map(|(_, widest)| widest)
     }
 
     /// The model the chat of `key` works with and its variant: that of the prompt on its way, whoever
@@ -246,9 +533,19 @@ impl Snapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// The text of the draft is this now.
     EditDraft {
         key: DraftKey,
         text: String,
+    },
+    /// The user typed this behind what the draft says.
+    AppendToDraft {
+        key: DraftKey,
+        typed: String,
+    },
+    /// The user took the last character away.
+    DeleteBackward {
+        key: DraftKey,
     },
     SetDraftAttachments {
         key: DraftKey,
@@ -273,7 +570,16 @@ pub enum Command {
         key: DraftKey,
         pick: ModelPick,
     },
-    DiscardDraft {
+    /// The drafts of this window go with it, but their texts are still the unsent ones of their chats.
+    WindowClosed {
+        window: WindowId,
+    },
+    /// The unsent texts earlier runs kept on this computer.
+    UnsentRead {
+        texts: UnsentTexts,
+    },
+    /// A window shows the chat of this draft: what was typed there and not sent is there again.
+    ChatShown {
         key: DraftKey,
     },
     /// An admission outcome learned outside a submit call (event stream); replays are idempotent.
@@ -287,6 +593,16 @@ pub enum Command {
         key: DraftKey,
         attachment: AttachmentRef,
         content: Option<Sha256Digest>,
+    },
+    /// Something was picked from the list of the composer.
+    PickOffer {
+        key: DraftKey,
+        picked: composer::Picked,
+    },
+    /// The user took another folder for the new chat of `from`, which is that of `to` now.
+    NewChatMoved {
+        from: DraftKey,
+        to: DraftKey,
     },
     /// Adds a file to a draft while its content is still being read. [`Command::AttachmentRead`]
     /// ends the reading.
@@ -316,6 +632,11 @@ pub enum Command {
     },
     /// The engine event stream dropped; every timeline waits for a history snapshot.
     StreamDisconnected,
+    /// The engine ended while the user was still asked about these calls of `session`.
+    EndUnanswered {
+        session: SessionId,
+        calls: BTreeSet<PartId>,
+    },
     /// The event stream is back under `generation`.
     StreamReconnected {
         generation: EngineGeneration,
@@ -332,25 +653,56 @@ pub enum Command {
         viewport: ViewportKey,
         anchor: ScrollAnchor,
     },
-    /// Lets a queued follow-up steer the running turn.
-    RequestSteer {
-        session: SessionId,
+    /// Sends a queued follow-up of the chat `key`, which works in `directory`, at once, in the tier that shows: what
+    /// the engine does now is ended for it.
+    SendNow {
+        key: DraftKey,
+        directory: CanonicalDirectory,
         item: InboxItemId,
     },
-    /// Stops the running turn; a second request while stopping sends nothing.
+    /// The engine was asked for `request` and answered, or cannot any more.
+    SendNowAnswered {
+        request: SendNow,
+        result: Result<(), ControlFailure>,
+    },
+    /// The engine was asked to compact `session` (in `tier`) and answered, or cannot any more.
+    CompactAnswered {
+        session: SessionId,
+        tier: Option<PermissionTier>,
+        result: Result<(), ControlFailure>,
+    },
+    /// Stops the running turn and the subagents that work for this chat; a second request while stopping sends
+    /// nothing.
     RequestStop {
         session: SessionId,
     },
-    /// These are all the chats the engine keeps in `directory`.
-    ChatsListed {
-        directory: CanonicalDirectory,
-        chats: Vec<ListedChat>,
+    /// What became of a control of [`SessionService::edit_message`] or [`SessionService::undo_edit`].
+    CheckpointAnswered {
+        session: SessionId,
+        result: Result<(), ControlFailure>,
     },
+    /// These are all the projects and chats the engine keeps.
+    ChatsListed(ChatListing),
+    /// The chat `session` is called `name` from now on.
+    ChatRenamed {
+        session: SessionId,
+        name: String,
+    },
+    /// The chat `session` was deleted, or put away: that one keeps what was typed in it.
+    ChatGone {
+        session: SessionId,
+        is_deleted: bool,
+    },
+    /// Another account is signed in, or none. What was read of the chats was read for the one before; the chats
+    /// themselves, and what the user wrote and did not send yet, are this computer's.
+    AccountChanged,
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,
         directory: CanonicalDirectory,
     },
+    /// The engine has a session that works for another one.
+    HelperFound(Helper),
     /// The engine of `generation` asks the user something.
     ElicitationAsked {
         generation: EngineGeneration,
@@ -367,11 +719,37 @@ pub enum Command {
         field: usize,
         edit: ElicitationEdit,
     },
+    /// Advances queued-message handover off a retiring engine fence (withdraw -> probe-absent -> resend intact).
+    AdvanceQueuedHandover(QueuedMoveEvent),
     /// What became of a reply of [`SessionService::settle_elicitation`].
     ElicitationReplied {
         reply: ElicitationReply,
         result: Result<(), ControlFailure>,
     },
+}
+
+/// Why a waiting go-back (`Revert`) wish could not complete and was dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointDropReason {
+    /// The chat is still busy after waiting for the turn to end.
+    Busy,
+    /// The engine refused the go-back request.
+    Refused,
+    /// No engine was reachable.
+    EngineOffline,
+    /// The engine disconnected or changed generation while waiting.
+    EngineChanged,
+    /// The signed-in account changed while waiting.
+    AccountChanged,
+    /// The chat changed meanwhile (a new message or another go-back).
+    ChatChanged,
+}
+
+/// Plain notice emitted when a waiting go-back wish is dropped or fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointNotice {
+    pub key: DraftKey,
+    pub reason: CheckpointDropReason,
 }
 
 /// Work the host must do for the session domain, drained with
@@ -380,6 +758,7 @@ pub enum Command {
 pub enum SessionEffect {
     Prefetch(PrefetchEffect),
     Dock(DockEffect),
+    Control(EngineControl),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -388,8 +767,6 @@ pub enum DomainError {
     NoDraft,
     #[error("no submission has this message id")]
     UnknownSubmission,
-    #[error("this very submission is already on its way")]
-    SubmissionInFlight,
     #[error(transparent)]
     IdMint(#[from] IdError),
     #[error("the engine has reported nothing for this session")]
@@ -408,15 +785,50 @@ pub enum ReconcileOutcome {
     StillUnknown,
 }
 
+/// The engine did not say what there is to call, which is not that there is nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the engine did not say what there is to call")]
+pub struct CallsUnread;
+
 /// Sends one submission to the engine and reports its admission.
 pub trait PromptTransportPort: Send + Sync {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission;
+    /// What a message in `directory` calls by `name`, of several things what the user `picked`. `None` when nothing
+    /// there is called so: it is sent as it was written then.
+    fn called(
+        &self,
+        _directory: &CanonicalDirectory,
+        _name: &str,
+        _picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
+        Ok(None)
+    }
+    /// Sends `submission` as `call`.
+    fn call(&self, submission: &PromptSubmissionSnapshot, _call: &SlashCall<'_>) -> PromptAdmission {
+        self.submit(submission)
+    }
 }
 
 /// Read-only check whether a message was admitted (inbox, exact message read, in-flight
 /// events). Reading nothing is not proof of absence.
 pub trait PromptReconcilePort: Send + Sync {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome;
+    /// Read-only check distinguishing a queued prompt still in the inbox from one already delivered.
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        match self.probe_admitted(session, message) {
+            ReconcileOutcome::Absent => QueuedProbe::Absent,
+            ReconcileOutcome::Accepted => QueuedProbe::Delivered,
+            ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
+        }
+    }
+    /// The chat of `submission` before the command `name` goes to it. `None` when the engine does not say.
+    fn before_command(&self, _submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        Some(SentCommand { name: name.to_owned(), ..SentCommand::default() })
+    }
+    /// Whether `sent`, the command of `submission`, left something in its chat.
+    fn probe_command(&self, _submission: &PromptSubmissionSnapshot, _sent: &SentCommand) -> ReconcileOutcome {
+        ReconcileOutcome::StillUnknown
+    }
 }
 
 /// Engine operations the session domain needs.

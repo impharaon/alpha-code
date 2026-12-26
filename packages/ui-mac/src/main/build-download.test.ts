@@ -16,8 +16,8 @@ import {
   materializeBuildArtifact,
   retryBuildAcquisition,
   type BuildArtifactInput,
-} from "../../scripts/build-download"
-import { videoRuntimeArtifact } from "../../scripts/build-video-runtime"
+} from "../../../ext/scripts/build-download"
+import { videoRuntimeArtifact } from "../../../ext/scripts/build-video-runtime"
 
 const body = Buffer.from("pinned build input bytes")
 const sha256 = createHash("sha256").update(body).digest("hex")

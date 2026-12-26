@@ -127,8 +127,7 @@ fn tree_content(definition: &Value) -> ContentDigest {
     ContentDigest::new(sha256_text(definition["treeDigest"].as_str().unwrap()).unwrap())
 }
 
-/// The ledger kind a materializer records for `entry`; a kind no definition may declare is
-/// recorded as `cloud`, the ledger's one kind outside the package grammar.
+/// The ledger kind a materializer records for `entry`; for a kind no definition may declare it is any.
 fn kind_of(entry: &Value) -> LedgerEntryKind {
     entry_kind(entry["kind"].as_str().unwrap()).map_or(LedgerEntryKind::Cloud, |(_, kind)| kind)
 }

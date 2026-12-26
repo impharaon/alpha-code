@@ -2,7 +2,12 @@
 //! user opens (`packages/ext/host/main/codepuppy-sidecar-messages.ts`, `skill-consent-message.ts`,
 //! `packages/ext/host/shared/video-understanding.ts`).
 
+use std::path::{Path, PathBuf};
+
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
+pub use codepuppy_platform::PackageStop as PackageManagerCancelReason;
+use codepuppy_platform::package_managers::{Called, Destination, Landed};
+use codepuppy_platform::{PackageLease, PlannedCommand};
 use serde::{Deserialize, Serialize};
 
 use super::{CloudCallContext, CreatedPluginDraft, InstallSubjectScope, JsonDocument, WireError, kind};
@@ -328,16 +333,45 @@ pub struct PackageManagerAuthorization {
     pub fenced: bool,
     /// The words of every single command the user was asked about.
     pub approved_commands: Vec<Vec<String>>,
+    /// What of the command may leave the fence, as the engine reads it. The host looks for itself whether the command
+    /// says so.
+    pub plan: Vec<PlannedCommand>,
 }
 
-/// Why a prepared execution is given up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PackageManagerCancelReason {
-    Cancelled,
-    Timeout,
-    EngineDisconnected,
-    AppQuitting,
+/// The commands of a shell call that nobody sees a card for, of which the engine asks what folders they install into,
+/// update or remove from (`PackageFoldersQuestion`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageFoldersQuestion {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "callID")]
+    pub call_id: String,
+    /// Each single command, as the request of the engine names it.
+    pub commands: Vec<String>,
+    pub cwd: String,
+    /// The user switched the running of commands on themselves: that is their word also for the folder their own
+    /// settings install into.
+    #[serde(default)]
+    pub switched_on: bool,
+    /// They allowed the installations among the commands for good, and that rule stands.
+    #[serde(default)]
+    pub allowed_for_good: bool,
+    /// The calls of this session that were allowed to do the same, and did not get it done.
+    #[serde(default)]
+    pub again: Vec<EarlierCall>,
+}
+
+/// A call of the session that asks.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EarlierCall {
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "callID")]
+    pub call_id: String,
 }
 
 /// `PackageManagerControl`: the engine asks before every shell command in its fence whether the host
@@ -345,6 +379,9 @@ pub enum PackageManagerCancelReason {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum PackageManagerControl {
+    Folders {
+        input: Box<PackageFoldersQuestion>,
+    },
     Authorize {
         input: Box<PackageManagerAuthorization>,
     },
@@ -372,12 +409,19 @@ pub(super) struct PackageManagerBody {
 impl PackageManagerBody {
     pub(super) fn check(self) -> Result<PackageManagerControl, WireError> {
         let whole = match &self.request {
+            PackageManagerControl::Folders { input } => {
+                [&input.session_id, &input.message_id, &input.call_id].iter().all(|name| !name.is_empty())
+                    && Path::new(&input.cwd).is_absolute()
+            }
             PackageManagerControl::Authorize { input } => {
                 input.fenced
                     && [&input.shell_id, &input.session_id, &input.message_id, &input.call_id, &input.cwd, &input.shell]
                         .iter()
                         .all(|text| !text.is_empty())
                     && input.approved_commands.iter().all(|words| !words.is_empty())
+                    && input.plan.iter().all(|command| {
+                        !command.node_id.is_empty() && !command.program.is_empty() && command.cwd.is_absolute()
+                    })
             }
             PackageManagerControl::Bind { execution_id, pid } => !execution_id.is_empty() && *pid > 0,
             PackageManagerControl::Finish { execution_id } | PackageManagerControl::Cancel { execution_id, .. } => {
@@ -390,14 +434,14 @@ impl PackageManagerBody {
 
 /// One package manager the host runs for a command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct PackageManagerNode {
+struct PackageManagerNode {
     #[serde(rename = "nodeID")]
-    pub node_id: String,
+    node_id: String,
 }
 
 /// What the shell reads from a descriptor of its own and no other process sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShellPrivateInput {
+struct ShellPrivateInput {
     /// 3 to 9.
     fd: u8,
     /// Hexadecimal digits.
@@ -405,7 +449,7 @@ pub struct ShellPrivateInput {
 }
 
 impl ShellPrivateInput {
-    pub fn new(fd: u8, data: &[u8]) -> Result<Self, WireError> {
+    fn new(fd: u8, data: &[u8]) -> Result<Self, WireError> {
         if !(3..=9).contains(&fd) {
             return Err(WireError::InvalidField("private input descriptor"));
         }
@@ -424,16 +468,63 @@ impl Serialize for ShellPrivateInput {
     }
 }
 
-/// What the engine runs instead of the command it asked about (`PackageManagerExecutionLease`).
+/// What the engine writes the command it asked about anew with (`PackageManagerHelperLease`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PackageManagerLease {
+struct PackageManagerLease {
     #[serde(rename = "executionID")]
-    pub execution_id: String,
-    pub nodes: Vec<PackageManagerNode>,
-    pub helper_service: String,
-    pub execution_source: String,
-    pub shell_private_input: ShellPrivateInput,
+    execution_id: String,
+    nodes: Vec<PackageManagerNode>,
+    helper_service: String,
+    helper: String,
+    shell_private_input: ShellPrivateInput,
+    /// The host waits for its end, also without a node.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    awaited: bool,
+    /// The profile this one command runs under, when it is another than that of the engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fence: Option<String>,
+}
+
+/// What came of an installation of the command (`PackageInstallOutcome`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallOutcome {
+    manager: &'static str,
+    /// Where its programs are.
+    folder: PathBuf,
+    /// Whether the user may write there.
+    is_theirs: bool,
+    found: Vec<String>,
+    hidden: Vec<String>,
+    shadowed: Vec<Shadowed>,
+    /// Whether it stayed in the fence, where it cannot work.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fenced: bool,
+}
+
+/// A program whose name calls the one `by`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Shadowed {
+    name: String,
+    by: PathBuf,
+}
+
+impl From<Landed> for InstallOutcome {
+    fn from(landed: Landed) -> Self {
+        let Landed { destination, folder, programs, is_kept: fenced } = landed;
+        let Destination { manager, is_theirs, .. } = destination;
+        let mut told =
+            Self { manager, folder, is_theirs, found: Vec::new(), hidden: Vec::new(), shadowed: Vec::new(), fenced };
+        for (name, called) in programs {
+            match called {
+                Called::ByItsName => told.found.push(name),
+                Called::ByItsPath => told.hidden.push(name),
+                Called::AnotherOne(by) => told.shadowed.push(Shadowed { name, by }),
+            }
+        }
+        told
+    }
 }
 
 /// Reply to a [`PackageManagerControl`]. The engine waits twenty seconds for a host that says nothing;
@@ -450,6 +541,11 @@ enum PackageManagerResult {
         ok: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         lease: Option<Box<PackageManagerLease>>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        installs: Vec<InstallOutcome>,
+        /// What the user is asked about before the command runs.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        folders: Vec<String>,
     },
     Refused {
         ok: bool,
@@ -460,11 +556,42 @@ enum PackageManagerResult {
 impl PackageManagerReply {
     pub const UNAVAILABLE: Self = Self { result: PackageManagerResult::Refused { ok: false, error: "unavailable" } };
     /// The host noted what it was told.
-    pub const NOTED: Self = Self { result: PackageManagerResult::Served { ok: true, lease: None } };
+    pub const NOTED: Self = Self::served(None, Vec::new(), Vec::new());
 
-    /// The host runs the package managers of the command that was asked about.
-    pub fn leased(lease: PackageManagerLease) -> Self {
-        Self { result: PackageManagerResult::Served { ok: true, lease: Some(Box::new(lease)) } }
+    const fn served(
+        lease: Option<Box<PackageManagerLease>>,
+        installs: Vec<InstallOutcome>,
+        folders: Vec<String>,
+    ) -> Self {
+        Self { result: PackageManagerResult::Served { ok: true, lease, installs, folders } }
+    }
+
+    /// The commands write in `folders`, which nobody has agreed to yet.
+    pub const fn need(folders: Vec<String>) -> Self {
+        Self::served(None, Vec::new(), folders)
+    }
+
+    /// The command has ended, and this came of its installations.
+    pub fn finished(installs: Vec<Landed>) -> Self {
+        Self::served(None, installs.into_iter().map(InstallOutcome::from).collect(), Vec::new())
+    }
+
+    /// The host runs the package managers of the command that was asked about. What it does not run stays in the
+    /// fence, which is `fence` for this command when there is one.
+    pub fn leased(lease: PackageLease, fence: Option<String>) -> Result<Self, WireError> {
+        /// The descriptor a shell reads the proofs from (`packageManagerExecutionSource`).
+        const PROOFS: u8 = 3;
+        let PackageLease { execution_id, nodes, awaited, helper_service, helper, proofs } = lease;
+        let lease = PackageManagerLease {
+            execution_id,
+            nodes: nodes.into_iter().map(|node_id| PackageManagerNode { node_id }).collect(),
+            helper_service,
+            helper: helper.into_os_string().into_string().map_err(|_| WireError::InvalidField("helper"))?,
+            shell_private_input: ShellPrivateInput::new(PROOFS, proofs.expose_secret().as_bytes())?,
+            awaited,
+            fence,
+        };
+        Ok(Self::served(Some(Box::new(lease)), Vec::new(), Vec::new()))
     }
 }
 

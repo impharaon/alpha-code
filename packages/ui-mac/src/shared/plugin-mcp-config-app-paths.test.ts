@@ -117,7 +117,7 @@ test("every bundled first-party MCP in the preinstall seed binds to its declarat
   }
   const manifestPath = join(resources, "office-mcp", "tools.json")
   writeFileSync(manifestPath, JSON.stringify({ formats }))
-  const seed = JSON.parse(readFileSync(new URL("../../resources/catalog-v2/preinstall-seed.json", import.meta.url), "utf8")) as {
+  const seed = JSON.parse(readFileSync(new URL("../../../ext/resources/catalog-v2/preinstall-seed.json", import.meta.url), "utf8")) as {
     packages: Array<{ manifest: { id: string; provider: string; entries: EntryV2[]; options?: Record<string, never> } }>
   }
   const bundled = seed.packages

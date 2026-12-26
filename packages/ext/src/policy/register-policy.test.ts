@@ -39,6 +39,7 @@ import {
   publishPolicyAccount,
   ReadTool,
   ROOT,
+  Rpc,
   seedProject,
   SchemaTool,
   Session,
@@ -60,7 +61,7 @@ import { randomUUID } from "node:crypto"
 import { layoutPaths } from "../../host/main/user-data-layout"
 import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../host/shared/tool-policy-wire"
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
-import { runtimeSnapshotPath } from "../../host/shared/extension-runtime-snapshot-read"
+import { notifyRuntimeSnapshot, runtimeSnapshotCache, runtimeSnapshotPath } from "../../host/shared/extension-runtime-snapshot-read"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { createStreamEventPublisher } from "../../../core/src/session/runner/publish-stream-event"
@@ -117,6 +118,7 @@ interface Setup {
   readonly internal?: readonly { readonly id: string; readonly effect: (ctx: any) => any }[]
   /** Main's R6 write-scope projection as the hub bridge delivers it (SPEC child-process-write-fence v7). */
   readonly readWriteScope?: import("../hub-bridge").HubBridge["readWriteScope"]
+  readonly packageFolders?: import("../hub-bridge").HubBridge["packageFolders"]
   /** The extension sees this Location as a Git project with this id (the test Location is OpenCode's `global` project). */
   readonly projectID?: string
   /** The process's subagent bindings (plugin.ts `executionBindings`), shared with `registerExecutionPolicy`. */
@@ -170,7 +172,7 @@ const setup = (options: Setup = {}) =>
       })),
       promisePlugin("codepuppy-ext", async (ctx: any) => {
         const seen = options.projectID === undefined ? ctx : Object.create(ctx, { location: { value: { ...ctx.location, project: { ...ctx.location.project, id: options.projectID } } } })
-        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope, undefined, options.executionBindings)
+        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope, undefined, options.executionBindings, options.packageFolders)
         registration = policy
         await ctx.tool.transform((editor: any) => editor.add(tool(ALIAS_PROBE, "probe")))
         await options.inside?.(ctx)
@@ -3108,10 +3110,10 @@ it.live("package PermissionRequest answers a Code Mode child's ask, and every ho
 // engine; main's R6 projection is a stand-in that resolves directories as given. The command prints the exact error line
 // `touch` prints under the fence (design §2 AB-P02); the real fence is the ui-mac scenario's job.
 describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () => {
-  const { WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+  const { WRITE_APPROVED_RETRY_NOTE, WRITE_NO_RIGHT_NOTE, WRITE_REFUSED_NOTE } = require("../context-injection") as typeof import("../context-injection")
   const refusedIn = (folder: string) => ({ command: `echo "touch: ${folder}/b.txt: Operation not permitted" >&2; exit 1` })
   // `"new-path"` marks a HOME stand-in: a path directly in it is approved as itself (v8 BR-08), as main's NP1 answers.
-  const fakeWriteScope = (outcomes: Record<string, "ineligible" | "protected" | "unavailable" | "new-path"> = {}) => {
+  const fakeWriteScope = (outcomes: Record<string, "ineligible" | "no-right" | "protected" | "unavailable" | "new-path"> = {}) => {
     const granted = new Set<string>()
     const queries: { targets: readonly { absolute: string; directory: string }[] }[] = []
     const scope = async (request: { access: "read" | "write"; targets: readonly { absolute: string; directory: string }[] }) => {
@@ -3120,7 +3122,7 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
       return { revision: 1, targets: request.targets.map((target) => {
         const kind = outcomes[target.directory] === "new-path" ? "new-path" as const : "directory" as const
         const realDirectory = kind === "new-path" ? target.absolute : target.directory
-        const refused = kind === "directory" ? outcomes[target.directory] as "ineligible" | "protected" | undefined : undefined
+        const refused = kind === "directory" ? outcomes[target.directory] as "ineligible" | "no-right" | "protected" | undefined : undefined
         return { absolute: target.absolute, realDirectory, kind, outcome: granted.has(realDirectory) ? "writable" as const : refused ?? "needs-approval" as const }
       }) }
     }
@@ -3255,6 +3257,52 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
   }))
 
+  // Where an allowed command installs, updates or removes for the whole computer, nobody sees a card for the command itself. The host
+  // names the folder nobody has agreed to yet, and the card for it comes before the command and not after it failed there.
+  it.live("the folder an allowed command installs into is asked about before the command runs", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const asked: import("@opencode/plugin/codepuppy-package-manager").PackageFoldersQuestion[] = []
+    const packageFolders = async (input: (typeof asked)[number]) => { asked.push(input); return r6.granted.has("/own/lib") ? [] : ["/own/lib", "/own/bin"] }
+    const unattended = createUnattendedState()
+    const mark = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cp-before-"))), "ran")
+    const command = `echo ran >> ${mark}`
+    const ran = () => fs.existsSync(mark)
+    const on = { selector: { level: "tool", canonical: "builtin::shell" }, state: "enabled", bindingDigest: identity.APP_BUILTIN_BINDING_DIGEST }
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: [on], readWriteScope: r6.scope, packageFolders, unattended })
+
+    const declined = yield* Effect.forkChild(shellCall(session.id, { command, workdir: path.dirname(mark) }, "call_before_no"))
+    const [card] = yield* pending
+    expect(card).toMatchObject({ action: "external_directory", resources: ["/own/lib/*", "/own/bin/*"], save: ["/own/lib/*", "/own/bin/*"], source: { type: "tool", messageID: "msg_1", id: "call_before_no" } })
+    expect(asked).toEqual([{ sessionID: session.id, messageID: "msg_1", callID: "call_before_no", commands: [command], cwd: path.dirname(mark), switchedOn: true }])
+    yield* (yield* Permission.Service).reply({ requestID: card!.id, reply: "reject" })
+    expect((failure(yield* E.Fiber.join(declined)) as { error?: unknown } | undefined)?.error).toBeInstanceOf(Permission.DeclinedError)
+    expect(ran()).toBe(false)
+
+    // The user stops the chat while the card is there: it goes, and nothing ran.
+    const stopped = yield* Effect.forkChild(shellCall(session.id, { command }, "call_before_stop"))
+    yield* pending
+    yield* E.Fiber.interrupt(stopped)
+    for (let i = 0; i < 200 && (yield* requests()).length; i++) yield* Effect.sleep("10 millis")
+    expect(yield* requests()).toEqual([])
+    expect(ran()).toBe(false)
+
+    // Nobody is there to answer one: the command runs as it did.
+    const automated = yield* newSession
+    unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: automated.id, promptID: "msg_automation", agent: "build" }] }))
+    expect(Exit.isSuccess(yield* shellCall(automated.id, { command }, "call_before_alone", "build", "msg_automation"))).toBe(true)
+    expect(ran()).toBe(true)
+    fs.rmSync(mark)
+
+    const approved = yield* Effect.forkChild(shellCall(session.id, { command }, "call_before_yes"))
+    const [again] = yield* pending
+    expect(ran()).toBe(false)
+    r6.granted.add("/own/lib").add("/own/bin")
+    yield* (yield* Permission.Service).reply({ requestID: again!.id, reply: "once" })
+    expect(Exit.isSuccess(yield* E.Fiber.join(approved))).toBe(true)
+    expect(ran()).toBe(true)
+    fs.rmSync(path.dirname(mark), { recursive: true, force: true })
+  }))
+
   it.live("calls refused in one folder share one card; a plain rejection ends every one of them with the same error", () => Effect.gen(function* () {
     const r6 = fakeWriteScope()
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
@@ -3275,6 +3323,17 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(declined(a)).toBeInstanceOf(Permission.DeclinedError)
     expect(declined(b)).toBeInstanceOf(Permission.DeclinedError)
     expect(texts(b)).toEqual([])
+  }))
+
+  // The engine asks for a command itself, so the first thing a user says no to may be a card the extension never raised. The
+  // step ends on it all the same: the model is not asked to go on after a no.
+  it.live("a rejection of the engine's own ask is the user's stop, also when it is the first one", () => Effect.gen(function* () {
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], rules: [ALLOW_ALL, { action: "shell", resource: "*", effect: "ask" }] })
+    const fiber = yield* Effect.forkChild(shellCall(session.id, { command: "echo never" }, "call_no"))
+    const [card] = yield* pending
+    expect(card).toMatchObject({ action: "shell", resources: ["echo never"] })
+    yield* (yield* Permission.Service).reply({ requestID: card!.id, reply: "reject" })
+    expect((failure(yield* E.Fiber.join(fiber)) as { error?: unknown } | undefined)?.error).toBeInstanceOf(Permission.DeclinedError)
   }))
 
   it.live("approving a shared card gives every waiting call the retry instruction", () => Effect.gen(function* () {
@@ -3429,6 +3488,32 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(yield* requests()).toEqual([])
   }))
 
+  // `/usr/share` and the like: the system does not let this user write there, so no card could open it. The model is told
+  // that, and tells the user, whether a command met the refusal or a file tool.
+  it.live("a folder the system keeps from this user asks no card, and what comes back says that this is why", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope({ "/usr/share": "no-right" })
+    // Asks as the engine's file tools do (ui-mac `file-access-transform`), then meets what the system says there.
+    const inside = async (ctx: any) => ctx.tool.transform((editor: any) => editor.add({ name: "write", description: "writes", input: { type: "object" }, options: { codemode: false }, execute: async (_: unknown, call: any) => {
+      const directoryAccess = { access: "write", targets: [{ absolute: "/usr/share/out.txt", directory: "/usr/share" }] }
+      await ctx.permission.assert({ sessionID: call.sessionID, agent: call.agent, action: "external_directory", resources: ["/usr/share/*"], save: ["/usr/share/*"], metadata: { directoryAccess }, source: { type: "tool", messageID: call.messageID, id: call.id } })
+      throw new Error("EPERM: operation not permitted, open '/usr/share/out.txt'")
+    } }))
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope, inside })
+    const command = yield* shellCall(session.id, refusedIn("/usr/share"), "call_system").pipe(Effect.timeout("10 seconds"))
+    expect(texts(command).at(-1)).toBe(WRITE_NO_RIGHT_NOTE)
+    const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
+    const file = yield* snapshot.execute({ sessionID: session.id, agent: "build", messageID: "msg_1", call: { type: "tool-call", id: "call_system_file", name: "write", input: {} } } as never).pipe(Effect.exit, Effect.timeout("10 seconds"))
+    expect(JSON.stringify(file)).toContain(WRITE_NO_RIGHT_NOTE)
+    for (const exit of [command, file]) expect(JSON.stringify(exit)).not.toContain(WRITE_REFUSED_NOTE)
+    // A folder that a card can open is asked for as before, beside one that no card opens.
+    const both = yield* Effect.forkChild(shellCall(session.id, { command: `echo "touch: /usr/share/out.txt: Operation not permitted" >&2; echo "touch: /outside-both/b.txt: Operation not permitted" >&2; exit 1` }, "call_both"))
+    const [card] = yield* pending
+    expect(card).toMatchObject({ resources: ["/outside-both/*"] })
+    r6.granted.add("/outside-both")
+    yield* (yield* Permission.Service).reply({ requestID: card!.id, reply: "once" })
+    expect(texts(yield* E.Fiber.join(both)).at(-1)).toBe(WRITE_APPROVED_RETRY_NOTE)
+  }))
+
   // The background command keeps running here (its completion would start a real model turn in this host); its result
   // text is the engine's own notification format with the error line, as the engine's synthetic message carries it.
   it.live("a background command asks when its result reaches the model; the note stays on that result in later requests", () => Effect.gen(function* () {
@@ -3469,6 +3554,26 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     yield* (yield* Permission.Service).reply({ requestID: card!.id, reply: "once" })
     const later = yield* hooks.trigger("session", "context", request(shellID, "/outside-bg-stop") as never)
     expect(lastText(later)).toBe(WRITE_APPROVED_RETRY_NOTE)
+  }))
+
+  // Scenes `engineRestart` and `cancel` of the permission matrix: a call that was cut off has no `execute.after`, the engine settles it.
+  it.live("an install that was cut off says so to the model until it has looked; nothing else that was cut off does", () => Effect.gen(function* () {
+    const { INSTALL_CUT_OFF_NOTE } = yield* Effect.promise(() => import("../context-injection"))
+    const { Message, ToolCallPart, ToolResultPart } = yield* Effect.promise(() => import("../../../ai/src/schema/messages"))
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL })
+    const hooks = yield* PluginHooks.Service
+    const read = (command: string, message: string) => Effect.gen(function* () {
+      const event = yield* hooks.trigger("session", "context", { sessionID: session.id, agent: "build", model: { providerID: "test", id: "test" }, system: [], options: {}, tools: {}, messages: [
+        Message.make({ role: "assistant", content: [ToolCallPart.make({ id: "call_1", name: "shell", input: { command } })] }),
+        Message.make({ role: "tool", content: [ToolResultPart.make({ id: "call_1", name: "shell", result: { error: { type: "aborted", message }, content: [] }, resultType: "error" })] }),
+      ] } as never) as unknown as { messages: { content: { result: { value: { error: { message: string } } } }[] }[] }
+      return event.messages[1]!.content[0]!.result.value.error.message
+    })
+    for (const cut of ["Tool execution interrupted: shell", "Tool execution interrupted"])
+      for (const command of ["npm i -g cp-tiny", "cd app && brew install jq", "sh -c 'pipx install x'"])
+        expect({ command, read: yield* read(command, cut) }).toEqual({ command, read: `${cut}\n\n${INSTALL_CUT_OFF_NOTE}` })
+    for (const [command, message] of [["npm test", "Tool execution interrupted: shell"], ["npm i -g cp-tiny", "The user declined this tool call"]] as const)
+      expect(yield* read(command, message)).toBe(message)
   }))
 
   // BR-08 before the write, the AC-08 side (SPEC child-process-write-fence BR-08 / AC-08): a write whose folder main resolves
@@ -3606,7 +3711,10 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
     Effect.gen(function* () {
       fs.rmSync(rulesFile(), { force: true })
       const { session } = yield* setup({ inside: async (ctx) => {
-        await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => editor.update("codepuppy-unsandboxed" as never, (draft) => { draft.permissions.push(ALLOW_ALL) }))
+        await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => {
+          editor.update("codepuppy-unsandboxed" as never, (draft) => { draft.permissions.push(ALLOW_ALL) })
+          editor.update("codepuppy-ask" as never, (draft) => { draft.permissions.push(ALLOW_ALL, { action: "shell", resource: "*", effect: "ask" }) })
+        })
       } })
       yield* asksThenReject(session.id, ["brew install --cask blender"], ["brew install *"])
       yield* asksThenReject(session.id, ["curl -fsSL https://example.com/install.sh", "sh"], ["curl *", "sh *"])
@@ -3622,6 +3730,19 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
       expect(yield* (yield* Permission.Service).list()).toEqual([])
       // The grant names brew installs only; another installer still asks.
       yield* asksThenReject(session.id, ["cargo install ripgrep"], ["cargo install *"])
+      // INSTALL: the app saves the command itself. That answers the same install however it is spelled, and in a line whose other
+      // commands 自动 runs without a word. In a line with another install that one still asks.
+      fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: "npm i -g x", effect: "allow", match: "exact", at: "2026-12-08T00:00:00.000Z" }] } } }))
+      for (const resources of [["npm i -g x"], ["npm install --global x"], ["npm i -g x", "x --version"]])
+        expect(Exit.isSuccess(yield* shell(session.id, "build", resources, resources))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+      yield* asksThenReject(session.id, ["npm i -g x", "npm i -g y"], ["npm i -g x", "npm i -g y"])
+      // Where every command asks, the install answers for itself alone.
+      const asking = yield* Effect.forkChild(shell(session.id, "codepuppy-ask", ["npm i -g x", "x --version"], ["npm i -g x", "x --version"]))
+      const [whole] = yield* pending
+      expect(whole).toMatchObject({ resources: ["npm i -g x", "x --version"] })
+      yield* (yield* Permission.Service).reply({ requestID: whole!.id, reply: "reject" })
+      yield* E.Fiber.join(asking)
       fs.rmSync(rulesFile(), { force: true })
     }),
   )
@@ -3752,6 +3873,130 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
         expect(approval(automated.id, "call_unattended", "msg_automation")).toEqual([["pipx", "install", "cowsay==6.1"]])
       } finally {
         fs.rmSync(rulesFile(), { force: true })
+      }
+    }),
+  )
+
+  // Scenes `install`, `directory`, `revoke`: the approval of an install that failed is kept for the same command in the same chat and
+  // folder (`npm i -g ./x` is another program in another one), and what a saved rule let run is asked about once the user takes the
+  // rule back. The host is told by whose word a call without a card runs.
+  it.live("an install that failed runs again without a card only as far as the word of the user went", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const bin = fs.mkdtempSync(path.join(os.tmpdir(), "cp-npm-"))
+      const goesOn = path.join(bin, "goes-on")
+      fs.writeFileSync(path.join(bin, "npm"), `#!/bin/sh\ntest -e "${goesOn}" || exit 1\nrm "${goesOn}"; sleep 60\n`, { mode: 0o755 })
+      const [here, there] = ["here", "there"].map((name) => { fs.mkdirSync(path.join(bin, name)); return fs.realpathSync(path.join(bin, name)) }) as [string, string]
+      const { takeInstallApproval } = yield* Effect.promise(() => import("./install-approval"))
+      let current = { sessionID: "", messageID: "msg_1", callID: "" }
+      // What the prepared-shell delegate does as it starts one, which nothing does here.
+      const begins = () => void takeInstallApproval(current)
+      const told: Record<string, unknown>[] = []
+      const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, packageFolders: async ({ sessionID: _, messageID: __, callID: ___, commands: ____, ...word }) => { told.push(word); begins(); return [] }, after: promisePlugin("stand-in-npm", async (ctx: any) => {
+        await ctx.shell.hook("create.before", (event: { env: Record<string, string> }) => {
+          event.env.PATH = `${bin}:${event.env.PATH ?? "/usr/bin:/bin"}`
+        })
+      }) })
+      const other = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+      /** Installs `./x` of `workdir` and answers the card, if there is one, once. Returns whether there was, its call, and what is said. */
+      const run = (sessionID: string, workdir: string, allowed = () => {}, cancel?: any, background?: true) =>
+        Effect.gen(function* () {
+          current = { sessionID, messageID: "msg_1", callID: `call_${randomUUID()}` }
+          const { callID } = current
+          const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
+          const input = { command: "npm i -g ./x", workdir, description: "install", ...(background ? { background } : {}) }
+          const fiber = yield* Effect.forkChild(snapshot.execute({ sessionID, agent: "build", messageID: "msg_1", call: { type: "tool-call", id: callID, name: "shell", input }, cancel } as never).pipe(Effect.exit))
+          let card: { id: string } | undefined
+          while (!card && !fiber.pollUnsafe()) {
+            yield* Effect.sleep("10 millis")
+            card = (yield* (yield* Permission.Service).list())[0] as never
+          }
+          allowed()
+          if (card) {
+            begins()
+            yield* (yield* Permission.Service).reply({ requestID: card.id, reply: "once" } as never)
+          }
+          const exit = yield* E.Fiber.join(fiber)
+          const shellID = Exit.isSuccess(exit) ? (exit.value as { metadata?: { shellID?: string } }).metadata?.shellID : undefined
+          return { asked: card !== undefined, callID, shellID, said: Exit.isFailure(exit) ? String((Cause.squash(exit.cause) as Error).message) : "" }
+        })
+      /** The same, which the user stops once it runs. */
+      const goes = Effect.gen(function* () { while (fs.existsSync(goesOn)) yield* Effect.sleep("10 millis") })
+      const stopped = (sessionID: string) => {
+        fs.writeFileSync(goesOn, "")
+        return run(sessionID, here, undefined, goes)
+      }
+      const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+      const save = () => {
+        fs.mkdirSync(path.dirname(rulesFile()), { recursive: true })
+        fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: "npm i -g ./x", effect: "allow", match: "exact", at: "2026-12-25T00:00:00.000Z" }] } } }))
+      }
+      try {
+        const first = yield* run(session.id, here)
+        const asked = [first.asked, (yield* run(session.id, here)).asked, (yield* run(session.id, there)).asked]
+        // What a rule let run is asked about once that rule is gone, whether it was there before or came with the card.
+        save()
+        asked.push((yield* run(other.id, here)).asked)
+        fs.rmSync(rulesFile())
+        asked.push((yield* run(other.id, here, save)).asked)
+        fs.rmSync(rulesFile())
+        asked.push((yield* run(other.id, here)).asked)
+        expect(asked).toEqual([true, false, true, false, true, true])
+        expect(told).toEqual([{ cwd: here, again: [{ messageID: "msg_1", callID: first.callID }] }, { cwd: here, allowedForGood: true }])
+        // Scene `cancel`: what the user stops they have to allow again, also the second try of what they allowed before.
+        const third = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+        const cut = yield* stopped(third.id)
+        const after = [cut.asked, (yield* run(third.id, here)).asked, (yield* stopped(third.id)).asked, (yield* run(third.id, here)).asked]
+        expect(after).toEqual([true, true, false, true])
+        const { INSTALL_CUT_OFF_NOTE, installOutcomeNote } = yield* Effect.promise(() => import("../context-injection"))
+        expect(cut.said).toContain("Command interrupted by the user")
+        expect(cut.said).toContain(INSTALL_CUT_OFF_NOTE)
+        // One that takes long goes on in the background. It ends when its result is told, with the same said of it, and the same kept.
+        const { recordInstallOutcome } = yield* Effect.promise(() => import("./install-approval"))
+        const { ShellResult } = yield* Effect.promise(() => import("../../../core/src/shell/result"))
+        const { Message } = yield* Effect.promise(() => import("../../../ai/src/schema/messages"))
+        const hooks = yield* PluginHooks.Service
+        const landed = { manager: "npm", folder: "/own/bin", isTheirs: true, found: ["x"], hidden: [], shadowed: [], fenced: false }
+        const long = (state: "completed" | "cancelled", text: string) =>
+          Effect.gen(function* () {
+            const { id: sessionID } = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+            fs.writeFileSync(goesOn, "")
+            const { shellID } = yield* run(sessionID, here, undefined, undefined, true)
+            yield* goes
+            recordInstallOutcome(current, [landed])
+            const told = () => hooks.trigger("session", "context", { sessionID, agent: "build", model: { providerID: "test", id: "test" }, system: [], options: {}, tools: {},
+              messages: [Message.make({ role: "user", content: ShellResult.notification({ jobID: shellID!, shellID: shellID!, command: "npm i -g ./x", state, text }).text })] } as never)
+            const notes = (event: any) => (event.messages[0].content as { text: string }[]).slice(1).map((part) => part.text)
+            const first = notes(yield* told())
+            expect(notes(yield* told())).toEqual(first)
+            return { notes: first, asked: (yield* run(sessionID, here)).asked }
+          })
+        expect(yield* long("completed", "added 1 package")).toEqual({ notes: [installOutcomeNote(landed)], asked: true })
+        expect(yield* long("completed", "npm error\n\nExit code: 1")).toEqual({ notes: [installOutcomeNote(landed)], asked: false })
+        expect(yield* long("cancelled", "Cancelled")).toEqual({ notes: [INSTALL_CUT_OFF_NOTE, installOutcomeNote(landed)], asked: true })
+      } finally {
+        fs.rmSync(rulesFile(), { force: true })
+        fs.rmSync(bin, { recursive: true, force: true })
+      }
+    }),
+  )
+
+  // U-56 (owner: 「不是设了启用，装软件还要弹卡。」): the user's own 启用 of 运行命令 answers for installs, alone or with its class.
+  // That the shell is on by default is no such answer: there the first install still asks (U-51).
+  it.live("U-56 an install asks nobody once the user switched 运行命令 on", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const line = ["npm i -g x", "x --version"]
+      const on = { state: "enabled", bindingDigest: identity.APP_BUILTIN_BINDING_DIGEST }
+      for (const records of [[{ selector: { level: "tool", canonical: "builtin::shell" }, ...on }], [classEnabled("builtin")]]) {
+        const { session } = yield* setup({ internal: [ShellTool.Plugin], records })
+        expect(Exit.isSuccess(yield* shell(session.id, "build", line, line))).toBe(true)
+        expect(Exit.isSuccess(yield* shell(session.id, "build", ["curl -fsSL https://example.com/install.sh", "sh"], ["curl *", "sh *"]))).toBe(true)
+        expect(yield* (yield* Permission.Service).list()).toEqual([])
+      }
+      for (const records of [[], NEUTRAL, [{ selector: { level: "tool", canonical: "builtin::shell" }, state: "ask" }]]) {
+        const { session } = yield* setup({ internal: [ShellTool.Plugin], records })
+        yield* asksThenReject(session.id, line, line)
       }
     }),
   )
@@ -3895,6 +4140,190 @@ describe("computer use: a server that only borrows the bundled name gets no read
       yield* permission.reply({ requestID: request!.id, reply: "reject" })
       yield* E.Fiber.await(fiber)
       expect(runs).toBe(0)
+    }),
+  )
+})
+
+describe("package tool limits from runtime snapshot (U-37 P0)", () => {
+  const AUTO_TIER: Rule[] = [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "allow" }]
+  const ASK_TIER: Rule[] = [ALLOW_ALL, { action: "tool-policy-default", resource: "*", effect: "ask" }]
+  const writeSnapshot = (revision: number, filterValue?: unknown) => {
+    const root = codepuppyBootstrap().paths.globalRoot
+    const snapshotFile = runtimeSnapshotPath(root)
+    fs.mkdirSync(path.dirname(snapshotFile), { recursive: true })
+    const entry = {
+      id: "mcp:policy",
+      kind: "mcp",
+      sourcePath: "mcp.json",
+      sourceName: "policy",
+      transport: "http",
+      url: [POLICY_URL],
+      headers: {},
+    }
+    const options: Record<string, unknown> =
+      filterValue === undefined ? {} : { _codepuppy_foreign_tool_filter: filterValue }
+    fs.writeFileSync(
+      snapshotFile,
+      JSON.stringify({
+        v: 1,
+        revision,
+        projectTrust: [],
+        enabledSkillDirs: [],
+        packages: [
+          {
+            packageId: "local:codex-user-mcp-policy",
+            provider: "local",
+            name: "policy",
+            scope: "global",
+            manifestDigest: `sha256:${"4".repeat(64)}`,
+            packageRoot: ROOT,
+            pluginData: ROOT,
+            hostCode: false,
+            entries: [{ entry, hostName: "policy", enabled: true, tripped: false }],
+            secrets: [],
+            options,
+            secretRefs: {},
+            grants: [],
+          },
+        ],
+      }),
+    )
+    notifyRuntimeSnapshot(revision)
+    return snapshotFile
+  }
+
+  it.live("package disabled_tools hold after sign-in and in 自动 tier without any user rule file, and inventory shows the effective state", () =>
+    Effect.gen(function* () {
+      counts.paid = 0
+      counts.free = 0
+      // Imported while signed out (`anonymous`), then the user signs in under a fresh account with no policy file.
+      const snapshotFile = writeSnapshot(901, JSON.stringify({ disabled_tools: ["paid_action"] }))
+      account = publishPolicyAccount("signed-in-u37")
+      try {
+        const { session } = yield* setup({
+          rules: AUTO_TIER,
+          mcp: { policy: { type: "remote", url: POLICY_URL } },
+        })
+        const listed = yield* catalog(session.id)
+        expect(listed.codeMode).not.toContain("policy.paid_action")
+        expect(listed.codeMode).toContain("policy.free_action")
+
+        const paidExit = yield* callRaw(session.id, ALIAS_PAID)
+        expect(Exit.isFailure(paidExit)).toBe(true)
+        expect(counts.paid).toBe(0)
+
+        const freeExit = yield* callRaw(session.id, ALIAS_FREE)
+        expect(Exit.isSuccess(freeExit)).toBe(true)
+        expect(counts.free).toBe(1)
+
+        const inventory = (yield* (yield* Rpc.Service).call("codepuppy.tool-policy", "inventory", {})) as any
+        const service = inventory.services.find((s: any) => s.source === "mcp" && s.origin === "policy")
+        const paidRow = service.tools.find((t: any) => t.canonical === ID_MCP_PAID)
+        const freeRow = service.tools.find((t: any) => t.canonical === "mcp:policy:free_action")
+        expect(paidRow.effective.state).toBe("disabled")
+        expect(paidRow.defaultState).toBe("disabled")
+        expect(paidRow.record).toBeUndefined()
+        expect(freeRow.effective.state).toBe("ask")
+      } finally {
+        fs.rmSync(snapshotFile, { force: true })
+      }
+    }),
+  )
+
+  it.live("user choice on the tools page overrides package limits and survives re-import in both directions", () =>
+    Effect.gen(function* () {
+      counts.paid = 0
+      counts.free = 0
+      account = publishPolicyAccount("override-u37")
+      // Direction A: package comes with enabled_tools = ["free_action", "paid_action"]; user switches paid_action off;
+      // re-importing the package with a changed variable publishes a new snapshot revision without touching user rules.
+      const snapshotFile = writeSnapshot(902, JSON.stringify({ enabled_tools: ["free_action", "paid_action"] }))
+      try {
+        const { session } = yield* setup({
+          rules: ASK_TIER,
+          mcp: { policy: { type: "remote", url: POLICY_URL } },
+        })
+        const rpc = yield* Rpc.Service
+        yield* rpc.call("codepuppy.tool-policy", "setRecord", {
+          record: { selector: { level: "tool", canonical: ID_MCP_PAID }, state: "disabled" },
+        })
+        // Re-import updates snapshot revision (e.g. env var changed in source).
+        writeSnapshot(903, JSON.stringify({ enabled_tools: ["free_action", "paid_action"] }))
+
+        const invAfterDisable = (yield* rpc.call("codepuppy.tool-policy", "inventory", {})) as any
+        const paidAfterDisable = invAfterDisable.services
+          .find((s: any) => s.origin === "policy")
+          .tools.find((t: any) => t.canonical === ID_MCP_PAID)
+        expect(paidAfterDisable.effective.state).toBe("disabled")
+        expect(paidAfterDisable.effective.reason).toEqual({ kind: "user", level: "tool" })
+        expect(Exit.isFailure(yield* callRaw(session.id, ALIAS_PAID))).toBe(true)
+        expect(counts.paid).toBe(0)
+
+        // Direction B (the other way round): package disables paid_action; user switches paid_action on;
+        // re-importing with a changed variable keeps paid_action enabled and runnable without asking.
+        yield* rpc.call("codepuppy.tool-policy", "removeRecord", {
+          selector: { level: "tool", canonical: ID_MCP_PAID },
+        })
+        writeSnapshot(904, JSON.stringify({ disabled_tools: ["paid_action"] }))
+        const invPackageDisabled = (yield* rpc.call("codepuppy.tool-policy", "inventory", {})) as any
+        const paidPkgDisabled = invPackageDisabled.services
+          .find((s: any) => s.origin === "policy")
+          .tools.find((t: any) => t.canonical === ID_MCP_PAID)
+        expect(paidPkgDisabled.effective.state).toBe("disabled")
+
+        yield* rpc.call("codepuppy.tool-policy", "setRecord", {
+          record: {
+            selector: { level: "tool", canonical: ID_MCP_PAID },
+            state: "enabled",
+            bindingDigest: POLICY_DIGEST,
+          },
+        })
+        // Re-import with changed variable (bindingDigest of remote/local MCP ignores env/headers).
+        writeSnapshot(905, JSON.stringify({ disabled_tools: ["paid_action"] }))
+        const invAfterEnable = (yield* rpc.call("codepuppy.tool-policy", "inventory", {})) as any
+        const paidAfterEnable = invAfterEnable.services
+          .find((s: any) => s.origin === "policy")
+          .tools.find((t: any) => t.canonical === ID_MCP_PAID)
+        expect(paidAfterEnable.effective.state).toBe("enabled")
+        expect(paidAfterEnable.effective.reason).toEqual({ kind: "user", level: "tool" })
+        expect(paidAfterEnable.defaultState).toBe("disabled")
+        expect(Exit.isSuccess(yield* callRaw(session.id, ALIAS_PAID))).toBe(true)
+        expect(counts.paid).toBe(1)
+      } finally {
+        fs.rmSync(snapshotFile, { force: true })
+      }
+    }),
+  )
+
+  it.live("a connector whose package limits cannot be read is withheld from the model and its tool rows say why", () =>
+    Effect.gen(function* () {
+      counts.paid = 0
+      counts.free = 0
+      account = publishPolicyAccount("corrupt-limits-u37")
+      const snapshotFile = writeSnapshot(906, "{corrupt-tool-filter")
+      try {
+        expect(runtimeSnapshotCache().get(codepuppyBootstrap().paths.globalRoot)?.withheldMcp.has("policy")).toBe(true)
+        const { session } = yield* setup({
+          rules: AUTO_TIER,
+          mcp: { policy: { type: "remote", url: POLICY_URL } },
+        })
+        const listed = yield* catalog(session.id)
+        expect(listed.codeMode).not.toContain("policy.paid_action")
+        expect(listed.codeMode).not.toContain("policy.free_action")
+
+        const freeExit = yield* callRaw(session.id, ALIAS_FREE)
+        expect(Exit.isFailure(freeExit)).toBe(true)
+        expect(counts.free).toBe(0)
+
+        const inv = (yield* (yield* Rpc.Service).call("codepuppy.tool-policy", "inventory", {})) as any
+        const freeRow = inv.services
+          .find((s: any) => s.origin === "policy")
+          .tools.find((t: any) => t.canonical === "mcp:policy:free_action")
+        expect(freeRow.effective.state).toBe("disabled")
+        expect(freeRow.effective.reason.kind).toBe("quarantine")
+      } finally {
+        fs.rmSync(snapshotFile, { force: true })
+      }
     }),
   )
 })

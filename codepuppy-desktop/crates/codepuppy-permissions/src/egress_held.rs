@@ -1,0 +1,848 @@
+//! State machine of outbound connections held at the egress proxies (SPEC-tool-network-egress).
+//!
+//! Takes proxy identities, destinations, site documents, running session work and monotonic/UTC time,
+//! and answers with gate verdicts, open card facts, engine side-notices and pass log records.
+//! Waiting threads, loopback sockets and document writes stay in the host adapter.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{
+    AccountEpoch, ApprovalRequestId, CanonicalToolId, DecisionId, EngineGeneration, IdError, ToolOrigin,
+};
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
+use codepuppy_contracts::primitives::{EpochFence, LeaseId, UtcTimestamp};
+
+use crate::egress_cua::{EgressDestination, EgressError, EgressPolicy, PassBasis};
+use crate::egress_documents::{EgressLogRecord, EgressPassBasis, EgressPassRecord, EgressSitesDocument};
+use crate::egress_notice::{EgressNotice, EgressTold, EgressWord};
+use crate::fingerprint::{ApprovalAction, ApprovalFacts};
+use crate::network_activity::RunningWork;
+use crate::rules::{RuleEffect, SavedAt};
+
+/// How long a held connection waits for the user (45 s). Then it is refused, never let through.
+pub const HELD_CONNECTION_MILLIS: u64 = 45_000;
+
+/// Names `host` and `port` as an approval card and settings row show them.
+pub fn egress_place(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// A connection the egress proxy holds until the user decides about its destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldConnection {
+    pub request: ApprovalRequestId,
+    pub destination: EgressDestination,
+    /// True while no chat runs tools in the engine (SPEC-tool-network-egress AC-14).
+    pub idle: bool,
+}
+
+impl HeldConnection {
+    pub fn title(&self) -> String {
+        egress_place(self.destination.host(), self.destination.port())
+    }
+
+    pub fn facts(&self) -> Result<ApprovalFacts, IdError> {
+        Ok(ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin::network")?,
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::NetworkTunnel { destination: self.destination.clone() },
+            normalized_resources: vec![self.title()],
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: None,
+        })
+    }
+}
+
+/// The `(account_epoch, engine_generation)` identity of an egress proxy lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EgressProxyIdentity {
+    pub account_epoch: AccountEpoch,
+    pub engine_generation: EngineGeneration,
+}
+
+impl EgressProxyIdentity {
+    /// Account-scoped fence for "for this run" egress leases (SPEC-tool-network-egress BR-04/BR-14/AC-18):
+    /// leases survive engine generation replacements and clear only on account change, explicit revoke or quit.
+    pub const fn account_fence(self) -> EpochFence {
+        EpochFence {
+            account_epoch: self.account_epoch,
+            engine_generation: EngineGeneration::new(0),
+            workspace_id: None,
+        }
+    }
+}
+
+/// Domain verdict for an outbound connection at a served proxy slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldGateVerdict {
+    Approved,
+    AllowPublic,
+    NeedsApproval { host: String, port: u16 },
+    DenyUnregistered,
+    DenyUser,
+    DenyTimeout,
+    DenyUnavailable,
+}
+
+/// What the user let through for this application run under the active account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunGrant {
+    pub lease: LeaseId,
+    pub destination: EgressDestination,
+    pub at: UtcTimestamp,
+}
+
+/// Aggregated connections to one destination that a tier let through without asking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassedDestination {
+    pub host: String,
+    pub port: u16,
+    pub count: usize,
+    pub first: SavedAt,
+    pub last: SavedAt,
+}
+
+/// Aggregates pass log records by `(host, port)` in deterministic order.
+pub fn summarize_passes<'a>(records: impl IntoIterator<Item = &'a EgressPassRecord>) -> Vec<PassedDestination> {
+    let mut passes: BTreeMap<(String, u16), PassedDestination> = BTreeMap::new();
+    for record in records {
+        let (host, port, at) = (record.host().to_owned(), record.port(), record.at().clone());
+        let known = passes.entry((host.clone(), port)).or_insert_with(|| PassedDestination {
+            host,
+            port,
+            count: 0,
+            first: at.clone(),
+            last: at.clone(),
+        });
+        known.count += 1;
+        known.first = known.first.clone().min(at.clone());
+        known.last = known.last.clone().max(at);
+    }
+    passes.into_values().collect()
+}
+
+/// The question about one destination, and the connections that wait for its answer.
+struct Question {
+    held: HeldConnection,
+    told: EgressTold,
+    proxy: usize,
+    fence: EgressProxyIdentity,
+    waiting: usize,
+    /// True once at least one open chat has been shown a card for this question (`network-egress-approval.ts:294`).
+    seen: bool,
+    allowed: Option<bool>,
+    decided_at: Option<MonotonicInstant>,
+}
+
+/// One proxy slot's seen identity and account-scoped policy.
+struct ServedProxy {
+    /// Latest `(account_epoch, engine_generation)` accepted on this proxy (rejects stale engines).
+    seen_fence: EgressProxyIdentity,
+    /// Site rules and "for this run" leases; scoped to `account_epoch` so leases outlive engine restarts.
+    policy: EgressPolicy,
+}
+
+/// Which running engine hears side-notices about unapproved connections on its proxy, and what runs in it.
+struct Hearer {
+    engine: EngineGeneration,
+    proxy: usize,
+    running: Vec<RunningWork>,
+}
+
+impl Hearer {
+    fn hear(
+        &self,
+        proxy: usize,
+        fence: EgressProxyIdentity,
+        told: &mut EgressTold,
+        word: EgressWord,
+    ) -> Option<EgressNotice> {
+        ((proxy, fence.engine_generation) == (self.proxy, self.engine)).then(|| told.say(word, &self.running)).flatten()
+    }
+}
+
+/// Pure state machine of held outbound connections, proxy policies, site rules and engine notices.
+#[derive(Default)]
+pub struct EgressState {
+    served: Vec<ServedProxy>,
+    hearer: Option<Hearer>,
+    /// `None` until the sites document was read, and while it cannot be.
+    sites: Option<EgressSitesDocument>,
+    questions: Vec<Question>,
+    /// The engine that said last whether connections pass without a question, and why they do.
+    vouching: Option<EngineGeneration>,
+    basis: Option<EgressPassBasis>,
+    basis_at: Option<MonotonicInstant>,
+    has_running_work: bool,
+    passes: u64,
+    approvals: u64,
+    /// Counts changes of what the settings page lists.
+    revision: u64,
+}
+
+impl EgressState {
+    pub const fn sites(&self) -> Option<&EgressSitesDocument> {
+        self.sites.as_ref()
+    }
+
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub const fn bump_revision(&mut self) {
+        self.revision += 1;
+    }
+
+    pub const fn served_len(&self) -> usize {
+        self.served.len()
+    }
+
+    /// Total number of connections currently waiting across all open questions.
+    pub fn waiting_count(&self) -> usize {
+        self.questions.iter().map(|question| question.waiting).sum()
+    }
+
+    /// Registers a new served proxy slot under `fence`, seeded with any adopted site rules.
+    pub fn register_proxy(&mut self, fence: EgressProxyIdentity) -> Result<usize, EgressError> {
+        let rules: Vec<_> =
+            self.sites.iter().flat_map(|sites| sites.sites()).filter_map(|record| record.site.rule().ok()).collect();
+        let policy = EgressPolicy::new(fence.account_fence(), rules, u32::MAX)?;
+        let index = self.served.len();
+        self.served.push(ServedProxy { seen_fence: fence, policy });
+        Ok(index)
+    }
+
+    /// What the policy says about `destination` for a lease of `fence`, without asking anybody.
+    pub fn judge(
+        &mut self,
+        proxy: usize,
+        fence: EgressProxyIdentity,
+        destination: &EgressDestination,
+    ) -> HeldGateVerdict {
+        let vouched = self.basis.is_some();
+        let Some(served) = self.served.get_mut(proxy) else {
+            return HeldGateVerdict::DenyUnregistered;
+        };
+        if fence > served.seen_fence {
+            served.seen_fence = fence;
+        }
+        if served.seen_fence != fence {
+            return HeldGateVerdict::DenyUnregistered;
+        }
+        let run_fence = fence.account_fence();
+        if run_fence.account_epoch > served.policy.fence().account_epoch {
+            served.policy.advance_fence(run_fence);
+        }
+        match served.policy.effective_effect(destination) {
+            Some(RuleEffect::Allow) => HeldGateVerdict::Approved,
+            Some(RuleEffect::Deny) => HeldGateVerdict::DenyUser,
+            Some(RuleEffect::Ask) | None if served.policy.is_approved(destination) => HeldGateVerdict::Approved,
+            Some(RuleEffect::Ask) | None if vouched => HeldGateVerdict::AllowPublic,
+            Some(RuleEffect::Ask) | None => {
+                HeldGateVerdict::NeedsApproval { host: destination.host().to_owned(), port: destination.port() }
+            }
+        }
+    }
+
+    fn is_open(&self, question: &Question, open_fences: &[EgressProxyIdentity]) -> bool {
+        question.allowed.is_none() && open_fences.get(question.proxy).copied() == Some(question.fence)
+    }
+
+    fn say(&mut self, request: &ApprovalRequestId, word: EgressWord) -> Vec<EgressNotice> {
+        let Self { hearer: Some(hearer), questions, .. } = self else { return Vec::new() };
+        questions
+            .iter_mut()
+            .filter(|question| &question.held.request == request)
+            .filter_map(|question| hearer.hear(question.proxy, question.fence, &mut question.told, word))
+            .collect()
+    }
+
+    fn leave(&mut self, request: &ApprovalRequestId, open_fences: &[EgressProxyIdentity]) {
+        for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
+            question.waiting = question.waiting.saturating_sub(1);
+        }
+        self.questions.retain(|question| {
+            question.waiting > 0
+                || (question.seen
+                    && question.allowed.is_none()
+                    && open_fences.get(question.proxy).copied() == Some(question.fence))
+        });
+    }
+
+    fn settle_allowed(&mut self, now: MonotonicInstant, open_fences: &[EgressProxyIdentity]) -> Vec<EgressNotice> {
+        let mut waiterless = Vec::new();
+        for question in &mut self.questions {
+            if question.allowed.is_some() {
+                continue;
+            }
+            let Some(served) = self.served.get(question.proxy) else { continue };
+            if open_fences.get(question.proxy).copied() != Some(question.fence) {
+                continue;
+            }
+            let destination = &question.held.destination;
+            let allowed = served.policy.effective_effect(destination) == Some(RuleEffect::Allow)
+                || served.policy.is_approved(destination);
+            if allowed {
+                question.allowed = Some(true);
+                question.decided_at.get_or_insert(now);
+                if question.waiting == 0 {
+                    waiterless.push(question.held.request.clone());
+                }
+            }
+        }
+        let mut notices = Vec::new();
+        for request in waiterless {
+            notices.extend(self.say(&request, EgressWord::Allowed));
+        }
+        self.questions.retain(|question| question.waiting > 0 || (question.seen && question.allowed.is_none()));
+        notices
+    }
+
+    /// Adopts `sites` as the remembered site rules in force, withdrawing any removed site and settling
+    /// newly covered open questions.
+    pub fn adopt(
+        &mut self,
+        sites: EgressSitesDocument,
+        now: MonotonicInstant,
+        open_fences: &[EgressProxyIdentity],
+    ) -> Vec<EgressNotice> {
+        let known = self.sites.iter().flat_map(|known| known.sites());
+        let gone = known.filter(|known| !sites.sites().iter().any(|kept| kept.site == known.site));
+        let gone: Vec<_> = gone.filter_map(|record| record.site.rule().ok()).collect();
+        for served in &mut self.served {
+            for site in &gone {
+                served.policy.withdraw_site(site);
+            }
+            for rule in sites.sites().iter().filter_map(|record| record.site.rule().ok()) {
+                served.policy.set_rule(rule);
+            }
+        }
+        self.sites = Some(sites);
+        let notices = self.settle_allowed(now, open_fences);
+        self.revision += 1;
+        notices
+    }
+
+    /// Open questions waiting for the user under `open_fences`, oldest first.
+    pub fn held(&self, open_fences: &[EgressProxyIdentity]) -> Vec<HeldConnection> {
+        let idle = !self.has_running_work;
+        self.questions
+            .iter()
+            .filter(|question| self.is_open(question, open_fences))
+            .map(|question| HeldConnection { idle, ..question.held.clone() })
+            .collect()
+    }
+
+    /// Like [`Self::held`], marking open questions as seen when at least one chat is showing cards.
+    pub fn held_for(&mut self, has_shown_chat: bool, open_fences: &[EgressProxyIdentity]) -> Vec<HeldConnection> {
+        if has_shown_chat {
+            for question in &mut self.questions {
+                if question.allowed.is_none() && open_fences.get(question.proxy).copied() == Some(question.fence) {
+                    question.seen = true;
+                }
+            }
+        }
+        self.held(open_fences)
+    }
+
+    /// Lets the connections of `request` through for this run, settling covered open questions.
+    pub fn allow(
+        &mut self,
+        request: &ApprovalRequestId,
+        destination: &EgressDestination,
+        decision: DecisionId,
+        clock: &dyn ClockPort,
+        open_fences: &[EgressProxyIdentity],
+    ) -> (bool, Vec<EgressNotice>) {
+        let now = clock.monotonic();
+        if self.served.iter().any(|served| served.policy.effective_effect(destination) == Some(RuleEffect::Allow)) {
+            for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
+                question.allowed = Some(true);
+                question.decided_at.get_or_insert(now);
+            }
+            let notices = self.settle_allowed(now, open_fences);
+            self.revision += 1;
+            return (true, notices);
+        }
+        let held = self.questions.iter().position(|question| &question.held.request == request);
+        let open = held.filter(|index| self.questions.get(*index).is_some_and(|held| self.is_open(held, open_fences)));
+        let Some((index, proxy, fence)) =
+            open.and_then(|index| self.questions.get(index).map(|held| (index, held.proxy, held.fence)))
+        else {
+            return (false, Vec::new());
+        };
+        self.approvals += 1;
+        let lease = LeaseId::new(self.approvals);
+        self.judge(proxy, fence, destination);
+        let approved = self.served.get_mut(proxy).is_some_and(|served| {
+            let run_fence = fence.account_fence();
+            served.policy.approve_once(lease, destination, decision, &run_fence, clock).is_ok()
+        });
+        if approved && let Some(question) = self.questions.get_mut(index) {
+            question.allowed = Some(true);
+            question.decided_at.get_or_insert(now);
+            let notices = self.settle_allowed(now, open_fences);
+            self.revision += 1;
+            return (true, notices);
+        }
+        (approved, Vec::new())
+    }
+
+    /// Refuses the connections of `request`. Subsequent connections to the destination ask again.
+    pub fn deny(&mut self, request: &ApprovalRequestId, now: MonotonicInstant) {
+        for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
+            if question.allowed.is_none() {
+                question.allowed = Some(false);
+                question.decided_at = Some(now);
+            }
+        }
+        self.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
+        self.revision += 1;
+    }
+
+    /// Withdraws a single "for this run" approval lease across served proxies.
+    pub fn withdraw_lease(&mut self, lease: LeaseId) {
+        for served in &mut self.served {
+            served.policy.release(lease);
+        }
+        self.revision += 1;
+    }
+
+    /// Clears every in-memory "for this run" egress pass and open question (data clear).
+    pub fn clear_this_run(&mut self) {
+        for served in &mut self.served {
+            served.policy.clear_passes();
+        }
+        self.questions.clear();
+        self.basis = None;
+        self.basis_at = None;
+        self.has_running_work = false;
+        self.revision += 1;
+    }
+
+    /// Advances every served proxy's policy fence to `account_epoch`, revoking all "for this run"
+    /// passes and open questions of the previous account across engine and terminal proxies alike.
+    pub fn account_changed(&mut self, account_epoch: AccountEpoch) {
+        let fence = EpochFence { account_epoch, engine_generation: EngineGeneration::new(0), workspace_id: None };
+        for served in &mut self.served {
+            if account_epoch > served.policy.fence().account_epoch {
+                served.policy.advance_fence(fence.clone());
+            }
+        }
+        self.questions.retain(|question| question.fence.account_epoch >= account_epoch);
+        self.basis = None;
+        self.basis_at = None;
+        self.has_running_work = false;
+        self.revision += 1;
+    }
+
+    /// Updates whether unapproved public connections pass under `engine`'s session permission tier.
+    /// Returns `true` when `engine` is current (`>= vouching`), ignoring stale engines.
+    pub fn set_pass_basis(
+        &mut self,
+        engine: EngineGeneration,
+        basis: Option<EgressPassBasis>,
+        now: MonotonicInstant,
+    ) -> bool {
+        if Some(engine) < self.vouching {
+            return false;
+        }
+        let was_some = self.basis.is_some();
+        if self.vouching != Some(engine) && basis.is_none() {
+            self.has_running_work = false;
+        }
+        self.vouching = Some(engine);
+        self.basis = basis;
+        if self.basis.is_none() {
+            self.basis_at = None;
+        } else if !was_some {
+            self.basis_at = Some(now);
+        }
+        true
+    }
+
+    /// Registers `generation` on `proxy` as the engine that hears side-notices when it is at least as
+    /// new as any previous listener.
+    pub fn hear_on(&mut self, proxy: usize, generation: EngineGeneration) -> bool {
+        let is_latest = self.hearer.as_ref().is_none_or(|hearer| hearer.engine <= generation);
+        if proxy < self.served.len() && is_latest {
+            self.hearer = Some(Hearer { engine: generation, proxy, running: Vec::new() });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn hearing_engine(&self) -> Option<EngineGeneration> {
+        self.hearer.as_ref().map(|hearer| hearer.engine)
+    }
+
+    /// Updates the work running in `engine` and emits `Waiting` notices for newly joined work on open questions.
+    pub fn set_running(
+        &mut self,
+        engine: EngineGeneration,
+        work: Vec<RunningWork>,
+        open_fences: &[EgressProxyIdentity],
+    ) -> Vec<EgressNotice> {
+        if self.vouching.is_none_or(|vouching| engine >= vouching) {
+            self.has_running_work = !work.is_empty();
+        }
+        let Some(hearer) = self.hearer.as_mut().filter(|hearer| hearer.engine == engine) else {
+            return Vec::new();
+        };
+        hearer.running = work;
+        let held = self.held(open_fences);
+        let mut notices = Vec::new();
+        for connection in held {
+            notices.extend(self.say(&connection.request, EgressWord::Waiting));
+        }
+        notices
+    }
+
+    /// Enters or joins an open question for `(proxy, fence, destination)`, emitting its initial `Waiting` notice.
+    pub fn begin_hold(
+        &mut self,
+        proxy: usize,
+        fence: EgressProxyIdentity,
+        destination: &EgressDestination,
+        open_fences: &[EgressProxyIdentity],
+        mint_request: impl FnOnce() -> Option<ApprovalRequestId>,
+    ) -> Option<(ApprovalRequestId, Vec<EgressNotice>)> {
+        let same = |question: &Question| {
+            question.proxy == proxy && question.fence == fence && question.held.destination == *destination
+        };
+        let open = self.questions.iter().position(|held| same(held) && self.is_open(held, open_fences));
+        let request = if let Some(question) = open.and_then(|index| self.questions.get_mut(index)) {
+            question.waiting += 1;
+            question.held.request.clone()
+        } else {
+            let request = mint_request()?;
+            let held = HeldConnection {
+                request: request.clone(),
+                destination: destination.clone(),
+                idle: !self.has_running_work,
+            };
+            let told = EgressTold::new(request.clone(), destination.clone());
+            self.questions.push(Question {
+                held,
+                told,
+                proxy,
+                fence,
+                waiting: 1,
+                seen: false,
+                allowed: None,
+                decided_at: None,
+            });
+            request
+        };
+        let notices = self.say(&request, EgressWord::Waiting);
+        Some((request, notices))
+    }
+
+    /// Evaluates one step of a waiting connection at `now` (`started` + 45 s deadline, client `wanted`,
+    /// user answer and current policy). Returns `None` while the connection must keep waiting; when settled,
+    /// leaves the question and returns `(verdict, notices)`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one poll step compares request, proxy identity, destination and time"
+    )]
+    pub fn poll_hold(
+        &mut self,
+        request: &ApprovalRequestId,
+        proxy: usize,
+        fence: EgressProxyIdentity,
+        destination: &EgressDestination,
+        started: MonotonicInstant,
+        now: MonotonicInstant,
+        wanted: bool,
+        open_fences: &[EgressProxyIdentity],
+    ) -> Option<(HeldGateVerdict, Vec<EgressNotice>)> {
+        let deadline_nanos = HELD_CONNECTION_MILLIS * 1_000_000;
+        let question = self.questions.iter().find(|question| &question.held.request == request);
+        let expired = now.saturating_elapsed_since(started) >= deadline_nanos;
+        let within_deadline = |at: Option<MonotonicInstant>| {
+            !expired || at.is_some_and(|at| at.saturating_elapsed_since(started) < deadline_nanos)
+        };
+        let has_question = question.is_some();
+        let decided_at = question.and_then(|question| question.decided_at);
+        let answer = question.map_or(Some(false), |question| question.allowed);
+        let is_last = question.is_none_or(|question| question.waiting == 1);
+        let judged = self.judge(proxy, fence, destination);
+        let verdict = match (answer, judged) {
+            _ if !wanted => Some(HeldGateVerdict::DenyUnregistered),
+            (Some(false), _) => Some(if has_question && within_deadline(decided_at) {
+                HeldGateVerdict::DenyUser
+            } else if expired {
+                HeldGateVerdict::DenyTimeout
+            } else {
+                HeldGateVerdict::DenyUser
+            }),
+            (_, HeldGateVerdict::NeedsApproval { .. }) => expired.then_some(HeldGateVerdict::DenyTimeout),
+            (_, HeldGateVerdict::AllowPublic) => Some(if within_deadline(self.basis_at) {
+                HeldGateVerdict::AllowPublic
+            } else {
+                HeldGateVerdict::DenyTimeout
+            }),
+            (_, decided) => Some(if within_deadline(decided_at) { decided } else { HeldGateVerdict::DenyTimeout }),
+        }?;
+        let notices = match verdict {
+            // It gave up by itself. Others may still wait for the answer.
+            HeldGateVerdict::DenyUnregistered if !is_last => Vec::new(),
+            HeldGateVerdict::DenyUser => self.say(request, EgressWord::UserDenied),
+            HeldGateVerdict::DenyUnregistered | HeldGateVerdict::DenyTimeout | HeldGateVerdict::DenyUnavailable => {
+                self.say(request, EgressWord::TimedOut)
+            }
+            HeldGateVerdict::Approved | HeldGateVerdict::AllowPublic | HeldGateVerdict::NeedsApproval { .. } => {
+                self.say(request, EgressWord::Allowed)
+            }
+        };
+        self.leave(request, open_fences);
+        Some((verdict, notices))
+    }
+
+    /// Side-notice when a tunnel is refused because it leads to a non-public network or this computer.
+    pub fn leads_astray(
+        &self,
+        proxy: usize,
+        fence: EgressProxyIdentity,
+        request: ApprovalRequestId,
+        destination: EgressDestination,
+        is_this_computer: bool,
+    ) -> Option<EgressNotice> {
+        let word = if is_this_computer { EgressWord::ThisComputer } else { EgressWord::NonPublic };
+        self.hearer.as_ref()?.hear(proxy, fence, &mut EgressTold::new(request, destination), word)
+    }
+
+    /// Mints the numbered pass log record for a connection vouched by the active session permission basis.
+    pub fn record_pass(
+        &mut self,
+        run: [u8; 16],
+        destination: &EgressDestination,
+        unseen_end: bool,
+        now_utc: UtcTimestamp,
+    ) -> Option<(u64, EgressLogRecord)> {
+        let basis = self.basis.clone()?;
+        self.passes += 1;
+        let at = SavedAt::from_utc(now_utc);
+        let record = EgressPassRecord::new(run, self.passes, at, destination, &basis);
+        let record = if unseen_end { record.to_an_unseen_end() } else { record };
+        Some((self.passes, EgressLogRecord::Pass(record)))
+    }
+
+    /// Active "for this run" approval grants matching each served proxy's current account epoch.
+    pub fn this_run_grants(&self, open_fences: &[EgressProxyIdentity]) -> Vec<RunGrant> {
+        self.served
+            .iter()
+            .enumerate()
+            .filter(|(index, served)| {
+                open_fences
+                    .get(*index)
+                    .is_some_and(|current| served.policy.fence().account_epoch == current.account_epoch)
+            })
+            .flat_map(|(_, served)| served.policy.passes())
+            .filter(|pass| matches!(pass.basis, PassBasis::Approval { .. }))
+            .map(|pass| RunGrant { lease: pass.lease, destination: pass.destination.clone(), at: pass.issued_at })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+    use codepuppy_contracts::ports::ManualClock;
+
+    use super::*;
+    use crate::egress_documents::{EgressPassSession, EgressPassTier, EgressSessionRef, EgressSite};
+    use crate::network_activity::WorkKind;
+
+    const F1: EgressProxyIdentity =
+        EgressProxyIdentity { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+    const F2: EgressProxyIdentity =
+        EgressProxyIdentity { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(2) };
+    const ACCT2: EgressProxyIdentity =
+        EgressProxyIdentity { account_epoch: AccountEpoch::new(2), engine_generation: EngineGeneration::new(3) };
+
+    fn clock() -> ManualClock {
+        ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000))
+    }
+
+    fn dest(host: &str, port: u16) -> EgressDestination {
+        EgressDestination::new(host, port).unwrap()
+    }
+
+    fn req(id: &str) -> ApprovalRequestId {
+        ApprovalRequestId::new(id).unwrap()
+    }
+
+    fn dec(id: &str) -> DecisionId {
+        DecisionId::new(id).unwrap()
+    }
+
+    fn work(shell: &str) -> RunningWork {
+        let directory = CanonicalDirectory::new("/work").unwrap();
+        let session = EgressSessionRef { generation: 1, session: SessionId::new("ses_a").unwrap(), directory };
+        RunningWork::new(WorkKind::Shell(shell.to_owned()), session)
+    }
+
+    #[test]
+    fn shared_question_this_run_survival_across_engine_restart_and_clearing_on_account_or_reset() {
+        let clock = clock();
+        let mut state = EgressState::default();
+        assert_eq!(state.register_proxy(F1), Ok(0));
+        let api = dest("api.example.com", 443);
+        let open = [F1];
+
+        assert_eq!(
+            state.judge(0, F1, &api),
+            HeldGateVerdict::NeedsApproval { host: String::from("api.example.com"), port: 443 }
+        );
+        let started = clock.monotonic();
+        let (r1, _) = state.begin_hold(0, F1, &api, &open, || Some(req("net_1"))).unwrap();
+        let (r2, _) = state.begin_hold(0, F1, &api, &open, || Some(req("net_2"))).unwrap();
+        assert_eq!((r1.as_str(), r2.as_str(), state.waiting_count()), ("net_1", "net_1", 2));
+        assert_eq!(state.held_for(true, &open).len(), 1);
+        assert!(state.held(&open)[0].idle, "no running work yet => idle flag set");
+        assert_eq!(state.poll_hold(&r1, 0, F1, &api, started, clock.monotonic(), true, &open), None);
+
+        // Allowing once lets both waiting connections through and survives engine generation F2, not port 80 or stale F1.
+        assert_eq!(state.allow(&r1, &api, dec("dec_1"), &clock, &open), (true, Vec::new()));
+        for _ in 0..2 {
+            assert_eq!(
+                state.poll_hold(&r1, 0, F1, &api, started, clock.monotonic(), true, &open),
+                Some((HeldGateVerdict::Approved, Vec::new()))
+            );
+        }
+        assert!(matches!(state.judge(0, F1, &dest("api.example.com", 80)), HeldGateVerdict::NeedsApproval { .. }));
+        assert_eq!(state.judge(0, F2, &api), HeldGateVerdict::Approved, "ThisRun survives engine replacement");
+        assert_eq!(state.judge(0, F1, &api), HeldGateVerdict::DenyUnregistered, "stale engine refused");
+        assert_eq!(state.this_run_grants(&[F2]).len(), 1);
+
+        // Account change revokes ThisRun across proxies.
+        state.account_changed(ACCT2.account_epoch);
+        assert!(matches!(state.judge(0, ACCT2, &api), HeldGateVerdict::NeedsApproval { .. }));
+        assert!(state.this_run_grants(&[ACCT2]).is_empty());
+
+        // Data clear (`clear_this_run`) revokes ThisRun under the same account.
+        let (r3, _) = state.begin_hold(0, ACCT2, &api, &[ACCT2], || Some(req("net_3"))).unwrap();
+        assert!(state.allow(&r3, &api, dec("dec_2"), &clock, &[ACCT2]).0);
+        assert_eq!(state.judge(0, ACCT2, &api), HeldGateVerdict::Approved);
+        state.clear_this_run();
+        assert!(matches!(state.judge(0, ACCT2, &api), HeldGateVerdict::NeedsApproval { .. }));
+    }
+
+    #[test]
+    fn deadline_45s_refuses_expired_connection_even_on_late_answer_and_keeps_seen_card_for_next_try() {
+        let clock = clock();
+        let mut state = EgressState::default();
+        state.register_proxy(F1).unwrap();
+        let open = [F1];
+        let late = dest("late.example.com", 443);
+
+        // 1) Seen card stays open after 45s timeout and after short client disconnect; unseen card leaves.
+        let t0 = clock.monotonic();
+        let (r_unseen, _) =
+            state.begin_hold(0, F1, &dest("unseen.example.com", 443), &open, || Some(req("net_u"))).unwrap();
+        assert_eq!(
+            state.poll_hold(&r_unseen, 0, F1, &dest("unseen.example.com", 443), t0, t0, false, &open),
+            Some((HeldGateVerdict::DenyUnregistered, Vec::new()))
+        );
+        assert!(state.held(&open).is_empty(), "unseen card drops once waiter disconnects");
+
+        let (r_seen, _) = state.begin_hold(0, F1, &late, &open, || Some(req("net_s"))).unwrap();
+        state.held_for(true, &open);
+        clock.advance_millis(44_999);
+        assert_eq!(state.poll_hold(&r_seen, 0, F1, &late, t0, clock.monotonic(), true, &open), None);
+        clock.advance_millis(1);
+
+        // Answer arrives AT 45,000ms (after deadline) BEFORE waiting connection polls: old connection MUST time out,
+        // while the site/lease counts for the next try!
+        let mut sites = EgressSitesDocument::default();
+        sites.remember(EgressSite::of(late.host()).unwrap(), SavedAt::from_utc(clock.now_utc()));
+        state.adopt(sites, clock.monotonic(), &open);
+        assert_eq!(
+            state.poll_hold(&r_seen, 0, F1, &late, t0, clock.monotonic(), true, &open),
+            Some((HeldGateVerdict::DenyTimeout, Vec::new())),
+            "late answer at/after 45s deadline must never let expired connection through"
+        );
+        assert_eq!(state.judge(0, F1, &late), HeldGateVerdict::Approved, "late Always counts for next try");
+    }
+
+    #[test]
+    fn waiterless_card_settles_on_site_allow_and_only_current_engine_hears_own_proxy_notices() {
+        let clock = clock();
+        let mut state = EgressState::default();
+        state.register_proxy(F1).unwrap();
+        state.register_proxy(F1).unwrap();
+        let open = [F1, F1];
+        assert!(state.hear_on(0, F1.engine_generation));
+        assert!(!state.hear_on(0, EngineGeneration::new(0)), "stale engine never overwrites hearer");
+        assert!(state.set_running(F1.engine_generation, vec![work("w1")], &open).is_empty());
+
+        let a = dest("a.example.com", 443);
+        let t0 = clock.monotonic();
+        let (ra, notices) = state.begin_hold(0, F1, &a, &open, || Some(req("net_a"))).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].word, EgressWord::Waiting);
+        state.held_for(true, &open);
+
+        // Second program joins while waiting -> hears Waiting.
+        let joined = state.set_running(F1.engine_generation, vec![work("w1"), work("w2")], &open);
+        assert_eq!((joined.len(), joined[0].to.len()), (1, 2));
+
+        // Client disconnects early (`wanted == false`) -> waiterless seen card stays open.
+        assert_eq!(
+            state.poll_hold(&ra, 0, F1, &a, t0, t0, false, &open),
+            Some((
+                HeldGateVerdict::DenyUnregistered,
+                vec![EgressNotice {
+                    request: ra.clone(),
+                    destination: a.clone(),
+                    word: EgressWord::TimedOut,
+                    to: joined[0].to.clone(),
+                }]
+            ))
+        );
+        assert_eq!(state.held(&open).len(), 1, "waiterless seen card stays open");
+
+        // Adopting `example.com` settles waiterless card `a.example.com` and emits Allowed!
+        let mut sites = EgressSitesDocument::default();
+        sites.remember(EgressSite::of("b.example.com").unwrap(), SavedAt::from_utc(clock.now_utc()));
+        let settled = state.adopt(sites, clock.monotonic(), &open);
+        assert_eq!(settled.len(), 1);
+        assert_eq!((settled[0].request.as_str(), settled[0].word), ("net_a", EgressWord::Allowed));
+        assert!(state.held(&open).is_empty());
+
+        // Terminal proxy (slot 1) emits no engine notice; engine proxy (slot 0) emits NonPublic/ThisComputer.
+        assert_eq!(state.leads_astray(1, F1, req("net_t"), a.clone(), false), None);
+        assert_eq!(state.leads_astray(0, F1, req("net_e"), a, true).map(|n| n.word), Some(EgressWord::ThisComputer));
+    }
+
+    #[test]
+    fn pass_basis_vouches_within_deadline_and_mints_summarized_pass_records() {
+        let clock = clock();
+        let mut state = EgressState::default();
+        state.register_proxy(F1).unwrap();
+        let session = EgressSessionRef {
+            generation: 1,
+            session: SessionId::new("ses_1").unwrap(),
+            directory: CanonicalDirectory::new("/work").unwrap(),
+        };
+        let basis = EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Allow }], 1);
+        assert!(state.set_pass_basis(F1.engine_generation, basis, clock.monotonic()));
+        assert!(!state.set_pass_basis(EngineGeneration::new(0), None, clock.monotonic()), "stale engine ignored");
+
+        let pub_dest = dest("cdn.test", 443);
+        assert_eq!(state.judge(0, F1, &pub_dest), HeldGateVerdict::AllowPublic);
+        let (n1, rec1) = state.record_pass([3; 16], &pub_dest, false, clock.now_utc()).unwrap();
+        clock.advance_millis(5_000);
+        let (n2, rec2) = state.record_pass([3; 16], &pub_dest, true, clock.now_utc()).unwrap();
+        assert_eq!((n1, n2), (1, 2));
+        let summary = summarize_passes([rec1.as_pass().unwrap(), rec2.as_pass().unwrap()]);
+        assert_eq!(summary.len(), 1);
+        assert_eq!((summary[0].host.as_str(), summary[0].port, summary[0].count), ("cdn.test", 443, 2));
+        assert!(summary[0].first < summary[0].last);
+    }
+}

@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+  <meta charset="utf-8" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="stylesheet" href="page.css" />
+  <template id="player">
+    <div class="bar">
+      <button type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path class="play" d="M7 4.5v15a.8.8 0 0 0 1.2.7l12.2-7.5a.8.8 0 0 0 0-1.4L8.2 3.8A.8.8 0 0 0 7 4.5z" /><path class="pause" d="M7 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM15 4h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z" /></svg>
+      </button>
+      <span class="now">0:00</span>
+      <div class="track" role="slider" tabindex="0" aria-valuemin="0"><i></i><b></b></div>
+      <span class="end">0:00</span>
+    </div>
+  </template>
+  <figure></figure>
+  <script src="page.js"></script>
+</html>

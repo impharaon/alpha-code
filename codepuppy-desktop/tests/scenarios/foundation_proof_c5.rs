@@ -43,7 +43,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{
     AccountId, ApprovalRequestId, ApprovalScope, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose,
     MessageId, ServerOwner, SessionId, WindowId,
@@ -55,18 +55,19 @@ use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, MutationFailure, Redacted, RevisionToken, Sha256Digest,
 };
-use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
+use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_desktop::application::SidecarAnswers;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
-use codepuppy_desktop::runtime::{ResourceKind, ShutdownReport, StartFailure, StopReport};
+use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics, ShutdownReport, StartFailure, StopReport};
 use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostSeams, Surface, WINDOW_SIZE, WindowShell, compose_for_profile,
 };
@@ -86,8 +87,8 @@ use codepuppy_ui::approval_part_key;
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{COMPOSER, TIER_BUTTON};
-use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
+use feature_conversation::{COMPOSER, TIER_BUTTON, TIERS};
+use feature_settings::FeatureAction as SettingsAction;
 use production::*;
 use serde_json::{Value, json};
 use sockets::*;
@@ -392,6 +393,10 @@ impl EngineActivatorPort for Observed {
         self.activator.watch_losses(watcher);
     }
 
+    fn report_to(&self, diagnostics: Arc<RuntimeDiagnostics>) {
+        self.activator.report_to(diagnostics);
+    }
+
     fn leave_through(&self, egress: Arc<EngineEgress>) {
         self.activator.leave_through(egress);
     }
@@ -404,8 +409,12 @@ impl EngineActivatorPort for Observed {
         self.activator.answer_with(answers);
     }
 
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        self.activator.refresh_models(instance)
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        self.activator.is_behind(instance, aspect)
+    }
+
+    fn refresh_models(&self, instance: EngineInstanceId) {
+        self.activator.refresh_models(instance);
     }
 }
 
@@ -573,6 +582,7 @@ impl Machine {
             Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config, instance.ownership()).unwrap());
         let observed = Observed { activator: Arc::clone(&activator), traffic: Arc::clone(&self.traffic) };
         let seams = HostSeams {
+            system: SystemPorts::default(),
             engine: Some(Arc::new(observed)),
             // The ids the application mints; the engine takes them as they are.
             ids: Arc::new(TimestampedIdMint::new(fixtures::NOW_MS, 0xc5)),
@@ -596,26 +606,6 @@ impl Machine {
         catalog["pricing_basis_model_id"] = json!("fable");
         catalog["data"] = json!([model]);
         write(composition.layout.path(LayoutKey::LiveModels), catalog.to_string().as_bytes());
-    }
-
-    /// The same, and the last of them had an engine for the account that signs in here: which models it has
-    /// is known before the next one starts.
-    fn ran_before_with_an_engine(&mut self) {
-        self.ran_before();
-        let (host, activator) = self.start();
-        let mut desk = Desk::new(host, self);
-        let window = desk.open(Surface::Models);
-        desk.settle();
-        desk.begin_chat(self, window);
-        desk.until("the models of the engine", |desk| {
-            desk.host.models_snapshot().engine.facts != EngineModelFacts::NotReady
-                && desk.host.pending_background_jobs() == 0
-        });
-        sign_out(&desk.host, desk.id(window));
-        let (report, _) = desk.end(PATIENCE);
-        assert_eq!(report.owned_children_remaining, 0);
-        drop((desk, activator));
-        self.traffic = Arc::default();
     }
 
     /// How many processes of this machine run this engine.
@@ -738,25 +728,12 @@ impl Desk {
 
     /// Picks `tier` next to the composer of `window`. The next prompt goes out in it.
     fn choose_tier(&mut self, window: usize, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
+        let choice = format!("{TIERS}#{}", PermissionTier::ALL.iter().position(|offered| *offered == tier).unwrap());
         self.press(window, TIER_BUTTON);
         self.turn();
-        self.press(window, choice);
+        press_only(self.rt(window), &choice);
         self.turn();
-        assert!(!self.drawn(window, choice), "the selector closes with the choice");
-    }
-
-    /// The key of the option of the list `key` that `window` shows as `text`.
-    fn option(&self, window: usize, key: &str, text: &str) -> String {
-        let options = self.windows[window].1.elements().into_iter();
-        let options = options.filter(|info| info.key.as_deref().is_some_and(|own| own.split('#').next() == Some(key)));
-        let mut said = options.filter(|info| [&info.text, &info.label].into_iter().flatten().any(|said| said == text));
-        said.next().and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"))
+        assert!(!self.drawn(window, &choice), "the selector closes with the choice");
     }
 
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
@@ -783,11 +760,14 @@ impl Desk {
 
     /// The texts of the conversation `window` shows, as drawn.
     fn rows(&self, window: usize) -> Vec<String> {
-        let row = |key: &str| key.starts_with("conversation/item-") && key.ends_with(":body");
+        // The answers are of one paragraph, which is one block.
+        let row =
+            |key: &str| key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body");
         let elements = self.windows[window].1.elements().into_iter();
         let rows = elements.filter(|info| info.key.as_deref().is_some_and(row) && !info.exiting);
-        let rows: BTreeMap<_, _> = rows.map(|info| (info.key, info.text.or(info.label).unwrap_or_default())).collect();
-        rows.into_values().collect()
+        let mut rows: Vec<_> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
+        rows.dedup_by(|row, before| row.0 == before.0);
+        rows.into_iter().map(|(_, text)| text).collect()
     }
 
     fn frame_waits(&self) -> (u64, u64) {
@@ -795,9 +775,16 @@ impl Desk {
         (diagnostics.frame().sync_network(), diagnostics.frame().blocking_io())
     }
 
-    /// The first frame is drawn and what the data root holds was restored after it.
+    /// The first frame is drawn, what the data root holds was restored after it, and the engine that is warmed
+    /// up then runs and said what it has to say. The traffic counts from here on.
     fn settle(&mut self) {
         self.until("the restore", |desk| desk.host.schedule_l2_restore() && desk.host.pending_background_jobs() == 0);
+        self.until("the warm-up", |desk| {
+            desk.traffic.stream_said("connected") == 1 && desk.host.pending_background_jobs() == 0
+        });
+        assert_eq!(self.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+        assert_eq!(self.traffic.starts.swap(0, Ordering::SeqCst), 1, "one engine is warmed up");
+        self.traffic.stream.lock().unwrap().clear();
     }
 }
 
@@ -841,11 +828,10 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     let (host, activator) = machine.start();
     let settings_file = machine.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
     let mut desk = Desk::new(host, &machine);
+    // An engine is warmed up once the start is over; nothing here asks for one.
     let quiet = |desk: &Desk| {
         assert_eq!(desk.frame_waits(), (0, 0));
-        assert_eq!(desk.host.resource_states(ResourceKind::Engine), []);
-        assert!(activator.process(EnginePurpose::Interactive).is_none());
-        assert_eq!(machine.engine_processes(), 0);
+        assert!(engine_asked_for(&desk.host).iter().all(|reason| *reason == ActivationReason::Prewarm));
     };
 
     // L0, L1: a first frame, and one of a second window. No file, network or engine is behind them.
@@ -854,6 +840,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     assert_eq!(desk.host.runtime_diagnostics().phase(), StartupPhase::L1);
     let chat = desk.open_in(Surface::Conversation, (1280.0, 720.0));
     quiet(&desk);
+    assert_eq!((engine_asked_for(&desk.host), machine.engine_processes()), (Vec::new(), 0));
     desk.settle();
     let before = shown_settings(&desk, settings);
     assert_eq!((before.1, before.2), (PromptDelivery::Queue, 14));
@@ -868,9 +855,8 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
 
     // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
     // largest one. A press waits for no file, and no size is one the window cannot leave again.
-    desk.press(settings, "settings/followup-steer");
-    desk.press(settings, "settings/tab-appearance");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    desk.press(settings, "settings/followup#1");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
     for size in [8, 72, 17] {
         scroll_to(desk.rt(settings), "settings/font-size");
         type_font_size(desk.rt(settings), size);
@@ -879,8 +865,8 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         desk.turn();
         assert_eq!(shown_settings(&desk, settings).2, size);
     }
-    scroll_to(desk.rt(settings), "settings/font-size-decrease");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    scroll_to(desk.rt(settings), "settings/font-size:less");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
 
     let mut expected = CodePuppySettings::default();
     expected.general.followup = PromptDelivery::Steer;
@@ -903,6 +889,11 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         let presented = desk.host.presented(desk.id(window)).unwrap();
         assert_eq!(presented.theme.tokens.body_font_size, 17, "window {window}");
     }
+    let says_saved = |drawn: &Drawn| drawn.text.as_deref() == Some("Saved");
+    machine.outside.clock.advance_millis(2_000);
+    desk.until("the end of what the rows say about their change", |desk| {
+        !rendered(&desk.windows[settings].1).iter().any(says_saved)
+    });
     let pages = preference_pages(&mut desk, settings);
 
     // What was a window's own still is.
@@ -918,16 +909,14 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
     drop(desk);
     drop(activator);
-    let (host, activator) = machine.start();
+    let (host, _activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
     let window = desk.open(Surface::Settings);
     desk.settle();
     assert_eq!(shown_settings(&desk, window), (committed.clone(), PromptDelivery::Steer, 17));
     assert_eq!(preference_pages(&mut desk, window), pages, "the controls are drawn as they were left");
-    assert_eq!(desk.frame_waits(), (0, 0));
-    assert!(activator.process(EnginePurpose::Interactive).is_none());
-    assert_eq!(machine.engine_processes(), 0);
-    println!("path A: settings.json ui revision {:?} -> {committed:?}, engine processes 0, frame waits 0", before.0);
+    quiet(&desk);
+    println!("path A: settings.json ui revision {:?} -> {committed:?}, no engine asked, frame waits 0", before.0);
 }
 
 // ── path B: a conversation ──────────────────────────────────────────────────────────────────
@@ -937,29 +926,42 @@ const UNTOUCHED: &str = "window 2 untouched";
 
 #[test]
 fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back() {
-    let mut machine = Machine::new("c5-conversation");
-    machine.ran_before_with_an_engine();
+    let machine = Machine::new("c5-conversation");
+    machine.ran_before();
     let traffic = Arc::clone(&machine.traffic);
     let (host, activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
-    let dormant = |desk: &Desk, phase: StartupPhase| {
+    let dormant = |desk: &Desk, phase: StartupPhase, states: &[RuntimeState]| {
         assert_eq!(desk.host.runtime_diagnostics().phase(), phase);
-        assert_eq!(desk.host.resource_states(ResourceKind::Engine), [], "{phase:?}");
+        assert_eq!(desk.host.resource_states(ResourceKind::Engine), states, "{phase:?}");
         assert!(activator.process(EnginePurpose::Interactive).is_none(), "{phase:?}");
         assert_eq!(machine.engine_processes(), 0, "{phase:?}");
     };
 
-    // L0 to L2: two windows on a real folder, somebody signed in, a model picked. No engine runs.
-    dormant(&desk, StartupPhase::L0);
+    // L0 to L2: two windows on a real folder. No engine runs.
+    dormant(&desk, StartupPhase::L0, &[]);
     let first = desk.open(Surface::Models);
-    dormant(&desk, StartupPhase::L1);
+    dormant(&desk, StartupPhase::L1, &[]);
     let second = desk.open(Surface::Conversation);
+    dormant(&desk, StartupPhase::L2, &[]);
+    // The one that is warmed up afterwards is for nobody signed in and ends with the sign-in. The list of the
+    // models asks the next one what the account has. That one ends as nobody uses it, and what it said stays:
+    // a message is typed without another.
     desk.settle();
     desk.begin_chat(&machine, first);
     let (one, two) = (desk.id(first), desk.id(second));
+    desk.until("the models of the account", |desk| {
+        desk.traffic.stream_said("connected") == 1
+            && desk.host.resource_states(ResourceKind::Engine) == [RuntimeState::Ready]
+            && desk.host.pending_background_jobs() == 0
+    });
+    engine_idles_out(&desk.host, &machine.outside);
+    assert_eq!(traffic.starts.swap(0, Ordering::SeqCst), 1);
+    traffic.stream.lock().unwrap().clear();
     desk.compose(first, "你好", " foundation proof 🐶");
     assert_eq!(desk.host.draft(one), TYPED);
-    dormant(&desk, StartupPhase::L2);
+    dormant(&desk, StartupPhase::L3, &[RuntimeState::Dormant]);
+    assert_eq!(engine_asked_for(&desk.host), [ActivationReason::Prewarm, ActivationReason::CapabilityDiscovery]);
     assert!(machine.model.requests().is_empty());
 
     // Send. The press is over while the engine still starts, and the other window takes a draft.
@@ -972,7 +974,8 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     desk.turn();
     assert_eq!(text_of(&desk.windows[second].1, &format!("{COMPOSER}:text")).as_deref(), Some(UNTOUCHED));
     assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Starting], "nothing waited for it");
-    assert_eq!(desk.host.draft(one), TYPED, "a draft leaves its window when the engine has it");
+    assert_eq!(desk.host.draft(one), "", "a message leaves the composer at the press");
+    assert_eq!(on_its_way(&desk.host, one), [TYPED]);
     assert_eq!(desk.frame_waits(), (0, 0));
 
     let idle = |desk: &Desk| desk.idle(first);
@@ -1189,8 +1192,12 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
     let window = desk.open(Surface::Models);
     desk.settle();
     let platform_at = |desk: &mut Desk, model: &Model| {
-        let action = SettingsAction::SetEndpoint(EndpointKind::Platform, Some(model.origin()));
-        desk.host.settings_action(desk.id(window), action).unwrap();
+        let settings = machine.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
+        let stored = std::fs::read(&settings).ok().map(|stored| serde_json::from_slice(&stored).unwrap());
+        let mut document: serde_json::Value = stored.unwrap_or_else(|| json!({ "v": 1, "ui": {} }));
+        document["endpoints"] = json!({ "platform": model.origin() });
+        write(&settings, document.to_string().as_bytes());
+        desk.host.settings_action(desk.id(window), SettingsAction::Reload).unwrap();
         desk.until("the endpoint", |desk| desk.host.pending_settings_writes() == 0);
         assert_eq!(desk.host.resolve_endpoints().unwrap().preferred.platform.as_str(), model.origin());
     };
@@ -1213,7 +1220,7 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
 
     // The credential is renewed: the engine that runs sends the new one.
     let generation = account.snapshot().credential_generation;
-    let renewal = account.begin_or_join_renewal(epoch, fixtures::MODEL_INVOKE, generation).unwrap();
+    let renewal = account.begin_or_join_renewal(epoch, generation).unwrap();
     let RenewalAction::Initiate { ticket_id, .. } = renewal else { panic!("{renewal:?}") };
     let renewed = RenewalOutcome::Renewed { credentials: fixtures::issued("renewed"), discovery: None };
     account.settle_renewal(ticket_id, epoch, renewed).unwrap();
@@ -1294,8 +1301,13 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
     assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);
 
     // One item at most: the project's own comes first.
-    let one = desk.option(settings, "settings/memory-max-items-option", "1");
-    desk.set(settings, "settings/tab-memory", &one);
+    desk.press(settings, "settings/memory-max-items");
+    for key in [Key::Backspace, Key::Text("1".into()), Key::Enter] {
+        desk.rt(settings).key(KeyEvent { key, mods: Mods::NONE });
+        desk.turn();
+    }
+    desk.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
+    desk.turn();
     assert_eq!(desk.host.settings_snapshot().ui.unwrap().value.memory.max_items, 1);
     assert_eq!(told(&mut desk, "three", "reply-three"), [PROJECT_MEMORY]);
 
@@ -1411,7 +1423,6 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
 /// very conversation that runs. The settings page has no switch for it.
 #[test]
 fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer() {
-    const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
     let machine = Machine::new("c5-switches");
     machine.ran_before();
     let layout = machine.root.compose().layout;
@@ -1421,21 +1432,21 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     let mut desk = Desk::new(host, &machine);
     let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
     desk.settle();
-    desk.press(settings, "settings/tab-permissions");
+    desk.press(settings, "settings/tab-tools");
     assert!(!desk.drawn(settings, "settings/auto-approve"), "the retired switch is on no page");
     desk.begin_chat(&machine, chat);
-    let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
+    let shown = |desk: &Desk, text: &str| {
+        desk.windows[chat].1.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
+    };
 
-    // Reasoning: the engine reports it either way, the page shows it while the switch is on.
+    // What the model thinks is shown beside what it says. The settings have no switch for that.
     machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
     desk.send(chat, "think");
     desk.replied(chat, "reply-thought");
-    let reasoning = |desk: &Desk| (shown(desk, "weighing it up"), shown(desk, "reply-thought"));
-    assert_eq!(reasoning(&desk), (false, true));
-    for on in [true, false] {
-        desk.set(settings, REASONING.0, REASONING.1);
-        assert_eq!(reasoning(&desk), (on, true));
-    }
+    unfold_steps(desk.rt(chat));
+    assert!(shown(&desk, "weighing it up") && shown(&desk, "reply-thought"));
+    desk.press(settings, "settings/tab-general");
+    assert!(!desk.drawn(settings, "settings/show-reasoning-summaries"), "the retired switch is on no page");
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
 
     let card = |part: &str| approval_part_key("conversation/approval", part);
@@ -1538,11 +1549,9 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
         prompt: String::from("write the brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 5 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: machine.outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     };
     desk.host.upsert_automation(task).unwrap();
     machine.outside.clock.advance_millis(5 * 60_000);
@@ -1781,15 +1790,17 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
 
     git(&["remote", "add", "origin", "git@github.com:owner/repo.git"]);
     let settings = desk.open(Surface::Settings);
-    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Permissions);
+    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Tools);
     desk.host.settings_action(desk.id(settings), page).unwrap();
-    let listed = |desk: &Desk| match desk.host.page(desk.id(settings)).unwrap().find(feature_settings::SAVED_RULES) {
-        Some(codepuppy_ui::Node::ActionList { entries, .. }) => entries.clone(),
-        _ => Vec::new(),
+    let rule = codepuppy_ui::list_item_key(feature_settings::allowed::ALLOWED_CONTENT, 0);
+    let listed = |desk: &Desk| {
+        let page = desk.host.page(desk.id(settings)).unwrap();
+        page.component::<codepuppy_ui::components::Text>(&rule).map(|rule| rule.words.clone())
     };
-    desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
-    desk.press(settings, &codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, 0, "revoke"));
-    desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
+    let allowed = codepuppy_ui::ChoiceLabel::from("echo c5-renamed".to_owned());
+    desk.until("the rule", |desk| listed(desk).as_ref() == Some(&allowed));
+    desk.press(settings, &codepuppy_ui::list_item_key(feature_settings::allowed::ALLOWED, 0));
+    desk.until("the end of the rule", |desk| listed(desk).is_none() && desk.host.pending_background_jobs() == 0);
 
     calls(&mut desk, "third", "reply-third");
     desk.until("the card of the call that is not allowed any more", |desk| {

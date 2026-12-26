@@ -4,6 +4,9 @@ import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { readNativeModule } from "./engine-native"
 import { checkFoundation } from "./foundation"
+import { readHostUseCases } from "./g5-host"
+import { compareHostScopes, readPriorEnforcedMethods } from "./g5-methods"
+import type { PlanTablesSnapshot } from "./plan-tables"
 import { checkG6 } from "./g6"
 import { checkEngineChanges, checkG7 } from "./g7"
 import { checkG8 } from "./g8"
@@ -26,6 +29,7 @@ const catalog = await read("contracts.json")
 const moduleStandards = await read("module-standards.json")
 const rustWorkspaces = await read("rust-workspaces.json")
 const capabilityWiring = await read("capability-wiring.json")
+const planTables = await read("plan-tables.json") as PlanTablesSnapshot
 const runtime = {
   components: await read("runtime-components.json"),
   resources: await read("runtime-resources.json"),
@@ -59,7 +63,10 @@ if (files.size) {
 }
 const samples = files.size ? checkSamples(root) : undefined
 const wire = files.size ? checkWire(files, readWireInputs(root)) : undefined
-const g5 = files.size ? checkG5(files, rules, moduleStandards) : undefined
+const g5 = files.size ? checkG5(files, rules, moduleStandards, { priorEnforced: readPriorEnforcedMethods(root, policy.workspace) }) : undefined
+const hostScopes = files.size && planTables.tables.designScopes
+  ? compareHostScopes(readHostUseCases(files, { name: "codepuppy-desktop", dir: "apps/desktop" }), planTables.tables.designScopes)
+  : undefined
 const g6 = files.size ? checkG6(files, rules, capabilityWiring, moduleStandards) : undefined
 const g7 = files.size ? checkG7(files, rules, runtime) : undefined
 if (g7) await checkEngineChanges()
@@ -86,6 +93,20 @@ if (wire) {
     "behaviour vectors, Rust types derived again from TypeScript")
 }
 if (g5) console.log("G5 public module APIs checked across " + g5.crates + " crates")
+if (hostScopes) {
+  assert(
+    hostScopes.missingOwnerRow.length === 0 && hostScopes.missingScope.length === 0,
+    "G5 host scopes drift vs design §6.14: missing owner rows=" +
+      (hostScopes.missingOwnerRow.map(s => s.name).join(", ") || "none") +
+      "; missing scopes=" +
+      (hostScopes.missingScope.map(s => s.group).join(", ") || "none"),
+  )
+  console.log(
+    "G5 host scopes:", hostScopes.registered.length, "registered,", hostScopes.design.length, "in design §6.14;",
+    "missing owner rows:", hostScopes.missingOwnerRow.map(s => s.name).join(", ") || "none",
+    "| missing scopes:", hostScopes.missingScope.map(s => s.group).join(", ") || "none",
+  )
+}
 if (g6) console.log("G6 production composition:", g6.capabilities, "capabilities on real adapters across", g6.ports, "ports")
 if (g7) {
   console.log("G7 runtime lifecycle:", g7.transitions, "transitions,", g7.kinds, "resource kinds,", g7.axes, "invalidation axes and",

@@ -6,7 +6,8 @@
 // 在守卫内调用这里的执行器;独立运行本文件复用同一个执行器。
 import { spawnSync } from "node:child_process"
 import path from "node:path"
-import { bundledRuntimes, selectBundledBuilds, type DesktopTarget } from "./bundled-runtimes.manifest.ts"
+import { selectBundledBuilds, type DesktopTarget } from "../../ext/scripts/bundled-runtimes.manifest.ts"
+import { bundledRuntimes } from "./bundled-runtimes.manifest.ts"
 import { currentDesktopTarget, materializeDesktopResources } from "./desktop-resources.ts"
 
 export async function runPrebuild(input: { packageDir: string; target: DesktopTarget }) {

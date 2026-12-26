@@ -19,20 +19,26 @@ mod wave2;
 
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{AutomationId, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{SelectedInvalidReason, SendBlockReason};
+use codepuppy_contracts::permissions::{PermissionTier, UNSANDBOXED_AGENT};
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, NEW_KEY};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_models::BYOK_ADAPTERS;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, NEW_CHAT};
+use feature_automation::{FeatureAction as AutomationAction, TextInput};
+use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, MODEL_BUTTON, MODELS};
 use feature_models::FeatureAction as ModelsAction;
-use feature_settings::FeatureAction as SettingsAction;
+use feature_models::providers::ProvidersAction;
 use production::account_of;
+use serde_json::json;
 use support::*;
 
+const SENTENCE: &str = TextInput::Sentence.key();
 const FLASH: &str = "deepseek-v4-flash";
 const PRO: &str = "deepseek-v4-pro";
 const FLASH_NAME: &str = "DeepSeek V4 Flash";
@@ -52,11 +58,10 @@ fn sent_on(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> (String,
     (session, model)
 }
 
-/// Saves `name` as the model of new chats on the settings page and goes back to the chat.
+/// Saves `name` as the model of new chats and goes back to the chat.
 fn save_default(rt: &mut Runtime<WindowShell>, name: &str) {
-    go(rt, Surface::Settings);
-    press(rt, "settings/tab-models");
-    choose(rt, "settings/new-chat-option", name);
+    show_providers(rt);
+    pick_option(rt, NEW_CHAT_MODEL, name);
     go(rt, Surface::Conversation);
 }
 
@@ -104,7 +109,7 @@ fn new_chats_run_on_the_saved_default_and_a_used_model_stays_with_its_own_chat()
 
     save_default(&mut rt, PRO_NAME);
     for text in ["the first new one", "the second new one"] {
-        press(&mut rt, NEW_CHAT);
+        press(&mut rt, NEW_CHAT_KEY);
         assert_eq!(shown(&host, &mut rt), PRO_NAME, "{text}");
         let (session, model) = sent_on(&world, &mut rt, text);
         assert_ne!(session, old);
@@ -141,7 +146,7 @@ fn a_pick_belongs_to_one_chat_and_waits_with_its_draft_while_other_windows_send_
     assert_eq!(model, FLASH);
 
     // Unsent: the draft and the pick of the next chat stay while the window is in the old one.
-    press(&mut first, NEW_CHAT);
+    press(&mut first, NEW_CHAT_KEY);
     pick(&mut first, FLASH_NAME);
     fill(&mut first, COMPOSER, "waits with its pick");
     go_back_to(&host, &mut first, &old);
@@ -159,13 +164,52 @@ fn a_pick_belongs_to_one_chat_and_waits_with_its_draft_while_other_windows_send_
     refresh(&mut second);
     assert_eq!(shown(&host, &mut second), PRO_NAME, "it is the chat's by now, in every window");
 
-    press(&mut first, NEW_CHAT);
+    press(&mut first, NEW_CHAT_KEY);
     assert_eq!(value(&first, COMPOSER), "waits with its pick");
     assert_eq!(shown(&host, &mut first), FLASH_NAME);
     press(&mut first, "conversation/send");
     until(&mut first, "the turn", |_| world.engine.prompts_of("waits with its pick") > 0);
     let session = world.engine.session_of("waits with its pick");
     assert_eq!(world.engine.state().chats[&session].model["id"], FLASH);
+    world.nothing_left_this_computer();
+}
+
+/// Another window sends without a sandbox and with another model, and the engine does not take that model: the
+/// message did not go out. The chat still shows the automatic tier in this window, so what is sent here runs in the
+/// sandbox, also where the session was left without one after all.
+#[test]
+fn a_message_that_failed_half_way_leaves_the_chat_in_the_tier_it_shows() {
+    let world = World::new("choice-tier");
+    let host = world.start();
+    let mut first = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut first, "acct_a");
+    let (chat, _) = sent_on(&world, &mut first, "an automatic one");
+    let mut second = window(&host, Surface::Conversation);
+    go_back_to(&host, &mut second, &chat);
+    assert_eq!(tier(&second), Some(PermissionTier::Auto));
+    let works_as = || world.engine.state().chats[&chat].agent.clone();
+
+    choose_tier(&mut first, PermissionTier::FullUnsandboxed);
+    pick(&mut first, PRO_NAME);
+    world.engine.state().refuses_next_model = true;
+    fill(&mut first, COMPOSER, "does not go out");
+    press(&mut first, "conversation/send");
+    until(&mut first, "the refusal", |_| !world.engine.state().refuses_next_model);
+    until(&mut first, "the text again", |rt| value(rt, COMPOSER) == "does not go out");
+    assert_eq!(world.engine.prompts_of("does not go out"), 0);
+    assert_ne!(works_as(), UNSANDBOXED_AGENT, "a turn that goes on there keeps its sandbox");
+
+    refresh(&mut second);
+    assert_eq!(tier(&second), Some(PermissionTier::Auto));
+    sent_on(&world, &mut second, "from the other window");
+    assert_ne!(works_as(), UNSANDBOXED_AGENT);
+
+    // An application that ended half way through left it so.
+    world.engine.state().chats.get_mut(&chat).unwrap().agent = json!(UNSANDBOXED_AGENT);
+    refresh(&mut second);
+    assert_eq!(tier(&second), Some(PermissionTier::Auto));
+    sent_on(&world, &mut second, "once more");
+    assert_ne!(works_as(), UNSANDBOXED_AGENT, "it runs in the tier it shows");
     world.nothing_left_this_computer();
 }
 
@@ -182,7 +226,7 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     let (old, _) = sent_on(&world, &mut rt, "on flash");
 
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/sign-out");
+    sign_out_by_menu(&mut rt);
     until(&mut rt, "the end of the session", |rt| {
         account_of(host_of(rt)).is_none() && host_of(rt).pending_background_jobs() == 0
     });
@@ -192,15 +236,14 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     go_back_to(&host, &mut rt, &old);
     assert_eq!(shown(&host, &mut rt), FLASH_NAME);
     assert_eq!(sent_on(&world, &mut rt, "still on flash").1, FLASH);
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     assert_eq!(sent_on(&world, &mut rt, "new under the other account").1, PRO);
 
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     pick(&mut rt, FLASH_NAME);
     world.platform.state().models.retain(|model| model != FLASH);
     world.engine.state().platform.retain(|(_, model)| model != FLASH);
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     go(&mut rt, Surface::Conversation);
     fill(&mut rt, COMPOSER, "never on another model");
     press(&mut rt, "conversation/send");
@@ -219,6 +262,55 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     world.nothing_left_this_computer();
 }
 
+/// What the open list of the composer offers: the words of each row.
+fn listed(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let row = |index: usize| element(rt, &format!("{MODELS}#{index}")).and_then(|info| info.label);
+    (0..).map_while(row).collect()
+}
+
+/// The model of the next message is chosen where that is written, and so is the provider that still needs a key: its
+/// form opens. Without an account only those are listed, beside the way to sign in.
+#[test]
+fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
+    let world = World::new("choice-composer");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut rt, "acct_a");
+
+    press(&mut rt, MODEL_BUTTON);
+    let all = listed(&rt);
+    let needs_key = I18nCatalog::new(Locale::EnUs).text(Message::ModelsListKeyMissing);
+    let without_key: Vec<String> = BYOK_ADAPTERS.iter().map(|adapter| format!("{},{needs_key}", adapter.id)).collect();
+    assert!(all[0].starts_with(FLASH_NAME) && all[1].starts_with(PRO_NAME), "{all:?}");
+    assert_eq!(all[2..], without_key);
+    // The list is searched as soon as it is open.
+    type_text(&mut rt, "v4 pro");
+    assert_eq!(listed(&rt), [all[1].clone()]);
+    press(&mut rt, &format!("{MODELS}#0"));
+    assert!(listed(&rt).is_empty(), "the choice closes the list");
+    assert!(element(&rt, MODEL_BUTTON).unwrap().label.unwrap().ends_with(PRO_NAME));
+    assert_eq!(sent_on(&world, &mut rt, "on the one I chose here").1, PRO);
+
+    press(&mut rt, MODEL_BUTTON);
+    type_text(&mut rt, "zhipuai");
+    press(&mut rt, &format!("{MODELS}#0"));
+    assert_eq!(text_of(&rt, "models/byok-provider").as_deref(), Some("zhipuai"), "its form is open");
+    go(&mut rt, Surface::Conversation);
+    assert!(listed(&rt).is_empty(), "the list is closed on the way back");
+
+    go(&mut rt, Surface::Account);
+    sign_out_by_menu(&mut rt);
+    until(&mut rt, "the end of the session", |rt| account_of(host_of(rt)).is_none());
+    go(&mut rt, Surface::Conversation);
+    press(&mut rt, NEW_CHAT_KEY);
+    press(&mut rt, MODEL_BUTTON);
+    assert_eq!(listed(&rt), without_key, "what needs an account is not listed without one");
+    sign_in(&world, &mut rt, "conversation/models-sign-in", "acct_a");
+    until(&mut rt, "the platform's models", |rt| listed(rt).len() == all.len());
+    assert_eq!(listed(&rt), all);
+    world.nothing_left_this_computer();
+}
+
 /// Another window sends right after the default was saved, before the host has heard of that: what is saved
 /// counts, for the model as for everything else of the message.
 #[test]
@@ -232,8 +324,8 @@ fn a_message_sent_as_soon_as_a_default_is_saved_runs_on_it() {
     assert_eq!(shown(&host, &mut second), FLASH_NAME);
 
     let saved = || host.settings_snapshot().ui.map(|ui| ui.value.models.new_chat);
-    let pro = SettingsAction::SetNewChatModel(format!("{PLATFORM}/{PRO}"));
-    host.settings_action(id_of(&first), pro).unwrap();
+    let pro = ProvidersAction::SetNewChatModel(format!("{PLATFORM}/{PRO}"));
+    host.providers_action(id_of(&first), pro).unwrap();
     // The writer thread has saved it. No window looked again, so its receipt is still to be read.
     let deadline = Instant::now() + PATIENCE;
     while saved() != Some(format!("{PLATFORM}/{PRO}")) {
@@ -246,6 +338,64 @@ fn a_message_sent_as_soon_as_a_default_is_saved_runs_on_it() {
     until(&mut second, "the prompt", |_| world.engine.prompts_of(text) > 0);
     let session = world.engine.session_of(text);
     assert_eq!(world.engine.state().chats[&session].model["id"], PRO);
+}
+
+/// The keys of the user can no longer be read in the next run, for the keychain was replaced say. The default they
+/// saved is a model of their own service: the new chat stays on it, says that its key is missing and keeps the text,
+/// and the platform, which costs money, is not asked instead.
+#[test]
+fn a_saved_default_whose_key_is_gone_stays_and_never_becomes_a_paid_model() {
+    const OWN: &str = "deepseek-byok";
+    let world = World::new("choice-default-key");
+    let keys = world.root.compose().layout.path(LayoutKey::ByokKeys).to_path_buf();
+    let enter_key = |rt: &mut Runtime<WindowShell>| {
+        go(rt, Surface::Models);
+        press(rt, "models/picker");
+        let row = (0..).map(|at| format!("models/byok-missing#{at}:edit"));
+        let row = row.take_while(|key| element(rt, key).is_some()).count();
+        assert!(row > 0, "no provider lacks a key");
+        press(rt, "models/byok-missing#0:edit");
+        fill(rt, "models/custom-key", "sk-own-0001");
+        press(rt, "models/byok-save");
+        until(rt, "the saved key", |_| keys.exists());
+        press(rt, "models/picker");
+        go(rt, Surface::Conversation);
+    };
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    enter_key(&mut rt);
+    let own = format!("{OWN}/{PRO}");
+    host.providers_action(id_of(&rt), ProvidersAction::SetNewChatModel(own.clone())).unwrap();
+    until(&mut rt, "the default", |rt| {
+        host_of(rt).settings_snapshot().ui.is_some_and(|ui| ui.value.models.new_chat == own)
+    });
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    std::fs::write(&keys, b"sealed by another keychain").unwrap();
+
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    let text = "for my own service";
+    fill(&mut rt, COMPOSER, text);
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "what became of it", |rt| world.engine.prompts_of(text) > 0 || failure(rt).is_some());
+    assert_eq!(world.engine.prompts_of(text), 0, "sent to the platform");
+    assert_eq!(failure(&rt), Some(Message::ModelsSelectedKeyMissing.key()));
+    assert_eq!(value(&rt, COMPOSER), text);
+    go(&mut rt, Surface::Models);
+    assert_eq!(text_of(&rt, "models/selected"), Some(own), "the chat is on it still");
+
+    // With its key it runs there.
+    world.engine.state().platform.push((OWN.to_owned(), PRO.to_owned()));
+    std::fs::remove_file(&keys).unwrap();
+    enter_key(&mut rt);
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the prompt", |_| world.engine.prompts_of(text) > 0);
+    let session = world.engine.session_of(text);
+    let model = world.engine.state().chats[&session].model.clone();
+    assert_eq!((model["providerID"].as_str(), model["id"].as_str()), (Some(OWN), Some(PRO)));
+    world.nothing_left_this_computer();
 }
 
 /// A default that could not be saved is none: the page says so, and new chats run on the one before.
@@ -267,12 +417,12 @@ fn a_default_that_could_not_be_saved_changes_no_chat() {
     let allow = |mode| std::fs::set_permissions(&world.root.path, std::fs::Permissions::from_mode(mode)).unwrap();
     allow(0o500);
     save_default(&mut rt, FLASH_NAME);
-    go(&mut rt, Surface::Settings);
-    let refused = Some(Message::AppDataNoPermission.key());
-    until(&mut rt, "the refusal", |rt| says(rt, "settings/error") == refused);
+    show_providers(&mut rt);
+    let refused = I18nCatalog::new(Locale::EnUs).text(Message::AppDataNoPermission);
+    until(&mut rt, "the refusal", |rt| rt.elements().iter().any(|info| info.text.as_deref() == Some(refused)));
     allow(0o700);
     go(&mut rt, Surface::Conversation);
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     assert_eq!(shown(&host, &mut rt), PRO_NAME);
     assert_eq!(sent_on(&world, &mut rt, "on the default there is").1, PRO);
 }
@@ -405,4 +555,158 @@ fn a_key_that_could_not_go_with_its_endpoint_says_why() {
     allow(&credentials, 0o700);
     assert_eq!(failure(&rt), Some(Message::AppDataNoPermission.key()));
     assert_eq!(entries(&rt, "models/custom-enabled"), [""; 0]);
+}
+
+/// An automation runs on the model that was the default as it was made, whatever is chosen later, and one made
+/// without a default names none.
+#[test]
+fn an_automation_keeps_the_model_that_was_the_default_as_it_was_made() {
+    let world = World::new("choice-automation");
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Conversation).headless((1280.0, 2000.0), Env::new(false, 2.0)));
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let make = |rt: &mut Runtime<WindowShell>, sentence: &str| {
+        go(rt, Surface::Automations);
+        if element(rt, SENTENCE).is_none() {
+            press(rt, NEW_KEY);
+        }
+        fill(rt, SENTENCE, sentence);
+        press(rt, "automation/new-create");
+        until(rt, "the automation", |rt| element(rt, SENTENCE).is_none());
+        host.automation_snapshot().unwrap().tasks.last().unwrap().id.clone()
+    };
+    let by_itself = make(&mut rt, "每天 9 点总结昨天的新闻");
+    save_default(&mut rt, PRO_NAME);
+    let on_pro = make(&mut rt, "每天 10 点检查备份");
+    save_default(&mut rt, FLASH_NAME);
+    go(&mut rt, Surface::Automations);
+    let runs_on = |rt: &mut Runtime<WindowShell>, id: &AutomationId| {
+        host.automation_action(id_of(rt), AutomationAction::RunNow(id.clone())).unwrap();
+        let of = |host: &DesktopHost| runs_of(host).into_iter().find(|run| run.automation == *id && run.was_accepted);
+        until(rt, "the run", |_| of(&host).is_some_and(|run| run.phase.is_sent()));
+        let run = of(&host).unwrap();
+        // The next one begins once this one has ended.
+        host.automation_action(id_of(rt), AutomationAction::CancelRun(run.run_id)).unwrap();
+        until(rt, "its end", |_| of(&host).is_some_and(|run| run.phase.is_terminal()));
+        let (session, state) = (run.staged.session_id, world.engine.state());
+        assert_eq!(state.served.iter().filter(|line| line.ends_with(&format!("{session}/model"))).count(), 0);
+        state.chats[session.as_str()].model.clone()
+    };
+    let ledger = std::fs::read_to_string(world.root.compose().automations.ledger_path()).unwrap();
+    let ledger: serde_json::Value = serde_json::from_str(&ledger).unwrap();
+    let stored_model = |id: &AutomationId| {
+        ledger["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"].as_str() == Some(id.as_str()))
+            .and_then(|task| task.get("options"))
+            .and_then(|options| options.get("model"))
+            .cloned()
+    };
+    assert_eq!(stored_model(&by_itself), None, "Ruling A2: 自动 stays None in the ledger");
+    assert_eq!(
+        runs_on(&mut rt, &by_itself),
+        json!({ "providerID": PLATFORM, "id": FLASH }),
+        "Rulings A2/A5: 自动 resolves anew to the current default at start and never hands None to the engine"
+    );
+    assert_eq!(runs_on(&mut rt, &on_pro)["id"], json!(PRO));
+}
+
+/// Clicking a model in the picker while the host lane queue is full keeps the choice for this run and
+/// surfaces the refusal notice without the click itself wiping it.
+#[test]
+fn picking_a_model_while_the_host_queue_is_full_shows_the_refusal_after_the_click() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use codepuppy_contracts::primitives::MutationFailure;
+    use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+    use codepuppy_desktop::runtime::DEFAULT_CAPACITY;
+    use feature_settings::FeatureAction as SettingsAction;
+
+    struct ArmedGate {
+        state: Mutex<(bool, bool, bool)>, // (armed, entered, open)
+        changed: Condvar,
+    }
+
+    impl ArmedGate {
+        fn new() -> Self {
+            Self { state: Mutex::new((false, false, false)), changed: Condvar::new() }
+        }
+
+        fn arm(&self) {
+            self.state.lock().unwrap().0 = true;
+        }
+
+        fn pass(&self) {
+            let mut state = self.state.lock().unwrap();
+            if !state.0 {
+                return;
+            }
+            state.1 = true;
+            self.changed.notify_all();
+            let (guard, _) = self.changed.wait_timeout_while(state, Duration::from_secs(10), |s| !s.2).unwrap();
+            assert!(guard.2, "gate timed out");
+        }
+
+        fn wait_entered(&self) {
+            let state = self.state.lock().unwrap();
+            let (guard, _) = self.changed.wait_timeout_while(state, Duration::from_secs(10), |s| !s.1).unwrap();
+            assert!(guard.1, "worker never entered commit");
+        }
+
+        fn open(&self) {
+            self.state.lock().unwrap().2 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    struct ArmedSettings {
+        inner: MemorySettings,
+        gate: Arc<ArmedGate>,
+    }
+
+    impl codepuppy_settings::Ports for ArmedSettings {
+        fn read_document(&self) -> Result<RawReadOutcome, StorageFailure> {
+            codepuppy_settings::Ports::read_document(&self.inner)
+        }
+
+        fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            self.gate.pass();
+            codepuppy_settings::Ports::commit_document(&self.inner, bytes)
+        }
+    }
+
+    let world = World::new("choice-queue-full");
+    let gate = Arc::new(ArmedGate::new());
+    let mut composed = world.compose();
+    composed.environment.settings =
+        Some(Box::new(ArmedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) }));
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut rt, "acct_a");
+
+    go(&mut rt, Surface::Models);
+    press(&mut rt, "models/picker");
+    let pro_option = offers(&rt, "models/picker-option-platform", PRO_NAME).expect("pro option drawn");
+
+    host.poll_background();
+    gate.arm();
+    host.settings_action(id_of(&rt), SettingsAction::SetFontSize(15)).unwrap();
+    gate.wait_entered();
+    for index in 0..DEFAULT_CAPACITY {
+        let locale = if index % 2 == 0 { Locale::ZhCn } else { Locale::EnUs };
+        host.settings_action(id_of(&rt), SettingsAction::SetLanguage(locale)).unwrap();
+    }
+    let load = host.runtime_diagnostics().lane_loads()["host"];
+    assert_eq!(load.running + load.waiting + load.unread, DEFAULT_CAPACITY, "host lane must be full: {load:?}");
+
+    press_only(&mut rt, &pro_option);
+    let shown_error = failure(&rt);
+    let selected = host.window_models(id_of(&rt)).selected.map(|key| key.model_id.as_str().to_owned());
+    gate.open();
+    host.flush_background();
+
+    assert_eq!(shown_error, Some(Message::AppBusy.key()), "full-queue refusal must survive the click");
+    assert_eq!(selected.as_deref(), Some(PRO), "the model choice still holds in this run");
 }

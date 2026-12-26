@@ -183,7 +183,10 @@ fn a_code_exchange_over_a_real_socket_yields_the_grant_the_domain_accepts() {
     assert_eq!(archive.expires_at, UtcTimestamp::from_epoch_millis(5_000_000), "the bundle's earliest expiry");
     assert_eq!(grant.credentials.refresh_token.expose_secret(), "refresh-secret");
     assert_eq!(grant.discovery.as_ref().unwrap().get(EndpointKey::Cloud).unwrap().as_str(), "https://cloud.example");
-    assert!(CredentialTable::from_issued(grant.credentials).is_ok(), "the account domain accepts the bundle");
+    assert!(
+        CredentialTable::from_issued(grant.credentials, UtcTimestamp::from_epoch_millis(0)).is_ok(),
+        "the account domain accepts the bundle"
+    );
 }
 
 #[test]
@@ -334,6 +337,7 @@ fn a_website_session_is_the_cookie_the_website_sets() {
         web_session("", r#"{"ok":true,"expiresAt":1787116093000}"#),
         web_session(cookies, r#"{"ok":true}"#),
         Reply::json(401, "{}"),
+        Reply::json(429, "{}"),
         Reply::json(500, "{}"),
     ]);
     let gateway = gateway(&server.base(), Arc::new(RecordingBrowser::default()));
@@ -346,9 +350,11 @@ fn a_website_session_is_the_cookie_the_website_sets() {
         assert_eq!(received.body, br#"{"refresh_token":"refresh-held"}"#);
         assert_eq!(received.header("authorization"), None, "the website refuses a request that carries one");
     }
-    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Refused), "no cookie");
-    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Refused), "no end");
+    // Whoever is told that the sign-in is over signs in again: only a refused sign-in is that.
+    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Unreachable), "no cookie");
+    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Unreachable), "no end");
     assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Refused));
+    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Unreachable), "too often");
     assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Unreachable));
 }
 

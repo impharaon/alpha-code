@@ -14,7 +14,12 @@
 //! A job that was accepted always ends: with its receipt, or as lost when its worker ended first or did not
 //! return before the application quit. What being lost means is the use case's to say ([`Job::if_lost`]),
 //! and so is what it means that nothing of it was begun ([`Job::if_not_begun`]).
+//!
+//! Handing a job over is the host's: the kernel has the lanes, the start what goes ahead of it, and what it is good
+//! for is of the account, the engine and the window it was asked under.
 
+#[cfg(test)]
+use super::begin::NotNow;
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
 use crate::runtime::LaneWork;
@@ -74,6 +79,10 @@ pub(super) struct Job<S: UseCase> {
     not_begun: Option<Settle<S>>,
     is_told: bool,
     has_kept_place: bool,
+    is_for_account: bool,
+    is_by_itself: bool,
+    draws_all: bool,
+    ignores_engine: bool,
 }
 
 impl<S: UseCase> Job<S> {
@@ -89,6 +98,10 @@ impl<S: UseCase> Job<S> {
             not_begun: None,
             is_told: true,
             has_kept_place: false,
+            is_for_account: false,
+            is_by_itself: false,
+            draws_all: true,
+            ignores_engine: false,
         }
     }
 
@@ -149,6 +162,33 @@ impl<S: UseCase> Job<S> {
         self.has_kept_place = true;
         self
     }
+
+    /// What it writes is for the account it was asked for alone: once that has gone the job is lost instead of
+    /// begun, as the next step of another is.
+    pub(super) const fn for_its_account(mut self) -> Self {
+        self.is_for_account = true;
+        self
+    }
+
+    /// Nobody pressed for it: it keeps what changed. While a clear empties the data root no lane takes it, for what it
+    /// has may be of what is removed; the use case offers it again, as it does when the lane is full.
+    pub(super) const fn by_itself(mut self) -> Self {
+        self.is_by_itself = true;
+        self
+    }
+
+    /// However the job ends, its receipt says itself which windows are drawn for it. Else they all are.
+    pub(super) const fn draws_what_it_says(mut self) -> Self {
+        self.draws_all = false;
+        self
+    }
+
+    /// Settles and reports by data root, account and window, not by the engine generation.
+    pub(super) const fn across_engine(mut self) -> Self {
+        self.within = &[Scope::Account, Scope::Window];
+        self.ignores_engine = true;
+        self
+    }
 }
 
 fn told<S: UseCase>(end: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static) -> Settle<S> {
@@ -169,16 +209,22 @@ pub(super) struct HostWork {
     not_begun: Option<HostReceipt>,
     is_told: bool,
     has_kept_place: bool,
+    is_for_account: bool,
+    draws_all: bool,
+    ignores_engine: bool,
 }
 
 impl<S: UseCase> From<Job<S>> for HostWork {
     fn from(job: Job<S>) -> Self {
-        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place } = job;
+        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place, .. } = job;
         Self {
             lane,
             window,
             within,
             request,
+            is_for_account: job.is_for_account,
+            draws_all: job.draws_all,
+            ignores_engine: job.ignores_engine,
             work: Box::new(move || S::receipt(work())),
             lost: lost.map(S::receipt),
             not_begun: not_begun.map(S::receipt),
@@ -196,6 +242,7 @@ pub(super) struct Origin {
     root: u64,
     account: AccountEpoch,
     engine: EngineGeneration,
+    ignores_engine: bool,
     /// The folder and the chat of the window.
     chat: Option<(WorkspaceId, Option<SessionId>)>,
     request: Option<(&'static str, u64)>,
@@ -207,6 +254,7 @@ pub(super) struct Ticket {
     lost: Option<HostReceipt>,
     not_begun: Option<HostReceipt>,
     is_told: bool,
+    draws_all: bool,
 }
 
 /// What a receipt has the host do after it, in order.
@@ -262,13 +310,22 @@ impl HostCore {
         if self.kernel.is_over {
             return Err(TaskSubmitError::Superseded);
         }
+        self.may_be_handed_over(&job)?;
         self.restore_before(job.lane)?;
         self.queue(job)
     }
 
     /// Hands `job` to its lane as it is.
     pub(super) fn queue<S: UseCase>(&mut self, job: Job<S>) -> Result<(), TaskSubmitError> {
+        self.may_be_handed_over(&job)?;
         self.queue_work(job.into(), false).map_err(|(reason, _)| reason)
+    }
+
+    /// At the end of the application, and during a clear that does not remove what it writes,
+    /// [what begins by itself](Job::by_itself) is still handed over.
+    fn may_be_handed_over<S: UseCase>(&self, job: &Job<S>) -> Result<(), TaskSubmitError> {
+        let waits = job.is_by_itself && self.may_begin().is_err_and(|why| why.stops_by_itself(job.lane));
+        if waits { Err(TaskSubmitError::Clearing) } else { Ok(()) }
     }
 
     /// Goes on with `job` as the next step of the receipt whose effect is being done
@@ -278,21 +335,24 @@ impl HostCore {
         self.next(job.into(), standing)
     }
 
-    /// Refused work comes back with its reason and what settles it as lost. The next step of something is not
-    /// run any more once its account has gone from the account domain, which this thread may not know yet.
+    /// Refused work comes back with its reason and what settles it as lost. The next step of something, or what is
+    /// [written for its account](Job::for_its_account), is not run any more once that has gone from the account
+    /// domain, which this thread may not know yet.
     fn queue_work(&mut self, job: HostWork, is_next: bool) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
         let (lane, has_kept_place) = (job.lane, job.has_kept_place);
         let (ticket, work) = self.ticketed(job, is_next);
-        let to = self.lane(lane);
+        let to = self.kernel.lane(lane);
         let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
         queued.map_err(|refused| (refused.reason, refused.meta.lost))
     }
 
     /// `job` as a lane takes it, asked for now.
     pub(super) fn ticketed(&mut self, job: HostWork, is_next: bool) -> (Ticket, LaneWork<Option<HostReceipt>>) {
-        let HostWork { window, within, request, work, lost, not_begun, is_told, .. } = job;
-        let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told };
-        let is_bound = is_next && within.contains(&Scope::Account) && self.start.account_known();
+        let origin = self.origin(&job);
+        let HostWork { within, work, lost, not_begun, is_told, is_for_account, draws_all, .. } = job;
+        let ticket = Ticket { origin, lost, not_begun, is_told, draws_all };
+        let is_bound = is_next && within.contains(&Scope::Account) || is_for_account;
+        let is_bound = is_bound && self.start.account_known();
         let account = self.account.service().filter(|_| is_bound).cloned();
         let epoch = ticket.origin.account;
         let work = move || {
@@ -308,16 +368,17 @@ impl HostCore {
         self.standing(&ticket.origin).is_current()
     }
 
-    fn origin(&mut self, window: Option<WindowId>, within: &'static [Scope], what: Option<&'static str>) -> Origin {
-        let chat = window.and_then(|window| self.windows.get(&window)).and_then(|state| state.chat.as_ref());
+    fn origin(&mut self, job: &HostWork) -> Origin {
+        let chat = job.window.and_then(|window| self.windows.get(&window)).and_then(|state| state.chat.as_ref());
         Origin {
-            window,
-            within,
+            window: job.window,
+            within: job.within,
             root: self.kernel.root(),
             account: self.account.epoch(),
             engine: self.server.generation(),
+            ignores_engine: job.ignores_engine,
             chat: chat.map(|chat| (chat.workspace.clone(), chat.session.clone())),
-            request: what.map(|what| (what, self.kernel.asked(window, what))),
+            request: job.request.map(|what| (what, self.kernel.asked(job.window, what))),
         }
     }
 
@@ -345,7 +406,9 @@ impl HostCore {
         if ended.is_empty() {
             return false;
         }
+        let mut draws_all = false;
         for outcome in ended {
+            draws_all |= outcome.meta().draws_all;
             match outcome {
                 LaneOutcome::Completed { meta, result: Some(receipt) } => self.end(&meta.origin, Some(receipt), None),
                 LaneOutcome::Completed { meta, result: None } | LaneOutcome::NotBegun { meta } => {
@@ -358,7 +421,10 @@ impl HostCore {
                 }
             }
         }
-        self.kernel.redraw();
+        if draws_all {
+            self.kernel.redraw();
+        }
+        self.begin_waiting_changes();
         self.begin_look_ups();
         true
     }
@@ -367,7 +433,8 @@ impl HostCore {
     fn end(&mut self, origin: &Origin, receipt: Option<HostReceipt>, why: Option<HostError>) {
         let standing = self.standing(origin);
         // An identity that has gone reports nothing, whatever the job was within.
-        let is_same = (origin.account, origin.engine) == (self.account.epoch(), self.server.generation());
+        let is_same = origin.account == self.account.epoch()
+            && (origin.ignores_engine || origin.engine == self.server.generation());
         let failure = self.settle(receipt, standing).or(why);
         // A failure is shown until a later press of the window is accepted: older work finishing
         // well says nothing about it.
@@ -504,6 +571,7 @@ mod tests {
             let host = host("applied");
             let open = || host.open_window(Surface::Workspace).window();
             let (window, other, notes) = (open(), open(), Notes::default());
+            host.flush_background();
             let (owner, noted) = (std::thread::current().id(), notes.clone());
             let work = move || -> Settle<SettingsScope> {
                 let worker = std::thread::current().id();
@@ -517,9 +585,87 @@ mod tests {
             host.core.borrow_mut().submit(Job::on(lane, work).asked_in(window)).unwrap();
             assert_eq!((host.pending_background_jobs(), notes.take()), (1, Vec::new()), "{lane:?}");
 
-            host.flush_background();
+            host.core.borrow_mut().finish_all();
             assert_eq!((host.pending_background_jobs(), notes.take()), (0, vec![String::from("found")]), "{lane:?}");
             assert_eq!((host.job_error(window), host.job_error(other)), (Some(REFUSED), None), "{lane:?}");
+        }
+    }
+
+    /// While a clear empties the data root nothing begins on a lane that may write there. What only reads goes on, so
+    /// that a folder can be opened in the other window.
+    #[test]
+    fn nothing_that_may_write_begins_while_a_clear_empties_the_data_root() {
+        let host = host("emptied");
+        host.flush_background();
+        let (writes, notes) = (Arc::clone(&host.core.borrow().kernel.writes), Notes::default());
+        let emptied = writes.shut(std::time::Instant::now()).unwrap();
+        for lane in LaneName::ALL {
+            let (begun, name) = (notes.clone(), format!("{lane:?}"));
+            let work = move || {
+                begun.note(name);
+                nothing::<SettingsScope>()
+            };
+            host.core.borrow_mut().queue(Job::on(lane, work)).unwrap();
+        }
+        let reads = [LaneName::Files, LaneName::Folder];
+        let mut apart: Vec<_> = [LaneName::Terminal, LaneName::Engine, LaneName::Models, LaneName::Update]
+            .into_iter()
+            .chain(reads)
+            .chain(LaneName::REQUESTS)
+            .map(|lane| format!("{lane:?}"))
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while notes.0.lock().unwrap().len() < apart.len() {
+            assert!(std::time::Instant::now() < deadline, "{:?}", notes.take());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut begun = notes.take();
+        begun.sort();
+        apart.sort();
+        assert_eq!(begun, apart);
+        drop(emptied);
+        host.core.borrow_mut().finish_all();
+        assert_eq!(notes.take().len(), LaneName::ALL.len() - apart.len());
+    }
+
+    /// At the end of the application nothing begins any more, and what changed until then is still written down.
+    /// During a clear, only what writes into what that clear removes waits.
+    #[test]
+    fn what_changed_is_written_when_nothing_begins_any_more() {
+        let (ending, notes) = (host("ending"), Notes::default());
+        assert_eq!(ending.core.borrow().may_begin(), Ok(()));
+        ending.core.borrow_mut().kernel.is_ending = true;
+        assert_eq!(ending.core.borrow().may_begin(), Err(NotNow::Ending));
+        ending.core.borrow_mut().submit(notes.job(LaneName::Host, "a text").by_itself()).unwrap();
+        ending.core.borrow_mut().finish_all();
+        assert_eq!(notes.take(), ["a text", "a text Current"]);
+
+        // Credentials clear stops credential renewals, never user text on Host or Folder lanes.
+        let cred = host("clearing-credentials");
+        let _gen = cred.begin_clear(ClearLevel::Credentials, 5_000).unwrap();
+        assert_eq!(cred.core.borrow().may_begin(), Err(NotNow::Clearing(ClearLevel::Credentials)));
+        assert_eq!(
+            cred.core.borrow_mut().submit(notes.job(LaneName::Renewal, "renew").by_itself()),
+            Err(TaskSubmitError::Clearing)
+        );
+        cred.core.borrow_mut().submit(notes.job(LaneName::Host, "draft").by_itself()).unwrap();
+        cred.core.borrow_mut().finish_all();
+        assert_eq!(notes.take(), ["draft", "draft Current"]);
+        cred.core.borrow_mut().submit(notes.job(LaneName::Folder, "recent").by_itself()).unwrap();
+        cred.core.borrow_mut().finish_all();
+        assert_eq!(notes.take(), ["recent", "recent Current"]);
+
+        // Data clear stops every by-itself writer into the data root.
+        let data = host("clearing-data");
+        let _gen = data.begin_clear(ClearLevel::Data, 5_000).unwrap();
+        assert_eq!(data.core.borrow().may_begin(), Err(NotNow::Clearing(ClearLevel::Data)));
+        for lane in [LaneName::Host, LaneName::Folder, LaneName::Renewal] {
+            assert_eq!(
+                data.core.borrow_mut().submit(notes.job(lane, "blocked").by_itself()),
+                Err(TaskSubmitError::Clearing),
+                "{lane:?}"
+            );
         }
     }
 
@@ -601,9 +747,9 @@ mod tests {
             if is_gone {
                 core.account.set_epoch(AccountEpoch::new(9));
             }
-            let ended = core.lane(LaneName::Files).finish();
+            let ended = core.kernel.lane(LaneName::Files).finish();
             core.absorb_jobs(ended);
-            assert_eq!(core.lane(LaneName::Host).pending(), taken, "gone: {is_gone}, look: {is_look}");
+            assert_eq!(core.kernel.lane(LaneName::Host).pending(), taken, "gone: {is_gone}, look: {is_look}");
         }
     }
 
@@ -623,11 +769,11 @@ mod tests {
         let mut core = host.core.borrow_mut();
         let release = core.hold_lane(LaneName::Cloud);
         core.submit(first).unwrap();
-        let ended = core.lane(LaneName::Files).finish();
+        let ended = core.kernel.lane(LaneName::Files).finish();
         core.absorb_jobs(ended);
         account.forget_all_credentials();
         drop(release);
-        let ended = core.lane(LaneName::Cloud).finish();
+        let ended = core.kernel.lane(LaneName::Cloud).finish();
         core.absorb_jobs(ended);
         assert_eq!(notes.take(), ["next lost Current"], "it began for an account that has gone");
     }

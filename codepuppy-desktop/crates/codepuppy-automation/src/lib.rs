@@ -7,6 +7,7 @@
 //!   steered. A receipt lost across a crash is resolved read-only by the staged reference, so a
 //!   slot executes at most once (AC-11). A run ends with its turn and the cloud jobs it started.
 //!   Opening a run's report never dispatches anything.
+//! - [`summary`]: what the pages say of the tasks, read off the ledger in one pass.
 //!
 //! Nobody is there to answer what a run asks for, so its engine has to know the run as unattended
 //! before the turn starts ([`UnattendedRunsPort`]). A run works in the fenced automatic tier and in no
@@ -18,18 +19,36 @@
 //! ports the composition root supplies; the storage adapter decides where the state lives.
 #![forbid(unsafe_code)]
 
+pub mod cron;
+pub mod local_time;
+pub mod plan;
+pub mod reports;
 pub mod runner;
 pub mod schedule;
+pub mod summary;
+pub mod words;
 
+pub use cron::{Cron, CronDays, CronLimits};
+pub use local_time::{LocalTime, LocalZone};
+pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
+pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob,
-    RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit, TickReport, run_id_for,
+    AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudLedgerRecord,
+    CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES,
+    OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, RecoveredRun, RunFailureReason, RunPhase, RunRecord,
+    TaskEdit, TaskOptions, TickReport, run_id_for,
 };
-pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
+pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
+pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
+pub use words::{
+    ModelSaid, Said, SaidTime, derive_task_text, hear_schedule_sentence, model_schedule_prompt, parse_model_schedule,
+    read_schedule,
+};
 
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
+    AccountId, AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
 };
+use codepuppy_contracts::models::{EngineModelRef, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
@@ -41,6 +60,8 @@ pub struct Snapshot {
     pub tasks: Vec<AutomationTask>,
     /// Every recorded run, newest last.
     pub runs: Vec<RunRecord>,
+    /// Whether the user paused all of them: none is due until they go on.
+    pub paused: bool,
     /// True when the last change is not yet known to be on disk.
     pub unsaved: bool,
 }
@@ -58,6 +79,10 @@ pub enum Command {
     SetEnabled {
         id: AutomationId,
         enabled: bool,
+    },
+    /// The user paused all tasks, or lets them go on.
+    SetPaused {
+        paused: bool,
     },
     /// The user changed a task.
     UpdateTask {
@@ -99,6 +124,12 @@ pub enum DomainError {
     InvalidState,
     #[error("the run has no report")]
     NoReport,
+    /// Only the account called so can change it in the cloud.
+    #[error("the automation is in the cloud of another account")]
+    OfAnotherAccount(String),
+    /// Only the account called so has them.
+    #[error("the files are in the cloud of another account")]
+    FilesOfAnotherAccount(String),
     #[error("the automation state could not be stored")]
     Storage(StorageFailure),
     #[error("the automation state may not have been stored")]
@@ -136,6 +167,8 @@ pub enum TurnOutcome {
     /// The provider or the moderation list blocked the content.
     BlockedByModeration,
     Cancelled,
+    /// The engine it ran on was gone before it was done.
+    CutOff,
 }
 
 /// The engine definitely refused a staging, steering or cancel request.
@@ -147,6 +180,89 @@ pub enum EngineRefusal {
     Conflict,
     #[error("the request was invalid")]
     InvalidRequest,
+    #[error("the signed-in account changed before staging")]
+    AccountChanged,
+}
+
+/// Who pays for a model provider, as handed into the automation start rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelPayer {
+    Platform,
+    User,
+}
+
+/// Why a recorded waiting run cannot begin right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunWaitReason {
+    /// Claimed under `Option<AccountId>` (`None` = signed out), while another sign-in state is active.
+    ForAccount(Option<AccountId>),
+    /// Waiting to restore sign-in or verify the signed-in account's balance before choosing a model.
+    ForBalance,
+    /// Waiting behind an active or earlier queued run.
+    BehindAnotherRun,
+    /// Waiting for an engine carrying the latest user settings or permissions.
+    ForEngine,
+}
+
+/// What the domain's single start-admissibility rule decides at the moment of handing over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartVerdict {
+    /// The run may proceed for `account` on `model` (`None` refuses with [`RunFailureReason::EngineRefused`]).
+    Proceed { account: Option<AccountId>, model: Option<EngineModelRef> },
+    /// Paused, disabled, unknown automation, or asks for no sandbox.
+    Refused,
+    /// Stored sign-in has not been read yet.
+    AwaitAccount,
+    /// Signed-in account balance has not been verified yet while platform vs own-key choice depends on it.
+    AwaitBalance,
+    /// Engine registered models are not known yet.
+    AwaitModels,
+    /// Must wait on record for `RunWaitReason`.
+    Wait(RunWaitReason),
+}
+
+/// What one schedule poll has to do next, decided in `codepuppy-automation` from [`StartFacts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduleDecision {
+    Zone,
+    AwaitAccount { for_start: bool },
+    AwaitBalance,
+    AwaitModels,
+    Ledger,
+    LookUp,
+    Start,
+}
+
+/// Facts the host hands into `codepuppy-automation` so one rule decides every start and wait reason.
+#[derive(Clone, Debug)]
+pub struct StartFacts {
+    pub account_known: bool,
+    pub account: Option<AccountId>,
+    pub balance_known: bool,
+    pub models_known: bool,
+    pub saved_default: Option<EngineModelRef>,
+    pub default_model: Option<EngineModelRef>,
+    pub payer_of: fn(&ProviderId) -> ModelPayer,
+    pub engine_takes_runs: bool,
+}
+
+const fn user_payer(_: &ProviderId) -> ModelPayer {
+    ModelPayer::User
+}
+
+impl Default for StartFacts {
+    fn default() -> Self {
+        Self {
+            account_known: true,
+            account: None,
+            balance_known: true,
+            models_known: true,
+            saved_default: None,
+            default_model: None,
+            payer_of: user_payer,
+            engine_takes_runs: true,
+        }
+    }
 }
 
 /// The engine's agent of the automatic tier, which every run works as. The session of a run is made with
@@ -162,8 +278,48 @@ pub struct StageRequest {
     /// The project the run works in; `None` for the engine's own folder.
     pub workspace_directory: Option<CanonicalDirectory>,
     pub prompt: String,
+    /// The model it is for; `None` for the engine's own choice.
+    pub model: Option<EngineModelRef>,
     pub delivery: PromptDelivery,
     pub resume: bool,
+}
+
+/// Something the desktop itself asks a model, in a session of its own that is gone once it is answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub staged: StagedPromptRef,
+    /// The project it is about; `None` for the engine's own folder.
+    pub workspace_directory: Option<CanonicalDirectory>,
+    /// The model it asks; `None` only when no model is known for the account.
+    pub model: Option<EngineModelRef>,
+    pub text: String,
+}
+
+impl Question {
+    /// Mints a new schedule-parsing question for `sentence`.
+    pub fn mint_for_schedule(
+        ids: &dyn IdMintPort,
+        workspace_directory: Option<CanonicalDirectory>,
+        model: Option<EngineModelRef>,
+        sentence: &str,
+    ) -> Result<Self, IdError> {
+        let staged = StagedPromptRef {
+            run_id: AutomationRunId::new(format!("ask_{}", ids.mint_request_id()?.as_str()))?,
+            session_id: ids.mint_session_id()?,
+            message_id: ids.mint_message_id()?,
+        };
+        Ok(Self { staged, workspace_directory, model, text: model_schedule_prompt(sentence) })
+    }
+}
+
+/// What became of a question asked of a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    Said(String),
+    Blocked,
+    Failed,
+    Pending,
+    Unheard,
 }
 
 /// What a read-only probe of a staged item found.
@@ -181,6 +337,26 @@ pub enum StagedProbe {
     Unreachable { cause: AmbiguousCause },
 }
 
+impl StagedProbe {
+    /// Whether nothing of the item is at work or to come.
+    pub(crate) const fn is_over(&self) -> bool {
+        matches!(self, Self::Absent | Self::Finished { .. })
+    }
+
+    /// Whether the engine has the item or had it.
+    pub(crate) const fn has_it(&self) -> bool {
+        matches!(self, Self::Pending { .. } | Self::Running { .. } | Self::Finished { .. })
+    }
+
+    /// The turn it got.
+    pub(crate) const fn turn(&self) -> Option<&TurnId> {
+        match self {
+            Self::Running { turn } | Self::Finished { turn, .. } => Some(turn),
+            _ => None,
+        }
+    }
+}
+
 /// The engine's session inbox as automation uses it.
 pub trait AutomationEnginePort: Send + Sync {
     /// Phase 1: stage the item. Sent once per run; never repeated automatically.
@@ -191,6 +367,18 @@ pub trait AutomationEnginePort: Send + Sync {
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>>;
     /// Read-only state of the item.
     fn probe(&self, staged: &StagedPromptRef) -> StagedProbe;
+    /// Asks `question`, whose turn starts at once. What becomes of it is looked up as that of a run.
+    fn ask(&self, _question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+        Err(MutationFailure::definite(EngineRefusal::InvalidRequest))
+    }
+    /// Removes the session of a question with everything in it. Whether it is gone.
+    fn remove(&self, _staged: &StagedPromptRef) -> bool {
+        false
+    }
+    /// The text of the report a turn of the item ended with; `None` when it is no message or nobody can tell.
+    fn report_text(&self, _staged: &StagedPromptRef, _report: &PreviewResourceRef) -> Option<String> {
+        None
+    }
 }
 
 /// A run nobody attends, as its engine has to know it.
@@ -219,6 +407,22 @@ pub trait UnattendedRunsPort: Send + Sync {
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>>;
     /// The same without waiting, and only for an engine that runs.
     fn tell(&self, runs: &[UnattendedRun]);
+    /// Who is signed in right now, if anyone; runs claimed by another account stay frozen.
+    fn current_account(&self) -> Option<AccountId> {
+        None
+    }
+    /// The model for an automation without a model of its own (`自动`), resolved by `codepuppy-models`
+    /// so an engine fallback never crosses to another payer.
+    fn default_model(&self) -> Option<EngineModelRef>;
+    /// Snapshot of all start-admissibility facts handed into [`AutomationService::may_start`].
+    fn start_facts(&self) -> StartFacts {
+        StartFacts {
+            account: self.current_account(),
+            default_model: self.default_model(),
+            engine_takes_runs: self.takes_runs(),
+            ..StartFacts::default()
+        }
+    }
 }
 
 /// The automation state document. The storage adapter decides its file.
@@ -240,6 +444,10 @@ pub struct AutomationContext<'a> {
     pub storage: &'a dyn AutomationStoragePort,
     pub ids: &'a dyn IdMintPort,
     pub clock: &'a dyn ClockPort,
+    /// The clock on the user's wall, by which times of the day are meant.
+    pub zone: &'a LocalZone,
+    /// Nobody is signed in, because what is stored of the sign-in cannot be read.
+    pub is_sign_in_unreadable: bool,
 }
 
 #[cfg(test)]

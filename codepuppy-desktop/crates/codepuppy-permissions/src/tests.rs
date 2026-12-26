@@ -18,9 +18,11 @@ pub(crate) enum Fault {
     None,
     PersistDefinite,
     PersistAmbiguous,
+    PersistAmbiguousOnDisk,
     ReplyAmbiguous,
     RejectAmbiguous,
     RejectDefinite,
+    RecordFailed,
 }
 
 /// Records every port call in order.
@@ -53,12 +55,25 @@ impl Ports for Recorder {
         self.calls.lock().unwrap().push(format!("persist:{scope:?}"));
         match *self.fault.lock().unwrap() {
             Fault::PersistDefinite => Err(MutationFailure::definite(StorageFailure::StorageFull)),
-            Fault::PersistAmbiguous => Err(MutationFailure::Ambiguous {
+            Fault::PersistAmbiguous | Fault::PersistAmbiguousOnDisk => Err(MutationFailure::Ambiguous {
                 correlation_id: String::from("policy"),
                 cause: AmbiguousCause::DurabilityUnconfirmed,
             }),
             _ => Ok(()),
         }
+    }
+
+    fn policy_is_persisted(&self, _scope: &ApprovalScope, _fingerprint: &PermissionFingerprint) -> Option<bool> {
+        (*self.fault.lock().unwrap() == Fault::PersistAmbiguousOnDisk).then_some(true)
+    }
+
+    fn rollback_persisted_policy(
+        &self,
+        scope: &ApprovalScope,
+        _fingerprint: &PermissionFingerprint,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.calls.lock().unwrap().push(format!("rollback:{scope:?}"));
+        Ok(())
     }
 
     fn reply_once(&self, request: &ApprovalRequestId, _fence: &EpochFence) -> Result<(), MutationFailure<DomainError>> {
@@ -100,6 +115,9 @@ impl Ports for Recorder {
             DecisionState::Cleared => "cleared",
         };
         self.calls.lock().unwrap().push(format!("{label}:{}", request.as_str()));
+        if *self.fault.lock().unwrap() == Fault::RecordFailed {
+            return Err(MutationFailure::definite(StorageFailure::StorageFull));
+        }
         Ok(())
     }
 }
@@ -229,6 +247,29 @@ fn a_failed_save_never_releases_the_engine_and_a_retry_saves_again_first() {
             [format!("persist:{:?}", project()), format!("persist:{:?}", project()), String::from("once:per_1")]
         );
     }
+
+    // Observation 2: if read-back confirms the ambiguous save landed on disk (`there = saved`), settle;
+    // if read-back could not confirm and the user subsequently rejects, roll back the policy before rejecting.
+    let (on_disk, clock_a) = (Recorder::with(Fault::PersistAmbiguousOnDisk), clock());
+    let mut service_a = shown(&on_disk, &clock_a);
+    let receipt = decide(&mut service_a, &on_disk, &clock_a, project(), "dec_ambig_ok").unwrap().unwrap();
+    assert_eq!(receipt.scope, project());
+
+    let (unconfirmed, clock_b) = (Recorder::with(Fault::PersistAmbiguous), clock());
+    let mut service_b = shown(&unconfirmed, &clock_b);
+    assert_eq!(decide(&mut service_b, &unconfirmed, &clock_b, project(), "dec_ambig_no"), Err(DomainError::SaveFailed));
+    unconfirmed.heal();
+    service_b.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &unconfirmed, &clock_b).unwrap();
+    assert_eq!(
+        unconfirmed.calls(),
+        [
+            format!("persist:{:?}", project()),
+            format!("rollback:{:?}", project()),
+            String::from("rejecting:per_1"),
+            String::from("reject:per_1"),
+            String::from("cleared:per_1"),
+        ]
+    );
 }
 
 #[test]
@@ -335,8 +376,8 @@ fn an_unconfirmed_rejection_is_recorded_and_only_its_replay_settles_the_request(
     let mut service = shown(&ports, &clock);
     let reject = || Command::Reject { request: request("per_1"), fence: fence(1) };
     assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::ReplyUnconfirmed));
-    // The unconfirmed rejection is durable: a restart still refuses an approval.
-    assert_eq!(ports.calls(), ["reject:per_1", "rejecting:per_1"]);
+    // The rejection is recorded before the reply can reach the engine: a restart still refuses an approval.
+    assert_eq!(ports.calls(), ["rejecting:per_1", "reject:per_1"]);
     let awaiting = service.snapshot().awaiting_rejections.get(&request("per_1")).cloned().unwrap();
     assert_eq!(awaiting, AwaitingRejection { fingerprint: fingerprint(1), fence: fence(1) });
 
@@ -359,18 +400,18 @@ fn an_unconfirmed_rejection_is_recorded_and_only_its_replay_settles_the_request(
     assert_eq!(decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_1"), Err(DomainError::UnknownRequest));
     assert_eq!(engine_calls(&ports), ["reject:per_1", "reject:per_1"], "no approval ever reached the engine");
 
-    // A replay the engine refuses ends the wait; a confirmed rejection needs no record.
+    // A replay the engine refuses ends the wait; a confirmed rejection clears its write-ahead record.
     let (ports, clock) = (Recorder::with(Fault::RejectAmbiguous), self::clock());
     let mut service = shown(&ports, &clock);
     assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::ReplyUnconfirmed));
     *ports.fault.lock().unwrap() = Fault::RejectDefinite;
     assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::ReplyRefused));
-    assert_eq!(ports.calls(), ["reject:per_1", "rejecting:per_1", "reject:per_1", "cleared:per_1"]);
+    assert_eq!(ports.calls(), ["rejecting:per_1", "reject:per_1", "reject:per_1", "cleared:per_1"]);
     assert!(service.snapshot().awaiting_rejections.is_empty());
     let (ports, clock) = (Recorder::default(), self::clock());
     let mut service = shown(&ports, &clock);
     service.handle(reject(), &ports, &clock).unwrap();
-    assert_eq!(ports.calls(), ["reject:per_1"]);
+    assert_eq!(ports.calls(), ["rejecting:per_1", "reject:per_1", "cleared:per_1"]);
 
     // A new identity ends an unconfirmed rejection too.
     let (ports, clock) = (Recorder::with(Fault::RejectAmbiguous), self::clock());
@@ -472,4 +513,27 @@ fn conflicting_windows_take_only_the_first_decision_and_a_decision_never_crosses
         fence: fence(1),
     };
     assert_eq!(pending.handle(crossing, &ports_c, &clock_c), Err(DomainError::DecisionReused));
+}
+
+/// Item 11: a rejection must record `RejectionAwaitingReconciliation` before calling `reply_reject`,
+/// clear on confirmed/definite outcome, and abort before calling `reply_reject` if the journal write fails.
+#[test]
+fn reject_records_decision_state_before_calling_reply_reject_and_blocks_on_journal_failure() {
+    let reject = || Command::Reject { request: request("per_1"), fence: fence(1) };
+
+    let (ports, clock) = (Recorder::default(), self::clock());
+    let mut service = shown(&ports, &clock);
+    service.handle(reject(), &ports, &clock).unwrap();
+    assert_eq!(ports.calls(), ["rejecting:per_1", "reject:per_1", "cleared:per_1"]);
+
+    let (ports, clock) = (Recorder::with(Fault::RejectAmbiguous), self::clock());
+    let mut service = shown(&ports, &clock);
+    assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::ReplyUnconfirmed));
+    assert_eq!(ports.calls(), ["rejecting:per_1", "reject:per_1"]);
+
+    let (ports, clock) = (Recorder::with(Fault::RecordFailed), self::clock());
+    let mut service = shown(&ports, &clock);
+    assert_eq!(service.handle(reject(), &ports, &clock), Err(DomainError::SaveFailed));
+    assert_eq!(ports.calls(), ["rejecting:per_1"], "journal failure must stop before reply_reject");
+    assert!(service.snapshot().pending.contains_key(&request("per_1")));
 }

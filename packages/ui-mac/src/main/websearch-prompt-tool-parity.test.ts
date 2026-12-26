@@ -85,7 +85,7 @@ import { readPreinstallSeed, seedPackageFiles } from "./first-party-seed"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeComputerUseRuntimeSnapshot } from "./fixtures/cua-mcp/runtime"
 import { runtimeSnapshotPath } from "../../../ext/host/shared/extension-runtime-snapshot-read"
-import { OFFICE_MCP_TOOLS_FIXTURE } from "../../scripts/gen-office-mcp-tools"
+import { OFFICE_MCP_TOOLS_FIXTURE } from "../../../ext/scripts/gen-office-mcp-tools"
 import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_MCP_NAME, COMPUTER_USE_PACKAGE_ID, COMPUTER_USE_PERMISSION_NOTES, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE } from "../../../ext/host/shared/computer-use-service"
 import { handOverCredentials } from "../../test-component/credential-table"
 
@@ -529,7 +529,7 @@ const toolReferencesIn = (text: string) => {
  * `SKILL.md` 之外,技能按需读的 `references/*.md`、子技能与模板正文同样会被模型读到。
  */
 async function seedSkillTexts(): Promise<Array<[string, string]>> {
-  const resources = path.resolve(import.meta.dir, "../../resources")
+  const resources = path.resolve(import.meta.dir, "../../../ext/resources")
   const out: Array<[string, string]> = []
   for (const item of readPreinstallSeed(resources).packages) {
     const files = await seedPackageFiles(resources, item)

@@ -9,6 +9,7 @@ written for these tests. Nothing here is copied from a user or a third party.
 | `textutil.docx` | Apple `textutil -convert docx` | three paragraphs from HTML |
 | `openpyxl.xlsx` | openpyxl 3.1.5 | two sheets, inline strings, a boolean, gaps between cells and rows |
 | `xlsxwriter.xlsx` | XlsxWriter 3.2.9 | shared and rich strings, a formula with its result |
+| `python-docx-filled.docx` `openpyxl-filled.xlsx` `python-pptx-filled.pptx` `reportlab-filled.pdf` | as above | one block of one colour each: a shaded table cell, filled cells, a shape over the slide, a rectangle |
 | `python-pptx.pptx` | python-pptx 1.0.2 | title slide, content slide with a table |
 | `reportlab.pdf` | ReportLab 5.0.0 | two pages, ASCII85 and Flate, WinAnsi text |
 | `quartz.pdf` | Apple Quartz PDFContext (`cupsfilter`) | subset fonts, `ToUnicode`, `ActualText` |

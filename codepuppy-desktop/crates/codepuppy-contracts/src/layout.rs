@@ -239,28 +239,9 @@ pub struct EngineStoragePaths {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum EngineStorageRoots {
-    /// Development and isolated acceptance: every engine directory and the session database
-    /// are anchored under the data root `U`, so two clients never share one database (D3).
+    /// Every engine directory and the session database are anchored under the data root `U`, so two
+    /// clients never share one database (D3).
     IsolatedUnderDataRoot,
-    /// Packaged default: the user's XDG base directories, partitioned by channel.
-    Xdg {
-        #[serde(rename = "dataHomeBase")]
-        data_home_base: PathBuf,
-        #[serde(rename = "cacheHomeBase")]
-        cache_home_base: PathBuf,
-        #[serde(rename = "stateHomeBase")]
-        state_home_base: PathBuf,
-    },
-}
-
-/// Raw XDG base directories reported by the operating system. Unset or relative
-/// variables stay `None`; the storage layer owns the fallback paths under `home`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct XdgEnvironment {
-    pub home: PathBuf,
-    pub data_home: Option<PathBuf>,
-    pub cache_home: Option<PathBuf>,
-    pub state_home: Option<PathBuf>,
 }
 
 #[cfg(test)]

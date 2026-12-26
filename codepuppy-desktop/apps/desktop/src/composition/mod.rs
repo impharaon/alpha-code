@@ -8,7 +8,7 @@
 //! the data root.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
@@ -17,7 +17,7 @@ use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
-use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
     EngineConfigFiles, EngineConfigPathError, FileRegistrationSource, PerceptionFiles, ProjectionReport,
@@ -32,12 +32,13 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
     EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
-    PolicyJsonStores, SettingsFileStore, UnavailableSealer, WorkspaceFileStore, WriteHardening, data_root_memory_dir,
-    resolve_data_layout,
+    PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsavedFilesStore, UnsentTextsFileStore,
+    WorkspaceFileStore, WriteHardening, data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
@@ -47,18 +48,33 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::extensions_host::CustomizationServices;
-use crate::application::{DesktopHost, PreviewViewsPort};
+use crate::application::system::SystemPorts;
+use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+pub mod chats;
+mod computer;
 pub mod connectors;
+mod containers;
+mod documents;
 pub mod egress;
 pub mod engine;
+mod free_places;
+mod launches;
 pub mod local;
+mod local_reach;
+mod login_shell;
 pub mod managed_engine;
+pub mod own_tools;
+mod package_commands;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
+pub mod projects;
+mod runtimes;
+mod services;
+pub(crate) mod system;
 mod terminals;
 pub mod uploads;
 
@@ -66,6 +82,7 @@ use self::account_link::{AccountLink, CatalogFeedPort};
 use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
+use self::projects::UserProjects;
 use self::uploads::UploadShelf;
 use crate::runtime::RuntimeDiagnostics;
 
@@ -81,16 +98,31 @@ impl WriteHardening for PlatformWriteHardening {
     fn sync_directory(&self, directory: &Path) -> io::Result<()> {
         codepuppy_platform::sync_directory(directory)
     }
+
+    fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+        codepuppy_platform::exchange(one, other)
+    }
 }
 
-/// The files and the git of this computer, for the folders that are open.
-pub(crate) fn system_disk() -> FolderDisk {
+/// The files and the git of this computer, for the folders that are open. Pending commit records
+/// live in `<data root>/state/file-commits.json` and both save and Git restore share one executor.
+pub(crate) fn system_disk(layout: &ResolvedDataLayout) -> FolderDisk {
     let keep_permissions = codepuppy_platform::pty::keep_permissions;
-    FolderDisk {
-        files: Arc::new(codepuppy_platform::PlatformWorkspaceFs),
-        store: Arc::new(WorkspaceFileStore::new(Arc::new(PlatformWriteHardening), keep_permissions)),
-        git: Arc::new(codepuppy_platform::PlatformFolderGit),
-    }
+    let files: Arc<dyn codepuppy_workspace::FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn codepuppy_workspace::FileReplacePort> =
+        Arc::new(WorkspaceFileStore::new(layout, Arc::new(PlatformWriteHardening), keep_permissions));
+    let git = Arc::new(codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files)));
+    FolderDisk { files, store, git }
+}
+
+#[cfg(test)]
+pub(crate) fn test_system_disk(record_file: PathBuf) -> FolderDisk {
+    let keep_permissions = codepuppy_platform::pty::keep_permissions;
+    let files: Arc<dyn codepuppy_workspace::FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn codepuppy_workspace::FileReplacePort> =
+        Arc::new(WorkspaceFileStore::in_record_file(record_file, Arc::new(PlatformWriteHardening), keep_permissions));
+    let git = Arc::new(codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files)));
+    FolderDisk { files, store, git }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -146,15 +178,79 @@ pub struct Composition {
     pub custom_providers: CustomProvidersFileStore,
     /// Saved capability rules, write locations and egress documents.
     pub policy: PolicyJsonStores,
+    /// The projects the user opened.
+    pub projects: ProjectsFileStore,
     /// Automation definitions, run files and the tasks-and-runs ledger.
     pub automations: AutomationsFileStore,
     /// Pending cloud runs and the chat archive cursor.
     pub cloud_state: CloudStateFileStore,
+    /// What was typed in the chats and not sent.
+    pub unsent_texts: UnsentTextsFileStore,
+    pub unsaved_files: UnsavedFilesStore,
     /// The write-ahead record of approval decisions whose engine reply is not yet confirmed.
     pub approval_journal: ApprovalDecisionJournalStore,
     /// How every store of this data root restricts and syncs its files; the extensions ledger
     /// opens with it when a host is built.
     hardening: Hardening,
+    /// Seals package credentials in the extensions ledger.
+    package_sealer: Sealer,
+}
+
+/// A data root whose account credential sealer is wired and which requires an explicit package
+/// credential sealer via [`Self::with_package_sealer`] before becoming a [`Composition`].
+#[derive(Debug)]
+pub struct SealedAccountComposition {
+    layout: ResolvedDataLayout,
+    settings: SettingsFileStore,
+    engine_storage: EngineStoragePaths,
+    engine_config: EngineConfigFiles,
+    credentials: CredentialFileStore,
+    app_state: AppStateFileStore,
+    capability_config: CapabilityConfigFileStore,
+    perception: PerceptionFiles,
+    engine_inputs: EngineInputFiles,
+    memory: MemoryFileStore,
+    wiper: DataRootWiper,
+    runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    custom_providers: CustomProvidersFileStore,
+    policy: PolicyJsonStores,
+    projects: ProjectsFileStore,
+    automations: AutomationsFileStore,
+    cloud_state: CloudStateFileStore,
+    unsent_texts: UnsentTextsFileStore,
+    unsaved_files: UnsavedFilesStore,
+    approval_journal: ApprovalDecisionJournalStore,
+    hardening: Hardening,
+}
+
+impl SealedAccountComposition {
+    /// Hands `sealer` into the extensions ledger for package credentials, completing the composition.
+    pub fn with_package_sealer(self, sealer: Arc<dyn CredentialSealer>) -> Composition {
+        Composition {
+            layout: self.layout,
+            settings: self.settings,
+            engine_storage: self.engine_storage,
+            engine_config: self.engine_config,
+            credentials: self.credentials,
+            app_state: self.app_state,
+            capability_config: self.capability_config,
+            perception: self.perception,
+            engine_inputs: self.engine_inputs,
+            memory: self.memory,
+            wiper: self.wiper,
+            runtime_snapshot: self.runtime_snapshot,
+            custom_providers: self.custom_providers,
+            policy: self.policy,
+            projects: self.projects,
+            automations: self.automations,
+            cloud_state: self.cloud_state,
+            unsent_texts: self.unsent_texts,
+            unsaved_files: self.unsaved_files,
+            approval_journal: self.approval_journal,
+            hardening: self.hardening,
+            package_sealer: Sealer(sealer),
+        }
+    }
 }
 
 /// The write hardening a composition keeps for the stores it opens later.
@@ -167,18 +263,30 @@ impl std::fmt::Debug for Hardening {
     }
 }
 
+/// The sealer a composition keeps for the extensions ledger it opens later.
+#[derive(Clone)]
+struct Sealer(Arc<dyn CredentialSealer>);
+
+impl std::fmt::Debug for Sealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sealer")
+    }
+}
+
 /// Composes the adapters of `layout`. Pure construction: nothing is read or written. This build
 /// has no operating-system key store, so a sign-in is kept in memory only for the run.
 pub fn compose(layout: &DataRootLayout, engine_roots: &EngineStorageRoots) -> Result<Composition, CompositionError> {
-    compose_with_sealer(layout, engine_roots, Arc::new(UnavailableSealer))
+    let unavailable: Arc<dyn CredentialSealer> = Arc::new(UnavailableSealer);
+    Ok(compose_with_sealer(layout, engine_roots, Arc::clone(&unavailable))?.with_package_sealer(unavailable))
 }
 
-/// [`compose`] with the key store that seals login credentials.
+/// [`compose`] with the key store that seals login credentials; callers must finish wiring by
+/// passing an explicit package credential sealer via [`SealedAccountComposition::with_package_sealer`].
 pub fn compose_with_sealer(
     layout: &DataRootLayout,
     engine_roots: &EngineStorageRoots,
     sealer: Arc<dyn CredentialSealer>,
-) -> Result<Composition, CompositionError> {
+) -> Result<SealedAccountComposition, CompositionError> {
     let resolved = resolve_data_layout(layout)?;
     let hardening = Arc::new(PlatformWriteHardening);
     let settings = SettingsFileStore::new(&resolved, hardening.clone());
@@ -194,10 +302,13 @@ pub fn compose_with_sealer(
     let runtime_snapshot = ExtensionRuntimeSnapshotStore::new(&resolved, hardening.clone());
     let custom_providers = CustomProvidersFileStore::new(&resolved, hardening.clone());
     let policy = PolicyJsonStores::new(&resolved, hardening.clone());
+    let projects = ProjectsFileStore::new(&resolved, hardening.clone());
     let automations = AutomationsFileStore::new(&resolved, hardening.clone());
     let cloud_state = CloudStateFileStore::new(&resolved, hardening.clone());
+    let unsent_texts = UnsentTextsFileStore::new(&resolved, hardening.clone());
+    let unsaved_files = UnsavedFilesStore::new(&resolved, hardening.clone());
     let approval_journal = ApprovalDecisionJournalStore::new(&resolved, hardening.clone());
-    Ok(Composition {
+    Ok(SealedAccountComposition {
         layout: resolved,
         settings,
         engine_storage,
@@ -212,14 +323,32 @@ pub fn compose_with_sealer(
         runtime_snapshot,
         custom_providers,
         policy,
+        projects,
         automations,
         cloud_state,
+        unsent_texts,
+        unsaved_files,
         approval_journal,
         hardening: Hardening(hardening),
     })
 }
 
 impl Composition {
+    /// Replaces the sealer wired into the extensions ledger for package credentials.
+    pub fn with_package_sealer(mut self, sealer: Arc<dyn CredentialSealer>) -> Self {
+        self.package_sealer = Sealer(sealer);
+        self
+    }
+
+    /// Where the extensions ledger of this data root opens from.
+    pub(crate) fn packages_source(&self) -> PackagesLedgerSource {
+        PackagesLedgerSource {
+            layout: self.layout.clone(),
+            hardening: self.hardening.clone(),
+            sealer: self.package_sealer.clone(),
+        }
+    }
+
     /// Projects the user capability config into the last-good input of the engine, which a broken
     /// config leaves as it was.
     pub fn project_engine_config(&self) -> ProjectionReport {
@@ -251,7 +380,7 @@ impl Composition {
     /// changing them. The binary and every test build their host here: there is no second way to
     /// assemble one.
     pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
-        let packages_source = PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() };
+        let packages_source = self.packages_source();
         // Only an existing extensions ledger is opened (and recovered) at startup; a fresh data root
         // gets its ledger from the first install.
         let (report, packages) = match environment.start {
@@ -283,11 +412,14 @@ impl Composition {
             engine,
             workspace_fs,
             workspace_disk,
+            user_files,
+            system,
             pty,
             customization,
             preview_reader,
             preview_views,
             account_link,
+            runtimes,
             diagnostics,
             start,
         } = environment;
@@ -298,6 +430,8 @@ impl Composition {
         });
         let egress_desk = egress.as_ref().and_then(|egress| egress.desk());
         let engines = engine.clone();
+        let own_tools = system.own_tools.clone();
+        let projects = UserProjects::new(self.projects.clone(), self.protected_roots());
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -315,6 +449,7 @@ impl Composition {
             memory: Box::new(self.memory.clone()),
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
+            engine_database: self.engine_storage.database.clone(),
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -332,23 +467,32 @@ impl Composition {
             preview_views,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
-            workspace_disk: workspace_disk.unwrap_or_else(system_disk),
+            workspace_disk: workspace_disk.unwrap_or_else(|| system_disk(&self.layout)),
+            user_files,
+            system,
             pty,
             account_link,
+            runtimes,
             diagnostics,
             start,
             runtime_snapshot: self.runtime_snapshot.clone(),
             custom_providers: self.custom_providers.clone(),
             policy: self.policy.clone(),
+            projects: projects.clone(),
             automations: Box::new(self.automations.clone()),
             approval_journal: self.approval_journal.clone(),
             protected: Arc::new(self.protected_roots()),
             roots,
             cloud_state: Arc::new(self.cloud_state.clone()),
+            unsent_texts: self.unsent_texts.clone(),
+            unsaved_files: self.unsaved_files.clone(),
         };
         let host = DesktopHost::assemble(parts, config);
+        // Before any chat is read: whose a call was is decided when it is first heard of.
+        host.set_trusted_tool_bindings(own_tools);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
+            engines.open_projects(projects);
             let answers = host.sidecar_answers();
             // Weakly: what runs the connectors holds the engines.
             let launcher = customization.as_ref().and_then(|services| services.launcher.as_ref()).map(Arc::downgrade);
@@ -392,9 +536,9 @@ impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
     }
 }
 
-/// Shows the wallet page of the signed-in account's website.
+/// Shows the pages of the signed-in account's website in the window there is for them, the wallet above all.
 pub trait WalletPagePort: Send + Sync {
-    /// `window` asks for it, and waits until it closes its wallet or itself. The website is asked first.
+    /// `window` asks for one, and waits until it closes. The website is asked first.
     fn await_wallet_page(&self, _window: WindowId) {}
     /// Whether `window` still waits for it. Without one that does there is nothing to open.
     fn is_awaited_in(&self, _window: WindowId) -> bool {
@@ -402,19 +546,19 @@ pub trait WalletPagePort: Send + Sync {
     }
     /// Opens it for `window`, if that still waits for it. Never called from a frame.
     fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError>;
-    /// Whether the open page is one `window` shows.
-    fn is_shown_in(&self, _window: WindowId) -> bool {
-        true
-    }
     /// Draws the page of `window` in `place`, or nowhere while the window shows no place for it. Called on
-    /// the thread that draws. Returns whether a page of it was loaded or closed since: the account may have
-    /// changed there.
+    /// the thread that draws. Returns whether a page of it was loaded since: the account may have changed
+    /// there.
     fn draw_in(&self, _window: WindowId, _place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
         false
     }
-    /// Whether a page of the wallet `window` shows could not be loaded. Said once.
+    /// Whether the page `window` was to show could not be loaded, and no other was since. Said once.
     fn take_failure_in(&self, _window: WindowId) -> bool {
         false
+    }
+    /// What the page of `window` is called, if that is new.
+    fn take_title_in(&self, _window: WindowId) -> Option<String> {
+        None
     }
     /// Closes the page of `window`, if it has one.
     fn close_wallet_page(&self, _window: WindowId) {}
@@ -489,6 +633,10 @@ pub struct HostEnvironment {
     pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
     /// The files and the git of the open folders; `None` uses those of this computer.
     pub workspace_disk: Option<FolderDisk>,
+    /// What opens the user's files and where they work without a project; nothing unless given.
+    pub user_files: UserFiles,
+    /// The release that runs, and what the application does for itself; nothing of it unless given.
+    pub system: SystemPorts,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
     /// What the Customization Center needs from outside this process; `None` refuses what needs it
@@ -501,6 +649,8 @@ pub struct HostEnvironment {
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
     pub account_link: Option<Arc<AccountLink>>,
+    /// The large parts of the application that are fetched; `None` where nothing fetches them.
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
 }
@@ -509,7 +659,8 @@ impl HostEnvironment {
     /// The environment of this build: the system clock and random source, no engine and no
     /// sign-in network connection yet. Process endpoint pins come from `read_variable`.
     pub fn system(read_variable: impl Fn(&str) -> Option<String>) -> HostEnvironment {
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn ClockPort> =
+            Arc::new(SystemClock::new().on_a_wall(codepuppy_ui::system::local_offset_seconds));
         HostEnvironment {
             clock: Arc::clone(&clock),
             ids: Arc::new(boot_id_mint(clock.as_ref())),
@@ -534,11 +685,14 @@ impl HostEnvironment {
             engine: None,
             workspace_fs: None,
             workspace_disk: None,
+            user_files: UserFiles::default(),
+            system: SystemPorts::default(),
             pty: None,
             customization: None,
             preview_reader: None,
             preview_views: None,
             account_link: None,
+            runtimes: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
             start: StartOrder::BeforeFirstFrame,
         }
@@ -581,6 +735,8 @@ pub(crate) struct HostParts {
     pub memory: Box<dyn MemoryPorts>,
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
+    /// What engines keep, once one ran on the data root.
+    pub engine_database: PathBuf,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     pub wallet_page: Option<Arc<dyn WalletPagePort>>,
     pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
@@ -603,15 +759,21 @@ pub(crate) struct HostParts {
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub workspace_disk: FolderDisk,
+    pub user_files: UserFiles,
+    pub system: SystemPorts,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
     pub custom_providers: CustomProvidersFileStore,
     pub policy: PolicyJsonStores,
+    pub projects: UserProjects,
     pub automations: Box<dyn codepuppy_automation::AutomationStoragePort>,
     pub cloud_state: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+    pub unsent_texts: UnsentTextsFileStore,
+    pub unsaved_files: UnsavedFilesStore,
     /// The write-ahead record of approval decisions whose reply is unconfirmed.
     pub approval_journal: ApprovalDecisionJournalStore,
     /// Names the locations no directory-write approval may reach: the data root itself.
@@ -632,6 +794,7 @@ pub struct PackagesLedger {
 pub struct PackagesLedgerSource {
     layout: ResolvedDataLayout,
     hardening: Hardening,
+    sealer: Sealer,
 }
 
 impl PackagesLedgerSource {
@@ -640,9 +803,16 @@ impl PackagesLedgerSource {
     pub fn open(&self) -> PackagesLedger {
         let layout = self.layout.clone();
         let hardening = Arc::clone(&self.hardening.0);
+        let sealer = Arc::clone(&self.sealer.0);
         PackagesLedger {
-            existing: PackagesDb::open_existing(&self.layout, Arc::clone(&self.hardening.0)),
-            create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+            existing: PackagesDb::open_existing_with_sealer(
+                &self.layout,
+                Arc::clone(&self.hardening.0),
+                Arc::clone(&self.sealer.0),
+            ),
+            create: Box::new(move || {
+                PackagesDb::open_with_sealer(&layout, Arc::clone(&hardening), Arc::clone(&sealer))
+            }),
         }
     }
 
@@ -651,9 +821,12 @@ impl PackagesLedgerSource {
     pub fn unopened(&self) -> PackagesLedger {
         let layout = self.layout.clone();
         let hardening = Arc::clone(&self.hardening.0);
+        let sealer = Arc::clone(&self.sealer.0);
         PackagesLedger {
             existing: Ok(None),
-            create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+            create: Box::new(move || {
+                PackagesDb::open_with_sealer(&layout, Arc::clone(&hardening), Arc::clone(&sealer))
+            }),
         }
     }
 }
@@ -690,6 +863,7 @@ pub struct HostConfig {
     /// Account facts of the current epoch, as the account domain will publish them.
     pub account: AccountFacts,
     pub catalog: CatalogFacts,
+    /// The language while the user picked none.
     pub locale: Locale,
 }
 
@@ -715,11 +889,4 @@ impl codepuppy_settings::Ports for SettingsPortsBox {
     fn quarantine_corrupt(&self, raw: &[u8]) -> Result<(), StorageFailure> {
         self.0.quarantine_corrupt(raw)
     }
-}
-
-/// Short, display-only form of a revision token.
-pub fn short_revision(revision: &RevisionToken) -> String {
-    let text = revision.encode();
-    let digest = text.rsplit(':').next().unwrap_or(&text);
-    digest.chars().take(12).collect()
 }

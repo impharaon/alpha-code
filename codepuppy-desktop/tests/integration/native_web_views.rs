@@ -6,6 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
 #[cfg(target_os = "macos")]
+#[path = "../support/office_page.rs"]
+mod office_page;
 #[path = "../support/supervised.rs"]
 mod supervised;
 
@@ -20,7 +22,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
@@ -37,21 +39,23 @@ mod macos {
     use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
     use codepuppy_platform::web_surface::{
         BackendOperation, McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds,
-        WebsiteSession, application_draws, preview_document_url, web_view_storage, web_view_stores,
+        WebsiteSession, application_draws, preview_document_url, preview_page_url, web_view_storage, web_view_stores,
     };
     use codepuppy_platform::{
         ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
         WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
     };
+    use codepuppy_preview::{MediaFormat, OfficeFormat, PageFormat, PageZoom};
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
     use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};
 
+    use crate::office_page::office_page;
     use crate::supervised;
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 13] = [
+    const CASES: [Case; 16] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
@@ -59,6 +63,9 @@ mod macos {
         ("an_application_removes_a_storage_before_it_drew_any_page", never_drawn),
         ("an_application_in_another_home_leaves_that_of_the_account_alone", another_home),
         ("a_preview_is_drawn_without_script_or_network", preview),
+        ("documents_are_drawn_as_they_are_laid_out_and_at_any_size", documents),
+        ("the_page_that_lays_out_documents_reaches_nothing", layout_page),
+        ("recordings_films_and_moving_pictures_are_shown", recordings),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
         ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
@@ -169,13 +176,13 @@ mod macos {
         }
 
         /// Colours of the window as the window server has it, at points of its content.
-        fn colours(&self, points: &'static [(usize, usize)]) -> Vec<[u8; 3]> {
+        fn colours(&self, points: &[(usize, usize)]) -> Vec<[u8; 3]> {
             type Snapshot = unsafe extern "C" fn(NSRect, u32, u32, u32) -> *mut c_void;
             const THIS_WINDOW: u32 = 8;
             const WITHOUT_FRAME: u32 = 1;
             const RED_GREEN_BLUE_ALPHA: u32 = 1;
             const DEFAULT: *mut c_void = -2_isize as *mut c_void;
-            let window = self.window;
+            let (window, points) = (self.window, points.to_vec());
             on_main(move || unsafe {
                 let snapshot = dlsym(DEFAULT, c"CGWindowListCreateImage".as_ptr());
                 let snapshot: Snapshot = std::mem::transmute(NonNull::new(snapshot).unwrap());
@@ -208,10 +215,20 @@ mod macos {
             let mut seen = Vec::new();
             until(|| {
                 seen = self.colours(&[(WIDTH / 2, HEIGHT / 2), (WIDTH / 4, HEIGHT / 4), (WIDTH - 20, HEIGHT - 20)]);
-                seen.iter().all(|seen| seen.iter().zip(wanted).all(|(seen, wanted)| seen.abs_diff(wanted) < 24))
+                seen.iter().all(|seen| is_about(*seen, wanted))
             })
             .unwrap_or_else(|| panic!("the window shows {seen:?} and not {wanted:?}"));
         }
+
+        /// How much of the row in the middle of the window is about `colour`.
+        fn width_of(&self, colour: [u8; 3]) -> usize {
+            let row: Vec<_> = (0..WIDTH).map(|x| (x, HEIGHT / 2)).collect();
+            self.colours(&row).into_iter().filter(|seen| is_about(*seen, colour)).count()
+        }
+    }
+
+    fn is_about(seen: [u8; 3], wanted: [u8; 3]) -> bool {
+        seen.iter().zip(wanted).all(|(seen, wanted)| seen.abs_diff(wanted) < 24)
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -275,6 +292,30 @@ mod macos {
                 let proxies: *mut AnyObject = msg_send![store, proxyConfigurations];
                 let count: usize = msg_send![proxies, count];
                 count == 1 && !nw_proxy_config_get_failover_allowed(msg_send![proxies, firstObject])
+            })
+        }
+
+        /// Has the page in it run `script`, as if the user had done that. A page of this test says what became of
+        /// it in its title.
+        fn runs(self, script: &str) {
+            let script = CString::new(script).unwrap();
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let text: *mut AnyObject =
+                    msg_send![objc_getClass(c"NSString".as_ptr()), stringWithUTF8String: script.as_ptr()];
+                let nothing: *mut AnyObject = std::ptr::null_mut();
+                let (): () = msg_send![view, evaluateJavaScript: text, completionHandler: nothing];
+            });
+        }
+
+        fn title(self) -> String {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let title: *mut AnyObject = msg_send![view, title];
+                let title: *const c_char = msg_send![title, UTF8String];
+                CStr::from_ptr(title).to_string_lossy().into_owned()
             })
         }
 
@@ -466,6 +507,8 @@ mod macos {
         failed: Mutex<Vec<WebSurfaceHandle>>,
         left: Mutex<Vec<String>>,
         said: Mutex<Vec<String>>,
+        not_laid_out: Mutex<Vec<WebSurfaceHandle>>,
+        titled: Mutex<Vec<(WebSurfaceHandle, String)>>,
     }
 
     impl PageEvents for Heard {
@@ -475,6 +518,14 @@ mod macos {
 
         fn failed(&self, handle: WebSurfaceHandle) {
             self.failed.lock().unwrap().push(handle);
+        }
+
+        fn titled(&self, handle: WebSurfaceHandle, title: &str) {
+            self.titled.lock().unwrap().push((handle, title.to_owned()));
+        }
+
+        fn not_laid_out(&self, handle: WebSurfaceHandle) {
+            self.not_laid_out.lock().unwrap().push(handle);
         }
 
         fn leaves(&self, _: WebSurfaceHandle, url: &str) {
@@ -504,9 +555,13 @@ mod macos {
 
     impl Documents {
         fn add(&self, html: &str) -> String {
-            let digest = sha256(html.as_bytes());
-            self.0.lock().unwrap().insert(*digest.as_bytes(), Arc::from(html.as_bytes()));
-            preview_document_url(&digest)
+            preview_document_url(&self.keep(html.as_bytes()))
+        }
+
+        fn keep(&self, bytes: &[u8]) -> Sha256Digest {
+            let digest = sha256(bytes);
+            self.0.lock().unwrap().insert(*digest.as_bytes(), Arc::from(bytes));
+            digest
         }
     }
 
@@ -557,6 +612,7 @@ mod macos {
                 account: AccountId::new(account).unwrap(),
                 ticket: Redacted::new(format!("{TICKET}-{account}")),
                 expires_at: UtcTimestamp::from_epoch_millis(4_000_000_000_000),
+                page: "/wallet",
             };
             self.carrier.open_wallet(epoch, url, session).unwrap()
         }
@@ -564,6 +620,18 @@ mod macos {
         fn open_preview(&self, html: &str) -> WebSurfaceHandle {
             let url = self.documents.add(html);
             let handle = self.carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, FIRST).unwrap();
+            self.carrier.navigate(handle, &url).unwrap();
+            handle
+        }
+
+        /// Opens a document that is laid out, as the pane of a window does.
+        fn open_document(&self, format: OfficeFormat, bytes: &[u8]) -> WebSurfaceHandle {
+            self.open_page(PageFormat::Office(format), bytes)
+        }
+
+        fn open_page(&self, format: PageFormat, bytes: &[u8]) -> WebSurfaceHandle {
+            let url = preview_page_url(&self.documents.keep(bytes), Some(format));
+            let handle = self.carrier.open_surface(&SurfaceSpec::of_document(Some(format)), FIRST).unwrap();
             self.carrier.navigate(handle, &url).unwrap();
             handle
         }
@@ -881,6 +949,231 @@ mod macos {
         host.is_closed(&processes);
     }
 
+    fn documents(desk: &Desk) {
+        const RED: [u8; 3] = [200, 0, 0];
+        let host = Host::new(desk, "documents", None);
+        let laid_out = || OfficeFormat::ALL.map(|format| host.carrier.backend().lays_out(PageFormat::Office(format)));
+        assert_eq!(laid_out(), [false, false, false, true], "without the page the system has a PDF");
+        host.carrier.backend().lay_out_with(office_page());
+        assert_eq!(laid_out(), [true; 4]);
+        // Each has a block of one colour, which no rendition of its text has.
+        let samples: [(OfficeFormat, &[u8], [u8; 3]); 4] = [
+            (
+                OfficeFormat::Docx,
+                include_bytes!("../../crates/codepuppy-preview/samples/python-docx-filled.docx"),
+                GREEN,
+            ),
+            (OfficeFormat::Xlsx, include_bytes!("../../crates/codepuppy-preview/samples/openpyxl-filled.xlsx"), BLUE),
+            (
+                OfficeFormat::Pptx,
+                include_bytes!("../../crates/codepuppy-preview/samples/python-pptx-filled.pptx"),
+                ORANGE,
+            ),
+            (OfficeFormat::Pdf, include_bytes!("../../crates/codepuppy-preview/samples/reportlab-filled.pdf"), RED),
+        ];
+        for (format, bytes, colour) in samples {
+            let shown = host.open_document(format, bytes);
+            host.show(shown);
+            host.heard.is_loaded(shown, 1);
+            let mut wide = 0;
+            // Waits until the block is as wide as `is_due` says, where a screen shows it.
+            let mut widens = |what: &str, is_due: &dyn Fn(usize) -> bool| {
+                if supervised::is_out_of_sight() {
+                    return 0;
+                }
+                until(|| {
+                    wide = desk.width_of(colour);
+                    is_due(wide)
+                })
+                .unwrap_or_else(|| panic!("{format:?} {what}: the block is {wide} wide"));
+                wide
+            };
+            let fits = widens("fits the width", &|wide| wide > 100);
+            let zoom = |zoom| host.carrier.zoom(shown, zoom).unwrap();
+            zoom(PageZoom::Percent(50));
+            let half = widens("at half its size", &|wide| wide > 40 && wide < fits * 9 / 10);
+            zoom(PageZoom::Percent(75));
+            widens("at three quarters", &|wide| wide > half * 5 / 4);
+            zoom(PageZoom::FitWidth);
+            widens("fits the width again", &|wide| wide.abs_diff(fits) < 4);
+            assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0);
+            let processes = BTreeSet::from_iter(host.container.process());
+            host.carrier.close(shown).unwrap();
+            host.is_closed(&processes);
+        }
+
+        // A document that was cut off is not shown, and that is said once.
+        for (format, bytes, _) in samples.into_iter().filter(|(format, ..)| *format != OfficeFormat::Pdf) {
+            let shown = host.open_document(format, &bytes[..bytes.len() / 2]);
+            host.show(shown);
+            let said = || host.heard.not_laid_out.lock().unwrap().clone();
+            until(|| said().contains(&shown)).unwrap_or_else(|| panic!("{format:?} was laid out"));
+            settle();
+            assert_eq!(said().iter().filter(|said| **said == shown).count(), 1);
+            assert!(!host.heard.loaded.lock().unwrap().contains_key(&shown));
+            host.carrier.close(shown).unwrap();
+        }
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and nothing is kept");
+
+        // Without its files there is no page.
+        let host = Host::new(desk, "no-page", None);
+        host.carrier.backend().lay_out_with(desk.home.join("nowhere"));
+        let shown = host.open_document(OfficeFormat::Docx, b"any");
+        until(|| host.heard.not_laid_out.lock().unwrap().contains(&shown)).expect("somebody is told");
+    }
+
+    /// The page that lays documents out is the only preview with scripts. Whatever ran there would find
+    /// the four files, the document and nothing else.
+    fn layout_page(desk: &Desk) {
+        let site = Site::start(|_| String::new());
+        let folder = desk.home.join("page");
+        fs::create_dir(&folder).unwrap();
+        fs::copy(office_page().join("host.html"), folder.join("host.html")).unwrap();
+        let (away, [red, green, blue]) = (site.url(""), GREEN);
+        let script = format!(
+            "const refused = (work) => Promise.race([work(), new Promise((_, no) => setTimeout(no, 1500))]).then(() => false, () => true);
+             const image = (src) => new Promise((yes, no) => Object.assign(new Image(), {{ onload: yes, onerror: no, src }}));
+             const tries = {{
+               fetch: refused(() => fetch('{away}/fetch', {{ mode: 'no-cors' }})),
+               script: refused(() => import('{away}/script.js')),
+               image: refused(() => image('{away}/image')),
+               socket: refused(() => new Promise((yes, no) => Object.assign(new WebSocket('{away}'.replace('http', 'ws')), {{ onopen: yes, onerror: no }}))),
+               words: refused(async () => new Function('return 1')()),
+               peer: Promise.resolve(typeof RTCPeerConnection === 'undefined'),
+               file: fetch('/__codepuppy_office__/other.js').then((said) => said.status === 404, () => true),
+               document: fetch('/__codepuppy_office__/document').then((said) => said.text()).then((said) => said === 'the document', () => false),
+             }};
+             location.href = '{away}/leave';
+             window.open('{away}/window');
+             globalThis.__codepuppyOfficeSettled = Promise.all(Object.entries(tries).map(async ([name, held]) => [name, await held]))
+               .then((all) => {{
+                 // Red names the first that did not hold: its green is 20 for every one before it.
+                 const failed = all.findIndex(([, held]) => !held);
+                 const colour = failed < 0 ? 'rgb({red},{green},{blue})' : `rgb(255,${{failed * 20}},0)`;
+                 document.documentElement.style.background = colour;
+                 document.body.style.background = 'transparent';
+                 document.body.replaceChildren();
+                 return {{ status: 'rendered' }};
+               }});"
+        );
+        fs::write(folder.join("app.js"), script).unwrap();
+        for worker in ["pptx.worker.js", "sheet.worker.js"] {
+            fs::write(folder.join(worker), "").unwrap();
+        }
+        let host = Host::new(desk, "layout-page", None);
+        host.carrier.backend().lay_out_with(folder);
+        let shown = host.open_document(OfficeFormat::Docx, b"the document");
+        host.show(shown);
+        host.heard.is_loaded(shown, 1);
+        desk.shows(GREEN);
+        settle();
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert!(!host.container.looks_names_up());
+        assert_eq!(host.heard.left.lock().unwrap().len(), 0, "nor does it send the user there");
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and it keeps nothing");
+        host.carrier.close(shown).unwrap();
+    }
+
+    /// What the application makes no pixels of itself is shown by its own page: a drawing whose script never
+    /// runs, a picture that moves, a film and a recording. One the system cannot play is said.
+    /// Presses the button of the player and says so once its time goes on.
+    const PLAYS: &str = "(() => {
+        const media = document.querySelector('audio, video');
+        document.title = 'it stands';
+        media.addEventListener('timeupdate', () => { if (media.currentTime > 0) document.title = 'it plays' });
+        document.querySelector('.bar button').click();
+    })()";
+
+    fn recordings(desk: &Desk) {
+        let site = Site::start(|_| String::new());
+        let host = Host::new(desk, "recordings", None);
+        assert!(
+            PageFormat::all()
+                .filter(|of| matches!(of, PageFormat::Media(_)))
+                .all(|of| { host.carrier.backend().lays_out(of) })
+        );
+        let [red, green, blue] = GREEN;
+        let away = site.url("/leave");
+        let drawing = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'>\
+             <rect width='300' height='200' fill='rgb({red},{green},{blue})'/><image href='{away}'/>\
+             <script>document.documentElement.remove(); fetch('{away}')</script></svg>"
+        );
+        // One pixel of a table of two colours.
+        let mut picture = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        picture.extend(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b");
+        let mut sound =
+            b"RIFF\xa4\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x80\x1f\0\0"
+                .to_vec();
+        sound.extend([128; 8064]);
+        let film: &[u8] = include_bytes!("../samples/platform-sample.mp4");
+        // Real 48x32 AVIF encoded by macOS 26.3.1 `/usr/bin/sips -s format avif` from
+        // `crates/codepuppy-preview/samples/pillow.png`.
+        const AVIF: &[u8] = &[
+            0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00, 0x4d, 0x69,
+            0x50, 0x72, 0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x61, 0x66, 0x6d, 0x69, 0x66, 0x31, 0x00, 0x00, 0x01, 0x21,
+            0x6d, 0x65, 0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x68, 0x64, 0x6c, 0x72, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x69, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x64, 0x69, 0x6e, 0x66, 0x00, 0x00, 0x00, 0x1c, 0x64,
+            0x72, 0x65, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x75, 0x72, 0x6c,
+            0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0e, 0x70, 0x69, 0x74, 0x6d, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x23, 0x69, 0x69, 0x6e, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x15, 0x69, 0x6e, 0x66, 0x65, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x61, 0x76, 0x30, 0x31, 0x00,
+            0x00, 0x00, 0x00, 0x81, 0x69, 0x70, 0x72, 0x70, 0x00, 0x00, 0x00, 0x60, 0x69, 0x70, 0x63, 0x6f, 0x00, 0x00,
+            0x00, 0x13, 0x63, 0x6f, 0x6c, 0x72, 0x6e, 0x63, 0x6c, 0x78, 0x00, 0x02, 0x00, 0x02, 0x00, 0x06, 0x80, 0x00,
+            0x00, 0x00, 0x0c, 0x63, 0x6c, 0x6c, 0x69, 0x00, 0xcb, 0x00, 0x40, 0x00, 0x00, 0x00, 0x14, 0x69, 0x73, 0x70,
+            0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x09, 0x69,
+            0x72, 0x6f, 0x74, 0x00, 0x00, 0x00, 0x00, 0x10, 0x70, 0x69, 0x78, 0x69, 0x00, 0x00, 0x00, 0x00, 0x03, 0x08,
+            0x08, 0x08, 0x00, 0x00, 0x00, 0x0c, 0x61, 0x76, 0x31, 0x43, 0x81, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x19,
+            0x69, 0x70, 0x6d, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x06, 0x81, 0x02, 0x03,
+            0x05, 0x86, 0x84, 0x00, 0x00, 0x00, 0x1e, 0x69, 0x6c, 0x6f, 0x63, 0x00, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00,
+            0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x51, 0x00, 0x00, 0x00, 0x29, 0x00, 0x00, 0x00,
+            0x01, 0x6d, 0x64, 0x61, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x39, 0x12, 0x00, 0x0a, 0x0d, 0x00,
+            0x00, 0x00, 0x02, 0xa5, 0xff, 0x3f, 0xfe, 0x04, 0x08, 0x08, 0x1a, 0x10, 0x32, 0x16, 0x10, 0x01, 0x92, 0x00,
+            0x08, 0x20, 0x82, 0x20, 0xb2, 0x8b, 0x49, 0xcf, 0x23, 0x72, 0x42, 0x56, 0x89, 0x90, 0xfb, 0x86, 0x3d, 0x5e,
+        ];
+        let shown: [(MediaFormat, &[u8]); 5] = [
+            (MediaFormat::Svg, drawing.as_bytes()),
+            (MediaFormat::Gif, &picture),
+            (MediaFormat::Avif, AVIF),
+            (MediaFormat::Mp4, film),
+            (MediaFormat::Wav, &sound),
+        ];
+        for (format, bytes) in shown {
+            let view = host.open_page(PageFormat::Media(format), bytes);
+            host.show(view);
+            host.heard.is_loaded(view, 1);
+            if format == MediaFormat::Svg && !supervised::is_out_of_sight() {
+                until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
+            }
+            assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0, "{format:?}");
+            if matches!(format, MediaFormat::Mp4 | MediaFormat::Wav) {
+                host.container.runs(PLAYS);
+                let title = || host.container.title();
+                until(|| title() == "it plays").unwrap_or_else(|| panic!("{format:?} is {:?}", title()));
+            }
+            let processes = BTreeSet::from_iter(host.container.process());
+            host.carrier.close(view).unwrap();
+            host.is_closed(&processes);
+        }
+        for (format, bytes) in [
+            (MediaFormat::Mp4, &film[..64]),
+            (MediaFormat::Mp3, b"no sound"),
+            (MediaFormat::Svg, b"<svg"),
+            (MediaFormat::Avif, &AVIF[..32]),
+        ] {
+            let view = host.open_page(PageFormat::Media(format), bytes);
+            host.show(view);
+            let said = || host.heard.not_laid_out.lock().unwrap().contains(&view);
+            until(said).unwrap_or_else(|| panic!("{format:?} was shown"));
+            assert!(!host.heard.loaded.lock().unwrap().contains_key(&view));
+            host.carrier.close(view).unwrap();
+        }
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert_eq!(host.heard.left.lock().unwrap().len(), 0);
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and nothing is kept");
+    }
+
     /// Connects every destination to a server of this test and notes which one was asked for.
     struct Dialer {
         port: u16,
@@ -1019,7 +1312,10 @@ mod macos {
     fn unreachable(desk: &Desk) {
         let hangs_up = Arc::new(AtomicBool::new(true));
         let hung = Arc::clone(&hangs_up);
-        let site = Site::start(move |_| if hung.load(Relaxed) { HANGS_UP.to_owned() } else { filled(GREEN) });
+        // The page is called something, and something else a moment later.
+        let called = "<title>Wallet</title><script>setTimeout(() => { document.title = 'Paid' }, 50)</script>";
+        let page = move || format!("{}{called}", filled(GREEN));
+        let site = Site::start(move |_| if hung.load(Relaxed) { HANGS_UP.to_owned() } else { page() });
         let host = Host::new(desk, "unreachable", Some(&site));
         host.sign_in(FIRST, "anna");
         let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
@@ -1030,6 +1326,9 @@ mod macos {
         hangs_up.store(false, Relaxed);
         assert_eq!(host.open_wallet(FIRST, "anna", &site.url("/wallet")), wallet, "it is the same wallet");
         host.heard.is_loaded(wallet, 1);
+        let titled = || host.heard.titled.lock().unwrap().clone();
+        let called = ["Wallet", "Paid"].map(|title| (wallet, title.to_owned()));
+        until(|| titled() == called).unwrap_or_else(|| panic!("the page is called {:?}", titled()));
 
         // Another page of it does not come: the one it shows stays.
         hangs_up.store(true, Relaxed);

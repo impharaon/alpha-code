@@ -17,6 +17,13 @@ test("package manager spawn environment only replaces the host's projected keys"
 })
 
 
+test("the programs of earlier installs are found behind those of the user", () => {
+  installPackageManagerEnvironment({ PNPM_HOME: "/own/pnpm", CODEPUPPY_PROGRAM_FOLDERS: "/own/npm/bin:/tools/bin" })
+  try {
+    expect(projectPackageManagerEnvironment({ PATH: "/tools/bin:/usr/bin" })).toEqual({ PNPM_HOME: "/own/pnpm", PATH: "/tools/bin:/usr/bin:/own/pnpm:/own/pnpm/bin:/own/npm/bin" })
+  } finally { installPackageManagerEnvironment({}) }
+})
+
 test("Go environment retries unresolved queries before composition and retains a resolved projection", async () => {
   const initial = { GOCACHE: "/app/build" }
   const final = { ...initial, GOPATH: "/app/gopath", GOBIN: "/original/bin" }

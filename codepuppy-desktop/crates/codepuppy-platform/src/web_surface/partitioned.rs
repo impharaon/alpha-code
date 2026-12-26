@@ -23,21 +23,23 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, fs, io};
 
 use codepuppy_account::{CredentialSealer, SealError};
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
+use codepuppy_preview::{OfficeFormat, PageFormat, PageZoom};
 
 use super::page::{Answer, Order, Page, StoreId, store_family, store_id};
 use super::{
-    BackendFailure, CapturedImage, HTML_PREVIEW_CSP, MCP_APP_SCHEME, NativeWebViewBackend, NavigationScope,
-    NetworkAccess, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie, SurfacePlacement, SurfacePolicy,
-    ViewContainer, WebOrigin, WebSurfaceHandle, native, preview_document_digest,
+    BackendFailure, CapturedImage, HTML_PREVIEW_CSP, MCP_APP_SCHEME, MEDIA_PAGE_CSP, NativeWebViewBackend,
+    NavigationScope, NetworkAccess, OFFICE_LAYOUT_CSP, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie,
+    SurfacePlacement, SurfacePolicy, SurfaceSpec, ViewContainer, WebOrigin, WebSurfaceHandle, native,
+    previewed_document,
 };
-use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
+use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, MasterKeyStore, PlatformCredentialSealer};
 use crate::crypto::{OsSecretSource, sha256};
 use crate::hardening::{restrict_directory_to_owner, restrict_file_to_owner, sync_directory};
 
@@ -57,6 +59,53 @@ impl PreviewDocumentSource for codepuppy_preview::PreviewDocuments {
     fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
         Self::document(self, digest)
     }
+}
+
+/// The page of the application that lays out Office documents: its files, as their scheme answers for them.
+type OfficePage = Vec<Answer>;
+
+/// The files of [`OfficePage`] and their types (`packages/ext/office-page/wire.ts`). Nothing
+/// else there is ever served.
+const OFFICE_FILES: [(&str, &str); 4] = [
+    ("host.html", "text/html; charset=utf-8"),
+    ("app.js", "text/javascript; charset=utf-8"),
+    ("pptx.worker.js", "text/javascript; charset=utf-8"),
+    ("sheet.worker.js", "text/javascript; charset=utf-8"),
+];
+
+/// Reads the page from `folder`; `None` when a file of it is missing.
+fn read_office_page(folder: &Path) -> Option<OfficePage> {
+    let of = |(name, media_type): (&str, &str)| {
+        let body = Arc::from(fs::read(folder.join(name)).ok()?);
+        Some(own_file_of_page(super::OFFICE_PAGE, name, media_type, OFFICE_LAYOUT_CSP, body))
+    };
+    OFFICE_FILES.into_iter().map(of).collect()
+}
+
+/// The page that plays recordings and shows pictures that move, whose files are in the program.
+fn media_page() -> Vec<Answer> {
+    let files = [
+        ("page.html", "text/html; charset=utf-8", include_str!("media_page/page.html")),
+        ("page.css", "text/css; charset=utf-8", include_str!("media_page/page.css")),
+        ("page.js", "text/javascript; charset=utf-8", include_str!("media_page/page.js")),
+    ];
+    let of = |(name, media_type, text): (&str, &str, &str)| {
+        own_file_of_page(super::MEDIA_PAGE, name, media_type, MEDIA_PAGE_CSP, Arc::from(text.as_bytes()))
+    };
+    files.into_iter().map(of).collect()
+}
+
+/// The file `name` of the page of the application that is served below `page`.
+fn own_file_of_page(page: &str, name: &str, media_type: &str, csp: &str, body: Arc<[u8]>) -> Answer {
+    let mut headers = html_headers(Some(&csp.to_owned()));
+    headers.retain(|(name, _)| *name != "content-type");
+    headers.push(("content-type", media_type.to_owned()));
+    Answer { url: page_file_url(page, name), headers, body }
+}
+
+/// Where the page of the application that is served below `page` finds its file `name`.
+fn page_file_url(page: &str, name: &str) -> String {
+    format!("{}://{}/{page}/{name}", super::HTML_PREVIEW_SCHEME, super::DOCUMENT_HOST)
 }
 
 /// The native container of one on-screen surface. The shell reserves the container and the operating
@@ -136,9 +185,11 @@ pub struct PlatformWebSurfaceBackend {
     disk: Mutex<Option<DiskWatch>>,
     documents: Mutex<Option<Arc<dyn PreviewDocumentSource>>>,
     events: Mutex<Option<Arc<dyn PageEvents>>>,
-    /// Its key was made in this process and is written nowhere. What an earlier run sealed stays sealed:
-    /// its wallet is signed in anew.
-    sealer: Option<PlatformCredentialSealer>,
+    /// The folder of the page that lays out Office documents, and that page once it was read.
+    office_page: OnceLock<(PathBuf, Arc<OnceLock<Option<OfficePage>>>)>,
+    /// Process-only keys, one per wallet partition and page handle, written nowhere. What an
+    /// earlier run, another account or another page sealed cannot be opened here.
+    keys: Arc<InMemoryMasterKeyStore>,
     open: Mutex<Open>,
 }
 
@@ -155,22 +206,66 @@ impl PlatformWebSurfaceBackend {
     /// A backend that keeps persistent partitions below `partitions`. Nothing is created or read
     /// before a surface is opened.
     pub fn new(partitions: PathBuf) -> Self {
-        let label = KeyStoreLabel::new("com.tide.codepuppy.desktop.wallet", "session").ok();
-        let keys = Arc::new(InMemoryMasterKeyStore::new());
-        let sealer = label.map(|label| PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));
         Self {
             partitions,
             disk: Mutex::default(),
             documents: Mutex::default(),
             events: Mutex::default(),
-            sealer,
+            office_page: OnceLock::new(),
+            keys: Arc::new(InMemoryMasterKeyStore::new()),
             open: Mutex::default(),
         }
+    }
+
+    fn key_label_for(handle: WebSurfaceHandle, partition: &str) -> Result<KeyStoreLabel, SealError> {
+        let digest = sha256(format!("{partition}\0{}", handle.0).as_bytes()).to_hex();
+        KeyStoreLabel::new("com.tide.codepuppy.desktop.wallet", &digest[..32]).map_err(|_| SealError::Unavailable)
+    }
+
+    fn sealer_for(&self, handle: WebSurfaceHandle, partition: &str) -> Result<PlatformCredentialSealer, SealError> {
+        let label = Self::key_label_for(handle, partition)?;
+        let store: Arc<dyn MasterKeyStore> = self.keys.clone();
+        Ok(PlatformCredentialSealer::new(store, label, Arc::new(OsSecretSource)).with_purpose("wallet-session"))
     }
 
     /// Has the pages opened from now on ask `events`.
     pub fn report_to(&self, events: Arc<dyn PageEvents>) {
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    /// Lays out Office documents with the page in `folder`. It is read when the first one is opened.
+    pub fn lay_out_with(&self, folder: PathBuf) {
+        self.office_page.set((folder, Arc::default())).ok();
+    }
+
+    /// Whether previews show documents of `format` as they are laid out, or play them. The system does that for
+    /// a PDF.
+    pub fn lays_out(&self, format: PageFormat) -> bool {
+        match format {
+            PageFormat::Office(OfficeFormat::Pdf) => native::draws(WebSurfaceProfile::HtmlPreviewSandbox),
+            PageFormat::Office(_) => self.office_page.get().is_some() && native::lays_out(),
+            PageFormat::Media(_) => native::lays_out(),
+        }
+    }
+
+    /// Loads `page` into the view `handle` with the files of the page that lays it out. They come from the
+    /// disk the first time, so another thread does it.
+    fn load_office(&self, handle: WebSurfaceHandle, mut page: Page) -> Result<(), BackendFailure> {
+        let (folder, known) = self.office_page.get().cloned().ok_or(BackendFailure)?;
+        let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let load = move || match known.get_or_init(|| read_office_page(&folder)) {
+            Some(files) => {
+                page.answers.extend(files.iter().cloned());
+                native::give(Order::Load { handle, page });
+            }
+            None => {
+                if let Some(events) = events {
+                    events.not_laid_out(handle);
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name(String::from("office-page"));
+        thread.spawn(load).map(drop).map_err(|_| BackendFailure)
     }
 
     /// The pixels of the document the capture `handle` loaded last, in its [`CaptureFrame`]. Waits for
@@ -202,7 +297,7 @@ impl PlatformWebSurfaceBackend {
     /// holds it: one that was withdrawn is gone from here at once, before its surface is closed.
     pub fn surface(&self, handle: WebSurfaceHandle) -> Option<WebSurfaceState> {
         let mut state = self.open().surfaces.get(&handle).cloned()?;
-        let shown = state.document.as_ref().and_then(|document| preview_document_digest(&document.url));
+        let shown = state.document.as_ref().and_then(|document| previewed_document(&document.url)).map(|(of, _)| of);
         if let Some(digest) = shown
             && self.held_document(&digest).is_none()
         {
@@ -223,9 +318,10 @@ impl PlatformWebSurfaceBackend {
     pub fn session_cookie(&self, handle: WebSurfaceHandle) -> Option<SessionCookie> {
         let state = self.surface(handle)?;
         let storage = state.storage?;
+        let sealer = self.sealer_for(handle, &state.policy.partition.name).ok()?;
         self.note_disk();
         let sealed = fs::read(storage.join(SESSION_FILE)).ok()?;
-        let opened = Redacted::new(String::from_utf8(self.sealer.as_ref()?.open(&sealed).ok()?).ok()?);
+        let opened = Redacted::new(String::from_utf8(sealer.open(&sealed).ok()?).ok()?);
         let mut parts = opened.expose_secret().splitn(3, '\n');
         let origin = WebOrigin::parse(parts.next()?).ok()?;
         let expires_at = UtcTimestamp::from_epoch_millis(parts.next()?.parse().ok()?);
@@ -233,10 +329,10 @@ impl PlatformWebSurfaceBackend {
         is_pinned_to(&state.policy, cookie.origin()).then_some(cookie)
     }
 
-    fn sealed(&self, cookie: &SessionCookie) -> Result<Vec<u8>, SealError> {
+    fn sealed(&self, handle: WebSurfaceHandle, partition: &str, cookie: &SessionCookie) -> Result<Vec<u8>, SealError> {
         let SessionCookie { origin, value, expires_at } = cookie;
         let text = format!("{}\n{}\n{}", origin.serialize(), expires_at.epoch_millis(), value.expose_secret());
-        self.sealer.as_ref().ok_or(SealError::Unavailable)?.seal(text.as_bytes())
+        self.sealer_for(handle, partition)?.seal(text.as_bytes())
     }
 
     fn open(&self) -> MutexGuard<'_, Open> {
@@ -358,7 +454,9 @@ fn is_closed_profile(policy: &SurfacePolicy) -> bool {
                 && policy.frame_csp.is_some()
         }
         WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => {
-            policy.network == NetworkAccess::None && policy.document_csp.as_deref() == Some(HTML_PREVIEW_CSP)
+            let csp = policy.document_csp.as_deref();
+            let is_layout = policy.profile == WebSurfaceProfile::HtmlPreviewSandbox && policy.lays_out();
+            policy.network == NetworkAccess::None && (csp == Some(HTML_PREVIEW_CSP) || is_layout)
         }
     };
     let offscreen = policy.profile == WebSurfaceProfile::OffscreenHtmlCapture;
@@ -395,11 +493,31 @@ fn html_headers(csp: Option<&String>) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Response headers of a document that is no HTML. A PDF runs nothing, and the system's own view of it takes
+/// no part in a CSP.
+fn document_headers(format: PageFormat) -> Vec<(&'static str, String)> {
+    let media_type = match format {
+        PageFormat::Office(OfficeFormat::Pdf) => "application/pdf",
+        PageFormat::Office(_) => "application/octet-stream",
+        PageFormat::Media(format) => format.media_type(),
+    };
+    vec![("content-type", media_type.to_owned()), ("referrer-policy", String::from("no-referrer"))]
+}
+
 /// Whether `url` names the root document of its origin, the only one an MCP App shell has.
 fn is_origin_root(url: &str) -> bool {
     let after_scheme = url.split_once("://").map_or("", |(_, rest)| rest);
     let path = after_scheme.split(['?', '#']).next().unwrap_or_default();
     path.split_once('/').is_none_or(|(_, path)| path.is_empty())
+}
+
+/// The page of the application that `policy` is for, if it is for one.
+fn own_page(policy: &SurfacePolicy) -> Option<&'static str> {
+    match policy.document_csp.as_deref() {
+        Some(OFFICE_LAYOUT_CSP) => Some(super::OFFICE_PAGE),
+        Some(MEDIA_PAGE_CSP) => Some(super::MEDIA_PAGE),
+        _ => None,
+    }
 }
 
 /// What the web view of `policy` loads for `document`, and what its scheme answers meanwhile.
@@ -413,8 +531,16 @@ fn page(policy: &SurfacePolicy, document: &LoadedDocument, cookie: Option<Sessio
         answer(&document.url, &document.headers, &document.body),
         answer(&app, &document.frame_headers, &document.frame),
     ];
-    let answers = answers.into_iter().flatten().collect();
-    Page { url: document.url.clone(), answers, cookie, capture: Cell::default() }
+    let mut answers: Vec<Answer> = answers.into_iter().flatten().collect();
+    let format = previewed_document(&document.url).and_then(|(_, format)| format);
+    if let Some(own) = own_page(policy) {
+        // The page is the application's own. It gets the document as data, wherever that came from.
+        answers.iter_mut().for_each(|answer| answer.url = page_file_url(own, "document"));
+        if own == super::MEDIA_PAGE {
+            answers.extend(media_page());
+        }
+    }
+    Page { url: document.url.clone(), answers, format, cookie, capture: Cell::default() }
 }
 
 impl NativeWebViewBackend for PlatformWebSurfaceBackend {
@@ -424,6 +550,10 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
 
     fn host(&self, handle: WebSurfaceHandle, container: &dyn ViewContainer) {
         native::host(handle, container);
+    }
+
+    fn zoom(&self, handle: WebSurfaceHandle, zoom: PageZoom) {
+        native::give(Order::Zoom { handle, zoom });
     }
 
     fn tell_app(&self, handle: WebSurfaceHandle, message: Option<&str>, credit: bool) {
@@ -472,6 +602,7 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             return Err(BackendFailure);
         }
         let mut capture = None;
+        let mut headers = html_headers(policy.document_csp.as_ref());
         let body = match policy.profile {
             WebSurfaceProfile::WalletSession => None,
             WebSurfaceProfile::McpAppSandbox => {
@@ -479,7 +610,14 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
                 Some(Arc::from(mcp_app_shell(&origin).into_bytes()))
             }
             WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => {
-                let digest = preview_document_digest(url).ok_or(BackendFailure)?;
+                let (digest, format) = previewed_document(url).ok_or(BackendFailure)?;
+                // Scripts run in the pages of the application and in no other one, and each has a policy of its own.
+                if policy.document_csp.as_deref() != Some(SurfaceSpec::of_document(format).preview_csp()) {
+                    return Err(BackendFailure);
+                }
+                if let Some(format) = format {
+                    headers = document_headers(format);
+                }
                 let bytes = self.verified_document(&digest).ok_or(BackendFailure)?;
                 capture = policy.capture.as_ref().map(|spec| CaptureFrame::of(digest, spec));
                 Some(bytes)
@@ -488,7 +626,7 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         let document = LoadedDocument {
             url: url.to_owned(),
             body,
-            headers: html_headers(policy.document_csp.as_ref()),
+            headers,
             frame: policy.frame.clone(),
             frame_headers: html_headers(policy.frame_csp.as_ref()),
         };
@@ -503,6 +641,10 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             page.capture.set(Some((frame, taken)));
             let deadline = Instant::now() + Duration::from_millis(frame.timeout_ms.into());
             open.captures.insert(handle, (deadline, pixels));
+        }
+        drop(open);
+        if own_page(&policy) == Some(super::OFFICE_PAGE) {
+            return self.load_office(handle, page);
         }
         native::give(Order::Load { handle, page });
         Ok(())
@@ -522,7 +664,10 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure> {
         let mut open = self.open();
         open.captures.remove(&handle);
-        open.surfaces.remove(&handle).ok_or(BackendFailure)?;
+        let removed = open.surfaces.remove(&handle).ok_or(BackendFailure)?;
+        if let Ok(label) = Self::key_label_for(handle, &removed.policy.partition.name) {
+            self.keys.remove(&label);
+        }
         native::give(Order::Destroy { handle });
         Ok(())
     }
@@ -560,8 +705,9 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
 
     fn store_cookie(&self, handle: WebSurfaceHandle, cookie: &SessionCookie) -> Result<(), BackendFailure> {
         let state = self.surface(handle).filter(|state| is_pinned_to(&state.policy, cookie.origin()));
-        let storage = state.and_then(|state| state.storage).ok_or(BackendFailure)?;
-        let sealed = self.sealed(cookie).map_err(|_| BackendFailure)?;
+        let state = state.ok_or(BackendFailure)?;
+        let storage = state.storage.ok_or(BackendFailure)?;
+        let sealed = self.sealed(handle, &state.policy.partition.name, cookie).map_err(|_| BackendFailure)?;
         self.note_disk();
         own_file(&storage.join(SESSION_FILE), &sealed).map_err(|_| BackendFailure)
     }

@@ -24,13 +24,15 @@ use crate::package_validator::{
     PluginPackageV2, ScopeKind, SupportTier, check_kernel_revision, validate_definition,
 };
 
+mod linked;
+
 /// The package grammar the validator interprets.
 pub const PACKAGE_SCHEMA: &str = "codepuppy.plugin-package.v2";
 /// The one capability a package definition declares a need for: running code in the engine.
 pub const HOST_CODE_CAPABILITY: &str = "host-code";
 
 /// The ledger's closed set of component kinds (`components.kind`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LedgerEntryKind {
     Skill,
     Agent,
@@ -46,6 +48,47 @@ pub enum LedgerEntryKind {
     Cloud,
 }
 
+impl LedgerEntryKind {
+    /// Whether a part of this kind runs something on this computer, so that a project does not bring it along
+    /// unasked.
+    pub const fn runs(self) -> bool {
+        matches!(self, Self::Mcp | Self::Hook | Self::Lsp | Self::Monitor | Self::HostPlugin)
+    }
+
+    pub const ALL: [Self; 10] = [
+        Self::Skill,
+        Self::Agent,
+        Self::Command,
+        Self::Mcp,
+        Self::Hook,
+        Self::Lsp,
+        Self::Monitor,
+        Self::OutputStyle,
+        Self::HostPlugin,
+        Self::Cloud,
+    ];
+
+    /// The word a definition, the ledger and the engine have for it.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::Agent => "agent",
+            Self::Command => "command",
+            Self::Mcp => "mcp",
+            Self::Hook => "hook",
+            Self::Lsp => "lsp",
+            Self::Monitor => "monitor",
+            Self::OutputStyle => "output-style",
+            Self::HostPlugin => "opencode-plugin",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    pub fn of_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.word() == word)
+    }
+}
+
 /// Why an install was refused. Nothing of it may reach the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallRefusal {
@@ -58,6 +101,8 @@ pub enum InstallRefusal {
     Contradicts(&'static str),
     /// A grant the validated definition does not ask for.
     UndeclaredGrant(String),
+    /// An entry has the name of what the application brings itself.
+    NameIsOurs(String),
 }
 
 /// How the materializer says the package's files are present.
@@ -65,7 +110,7 @@ pub enum InstallRefusal {
 pub enum ClaimedMaterialization {
     /// A content-addressed copy of `content`.
     Copy { content: ContentDigest },
-    /// A link to a folder the user owns; it has no captured tree to judge.
+    /// A link to a file the user owns; it has no captured tree to judge.
     Link,
 }
 
@@ -300,8 +345,7 @@ fn sha256_text(text: &str) -> Option<Sha256Digest> {
     text.strip_prefix("sha256:").and_then(|hex| Sha256Digest::parse_hex(hex).ok())
 }
 
-/// The validator's kind and the ledger's kind of a definition entry. A kind the validator has no
-/// model for (`cloud`) cannot be admitted.
+/// The validator's kind and the ledger's kind of a definition entry.
 fn entry_kind(kind: &str) -> Option<(ComponentKind, LedgerEntryKind)> {
     Some(match kind {
         "skill" => (ComponentKind::Skill, LedgerEntryKind::Skill),
@@ -313,13 +357,14 @@ fn entry_kind(kind: &str) -> Option<(ComponentKind, LedgerEntryKind)> {
         "lsp" => (ComponentKind::Lsp, LedgerEntryKind::Lsp),
         "monitor" => (ComponentKind::Monitor, LedgerEntryKind::Monitor),
         "output-style" => (ComponentKind::OutputStyle, LedgerEntryKind::OutputStyle),
+        "cloud" => (ComponentKind::Cloud, LedgerEntryKind::Cloud),
         _ => return None,
     })
 }
 
-/// The ledger's kind of a definition entry, including `cloud`, which only admission refuses.
+/// The ledger's kind of a definition entry.
 pub(crate) fn ledger_entry_kind(kind: &str) -> Option<LedgerEntryKind> {
-    entry_kind(kind).map(|(_, ledger)| ledger).or_else(|| (kind == "cloud").then_some(LedgerEntryKind::Cloud))
+    entry_kind(kind).map(|(_, ledger)| ledger)
 }
 
 /// The archive model of a definition's `tree`.
@@ -476,6 +521,9 @@ pub fn admit(input: &PackageAdmissionInput<'_>) -> Result<AdmittedLedgerPackage,
         }
         InstallRefusal::Rejected(rejection)
     })?;
+    if value.get("materialization").and_then(Value::as_str) == Some("link") {
+        return linked::admit_linked(input, manifest_json, &value);
+    }
     let (wire, package) = read_model(&value, input.source_key)?;
     if package.id != input.package_id {
         return Err(InstallRefusal::Contradicts("packageId"));

@@ -12,7 +12,7 @@ use crate::catalog_wire::{
     BYOK_ADAPTERS, CatalogWireError, MinPlan, Modality, ModelLimits, applied_platform_catalog, assemble_model_catalog,
     byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
 };
-use crate::service::{AccountFacts, CatalogFacts};
+use crate::service::{AccountFacts, CatalogFacts, ModelsService, StoredModels};
 use crate::variants::{ReasoningScalar, VariantError};
 use crate::{CatalogError, ChoiceSource, Command, EngineModelsSnapshot, RegistrationSource};
 
@@ -293,6 +293,7 @@ fn snapshot_for(doc: &Value) -> crate::Snapshot {
         catalog: Some(assemble_model_catalog(Some(mid("deepseek-v4-flash")), Some(&platform), Some(&byok))),
         configured_providers: Vec::new(),
         local_keyed_byok_providers: Vec::new(),
+        ..CatalogFacts::default()
     };
     models.apply(Command::CatalogChanged(facts)).unwrap();
     models.apply(Command::ModelTraitsChanged(model_traits_index(Some(&platform), Some(&byok)))).unwrap();
@@ -342,6 +343,7 @@ fn refreshed_service() -> Chat {
         catalog: Some(assemble_model_catalog(Some(mid("deepseek-v4-flash")), None, Some(&byok))),
         configured_providers: vec![pid("deepseek-byok")],
         local_keyed_byok_providers: vec![pid("deepseek-byok")],
+        ..CatalogFacts::default()
     };
     models.apply(Command::CatalogChanged(start)).unwrap();
     models.apply(Command::PlatformCatalogArrived(platform)).unwrap();
@@ -401,6 +403,51 @@ fn a_new_chat_without_a_saved_default_runs_on_the_model_the_desktop_ships_as_the
     );
     let snapshot = models.apply(Command::PlatformCatalogArrived(v4_without(crate::DEFAULT_PLATFORM_MODEL))).unwrap();
     assert_eq!(snapshot.executable_target, None, "another one is never put in its place");
+}
+
+/// The producer: the list the desktop that is shipped today has in its bundle, and the platform's own fixture.
+#[test]
+fn the_direct_providers_are_known_from_the_package_until_a_newer_list_arrives() {
+    const BUNDLE: &str = include_str!("../../../../../packages/ext/host/main/codepuppy-models.json");
+    let bundle: Value = serde_json::from_str(BUNDLE).unwrap();
+    let packaged: Value = serde_json::from_str(include_str!("../../assets/byok-catalog.json")).unwrap();
+    assert_eq!(packaged, bundle["byokCatalog"], "copied as it is shipped");
+
+    let mut models = ModelsService::new(Box::new(Fixed(Vec::new())), AccountEpoch::new(1));
+    models.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
+    let names = |models: &ModelsService| -> Vec<String> {
+        let list = models.catalog_facts().byok_list.clone().unwrap();
+        list.providers.iter().map(|provider| provider.name.clone()).collect()
+    };
+    let shipped = ["DeepSeek", "智谱 GLM", "MiniMax", "通义千问 Qwen", "Kimi (Moonshot)"];
+    assert_eq!(names(&models), shipped);
+
+    let version = packaged["catalog_version"].as_u64().unwrap();
+    let list = |version: u64| {
+        let mut document = byok();
+        document["catalog_version"] = json!(version);
+        let providers = document["providers"].as_array_mut().unwrap();
+        providers.truncate(1);
+        providers[0]["name"] = json!(format!("list {version}"));
+        let mut unknown = providers[0].clone();
+        unknown["id"] = json!("nobody-has-an-adapter");
+        providers.push(unknown);
+        decode_byok(&document).unwrap()
+    };
+    // Not newer than the one in force, whether it was fetched or read back.
+    for old in [version, version - 1] {
+        models.apply(Command::ByokCatalogArrived(list(old))).unwrap();
+        let stored = StoredModels { byok: Some(list(old)), ..StoredModels::default() };
+        models.apply(Command::StoredModelsArrived(stored)).unwrap();
+        assert_eq!(names(&models), shipped);
+    }
+    let stored = StoredModels { byok: Some(list(version + 1)), ..StoredModels::default() };
+    models.apply(Command::StoredModelsArrived(stored)).unwrap();
+    assert_eq!(names(&models), [format!("list {}", version + 1)], "and no provider this build cannot reach");
+    models.apply(Command::ByokCatalogArrived(list(version + 2))).unwrap();
+    assert_eq!(names(&models), [format!("list {}", version + 2)]);
+    let projected = models.catalog_facts().catalog.clone().unwrap().byok_providers;
+    assert_eq!(projected.iter().map(|provider| provider.id.as_str()).collect::<Vec<_>>(), ["deepseek"]);
 }
 
 #[test]

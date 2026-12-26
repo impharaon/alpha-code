@@ -1,12 +1,16 @@
 //! Engine adapter (writers `engine-config-projection`, `engine-subscription`). It reads
-//! raw engine facts and derives per-purpose engine inputs; it decides no product rule.
+//! raw engine facts and derives per-purpose engine inputs. What follows when something is wrong with
+//! an engine is decided here too, in [`life`] alone; it decides no other product rule.
 #![forbid(unsafe_code)]
 
+mod attached;
 pub mod catalog;
 pub mod client;
+pub mod configuration;
 pub mod connection;
 pub mod instructions;
 pub mod jsonc;
+pub mod life;
 pub mod managed;
 pub mod model_stream;
 pub mod multiplexer;
@@ -29,11 +33,12 @@ pub use client::{
     HandshakeError, NotSentReason,
 };
 pub use connection::{
-    ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorSignIn, ConnectorState, ConnectorTimeouts,
-    DirectoryRefusal, DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections,
-    EngineConnector, EngineReadError, EngineTraffic, LocalConnector, OpenError, SignInState, StopAuthority,
+    CallEnd, ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorCall, ConnectorCalls, ConnectorSignIn,
+    ConnectorState, ConnectorTimeouts, ConnectorTool, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
+    EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError, EngineTraffic, LocalConnector,
+    OpenError, SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
 };
-pub use instructions::{SessionCapabilities, plan_instructions};
+pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
 pub use managed::{
     EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
     ManagedNodeRuntime, PendingReply, PublishedUnattended, SidecarCall, SidecarHost, SidecarReply, StartError,
@@ -55,8 +60,9 @@ pub use permission_rules::{PermissionRule, PermissionRules, PermissionRulesError
 pub use ports::LiveEngineRegistrationSource;
 pub use project::{project_of, project_opened_by};
 pub use projection::{
-    ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
-    ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay, project_user_engine_config,
+    ConfigDiagnostic, ConfigLayers, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause,
+    LastGoodState, ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay,
+    project_user_engine_config,
 };
 pub use registration::ReplayRegistrationSource;
 pub use sidecar_wire::{

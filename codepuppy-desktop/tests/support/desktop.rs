@@ -9,14 +9,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId, WindowId,
+};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, WindowShell};
+use codepuppy_desktop::runtime::ResourceKind;
+use codepuppy_desktop::{
+    Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, Surface, WindowShell,
+};
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
@@ -24,9 +30,11 @@ use codepuppy_models::{
 };
 use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
 use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
-use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
-use codepuppy_ui::Locale;
+use codepuppy_session::{PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome};
+use codepuppy_ui::components::Component;
+use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, Command, Locale, Node};
 
 /// Tall enough that every settings section, with its full option lists, is drawn without scrolling.
 pub const VIEWPORT: (f32, f32) = (960.0, 4000.0);
@@ -204,10 +212,13 @@ pub fn ready(models: &[(&str, &str)]) -> EngineModelsSnapshot {
 pub struct ScriptedTransport {
     pub admissions: Mutex<VecDeque<PromptAdmission>>,
     pub probes: Mutex<VecDeque<ReconcileOutcome>>,
+    pub queued_probes: Mutex<VecDeque<QueuedProbe>>,
     pub submitted: Mutex<Vec<PromptSubmissionSnapshot>>,
     pub probed: Mutex<Vec<(SessionId, MessageId)>>,
     /// While set, every submission waits its turn here before it is answered.
     pub gate: Mutex<Option<Arc<StepGate>>>,
+    /// While set, every probe waits its turn here before it is answered.
+    pub probe_gate: Mutex<Option<Arc<StepGate>>>,
     /// The next submission ends the thread it runs on.
     pub die: std::sync::atomic::AtomicBool,
 }
@@ -217,6 +228,13 @@ impl ScriptedTransport {
     pub fn hold(&self) -> Arc<StepGate> {
         let gate = Arc::new(StepGate::default());
         *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Holds every later probe at a gate the test steps.
+    pub fn hold_probes(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.probe_gate.lock().unwrap() = Some(Arc::clone(&gate));
         gate
     }
 
@@ -257,7 +275,28 @@ impl PromptTransportPort for ScriptedTransport {
 impl PromptReconcilePort for ScriptedTransport {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         self.probed.lock().unwrap().push((session.clone(), message.clone()));
+        let gate = self.probe_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         self.probes.lock().unwrap().pop_front().unwrap_or(ReconcileOutcome::StillUnknown)
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        let scripted = self.queued_probes.lock().unwrap().pop_front();
+        if let Some(outcome) = scripted {
+            self.probed.lock().unwrap().push((session.clone(), message.clone()));
+            let gate = self.probe_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.pass();
+            }
+            return outcome;
+        }
+        match self.probe_admitted(session, message) {
+            ReconcileOutcome::Absent => QueuedProbe::Absent,
+            ReconcileOutcome::Accepted => QueuedProbe::Delivered,
+            ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
+        }
     }
 }
 
@@ -279,6 +318,7 @@ pub fn catalog() -> CatalogFacts {
         }),
         configured_providers: Vec::new(),
         local_keyed_byok_providers: vec![ProviderId::new(BYOK).unwrap()],
+        ..CatalogFacts::default()
     }
 }
 
@@ -306,6 +346,8 @@ pub fn environment(prompts: Option<Arc<dyn codepuppy_session::Ports>>) -> HostEn
     let mut environment = HostEnvironment::system(|_| None);
     environment.clock = clock();
     environment.ids = Arc::new(SequentialIdMint::default());
+    // What the settings list of this computer is no part of a test.
+    environment.user_files.system = None;
     environment.engine_generation = GENERATION;
     environment.prompts = prompts;
     environment
@@ -369,6 +411,11 @@ impl CommitGate {
     pub fn open(&self) {
         self.state.lock().unwrap().0 = true;
         self.changed.notify_all();
+    }
+
+    /// How many commits have reached the gate.
+    pub fn entered(&self) -> usize {
+        self.state.lock().unwrap().1
     }
 
     /// Waits until a commit has reached the gate.
@@ -489,12 +536,12 @@ pub fn refresh(rt: &mut Runtime<WindowShell>) {
     rt.frame(0.0);
 }
 
-pub fn element(rt: &Runtime<WindowShell>, key: &str) -> Option<ElementInfo> {
+pub fn element<S>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
     rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key) && !info.exiting)
 }
 
 /// The text a keyed text element shows.
-pub fn text_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+pub fn text_of<S>(rt: &Runtime<S>, key: &str) -> Option<String> {
     element(rt, key).and_then(|info| info.text)
 }
 
@@ -504,13 +551,19 @@ pub fn label_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
 }
 
 /// Presses `key` and draws the next frames, without waiting for queued settings writes.
-pub fn press_only(rt: &mut Runtime<WindowShell>, key: &str) {
+pub fn press_only<S>(rt: &mut Runtime<S>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     rt.settle_all();
     rt.frame(0.0);
+}
+
+/// The messages of the chat of `window` the engine did not say it has yet.
+pub fn on_its_way(host: &DesktopHost, window: WindowId) -> Vec<String> {
+    let (session, key) = (host.session_snapshot(), host.draft_key(window).unwrap());
+    session.on_its_way(&key).into_iter().map(|sent| sent.said.text.clone()).collect()
 }
 
 /// Lets queued settings writes and memory jobs land and redraws, as the window's poll would.
@@ -522,6 +575,86 @@ pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
 
 pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
     press_only(rt, key);
+    settle_writes(rt);
+}
+
+/// Unfolds what was done on the way to the answer `rt` shows: the line of the steps, then the first of them.
+/// Where nothing was done there is nothing to unfold.
+pub fn unfold_steps(rt: &mut Runtime<WindowShell>) {
+    let keys = |rt: &Runtime<WindowShell>| rt.elements().into_iter().filter_map(|info| info.key);
+    let steps = keys(rt).find(|key| key.starts_with("conversation/turn-") && key.ends_with(":steps"));
+    let Some(steps) = steps else { return };
+    press_only(rt, &steps);
+    let mut listed = keys(rt).skip_while(|key| *key != format!("{steps}:list"));
+    let step = listed.find(|key| key.starts_with("conversation/item-")).unwrap();
+    press_only(rt, &step);
+}
+
+/// Shows the picker page of the models, which no entry leads to: its command does.
+pub fn show_models(rt: &mut Runtime<WindowShell>) {
+    host_of(rt).run_command(rt.state.window(), Command::SurfaceModels).unwrap();
+    refresh(rt);
+}
+
+/// Presses the option `text` of the drop-down `select`.
+pub fn pick_option(rt: &mut Runtime<WindowShell>, select: &str, text: &str) {
+    press_only(rt, select);
+    let option = rt.elements().into_iter().find(|info| {
+        let named = info.key.as_deref().is_some_and(|key| key.split('#').next() == Some(select) && key != select);
+        named && [&info.label, &info.accessible_name, &info.text].into_iter().flatten().any(|said| said == text)
+    });
+    press(rt, &option.and_then(|info| info.key).unwrap_or_else(|| panic!("{select} does not offer {text}")));
+}
+
+/// The choice of the model new chats start on.
+pub const NEW_CHAT_MODEL: &str = "models/new-chat";
+
+/// Not a button of the page: signing in as somebody else goes by its command while an account is signed in.
+pub const OTHER_ACCOUNT: &str = "command:account.sign-in";
+
+/// Starts a sign-in with `button` of the page, or as somebody else ([`OTHER_ACCOUNT`]).
+pub fn start_sign_in(rt: &mut Runtime<WindowShell>, button: &str) {
+    if button != OTHER_ACCOUNT {
+        return press_only(rt, button);
+    }
+    let window = rt.state.window();
+    rt.state.host().run_command(window, Command::AccountSignIn).unwrap();
+    rt.invalidate();
+    rt.frame(0.0);
+}
+
+/// Signs out the way a user does: at the end of the menu of the picture.
+pub fn sign_out_by_menu(rt: &mut Runtime<WindowShell>) {
+    press_only(rt, ACCOUNT_KEY);
+    press(rt, "account/sign-out");
+}
+
+/// The balance the page of the account shows; empty while it is not read.
+pub fn balance(rt: &Runtime<WindowShell>) -> String {
+    let page = rt.state.host().page(rt.state.window()).unwrap();
+    match page.find("account/balance") {
+        Some(Node::Component(Component::Figure(balance))) => match &balance.value {
+            ChoiceLabel::Text(shown) => shown.clone(),
+            other => panic!("{other:?}"),
+        },
+        None => String::new(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Leaves the page of the account and opens it again, which has everything asked for anew. Waits for no answer.
+pub fn reopen_account(rt: &mut Runtime<WindowShell>) {
+    let window = rt.state.window();
+    for surface in [Surface::Conversation, Surface::Account] {
+        rt.state.host().set_surface(window, surface);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+}
+
+/// The same, and waits for the answers.
+pub fn look_at_account_again(rt: &mut Runtime<WindowShell>) {
+    reopen_account(rt);
     settle_writes(rt);
 }
 
@@ -583,19 +716,17 @@ fn place_of(rt: &Runtime<WindowShell>, key: &str) -> [f32; 4] {
     holding.next().unwrap_or_else(|| panic!("{key} is in no part of the window"))
 }
 
-/// Every control of the settings page's appearance section.
-pub const APPEARANCE_CONTROLS: [&str; 11] = [
-    "settings/font-size-decrease",
+/// Every control of the page the settings open with.
+pub const GENERAL_CONTROLS: [&str; 9] = [
+    "settings/followup#0",
+    "settings/followup#1",
+    "settings/show-custom-agents",
+    "settings/release-notes",
+    "settings/language",
+    "settings/font-size:less",
     "settings/font-size",
-    "settings/font-size-increase",
-    "settings/font-sans",
-    "settings/font-mono",
-    "settings/font-terminal",
-    "settings/fonts-apply",
-    "settings/fonts-reset",
-    "settings/theme-option#0",
-    "settings/theme-option#1",
-    "settings/theme-option#2",
+    "settings/font-size:more",
+    "settings/open-files-with",
 ];
 
 /// The `keys` that are not wholly inside the part of the window they are drawn in.
@@ -642,9 +773,14 @@ pub fn assert_accessible(rt: &Runtime<WindowShell>) {
         let name = info.label.as_ref().or(info.accessible_name.as_ref());
         name.is_none_or(|name| name.trim().is_empty())
     };
-    let asked = |info: &ElementInfo| info.focusable || INTERACTIVE.contains(&info.role);
-    let nameless = rt.elements().into_iter().filter(|info| asked(info) && nameless(info));
-    let nameless: Vec<_> = nameless.map(|info| (info.key, info.role)).collect();
+    let elements = rt.elements();
+    // The box of a text has the keyboard and puts the reader on the text itself, which has its key.
+    let is_text = |info: &ElementInfo| info.role == "textbox" && !nameless(info);
+    let texts: Vec<_> = elements.iter().filter(|info| is_text(info)).filter_map(|info| info.key.clone()).collect();
+    let is_box = |info: &ElementInfo| info.role == "group" && info.key.as_ref().is_some_and(|key| texts.contains(key));
+    let asked = |info: &ElementInfo| (info.focusable && !is_box(info)) || INTERACTIVE.contains(&info.role);
+    let nameless = elements.iter().filter(|info| asked(info) && nameless(info));
+    let nameless: Vec<_> = nameless.map(|info| (&info.key, info.role)).collect();
     assert_eq!(nameless, [], "without an accessible name");
 }
 
@@ -670,6 +806,13 @@ pub fn rendered(rt: &Runtime<WindowShell>) -> Vec<Drawn> {
             disabled: info.disabled,
         })
         .collect()
+}
+
+/// Why the engines of `host` were started or asked for, in order.
+pub fn engine_asked_for(host: &DesktopHost) -> Vec<ActivationReason> {
+    let activations = host.runtime_diagnostics().activations();
+    let engines = activations.iter().filter(|entry| entry.kind == Some(ResourceKind::Engine));
+    engines.map(|entry| entry.record.reason).collect()
 }
 
 pub fn host_of(rt: &Runtime<WindowShell>) -> &DesktopHost {

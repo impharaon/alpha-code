@@ -18,7 +18,8 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WslPathMapping,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
-use codepuppy_session::{HistorySnapshot, ListedChat};
+use codepuppy_session::{ChatListing, HistorySnapshot};
+use codepuppy_workspace::{ToolWrite, TurnPatches};
 use serde_json::json;
 
 use crate::client::wire::lock;
@@ -29,15 +30,27 @@ use crate::client::{
 use crate::sse::projector::EventProjector;
 use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSubscription};
 
+mod connector_calls;
+mod connector_tools;
 pub(crate) mod connectors;
 pub(crate) mod directories;
+mod files;
 pub(crate) mod history;
+pub(crate) mod left_work;
+mod offers;
+mod origin;
+mod records;
+mod tool_rules;
+mod user_files;
 
+pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
+pub use self::connector_tools::ConnectorTool;
 pub use self::connectors::{
-    ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInState,
+    ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInRefusal, SignInState,
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
-pub use self::history::EngineReadError;
+pub use self::history::{EngineReadError, SessionLine};
+pub use self::tool_rules::{ToolRulesError, ToolRulesOf};
 
 /// Everything that identifies one connection (RT-07).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -129,6 +142,7 @@ struct Connection {
     phase: Mutex<ConnectionPhase>,
     /// The prompts of automation runs the engine was told to stop.
     stopped: Mutex<BTreeSet<MessageId>>,
+    left: left_work::Left,
 }
 
 /// A shared handle of one connection; the ports are implemented on it.
@@ -167,6 +181,7 @@ impl EngineConnectionHandle {
                 projector,
                 phase: Mutex::new(ConnectionPhase::Open),
                 stopped: Mutex::default(),
+                left: left_work::Left::default(),
             }),
         })
     }
@@ -230,6 +245,11 @@ impl EngineConnectionHandle {
         self.inner.client.send(request)
     }
 
+    /// Ends the request that lasts as `name`, or keeps it from being sent.
+    pub(crate) fn end(&self, name: &str) {
+        self.inner.client.end(name);
+    }
+
     /// Proves the address, the protocol and the credential.
     pub fn handshake(&self) -> Result<EngineInfo, HandshakeError> {
         self.inner.client.handshake()
@@ -258,14 +278,29 @@ impl EngineConnectionHandle {
         history::fetch(self, session)
     }
 
-    /// The conversations the engine keeps in `directory`, the latest first.
-    pub fn list_chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
-        history::list(self, directory)
+    /// Every project the engine keeps with the conversations in it, the latest first.
+    pub fn list_chats(&self) -> Result<ChatListing, EngineReadError> {
+        history::list(self)
+    }
+
+    /// What the last turn of `session` changed in the files of its folder.
+    pub fn turn_changes(&self, session: &SessionId) -> Result<TurnPatches, EngineReadError> {
+        history::turn_changes(self, session)
+    }
+
+    /// What the tools of `session` and of the subagents it sent out wrote.
+    pub fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+        history::tool_writes(self, session)
     }
 
     /// The approvals a session waits for, as after events were missed.
     pub fn fetch_pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         history::fetch_approvals(self, session)
+    }
+
+    /// The sessions that run now and those of `asked`, each with whom it works for, as after events were missed.
+    pub fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
+        history::lines(self, asked)
     }
 
     /// The questions that wait for an answer in `directory`, as after events were missed.

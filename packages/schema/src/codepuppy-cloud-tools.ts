@@ -91,11 +91,15 @@ export const RETIRED_MODEL_IDENTIFIERS = [
  */
 export const RETIRED_PERMISSION_KEYS = ["bash", "task", "list"] as const
 
+/** `codepuppy-cloud` 对一次云调用是否已执行并扣费的域判定（I-46），经线缆原样传给工具。 */
+export type CloudCallCertaintyV1 = "not-run" | "charged-unsaved" | "ran-result-lost" | "outcome-unknown"
+
 /** 原生云工具失败时交给模型的输出(§4 第 6 项)。`code` / `message` 原样取自 `ApiErrorV1`。 */
 export type CloudToolFailureV1 = {
   ok: false
   code: string
   message: string
+  certainty?: CloudCallCertaintyV1
   retryable?: boolean
   request_id?: string
   allowance?: Record<string, unknown>

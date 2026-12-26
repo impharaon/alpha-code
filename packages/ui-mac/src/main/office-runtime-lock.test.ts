@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { join } from "node:path"
 
 import { tmpdir } from "node:os"
-import { OFFICE_RUNTIME_LOCK_DIR, holdingOfficeRuntimeBuild, lockClosureProblems, parseRequirementsLock, readOfficeRuntimeLock } from "../../scripts/build-office-runtime"
+import { OFFICE_RUNTIME_LOCK_DIR, holdingOfficeRuntimeBuild, lockClosureProblems, parseRequirementsLock, readOfficeRuntimeLock } from "../../../ext/scripts/build-office-runtime"
 
 const read = (name: string) => readFileSync(join(OFFICE_RUNTIME_LOCK_DIR, name), "utf8")
 const requirementsIn = read("requirements.in")
@@ -81,7 +81,7 @@ describe("document runtime locks", () => {
 describe("office runtime build exclusion", () => {
   const holder = `
     import { appendFileSync } from "node:fs"
-    import { holdingOfficeRuntimeBuild } from ${JSON.stringify(join(import.meta.dir, "../../scripts/build-office-runtime.ts"))}
+    import { holdingOfficeRuntimeBuild } from ${JSON.stringify(join(import.meta.dir, "../../../ext/scripts/build-office-runtime.ts"))}
     const [dir, log, name] = process.argv.slice(-3)
     holdingOfficeRuntimeBuild(dir, () => {
       appendFileSync(log, "enter " + name + "\\n")
@@ -120,7 +120,7 @@ describe("office runtime build exclusion", () => {
 
 // #1882 R-03: the pip step retries only network-layer failures; permanent wheel / hash / resolver failures stop at once.
 test("pip install retries only transient network failures", async () => {
-  const { pipFailureIsTransient } = await import("../../scripts/build-office-runtime")
+  const { pipFailureIsTransient } = await import("../../../ext/scripts/build-office-runtime")
   const exited = (tail: string) => new Error(`python -m pip install exited 1:\n${tail}`)
   for (const transient of [
     "WARNING: Retrying ... after connection broken by 'NewConnectionError(...)': /simple/openpyxl/",

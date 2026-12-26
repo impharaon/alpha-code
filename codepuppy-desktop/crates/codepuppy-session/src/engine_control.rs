@@ -2,9 +2,10 @@
 //! session domain decides which controls its effects ask for; `codepuppy-engine` carries them out
 //! and the composition root injects the port.
 
-use codepuppy_contracts::entities::{CloudJobId, InboxItemId, SessionId, TurnId};
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId, InboxItemId, MessageId, SessionId, TurnId};
+use codepuppy_contracts::permissions::PermissionTier;
 
+use crate::dock::SendNow;
 use crate::{DockEffect, ElicitationReply, MediaKind, PrefetchEffect, PrefetchKey, SessionEffect};
 
 /// One engine control the session domain or the page asked for.
@@ -12,14 +13,38 @@ use crate::{DockEffect, ElicitationReply, MediaKind, PrefetchEffect, PrefetchKey
 pub enum EngineControl {
     /// Stop the running turn.
     Interrupt { session: SessionId, turn: Option<TurnId> },
-    /// Let a queued follow-up steer the running turn.
-    SetDelivery { session: SessionId, item: InboxItemId, delivery: PromptDelivery },
+    /// Stop the command that went out as `message`, whatever it waits for, and the turn it began.
+    StopCommand { session: SessionId, message: MessageId },
+    /// End what the engine does in the chat now and go on with a queued follow-up.
+    SendNow(SendNow),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued { session: SessionId, item: InboxItemId },
+    /// Call the chat `name`.
+    Rename { session: SessionId, name: String },
+    /// Delete the chat with everything said in it.
+    Delete { session: SessionId },
+    /// Take the chat back to before `message`, and the files with it. A running turn is stopped first. The next
+    /// prompt discards what came after.
+    Revert { session: SessionId, message: MessageId },
+    /// Let a chat that was taken back go on from its end again.
+    Unrevert { session: SessionId },
+    /// Sum up the chat so far, which works in `directory`, to make room in the context of its model, switching
+    /// the session to `tier` first when it may be in another tier; `None` where nobody here knows one.
+    Compact { session: SessionId, directory: CanonicalDirectory, tier: Option<PermissionTier> },
     /// Start transcribing an attached audio or video file (#233).
     StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },
     /// Stop the transcript of a file no draft holds any more.
     CancelTranscript { key: PrefetchKey, job: Option<CloudJobId> },
+}
+
+impl EngineControl {
+    /// The folder of the chat a turn may begin in because of this, as it does because of a prompt.
+    pub fn goes_on_in(&self) -> Option<&CanonicalDirectory> {
+        match self {
+            Self::SendNow(SendNow { directory, .. }) | Self::Compact { directory, .. } => Some(directory),
+            _ => None,
+        }
+    }
 }
 
 /// Why an engine control did not take effect.
@@ -27,6 +52,8 @@ pub enum EngineControl {
 pub enum ControlFailure {
     #[error("the engine refused the request")]
     Refused,
+    #[error("the chat is still finishing a turn")]
+    Busy,
     #[error("the request was sent but its effect is not confirmed")]
     Unconfirmed,
     #[error("no engine is connected")]
@@ -51,15 +78,14 @@ pub fn controls_of(effects: Vec<SessionEffect>) -> Vec<EngineControl> {
             SessionEffect::Dock(DockEffect::Interrupt { session, turn_id }) => {
                 EngineControl::Interrupt { session, turn: turn_id }
             }
-            SessionEffect::Dock(DockEffect::SetDelivery { session, item, delivery }) => {
-                EngineControl::SetDelivery { session, item, delivery }
-            }
+            SessionEffect::Dock(DockEffect::SendNow(request)) => EngineControl::SendNow(request),
             SessionEffect::Prefetch(PrefetchEffect::Start { key, kind, url }) => {
                 EngineControl::StartTranscript { key, kind, url }
             }
             SessionEffect::Prefetch(PrefetchEffect::Cancel { key, job_id }) => {
                 EngineControl::CancelTranscript { key, job: job_id }
             }
+            SessionEffect::Control(control) => control,
         })
         .collect()
 }
@@ -67,10 +93,11 @@ pub fn controls_of(effects: Vec<SessionEffect>) -> Vec<EngineControl> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::WorkspaceId;
+    use codepuppy_contracts::entities::{WindowId, WorkspaceId};
     use codepuppy_contracts::primitives::Sha256Digest;
 
     use super::*;
+    use crate::DraftKey;
 
     #[test]
     fn every_session_effect_becomes_its_engine_control_in_order() {
@@ -78,12 +105,12 @@ mod tests {
         let item = InboxItemId::new("inbox-1").unwrap();
         let key = PrefetchKey { workspace: WorkspaceId::new("ws").unwrap(), digest: Sha256Digest::hash_bytes(b"clip") };
         let job = CloudJobId::new("job-1").unwrap();
+        let chat =
+            DraftKey { window: WindowId::new(1), workspace: key.workspace.clone(), session: Some(session.clone()) };
+        let directory = CanonicalDirectory::new("/work/repo").unwrap();
+        let now = SendNow { key: chat, session: session.clone(), directory, item, tier: None, is_chosen: false };
         let controls = controls_of(vec![
-            SessionEffect::Dock(DockEffect::SetDelivery {
-                session: session.clone(),
-                item: item.clone(),
-                delivery: PromptDelivery::Steer,
-            }),
+            SessionEffect::Dock(DockEffect::SendNow(now.clone())),
             SessionEffect::Prefetch(PrefetchEffect::Start {
                 key: key.clone(),
                 kind: MediaKind::Audio,
@@ -95,7 +122,7 @@ mod tests {
         assert_eq!(
             controls,
             [
-                EngineControl::SetDelivery { session: session.clone(), item, delivery: PromptDelivery::Steer },
+                EngineControl::SendNow(now),
                 EngineControl::StartTranscript {
                     key: key.clone(),
                     kind: MediaKind::Audio,

@@ -3,35 +3,38 @@
 //!
 //! Every section of the document goes through one serial queue: each commit re-reads the
 //! parent document, applies only the requested section or fields and keeps the others.
+//!
+//! [`runtimes`] is what the page 运行环境 says of the parts the application fetches.
 #![forbid(unsafe_code)]
+
+/// What `tests/support` plays names this crate as others do.
+#[cfg(test)]
+extern crate self as codepuppy_settings;
 
 mod capability;
 mod document;
-mod endpoints;
 mod jsonc;
 mod merge;
+pub mod runtimes;
 mod service;
 mod sha256;
 mod validate;
 
 pub use capability::{
-    CapabilityConfigPorts, CapabilityConfigView, CapabilityDocument, CapabilityEdit, CapabilityEditError,
-    CapabilityEditService, CapabilityEditSuccess, CapabilityKey,
+    CapabilityClash, CapabilityConfigPorts, CapabilityConfigView, CapabilityDocument, CapabilityEdit,
+    CapabilityEditError, CapabilityEditService, CapabilityEditSuccess, CapabilityKey, ClashingPlace,
 };
 
 pub use document::{
-    RawUiJson, Sections, SettingsDocument, UiPayload, UnknownSections, decode_settings_document,
-    encode_settings_document, ui_revision,
+    RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
 };
-pub use endpoints::{InvalidEndpoint, MAX_ENDPOINT_BYTES, apply_endpoint_patch, normalize_endpoint};
 pub use merge::rebase;
-pub use service::{SettingsReadError, SettingsService};
-pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, normalize_ui, validate_ui};
+pub use service::{SettingsReadError, SettingsService, ShownTo};
+pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, validate_ui};
 
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
-    CodePuppySettings, DesktopSettingsSection, EndpointOverridesV1, SettingsAuthority, SettingsWriteError,
-    SettingsWriteRejection, UpdaterPersistentStateV1, WslServerConfigV1,
+    CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError, SettingsWriteRejection,
 };
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
@@ -64,34 +67,11 @@ impl Snapshot {
     }
 }
 
-/// One field of the `desktop` section, committed by its own requester. Changing one never
-/// touches its siblings, whatever they currently hold.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DesktopFieldPatch {
-    /// Server requester; `None` clears the field.
-    DefaultServerUrl(Option<String>),
-    /// WSL requester; an empty list clears the field.
-    WslServers(Vec<WslServerConfigV1>),
-    /// Window requester; `None` clears the field.
-    PinchZoomEnabled(Option<bool>),
-}
-
-/// Requests accepted by the serial queue. Each variant names the only section it may touch.
+/// Requests accepted by the serial queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Reload,
-    SubmitUi {
-        expected: RevisionToken,
-        value: Box<CodePuppySettings>,
-    },
-    /// Present fields replace their requester's field; absent fields are kept.
-    PatchDesktop(DesktopSettingsSection),
-    /// Exactly one `desktop` field.
-    PatchDesktopField(DesktopFieldPatch),
-    PatchUpdater(UpdaterPersistentStateV1),
-    /// An explicit user edit of the pinned endpoints: absent fields are kept, blank fields clear
-    /// their pin, present fields must be `http`/`https` origins.
-    PatchEndpoints(EndpointOverridesV1),
+    SubmitUi { expected: RevisionToken, value: Box<CodePuppySettings> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -104,6 +84,18 @@ pub enum DomainError {
     Unread(StorageFailure),
     #[error("the settings document could not be written: {0:?}")]
     Unwritten(MutationFailure<StorageFailure>),
+}
+
+impl DomainError {
+    /// What the refusal comes to while the document is in the state `now`. One that was to be repaired may be whole
+    /// again, repaired in another window: then it is one that changed.
+    pub fn while_it_is(&self, now: DocumentState) -> Self {
+        let is_whole = matches!(now, DocumentState::Missing | DocumentState::Valid);
+        match self {
+            Self::DocumentCorrupt if is_whole => Self::Write(SettingsWriteError::RevisionConflict),
+            as_it_was => as_it_was.clone(),
+        }
+    }
 }
 
 impl From<SettingsWriteRejection> for DomainError {

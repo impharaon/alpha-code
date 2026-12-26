@@ -128,6 +128,8 @@ function itemAt(tokens: RustToken[], head: number, file: string): Omit<RustItem,
   const tok = tokens[head]
   if (!ident(tok)) return undefined
   const word = tok!.value
+  // `&raw const PLACE` is an address.
+  if (word === "const" && ident(tokens[head - 1], "raw") && punct(tokens[head - 2], "&")) return undefined
   if (word === "mod" && ident(tokens[head + 1])) {
     const name = tokens[head + 1]!.value
     if (punct(tokens[head + 2], ";")) return { kind: "mod", name, head, end: head + 3 }

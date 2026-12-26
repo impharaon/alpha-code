@@ -6,17 +6,36 @@
 //! * [`package_validator`]: what this host requires of a package beside it (T08).
 //! * [`admission`]: the ledger row an install may commit, derived from its validated definition.
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
+//! * [`key`]: what an installed package is known by, for the ledger, the engine and whoever reads either.
+//! * [`published`]: the list of the installed packages as the engine is given it.
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
 //!   published catalog and of a package's ZIP payload.
+//! * [`builtin`]: what the user changed about the abilities the engine brings itself.
+//! * [`kept_catalog`]: the publication that is there without the network.
+//! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
-//! * [`probe`]: what a connector's answer to an MCP handshake says about its connection.
+//! * [`connector_failure`]: what the engine says a connector failed at.
+//! * [`connector_verdict`]: what a connector that was tested says of itself.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
+//! * [`foreign`]: reading and translating existing Claude Code and Codex setups (MCP servers,
+//!   agents, commands) with immediate secret separation (U-37).
+//! * [`foreign_import`]: pure naming, fingerprinting, idempotency, batch-failure and retry rules
+//!   for foreign-setup takeover imports (U-37).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
+//! * [`container`]: a connector that is a container image, as Docker is asked for it.
+//! * [`local_app`]: what a connector that works in an application of this computer finds of it.
+//! * [`project_extensions`]: what a project brings along that waits for the user, and when they are asked.
+//! * [`project_plugin`]: a plugin of a project as the package the ledger has of it.
+//! * [`reach`]: which services a connector that is on opens the way to.
+//! * [`recovery`]: pure rules for settling interrupted ledger transactions and unfinished loads.
+//! * [`secrets`]: custody state of sealed package credentials (I-44).
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
-//! * [`governance`]: the one projection of each package's runtime state (AC-14).
+//! * [`governance`]: what becomes of an install that is asked for.
+//! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
+//! * [`change`]: what a change of the installed packages asks of the engines that run.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
 //! command against the [`Snapshot`], commits through [`Ports`] and shows what was committed.
@@ -24,21 +43,38 @@
 
 pub mod admission;
 pub mod archive;
+pub mod builtin;
 pub mod catalog;
 pub mod catalog_trust;
+pub mod change;
 pub mod connection;
+pub mod connector_failure;
+pub mod connector_verdict;
+pub mod container;
 pub mod conversion;
 pub mod decoder;
 pub mod definition;
 pub mod encoding;
+pub mod facts;
+pub mod foreign;
+pub mod foreign_import;
 pub mod governance;
 pub mod host_code;
+pub mod kept_catalog;
+pub mod key;
+pub mod local_app;
 pub mod package_validator;
-pub mod probe;
 pub mod process;
+pub mod project_extensions;
+pub mod project_plugin;
+pub mod published;
+pub mod reach;
+pub mod recovery;
+pub mod secrets;
 pub mod settings;
 mod sha256;
 pub mod skill_consent;
+pub mod standing;
 pub mod supervisor;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};
@@ -60,10 +96,32 @@ pub struct Snapshot {
     pub installed: Vec<InstalledPackage>,
 }
 
+impl Snapshot {
+    fn find(&mut self, id: &PackageId, scope: &InstallScope) -> Result<&mut InstalledPackage, DomainError> {
+        let mut installed = self.installed.iter_mut();
+        installed.find(|package| package.id == *id && package.scope == *scope).ok_or(DomainError::NotInstalled)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    SetEnabled { id: PackageId, scope: InstallScope, enabled: bool },
-    HostCodeSettled { attempt: HostCodeAttemptId, crashed: bool },
+    SetEnabled {
+        id: PackageId,
+        scope: InstallScope,
+        enabled: bool,
+    },
+    /// Switches one component of a package, by its id in the definition. One that goes on takes its package
+    /// with it.
+    SetComponentEnabled {
+        id: PackageId,
+        scope: InstallScope,
+        entry: String,
+        enabled: bool,
+    },
+    HostCodeSettled {
+        attempt: HostCodeAttemptId,
+        crashed: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -100,6 +158,16 @@ pub trait Ports: Send + Sync {
         scope: &InstallScope,
         enabled: bool,
     ) -> Result<(), MutationFailure<StorageFailure>>;
+
+    /// Switches the component `entry` of an installed package, and the package as `package_enabled` says.
+    fn commit_component_enabled(
+        &self,
+        id: &PackageId,
+        scope: &InstallScope,
+        entry: &str,
+        enabled: bool,
+        package_enabled: bool,
+    ) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
 /// Carries out `command` on the installed packages of `snapshot`.
@@ -110,13 +178,17 @@ pub trait Ports: Send + Sync {
 pub fn apply_command(snapshot: &mut Snapshot, command: Command, ports: &dyn Ports) -> Result<(), DomainError> {
     match command {
         Command::SetEnabled { id, scope, enabled } => {
-            let package = snapshot
-                .installed
-                .iter_mut()
-                .find(|package| package.id == id && package.scope == scope)
-                .ok_or(DomainError::NotInstalled)?;
+            let package = snapshot.find(&id, &scope)?;
             ports.commit_enabled(&id, &scope, enabled)?;
             package.enabled = enabled;
+            Ok(())
+        }
+        Command::SetComponentEnabled { id, scope, entry, enabled } => {
+            let package = snapshot.find(&id, &scope)?;
+            // A part that is switched on switches its package on.
+            let package_enabled = package.enabled || enabled;
+            ports.commit_component_enabled(&id, &scope, &entry, enabled, package_enabled)?;
+            package.enabled = package_enabled;
             Ok(())
         }
         Command::HostCodeSettled { .. } => Err(DomainError::HostCodeSupervised),
@@ -161,6 +233,18 @@ mod tests {
             self.commits.lock().unwrap().push((id.clone(), scope.clone(), enabled));
             self.result.clone()
         }
+
+        fn commit_component_enabled(
+            &self,
+            id: &PackageId,
+            scope: &InstallScope,
+            entry: &str,
+            _: bool,
+            package_enabled: bool,
+        ) -> Result<(), MutationFailure<StorageFailure>> {
+            assert_eq!(entry, "skill:slides");
+            self.commit_enabled(id, scope, package_enabled)
+        }
     }
 
     fn id(name: &str) -> PackageId {
@@ -204,8 +288,33 @@ mod tests {
     }
 
     #[test]
+    fn a_component_is_switched_in_the_ledger_with_what_becomes_of_its_package() {
+        let ledger = Ledger::answering(Ok(()));
+        let mut snapshot = installed();
+        let scope = project("prj_1");
+        let switch = |enabled| {
+            let (scope, entry) = (scope.clone(), String::from("skill:slides"));
+            Command::SetComponentEnabled { id: id("codepuppy:office"), scope, entry, enabled }
+        };
+        for (package, part, becomes) in [(true, false, true), (false, false, false), (false, true, true)] {
+            snapshot.installed[1].enabled = package;
+            assert_eq!(apply_command(&mut snapshot, switch(part), &ledger), Ok(()));
+            let told = ledger.commits().pop();
+            assert_eq!(told, Some((id("codepuppy:office"), project("prj_1"), becomes)), "{package} {part}");
+            assert_eq!(snapshot.installed[1].enabled, becomes, "one that goes on takes its package with it");
+        }
+        assert_eq!(snapshot, installed());
+    }
+
+    #[test]
     fn a_package_not_installed_in_the_scope_never_reaches_the_ledger() {
         for command in [
+            Command::SetComponentEnabled {
+                id: id("codepuppy:unknown"),
+                scope: InstallScope::Global,
+                entry: String::from("skill:slides"),
+                enabled: false,
+            },
             set_enabled("codepuppy:unknown", InstallScope::Global, false),
             set_enabled("codepuppy:office", project("prj_2"), false),
         ] {

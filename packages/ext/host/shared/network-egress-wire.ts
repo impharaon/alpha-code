@@ -66,8 +66,9 @@ export type EgressRevocation = { site: SiteKey } | { leaseId: string }
  * 或正在看某段会话的停靠区;tree = 本会话及其后代(§4.1 descendants)。等待中的卡交给当前可见的观看者。
  */
 export type EgressViewer = { kind: "window" } | { kind: "session"; session: SessionRef; tree: SessionRef[] }
-/** 拒绝的原因:用户拒绝,或目标不是公网地址(通行证被撤回)。只在 state === "denied" 时出现。 */
-export type EgressNoticeDetail = "user-denied" | "non-public"
+/** 拒绝的原因:用户拒绝,目标不是公网地址(通行证被撤回),或目标就是这台电脑。只在 state === "denied" 时出现。 */
+export type EgressNoticeDetail = "user-denied" | "non-public" | "this-computer"
+const isNoticeDetail = (value: unknown): value is EgressNoticeDetail => value === "user-denied" || value === "non-public" || value === "this-computer"
 export interface NetworkEgressApi {
   setTier(input: { session: SessionRef; tier: RuntimeTier }): Promise<Result<{ revision: number }>>
   listApprovals(input: { viewer: EgressViewer }): Promise<Result<EgressApproval[]>>
@@ -165,7 +166,7 @@ export function parseNetworkOutbound(value: unknown): NetworkOutbound | undefine
   const withDetail = value !== null && typeof value === "object" && Object.hasOwn(value, "detail")
   if (!hasEgressKeys(value, withDetail ? [...noticeKeys, "detail"] : noticeKeys) || value.type !== "codepuppy.network.notice") return
   const detail = value.detail
-  if (detail !== undefined && (value.state !== "denied" || (detail !== "user-denied" && detail !== "non-public"))) return
+  if (detail !== undefined && (value.state !== "denied" || !isNoticeDetail(detail))) return
   if (typeof value.requestID !== "string" || value.attribution !== "unknown" || !Array.isArray(value.sessions) || !Array.isArray(value.activities)) return
   if (!hasEgressKeys(value.destination, ["host", "port"]) || typeof value.destination.host !== "string"
     || typeof value.destination.port !== "number" || !Number.isInteger(value.destination.port) || value.destination.port < 1 || value.destination.port > 65535) return
@@ -175,7 +176,7 @@ export function parseNetworkOutbound(value: unknown): NetworkOutbound | undefine
   if (sessions.some((item) => !item) || activities.some((item) => !item)) return
   return { type: value.type, requestID: value.requestID, destination: { host: value.destination.host, port: value.destination.port }, state: value.state,
     sessions: sessions.filter((item) => item !== undefined), activities: activities.filter((item) => item !== undefined), attribution: "unknown",
-    ...(detail === "user-denied" || detail === "non-public" ? { detail } : {}) }
+    ...(isNoticeDetail(detail) ? { detail } : {}) }
 }
 
 export function isEgressDecision(value: unknown): value is EgressDecision {

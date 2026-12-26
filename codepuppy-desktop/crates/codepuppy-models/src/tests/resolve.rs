@@ -447,21 +447,12 @@ fn issue_2000_usable_platform_preference_wins_over_declared_default() {
 }
 
 #[test]
-fn issue_2000_registered_byok_preference_wins() {
-    assert_eq!(
-        resolve_default_model(&preferring(Some(ds_model()))),
-        model("deepseek", "deepseek-chat", "deepseek-chat", &[])
-    );
-}
-
-#[test]
 fn issue_2000_unset_preference_keeps_the_declared_default() {
     assert_eq!(picked_id(&resolve_default_model(&preferring(None))), "deepseek-v4-flash");
 }
 
 #[test]
 fn issue_2000_unusable_preference_degrades_along_the_chain() {
-    assert_eq!(picked_id(&resolve_default_model(&preferring(Some(mref("gone", "x"))))), "deepseek-v4-flash");
     let platform = Some(mref(PLATFORM, "claude-fable-5"));
     let logged_out = ModelResolveCtx { logged_in: false, ..preferring(platform.clone()) };
     assert_eq!(picked_id(&resolve_default_model(&logged_out)), "deepseek-chat");
@@ -487,12 +478,6 @@ fn native_issue_2000_platform_preference_missing_from_catalog_falls_through() {
         ..preferring(Some(mref(PLATFORM, "not-in-catalog")))
     };
     assert_eq!(picked_id(&resolve_default_model(&c)), "deepseek-chat");
-}
-
-#[test]
-fn native_issue_2000_byok_preference_needs_exact_model_registration() {
-    let c = preferring(Some(mref("deepseek", "deepseek-reasoner")));
-    assert_eq!(picked_id(&resolve_default_model(&c)), "deepseek-v4-flash");
 }
 
 #[test]

@@ -47,10 +47,10 @@ export function pathsOf(pattern: Pattern): string[][] {
   return pattern.kind === "bind" && pattern.inner ? pathsOf(pattern.inner) : []
 }
 
-/** `body` with what its `vec![…]` hold, which the reader leaves unread: most of a page is drawn in them. */
+/** `body` with what its `vec![…]` and `nodes![…]` hold, which the reader leaves unread: most of a page is drawn in them. */
 function withLists(tokens: RustToken[], body: Expr) {
   for (const expr of below(body)) {
-    if (expr.kind !== "opaque" || expr.text !== "vec!" || expr.parts.length) continue
+    if (expr.kind !== "opaque" || !["vec!", "nodes!"].includes(expr.text) || expr.parts.length) continue
     const open = tokens.findIndex(tok => tok.offset === expr.offset) + 2
     let end = open
     for (let depth = 0; end < tokens.length; end += 1) {

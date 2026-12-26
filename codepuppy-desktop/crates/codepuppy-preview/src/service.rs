@@ -9,36 +9,35 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResourceRef, WindowId, WorkspaceId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, EngineGeneration, PreviewResourceRef, WebSurfaceProfile, WindowId, WorkspaceId,
+};
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
-use crate::content::{Carrier, ContentKind, classify};
+use crate::content::{Carrier, ContentKind, MediaFormat, OfficeFormat, PageFormat, TextForm, classify};
 use crate::image::{ImageSummary, PictureJob, PictureState};
-use crate::integrity::{IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent};
+use crate::integrity::{ChunkProgress, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
     CancellationToken, OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition, OfficeRenditionCache,
     RenderedPage,
 };
 use crate::path::{WorkspaceRelativePath, lies_within};
-use crate::placement::{ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView};
+use crate::placement::{
+    ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, PageZoom,
+};
+use crate::read::{CheckedRead, Kept, ReadCheck};
 use crate::{
     AuthorisedResource, Command, DomainError, Effect, Outcome, PaneSnapshot, Ports, PreviewBody, PreviewDescriptor,
     PreviewFailure, PreviewReadError, PreviewRequestId, PreviewStatus, ReadGrant, ReadPlan, ReadyPreview, Snapshot,
 };
 
-/// Most bytes of a text entry shown; the rest is still read and verified.
-pub const MAX_TEXT_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
-
 #[derive(Clone, Debug)]
 enum Stage {
     Fetching {
-        verifier: IntegrityVerifier,
-        /// What is shown of a text, or every byte of another kind.
-        kept: Vec<u8>,
-        truncated: bool,
+        cancel: CancellationToken,
     },
     Converting {
-        job: OfficeConversionJob,
+        job: Box<OfficeConversionJob>,
         content: VerifiedContent,
         pages: Vec<RenderedPage>,
         advisories: Vec<OfficeAdvisory>,
@@ -62,11 +61,19 @@ struct Pane {
     load: Option<Load>,
     /// The pixels being decoded of the image that is shown.
     decoding: Option<PictureJob>,
+    zoom: PageZoom,
+    /// The document its view has laid out.
+    laid_out: Option<Sha256Digest>,
+    /// Its window is on another page.
+    is_left: bool,
 }
 
 impl Pane {
     /// Digest of the bytes a view or a converter may still ask for.
     fn document_digest(&self) -> Option<Sha256Digest> {
+        if self.is_stopped() {
+            return None;
+        }
         match (&self.status, &self.load) {
             (PreviewStatus::Ready(ready), _) => ready.content.map(|content| content.digest),
             (_, Some(Load { stage: Stage::Converting { content, .. }, .. })) => Some(content.digest),
@@ -87,7 +94,32 @@ impl Pane {
         self.cursor.and_then(|cursor| self.history.get(cursor)).map(|entry| &entry.resource)
     }
 
-    fn ready_web(&self) -> Option<(codepuppy_contracts::entities::WebSurfaceProfile, &NativeTarget)> {
+    /// Whether what it shows was played until its window left it.
+    fn is_stopped(&self) -> bool {
+        let of_document = |target: &NativeTarget| match target {
+            NativeTarget::Document { format, .. } => *format,
+            NativeTarget::McpApp { .. } => None,
+        };
+        let format = self.web().and_then(|(_, target)| of_document(target));
+        self.is_left && matches!(format, Some(PageFormat::Media(_)))
+    }
+
+    /// The document its view lays out or plays, as it stands there or is about to.
+    fn layout(&self) -> Option<(&PreviewResourceRef, PageFormat, VerifiedContent)> {
+        let PreviewStatus::Ready(ReadyPreview { content: Some(content), .. }) = &self.status else { return None };
+        match self.ready_web() {
+            Some((_, NativeTarget::Document { resource, format: Some(format), .. })) => {
+                Some((resource, *format, *content))
+            }
+            _ => None,
+        }
+    }
+
+    fn ready_web(&self) -> Option<(WebSurfaceProfile, &NativeTarget)> {
+        self.web().filter(|_| !self.is_stopped())
+    }
+
+    fn web(&self) -> Option<(WebSurfaceProfile, &NativeTarget)> {
         match &self.status {
             PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { profile, target }, .. }) => {
                 Some((*profile, target))
@@ -140,6 +172,8 @@ pub struct PreviewService {
     placement: NativePlacementCoordinator,
     office_cache: OfficeRenditionCache,
     office_limits: OfficeLimits,
+    /// The documents the native views lay out or play.
+    laid_out: Vec<PageFormat>,
     next_request: u64,
 }
 
@@ -161,8 +195,15 @@ impl PreviewService {
             placement: NativePlacementCoordinator::default(),
             office_cache: OfficeRenditionCache::default(),
             office_limits,
+            laid_out: Vec::new(),
             next_request: 0,
         }
+    }
+
+    /// The native views lay out or play documents of these `formats`. Of the others the text is shown, if they
+    /// have any.
+    pub fn lay_out_documents(&mut self, formats: Vec<PageFormat>) {
+        self.laid_out = formats;
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -177,6 +218,8 @@ impl PreviewService {
             cursor: pane.cursor,
             status: pane.status.clone(),
             native: self.placement.view(window),
+            zoom: pane.zoom,
+            laying_out: pane.layout().map(|(_, _, of)| of.digest).filter(|digest| pane.laid_out != Some(*digest)),
             fence: self.fence_of(pane),
         })
     }
@@ -196,6 +239,11 @@ impl PreviewService {
     /// Whether `window` last said that it draws the region of its native view.
     pub fn shows_region(&self, window: WindowId) -> bool {
         self.placement.is_drawn(window)
+    }
+
+    /// Whether `window` last said that it is on the page of its preview; `None` if it has none.
+    pub fn page_is_shown(&self, window: WindowId) -> Option<bool> {
+        self.panes.get(&window).map(|pane| !pane.is_left)
     }
 
     /// Whether the entry of `window` is shown in a native view that is not at `bounds` yet.
@@ -270,16 +318,18 @@ impl PreviewService {
                     pane.status = PreviewStatus::Failed(PreviewFailure::Cancelled);
                 }
             }
-            Command::ChunkArrived { window, request, index, bytes } => self.chunk(window, request, index, &bytes, out),
-            Command::FetchFinished { window, request } => self.fetch_finished(window, request, out),
+            Command::ReadGoesOn { window, request, progress } => {
+                if let Some(PreviewStatus::Loading { request: read, progress: shown, .. }) =
+                    self.panes.get_mut(&window).map(|pane| &mut pane.status)
+                    && *read == request
+                {
+                    *shown = progress;
+                }
+            }
+            Command::ReadEnded { window, request, read } => self.read_ended(window, request, read, out),
             Command::FetchFailed { window, request } => {
                 if self.take_load(window, request).is_some() {
                     self.set_status(window, PreviewStatus::Failed(PreviewFailure::FetchFailed));
-                }
-            }
-            Command::ReadFailed { window, request, error } => {
-                if self.take_load(window, request).is_some() {
-                    self.set_status(window, unread_status(error));
                 }
             }
             Command::OfficePagesArrived { window, request, source_digest, pages, advisories, finished } => {
@@ -289,6 +339,15 @@ impl PreviewService {
                 if self.take_load(window, request).is_some() {
                     self.set_status(window, PreviewStatus::Failed(PreviewFailure::ConversionFailed));
                 }
+            }
+            Command::LayoutEnded { window, source_digest, is_drawn } => {
+                self.layout_ended(window, source_digest, is_drawn, out);
+            }
+            Command::Zoom { window, zoom } => {
+                if let Some(pane) = self.panes.get_mut(&window) {
+                    pane.zoom = zoom;
+                }
+                self.placement.zoom(window, zoom);
             }
             Command::PictureDecoded { window, request, source_digest, picture } => {
                 if let Some(pane) = self.panes.get_mut(&window)
@@ -333,6 +392,15 @@ impl PreviewService {
             Command::ShowRegion { window, shown } => {
                 out.restore_focus = self.placement.set_drawn(window, shown).restore_focus;
             }
+            Command::ShowPage { window, shown } => {
+                let Some(pane) = self.panes.get_mut(&window) else { return Ok(()) };
+                let is_over = pane.is_stopped();
+                pane.is_left = !shown;
+                if shown && is_over {
+                    pane.laid_out = None;
+                    self.reauthorise(window, true, ports, out);
+                }
+            }
             Command::SetMinimized { window, minimized } => {
                 self.placement.set_minimized(window, minimized);
             }
@@ -350,6 +418,7 @@ impl PreviewService {
     fn open(&mut self, window: WindowId, resource: PreviewResourceRef, ports: &dyn Ports, out: &mut Outcome) {
         let pane = self.panes.entry(window).or_default();
         if pane.current() != Some(&resource) {
+            pane.zoom = PageZoom::default();
             let keep = pane.cursor.map_or(0, |cursor| cursor.saturating_add(1));
             pane.history.truncate(keep);
             // No count or age limit (`preview-history.ts`): every entry stays reopenable, and each
@@ -372,6 +441,7 @@ impl PreviewService {
         let target = if forward { cursor.checked_add(1) } else { cursor.checked_sub(1) };
         let target = target.filter(|target| *target < pane.history.len()).ok_or(DomainError::NoHistory)?;
         pane.cursor = Some(target);
+        pane.zoom = PageZoom::default();
         self.navigate(window, ports, out);
         Ok(())
     }
@@ -382,6 +452,7 @@ impl PreviewService {
         self.abort_load(window, out);
         let Some(pane) = self.panes.get_mut(&window) else { return };
         pane.status = PreviewStatus::Empty;
+        pane.laid_out = None;
         let Some(resource) = pane.current().cloned() else { return };
         let workspace = pane.workspace.clone();
         let fence = self.fence_for(workspace);
@@ -425,114 +496,142 @@ impl PreviewService {
         out: &mut Outcome,
     ) {
         let read = ReadGrant { resource: resource.clone(), fence, location: grant.location };
-        let (kind, integrity) = match grant.plan {
+        let cancel = CancellationToken::new();
+        let (kind, progress, check) = match grant.plan {
             ReadPlan::McpApp { view_id } => {
                 let body = PreviewBody::Web {
-                    profile: codepuppy_contracts::entities::WebSurfaceProfile::McpAppSandbox,
+                    profile: WebSurfaceProfile::McpAppSandbox,
                     target: NativeTarget::McpApp { view_id },
                 };
                 let ready = ReadyPreview { kind: ContentKind::McpInteractiveApp, content: None, body };
                 self.set_status(window, PreviewStatus::Ready(ready));
                 return;
             }
-            ReadPlan::RichBlock { kind, integrity } => (ContentKind::RichBlock { kind }, integrity),
-            ReadPlan::Bytes { facts, integrity } => match classify(&facts) {
-                Some(kind) => (kind, integrity),
-                None => {
+            ReadPlan::Bytes { facts, integrity }
+                if read.location.is_some()
+                    && facts.detected_media_type.is_none()
+                    && facts.claimed_media_type.is_none() =>
+            {
+                let progress = ChunkProgress { total_bytes: integrity.total_bytes, ..ChunkProgress::default() };
+                let provisional = classify(&facts).unwrap_or(ContentKind::PlainCodeOrDiff);
+                let check = match ReadCheck::for_workspace_file(
+                    facts,
+                    integrity,
+                    MAX_PREVIEW_BYTES,
+                    self.office_limits.max_bytes,
+                    cancel.clone(),
+                ) {
+                    Ok(check) => check,
+                    Err(_) => {
+                        self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
+                        return;
+                    }
+                };
+                (provisional, progress, check)
+            }
+            plan => {
+                let (kind, form, integrity) = match plan {
+                    ReadPlan::RichBlock { kind, integrity } => {
+                        (ContentKind::RichBlock { kind }, TextForm::Lines, integrity)
+                    }
+                    ReadPlan::Bytes { facts, integrity } => match classify(&facts) {
+                        Some(kind) => (kind, TextForm::of(&facts), integrity),
+                        None => {
+                            self.set_status(window, PreviewStatus::Unsupported);
+                            return;
+                        }
+                    },
+                    ReadPlan::McpApp { .. } => unreachable!(),
+                };
+                if let ContentKind::Recording { format } = kind
+                    && !self.laid_out.contains(&PageFormat::Media(format))
+                {
                     self.set_status(window, PreviewStatus::Unsupported);
                     return;
                 }
-            },
-        };
-        if let ContentKind::OfficeDocument { format } = kind
-            && let Some(digest) = integrity.final_digest
-            && let Some(rendition) = self.office_cache.get(&digest, format)
-        {
-            // The recorded digest of the current bytes already has pages: nothing is read again.
-            let content = VerifiedContent {
-                digest,
-                byte_len: integrity.total_bytes.unwrap_or_default(),
-                status: crate::IntegrityStatus::Verified,
-            };
-            let ready = ReadyPreview { kind, content: Some(content), body: PreviewBody::Office(rendition) };
-            self.set_status(window, PreviewStatus::Ready(ready));
-            return;
-        }
-        let ceiling = match kind {
-            ContentKind::OfficeDocument { .. } => self.office_limits.max_bytes,
-            _ => MAX_PREVIEW_BYTES,
-        };
-        let verifier = match IntegrityVerifier::new(integrity, ceiling) {
-            Ok(verifier) => verifier,
-            Err(_) => {
-                self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
-                return;
+                if let ContentKind::OfficeDocument { format } = kind
+                    && let Some(digest) =
+                        integrity.final_digest.filter(|_| !self.laid_out.contains(&PageFormat::Office(format)))
+                    && let Some(rendition) = self.office_cache.get(&digest, format)
+                {
+                    // The recorded digest of the current bytes already has pages: nothing is read again.
+                    let content = VerifiedContent {
+                        digest,
+                        byte_len: integrity.total_bytes.unwrap_or_default(),
+                        status: crate::IntegrityStatus::Verified,
+                        file_revision: None,
+                    };
+                    let ready = ReadyPreview { kind, content: Some(content), body: PreviewBody::Office(rendition) };
+                    self.set_status(window, PreviewStatus::Ready(ready));
+                    return;
+                }
+                let ceiling = match kind {
+                    ContentKind::OfficeDocument { .. } => self.office_limits.max_bytes,
+                    _ => MAX_PREVIEW_BYTES,
+                };
+                let progress = ChunkProgress { total_bytes: integrity.total_bytes, ..ChunkProgress::default() };
+                let check = match ReadCheck::new(kind, form, integrity, ceiling, cancel.clone()) {
+                    Ok(check) => check,
+                    Err(_) => {
+                        self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
+                        return;
+                    }
+                };
+                (kind, progress, check)
             }
         };
         let request = self.mint_request();
-        let progress = verifier.progress();
         if let Some(pane) = self.panes.get_mut(&window) {
             pane.status = PreviewStatus::Loading { request, kind, progress };
-            let stage = Stage::Fetching { verifier, kept: Vec::new(), truncated: false };
-            pane.load = Some(Load { request, resource, kind, stage });
-            out.effects.push(Effect::Fetch { window, request, grant: read });
+            pane.load = Some(Load { request, resource, kind, stage: Stage::Fetching { cancel } });
+            out.effects.push(Effect::Fetch { window, request, grant: read, check });
         }
     }
 
-    fn chunk(&mut self, window: WindowId, request: PreviewRequestId, index: u32, bytes: &[u8], out: &mut Outcome) {
-        let Some(pane) = self.panes.get_mut(&window) else { return };
-        let Some(load) = pane.load.as_mut().filter(|load| load.request == request) else { return };
-        let kind = load.kind;
-        let accepted = match &mut load.stage {
-            Stage::Fetching { verifier, kept, truncated } => verifier.accept(index, bytes).map(|()| {
-                // The verifier takes no more than its ceiling, which bounds every other kind.
-                let limit = if kind.is_text() { MAX_TEXT_PREVIEW_BYTES } else { usize::MAX };
-                let (shown, rest) = bytes.split_at(bytes.len().min(limit.saturating_sub(kept.len())));
-                kept.extend_from_slice(shown);
-                *truncated |= !rest.is_empty();
-                verifier.progress()
-            }),
-            Stage::Converting { .. } => Err(DomainError::IntegrityMismatch),
+    /// The read `request` ended with what its check left of it: nothing here goes through the bytes again.
+    fn read_ended(
+        &mut self,
+        window: WindowId,
+        request: PreviewRequestId,
+        read: Result<CheckedRead, DomainError>,
+        out: &mut Outcome,
+    ) {
+        let Some(Load { resource, .. }) = self.take_load(window, request) else { return };
+        let CheckedRead { kind, content, kept } = match read {
+            Ok(read) => read,
+            Err(DomainError::Unread(error)) => return self.set_status(window, unread_status(error)),
+            Err(error) => return self.set_status(window, failure_status(&error)),
         };
-        match accepted {
-            Ok(progress) => pane.status = PreviewStatus::Loading { request, kind, progress },
-            Err(error) => {
-                pane.load = None;
-                pane.status = failure_status(&error);
-                out.effects.push(Effect::CancelFetch { window, request });
-            }
-        }
-    }
-
-    fn fetch_finished(&mut self, window: WindowId, request: PreviewRequestId, out: &mut Outcome) {
-        let Some(load) = self.take_load(window, request) else { return };
-        let Load { resource, kind, stage, .. } = load;
-        let Stage::Fetching { verifier, kept, truncated } = stage else {
-            self.set_status(window, PreviewStatus::IntegrityMismatch);
-            return;
+        let Some(kind) = kind else {
+            return self.set_status(window, PreviewStatus::Unsupported);
         };
-        let content = match verifier.finish() {
-            Ok(content) => content,
-            Err(error) => {
-                self.set_status(window, failure_status(&error));
-                return;
-            }
-        };
-        let (mut text, mut image) = (Vec::new(), ImageSummary::default());
-        if kind.is_text() {
-            text = kept;
-        } else {
-            if kind == ContentKind::ImageMedia {
-                image = ImageSummary::of(&kept);
-            }
-            self.documents.held().insert(window, (content.digest, Arc::from(kept)));
+        if let ContentKind::Recording { format } = kind
+            && !self.laid_out.contains(&PageFormat::Media(format))
+        {
+            return self.set_status(window, PreviewStatus::Unsupported);
         }
         let ready = |body| PreviewStatus::Ready(ReadyPreview { kind, content: Some(content), body });
+        let shown = |profile, format| {
+            let target = NativeTarget::Document { resource: resource.clone(), digest: content.digest, format };
+            ready(PreviewBody::Web { profile, target })
+        };
+        let image = match kept {
+            Kept::Text { text, truncated, laid } => {
+                let text = text.map(|text| ready(PreviewBody::Text { text, truncated, laid }));
+                return self.set_status(window, text.unwrap_or(PreviewStatus::Unsupported));
+            }
+            Kept::Document { bytes, image } => {
+                self.documents.held().insert(window, (content.digest, bytes));
+                image
+            }
+        };
         let status = match kind.carrier() {
-            Carrier::Native if kind.is_text() => match decode_text(text, truncated) {
-                Some(text) => ready(PreviewBody::Text { text, truncated }),
-                None => PreviewStatus::Unsupported,
-            },
+            Carrier::Native
+                if image.media().is_some_and(|format| self.laid_out.contains(&PageFormat::Media(format))) =>
+            {
+                shown(WebSurfaceProfile::HtmlPreviewSandbox, image.media().map(PageFormat::Media))
+            }
+            Carrier::Native if image.media() == Some(MediaFormat::Avif) => PreviewStatus::Unsupported,
             Carrier::Native => {
                 let picture = if image.is_decoded() {
                     self.decode(window, content.digest, out)
@@ -541,35 +640,89 @@ impl PreviewService {
                 };
                 ready(PreviewBody::Image { summary: image, picture })
             }
-            Carrier::Web(profile) => {
-                ready(PreviewBody::Web { profile, target: NativeTarget::Document { resource, digest: content.digest } })
+            Carrier::Web(profile) => shown(profile, None),
+            Carrier::Player => {
+                let ContentKind::Recording { format } = kind else {
+                    self.set_status(window, PreviewStatus::Unsupported);
+                    return;
+                };
+                shown(WebSurfaceProfile::HtmlPreviewSandbox, Some(PageFormat::Media(format)))
             }
             Carrier::OfficePages => {
                 let ContentKind::OfficeDocument { format } = kind else {
                     self.set_status(window, PreviewStatus::Unsupported);
                     return;
                 };
-                if let Some(rendition) = self.office_cache.get(&content.digest, format) {
-                    ready(PreviewBody::Office(rendition))
+                if self.laid_out.contains(&PageFormat::Office(format)) {
+                    shown(WebSurfaceProfile::HtmlPreviewSandbox, Some(PageFormat::Office(format)))
                 } else {
-                    let request = self.mint_request();
-                    let job = OfficeConversionJob {
-                        window,
-                        request,
-                        format,
-                        source_digest: content.digest,
-                        source_bytes: content.byte_len,
-                        limits: self.office_limits,
-                        cancel: CancellationToken::new(),
-                    };
-                    out.effects.push(Effect::ConvertOffice(job.clone()));
-                    if let Some(pane) = self.panes.get_mut(&window) {
-                        let stage = Stage::Converting { job, content, pages: Vec::new(), advisories: Vec::new() };
-                        pane.load = Some(Load { request, resource, kind, stage });
-                    }
-                    PreviewStatus::Converting { request, format, pages_ready: 0 }
+                    self.convert(window, resource, format, content, Vec::new(), out)
                 }
             }
+        };
+        self.set_status(window, status);
+    }
+
+    /// The text of the document `content`, which has to be converted when that was not done before.
+    /// `advisories` are what there is to say of it already.
+    fn convert(
+        &mut self,
+        window: WindowId,
+        resource: PreviewResourceRef,
+        format: OfficeFormat,
+        content: VerifiedContent,
+        advisories: Vec<OfficeAdvisory>,
+        out: &mut Outcome,
+    ) -> PreviewStatus {
+        let kind = ContentKind::OfficeDocument { format };
+        if let Some(rendition) = self.office_cache.get(&content.digest, format) {
+            return PreviewStatus::Ready(ReadyPreview {
+                kind,
+                content: Some(content),
+                body: PreviewBody::Office(rendition),
+            });
+        }
+        let request = self.mint_request();
+        let job = OfficeConversionJob {
+            window,
+            request,
+            format,
+            source_digest: content.digest,
+            source_bytes: content.byte_len,
+            limits: self.office_limits,
+            cancel: CancellationToken::new(),
+        };
+        out.effects.push(Effect::ConvertOffice(job.clone()));
+        if let Some(pane) = self.panes.get_mut(&window) {
+            let stage = Stage::Converting { job: Box::new(job), content, pages: Vec::new(), advisories };
+            pane.load = Some(Load { request, resource, kind, stage });
+        }
+        PreviewStatus::Converting { request, format, pages_ready: 0 }
+    }
+
+    /// The view of `window` has laid out its document, or its text is shown because it could not. A recording
+    /// the system does not play has none. News of another one than it shows now changes nothing here.
+    fn layout_ended(&mut self, window: WindowId, source_digest: Sha256Digest, is_drawn: bool, out: &mut Outcome) {
+        let Some(pane) = self.panes.get_mut(&window) else { return };
+        let shown = pane.layout().filter(|(_, _, content)| content.digest == source_digest);
+        let Some((resource, format, content)) = shown.map(|(of, format, content)| (of.clone(), format, content)) else {
+            return;
+        };
+        if is_drawn {
+            pane.laid_out = Some(source_digest);
+            return;
+        }
+        let status = match format {
+            PageFormat::Office(format) => {
+                self.convert(window, resource, format, content, vec![OfficeAdvisory::LayoutFailed], out)
+            }
+            PageFormat::Media(MediaFormat::Avif) => PreviewStatus::Unsupported,
+            PageFormat::Media(format) if format.is_picture() => {
+                let bytes = self.documents.document(&source_digest).unwrap_or_default();
+                let body = PreviewBody::Image { summary: ImageSummary::of(&bytes), picture: PictureState::NotDecoded };
+                PreviewStatus::Ready(ReadyPreview { kind: ContentKind::ImageMedia, content: Some(content), body })
+            }
+            PageFormat::Media(_) => PreviewStatus::Unsupported,
         };
         self.set_status(window, status);
     }
@@ -668,7 +821,8 @@ impl PreviewService {
         let fence = self.fence_of(pane);
         match pane.ready_web() {
             Some((profile, target)) => {
-                let placement = ActiveNativePlacement { profile, target: target.clone(), mode, bounds, fence };
+                let placement =
+                    ActiveNativePlacement { profile, target: target.clone(), mode, bounds, zoom: pane.zoom, fence };
                 self.placement.place(window, placement)?;
             }
             None => {
@@ -716,7 +870,10 @@ impl PreviewService {
     fn abort_load(&mut self, window: WindowId, out: &mut Outcome) -> bool {
         let Some(load) = self.panes.get_mut(&window).and_then(|pane| pane.load.take()) else { return false };
         match load.stage {
-            Stage::Fetching { .. } => out.effects.push(Effect::CancelFetch { window, request: load.request }),
+            Stage::Fetching { cancel } => {
+                cancel.cancel();
+                out.effects.push(Effect::CancelFetch { window, request: load.request });
+            }
             Stage::Converting { job, .. } => {
                 job.cancel.cancel();
                 out.effects.push(Effect::CancelConversion { window, request: load.request });
@@ -751,7 +908,7 @@ fn authorise(
             grant.location.as_ref().is_some_and(|location| lies_within(&location.root, &location.real_path))
         }
         // A part of a message is a rich block or, like the report of a run, a text of its own.
-        (PreviewResourceRef::RunArtifact { .. }, ReadPlan::Bytes { .. })
+        (PreviewResourceRef::RunArtifact { .. } | PreviewResourceRef::AnswerBlock { .. }, ReadPlan::Bytes { .. })
         | (PreviewResourceRef::RichBlock { .. }, ReadPlan::RichBlock { .. } | ReadPlan::Bytes { .. }) => true,
         (PreviewResourceRef::McpAppView { view_id }, ReadPlan::McpApp { view_id: granted }) => view_id == granted,
         _ => false,
@@ -783,20 +940,4 @@ fn failure_status(error: &DomainError) -> PreviewStatus {
         DomainError::TooLarge => PreviewStatus::Failed(PreviewFailure::TooLarge),
         _ => PreviewStatus::IntegrityMismatch,
     }
-}
-
-/// Text of verified bytes. A text cut at the display limit may end inside a character, which is
-/// dropped; any other invalid UTF-8 or a NUL byte means the content is not text.
-fn decode_text(bytes: Vec<u8>, truncated: bool) -> Option<String> {
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) if truncated && error.utf8_error().error_len().is_none() => {
-            let valid = error.utf8_error().valid_up_to();
-            let mut bytes = error.into_bytes();
-            bytes.truncate(valid);
-            String::from_utf8(bytes).ok()?
-        }
-        Err(_) => return None,
-    };
-    (!text.contains('\0')).then_some(text)
 }

@@ -112,9 +112,10 @@ impl LedgerCursor {
         request_id: RequestId,
         limit: usize,
     ) -> Result<DirectCloudHttpRequest, DomainError> {
-        let mut query = vec![("limit", limit.to_string())];
+        // The statement leaves out what only an audit needs: holds that ended, and windows that began anew.
+        let mut query = vec![("view", String::from("statement")), ("limit", limit.to_string())];
         if let Some(before) = self.before_seq {
-            query.push(("before_seq", before.to_string()));
+            query.push(("before", before.to_string()));
         }
         planner.plan(RequestSpec {
             epoch: self.epoch,
@@ -186,6 +187,15 @@ pub struct LedgerPage {
     pub epoch: AccountEpoch,
     pub transactions: Vec<LedgerTransaction>,
     pub next: Option<LedgerCursor>,
+}
+
+impl LedgerPage {
+    /// Where reading goes on for whoever wants all that happened from `since` on. `None` when this page reaches past
+    /// it, or is the last one.
+    pub fn next_from(&self, since: UtcTimestamp) -> Option<LedgerCursor> {
+        let reaches = self.transactions.last().is_some_and(|oldest| oldest.created_at < since);
+        self.next.filter(|_| !reaches)
+    }
 }
 
 #[derive(Deserialize)]

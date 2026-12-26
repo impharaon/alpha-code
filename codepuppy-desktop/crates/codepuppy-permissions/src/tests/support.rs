@@ -54,6 +54,7 @@ pub(crate) fn target(requested: &str, canonical: &str, device_id: u64, inode_id:
         canonical_dir: dir(canonical),
         device_id,
         inode_id,
+        is_there: true,
         is_protected_subpath: false,
     }
 }

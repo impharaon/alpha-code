@@ -12,7 +12,7 @@ use codepuppy_contracts::entities::{CloudJobId, MessageId, WorkspaceId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 
-use crate::DraftKey;
+use crate::{AttachmentRef, DraftKey};
 
 /// Video file extensions recognised without a MIME type (`MEDIA_EXTENSIONS.video`).
 const VIDEO_EXTENSIONS: [&str; 14] =
@@ -59,6 +59,11 @@ fn extension_of(name: &str) -> Option<String> {
     let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
     file.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase())
 }
+
+/// The largest file that goes along whole. The engine refuses the message with a larger one
+/// (`packages/core/src/session/prompt.ts`), and the released client took none
+/// (`packages/ext/host/shared/attachment-path.ts`). A clip is read where it is, however long.
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Classifies an attachment by its file name, then its MIME type (`mediaKindOf`). A `.ts` file is
 /// TypeScript even when labelled `video/mp2t`.
@@ -227,17 +232,15 @@ impl MediaPrefetchCoordinator {
         self.reading.iter().any(|holder| &holder.draft == draft && holder.url == url)
     }
 
-    /// The draft that waits for the file `url` read for `asked`: `asked` itself, or the draft of the
-    /// same window and workspace its attachment moved to when a new chat became a session.
+    /// The draft that waits for the file `url` read for `asked`: `asked` itself, or the draft of the same window
+    /// its attachment moved to when a new chat became a session or went to another folder.
     pub fn reading_draft(&self, asked: &DraftKey, url: &str) -> Option<DraftKey> {
         if self.is_reading(asked, url) {
             return Some(asked.clone());
         }
         self.reading
             .iter()
-            .find(|holder| {
-                holder.url == url && holder.draft.window == asked.window && holder.draft.workspace == asked.workspace
-            })
+            .find(|holder| holder.url == url && holder.draft.window == asked.window)
             .map(|holder| holder.draft.clone())
     }
 
@@ -300,7 +303,7 @@ impl MediaPrefetchCoordinator {
 
     /// Releases the attachments of `draft` that are not in `kept`. A prefetch left without holders
     /// that was never sent is cancelled.
-    pub fn release(&mut self, draft: &DraftKey, kept: &BTreeSet<&str>) -> Vec<PrefetchEffect> {
+    pub fn release(&mut self, draft: &DraftKey, kept: &BTreeSet<String>) -> Vec<PrefetchEffect> {
         self.reading.retain(|holder| &holder.draft != draft || kept.contains(holder.url.as_str()));
         self.release_where(|_, holder| &holder.draft == draft && !kept.contains(holder.url.as_str()))
     }
@@ -376,10 +379,11 @@ impl MediaPrefetchCoordinator {
         }
     }
 
-    /// Marks every prefetch `draft` holds as sent with `message`, so it is no longer an orphan.
-    pub fn mark_sent(&mut self, draft: &DraftKey, message: &MessageId) {
+    /// Marks the prefetches `draft` holds for `files` as sent with `message`, so they are no orphans any more.
+    pub fn mark_sent(&mut self, draft: &DraftKey, message: &MessageId, files: &[AttachmentRef]) {
+        let is_sent = |holder: &PrefetchHolder| files.iter().any(|file| file.url == holder.url);
         for entry in self.entries.values_mut() {
-            if entry.holders.iter().any(|holder| &holder.draft == draft) {
+            if entry.holders.iter().any(|holder| &holder.draft == draft && is_sent(holder)) {
                 entry.sent_with.insert(message.clone());
             }
         }

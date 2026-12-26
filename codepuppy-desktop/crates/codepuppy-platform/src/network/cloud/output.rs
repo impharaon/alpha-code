@@ -10,6 +10,8 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use codepuppy_contracts::entities::CanonicalDirectory;
+
 use crate::fs_identity::canonical_path;
 
 /// Why a file cannot be written where it was asked for.
@@ -41,6 +43,11 @@ impl ProjectFolder {
         }
         let real = canonical_path(directory)?;
         if real.is_dir() { Ok(Self(real)) } else { Err(OutputRefusal::NotAFile) }
+    }
+
+    pub fn canonical_directory(&self) -> Result<CanonicalDirectory, OutputRefusal> {
+        CanonicalDirectory::new(self.0.to_str().ok_or(OutputRefusal::Outside)?.replace('\\', "/"))
+            .map_err(|_| OutputRefusal::Outside)
     }
 
     /// The file `relative` below the project, which need not exist yet.

@@ -3,9 +3,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod activity;
+mod delivery;
 mod envelope;
 mod jobs;
 mod limits;
+mod schedules;
+mod tasks;
 mod tools;
 mod video_archive;
 mod video_request;
@@ -14,7 +17,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
@@ -22,7 +25,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, ReconcileFinding};
 use crate::tools::DirectCloudHttpRequest;
-use crate::{AccountEpochPort, CloudStoragePorts, CloudTransportPort};
+use crate::{AccountEpochPort, AccountNow, CloudStoragePorts, CloudTransportPort};
 
 /// Compile check: any type with all three cloud ports is a [`crate::Ports`], usable as `dyn Ports`.
 const _: () = {
@@ -72,24 +75,30 @@ impl CloudStoragePorts for MemoryStorage {
     }
 }
 
-/// The account domain's current epoch, settable by tests and by the transport mid-flight.
+/// Who is signed in, settable by tests and by the transport mid-flight.
 pub(crate) struct FakeAccount {
-    epoch: AtomicU64,
+    now: Mutex<AccountNow>,
 }
 
 impl FakeAccount {
-    pub fn at(epoch: u64) -> Arc<Self> {
-        Arc::new(Self { epoch: AtomicU64::new(epoch) })
+    /// The first sign-in of [`account`]`(number)`.
+    pub fn at(number: u64) -> Arc<Self> {
+        Arc::new(Self { now: Mutex::new(AccountNow { epoch: epoch(number), id: Some(account(number)) }) })
     }
 
-    pub fn switch_to(&self, epoch: u64) {
-        self.epoch.store(epoch, Ordering::SeqCst);
+    pub fn switch_to(&self, number: u64) {
+        self.becomes(number, Some(account(number)));
+    }
+
+    /// `id` is signed in, by the sign-in `number`; nobody without one.
+    pub fn becomes(&self, number: u64, id: Option<AccountId>) {
+        *self.now.lock().unwrap() = AccountNow { epoch: epoch(number), id };
     }
 }
 
 impl AccountEpochPort for FakeAccount {
-    fn current_epoch(&self) -> AccountEpoch {
-        AccountEpoch::new(self.epoch.load(Ordering::SeqCst))
+    fn current(&self) -> AccountNow {
+        self.now.lock().unwrap().clone()
     }
 }
 
@@ -99,7 +108,7 @@ pub(crate) struct ScriptedTransport {
     /// The pending-runs file as it was at the moment of each send.
     pub ledger_at_send: Mutex<Vec<Option<Vec<u8>>>>,
     pub lookups: Mutex<Vec<(AccountEpoch, RequestId)>>,
-    answers: Mutex<VecDeque<Result<CloudAnswer, MutationFailure<CloudFailure>>>>,
+    answers: Mutex<VecDeque<crate::SendObservation>>,
     findings: Mutex<VecDeque<ReconcileFinding>>,
     storage: Arc<MemoryStorage>,
     account: Arc<FakeAccount>,
@@ -121,7 +130,11 @@ impl ScriptedTransport {
     }
 
     pub fn answer(&self, answer: Result<CloudAnswer, MutationFailure<CloudFailure>>) {
-        self.answers.lock().unwrap().push_back(answer);
+        self.answer_observed(crate::SendObservation { answer, retry_after_s: None, never_sent: false });
+    }
+
+    pub fn answer_observed(&self, observation: crate::SendObservation) {
+        self.answers.lock().unwrap().push_back(observation);
     }
 
     pub fn find(&self, finding: ReconcileFinding) {
@@ -153,13 +166,21 @@ impl ScriptedTransport {
 
 impl CloudTransportPort for ScriptedTransport {
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        self.send_observed(request).answer
+    }
+
+    fn send_observed(&self, request: &DirectCloudHttpRequest) -> crate::SendObservation {
         self.sends.lock().unwrap().push(request.clone());
         self.ledger_at_send.lock().unwrap().push(self.storage.get(CloudStateFile::PendingRuns));
         if self.switch_account_on_send.swap(false, Ordering::SeqCst) {
             let next = self.account.current_epoch().next().get();
             self.account.switch_to(next);
         }
-        self.answers.lock().unwrap().pop_front().unwrap_or(Ok(CloudAnswer::Body(Vec::new())))
+        self.answers.lock().unwrap().pop_front().unwrap_or(crate::SendObservation {
+            answer: Ok(CloudAnswer::Body(Vec::new())),
+            retry_after_s: None,
+            never_sent: false,
+        })
     }
 
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
@@ -204,6 +225,11 @@ impl Harness {
 
 pub(crate) fn job(id: &str) -> CloudJobId {
     CloudJobId::new(id).unwrap()
+}
+
+/// Whose sign-in has this number, unless a test says otherwise.
+pub(crate) fn account(number: u64) -> AccountId {
+    AccountId::new(format!("acct_{number}")).unwrap()
 }
 
 pub(crate) fn epoch(value: u64) -> AccountEpoch {

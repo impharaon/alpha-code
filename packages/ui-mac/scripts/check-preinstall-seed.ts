@@ -4,6 +4,6 @@
 import { resolve } from "node:path"
 import { verifyPreinstallSeedIntegrity } from "../src/main/first-party-seed"
 
-const problems = verifyPreinstallSeedIntegrity(resolve(import.meta.dir, "../resources"))
+const problems = verifyPreinstallSeedIntegrity(resolve(import.meta.dir, "../../ext/resources"))
 for (const problem of problems) console.error(`::error::preinstall seed: ${problem}`)
 process.exit(problems.length ? 1 : 0)

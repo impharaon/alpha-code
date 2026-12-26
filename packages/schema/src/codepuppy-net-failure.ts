@@ -187,6 +187,11 @@ export type McpStartFailureCode =
   /** 连接器要求 Git 仓库,而这个文件夹不是(不是故障:这个连接器在这里不适用)。 */
   | "workspace_not_git"
   | "dependency_missing"
+  /** 容器连接器:这台电脑没装 Docker、装了但没在运行。 */
+  | "docker_missing"
+  | "docker_stopped"
+  /** 连接器要用的东西(镜像、软件包)没有下载完。 */
+  | "download_failed"
   | "spawn_failed"
   | "handshake_timeout"
   | "auth"
@@ -203,6 +208,9 @@ const MCP_START_CODES: Record<McpStartFailureCode, true> = {
   workspace_missing: true,
   workspace_not_git: true,
   dependency_missing: true,
+  docker_missing: true,
+  docker_stopped: true,
+  download_failed: true,
   spawn_failed: true,
   handshake_timeout: true,
   auth: true,

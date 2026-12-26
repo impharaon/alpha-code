@@ -246,27 +246,18 @@ fn host_code_is_bound_to_its_source_and_a_runtime_tree() {
     );
 }
 
-/// The whole published catalog passes the same admission, but for the packages of a kind the
-/// contracts do not model yet.
+/// The whole published catalog passes the same admission, also what runs in the cloud.
 #[test]
-fn every_published_catalog_package_but_the_cloud_ones_is_admitted() {
+fn every_published_catalog_package_is_admitted() {
     let bundle = include_str!("../../../../tests/samples/catalog-v2/snapshot.json");
     let bundle: Value = serde_json::from_str(bundle).unwrap();
     let payload = bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap();
     let version = serde_json::from_str::<Value>(payload).unwrap()["version"].as_str().unwrap().to_owned();
     let catalog = PluginCatalog::read(payload.as_bytes(), &version).unwrap();
-    let refused: Vec<String> = catalog
-        .packages
-        .iter()
-        .filter(|package| {
-            let value = serde_json::from_str(&package.definition.json).unwrap();
-            let result = install(&value, None, InstallScope::Global);
-            assert!(matches!(result, Ok(()) | Err(InstallRefusal::Unreadable("entries"))), "{result:?}");
-            result.is_err()
-        })
-        .map(|package| package.definition.id.as_str().to_owned())
-        .collect();
-    assert_eq!(refused, ["package:cloud-tasks"]);
+    for package in &catalog.packages {
+        let value = serde_json::from_str(&package.definition.json).unwrap();
+        assert_eq!(install(&value, None, InstallScope::Global), Ok(()), "{}", package.definition.id.as_str());
+    }
 }
 
 fn shared_conversion(case: &Value) -> ConvertedPlugin {

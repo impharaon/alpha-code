@@ -81,6 +81,7 @@ fn every_tool_dispatches_as_a_direct_http_request_with_the_platform_credential()
         assert_eq!(planned.tool(), Some(tool));
         assert_eq!(planned.route(), tool.route());
         match planned.method() {
+            HttpMethod::Patch | HttpMethod::Delete => panic!("no tool changes what the cloud keeps"),
             HttpMethod::Post => {
                 let key = planned.idempotency_key().unwrap();
                 assert_eq!(key, &IdempotencyKey::for_request(&id), "{tool:?}");

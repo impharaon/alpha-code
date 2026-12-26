@@ -21,23 +21,19 @@ import { PACKAGE_MANAGER_HELPER } from "./package-manager-helper"
 import { writeVideoRuntimeFixture } from "./fixtures/video/runtime"
 import { writeCuaRuntimeFixture } from "./fixtures/cua-mcp/runtime"
 import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
-import { EXECUTION_FILE_WORKER } from "../../scripts/bundled-runtimes.manifest"
+import { machOArchs } from "../../../ext/host/shared/binary-target"
+import { OFFICE_RUNTIME_BUILD_DIR } from "../../../ext/host/shared/document-build-paths"
+import { RIPGREP_BUILD_DIR } from "../../../ext/scripts/bundled-runtimes.manifest"
+import { TARGET_ARCH_ENV, checkBundledRipgrep, resolveTargetArch, type TargetArch } from "../../../ext/scripts/program-artifacts"
+import { ENGINE_ASSETS_DIR, EXECUTION_FILE_WORKER } from "../../scripts/bundled-runtimes.manifest"
 
 import {
-  ENGINE_ASSETS_DIR,
-  OFFICE_RUNTIME_BUILD_DIR,
-  RIPGREP_BUILD_DIR,
-  TARGET_ARCH_ENV,
   assertMacTargetArch,
-  checkBundledRipgrep,
   checkPackagedEngineAssets,
   engineNativeAssets,
-  machOArchs,
   macNativePackages,
   nodePtyPackage,
-  resolveTargetArch,
   resolveMacTargetArch,
-  type TargetArch,
 } from "../../scripts/target-arch"
 import { parse, serialize } from "../../../../scripts/native-package/latest-yml"
 import { nodeTarget } from "../../../cli/src/node/target"
@@ -87,8 +83,10 @@ function fixture(opts: {
   packages: { name: string; cpu: TargetArch; binaries: Record<string, Buffer> }[]
   officeRuntime?: Partial<Record<TargetArch, Record<string, Buffer>>>
 }): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-target-arch-"))
-  tmpDirs.push(dir)
+  const packages = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-target-arch-"))
+  tmpDirs.push(packages)
+  const dir = path.join(packages, "ui-mac")
+  fs.mkdirSync(dir)
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "ui-mac-fixture" }))
   fs.mkdirSync(path.join(dir, "out", "main", "chunks"), { recursive: true })
   fs.writeFileSync(
@@ -96,7 +94,7 @@ function fixture(opts: {
     opts.bundled.map((n) => `import * as pty from "${n}";`).join("\n") + "\nexport {}\n",
   )
   for (const [arch, files] of Object.entries(opts.officeRuntime ?? { arm64: goodOfficeRuntime("arm64"), x64: goodOfficeRuntime("x64") })) {
-    const root = path.join(dir, OFFICE_RUNTIME_BUILD_DIR, arch)
+    const root = path.join(packages, "ext", OFFICE_RUNTIME_BUILD_DIR, arch)
     for (const [rel, bytes] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
       fs.writeFileSync(path.join(root, rel), bytes)
@@ -337,7 +335,7 @@ describe("#1564 生产 electron-builder.config.ts 把随包 Office 运行时装�
     const config = getConfig("prod")
     const entries = [...(config.extraResources ?? []), ...(config.mac?.extraResources ?? [])] as Array<{ from: string; to: string }>
     expect(entries.filter((entry) => entry.to === "office-runtime/")).toEqual(
-      [expect.objectContaining({ from: `${OFFICE_RUNTIME_BUILD_DIR}/${resolveTargetArch()}/`, to: "office-runtime/" })],
+      [expect.objectContaining({ from: `../ext/${OFFICE_RUNTIME_BUILD_DIR}/${resolveTargetArch()}/`, to: "office-runtime/" })],
     )
   })
 })
@@ -538,7 +536,7 @@ describe("§4.8 随包 ripgrep", () => {
     const { getConfig } = await import("../../electron-builder.config")
     const config = getConfig("prod")
     const entries = [...(config.extraResources ?? []), ...(config.mac?.extraResources ?? [])] as Array<{ from: string; to: string }>
-    expect(entries.filter((entry) => entry.to === "ripgrep/")).toEqual([{ from: `${RIPGREP_BUILD_DIR}/arm64/`, to: "ripgrep/" }])
+    expect(entries.filter((entry) => entry.to === "ripgrep/")).toEqual([{ from: `../ext/${RIPGREP_BUILD_DIR}/arm64/`, to: "ripgrep/" }])
     expect(((config.win?.extraResources ?? []) as Array<{ to: string }>).some((entry) => entry.to === "ripgrep/")).toBe(false)
   })
 

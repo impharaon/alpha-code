@@ -13,7 +13,7 @@ import runtimeTransitions from "./baseline/runtime-transitions.json"
 import rustWorkspaces from "./baseline/rust-workspaces.json"
 import lock from "./baseline/source.lock.json"
 import { readNativeModule, type NativeModule } from "./engine-native"
-import { checkFoundation, type FoundationInputs } from "./foundation"
+import { checkFoundation, type FoundationInputs, portDefiner } from "./foundation"
 import { checkG6, collectG6Violations } from "./g6"
 import { checkG7, collectEngineChanges, collectG7Violations, type RuntimeInputs } from "./g7"
 import { checkG8, collectG8Violations, G8_GATE } from "./g8"
@@ -28,10 +28,14 @@ import "./g10.cases"
 import "./g11.cases"
 import "./samples.cases"
 import "./t08-consumers.cases"
+import "./impact-ports.cases"
+import "./impact-tasks.cases"
 import "../native-package/benchmarks.cases"
 import "../native-package/builds.cases"
 import "../native-package/prove-candidates.cases"
 import "../native-package/verify-cases.cases"
+import "../native-package/services.cases"
+import "../native-package/permissions.cases"
 import {
   analyzeModule,
   analyzePort,
@@ -43,6 +47,7 @@ import {
 import {
   checkG5,
   checkManifests,
+  checkNativeLayoutOwners,
   checkPolicy,
   checkRepoManifestLocations,
   collectG5Violations,
@@ -656,12 +661,12 @@ const foundation: FoundationInputs = {
   },
 }
 
-test("§6.8: all 12 architecture and runtime inputs are locked to one merged documentation commit", () => {
-  expect(snapshotNames.length).toBe(12)
+test("§6.8: all 15 architecture, runtime, permission and plan-table inputs are locked to one merged documentation commit", () => {
+  expect(snapshotNames.length).toBe(15)
   expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
-  expect(lock.commit).toBe("f953509f1b3ababb9ea5f3a28f184e1c5cabafdb")
+  expect(lock.commit).toBe("486a1cd6235fa54c9a1051659ce83e36ba0819ec")
   expect(verifySnapshot()).toBe(lock.commit)
-  for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json"]) {
+  for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json", "permission-acceptance.json", "permission-evidence.schema.json", "plan-tables.json"]) {
     const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))
     cpSync(baselineDir, copy, { recursive: true })
     expect(verifySnapshot(copy)).toBe(lock.commit)
@@ -686,6 +691,13 @@ test("§6.8: module standards, capability wiring, Rust workspace classes and run
     ["G5 port AccountGateway consumer is not a domain: feature-account", inputs => {
       inputs.moduleStandards.portTargets[0]!.consumer = "feature-account"
     }],
+    ["G5 port CredentialSealer consumerUses keys mismatch", inputs => {
+      const cs = inputs.moduleStandards.portTargets.find(item => item.symbol === "CredentialSealer") as { consumerUses?: Record<string, string[]> }
+      delete cs.consumerUses!["codepuppy-platform"]
+    }],
+    ["G5 port Ports::persist_policy invalid implementedBy: codepuppy-account", inputs => {
+      (inputs.moduleStandards.portTargets.find(item => item.symbol === "Ports::persist_policy") as { implementedBy?: string }).implementedBy = "codepuppy-account"
+    }],
     ["G5 duplicate port target AccountGateway", inputs => {
       inputs.moduleStandards.portTargets.push({ ...inputs.moduleStandards.portTargets[0]! })
     }],
@@ -703,6 +715,27 @@ test("§6.8: module standards, capability wiring, Rust workspace classes and run
     mutate(copy)
     expect(() => checkFoundation(architecture, copy), expected).toThrow(expected)
   }
+})
+
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("§6.8: eight nativeOnly paths match layout.rs and each has one storage writer; drift or non-storage literal fails", () => {
+  const real = readWorkspaceSources(realWorkspaceRoot)
+  expect(() => checkNativeLayoutOwners(real, architecture)).not.toThrow()
+  const missingDir = new Map(real).set("crates/codepuppy-storage/src/layout.rs", real.get("crates/codepuppy-storage/src/layout.rs")!.replace('"state/cloud"', '"state/other"'))
+  expect(() => checkNativeLayoutOwners(missingDir, architecture)).toThrow(/nativeOnly directory cloudState/)
+  const missingWriter = new Map(real).set("crates/codepuppy-storage/src/workspace_files.rs", real.get("crates/codepuppy-storage/src/workspace_files.rs")!.replace('"file-commits.json"', '"other.json"'))
+  expect(() => checkNativeLayoutOwners(missingWriter, architecture)).toThrow(/nativeOnly fileCommits.*found 0/)
+  const dupWriter = new Map(real).set("crates/codepuppy-storage/src/extra_writer.rs", 'use codepuppy_contracts::layout::LayoutKey;\npub fn extra(layout: &ResolvedDataLayout) { let p = layout.path(LayoutKey::State).join("drafts.json"); write_durable(&p); }\n')
+  expect(() => checkNativeLayoutOwners(dupWriter, architecture)).toThrow(/nativeOnly drafts.*found 2/)
+  const nonStorageLiteral = new Map(real).set("crates/codepuppy-workspace/src/lib.rs", real.get("crates/codepuppy-workspace/src/lib.rs")! + '\nconst LEAK: &str = "state/file-commits.json";\n')
+  expect(() => checkManifests(nonStorageLiteral, rules)).toThrow(/hardcoded path "state\/file-commits\.json"/)
+
+  // G5 verifies definedBy, consumers, consumerUses, and implementedBy against real code.
+  const noImplBy = new Map(real).set("apps/desktop/src/application/approval_desk.rs", real.get("apps/desktop/src/application/approval_desk.rs")!.replaceAll("impl codepuppy_permissions::Ports for", "impl OtherPorts for"))
+  expect(collectG5Violations(noImplBy, rules, moduleStandards).map(v => v.message)).toContainEqual(expect.stringContaining("implementedBy codepuppy-desktop without a production impl"))
+  const noConsumerUse = new Map(real).set("crates/codepuppy-storage/src/packages_db.rs", real.get("crates/codepuppy-storage/src/packages_db.rs")!.replaceAll("CredentialSealer", "OtherSealer"))
+  expect(collectG5Violations(noConsumerUse, rules, moduleStandards).map(v => v.message)).toContainEqual(expect.stringContaining("consumerUse codepuppy-storage::packages_db"))
+  const extraConsumer = new Map(real).set("crates/codepuppy-storage/src/extra_seal.rs", "use codepuppy_account::CredentialSealer;\npub fn extra(s: &dyn CredentialSealer) { let _ = s.seal(b\"x\"); }\n")
+  expect(collectG5Violations(extraConsumer, rules, moduleStandards).map(v => v.message)).toContainEqual(expect.stringContaining("unregistered consumer codepuppy-storage::extra_seal"))
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -861,9 +894,13 @@ test("HC-03: every rust-workspaces.json negative case has a failing fixture", ()
 function g5Workspace() {
   const files = completeWorkspace()
   for (const name of architecture.layers.domain) {
-    const own = moduleStandards.portTargets.filter(item => item.consumer === name)
+    const own = moduleStandards.portTargets.filter(item => portDefiner(item) === name)
     const methods = own.filter(item => item.symbol.startsWith("Ports::")).map(item => `    fn ${item.symbol.slice(7)}(&self);`)
-    const traits = own.filter(item => !item.symbol.includes("::")).map(item => `pub trait ${item.symbol}: Send + Sync {}`)
+    const traits = own.filter(item => !item.symbol.includes("::")).map(item =>
+      item.symbol === "CredentialSealer"
+        ? "pub trait CredentialSealer: Send + Sync { fn seal(&self); fn open(&self); }"
+        : `pub trait ${item.symbol}: Send + Sync {}`,
+    )
     files.set(crateDir(name) + "/src/lib.rs",
       ["pub struct Snapshot;", "pub enum Command {}", "pub enum DomainError {}", "pub trait Ports: Send + Sync {", ...methods, "}", ...traits, ""].join("\n"))
   }
@@ -873,16 +910,30 @@ function g5Workspace() {
   files.set("crates/codepuppy-ui/src/lib.rs", "pub struct Node;\n")
   // One store handle (private state), the plain records it returns and a free write function.
   files.set("crates/codepuppy-storage/src/lib.rs", [
+    "pub mod account_store;",
     "pub mod packages_db;",
     "pub use packages_db::PackagesDb;",
     "pub fn write_durable(_bytes: &[u8]) {}",
     "",
   ].join("\n"))
+  files.set("crates/codepuppy-storage/src/account_store.rs", [
+    "use codepuppy_account::CredentialSealer;",
+    "pub fn seal_account(s: &dyn CredentialSealer) { s.seal(); }",
+    "",
+  ].join("\n"))
   files.set("crates/codepuppy-storage/src/packages_db.rs", [
+    "use codepuppy_account::CredentialSealer;",
     "pub struct PackagesDb {\n    rows: u8,\n}",
-    "impl PackagesDb {\n    pub fn open() -> Self {\n        Self { rows: 0 }\n    }\n}",
+    "impl PackagesDb {\n    pub fn open() -> Self {\n        Self { rows: 0 }\n    }\n    pub fn seal_pkg(s: &dyn CredentialSealer) { s.seal(); }\n}",
     "pub enum LedgerComponentKind {\n    Skill,\n}",
     "pub struct LedgerPackage {\n    pub name: String,\n    pub kinds: std::collections::BTreeMap<String, LedgerComponentKind>,\n}",
+    "",
+  ].join("\n"))
+  files.set("crates/codepuppy-platform/src/lib.rs", "pub mod web_surface;\n")
+  files.set("crates/codepuppy-platform/src/web_surface/mod.rs", "pub mod partitioned;\n")
+  files.set("crates/codepuppy-platform/src/web_surface/partitioned.rs", [
+    "use codepuppy_account::CredentialSealer;",
+    "pub fn seal_wallet(s: &dyn CredentialSealer) { s.seal(); }",
     "",
   ].join("\n"))
   files.set("apps/desktop/src/lib.rs", "pub mod application;\npub mod bindings;\npub mod composition;\n")
@@ -960,7 +1011,13 @@ function g5Workspace() {
   files.set("features/conversation/src/lib.rs", files.get("features/conversation/src/lib.rs")!
     .replace("pub struct ViewProps;", "pub struct ViewProps {\n    pub show_reasoning_summaries: bool,\n}"))
   for (const [file, code] of Object.entries(HOST_SOURCES)) files.set("apps/desktop/src/application/" + file, code)
-  files.set("apps/desktop/src/application/mod.rs", "pub mod conversation;\n\npub fn run() {}\n" + HOST_SOURCES["mod.rs"])
+  files.set("apps/desktop/src/application/mod.rs", "pub mod approval_desk;\npub mod conversation;\n\npub fn run() {}\n" + HOST_SOURCES["mod.rs"])
+  files.set("apps/desktop/src/application/approval_desk.rs", [
+    "use codepuppy_permissions::Ports;",
+    "struct DeskPorts;",
+    "impl Ports for DeskPorts {\n    fn persist_policy(&self) {}\n    fn record_decision_state(&self) {}\n}",
+    "",
+  ].join("\n"))
   files.set("apps/desktop/src/application/conversation.rs", [
     "use codepuppy_contracts::models::PreflightBlockReason;\nuse codepuppy_contracts::settings::{CodePuppySettings, SettingsWriteError};",
     "use crate::bindings::conversation as conversation_binding;",
@@ -1345,6 +1402,7 @@ const modelReaders: Array<{ name: string; at?: string; code: string }> = [
   { name: "the saved default for the resolver", code: "use codepuppy_models::Command as ModelsCommand;\nfn sync(ui: &codepuppy_contracts::settings::CodePuppySettings) -> ModelsCommand {\n    ModelsCommand::PreferenceChanged(codepuppy_models::preferred_model_ref(&ui.models.new_chat))\n}" },
   { name: "the resolver's answer", code: `fn sent(models: &codepuppy_models::Snapshot) -> Option<${KEY}> {\n    models.chat_model().cloned()\n}` },
   { name: "a macro whose words are no Rust", code: "fn listens(object: &Object) {\n    object.add(sel!(webView:type:fn:mod:decisionHandler:), 1);\n    known!(struct Row);\n    let _by: fn(u8) = const { |_| () };\n}" },
+  { name: "the address of something, which is no constant", code: "fn addresses(first: &u8, last: &u8) -> [*const u8; 2] {\n    [&raw const *first, both(&raw const first.0, &raw const last.0)]\n}" },
   { name: "the model a waiting prompt goes with", code: `struct Waiting {\n    text: String,\n    model: ${KEY},\n}\nfn next(queue: &mut Vec<Waiting>) -> Option<(String, ${KEY})> {\n    let waiting = queue.pop()?;\n    Some((waiting.text, waiting.model))\n}` },
 ]
 // The engine is listened to once.
@@ -1403,7 +1461,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: in the real tree
     ["apps/desktop/src/bindings/settings.rs", "pub fn chosen_by_the_saved_default(ui: &codepuppy_contracts::settings::CodePuppySettings) -> Option<codepuppy_contracts::models::EngineModelRef> {\n    codepuppy_models::preferred_model_ref(&ui.models.new_chat)\n}"],
     [COMPOSITION, `pub fn chosen_in_the_composition(text: &str) -> Option<${KEY}> {\n    serde_json::from_str(text).ok()\n}\npub fn heard_in_the_composition(engine: &codepuppy_engine::EngineConnectionHandle) {\n    drop(engine.subscription().subscribe());\n}`],
     ["features/models/src/lib.rs", "pub fn chosen_on_a_page(props: &ViewProps) -> FeatureAction {\n    FeatureAction::Select(props.rows[0].key.clone())\n}"],
-    ["features/settings/src/lib.rs", "pub fn chosen_for_new_chats(options: &[ModelOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
+    ["features/models/src/providers.rs", "pub fn chosen_for_new_chats(options: &[NewChatOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
   ]
   const tree = added.reduce((current, [file, code]) => appendSource(file, code)(current), realSources())
   const found = collectG5Violations(tree, rules, moduleStandards)
@@ -1456,11 +1514,13 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
   expect(collectG5Violations(asked, rules, moduleStandards)).toEqual([])
 })
 
-test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: a switch of the settings the real conversation page would show by has to be the committed one", () => {
   const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
-  const fixed = edit("apps/desktop/src/application/conversation.rs", "approval, preedit, show_reasoning)", "approval, preedit, false)")(tree)
-  expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
+  const shown = edit("features/conversation/src/lib.rs", "    pub total_rows: usize,\n", "    pub total_rows: usize,\n    pub show_custom_agents: bool,\n")(tree)
+  const fixed = edit("apps/desktop/src/bindings/conversation.rs", "    props.preedit = preedit;\n", "    props.preedit = preedit;\n    props.show_custom_agents = false;\n")(shown)
+  for (const bypassed of [shown, fixed])
+    expect(collectG5Violations(bypassed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
   const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
     "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
@@ -1711,17 +1771,9 @@ test.if(hasRealWorkspace)("G6: a second assembly of the host fails wherever it i
 })
 
 /** Production on another activator, and what that activator is made of. */
+const bundledActivator = "ManagedEngineActivator::bundled(layout, roots, process_variable, ownership)?"
 const activatedBy = (activator: string, ...items: string[]) =>
-  chain(edit(BOOTSTRAP, "Arc::new(ManagedEngineActivator::bundled(layout, roots, process_variable, ownership)?)", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
-const byCommand = (launcher: string) => "crate::composition::engine::CommandEngineActivator::command(Arc::new(" + launcher + "))"
-const launcher = (type: string, connects: string) => `impl crate::composition::engine::EngineLauncher for ${type} {
-    fn engine_command(&self, _start: &EngineStart) -> Result<ProcessSpec, StartFailure> {
-        Err(StartFailure::clean("engine-client-missing"))
-    }
-    fn connect_engine(&self, start: &EngineStart, _instance: EngineInstanceId, _child: Option<EngineChild<'_>>) -> Result<EngineRuntimePorts, StartFailure> {
-        ${connects}
-    }
-}`
+  chain(edit(BOOTSTRAP, "Arc::new(" + bundledActivator + ")", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
 const activator = (type: string, activates: string) => `impl EngineActivatorPort for ${type} {
     fn engine_owner(&self) -> ServerOwner {
         ServerOwner::Managed
@@ -1734,19 +1786,15 @@ const refusal = 'Err(StartFailure::clean("engine-client-missing"))'
 
 const g6Mutations: Array<{ name: string; capability: string; file: string; expected: string; apply: Mutation }> = [
   // The ports are lazy, so what may never start an engine has to be found behind them.
-  ...["the required port PromptTransportPort starts its engine through EngineClientMissing, which only refuses", "EngineClientMissing only refuses what codepuppy_desktop::composition::engine::EngineLauncher asks"].map(expected => ({
-    name: "a launcher that only says there is no engine", capability: "conversation.send", file: BOOTSTRAP, expected,
-    apply: activatedBy(byCommand("EngineClientMissing"), "struct EngineClientMissing;", launcher("EngineClientMissing", refusal)),
-  })),
   {
     name: "an activator that owns engines and never starts one",
     capability: "conversation.send", file: BOOTSTRAP, expected: "starts its engine through NoEngine, which only refuses",
     apply: activatedBy("NoEngine", "struct NoEngine;", activator("NoEngine", refusal)),
   },
   {
-    name: "a refusing launcher that carries the real supervisor along",
+    name: "a refusing activator that carries the real supervisor along",
     capability: "automation.run", file: BOOTSTRAP, expected: "starts its engine through Carrier, which only refuses",
-    apply: activatedBy(byCommand("Carrier { connections: codepuppy_engine::EngineConnections::new() }"), "struct Carrier {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Carrier", refusal)),
+    apply: activatedBy("Carrier { connections: codepuppy_engine::EngineConnections::new() }", "struct Carrier {\n    connections: codepuppy_engine::EngineConnections,\n}", activator("Carrier", refusal)),
   },
   {
     name: "an activator of processes that are not the engine adapter's",
@@ -1854,7 +1902,7 @@ test.if(hasRealWorkspace)("G6: the window of the application runs Production and
 
 test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
   const built = "let host = production_host(options.workspace.as_deref(), instance)?;"
-  const shown = "let mut window = host.open_window(Surface::Models);"
+  const shown = "let mut window = host.open_window(FIRST_PAGE);"
   const other = "desktop_host(&run()?, None)?"
   const cases: Array<[string, Mutation]> = [
     ["built and dropped", edit(BOOTSTRAP, built, `let _ = ${built.slice("let host = ".length)}\n    let host = ${other};`)],
@@ -1865,7 +1913,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     ["another window beside it", edit(BOOTSTRAP, shown, `${other}.open_window(Surface::Models);\n    ${shown}`)],
     ["another host beside it", edit(BOOTSTRAP, shown, `let _second = ${other};\n    ${shown}`)],
     ["a host of the composition beside it", edit(BOOTSTRAP, shown, `let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());\n    ${shown}`)],
-    ["opened and never run", edit(BOOTSTRAP, "application(options, &[], instance)?.run(),", "drop(application(options, &[], instance)?),")],
+    ["opened and never run", edit(BOOTSTRAP, "Ok(app) => app.run(),", "Ok(app) => drop(app),")],
     ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    let mut window = ${other}.open_window(Surface::Models);`)],
     ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
     ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `choose_host!(options).open_window(Surface::Models);\n    ${shown}`)],
@@ -1878,7 +1926,8 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
   }
   const renamed = chain(
     edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.workspace.as_deref(), instance)?;\n    let kept = app;`),
-    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let mut window = kept.open_window(Surface::Models);"))
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    Ok(window_of(&host, ownership))", "hand_over_links(&kept, &options.deep_links);\n    Ok(window_of(&kept, ownership))"),
+    edit(BOOTSTRAP, shown, "let same = host;\n    let mut window = same.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 })
 
@@ -1892,9 +1941,6 @@ test.if(hasRealWorkspace)("G6: other profiles, test doubles and an engine that s
     ["another activator on the engine adapter", activatedBy(
       "Engines { connections: codepuppy_engine::EngineConnections::new() }",
       "struct Engines {\n    connections: codepuppy_engine::EngineConnections,\n}", activator("Engines", "self.connections.start(start)"))],
-    ["a launcher on the engine adapter", activatedBy(
-      byCommand("Launcher { connections: codepuppy_engine::EngineConnections::new() }"),
-      "struct Launcher {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Launcher", "self.connections.start(start)"))],
   ]
   for (const [name, apply] of cases) expect(g6Of(apply(realSources())).map(item => item.message), name).toEqual([])
 })
@@ -2149,17 +2195,22 @@ test.if(hasRealWorkspace)("G8: a real entry or HC-05 that returns before it asse
 })
 
 test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on its way fails", () => {
-  const accountPage = "features/account/src/lib.rs", input = HOST_USE_CASES + "/input.rs"
+  const accountPage = "features/account/src/lib.rs", accountMenu = "features/account/src/menu.rs", input = HOST_USE_CASES + "/input.rs"
   const cases: Array<[string, Mutation, RegExp]> = [
-    ["the wallet button is mapped to nothing", rewrite(accountPage, /^ *OPEN_WALLET_COMMAND => Some\(.*\n/m, ""), /no control and no key asks for FeatureAction::OpenWallet of feature-account/],
-    ["the wallet is opened by doing nothing", rewrite(HOST_USE_CASES + "/account.rs", /AccountAction::OpenWallet \{ \.\. \} => return [^,]*,/, "AccountAction::OpenWallet { .. } => return Ok(()),"),
-      /application\/account\.rs:\d+: feature-action: FeatureAction::OpenWallet of feature-account is answered with Ok and nothing is done/],
-    ["the models surface draws another page", rewrite(HOST_USE_CASES + "/pages.rs", /Surface::Models => feature_models::view/, "Surface::Models => feature_account::view"), /surface-route: Surface::Models is answered with view of feature-account/],
+    ["the bills cannot be asked for again", rewrite(accountPage, /^ *READ_OVERVIEW_COMMAND => Some\(.*\n/m, ""), /the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
+    ["the way out of the menu is mapped to nothing", rewrite(accountMenu, /MenuAction::Account\(FeatureAction::SignOut \{ epoch \}\)/, "MenuAction::Help"), /no control and no key asks for FeatureAction::SignOut of feature-account/],
+    ["the menu draws what only the page answers", rewrite(accountMenu, /Message::AccountMenuHelp, HELP_COMMAND/, "Message::AccountMenuHelp, crate::READ_OVERVIEW_COMMAND"), /menu\.rs:\d+: feature-action: the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
+    ["a part of a page draws what the page does not take", rewrite("features/workspace/src/turn.rs", /press\(TURN_READ_COMMAND\)/, 'press("workspace.turn.other")'),
+      /turn\.rs:\d+: feature-action: the page of feature-workspace draws a control for workspace\.turn\.other, which its intent_action answers with nothing/],
+    ["the help of the menu does nothing", rewrite(HOST_USE_CASES + "/account/menu.rs", /MenuAction::Help => ask\(.*\),/, "MenuAction::Help => Ok(()),"),
+      /application\/account\/menu\.rs:\d+: feature-action: MenuAction::Help of feature-account is answered with Ok and nothing is done/],
+    ["nobody takes the presses of the menu", rewrite(HOST_USE_CASES + "/account/menu.rs", /feature_account::menu::intent_action\(/, "nothing("), /the application has no use case that takes the presses of menu of feature-account/],
+    ["the models surface draws another page", rewrite(HOST_USE_CASES + "/pages.rs", /feature_models::providers::view\(/, "feature_account::view("), /surface-route: Surface::Models is answered with view of feature-account/],
     ["the models surface is pressed into another page", rewrite(HOST_USE_CASES + "/pages.rs", /self\.models_intent\(/, "self.settings_intent("), /surface-route: Surface::Models is answered with settings_intent of feature-settings/],
     ["the composer drops what was chosen", rewrite(input, /Ime::Commit\(text\) => self\.write_composed\(window, text\),/, "Ime::Commit(_) => {}"), /handle_ime does nothing with Ime::Commit in the text draft_focused finds/],
     ["the composer shows no composition", rewrite(input, /Ime::Preedit\(text, \.\.\) => \{[^}]*compose_draft\(window, text\);\s*\}/, "Ime::Preedit(..) => {}"), /handle_ime does nothing with Ime::Preedit in the text draft_focused finds/],
     ["the composer takes no characters", rewrite(input, /Key::Text\(text\) => Some\(ModelsAction::AppendDraft\(text\.clone\(\)\)\),/, "Key::Text(_) => None,"), /handle_key does nothing with Key::Text in the text draft_focused finds/],
-    ["a text box is drawn as a group", rewrite("crates/codepuppy-ui/src/widgets.rs", /text_input\(&TextEdit::new\(content\), [^\n]*\)\n/, 'col().role("group")\n'), /Node::Textbox is drawn without a keyed text_input of Rune/],
+    ["a text box is drawn as a group", rewrite("crates/codepuppy-ui/src/widgets.rs", /text_input\(&edit, shown\.font\)\n/, 'col().role("group")\n'), /Node::Textbox is drawn without a keyed text_input of Rune/],
   ]
   for (const [name, apply, expected] of cases) {
     expect(g8Failures(apply(realSources())), name).toContainEqual(expect.stringMatching(expected))
@@ -2168,6 +2219,15 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
   const foreign = rewrite(HOST_USE_CASES + "/account.rs", /(Some\(action\) => self\.account_action\(window, action\),\s*None => )Ok\(\(\)\)/, "$1Err(HostError::NotConnected(window))")
   expect(g8Failures(foreign(realSources()))).toEqual([])
 })
+
+test.if(hasRealWorkspace)("G8: a real row of the sidebar that asks for nothing and a real page without a key fail", () => {
+  const page = "features/customization/src/lib.rs"
+  const cases: Array<[Mutation, RegExp]> = [
+    [rewrite(HOST_USE_CASES + "/sidebar.rs", /return self\.customization_action\(window, CustomizationAction::SelectChannel\(channel\)\);/, "return Ok(());"), /no control and no key asks for FeatureAction::SelectChannel of feature-customization$/],
+    [edit(page, 'Stack::column("customization/root")', 'Stack::column("")'), /customization\/src\/lib\.rs:\d+: accessible-view: Stack::column of feature-customization has no key/],
+  ]
+  for (const [apply, expected] of cases) expect(g8Failures(apply(realSources()))).toEqual([expect.stringMatching(expected)])
+}, 20_000)
 
 test.if(hasRealWorkspace)("G8: the real journeys count only while their target runs, no test is skipped and each one asserts", () => {
   const automation = "#[test]\nfn the_automation_entry_"

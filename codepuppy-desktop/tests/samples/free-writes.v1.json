@@ -1,0 +1,396 @@
+{
+  "env": {
+    "BUN_INSTALL": "/Users/u/.bun",
+    "BUN_INSTALL_CACHE_DIR": "/data/package-managers/bun/install-cache",
+    "BUN_RUNTIME_TRANSPILER_CACHE_PATH": "/data/package-managers/bun/transpiler-cache",
+    "pnpm_config_store_dir": "/data/package-managers/pnpm/store",
+    "npm_config_store_dir": "/data/package-managers/pnpm/store",
+    "pnpm_config_cache_dir": "/data/package-managers/pnpm/cache",
+    "npm_config_cache_dir": "/data/package-managers/pnpm/cache",
+    "pnpm_config_state_dir": "/data/package-managers/pnpm/state",
+    "npm_config_state_dir": "/data/package-managers/pnpm/state",
+    "PNPM_HOME": "/Users/u/Library/pnpm",
+    "YARN_CACHE_FOLDER": "/data/package-managers/yarn/cache",
+    "YARN_GLOBAL_FOLDER": "/data/package-managers/yarn/berry",
+    "npm_config_cache": "/data/package-managers/npm/cache",
+    "PIP_CACHE_DIR": "/data/package-managers/pip/cache",
+    "UV_CACHE_DIR": "/data/package-managers/uv/cache",
+    "UV_PYTHON_INSTALL_DIR": "/data/package-managers/uv/python",
+    "GOPATH": "/data/package-managers/go/gopath",
+    "GOBIN": "/Users/u/go/bin",
+    "GOMODCACHE": "/data/package-managers/go/mod",
+    "GOCACHE": "/data/package-managers/go/build",
+    "CARGO_INSTALL_ROOT": "/Users/u/.cargo"
+  },
+  "cache": [
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/bun/install-cache"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/bun/transpiler-cache"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/pnpm/store"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/pnpm/cache"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/pnpm/state"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/yarn/cache"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/yarn/berry"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/npm/cache"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/pip/cache"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/uv/cache"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/uv/python"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/go/gopath"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/go/mod"
+    },
+    {
+      "kind": "subpath",
+      "value": "/data/package-managers/go/build"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.cargo/registry"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.cargo/git"
+    },
+    {
+      "kind": "literal",
+      "value": "/Users/u/.cargo/.package-cache"
+    },
+    {
+      "kind": "literal",
+      "value": "/Users/u/.cargo/.package-cache-mutate"
+    },
+    {
+      "kind": "literal",
+      "value": "/Users/u/.cargo/.global-cache"
+    },
+    {
+      "kind": "literal",
+      "value": "/Users/u/.cargo/.global-cache-journal"
+    }
+  ],
+  "globalInstall": [
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.bun/install/global"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.bun/bin"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/Library/pnpm/global"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/Library/pnpm/bin"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/Library/pnpm/.tools"
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/Library/pnpm/[^/]+$"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/go/bin"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.cargo/bin"
+    },
+    {
+      "kind": "literal",
+      "value": "/Users/u/.cargo/.crates.toml"
+    },
+    {
+      "kind": "literal",
+      "value": "/Users/u/.cargo/.crates2.json"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.config/yarn/global"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.yarn/bin"
+    },
+    {
+      "kind": "subpath",
+      "value": "/opt/homebrew/lib/node_modules"
+    },
+    {
+      "kind": "subpath",
+      "value": "/opt/homebrew/bin"
+    },
+    {
+      "kind": "subpath",
+      "value": "/usr/local/lib/node_modules"
+    },
+    {
+      "kind": "subpath",
+      "value": "/usr/local/bin"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.npm-global/lib/node_modules"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.npm-global/bin"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.local/lib/node_modules"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.local/bin"
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/\\.nvm/versions/node/[^/]+/(lib/node_modules|bin)(/.*)?$",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/\\.config/nvm/versions/node/[^/]+/(lib/node_modules|bin)(/.*)?$",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/Library/Application Support/fnm/node-versions/[^/]+/installation/(lib/node_modules|bin)(/.*)?$",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/\\.local/share/fnm/node-versions/[^/]+/installation/(lib/node_modules|bin)(/.*)?$",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/\\.fnm/node-versions/[^/]+/installation/(lib/node_modules|bin)(/.*)?$",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/\\.volta/tools/image/node/[^/]+/(lib/node_modules|bin)(/.*)?$",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/\\.asdf/installs/nodejs/[^/]+/(lib/node_modules|bin)(/.*)?$",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/\\.local/share/mise/installs/node/[^/]+/(lib/node_modules|bin)(/.*)?$",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.volta/tools/image/packages",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.volta/tools/user/packages",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.volta/tools/user/bins",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.volta/tools/shared",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.volta/bin",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.volta/tmp",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.volta/log",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.asdf/shims",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.local/share/mise/shims",
+      "onlyIfExisting": true
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/Library/Python"
+    },
+    {
+      "kind": "regex",
+      "value": "^/Users/u/\\.local/lib/python[^/]+(/.*)?$"
+    },
+    {
+      "kind": "subpath",
+      "value": "/Users/u/.local/share/uv/tools"
+    }
+  ],
+  "configuration": [
+    {
+      "kind": "literal",
+      "path": "/Users/u/.gitconfig"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.gitconfig.lock"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.zshenv"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.zprofile"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.zshrc"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.zlogin"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.zlogout"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.bashrc"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.bash_profile"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.bash_login"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.bash_logout"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.profile"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.npmrc"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.yarnrc"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.yarnrc.yml"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.bunfig.toml"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.cargo/config"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.cargo/config.toml"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.config/git/config"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.config/git/config.lock"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.config/fish/config.fish"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.config/pip/pip.conf"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.pip/pip.conf"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/.config/uv/uv.toml"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/Library/Application Support/go/env"
+    },
+    {
+      "kind": "literal",
+      "path": "/Users/u/Library/Application Support/pip/pip.conf"
+    },
+    {
+      "kind": "subpath",
+      "path": "/Users/u/.config/fish/conf.d"
+    }
+  ]
+}

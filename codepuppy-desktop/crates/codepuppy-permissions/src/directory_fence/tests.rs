@@ -20,6 +20,8 @@ enum DirFault {
     GrantUnfenced,
     GrantAmbiguous,
     PersistFolder,
+    PersistAndRevoke,
+    PersistAndRefuseRevoke,
     StatMissing,
 }
 
@@ -86,6 +88,28 @@ impl DirectoryApprovalPorts for World {
         }
     }
 
+    fn revoke_fence_directories(
+        &self,
+        directories: &[CanonicalDirectory],
+        _fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        let directories: Vec<&str> = directories.iter().map(CanonicalDirectory::as_str).collect();
+        self.log(format!("revoke:{}", directories.join(",")));
+        match *self.fault.lock().unwrap() {
+            DirFault::PersistAndRevoke => {
+                return Err(MutationFailure::Ambiguous {
+                    correlation_id: String::from("fence-revoke"),
+                    cause: AmbiguousCause::Timeout,
+                });
+            }
+            DirFault::PersistAndRefuseRevoke => {
+                return Err(MutationFailure::definite(FenceGrantFailure::Refused));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn persist_folder_rules(
         &self,
         _scope: &ApprovalScope,
@@ -93,7 +117,10 @@ impl DirectoryApprovalPorts for World {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let selectors: Vec<_> = rules.iter().map(|rule| &rule.selector).collect();
         self.log(format!("folder-rule:{selectors:?}"));
-        if *self.fault.lock().unwrap() == DirFault::PersistFolder {
+        if matches!(
+            *self.fault.lock().unwrap(),
+            DirFault::PersistFolder | DirFault::PersistAndRevoke | DirFault::PersistAndRefuseRevoke
+        ) {
             return Err(MutationFailure::definite(StorageFailure::StorageFull));
         }
         Ok(())
@@ -105,7 +132,8 @@ fn shown_target() -> DirectoryTargetIdentity {
 }
 
 fn stat_of(shown: &DirectoryTargetIdentity) -> DirectoryStat {
-    DirectoryStat { canonical_dir: shown.canonical_dir.clone(), device_id: shown.device_id, inode_id: shown.inode_id }
+    let DirectoryTargetIdentity { canonical_dir, device_id, inode_id, is_there, .. } = shown.clone();
+    DirectoryStat { canonical_dir, device_id, inode_id, is_there }
 }
 
 /// A service with request `per_1` shown with the fingerprint of `facts`.
@@ -143,10 +171,10 @@ fn a_grant_restats_then_grants_saves_the_folder_rule_records_and_replies_once() 
     let world = World::new(&shown_target());
     let mut service = asked(&facts, &world);
     let receipt = decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
-    assert_eq!(world.calls(), ["restat", "grant", "folder-rule", "awaiting", "once", "settled"]);
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "once", "settled"]);
     assert_eq!(receipt.fingerprint, canonical_permission_fingerprint(&facts));
     assert_eq!(receipt.scope, project());
-    let saved = world.engine.calls()[2].clone();
+    let saved = world.engine.calls()[3].clone();
     // Saved as V1 does: the engine's `external_directory` action for the folder and below.
     assert!(
         saved.contains(r#"action: "external_directory""#) && saved.contains(r#"resource: "/work/repo/out/*""#),
@@ -161,7 +189,7 @@ fn a_grant_restats_then_grants_saves_the_folder_rule_records_and_replies_once() 
         let world = World::new(&shown_target());
         let mut service = asked(&facts, &world);
         decide(&mut service, &world, &facts, &scope, "dec_1").unwrap();
-        assert_eq!(world.calls(), ["restat", "grant", "awaiting", "once", "settled"], "{scope:?}: no folder rule");
+        assert_eq!(world.calls(), ["restat", "awaiting", "grant", "once", "settled"], "{scope:?}: no folder rule");
     }
     let rule = folder_rule(&dir("/work/repo"), SavedAt::from_utc(UtcTimestamp::UNIX_EPOCH));
     assert_eq!(rule.effect, RuleEffect::Allow);
@@ -189,10 +217,10 @@ fn several_directories_are_opened_by_one_grant_each_as_itself_or_none_is() {
     let mut service = asked(&facts, &world);
     decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
     let calls = world.engine.calls();
-    assert_eq!(calls[..3], ["restat:/work/one", "restat:/work/link", "grant:/work/one,/work/two"]);
-    assert!(calls[3].contains(r#"resource: "/work/one/*""#) && calls[3].contains(r#"resource: "/work/two/*""#));
-    assert!(!calls[3].contains(r#"resource: "/work/*""#), "never through the parent they share");
-    assert_eq!(world.calls()[3..], ["folder-rule", "awaiting", "once", "settled"], "one write, one reply");
+    assert_eq!(calls[..4], ["restat:/work/one", "restat:/work/link", "awaiting:per_1", "grant:/work/one,/work/two"]);
+    assert!(calls[4].contains(r#"resource: "/work/one/*""#) && calls[4].contains(r#"resource: "/work/two/*""#));
+    assert!(!calls[4].contains(r#"resource: "/work/*""#), "never through the parent they share");
+    assert_eq!(world.calls()[4..], ["folder-rule", "once", "settled"], "one write, one reply");
 
     // Whichever of them is not what the card showed, or may not be opened, none is.
     let hooks = target("/work/repo/.git/hooks", "/work/repo/.git/hooks", 1, 30);
@@ -217,16 +245,34 @@ fn several_directories_are_opened_by_one_grant_each_as_itself_or_none_is() {
     let (facts, world) = (writes_facts(twice.to_vec()), World::of(&twice));
     let mut service = asked(&facts, &world);
     decide(&mut service, &world, &facts, &ApprovalScope::Once, "dec_1").unwrap();
-    assert_eq!(world.engine.calls()[2], "grant:/work/one");
+    assert_eq!(world.engine.calls()[3], "grant:/work/one");
+}
+
+/// A folder the user agreed to may be there by the time the same answer is tried again. Right in the home that is
+/// another thing: only what is new there is anybody's to open.
+#[test]
+fn a_folder_that_was_made_since_is_the_one_the_card_named_unless_it_lies_right_in_the_home() {
+    let new = |path: &str| DirectoryTargetIdentity { is_there: false, ..target(path, path, 1, 10) };
+    for (path, opened) in
+        [("/work/new", Ok("grant:/work/new")), ("/Users/a/new", Err(DomainError::FingerprintMismatch))]
+    {
+        let facts = write_facts(new(path));
+        let world = World::new(&new(path));
+        let mut service = asked(&facts, &world);
+        world.becomes(path, DirectoryStat { inode_id: 77, is_there: true, ..stat_of(&new(path)) });
+        let decided = decide(&mut service, &world, &facts, &ApprovalScope::Once, "dec_1");
+        assert_eq!(decided.map(|_| world.engine.calls()[2].clone()), opened.map(str::to_owned), "{path}");
+    }
 }
 
 #[test]
 fn a_symlink_swap_between_asked_and_decide_is_refused_before_any_mutation() {
     let facts = write_facts(shown_target());
     for swap in [
-        DirectoryStat { canonical_dir: dir("/work/repo/out"), device_id: 16_777_220, inode_id: 4_201 },
-        DirectoryStat { canonical_dir: dir("/work/repo/out"), device_id: 1, inode_id: 4_200 },
-        DirectoryStat { canonical_dir: dir("/etc"), device_id: 16_777_220, inode_id: 4_200 },
+        DirectoryStat { inode_id: 4_201, ..stat_of(&shown_target()) },
+        DirectoryStat { device_id: 1, ..stat_of(&shown_target()) },
+        DirectoryStat { canonical_dir: dir("/etc"), ..stat_of(&shown_target()) },
+        DirectoryStat { is_there: false, ..stat_of(&shown_target()) },
     ] {
         let world = World::new(&shown_target());
         let mut service = asked(&facts, &world);
@@ -279,7 +325,6 @@ fn protected_locations_are_refused_whatever_the_scope() {
     }
     // Look-alikes are ordinary directories, and so is a folder that only holds a protected one.
     for shown in [
-        target("/Users/a", "/Users/a", 1, 1),
         target("/Users/a/.config", "/Users/a/.config", 1, 1),
         target("/Users/a/Library", "/Users/a/Library", 1, 1),
         target("/work/repo/.github", "/work/repo/.github", 1, 1),
@@ -331,10 +376,14 @@ fn fence_and_folder_rule_failures_release_nothing_and_a_retry_starts_over() {
         world.fail(fault);
         let mut service = asked(&facts, &world);
         assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(error), "{fault:?}");
-        assert!(
-            !world.calls().iter().any(|call| call == "once" || call == "awaiting"),
-            "{fault:?}: {:?}",
-            world.calls()
+        assert!(!world.calls().iter().any(|call| call == "once"), "{fault:?}: {:?}", world.calls());
+        let recorded = world.calls().iter().any(|call| call == "awaiting");
+        assert_eq!(recorded, fault != DirFault::StatMissing, "{fault:?}: journal written only after restat");
+        let cleared = world.calls().last().map(String::as_str) == Some("cleared");
+        assert_eq!(
+            cleared,
+            fault != DirFault::StatMissing,
+            "{fault:?}: any failure before replying to the engine clears the journal"
         );
         let kept = world.calls().iter().any(|call| call.starts_with("folder-rule"));
         assert_eq!(kept, fault == DirFault::PersistFolder, "{fault:?}: no rule for a folder that did not open");
@@ -342,7 +391,7 @@ fn fence_and_folder_rule_failures_release_nothing_and_a_retry_starts_over() {
         world.fail(DirFault::None);
         let before = world.calls().len();
         decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
-        assert_eq!(&world.calls()[before..], ["restat", "grant", "folder-rule", "awaiting", "once", "settled"]);
+        assert_eq!(&world.calls()[before..], ["restat", "awaiting", "grant", "folder-rule", "once", "settled"]);
     }
 }
 
@@ -353,7 +402,7 @@ fn an_unconfirmed_reply_is_reconciled_by_replying_again_only() {
     *world.engine.fault.lock().unwrap() = Fault::ReplyAmbiguous;
     let mut service = asked(&facts, &world);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::ReplyUnconfirmed));
-    assert_eq!(world.calls(), ["restat", "grant", "folder-rule", "awaiting", "once"]);
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "once"]);
     world.engine.heal();
     decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
     assert_eq!(&world.calls()[5..], ["restat", "once", "settled"], "no second grant or folder rule");
@@ -388,7 +437,7 @@ fn a_directory_write_cannot_be_decided_through_the_generic_path() {
     assert!(world.calls().is_empty(), "no persist, record or reply: {:?}", world.calls());
     assert!(service.snapshot().pending.contains_key(&request("per_1")));
     // A swapped target is still caught on the only path that decides it.
-    let elsewhere = DirectoryStat { canonical_dir: dir("/etc"), device_id: 16_777_220, inode_id: 4_200 };
+    let elsewhere = DirectoryStat { canonical_dir: dir("/etc"), ..stat_of(&shown_target()) };
     world.becomes("/work/repo/out", elsewhere);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::FingerprintMismatch));
     world.becomes("/work/repo/out", stat_of(&shown_target()));
@@ -430,4 +479,213 @@ fn a_generic_request_is_not_decided_as_a_directory_write_and_rejects_drop_the_ta
     let mut service = asked(&facts, &world);
     service.handle(Command::FenceAdvanced(fence(2)), &world.engine, &clock()).unwrap();
     assert!(service.snapshot().directory_writes.is_empty() && service.snapshot().pending.is_empty());
+}
+
+/// Item 9: per-project terminal fences use `folders_in` (only own project + user-global), while the
+/// shared engine keeps `folders_of` and pre-call tool approval (`remembers_in` / `evaluate`) stays per project.
+#[test]
+fn folder_grants_stay_per_project_for_terminals_and_pre_call_tool_approval() {
+    use codepuppy_contracts::entities::ProjectId;
+
+    use crate::partitions::{partition_of, partitions_of};
+    use crate::rules::{
+        ExecutionContext, GovernanceMaterialized, LayerView, PolicyInputs, PolicyVerdict, TierMode, evaluate,
+    };
+
+    let mut document = CapabilityRulesDocument::default();
+    let at = SavedAt::parse("2026-12-25").unwrap();
+    let scope_a =
+        ApprovalScope::Project { project_id: ProjectId::new("prj_a").unwrap(), workspace_key: String::from("wsp_a") };
+    let scope_b =
+        ApprovalScope::Project { project_id: ProjectId::new("prj_b").unwrap(), workspace_key: String::from("wsp_b") };
+    let parts_a = partitions_of(&scope_a, None, Some(ProjectId::new("eng_a").unwrap()));
+    let parts_b = partitions_of(&scope_b, None, Some(ProjectId::new("eng_b").unwrap()));
+    let user = partition_of(&ApprovalScope::User, None).unwrap();
+
+    let granted_a = dir("/Users/Shared/secret-a");
+    let granted_user = dir("/Users/Shared/for-all");
+    document.save(&parts_a, &[folder_rule(&granted_a, at.clone())]).unwrap();
+    document.save(std::slice::from_ref(&user), &[folder_rule(&granted_user, at)]).unwrap();
+
+    let mut term_a = vec![user.clone()];
+    term_a.extend(parts_a.clone());
+    let mut term_b = vec![user.clone()];
+    term_b.extend(parts_b.clone());
+    assert_eq!(document.folders_in(&term_a), vec![granted_user.clone(), granted_a.clone()]);
+    assert_eq!(document.folders_in(&term_b), vec![granted_user.clone()]);
+    assert_eq!(
+        document.folders_of(&AccountPartition::Anonymous),
+        vec![granted_a.clone(), granted_user],
+        "shared engine fence still carries all projects of the account"
+    );
+
+    // Pre-call tool approval stays per project: Project A's grant never answers Project B's external write.
+    let target_file = vec![String::from("/Users/Shared/secret-a/file.txt")];
+    assert!(document.remembers_action_in(&parts_a, EXTERNAL_DIRECTORY_ACTION, &target_file));
+    assert!(!document.remembers_action_in(&parts_b, EXTERNAL_DIRECTORY_ACTION, &target_file));
+    let write_to_a = write_facts(target("/Users/Shared/secret-a/file.txt", "/Users/Shared/secret-a", 1, 7));
+
+    let governance = GovernanceMaterialized::default();
+    let rules_a: Vec<CapabilityRule> = document.grants_in(&parts_a).into_iter().cloned().map(Into::into).collect();
+    let rules_b: Vec<CapabilityRule> = document.grants_in(&parts_b).into_iter().cloned().map(Into::into).collect();
+    let eval_for = |rules: &[CapabilityRule]| {
+        evaluate(
+            &write_to_a,
+            &PolicyInputs {
+                governance: &governance,
+                session: &[],
+                project: LayerView::Rules(rules),
+                user: LayerView::Absent,
+                tier: TierMode::RequestApproval,
+                context: ExecutionContext::Interactive,
+            },
+        )
+        .verdict
+    };
+    assert!(matches!(eval_for(&rules_a), PolicyVerdict::Allow(_)), "project A pre-call write is allowed");
+    assert!(matches!(eval_for(&rules_b), PolicyVerdict::Ask(_)), "project B pre-call write must still ask");
+}
+
+/// Item 11: directory-write decisions must record `AwaitingReconciliation` before granting the fence
+/// or persisting folder rules, and abort before any side effect if the journal write fails.
+#[test]
+fn directory_write_records_decision_state_before_fence_grant_and_folder_rule() {
+    let facts = write_facts(shown_target());
+    let world = World::new(&shown_target());
+    let mut service = asked(&facts, &world);
+    decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "once", "settled"]);
+
+    let world = World::new(&shown_target());
+    *world.engine.fault.lock().unwrap() = Fault::RecordFailed;
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert_eq!(world.calls(), ["restat", "awaiting"], "journal failure must stop before fence grant or folder rule");
+    assert!(service.snapshot().pending.contains_key(&request("per_1")));
+}
+
+#[test]
+fn failed_persistent_save_closes_fence_before_clearing_record_and_before_rejecting() {
+    let facts = write_facts(shown_target());
+
+    // 1) Save fails, immediate revoke succeeds: fence is closed BEFORE `cleared`, then Deny rejects cleanly.
+    let world = World::new(&shown_target());
+    world.fail(DirFault::PersistFolder);
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke", "cleared"]);
+    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert_eq!(&world.calls()[6..], ["rejecting", "reject", "cleared"]);
+
+    // 2) Save fails AND immediate revoke is unconfirmed: record is NOT cleared until Deny confirms fence closed.
+    let world = World::new(&shown_target());
+    world.fail(DirFault::PersistAndRevoke);
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert_eq!(world.calls(), ["restat", "awaiting", "grant", "folder-rule", "revoke"]);
+    assert!(service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert_eq!(
+        service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
+        Err(DomainError::FenceGrantUnconfirmed),
+        "Deny must not reply or clear record while fence close remains unconfirmed"
+    );
+    world.fail(DirFault::None);
+    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert_eq!(&world.calls()[6..], ["revoke", "rejecting", "reject", "cleared"]);
+    assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+
+    // 3) Save fails AND immediate revoke is Refused: folder stays tracked as open; first Deny while still Refused
+    // fails with FenceGrantFailed without dismissing; second Deny once engine confirms close settles cleanly.
+    let world = World::new(&shown_target());
+    world.fail(DirFault::PersistAndRefuseRevoke);
+    let mut service = asked(&facts, &world);
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::SaveFailed));
+    assert!(service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+    assert_eq!(
+        service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world),
+        Err(DomainError::FenceGrantFailed),
+        "Deny must not say closed when engine refused the narrower fence"
+    );
+    assert!(service.snapshot().pending.contains_key(&request("per_1")), "card stays open for retry");
+    world.fail(DirFault::None);
+    service.reject_directory_write(&request("per_1"), &fence(1), &world.engine, &world).unwrap();
+    assert!(!service.snapshot().open_unsettled_fences.contains_key(&request("per_1")));
+}
+
+#[test]
+fn opened_directories_only_closes_a_folder_once_the_engine_confirms_applied() {
+    let one = dir("/outside/one");
+    let mut opened = OpenedDirectories::default();
+    let plan = match opened.plan_open(std::slice::from_ref(&one), |_| false, |_| true) {
+        OpenFencePlan::Revise(plan) => plan,
+        other => panic!("expected Revise, got {other:?}"),
+    };
+    assert_eq!((opened.next_revision(), plan.minimal()), (1, std::slice::from_ref(&one)));
+    opened.finish_open(plan, FenceRevisionOutcome::Applied);
+    assert_eq!(opened.directories(), std::slice::from_ref(&one));
+
+    // Refused close must NOT drop `one` from `directories` or `counts`: the next press must still revise!
+    for unapplied in [FenceRevisionOutcome::Refused, FenceRevisionOutcome::Unconfirmed] {
+        let close = match opened.plan_close(std::slice::from_ref(&one), |_| true) {
+            CloseFencePlan::Revise(plan) => plan,
+            CloseFencePlan::AlreadyClosed => panic!("folder must still count as open after {unapplied:?}"),
+        };
+        assert!(close.minimal().is_empty());
+        opened.finish_close(close, unapplied);
+        assert_eq!(opened.directories(), std::slice::from_ref(&one));
+    }
+
+    // Confirmed close finally drops `one`, and a further close needs no revision.
+    let close = match opened.plan_close(std::slice::from_ref(&one), |_| true) {
+        CloseFencePlan::Revise(plan) => plan,
+        CloseFencePlan::AlreadyClosed => panic!("expected Revise until Applied"),
+    };
+    opened.finish_close(close, FenceRevisionOutcome::Applied);
+    assert!(opened.directories().is_empty());
+    assert_eq!(opened.plan_close(std::slice::from_ref(&one), |_| true), CloseFencePlan::AlreadyClosed);
+}
+
+#[test]
+fn literal_directory_coverage_matches_whole_path_components_and_collapses_subfolders() {
+    use crate::partitions::partition_of;
+
+    for (opened, candidate, expected) in [
+        ("/outside/one", "/outside/one", true),
+        ("/outside/one", "/outside/one/within", true),
+        ("/outside/one", "/outside/one/within/deep.txt", true),
+        ("/outside/one", "/outside/one-more", false),
+        ("/outside/one", "/outside", false),
+        ("/outside/QA?", "/outside/QA?", true),
+        ("/outside/QA?", "/outside/QA?/within", true),
+        ("/outside/QA?", "/outside/QA1", false),
+        ("/outside/QA?", "/outside/QA1/within", false),
+        ("/outside/*", "/outside/*", true),
+        ("/outside/*", "/outside/*/within", true),
+        ("/outside/*", "/outside/other", false),
+        ("C:\\outside\\one", "C:/outside/one/within", true),
+        ("/", "/outside/one", false),
+    ] {
+        assert_eq!(directory_path_covers(opened, candidate), expected, "opened={opened} candidate={candidate}");
+    }
+
+    let at = SavedAt::from_utc(UtcTimestamp::from_epoch_millis(1_700_000_000_000));
+    let part = partition_of(&ApprovalScope::User, None).unwrap();
+    let mut doc = CapabilityRulesDocument::default();
+    for path in ["/outside/one/within", "/outside/one", "/outside/QA?", "/outside/QA?/within", "/outside/QA1"] {
+        doc.save(std::slice::from_ref(&part), &[folder_rule(&dir(path), at.clone())]).unwrap();
+    }
+    let expected = vec![dir("/outside/one"), dir("/outside/QA?"), dir("/outside/QA1")];
+    assert_eq!(doc.folders_of(&AccountPartition::Anonymous), expected);
+    assert_eq!(doc.folders_in(std::slice::from_ref(&part)), expected);
+    assert!(doc.remembers(&part, &write_facts(target("/outside/one/within", "/outside/one/within", 1, 9))));
+    assert!(!doc.remembers(&part, &write_facts(target("/outside/one-more", "/outside/one-more", 1, 9))));
+
+    // Card resources of symlinked directory targets always name `canonical_dir`, never `requested_path`.
+    let linked = DirectoryTargets::from(target("/Users/me/work/out", "/Volumes/Data/private", 7, 11));
+    assert_eq!(linked.card_resources(), ["/Volumes/Data/private/*"]);
+    let resolved_reads =
+        canonical_folder_resources(&[String::from("/Users/me/work/out/*"), String::from("*")], |path| {
+            (path == "/Users/me/work/out").then(|| dir("/Volumes/Data/private"))
+        });
+    assert_eq!(resolved_reads, ["/Volumes/Data/private/*", "*"]);
 }

@@ -1,17 +1,19 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome};
+use codepuppy_automation::{AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, AutomationRunId, EngineGeneration, EnginePurpose, PartId, PreviewResourceRef,
     ServerConnectionKey, ServerEndpoint, ServerOwner, StagedPromptRef, TurnId, WorkspaceId, WslPathMapping,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::ReasoningVariantId;
+use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, UNSANDBOXED_AGENT};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_models::RegisteredFor;
-use codepuppy_session::{MediaKind, PrefetchKey};
+use codepuppy_session::{HeldBack, MediaKind, PrefetchKey};
 use codepuppy_storage::{WriteHardening, resolve_data_layout};
 
 use super::*;
@@ -88,6 +90,7 @@ fn submission() -> PromptSubmissionSnapshot {
         text: String::from("fix it"),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -195,20 +198,54 @@ fn a_new_session_is_created_and_configured_before_its_one_prompt() {
         [
             "GET /api/session/ses_1",
             "POST /api/session",
-            "POST /api/session/ses_1/agent",
             "POST /api/session/ses_1/model",
+            "POST /api/session/ses_1/agent",
             "POST /api/session/ses_1/prompt",
         ]
     );
     assert_eq!(requests[1].json(), json!({ "id": "ses_1", "location": { "directory": "/work/repo" } }));
-    assert_eq!(requests[2].json(), json!({ "agent": "plan" }));
     let model = json!({ "providerID": "codepuppy", "id": "claude-opus-5-5", "variant": "high" });
-    assert_eq!(requests[3].json(), json!({ "model": model }));
+    assert_eq!(requests[2].json(), json!({ "model": model }));
+    assert_eq!(requests[3].json(), json!({ "agent": "plan" }));
     assert_eq!(
         requests[4].json(),
         json!({ "id": "msg_1", "text": "fix it\ntranscript", "delivery": "steer",
             "files": [{ "uri": "data:image/png;base64,AA==", "name": "a.png" }] })
     );
+}
+
+/// A document or a clip the user attached goes as the record of it. One the message mentions is the engine's to
+/// read, and one that is not there any more sends nothing.
+#[test]
+fn an_attached_document_goes_as_the_record_of_its_copy() {
+    let server = prompting(admitted);
+    let engine = external(&server);
+    let folder = std::env::temp_dir().canonicalize().unwrap().join(format!("cp-prompt-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let report = folder.join("report.pdf");
+    std::fs::write(&report, b"%PDF").unwrap();
+    let file = |mime: &str, path: &std::path::Path| PromptPartSnapshotV1::File {
+        mime: mime.to_owned(),
+        url: format!("file://{}", path.display()),
+        filename: Some(String::from("report.pdf")),
+    };
+    let sent = |part| PromptSubmissionSnapshot {
+        directory: CanonicalDirectory::new(folder.to_str().unwrap()).unwrap(),
+        parts: vec![part],
+        ..submission()
+    };
+    let admission = engine.submit(&sent(file("", &report)));
+    let mentioned = engine.submit(&sent(file("text/plain", &report)));
+    let gone = engine.submit(&sent(file("", &folder.join("gone.pdf"))));
+    std::fs::remove_dir_all(&folder).ok();
+    assert_eq!([admission, mentioned], [PromptAdmission::Admitted, PromptAdmission::Admitted]);
+    assert_eq!(gone, definite(DefiniteSendError::InvalidRequest));
+    let requests = server.requests();
+    let prompts = requests.iter().filter(|request| request.line().ends_with("/prompt"));
+    let files: Vec<Value> = prompts.map(|request| request.json()["files"].clone()).collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(files[0][0]["name"], "codepuppy-attachment.json");
+    assert_eq!(files[1], json!([{ "uri": format!("file://{}", report.display()), "name": "report.pdf" }]));
 }
 
 #[test]
@@ -241,6 +278,65 @@ fn a_selection_already_in_force_is_not_repeated_and_a_failed_one_sends_no_prompt
         });
         assert_eq!(external(&server).submit(&selected), definite(expected), "{reply}");
         assert_eq!(count(&server, "POST /api/session/ses_1/prompt"), 0);
+    }
+}
+
+/// An engine whose `ses_1` works as `agent` and answers a new model and a prompt with these statuses. What it
+/// works as in the end is left in the first of what comes back.
+fn working_as(agent: Value, model: u16, prompt: u16) -> (Arc<Mutex<Value>>, LoopbackServer) {
+    let works_as = Arc::new(Mutex::new(agent));
+    let held = Arc::clone(&works_as);
+    let server = LoopbackServer::start(move |request| match (request.line().as_str(), model, prompt) {
+        ("GET /api/session/ses_1", ..) => ok(json!({ "id": "ses_1", "agent": *held.lock().unwrap() })),
+        ("POST /api/session/ses_1/agent", ..) => {
+            *held.lock().unwrap() = request.json()["agent"].clone();
+            no_content()
+        }
+        ("POST /api/session/ses_1/model", 204, _) => no_content(),
+        ("POST /api/session/ses_1/prompt", _, 200) => admitted(request),
+        (_, model, 200) => error(model, "InvalidRequestError"),
+        (_, _, prompt) => error(prompt, "ConflictError"),
+    });
+    (works_as, server)
+}
+
+/// What the user sees as the tier of a chat is what their message runs in, whatever the session was left with. A
+/// session that has the engine's own agent, or whose tier nobody knows, is not touched.
+#[test]
+fn a_message_runs_in_the_tier_its_chat_shows() {
+    let of = |tier| PromptSubmissionSnapshot { tier, ..submission() };
+    let others = json!(UNSANDBOXED_AGENT);
+    for (tier, had, works_as) in [
+        (Some(PermissionTier::Auto), others.clone(), json!("build")),
+        (Some(PermissionTier::Auto), json!("build"), json!("build")),
+        (Some(PermissionTier::Auto), Value::Null, Value::Null),
+        (Some(PermissionTier::Ask), others.clone(), json!(ASK_AGENT)),
+        (None, others.clone(), others),
+    ] {
+        let (agent, server) = working_as(had.clone(), 204, 200);
+        assert_eq!(external(&server).submit(&of(tier)), PromptAdmission::Admitted);
+        assert_eq!(*agent.lock().unwrap(), works_as, "{tier:?} {had}");
+        let switches = usize::from(had != works_as);
+        assert_eq!(count(&server, "POST /api/session/ses_1/agent"), switches, "{tier:?} {had}");
+    }
+}
+
+/// A message that does not go out changes nothing of what the session may do: neither where its model is refused
+/// nor where it is refused itself.
+#[test]
+fn a_message_that_did_not_go_out_leaves_the_tier_of_the_session() {
+    let model = EngineModelRef { provider_id: ProviderId::new("p").unwrap(), model_id: ModelId::new("m").unwrap() };
+    let agent = Some(UNSANDBOXED_AGENT.to_owned());
+    let message = PromptSubmissionSnapshot { agent, model: Some(model), ..submission() };
+    for (model, prompt, refused) in
+        [(400, 200, DefiniteSendError::SelectionFailed), (204, 409, DefiniteSendError::Conflict)]
+    {
+        for before in [json!(ASK_AGENT), Value::Null] {
+            let (agent, server) = working_as(before.clone(), model, prompt);
+            assert_eq!(external(&server).submit(&message), definite(refused));
+            let after = agent.lock().unwrap().clone();
+            assert!(after == before || (before.is_null() && after == "build"), "{before}: {after}");
+        }
     }
 }
 
@@ -300,6 +396,29 @@ fn an_unanswered_prompt_is_ambiguous_and_only_ever_looked_up() {
         assert_eq!(count(&server, "POST /api/session/ses_1/prompt"), 1, "never sent again");
         assert!(server.lines()[sent..].iter().all(|line| line.starts_with("GET ")), "{:?}", server.lines());
     }
+}
+
+#[test]
+fn probe_queued_distinguishes_inbox_item_from_delivered_message_and_absent() {
+    use codepuppy_session::QueuedProbe;
+
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/session/ses_1/message/msg_delivered" => {
+            ok(json!({ "id": "msg_delivered", "sessionID": "ses_1", "role": "user" }))
+        }
+        "GET /api/session/ses_1/message/msg_queued" | "GET /api/session/ses_1/message/msg_absent" => {
+            error(404, "MessageNotFoundError")
+        }
+        "GET /api/session/ses_1/inbox" => ok(json!([
+            { "id": "msg_queued", "sessionID": "ses_1", "payload": { "text": "waiting" } }
+        ])),
+        _ => error(404, "NotFound"),
+    });
+    let engine = external(&server);
+    let ses = SessionId::new("ses_1").unwrap();
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_delivered").unwrap()), QueuedProbe::Delivered);
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_queued").unwrap()), QueuedProbe::StillQueued);
+    assert_eq!(engine.probe_queued(&ses, &MessageId::new("msg_absent").unwrap()), QueuedProbe::Absent);
 }
 
 #[test]
@@ -476,42 +595,382 @@ fn interrupt() -> EngineControl {
     EngineControl::Interrupt { session: SessionId::new("ses_1").unwrap(), turn: None }
 }
 
+/// Asks which subagents work for `ses_1`.
+const HELPERS: &str = "GET /api/experimental/job?sessionID=ses_1&status=running&descendants=true&kind=subagent";
+
+/// Asks what runs.
+const ACTIVE: &str = "GET /api/session/active";
+
+/// An engine without a subagent at work, which answers everything else with `reply`.
+fn alone(reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> LoopbackServer {
+    LoopbackServer::start(move |request| match request.line().as_str() {
+        HELPERS => ok(json!([])),
+        ACTIVE => ok(json!({})),
+        _ => reply(request),
+    })
+}
+
+/// What `server` was asked to do.
+fn writes(server: &LoopbackServer) -> Vec<String> {
+    server.lines().into_iter().filter(|line| !line.starts_with("GET ")).collect()
+}
+
 #[test]
 fn controls_reach_their_routes_and_report_what_became_of_them() {
     let session = SessionId::new("ses_1").unwrap();
     let item = InboxItemId::new("msg_1").unwrap();
-    let steer =
-        EngineControl::SetDelivery { session: session.clone(), item: item.clone(), delivery: PromptDelivery::Steer };
-    let cancel = EngineControl::CancelQueued { session, item };
-    let server = LoopbackServer::start(|_| no_content());
+    let cancel = EngineControl::CancelQueued { session: session.clone(), item };
+    let rename = EngineControl::Rename { session: session.clone(), name: String::from("周报") };
+    let delete = EngineControl::Delete { session };
+    let server = alone(|_| no_content());
     let engine = external(&server);
-    for control in [&interrupt(), &steer, &cancel] {
+    for control in [&interrupt(), &cancel, &rename, &delete] {
         assert_eq!(engine.control(control), Ok(()));
     }
     assert_eq!(
         server.lines(),
         [
             "POST /api/session/ses_1/interrupt",
-            "PATCH /api/session/ses_1/inbox/msg_1",
+            HELPERS,
+            ACTIVE,
             "DELETE /api/session/ses_1/inbox/msg_1",
+            "PATCH /api/session/ses_1",
+            "DELETE /api/session/ses_1",
         ]
     );
-    assert_eq!(server.requests()[1].json(), json!({ "delivery": "steer" }));
+    assert_eq!(server.requests()[4].json(), json!({ "title": "周报" }));
 
     let outcome = |control: &EngineControl, reply: fn() -> Reply| {
         let server = LoopbackServer::start(move |_| reply());
         let result = external(&server).control(control);
-        assert_eq!(server.lines().len(), 1, "sent once");
+        assert_eq!(writes(&server).len(), 1, "sent once");
         result
     };
-    let conflict = || error(409, "ConflictError");
     let gone = || error(404, "SessionNotFoundError");
-    assert_eq!(outcome(&steer, conflict), Err(ControlFailure::Refused), "no longer queued");
-    assert_eq!(outcome(&steer, gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, gone), Ok(()), "nothing is queued in a session that is gone");
+    assert_eq!(outcome(&delete, gone), Ok(()), "somebody else deleted it");
+    assert_eq!(outcome(&rename, gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&interrupt(), gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, || Reply::Drop), Err(ControlFailure::Unconfirmed));
     assert_eq!(outcome(&interrupt(), || error(503, "Busy")), Err(ControlFailure::Unconfirmed));
+}
+
+/// `msg_1` is sent at once, in `tier`, which the user chose since the message before if it `is_chosen`.
+fn send_now(tier: Option<PermissionTier>, is_chosen: bool) -> EngineControl {
+    let session = SessionId::new("ses_1").unwrap();
+    let key = codepuppy_session::DraftKey {
+        window: codepuppy_contracts::entities::WindowId::new(1),
+        workspace: WorkspaceId::new("ws_1").unwrap(),
+        session: Some(session.clone()),
+    };
+    let (directory, item) = (CanonicalDirectory::new("/work/repo").unwrap(), InboxItemId::new("msg_1").unwrap());
+    EngineControl::SendNow(SendNow { key, session, directory, item, tier, is_chosen })
+}
+
+/// The tier the user sees is in force before the message goes out. When it does not go out the chat keeps the one
+/// it had, and one nobody chose anew leaves it with whom the message was sent to.
+#[test]
+fn a_waiting_message_goes_out_in_the_tier_that_shows() {
+    const AGENT: &str = "POST /api/session/ses_1/agent";
+    const GO_ON: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    let asked_as = |tier: PermissionTier, is_chosen: bool, had: Value, goes_on: bool| {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": had })),
+            GO_ON if !goes_on => error(500, "UnknownError"),
+            GO_ON => ok(json!({ "interrupted": true })),
+            _ => no_content(),
+        });
+        let result = external(&server).control(&send_now(Some(tier), is_chosen));
+        let asked = server.requests();
+        let agents =
+            asked.iter().filter(|request| request.line() == AGENT).map(|request| request.json()["agent"].take());
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, GO_ON].contains(&&**line));
+        (result.is_ok(), agents.collect::<Vec<_>>(), first)
+    };
+    let asked = |tier, had, goes_on| asked_as(tier, true, had, goes_on);
+    let (readonly, build) = (json!("codepuppy-readonly"), json!("build"));
+    let agent = Some(AGENT.to_owned());
+    let as_sent = asked_as(PermissionTier::Auto, false, json!("plan"), true);
+    assert_eq!(as_sent, (true, vec![], Some(GO_ON.to_owned())), "the user picked that one for the message");
+    assert_eq!(asked(PermissionTier::ReadOnly, Value::Null, true), (true, vec![readonly.clone()], agent.clone()));
+    assert_eq!(asked(PermissionTier::Auto, readonly.clone(), true), (true, vec![build.clone()], agent.clone()));
+    assert_eq!(asked(PermissionTier::ReadOnly, readonly.clone(), true), (true, vec![], Some(GO_ON.to_owned())));
+    assert_eq!(asked(PermissionTier::ReadOnly, build.clone(), false), (false, vec![readonly, build], agent));
+}
+
+/// Engine half for I-41 tier enforcement: when an earlier unanswered prompt may have left the session in
+/// `codepuppy-unsandboxed`, SendNow, Compact and Submit each switch the session agent to the user's choice
+/// BEFORE starting the turn (and Compact rolls the agent back if compaction fails).
+#[test]
+fn send_now_compact_and_submit_switch_off_unsandboxed_before_running() {
+    const AGENT: &str = "POST /api/session/ses_1/agent";
+    const GO_ON: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    const COMPACT: &str = "POST /api/session/ses_1/compact";
+    const PROMPT: &str = "POST /api/session/ses_1/prompt";
+
+    // 1) SendNow: session is in FullUnsandboxed, user picked Ask -> switches to Ask BEFORE interrupt/steer.
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": UNSANDBOXED_AGENT })),
+            GO_ON => ok(json!({ "interrupted": true })),
+            _ => no_content(),
+        });
+        assert_eq!(external(&server).control(&send_now(Some(PermissionTier::Ask), true)), Ok(()));
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, GO_ON].contains(&&**line));
+        assert_eq!((agents, first), (vec![json!(ASK_AGENT)], Some(AGENT.to_owned())));
+    }
+
+    // 2) Compact: session is in FullUnsandboxed, user picked Ask -> switches to Ask BEFORE POST /compact,
+    // and rolls back to FullUnsandboxed if POST /compact fails.
+    for (compact_ok, expected_agents) in
+        [(true, vec![json!(ASK_AGENT)]), (false, vec![json!(ASK_AGENT), json!(UNSANDBOXED_AGENT)])]
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": UNSANDBOXED_AGENT })),
+            "GET /api/session/ses_1/inbox" => ok(json!([])),
+            COMPACT if compact_ok => no_content(),
+            COMPACT => error(500, "UnknownError"),
+            _ => no_content(),
+        });
+        let control = EngineControl::Compact {
+            session: SessionId::new("ses_1").unwrap(),
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+            tier: Some(PermissionTier::Ask),
+        };
+        assert_eq!(external(&server).control(&control).is_ok(), compact_ok);
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, COMPACT].contains(&&**line));
+        assert_eq!(
+            (agents, first),
+            (expected_agents, Some(AGENT.to_owned())),
+            "compact_ok={compact_ok}: must switch to Ask before compacting"
+        );
+    }
+
+    // 3) Submit: session is in FullUnsandboxed, user picked Auto -> switches to build BEFORE POST /prompt.
+    {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({
+                "id": "ses_1",
+                "agent": UNSANDBOXED_AGENT,
+                "location": { "directory": "/work/repo" }
+            })),
+            PROMPT => admitted(request),
+            _ => no_content(),
+        });
+        let submission = PromptSubmissionSnapshot {
+            message_id: MessageId::new("msg_3").unwrap(),
+            session_id: Some(SessionId::new("ses_1").unwrap()),
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+            delivery: PromptDelivery::Queue,
+            text: String::from("next"),
+            parts: Vec::new(),
+            agent: Some(String::from("build")),
+            tier: Some(PermissionTier::Auto),
+            model: None,
+            variant: None,
+        };
+        assert_eq!(external(&server).submit(&submission), PromptAdmission::Admitted);
+        let asked = server.requests();
+        let agents: Vec<_> =
+            asked.iter().filter(|req| req.line() == AGENT).map(|req| req.json()["agent"].take()).collect();
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, PROMPT].contains(&&**line));
+        assert_eq!((agents, first), (vec![json!("build")], Some(AGENT.to_owned())));
+    }
+}
+
+/// The turn is ended before the message goes out: one that had taken it in would be ended with it. Whoever let it
+/// steer, and once it is in the chat, it needs no more. The statuses are those of
+/// `packages/server/src/handlers/session.ts`.
+#[test]
+fn a_waiting_message_ends_the_turn_and_goes_out() {
+    const END: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    const CHANGE: &str = "PATCH /api/session/ses_1/inbox/msg_1";
+    const LOOK: &str = "GET /api/session/ses_1/inbox";
+    const READ: &str = "GET /api/session/ses_1";
+    let send = send_now(None, false);
+    // What the engine says to the interruption, to the change, and what waits there then.
+    let asked = |ends: fn() -> Reply, changes: fn() -> Reply, waits: Option<&'static str>| {
+        let server = LoopbackServer::start(move |request| match request.method.as_str() {
+            "PATCH" => {
+                assert_eq!(request.json(), json!({ "delivery": "steer" }));
+                changes()
+            }
+            "GET" if request.line() == READ => ok(json!({ "id": "ses_1" })),
+            "GET" => {
+                let entry = |delivery| json!({ "id": "msg_1", "sessionID": "ses_1", "delivery": delivery });
+                ok(waits.map(entry).into_iter().collect())
+            }
+            _ => ends(),
+        });
+        (external(&server).control(&send), server.lines())
+    };
+    let ended = || ok(json!({ "interrupted": true }));
+    let conflict = || error(409, "ConflictError");
+    let lost = || error(500, "UnknownError");
+    let said = |lines: &[&str]| [READ].iter().chain(lines).map(|line| (*line).to_owned()).collect::<Vec<_>>();
+
+    assert_eq!(asked(ended, no_content, None), (Ok(()), said(&[END, CHANGE])));
+    for refused in [conflict, lost] {
+        let expected = (Ok(()), said(&[END, CHANGE, LOOK]));
+        assert_eq!(asked(ended, refused, Some("steer")), expected, "it steers already");
+        assert_eq!(asked(ended, refused, None), expected, "it went out");
+    }
+    let waits = (Err(ControlFailure::Unconfirmed), said(&[END, CHANGE, LOOK]));
+    assert_eq!(asked(ended, lost, Some("queue")), waits);
+    assert_eq!(asked(lost, no_content, None), (Err(ControlFailure::Unconfirmed), said(&[END])), "it waits as before");
+}
+
+/// The statuses are those of `packages/server/src/handlers/session.ts`.
+#[test]
+fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
+    let session = SessionId::new("ses_1").unwrap();
+    let revert = EngineControl::Revert { session: session.clone(), message: MessageId::new("msg_1").unwrap() };
+    let unrevert = EngineControl::Unrevert { session };
+    let (stage, interrupt) = ("POST /api/session/ses_1/revert/stage", "POST /api/session/ses_1/interrupt");
+    let staged = || ok(json!({ "messageID": "msg_1", "files": [] }));
+
+    let server = alone(move |request| match request.line().as_str() {
+        "DELETE /api/session/ses_1/revert" => no_content(),
+        _ => staged(),
+    });
+    let engine = external(&server);
+    assert_eq!((engine.control(&revert), engine.control(&unrevert)), (Ok(()), Ok(())));
+    assert_eq!(
+        server.lines(),
+        [HELPERS, ACTIVE, stage, "DELETE /api/session/ses_1/revert"],
+        "one that rests is not stopped"
+    );
+    assert_eq!(server.requests()[2].json(), json!({ "messageID": "msg_1" }));
+
+    // I-46 (T15): when a turn is still ending, revert sends POST /revert/stage ONCE, interrupts once,
+    // and reports ControlFailure::Busy instead of repeating the write on a timer inside the engine port.
+    let busy = Mutex::new(3);
+    let server = alone(move |request| {
+        let mut busy = busy.lock().unwrap();
+        match request.line().as_str() {
+            line if line.ends_with("/interrupt") => no_content(),
+            _ if *busy > 0 => {
+                *busy -= 1;
+                error(409, "SessionBusyError")
+            }
+            _ => staged(),
+        }
+    });
+    assert_eq!(external(&server).control(&revert), Err(ControlFailure::Busy));
+    assert_eq!(
+        server.lines(),
+        [HELPERS, ACTIVE, stage, interrupt],
+        "revert writes once, interrupts once, and answers Busy without looping on a timer"
+    );
+
+    let outcome = |reply: fn() -> Reply| {
+        let server = alone(move |_| reply());
+        (external(&server).control(&revert), writes(&server).len())
+    };
+    assert_eq!(outcome(|| error(404, "MessageNotFoundError")), (Err(ControlFailure::Refused), 1));
+    assert_eq!(outcome(|| Reply::Drop), (Err(ControlFailure::Unconfirmed), 1), "asked once");
+}
+
+/// An engine in which `ses_1` has the subagent `ses_a`, and that has `ses_b` and `ses_c`: they are jobs, except the
+/// last one, which its own subagent woke. The turn of `ses_1` sends out `ses_late` before it ends. A stop of
+/// `refused` is answered with an error.
+fn with_subagents(refused: &'static str) -> LoopbackServer {
+    let works_for = |helper: &str| match helper {
+        "ses_1" => None,
+        "ses_b" | "ses_c" => Some("ses_a"),
+        _ => Some("ses_1"),
+    };
+    let at_work = Mutex::new((BTreeSet::from(["ses_a", "ses_b", "ses_c", "ses_other"]), Some("ses_late")));
+    LoopbackServer::start(move |request| {
+        let (now, next) = &mut *at_work.lock().unwrap();
+        let line = request.line();
+        match line.as_str() {
+            HELPERS => {
+                let jobs = now.iter().filter(|id| !["ses_c", "ses_other"].contains(id));
+                ok(jobs.map(|id| json!({ "id": id, "kind": "subagent", "status": "running" })).collect())
+            }
+            ACTIVE => ok(now.iter().map(|id| ((*id).to_owned(), json!({ "type": "running" }))).collect()),
+            // It works for somebody else.
+            "GET /api/session/ses_other" => ok(json!({ "id": "ses_other", "parentID": "ses_2" })),
+            "GET /api/session/ses_2" => ok(json!({ "id": "ses_2" })),
+            line if line.ends_with("/revert/stage") => ok(json!({ "messageID": "msg_1", "files": [] })),
+            line if line.starts_with("GET /api/session/") => {
+                let id = line.rsplit('/').next().unwrap();
+                ok(json!({ "id": id, "parentID": works_for(id) }))
+            }
+            line => {
+                if !refused.is_empty() && line.contains(refused) {
+                    return error(500, "UnknownError");
+                }
+                if line == stopped("ses_1") {
+                    now.extend(next.take());
+                }
+                now.retain(|helper| line != ended(helper) && line != stopped(helper));
+                no_content()
+            }
+        }
+    })
+}
+
+/// The end of the job of the subagent `helper`.
+fn ended(helper: &str) -> String {
+    format!("POST /api/experimental/job/{helper}/cancel?quiet=true")
+}
+
+fn stopped(session: &str) -> String {
+    format!("POST /api/session/{session}/interrupt")
+}
+
+/// A subagent goes on after the turn that sent it out, and its end wakes whoever it worked for. So whoever works for
+/// a subagent ends before it, and the chat is stopped again after each of its own.
+#[test]
+fn a_stop_ends_the_subagents_too_and_leaves_nobody_awake() {
+    let server = with_subagents("");
+    assert_eq!(external(&server).control(&interrupt()), Ok(()));
+    let chat = stopped("ses_1");
+    let below = [ended("ses_b"), stopped("ses_c")];
+    let [a, late] = ["ses_a", "ses_late"].map(|helper| [ended(helper), chat.clone()]);
+    let own = std::slice::from_ref(&chat);
+    let all = [own, &below, &a, &late, own].concat();
+    assert_eq!(writes(&server), all);
+
+    // One that goes on is said.
+    let server = with_subagents("ses_b");
+    assert_eq!(external(&server).control(&interrupt()), Err(ControlFailure::Unconfirmed));
+    assert_eq!(writes(&server), [chat.clone(), ended("ses_b")]);
+
+    // What is taken back is nothing a subagent goes on with.
+    let session = SessionId::new("ses_1").unwrap();
+    let revert = EngineControl::Revert { session, message: MessageId::new("msg_1").unwrap() };
+    let server = with_subagents("");
+    assert_eq!(external(&server).control(&revert), Ok(()));
+    let all = [&below[..], &a, &late, &[chat, String::from("POST /api/session/ses_1/revert/stage")]].concat();
+    assert_eq!(writes(&server), all);
+    let server = with_subagents("ses_a");
+    assert_eq!(external(&server).control(&revert), Err(ControlFailure::Unconfirmed));
+    assert_eq!(writes(&server), [&below[..], &[ended("ses_a")]].concat(), "nothing is taken back");
+}
+
+/// Nobody works any more at what the engine before this one had sent out, though this one lists it as running. A
+/// stop looks for those at work only.
+#[test]
+fn a_stop_leaves_alone_what_an_engine_that_is_gone_left() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        HELPERS | "GET /api/experimental/job?status=running" => ok(json!([left_subagent()])),
+        ACTIVE => ok(json!({})),
+        "GET /api/session/ses_2" => ok(json!({ "id": "ses_2", "parentID": "ses_1" })),
+        _ => no_content(),
+    });
+    let engine = external(&server);
+    engine.look_for_left_work();
+    assert_eq!(engine.control(&interrupt()), Ok(()));
+    assert_eq!(writes(&server), [stopped("ses_1")]);
 }
 
 #[test]
@@ -807,6 +1266,7 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
         automation: AutomationId::new("daily").unwrap(),
         workspace_directory: None,
         prompt: String::from("summarise"),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -827,12 +1287,18 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
 
     // One that was made in a project works there, wherever the engine starts its own sessions.
     let project = CanonicalDirectory::new("/work/project-b").unwrap();
-    let in_project = StageRequest { workspace_directory: Some(project), ..request.clone() };
+    let model =
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("pro").unwrap() };
+    let in_project = StageRequest { workspace_directory: Some(project), model: Some(model), ..request.clone() };
     assert_eq!(connect(spec).stage(&in_project), Ok(()));
     let created = server.requests()[2].json();
     assert_eq!(
-        (&created["location"], &created["agent"]),
-        (&json!({ "directory": "/work/project-b" }), &json!("build"))
+        (&created["location"], &created["agent"], &created["model"]),
+        (
+            &json!({ "directory": "/work/project-b" }),
+            &json!("build"),
+            &json!({ "id": "pro", "providerID": "codepuppy" })
+        )
     );
 
     let dropping = LoopbackServer::start(|request| match request.line().as_str() {
@@ -849,6 +1315,67 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     assert_eq!(external(&refusing).stage(&request), refused, "without a session no prompt was sent");
     assert_eq!(refusing.lines(), ["POST /api/session"]);
 }
+
+/// What the desktop asks a model itself: a session with a name, so that no model gives it one, which can do
+/// nothing, is no conversation and is taken away again.
+#[test]
+fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session" => ok(json!({ "id": "ses_1" })),
+        "DELETE /api/session/ses_1" => no_content(),
+        _ => admitted(request),
+    });
+    let project = CanonicalDirectory::new("/work/project-b").unwrap();
+    let question = Question {
+        staged: staged(),
+        workspace_directory: Some(project.clone()),
+        model: None,
+        text: String::from("when is that?"),
+    };
+    let engine = external(&server);
+    assert_eq!(engine.ask(&question), Ok(()));
+    assert!(engine.remove(&question.staged));
+    assert_eq!(server.lines(), ["POST /api/session", "POST /api/session/ses_1/prompt", "DELETE /api/session/ses_1"]);
+    let requests = server.requests();
+    let run = json!({ "codepuppyAutomationRunId": "run_1" });
+    assert_eq!(
+        requests[0].json(),
+        json!({
+            "id": "ses_1", "location": { "directory": "/work/project-b" }, "metadata": run, "agent": "build",
+            "title": "自动化解析（临时）",
+            "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+        })
+    );
+    // When a model is named for the question, the session carries it so the engine cannot fall back to another payer.
+    let keyed_server = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session" => ok(json!({ "id": "ses_1" })),
+        _ => admitted(request),
+    });
+    let keyed = Question {
+        staged: staged(),
+        workspace_directory: Some(project),
+        model: Some(codepuppy_contracts::models::EngineModelRef {
+            provider_id: codepuppy_contracts::models::ProviderId::new("lab").unwrap(),
+            model_id: codepuppy_contracts::models::ModelId::new("lab-1").unwrap(),
+        }),
+        text: String::from("when is that?"),
+    };
+    assert_eq!(external(&keyed_server).ask(&keyed), Ok(()));
+    assert_eq!(keyed_server.requests()[0].json()["model"], json!({ "providerID": "lab", "id": "lab-1" }));
+    // It starts at once, as what a person sends does.
+    assert_eq!(
+        requests[1].json(),
+        json!({ "id": "msg_1", "text": "when is that?", "metadata": run, "agent": "build" })
+    );
+
+    let without = LoopbackServer::start(|_| error(404, "SessionNotFoundError"));
+    assert!(external(&without).remove(&question.staged), "one that is not there is gone");
+    let silent = LoopbackServer::start(|_| Reply::Drop);
+    assert!(!external(&silent).remove(&question.staged));
+}
+
+/// What an engine is asked at its start for the work an earlier one left.
+const EVERY_JOB: &str = "/api/experimental/job?status=running";
 
 /// What the engine still runs of `ses_1`: the session, and the background jobs it lists for it and its
 /// subagents.
@@ -869,8 +1396,11 @@ fn holding(
             let active = if runs.session { json!({ "ses_1": { "type": "running" } }) } else { json!({}) };
             Reply::Json(200, json!({ "data": active }))
         }
+        // None of them is a subagent.
+        "/api/experimental/job" if request.line() == HELPERS => ok(json!([])),
         "/api/experimental/job" => {
-            assert_eq!(request.target, "/api/experimental/job?sessionID=ses_1&status=running&descendants=true");
+            let of_session = "/api/experimental/job?sessionID=ses_1&status=running&descendants=true";
+            assert!([of_session, EVERY_JOB].contains(&request.target.as_str()), "{}", request.target);
             // `Job.Shell` of `packages/schema/src/job.ts`.
             let job = json!({ "kind": "shell", "id": "job_1", "sessionID": "ses_1", "status": "running",
                 "time": { "started": 1 }, "shellID": "sh_1", "command": "bun run build" });
@@ -939,8 +1469,20 @@ fn a_staged_run_is_followed_from_the_inbox_to_the_end_of_its_turn() {
     let filtered = idle("failed", json!({ "type": "provider.content-filter" }));
     assert_eq!(finished(vec![filtered]), TurnOutcome::BlockedByModeration);
 
-    let unreachable = external(&LoopbackServer::start(|_| Reply::Drop)).probe(&staged());
-    assert_eq!(unreachable, StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+    // The report says what the turn answered last.
+    let said = |engine: &EngineConnectionHandle, message: &str| {
+        let TurnOutcome::Completed { report } = report(message, &format!("{message}:text:1")) else { return None };
+        engine.report_text(&staged(), &report)
+    };
+    let messages = vec![prompt_message(), answer("msg_3", 2), idle("succeeded", Value::Null)];
+    let server = LoopbackServer::start(holding(None, messages, StillRuns::default()));
+    let ended = external(&server);
+    assert_eq!((said(&ended, "msg_3").as_deref(), said(&ended, "msg_7")), (Some("1"), None));
+
+    let server = LoopbackServer::start(|_| Reply::Drop);
+    let gone = external(&server);
+    assert_eq!(gone.probe(&staged()), StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+    assert_eq!(said(&gone, "msg_3"), None);
 }
 
 #[test]
@@ -996,6 +1538,53 @@ fn a_run_ends_with_what_it_left_in_the_background_and_not_at_its_first_idle_mark
     assert_eq!(external(&server).probe(&staged()), StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
 }
 
+/// `Info.time` of `packages/schema/src/session.ts`: when the last turn began, and when the last one ended that did.
+#[test]
+fn a_run_whose_engine_was_gone_before_its_end_was_cut_off() {
+    let probe = |time: Value, runs| {
+        let messages = vec![prompt_message(), json!({ "id": "msg_2", "type": "assistant", "content": [] })];
+        let engine = holding(None, messages, runs);
+        let server = LoopbackServer::start(move |request| match request.target.as_str() {
+            "/api/session/ses_1" => Reply::Json(200, json!({ "data": { "id": "ses_1", "time": time } })),
+            _ => engine(request),
+        });
+        external(&server).probe(&staged())
+    };
+    let turn = TurnId::new("msg_1").unwrap();
+    let cut_off = StagedProbe::Finished { turn: turn.clone(), outcome: TurnOutcome::CutOff };
+    assert_eq!(probe(json!({ "busy": 5 }), StillRuns::default()), cut_off);
+    assert_eq!(probe(json!({ "idle": 4, "busy": 5 }), StillRuns::default()), cut_off, "an older turn ended");
+    let running = StagedProbe::Running { turn };
+    for runs in [StillRuns { session: true, job: false }, StillRuns { session: false, job: true }] {
+        assert_eq!(probe(json!({ "busy": 5 }), runs), running);
+    }
+    assert_eq!(probe(json!({ "busy": 5, "idle": 6 }), StillRuns::default()), running, "its end is told a moment later");
+}
+
+/// The next engine lists work of the one before it as running for ever. A run that went idle to wait for some was cut
+/// off; one that a person ended was not, and what this engine runs itself is still waited for.
+#[test]
+fn a_run_that_waited_for_work_of_an_engine_that_is_gone_was_cut_off() {
+    let probe = |outcome: &str, begun_here: bool| {
+        let idle = json!({ "id": "msg_2", "type": "idle", "outcome": outcome });
+        let job = StillRuns { session: false, job: true };
+        let engine = holding(None, vec![prompt_message(), idle], job);
+        let server = LoopbackServer::start(move |request| match request.target.as_str() {
+            EVERY_JOB if begun_here => ok(json!([])),
+            _ => engine(request),
+        });
+        let engine = external(&server);
+        engine.look_for_left_work();
+        engine.probe(&staged())
+    };
+    let turn = TurnId::new("msg_1").unwrap();
+    let ended = |outcome| StagedProbe::Finished { turn: turn.clone(), outcome };
+    assert_eq!(probe("succeeded", false), ended(TurnOutcome::CutOff));
+    assert_eq!(probe("interrupted", false), ended(TurnOutcome::Cancelled));
+    assert_eq!(probe("failed", false), ended(TurnOutcome::Failed));
+    assert_eq!(probe("succeeded", true), StagedProbe::Running { turn: turn.clone() });
+}
+
 #[test]
 fn a_stopped_run_waits_for_nothing_it_left_in_the_background() {
     let idle = json!({ "id": "msg_2", "type": "idle", "outcome": "interrupted" });
@@ -1041,4 +1630,643 @@ fn cancelling_withdraws_a_waiting_run_and_interrupts_a_running_one() {
     assert_eq!(cancel(None, running), (Ok(()), BTreeSet::from([withdraw.clone(), interrupt])));
     let still_there = (Err(MutationFailure::definite(EngineRefusal::Conflict)), BTreeSet::from([withdraw]));
     assert_eq!(cancel(Some("queue"), Vec::new()), still_there, "an accepted request is not proof");
+}
+
+// ── what a folder has for a message to name ─────────────────────────────────────────────────
+
+/// A folder as the engine of this repository describes it (`packages/protocol/src/groups`).
+fn folder(request: &Request) -> Reply {
+    let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+    assert!(query.contains("directory") || path.starts_with("/api/session"), "{}", request.target);
+    match path {
+        "/api/plugin" => ok(json!([{ "id": "codepuppy.ext" }])),
+        "/api/mcp" => ok(json!([
+            { "name": "my docs", "status": { "status": "connected" } },
+            { "name": "off", "status": { "status": "disabled" } },
+        ])),
+        "/api/command" => ok(json!([
+            { "name": "review", "template": "", "description": "Review" },
+            { "name": "my_docs:ask", "template": "" },
+            { "name": "off:ask", "template": "" },
+        ])),
+        "/api/skill" => ok(json!([
+            { "id": "pdf", "name": "PDF", "description": "Reads", "content": "" },
+            { "id": "old-notes", "name": "Old notes", "content": "" },
+        ])),
+        "/api/agent" => ok(json!([
+            { "id": "build", "mode": "primary", "hidden": false, "permissions": [
+                { "action": "*", "resource": "*", "effect": "allow" },
+                { "action": "skill", "resource": "*", "effect": "deny" },
+                { "action": "skill", "resource": "pdf", "effect": "ask" },
+                { "action": "read", "resource": "pdf", "effect": "deny" },
+                { "action": "skill", "resource": "review", "effect": "allow" },
+                { "action": "skill", "resource": "*:ask", "effect": "allow" },
+            ] },
+            { "id": "plan", "mode": "primary", "hidden": false },
+            { "id": "title", "mode": "primary", "hidden": true },
+            { "id": "general", "mode": "subagent", "hidden": false, "description": "Research" },
+            { "id": "helper", "mode": "all", "hidden": false },
+        ])),
+        "/api/mcp/resource" => ok(json!({
+            "resources": [{ "server": "my docs", "name": "Guide", "uri": "docs://guide" }],
+            "templates": [{ "server": "my docs", "name": "Issue", "uriTemplate": "docs://issue/{id}" }],
+        })),
+        "/api/vcs/status" => ok(json!([{ "file": "src/a.rs", "additions": 1, "deletions": 0, "status": "modified" }])),
+        "/api/fs/find" => {
+            assert!(query.contains("query=a%20b") && query.contains("limit=20"), "{query}");
+            ok(json!([{ "path": "src/a b.rs", "type": "file" }, { "path": "/", "type": "directory" }]))
+        }
+        "/api/session/ses_1" => ok(json!({ "id": "ses_1" })),
+        "/api/session/ses_1/prompt" => admitted(request),
+        "/api/session/ses_1/command" => no_content(),
+        _ => error(404, "RouteNotFound"),
+    }
+}
+
+#[test]
+fn a_folder_says_what_a_message_can_name() {
+    use codepuppy_session::composer::{AgentRole, CommandOrigin};
+
+    let server = LoopbackServer::start(folder);
+    let engine = external(&server);
+    let directory = CanonicalDirectory::new("/work/repo").unwrap();
+    let offers = engine.folder_offers(&directory).unwrap();
+    let commands: Vec<_> = offers.commands.iter().map(|command| (command.name.as_str(), command.origin)).collect();
+    let expected = [
+        ("review", CommandOrigin::Builtin),
+        ("my_docs:ask", CommandOrigin::Connector),
+        ("off:ask", CommandOrigin::Project),
+        ("pdf", CommandOrigin::Skill),
+    ];
+    assert_eq!(commands, expected, "a skill the user switched off is not offered");
+    let agents: Vec<_> =
+        offers.agents.iter().map(|agent| (agent.name.as_str(), agent.role, agent.is_builtin)).collect();
+    let primary = |name| (name, AgentRole::Primary, true);
+    let expected =
+        [primary("build"), primary("plan"), ("general", AgentRole::Subagent, true), ("helper", AgentRole::Both, false)];
+    assert_eq!(agents, expected, "a hidden one is the engine's own business");
+    let resources: Vec<_> = offers.resources.iter().map(|resource| resource.uri.as_str()).collect();
+    assert_eq!((resources, offers.changed_files), (vec!["docs://guide", "docs://issue/{id}"], vec!["src/a.rs".into()]));
+    assert_eq!(engine.found_files(&directory, "a b").unwrap(), ["src/a b.rs"]);
+
+    // A folder without connectors or a repository has all the rest.
+    let plain = LoopbackServer::start(|request| match request.target.split('?').next().unwrap() {
+        "/api/mcp" | "/api/mcp/resource" | "/api/vcs/status" => error(500, "UnknownError"),
+        _ => folder(request),
+    });
+    let offers = external(&plain).folder_offers(&directory).unwrap();
+    assert_eq!((offers.commands.len(), offers.agents.len()), (4, 4));
+    assert!(offers.resources.is_empty() && offers.changed_files.is_empty());
+}
+
+/// What is called goes out as what it is: a skill with the message that calls it, a command by its name.
+#[test]
+fn a_call_tells_the_engine_the_name_and_what_was_said() {
+    let server = LoopbackServer::start(folder);
+    let engine = external(&server);
+    let directory = CanonicalDirectory::new("/work/repo").unwrap();
+    let called: Vec<_> =
+        ["pdf", "review", "nothing"].iter().map(|name| engine.called(&directory, name, None)).collect();
+    assert_eq!(called, [Ok(Some(CallKind::Skill)), Ok(Some(CallKind::Command)), Ok(None)]);
+
+    let mentioned = PromptPartSnapshotV1::Agent {
+        name: String::from("general"),
+        start: 9,
+        end: 17,
+        text: String::from("@general"),
+    };
+    let sent = PromptSubmissionSnapshot {
+        text: String::from("/review @general now"),
+        parts: vec![mentioned],
+        delivery: PromptDelivery::Steer,
+        ..submission()
+    };
+    let bodies = |server: &LoopbackServer, line: &str| -> Vec<Value> {
+        server.requests().iter().filter(|request| request.line() == line).map(Request::json).collect()
+    };
+    let call = |kind, name| SlashCall { kind, name, said: "@general now" };
+    assert_eq!(engine.call(&sent, &call(CallKind::Command, "review")), PromptAdmission::Admitted);
+    let agents = json!([{ "name": "general" }]);
+    let expected = json!({ "name": "review", "text": "@general now", "delivery": "steer", "agents": agents });
+    assert_eq!(bodies(&server, "POST /api/session/ses_1/command"), [expected]);
+    assert_eq!(engine.call(&sent, &call(CallKind::Skill, "pdf")), PromptAdmission::Admitted);
+    assert_eq!(engine.submit(&sent), PromptAdmission::Admitted);
+    let mention = json!({ "start": 9, "end": 17, "text": "@general" });
+    let expected = [
+        json!({ "id": "msg_1", "text": "@general now", "delivery": "steer", "skills": [{ "id": "pdf" }],
+            "agents": agents }),
+        json!({ "id": "msg_1", "text": "/review @general now", "delivery": "steer",
+            "agents": [{ "name": "general", "mention": mention }] }),
+    ];
+    assert_eq!(bodies(&server, "POST /api/session/ses_1/prompt"), expected);
+}
+
+/// Of a skill and a command of one name the engine is asked for the one the user picked, also while the folder still
+/// gets the plugins that bring it. One that has gone since leaves the other.
+#[test]
+fn what_was_picked_is_called_and_not_the_other_of_its_name() {
+    let is_open = Arc::new(AtomicBool::new(false));
+    let opens = Arc::clone(&is_open);
+    let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+        "/api/skill" => ok(json!([{ "id": "review" }, { "id": "gone" }])),
+        "/api/plugin" => {
+            opens.store(true, Ordering::SeqCst);
+            folder(request)
+        }
+        "/api/command" if !opens.load(Ordering::SeqCst) => ok(json!([])),
+        _ => folder(request),
+    });
+    let engine = external(&server);
+    let directory = CanonicalDirectory::new("/work/repo").unwrap();
+    let called = |name, picked| engine.called(&directory, name, picked).unwrap();
+    assert_eq!(called("review", None), Some(CallKind::Skill));
+    assert!(!is_open.load(Ordering::SeqCst));
+    assert_eq!(called("review", Some(CallKind::Command)), Some(CallKind::Command));
+    assert_eq!(called("review", Some(CallKind::Skill)), Some(CallKind::Skill));
+    assert_eq!(called("gone", Some(CallKind::Command)), Some(CallKind::Skill));
+}
+
+/// The engine names what it refuses, also a command that ended with an error, which it says with the status of
+/// its own failures. Of any other command without an answer nobody knows whether it ran.
+#[test]
+fn only_what_the_engine_says_of_a_command_is_a_refusal() {
+    let unknown = |cause| SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
+    let invalid = SendFailure::definite(DefiniteSendError::InvalidRequest);
+    let answers: [(fn() -> Reply, SendFailure); 5] = [
+        (|| error(400, "InvalidRequestError"), invalid.clone()),
+        (|| error(404, "CommandNotFoundError"), invalid.clone()),
+        (|| error(500, "CommandExecutionError"), invalid),
+        (|| error(500, "UnknownError"), unknown(AmbiguousCause::ServerError)),
+        (|| Reply::Drop, unknown(AmbiguousCause::Transport)),
+    ];
+    for (answer, failure) in answers {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "POST /api/session/ses_1/command" => answer(),
+            _ => folder(request),
+        });
+        let call = SlashCall { kind: CallKind::Command, name: "review", said: "" };
+        assert_eq!(external(&server).call(&submission(), &call), PromptAdmission::Rejected { failure });
+        assert_eq!(count(&server, "POST /api/session/ses_1/command"), 1);
+    }
+}
+
+/// The engine answers a command when it is done with it: that it takes longer than any other answer may says
+/// nothing about it. Stopped it ends at once, and one that was not sent yet is not sent.
+#[test]
+fn a_command_is_waited_for_until_it_is_done_or_stopped() {
+    let call = SlashCall { kind: CallKind::Command, name: "review", said: "" };
+    let slow = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session/ses_1/command" => {
+            std::thread::sleep(3 * QUICK.answer);
+            Reply::Json(204, Value::Null)
+        }
+        _ => folder(request),
+    });
+    assert_eq!(external(&slow).call(&submission(), &call), PromptAdmission::Admitted);
+
+    let endless = alone(|request| match request.line().as_str() {
+        "POST /api/session/ses_1/command" => Reply::Hang,
+        "POST /api/session/ses_1/interrupt" => Reply::Json(200, json!({ "interrupted": false })),
+        _ => folder(request),
+    });
+    let engine = external(&endless);
+    let (sent, commands) = (submission(), || count(&endless, "POST /api/session/ses_1/command"));
+    let stop =
+        EngineControl::StopCommand { session: SessionId::new("ses_1").unwrap(), message: sent.message_id.clone() };
+    std::thread::scope(|threads| {
+        let ended = threads.spawn(|| engine.call(&sent, &call));
+        crate::test_support::eventually("the command arrived", || commands() == 1);
+        assert_eq!(engine.control(&stop), Ok(()));
+        let cause = AmbiguousCause::Transport;
+        let failure = SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
+        assert_eq!(ended.join().unwrap(), PromptAdmission::Rejected { failure });
+    });
+    assert_eq!(count(&endless, "POST /api/session/ses_1/interrupt"), 1, "its turn may have begun");
+    assert_eq!(engine.control(&stop), Ok(()));
+    assert!(matches!(engine.call(&sent, &call), PromptAdmission::Rejected { failure: SendFailure::Definite { .. } }));
+    assert_eq!(commands(), 1);
+}
+
+/// A chat `ses_1` in a folder with the command `review`, as a test says what is in it.
+#[derive(Clone, Default)]
+struct ChatNow {
+    messages: Vec<Value>,
+    inbox: Vec<Value>,
+    helpers: Vec<Value>,
+    /// How often a command ran, and what the next one leaves behind.
+    ran: usize,
+    leaves: Vec<Value>,
+    /// It says nothing of its chat.
+    silent: bool,
+}
+
+fn chat_server(chat: &Arc<Mutex<ChatNow>>) -> LoopbackServer {
+    let chat = Arc::clone(chat);
+    LoopbackServer::start(move |request| {
+        let mut chat = chat.lock().unwrap();
+        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        let of = |kind: &str| query.contains(&format!("type={kind}"));
+        match (request.line().split(' ').next().unwrap(), path) {
+            ("POST", "/api/session/ses_1/command") => {
+                chat.ran += 1;
+                let leaves = std::mem::take(&mut chat.leaves);
+                chat.messages.splice(0..0, leaves);
+                Reply::Drop
+            }
+            ("GET", "/api/session/ses_1/message" | "/api/session/ses_1/inbox") if chat.silent => {
+                error(500, "UnknownError")
+            }
+            ("GET", "/api/session/ses_1/message") => {
+                assert!(query.contains("order=desc") && (of("user") || of("synthetic")), "{query}");
+                ok(chat.messages.iter().filter(|message| of(message["type"].as_str().unwrap())).cloned().collect())
+            }
+            ("GET", "/api/session/ses_1/inbox") => ok(chat.inbox.clone().into()),
+            ("GET", "/api/session") => {
+                assert!(query.contains("parentID=ses_1"), "{query}");
+                ok(chat.helpers.clone().into())
+            }
+            _ => folder(request),
+        }
+    })
+}
+
+fn said(id: &str) -> Value {
+    json!({ "id": id, "type": "user", "text": "said" })
+}
+
+/// The engine answers a command with nothing to look it up by, so it is looked for in its chat. Whatever comes of
+/// that, one that ran is not run again, and none is taken for refused.
+#[test]
+fn a_command_whose_answer_is_lost_is_looked_for_and_runs_once() {
+    use codepuppy_session::send_prepared;
+
+    let sent = PromptSubmissionSnapshot { text: String::from("/review"), ..submission() };
+    let chat = Arc::new(Mutex::new(ChatNow { messages: vec![said("msg_0a")], ..ChatNow::default() }));
+    let server = chat_server(&chat);
+    let engine = external(&server);
+    chat.lock().unwrap().leaves = vec![said("msg_0b")];
+    let receipt = send_prepared(&*engine, &sent, None);
+    assert_eq!((receipt.probed, chat.lock().unwrap().ran), (Some(ReconcileOutcome::Accepted), 1));
+    assert!(!receipt.definitely_refused());
+
+    // While the engine does not say what is in the chat, sending it again is no second run.
+    chat.lock().unwrap().silent = true;
+    let earlier = receipt.command.unwrap();
+    let receipt = send_prepared(&*engine, &sent, Some(&earlier));
+    assert_eq!((receipt.probed, receipt.definitely_refused()), (Some(ReconcileOutcome::StillUnknown), false));
+    chat.lock().unwrap().silent = false;
+    let receipt = send_prepared(&*engine, &sent, receipt.command.as_ref());
+    assert_eq!((receipt.probed, chat.lock().unwrap().ran), (Some(ReconcileOutcome::Accepted), 1));
+
+    // Nothing is sent to a chat of which it is not known what it has.
+    chat.lock().unwrap().silent = true;
+    let receipt = send_prepared(&*engine, &sent, None);
+    assert_eq!((receipt.held_back, chat.lock().unwrap().ran), (Some(HeldBack::CommandUnread), 1));
+}
+
+/// What counts as left by a command: a message of the user that this application did not send, a notice that names
+/// it, or the chat of a subagent under its name.
+#[test]
+fn a_command_is_known_by_what_it_left_in_its_chat() {
+    let ours = "msg_01a2961cce80_000000000000001f_000000000009";
+    let notice = |source: &str| json!({ "id": "msg_0n", "type": "synthetic", "metadata": { "source": source } });
+    let queued = |id: &str| json!({ "id": id, "type": "user", "payload": { "text": "said" }, "delivery": "queue" });
+    let kickoff = json!({ "id": "msg_0q", "type": "synthetic", "payload": { "metadata": { "source": "review" } } });
+    let helper = |title: &str| json!({ "id": "ses_helper", "title": title });
+    let before = ChatNow {
+        messages: vec![said("msg_0a")],
+        inbox: vec![queued("msg_0w")],
+        helpers: vec![json!({ "id": "ses_old", "title": "Review" })],
+        ..ChatNow::default()
+    };
+    let with = |change: &dyn Fn(&mut ChatNow)| {
+        let mut chat = before.clone();
+        change(&mut chat);
+        chat
+    };
+    let (found, none) = (ReconcileOutcome::Accepted, ReconcileOutcome::Absent);
+    let cases = [
+        ("nothing", before.clone(), none),
+        ("a message", with(&|chat| chat.messages.insert(0, said("msg_0b"))), found),
+        ("a message of ours", with(&|chat| chat.messages.insert(0, said(ours))), none),
+        ("one that waited before", with(&|chat| chat.messages.insert(0, said("msg_0w"))), none),
+        ("only older ones in sight", with(&|chat| chat.messages.push(said("msg_00"))), none),
+        ("one that waits", with(&|chat| chat.inbox.push(queued("msg_0c"))), found),
+        ("one of ours that waits", with(&|chat| chat.inbox.push(queued(ours))), none),
+        ("its notice", with(&|chat| chat.messages.insert(0, notice("review"))), found),
+        ("its notice that waits", with(&|chat| chat.inbox.push(kickoff.clone())), found),
+        ("a notice of something else", with(&|chat| chat.messages.insert(0, notice("subagent"))), none),
+        ("its subagent", with(&|chat| chat.helpers.insert(0, helper("Review"))), found),
+        ("a subagent of the model", with(&|chat| chat.helpers.insert(0, helper("Look around"))), none),
+        ("an engine that says nothing", with(&|chat| chat.silent = true), ReconcileOutcome::StillUnknown),
+    ];
+    let chat = Arc::new(Mutex::new(before.clone()));
+    let server = chat_server(&chat);
+    let engine = external(&server);
+    let sent = engine.before_command(&submission(), "review").unwrap();
+    for (what, now, outcome) in cases {
+        *chat.lock().unwrap() = now;
+        assert_eq!(engine.probe_command(&submission(), &sent), outcome, "{what}");
+    }
+}
+
+/// An engine that cannot say what a folder has says something else than that there is nothing of the name: only
+/// then the text is a message.
+#[test]
+fn a_call_is_no_text_while_the_engine_does_not_say_what_there_is() {
+    use codepuppy_session::send_prepared;
+
+    let sent = PromptSubmissionSnapshot { text: String::from("/nothing here"), ..submission() };
+    let prompts = |server: &LoopbackServer| count(server, "POST /api/session/ses_1/prompt");
+    for failing in ["/api/command", "/api/skill"] {
+        let server = LoopbackServer::start(move |request| {
+            if request.target.starts_with(failing) { error(500, "UnknownError") } else { folder(request) }
+        });
+        let engine = external(&server);
+        assert_eq!(engine.called(&sent.directory, "nothing", None), Err(CallsUnread), "{failing}");
+        let receipt = send_prepared(&*engine, &sent, None);
+        assert_eq!((receipt.held_back, prompts(&server)), (Some(HeldBack::CommandUnread), 0));
+    }
+    let server = LoopbackServer::start(folder);
+    let engine = external(&server);
+    assert_eq!(engine.called(&sent.directory, "nothing", None), Ok(None));
+    assert_eq!(send_prepared(&*engine, &sent, None).admission, PromptAdmission::Admitted);
+    assert_eq!(prompts(&server), 1);
+}
+
+// ── a chat as a whole ───────────────────────────────────────────────────────────────────────
+
+/// Bodies as the engine of this repository answers them (`packages/schema/src/session-context-usage.ts` and
+/// `packages/protocol/src/groups/session.ts`).
+#[test]
+fn a_chat_says_how_full_it_is_and_gives_all_of_it_out() {
+    use codepuppy_session::record::{ContextGroups, ContextUsage, RecordEntry, RecordPart, SourceKind};
+
+    let info = json!({ "id": "ses_1", "title": "Plans", "time": { "created": 1_000, "updated": 9_000 } });
+    let messages = json!([
+        { "id": "msg_1", "type": "user", "text": "read it", "time": { "created": 1_000 } },
+        { "id": "msg_2", "type": "assistant", "tokens": { "input": 90, "output": 7, "reasoning": 0,
+            "cache": { "read": 3, "write": 0 } }, "content": [
+            { "type": "reasoning", "text": "hm" },
+            { "type": "tool", "id": "call_1", "name": "read", "state": { "status": "completed" } },
+            { "type": "text", "text": "done" },
+        ] },
+        { "id": "msg_3", "type": "idle", "outcome": "success" },
+    ]);
+    let export = json!({ "info": info, "messages": messages });
+    let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+        "/api/experimental/session/ses_1/context/usage" => ok(json!({
+            "window": { "measured": 1_000, "limit": 8_000, "lastOutput": 7, "lastReasoning": 0 },
+            "buckets": [
+                { "id": "baseline", "tokens": 400, "count": 1, "items": [] },
+                { "id": "skills", "tokens": 50, "count": 1, "items": [{ "id": "a", "label": "pdf", "tokens": 50 }] },
+                { "id": "files", "tokens": 100, "count": 1, "items": [] },
+            ],
+        })),
+        "/api/mcp" => ok(json!([
+            { "name": "docs", "status": { "status": "connected" } },
+            { "name": "off", "status": { "status": "disabled" } },
+            { "name": "codepuppy-video", "status": { "status": "connected" } },
+        ])),
+        "/api/experimental/session/ses_1/export" => ok(export.clone()),
+        _ => error(404, "SessionNotFoundError"),
+    });
+    let engine = external(&server);
+    let (chat, directory) = (SessionId::new("ses_1").unwrap(), CanonicalDirectory::new("/work/repo").unwrap());
+    let usage = ContextUsage::of(engine.context_of(&chat, &directory).unwrap(), "");
+    let groups = ContextGroups { rules: 400, skills: 50, conversation: 450, files: 100 };
+    assert_eq!((usage.used, usage.window, usage.groups), (1_000, Some(8_000), groups));
+    let sources: Vec<_> = usage.sources.iter().map(|source| (source.kind, source.name.as_str())).collect();
+    assert_eq!(sources, [(SourceKind::Skill, "pdf"), (SourceKind::Connector, "docs")]);
+
+    let (record, document) = engine.chat_record(&chat).unwrap();
+    let answer = vec![RecordPart::Tool(String::from("read")), RecordPart::Text(String::from("done"))];
+    let entries =
+        [RecordEntry::User(String::from("read it")), RecordEntry::Answer { parts: answer, input: 90, output: 7 }];
+    assert_eq!((record.title.as_str(), record.entries.as_slice()), ("Plans", entries.as_slice()));
+    assert_eq!((record.started_at.epoch_millis(), record.updated_at.epoch_millis()), (1_000, 9_000));
+    let document: Value = serde_json::from_str(&document).unwrap();
+    assert_eq!((&document["session"], &document["messages"]), (&info, &messages));
+    let gone = SessionId::new("ses_2").unwrap();
+    assert_eq!(engine.chat_record(&gone), Err(EngineReadError::SessionNotFound));
+}
+
+// ── what an engine that is gone left ────────────────────────────────────────────────────────
+
+/// `ses_1` as a later engine has it.
+#[derive(Default)]
+struct LeftChat {
+    /// What it lists as running of its background work.
+    work: Vec<Value>,
+    /// Its last turn has no end, and two of its calls were at work.
+    is_open: bool,
+    is_active: bool,
+    takes_no_note: bool,
+    inbox: Vec<Value>,
+    notes: Vec<Value>,
+}
+
+fn left_chat(chat: &Arc<Mutex<LeftChat>>) -> LoopbackServer {
+    let chat = Arc::clone(chat);
+    LoopbackServer::start(move |request| {
+        let mut chat = chat.lock().unwrap();
+        let line = request.line();
+        match line.split('?').next().unwrap() {
+            "GET /api/session/ses_1" => {
+                let time = if chat.is_open { json!({ "busy": 5, "idle": 3 }) } else { json!({ "busy": 5, "idle": 6 }) };
+                ok(json!({ "id": "ses_1", "time": time }))
+            }
+            "GET /api/session/active" => ok(if chat.is_active { json!({ "ses_1": {} }) } else { json!({}) }),
+            "GET /api/experimental/job" => ok(chat.work.clone().into()),
+            "GET /api/session/ses_1/inbox" => ok(chat.inbox.clone().into()),
+            "GET /api/session/ses_1/message" => {
+                let call = |id: &str, name: &str, status: &str| json!({ "type": "tool", "id": id, "name": name, "state": { "status": status, "input": {} } });
+                let ended = [call("call_0", "read", "completed"), call("call_1", "edit", "streaming")];
+                let begun = [call("call_2", "shell", "running"), call("call_3", "write", "running")];
+                let calls: Vec<Value> =
+                    if chat.is_open { ended.into_iter().chain(begun).collect() } else { ended.into() };
+                ok(json!([{ "id": "msg_a1", "type": "assistant", "content": calls }]))
+            }
+            "POST /api/session/ses_1/synthetic" if chat.takes_no_note => error(500, "UnknownError"),
+            "POST /api/session/ses_1/synthetic" => {
+                let note = request.json();
+                // One it has is the same one.
+                if !chat.notes.iter().any(|known| known["id"] == note["id"]) {
+                    chat.inbox.push(json!({ "id": note["id"], "type": "synthetic" }));
+                    chat.notes.push(note.clone());
+                }
+                ok(note)
+            }
+            "POST /api/session/ses_1/prompt" => admitted(request),
+            _ => no_content(),
+        }
+    })
+}
+
+/// As the engine lists them (`packages/schema/src/job.ts`).
+fn left_command(persistent: bool) -> Value {
+    json!({ "kind": "shell", "id": "sh_1", "sessionID": "ses_1", "status": "running", "time": { "started": 7 },
+        "shellID": "sh_1", "command": "bun run build", "persistent": persistent })
+}
+
+fn left_subagent() -> Value {
+    json!({ "kind": "subagent", "id": "ses_2", "sessionID": "ses_1", "status": "running", "time": { "started": 8 },
+        "childSessionID": "ses_2", "agent": "general", "description": "look around" })
+}
+
+/// How the prompt that was sent last goes out, and what was written before it.
+fn sent_last(server: &LoopbackServer) -> (Value, Vec<String>) {
+    let requests = server.requests();
+    let prompt = requests.iter().rfind(|request| request.target.ends_with("/prompt")).unwrap().json();
+    let writes = requests.iter().map(Request::line).filter(|line| !line.starts_with("GET ")).collect();
+    (prompt["delivery"].clone(), writes)
+}
+
+/// The model was told to wait for what runs in the background and not to ask, and hears of a call that was cut off only
+/// that it was interrupted. With the next message, in one go, it hears that nobody knows what became of either.
+#[test]
+fn what_an_engine_left_is_told_with_the_next_message() {
+    let left = LeftChat { work: vec![left_command(false), left_subagent()], is_open: true, ..LeftChat::default() };
+    let chat = Arc::new(Mutex::new(left));
+    let server = left_chat(&chat);
+    let engine = external(&server);
+    engine.look_for_left_work();
+    let note = "POST /api/session/ses_1/synthetic";
+    let prompt = "POST /api/session/ses_1/prompt";
+    assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+    let (delivery, writes) = sent_last(&server);
+    assert_eq!((delivery, writes), (json!("steer"), [note, note, note, prompt].map(str::to_owned).to_vec()));
+
+    let notes = chat.lock().unwrap().notes.clone();
+    let ids: Vec<_> = notes.iter().map(|note| note["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["msg_left_7_sh_1", "msg_left_8_ses_2", "msg_left_a1"]);
+    let says = |at: usize, words: &[&str]| {
+        let said = notes[at]["text"].as_str().unwrap();
+        words.iter().for_each(|word| assert!(said.contains(word), "{word} is not in {said}"));
+    };
+    says(0, &["<background-result kind=\"shell\" id=\"sh_1\" state=\"unknown\">", "nobody knows what became of it"]);
+    says(1, &["kind=\"subagent\" sessionID=\"ses_2\" state=\"unknown\"", "call subagent again with this sessionID"]);
+    says(2, &["ran: shell, write.", "nobody knows what became of them"]);
+    for note in &notes {
+        // None of them asks the model anything by itself, and the page shows none.
+        assert_eq!((&note["resume"], note.get("description")), (&json!(false), None));
+    }
+
+    // The engine gave them to the model. Asked once more it has them already, and then nobody asks again.
+    (chat.lock().unwrap().inbox, chat.lock().unwrap().is_open) = (Vec::new(), false);
+    for told_again in [2, 0] {
+        let before = count(&server, note);
+        assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+        assert_eq!((sent_last(&server).0, count(&server, note) - before), (json!("queue"), told_again));
+    }
+    assert_eq!(chat.lock().unwrap().notes.len(), 3);
+}
+
+/// What the user sent before goes out first, so it is what the notes go along with. A chat that works hears nothing
+/// now, and an engine that takes no note still gets the message.
+#[test]
+fn a_note_on_what_was_left_neither_overtakes_nor_holds_back_a_message() {
+    let sends = |chat: LeftChat| {
+        let server = left_chat(&Arc::new(Mutex::new(chat)));
+        let engine = external(&server);
+        engine.look_for_left_work();
+        assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+        sent_last(&server)
+    };
+    let (note, prompt) = ("POST /api/session/ses_1/synthetic", "POST /api/session/ses_1/prompt");
+    let work = || vec![left_subagent()];
+    let inbox = ["msg_b", "msg_c"].map(|id| json!({ "id": id, "type": "user", "delivery": "queue" })).to_vec();
+    let steers = "PATCH /api/session/ses_1/inbox/msg_b";
+    for (name, chat, delivery, writes) in [
+        ("nothing was left", LeftChat::default(), "queue", vec![prompt]),
+        ("alone", LeftChat { work: work(), ..LeftChat::default() }, "steer", vec![note, prompt]),
+        ("behind others", LeftChat { work: work(), inbox, ..LeftChat::default() }, "queue", vec![note, steers, prompt]),
+        ("at work", LeftChat { work: work(), is_active: true, ..LeftChat::default() }, "queue", vec![prompt]),
+        ("a turn that runs", LeftChat { is_open: true, is_active: true, ..LeftChat::default() }, "queue", vec![prompt]),
+        ("no note", LeftChat { work: work(), takes_no_note: true, ..LeftChat::default() }, "queue", vec![note, prompt]),
+    ] {
+        let expected: Vec<String> = writes.into_iter().map(str::to_owned).collect();
+        assert_eq!(sends(chat), (json!(delivery), expected), "{name}");
+    }
+}
+
+/// A message that waited goes on in the chat of an engine that is gone: by itself, sent at once, or behind the sum the
+/// user has made of the chat. It goes to the model in one go with what became of the work, like any other one. A sum
+/// is no message: with none waiting nothing asks the model, and the next one tells it, though nothing in the chat says
+/// any more that a turn was cut off.
+#[test]
+fn whatever_goes_on_first_in_a_chat_an_engine_left_tells_what_became_of_its_work() {
+    let (note, end) = ("POST /api/session/ses_1/synthetic", "POST /api/session/ses_1/interrupt?resume=true");
+    let (sum, prompt) = ("POST /api/session/ses_1/compact", "POST /api/session/ses_1/prompt");
+    let steers = |id: &str| format!("PATCH /api/session/ses_1/inbox/{id}");
+    let waits = |ids: &[&str]| -> Vec<Value> {
+        ids.iter().map(|id| json!({ "id": id, "type": "user", "delivery": "queue" })).collect()
+    };
+    let left = |waiting: &[&str], is_active: bool| {
+        let (work, inbox) = (vec![left_subagent()], waits(waiting));
+        let chat = LeftChat { work, inbox, is_open: true, is_active, ..LeftChat::default() };
+        let chat = Arc::new(Mutex::new(chat));
+        let server = left_chat(&chat);
+        let engine = external(&server);
+        engine.look_for_left_work();
+        (chat, server, engine)
+    };
+    let (session, directory) = (SessionId::new("ses_1").unwrap(), CanonicalDirectory::new("/work/repo").unwrap());
+    let compact = EngineControl::Compact { session, directory, tier: None };
+    let said = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>();
+
+    let (_, server, engine) = left(&["msg_0", "msg_1"], false);
+    assert_eq!(engine.control(&send_now(None, false)), Ok(()));
+    assert_eq!(writes(&server), said(&[note, note, &steers("msg_1")]), "nothing runs that had to be ended");
+    let (_, server, engine) = left(&["msg_1"], true);
+    assert_eq!(engine.control(&send_now(None, false)), Ok(()));
+    assert_eq!(writes(&server), said(&[end, &steers("msg_1")]), "what runs was told as it began");
+
+    let (_, server, engine) = left(&["msg_0", "msg_1"], false);
+    assert_eq!(engine.control(&compact), Ok(()));
+    assert_eq!(writes(&server), said(&[note, note, sum, &steers("msg_0")]), "the first of them goes out behind it");
+    let (chat, server, engine) = left(&[], false);
+    assert_eq!(engine.control(&compact), Ok(()));
+    assert_eq!(writes(&server), said(&[sum]), "nothing is there that a turn could begin with");
+    // The engine worked, so no turn of the chat is open any more.
+    chat.lock().unwrap().is_open = false;
+    assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+    assert_eq!(sent_last(&server), (json!("steer"), said(&[sum, note, note, prompt])));
+    let told: Vec<_> = chat.lock().unwrap().notes.iter().map(|note| note["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(told, ["msg_left_8_ses_2", "msg_left_a1"]);
+}
+
+/// A chat that waits for what will not come says that it was cut off, until it was told. What the user goes on using
+/// is waited for by nobody.
+#[test]
+fn a_chat_that_waits_for_work_of_an_engine_that_is_gone_was_cut_off() {
+    use codepuppy_session::timeline::HistoryExecution;
+    let execution = |work: Value, told: Option<&'static str>, begun_here: bool| {
+        let messages: Vec<Value> =
+            told.map(|id| json!({ "id": id, "type": "synthetic", "text": "x" })).into_iter().collect();
+        let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+            "/api/experimental/job" if begun_here => ok(json!([])),
+            "/api/experimental/job" => ok(json!([work])),
+            "/api/session/ses_1/message" => Reply::Json(200, json!({ "data": messages, "cursor": {} })),
+            "/api/session/ses_1/inbox" => ok(json!([])),
+            "/api/session/ses_1" => ok(json!({ "id": "ses_1", "time": { "busy": 5, "idle": 6 } })),
+            _ => ok(json!({})),
+        });
+        let engine = external(&server);
+        engine.look_for_left_work();
+        engine.fetch_history_snapshot(&SessionId::new("ses_1").unwrap()).unwrap().execution
+    };
+    assert_eq!(execution(left_subagent(), None, false), HistoryExecution::CutOff);
+    assert_eq!(execution(left_command(false), None, false), HistoryExecution::CutOff);
+    assert_eq!(execution(left_subagent(), Some("msg_left_8_ses_2"), false), HistoryExecution::Idle, "it was told");
+    assert_eq!(
+        execution(left_subagent(), Some("msg_left_4_ses_2"), false),
+        HistoryExecution::CutOff,
+        "of another time"
+    );
+    assert_eq!(execution(left_command(true), None, false), HistoryExecution::Idle, "the user goes on using it");
+    assert_eq!(execution(left_subagent(), None, true), HistoryExecution::Idle, "this engine runs it");
+    let mut of_another = left_subagent();
+    of_another["sessionID"] = json!("ses_3");
+    assert_eq!(execution(of_another, None, false), HistoryExecution::Idle, "another chat waits for it");
 }

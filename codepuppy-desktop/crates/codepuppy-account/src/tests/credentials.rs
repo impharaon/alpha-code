@@ -18,7 +18,7 @@ fn a_bundle_must_carry_exactly_the_route_purposes() {
     let mut missing = issued("a", at(60_000), false);
     missing.platform.remove(&PlatformPurposeScope::CloudRead);
     assert_eq!(
-        CredentialTable::from_issued(missing),
+        CredentialTable::from_issued(missing, at(0)),
         Err(CredentialError::MissingPurpose(PlatformPurposeScope::CloudRead))
     );
     let mut extra = issued("a", at(60_000), false);
@@ -26,19 +26,35 @@ fn a_bundle_must_carry_exactly_the_route_purposes() {
         .platform
         .insert(PlatformPurposeScope::AccountKeysManage, AccessToken::new(secret("keys"), at(60_000)).unwrap());
     assert_eq!(
-        CredentialTable::from_issued(extra),
+        CredentialTable::from_issued(extra, at(0)),
         Err(CredentialError::UnexpectedPurpose(PlatformPurposeScope::AccountKeysManage))
     );
     let mut no_refresh = issued("a", at(60_000), false);
     no_refresh.refresh_token = secret("  ");
-    assert_eq!(CredentialTable::from_issued(no_refresh), Err(CredentialError::EmptyRefreshToken));
+    assert_eq!(CredentialTable::from_issued(no_refresh, at(0)), Err(CredentialError::EmptyRefreshToken));
     assert_eq!(AccessToken::new(secret(""), at(1)), Err(CredentialError::EmptyAccessToken));
-    assert!(CredentialTable::from_issued(issued("a", at(60_000), true)).is_ok());
+    assert!(CredentialTable::from_issued(issued("a", at(60_000), true), at(0)).is_ok());
+}
+
+/// The issuer goes by its own clock. How long a token is good for is what it says, and not until when.
+#[test]
+fn a_token_ends_by_the_clock_of_the_machine_that_received_it() {
+    for received in [-86_400_000, 0, 1_200_000] {
+        let mut answer = issued("a", at(900_000), true);
+        let invoke = PlatformPurposeScope::ModelInvoke;
+        answer.platform.insert(invoke, AccessToken::new(secret("short"), at(300_000)).unwrap());
+        let table = CredentialTable::from_issued(answer, at(received)).unwrap();
+        let ends = [(platform(PlatformPurposeScope::AccountRead), 900_000), (platform(invoke), 300_000)];
+        for (purpose, after) in ends.into_iter().chain([(TokenPurpose::ArchiveAccess, 900_000)]) {
+            assert!(table.token_for(purpose, at(received + after - 1)).is_ok(), "{received} {purpose:?}");
+            assert_eq!(table.token_for(purpose, at(received + after)), Err(CredentialError::Expired(purpose)));
+        }
+    }
 }
 
 #[test]
 fn every_purpose_reaches_only_its_own_token() {
-    let table = CredentialTable::from_issued(issued("a", at(60_000), true)).unwrap();
+    let table = CredentialTable::from_issued(issued("a", at(60_000), true), at(0)).unwrap();
     for scope in PlatformPurposeScope::ROUTE_BUNDLE {
         let token = table.token_for(platform(scope), at(0)).unwrap();
         assert_eq!(token.access_token.expose_secret(), &format!("a-{}", scope.wire()));
@@ -49,7 +65,7 @@ fn every_purpose_reaches_only_its_own_token() {
     // never substituted by a gateway token.
     let gateway = table.token_for(platform(PlatformPurposeScope::ModelInvoke), at(0)).unwrap();
     assert_ne!(gateway, archive);
-    let without_archive = CredentialTable::from_issued(issued("a", at(60_000), false)).unwrap();
+    let without_archive = CredentialTable::from_issued(issued("a", at(60_000), false), at(0)).unwrap();
     assert_eq!(
         without_archive.token_for(TokenPurpose::ArchiveAccess, at(0)),
         Err(CredentialError::NotHeld(TokenPurpose::ArchiveAccess))
@@ -64,7 +80,7 @@ fn every_purpose_reaches_only_its_own_token() {
 
 #[test]
 fn expiry_is_fail_closed_at_the_expiry_instant() {
-    let table = CredentialTable::from_issued(issued("a", at(60_000), true)).unwrap();
+    let table = CredentialTable::from_issued(issued("a", at(60_000), true), at(0)).unwrap();
     let purpose = platform(PlatformPurposeScope::CloudDispatch);
     assert!(table.token_for(purpose, at(59_999)).is_ok());
     assert_eq!(table.token_for(purpose, at(60_000)), Err(CredentialError::Expired(purpose)));
@@ -164,7 +180,7 @@ fn runtime_injection_names_are_refused_for_environment_secrets() {
 
 #[test]
 fn debug_output_of_credential_material_is_redacted() {
-    let table = CredentialTable::from_issued(issued("leak", at(60_000), true)).unwrap();
+    let table = CredentialTable::from_issued(issued("leak", at(60_000), true), at(0)).unwrap();
     let pkce = PkceChallengeState::new(String::from("nonce"), secret(VERIFIER), at(0), Some(1)).unwrap();
     let mut keys = ByokKeyTable::default();
     keys.set(ProviderId::new("openai").unwrap(), secret("leak-byok")).unwrap();

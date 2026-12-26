@@ -7,9 +7,10 @@ import type { UserConfig } from "electron-vite"
 import { build as viteBuild } from "vite"
 import { buildIdentityDefine } from "./build-identity"
 import { packageManagerScannerCode } from "../../ext/scripts/package-manager-build"
-import { nodePtyPackage, resolveMacTargetArch, resolveTargetArch } from "./target-arch"
+import { resolveTargetArch } from "../../ext/scripts/program-artifacts"
+import { nodePtyPackage, resolveMacTargetArch } from "./target-arch"
 
-import type { DesktopTarget } from "./bundled-runtimes.manifest.ts"
+import type { DesktopTarget } from "../../ext/host/shared/desktop-target.ts"
 export type { DesktopTarget }
 export type BuildChannel = "dev" | "beta" | "prod"
 export type BuildEnvironment = "dev" | "staging" | "prod"

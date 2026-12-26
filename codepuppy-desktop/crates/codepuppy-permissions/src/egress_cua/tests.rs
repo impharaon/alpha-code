@@ -86,7 +86,7 @@ fn changing_or_revoking_a_rule_returns_exactly_the_leases_to_tear_down() {
     // A port-specific ask ends only the rule-based tunnel on that port.
     assert_eq!(policy.set_rule(site("example.com", Some(8443), RuleEffect::Ask)), [lease(2)]);
     // Revoking the host-wide allow ends the remaining rule-based tunnel, not approved ones.
-    assert_eq!(policy.revoke_rule("EXAMPLE.com", None).unwrap(), [lease(1)]);
+    assert_eq!(policy.revoke_rule(&site("EXAMPLE.com", None, RuleEffect::Allow)), [lease(1)]);
     // A deny ends every tunnel to the host, approved ones included.
     assert_eq!(policy.set_rule(site("example.com", None, RuleEffect::Deny)), [lease(4)]);
     assert_eq!(policy.set_rule(site("other.test", None, RuleEffect::Allow)), Vec::<LeaseId>::new());
@@ -97,19 +97,20 @@ fn changing_or_revoking_a_rule_returns_exactly_the_leases_to_tear_down() {
 }
 
 #[test]
-fn an_approval_covers_its_destination_until_the_host_is_withdrawn() {
+fn an_approval_covers_its_destination_until_its_site_is_withdrawn() {
     let clock = clock();
-    let mut policy = EgressPolicy::new(fence(1), [site("example.com", None, RuleEffect::Allow)], PASS_MILLIS).unwrap();
-    admitted(&mut policy, 1, &to("example.com", 443), &clock);
-    assert!(!policy.is_approved(&to("example.com", 443)), "a remembered site is a rule, not an approval");
+    let example = EgressSiteRule::whole_site("Example.com").unwrap();
+    let mut policy = EgressPolicy::new(fence(1), [example.clone()], PASS_MILLIS).unwrap();
+    admitted(&mut policy, 1, &to("www.example.com", 443), &clock);
+    assert!(!policy.is_approved(&to("www.example.com", 443)), "a remembered site is a rule, not an approval");
     policy.approve_once(lease(2), &to("once.test", 443), decision("dec_2"), &fence(1), &clock).unwrap();
     policy.approve_once(lease(3), &to("example.com", 9000), decision("dec_3"), &fence(1), &clock).unwrap();
     assert!(policy.is_approved(&to("once.test", 443)));
     assert!(!policy.is_approved(&to("once.test", 80)), "another port was never shown");
 
-    let mut ended = policy.withdraw_host("Example.com").unwrap();
+    let mut ended = policy.withdraw_site(&example);
     ended.sort();
-    assert_eq!(ended, [lease(1), lease(3)], "the rule and the approvals of the host, nothing else");
+    assert_eq!(ended, [lease(1), lease(3)], "the rule and the approvals of the site, nothing else");
     assert!(policy.rules().is_empty() && policy.is_approved(&to("once.test", 443)));
     policy.advance_fence(fence(2));
     assert!(!policy.is_approved(&to("once.test", 443)), "an approval ends with its identity");
@@ -258,4 +259,40 @@ fn revocation_is_immediate_and_grants_never_survive_a_restart() {
     assert_eq!(restarted.grants().count(), 0);
     let mut restarted = restarted;
     assert_eq!(restarted.authorize(lease(7), &moved, &clock), Err(ComputerUseError::NoGrant));
+}
+
+#[test]
+fn session_indexed_computer_use_grants_isolate_chats_prefer_session_scope_and_revoke_cleanly() {
+    let clock = clock();
+    let mut grants = ComputerUseGrants::new(fence(1));
+    let (ses_a, ses_b) = (SessionId::new("ses_a").unwrap(), SessionId::new("ses_b").unwrap());
+
+    assert_eq!(grants.authorize(&ses_a, &clock), Err(ComputerUseError::NoGrant));
+    let once_lease = grants.grant(&ses_a, &ApprovalScope::Once, confirmation("d1"), &fence(1), &clock).unwrap();
+    assert!(once_lease.is_some());
+    assert!(!grants.session_allowed(&ses_a, &clock));
+    assert_eq!(grants.authorize(&ses_b, &clock), Err(ComputerUseError::NoGrant), "isolated per chat");
+    assert_eq!(grants.authorize(&ses_a, &clock), Ok(()));
+    assert_eq!(grants.authorize(&ses_a, &clock), Err(ComputerUseError::NoGrant), "once is consumed");
+
+    // Session grant takes precedence over an unconsumed Once grant and deduplicates repeated grants.
+    grants.grant(&ses_a, &ApprovalScope::Once, confirmation("d2"), &fence(1), &clock).unwrap();
+    let ses_lease = grants.grant(&ses_a, &ApprovalScope::Session, confirmation("d3"), &fence(1), &clock).unwrap();
+    assert!(ses_lease.is_some() && grants.session_allowed(&ses_a, &clock));
+    assert_eq!(grants.grant(&ses_a, &ApprovalScope::Session, confirmation("d4"), &fence(1), &clock), Ok(None));
+    assert_eq!((grants.authorize(&ses_a, &clock), grants.authorize(&ses_a, &clock)), (Ok(()), Ok(())));
+
+    // Explicit lease rollback, emergency stop, screen lock and fence advance end grants immediately.
+    let rolled_back =
+        grants.grant(&ses_b, &ApprovalScope::Session, confirmation("d5"), &fence(1), &clock).unwrap().unwrap();
+    assert!(grants.revoke(rolled_back) && !grants.session_allowed(&ses_b, &clock));
+    assert_eq!(grants.stop(), 2);
+    assert!(!grants.session_allowed(&ses_a, &clock));
+
+    grants.grant(&ses_a, &ApprovalScope::Session, confirmation("d6"), &fence(1), &clock).unwrap();
+    assert_eq!(grants.screen(ScreenSignal::Locked), 1);
+    assert_eq!(grants.screen(ScreenSignal::Visible), 0);
+    grants.grant(&ses_a, &ApprovalScope::Session, confirmation("d7"), &fence(1), &clock).unwrap();
+    assert_eq!(grants.fence_changed(&fence(2)), 1);
+    assert_eq!(grants.authorize(&ses_a, &clock), Err(ComputerUseError::NoGrant));
 }

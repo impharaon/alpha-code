@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,10 +13,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, PackageId, ServerConnectionKey, ServerEndpoint,
-    ServerOwner, SessionId, WindowId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, PackageId, ServerConnectionKey,
+    ServerEndpoint, ServerOwner, SessionId, WindowId, WorkspaceId,
 };
-use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{IdMintPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseOwner, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope};
@@ -26,18 +27,20 @@ use codepuppy_engine::{
 };
 use codepuppy_extensions::definition::{LoginNeed, connector_definitions};
 use codepuppy_platform::BrowserError;
-use codepuppy_session::{HistorySnapshot, PromptTransportPort};
+use codepuppy_session::{DraftKey, EngineControl, EngineControlPort, HistorySnapshot, PromptTransportPort, SendNow};
 use codepuppy_storage::runtime_snapshot::{RuntimeEntry, RuntimePackage};
 use serde_json::json;
 
+use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
     ConnectorSignIns, ConnectorTurn,
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
+use codepuppy_desktop::composition::egress::{EgressListener, KnownDestinations};
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
-    LazyEngine,
+    Aspect, EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
+    EngineStart, LazyEngine,
 };
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, ResourceKey, ScopeField};
 use codepuppy_desktop::runtime::{
@@ -46,7 +49,13 @@ use codepuppy_desktop::runtime::{
 };
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
-use codepuppy_platform::{BrowserOpener, HttpUrl};
+use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
+use codepuppy_extensions::reach::ConnectorService;
+use codepuppy_extensions::standing::Works;
+use codepuppy_permissions::egress_cua::EgressDestination;
+use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, ProxyFence};
+use codepuppy_platform::{BrowserOpener, HttpUrl, OsSecretSource};
+use codepuppy_storage::PolicyJsonStores;
 use codepuppy_storage::runtime_snapshot::RuntimeScope;
 use serde_json::Value;
 
@@ -61,8 +70,10 @@ const NOWHERE: &str = "http://127.0.0.1:1/codepuppy-mcp-disabled";
 struct Said {
     /// The connector's state; empty while the engine does not list it.
     state: &'static str,
-    /// The state a request to connect leads to.
+    /// The state a request to connect leads to; empty where the engine refuses one.
     connects_to: &'static str,
+    /// What the engine says about a connector that is not connected.
+    why: &'static str,
     /// The states of the sign-in, one for each time it is asked; the last one stays.
     sign_in: Vec<&'static str>,
     /// The connector is a process of the engine's: there is no service to sign in with.
@@ -76,6 +87,8 @@ struct Said {
     /// The connectors that are processes of the engine's, when it is asked about those.
     runs: Option<Runs>,
     done: Vec<String>,
+    /// The folders the things in `done` were asked for in; empty where none was named.
+    done_in: Vec<String>,
 }
 
 /// The processes an engine runs in the folders it has open, as `packages/core/src/mcp/index.ts` goes about
@@ -91,10 +104,29 @@ struct Runs {
     fails: bool,
     /// By folder and name: its definition and state.
     held: BTreeMap<(String, String), (Value, &'static str)>,
+    /// Optional error message per `(folder, name)` when its state is `"failed"`.
+    held_errors: BTreeMap<(String, String), &'static str>,
+    /// State assigned on `PUT` instead of `"connected"` when set.
+    put_starts_as: Option<&'static str>,
+    /// Drops the TCP response without replying on the next `GET /api/mcp` after a `PUT`.
+    drop_get_after_put: bool,
+    /// Drops the TCP response without replying on the next `PUT` (after applying it when `apply` is true).
+    drop_put_answer: Option<bool>,
+    /// Drops the TCP response without replying on the next `POST .../connect`, transitioning the entry
+    /// to `(state, error)` on the engine.
+    drop_connect_answer_as: Option<(&'static str, &'static str)>,
+    /// Number of upcoming `DELETE` calls that leave the entry still listed in `held`.
+    keep_on_delete: usize,
+    /// Active local processes currently running per `(folder, name)`, and highest observed concurrency.
+    live_local: BTreeMap<(String, String), usize>,
+    max_concurrent_local: usize,
+    /// Set by `answer` when the TCP connection should be closed without writing an HTTP response.
+    drop_response: bool,
 }
 
 impl Runs {
     fn answer(&mut self, line: &str, body: &Value, done: &mut Vec<String>) -> Option<Value> {
+        self.drop_response = false;
         let (path, folder) = line.split_once("?location%5Bdirectory%5D=").unwrap_or((line, ""));
         let folder = folder.replace("%2F", "/");
         // How a client finds out whether it speaks to the engine it means.
@@ -125,9 +157,21 @@ impl Runs {
             return Some(json!({ "data": [] }));
         }
         if path == "GET /api/mcp" {
+            if self.drop_get_after_put && !self.held.is_empty() {
+                self.drop_get_after_put = false;
+                self.drop_response = true;
+                return None;
+            }
             let here = self.held.iter().filter(|((of, _), _)| *of == folder);
-            let listed: Vec<_> =
-                here.map(|((_, name), (_, state))| json!({ "name": name, "status": { "status": state } })).collect();
+            let listed: Vec<_> = here
+                .map(|(key @ (_, name), (_, state))| {
+                    let mut status = json!({ "status": state });
+                    if let Some(error) = self.held_errors.get(key) {
+                        status["error"] = json!(error);
+                    }
+                    json!({ "name": name, "status": status })
+                })
+                .collect();
             return Some(json!({ "data": listed }));
         }
         let (verb, rest) = path.split_once(" /api/experimental/mcp/")?;
@@ -136,15 +180,55 @@ impl Runs {
         done.push(format!("{} {name} in {folder}", if act.is_empty() { verb } else { act }));
         match (verb, act) {
             ("PUT", "") => {
-                let config = body["config"].clone();
-                if self.held.get(&key).is_none_or(|(held, _)| *held != config) {
-                    self.held.insert(key, (config, "connected"));
+                let drop_put = self.drop_put_answer.take();
+                let should_apply = drop_put.unwrap_or(true);
+                if should_apply {
+                    let config = body["config"].clone();
+                    let initial = self.put_starts_as.unwrap_or("connected");
+                    let is_local = config.get("type").and_then(Value::as_str) != Some("remote");
+                    if self.held.get(&key).is_none_or(|(held, _)| *held != config) {
+                        if is_local && initial == "connected" {
+                            let count = self.live_local.entry(key.clone()).or_insert(0);
+                            *count += 1;
+                            self.max_concurrent_local = self.max_concurrent_local.max(*count);
+                        }
+                        self.held_errors.remove(&key);
+                        self.held.insert(key, (config, initial));
+                    }
+                }
+                if drop_put.is_some() {
+                    self.drop_response = true;
+                    return None;
                 }
             }
-            ("DELETE", "") => drop(self.held.remove(&key)?),
-            ("POST", "connect") => self.held.get_mut(&key)?.1 = "connected",
+            ("DELETE", "") => {
+                if self.keep_on_delete > 0 {
+                    self.keep_on_delete -= 1;
+                } else {
+                    self.live_local.remove(&key);
+                    self.held_errors.remove(&key);
+                    drop(self.held.remove(&key)?);
+                }
+            }
+            ("POST", "connect") => {
+                if let Some((state, error)) = self.drop_connect_answer_as.take() {
+                    self.held.get_mut(&key)?.1 = state;
+                    if !error.is_empty() {
+                        self.held_errors.insert(key, error);
+                    }
+                    self.drop_response = true;
+                    return None;
+                }
+                self.held_errors.remove(&key);
+                self.held.get_mut(&key)?.1 = "connected";
+            }
             ("POST", "disconnect") if self.keeps.contains(&folder.as_str()) => return None,
-            ("POST", "disconnect") => self.held.get_mut(&key)?.1 = "disabled",
+            ("POST", "disconnect") => {
+                if self.keep_on_delete == 0 {
+                    self.live_local.remove(&key);
+                }
+                self.held.get_mut(&key)?.1 = "disabled";
+            }
             _ => return None,
         }
         Some(Value::Null)
@@ -163,9 +247,10 @@ impl Said {
         if let Some(runs) = &mut self.runs {
             return runs.answer(line, body, &mut self.done);
         }
-        let (path, _) = line.split_once('?').unwrap_or((line, ""));
+        let (path, place) = line.split_once('?').unwrap_or((line, ""));
         if !path.starts_with("GET") {
             self.done.push(path.to_owned());
+            self.done_in.push(place.trim_start_matches("location%5Bdirectory%5D=").replace("%2F", "/"));
         }
         Some(match path {
             "GET /api/debug/location" => json!([{ "directory": "/work" }]),
@@ -173,7 +258,7 @@ impl Said {
             "GET /api/plugin" => json!({ "data": [{ "id": "codepuppy.ext" }] }),
             "GET /api/mcp" if self.state.is_empty() => json!({ "data": [] }),
             "GET /api/mcp" => {
-                let status = json!({ "status": self.state, "error": "said by the engine" });
+                let status = json!({ "status": self.state, "error": self.why });
                 let mut listed = json!({ "name": "notes", "status": status });
                 if !self.local {
                     listed["integrationID"] = json!("mcp_1");
@@ -198,6 +283,7 @@ impl Said {
                 self.address = address.to_owned();
                 Value::Null
             }
+            "POST /api/experimental/mcp/notes/connect" if self.connects_to.is_empty() => return None,
             "POST /api/experimental/mcp/notes/connect" => {
                 self.state = self.connects_to;
                 Value::Null
@@ -236,6 +322,8 @@ struct Engine {
     stale: AtomicU64,
     /// How often somebody who can wait for a later one asked for it.
     looks: AtomicU64,
+    /// How it is with every application of this computer.
+    app: Mutex<Option<AppState>>,
 }
 
 impl Engine {
@@ -250,6 +338,7 @@ impl Engine {
             starts: AtomicU64::new(0),
             stale: AtomicU64::new(0),
             looks: AtomicU64::new(0),
+            app: Mutex::default(),
         });
         let served = Arc::downgrade(&engine);
         thread::spawn(move || {
@@ -274,7 +363,15 @@ impl Engine {
                 let Some(engine) = served.upgrade() else { return };
                 let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let answer = engine.said.lock().unwrap().answer(&line, &body);
+                let (answer, drop_response) = {
+                    let mut said = engine.said.lock().unwrap();
+                    let answer = said.answer(&line, &body);
+                    let drop_response = said.runs.as_ref().is_some_and(|runs| runs.drop_response);
+                    (answer, drop_response)
+                };
+                if drop_response {
+                    continue;
+                }
                 let status = if answer.is_some() { "200 OK" } else { "404 Not Found" };
                 let body =
                     answer.filter(|answer| !answer.is_null()).map_or_else(String::new, |answer| answer.to_string());
@@ -289,6 +386,13 @@ impl Engine {
 
     fn done(&self) -> Vec<String> {
         std::mem::take(&mut self.said.lock().unwrap().done)
+    }
+
+    /// Whether the connector `name` is connected somewhere.
+    fn runs_one(&self, name: &str) -> bool {
+        let said = self.said.lock().unwrap();
+        let Some(runs) = &said.runs else { return said.state == "connected" };
+        runs.held.iter().any(|((_, own), (_, state))| own == name && *state == "connected")
     }
 }
 
@@ -344,17 +448,20 @@ impl EngineActivatorPort for Engine {
 
     fn disconnect_engine(&self, _: EngineInstanceId) {}
 
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+    fn refresh_models(&self, _: EngineInstanceId) {
         self.looks.fetch_add(1, Ordering::SeqCst);
-        !self.has_a_folder_taken_back(instance)
+    }
+
+    fn app_state(&self, _: EngineInstanceId, _: &NeededApp<'_>) -> Option<AppState> {
+        self.app.lock().unwrap().clone()
     }
 
     fn folder_taken_back(&self) {
         self.stale.store(self.starts.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
-    fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
-        instance.0 <= self.stale.load(Ordering::SeqCst)
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        aspect == Aspect::Folders && instance.0 <= self.stale.load(Ordering::SeqCst)
     }
 }
 
@@ -369,6 +476,7 @@ impl BrowserOpener for Engine {
 struct Desk {
     connectors: Arc<EngineConnectors>,
     engine: Arc<LazyEngine>,
+    egress: Option<Arc<EgressDesk>>,
     root: PathBuf,
 }
 
@@ -384,15 +492,19 @@ fn entry() -> Value {
 }
 
 fn desk(name: &str, engine: &Arc<Engine>) -> Desk {
+    desk_with(name, engine, |_| None)
+}
+
+/// [`desk`] whose connections leave through what `egress` makes of the policy documents.
+fn desk_with(
+    name: &str,
+    engine: &Arc<Engine>,
+    egress: impl FnOnce(PolicyJsonStores) -> Option<Arc<EgressDesk>>,
+) -> Desk {
     let checkout = Sha256Digest::hash_bytes(env!("CARGO_MANIFEST_DIR").as_bytes()).to_string();
     let root = std::env::temp_dir().join(format!("cp-connectors-{}-{name}", &checkout[..12]));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.clone()).unwrap() };
     let composition = codepuppy_desktop::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-    let snapshot = json!({ "packages": [{ "packageId": PACKAGE, "scope": "global",
-        "entries": [{ "entry": entry(), "hostName": "notes" }] }] });
-    let path = composition.layout.path(LayoutKey::RuntimeSnapshot);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, snapshot.to_string()).unwrap();
     let site = EngineSite {
         channel: BuildChannel::Dev,
         data_root: DataRootKey::of_path(&root),
@@ -402,14 +514,17 @@ fn desk(name: &str, engine: &Arc<Engine>) -> Desk {
     let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1)));
     let (ids, diagnostics) = (Arc::new(SequentialIdMint::default()), Arc::new(RuntimeDiagnostics::default()));
     let lazy = Arc::new(LazyEngine::new(engine.clone(), site, clock, ids, diagnostics));
-    let connectors = EngineConnectors::new(Arc::clone(&lazy), engine.clone(), composition.runtime_snapshot.clone());
-    Desk { connectors: Arc::new(connectors), engine: lazy, root }
+    let egress = egress(composition.policy);
+    let connectors = EngineConnectors::new(Arc::clone(&lazy), engine.clone(), egress.clone());
+    Desk { connectors: Arc::new(connectors), engine: lazy, egress, root }
 }
 
 fn request() -> AuthorizationRequest {
     AuthorizationRequest {
         package: PackageId::new(PACKAGE).unwrap(),
         entry_id: "mcp:notes".into(),
+        name: "notes".into(),
+        project: None,
         connector: "Notes".into(),
         login: LoginNeed { service_id: "notes".into(), server_url: ADDRESS.into() },
     }
@@ -421,15 +536,27 @@ fn the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credenti
     let desk = desk("sign-in", &engine);
     let account = desk.connectors.authorize(&request()).unwrap();
     assert_eq!((account.service_id.as_str(), account.account_label.as_str()), ("notes", "Notes"));
-    assert_eq!(desk.connectors.bearer(&account), None);
     assert_eq!(*engine.pages.lock().unwrap(), ["https://notes.example/authorize?state=s"]);
     let asked = ["PUT /api/experimental/mcp/notes", "POST /api/integration/mcp_1/connect/oauth"];
     assert_eq!(engine.done(), asked, "a finished sign-in is not given up");
 
     engine.said.lock().unwrap().sign_in = vec!["failed"];
     assert_eq!(desk.connectors.authorize(&request()), Err(AuthorizationFailure::Refused));
-    let unknown = AuthorizationRequest { entry_id: "mcp:other".into(), ..request() };
-    assert_eq!(desk.connectors.authorize(&unknown), Err(AuthorizationFailure::Unreachable));
+}
+
+#[test]
+fn a_sign_in_is_for_the_connector_of_the_project_it_was_asked_for() {
+    for project in [None, Some("/work")] {
+        let engine = Engine::start(Said { sign_in: vec!["complete"], ..Said::default() });
+        let desk = desk("sign-in-of", &engine);
+        let request = AuthorizationRequest {
+            project: project.map(|folder| CanonicalDirectory::new(folder).unwrap()),
+            ..request()
+        };
+        desk.connectors.authorize(&request).unwrap();
+        let told = engine.said.lock().unwrap().done_in[0].clone();
+        assert_eq!(told, project.unwrap_or_default(), "the engine has one of that name for everybody and one here");
+    }
 }
 
 #[test]
@@ -514,11 +641,31 @@ fn a_connection_test_is_what_the_engine_that_runs_the_connector_says() {
         assert_eq!(refused().as_deref(), Some(code));
     }
     *engine.said.lock().unwrap() = Said { state: "failed", connects_to: "connected", ..Said::default() };
-    let instance = launcher.launch(&launch, &context).unwrap();
-    assert!(instance.answers());
-    engine.said.lock().unwrap().state = "failed";
-    assert!(!instance.answers());
-    assert_eq!(engine.done(), ["POST /api/experimental/mcp/notes/connect"]);
+    launcher.launch(&launch, &context).unwrap();
+    assert_eq!((engine.runs_one("notes"), engine.done()), (true, vec![CONNECT.to_owned()]));
+
+    // What it lists may be from the last time it ran; without an answer to this start nobody knows.
+    *engine.said.lock().unwrap() = Said { state: "connected", ..Said::default() };
+    assert_eq!(refused().as_deref(), Some(CONNECTOR_OUT_OF_REACH));
+}
+
+/// An engine lists a program that waits for its first use as connected, and says what became of it only once it was
+/// started (`mcp-first-use.engine.cases.ts` of the desktop client; the words are what the engine lists there).
+#[test]
+fn a_test_starts_a_connector_that_waits_for_its_first_use_and_says_why_it_does_not_run() {
+    let engine = Engine::start(Said::default());
+    let desk = desk("first-use", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    for (why, code) in [
+        ("[codepuppy:spawn_failed] MCP server process exited with code 3", "spawn_failed"),
+        ("[codepuppy:dependency_missing] ENOENT: no such file or directory, posix_spawn '/x'", "dependency_missing"),
+    ] {
+        *engine.said.lock().unwrap() =
+            Said { state: "connected", connects_to: "failed", why, local: true, ..Said::default() };
+        let failed = launcher.launch(&launch, &context).err().map(|failure| failure.code.as_str().to_owned());
+        assert_eq!((failed.as_deref(), engine.done()), (Some(code), vec![CONNECT.to_owned()]));
+    }
 }
 
 const CONNECT: &str = "POST /api/experimental/mcp/notes/connect";
@@ -534,22 +681,59 @@ fn a_connector_that_was_switched_on_to_be_used_is_switched_off_when_nobody_uses_
     let (launch, context) = launch_of(&desk);
     let use_it = || launcher.launch(&launch, &context).unwrap();
     let first = use_it();
-    assert!(first.answers());
+    assert!(engine.runs_one("notes"));
     assert_eq!(first.stop(STOP_WITHIN_MS), StopReport::Released);
     assert_eq!(engine.done(), [CONNECT, DISCONNECT]);
-    assert!(!first.answers(), "its transport is gone");
+    assert!(!engine.runs_one("notes"), "its transport is gone");
 
     // The next use connects it again; it goes with the last of those who use it.
     let (second, third) = (use_it(), use_it());
-    assert!(second.answers() && third.answers());
+    assert!(engine.runs_one("notes"));
     assert_eq!(second.stop(STOP_WITHIN_MS), StopReport::Released);
-    assert!(third.answers(), "somebody still uses it");
-    assert_eq!(engine.done(), [CONNECT]);
+    assert!(engine.runs_one("notes"), "somebody still uses it");
+    assert_eq!(engine.done(), [CONNECT, CONNECT], "each use has it answer");
 
     // An engine that is there and does not end it leaves it running, and that is said.
     engine.said.lock().unwrap().keeps = true;
     assert_eq!(third.stop(STOP_WITHIN_MS), StopReport::Unconfirmed);
-    assert!(third.answers());
+    assert!(engine.runs_one("notes"));
+}
+
+/// It answers without the application it works in, too: only its tools fail then, once somebody uses them.
+#[test]
+fn a_connector_works_only_when_the_application_it_works_in_can_be_reached() {
+    let engine = Engine::start(Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() });
+    let desk = desk("application", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (mut launch, context) = launch_of(&desk);
+    launch.package.entries[0].entry = json!({ "kind": "mcp", "id": "mcp:notes", "sourceName": "Notes",
+        "transport": "stdio", "command": [["uvx"], ["notes"]], "appEndpoints": { "bundleId": "org.example.notes" } });
+    let refused = || launcher.launch(&launch, &context).err().map(|failure| failure.code.as_str().to_owned());
+    let is_now = |state| *engine.app.lock().unwrap() = Some(state);
+    for (state, code) in [
+        (AppState::Missing, "app_missing"),
+        (AppState::Closed, "app_closed"),
+        (AppState::Silent, "app_silent"),
+        (AppState::Displaced { port: 9876 }, "app_displaced"),
+    ] {
+        is_now(state);
+        assert_eq!(refused().as_deref(), Some(code));
+        assert_eq!(engine.done(), [CONNECT, DISCONNECT], "it is as it was before");
+    }
+    // What the engine says of one that did not start is no help while the application is not open.
+    is_now(AppState::Closed);
+    engine.said.lock().unwrap().connects_to = "failed";
+    assert_eq!(refused().as_deref(), Some("app_closed"));
+    // It did not come as far as the application: that is what has to be mended first.
+    engine.said.lock().unwrap().why = "[codepuppy:dependency_missing] ENOENT: no such file or directory";
+    assert_eq!(refused().as_deref(), Some("dependency_missing"));
+    // The user opens it: nothing else has to be started anew.
+    is_now(AppState::Listens(AppPlacesNow { ports: [9876].into(), ..AppPlacesNow::default() }));
+    *engine.said.lock().unwrap() = Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() };
+    launcher.launch(&launch, &context).unwrap();
+    assert!(engine.runs_one("notes"));
+    is_now(AppState::Closed);
+    assert_eq!(refused().as_deref(), Some("app_closed"), "it was closed since");
 }
 
 #[test]
@@ -560,14 +744,11 @@ fn a_connector_the_engine_runs_by_itself_or_is_signed_in_to_stays_connected() {
     let (launch, context) = launch_of(&desk);
     // Its conversations have the tools of the first two. The engine signs out of the last one when
     // it is disconnected (`packages/core/src/mcp/index.ts`).
-    for (state, local, asked) in
-        [("connected", true, &[][..]), ("failed", true, &[CONNECT][..]), ("disabled", false, &[CONNECT][..])]
-    {
+    for (state, local) in [("connected", true), ("failed", true), ("disabled", false)] {
         *engine.said.lock().unwrap() = Said { state, connects_to: "connected", local, ..Said::default() };
         let instance = launcher.launch(&launch, &context).unwrap();
         assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
-        assert!(instance.answers(), "{state}");
-        assert_eq!(engine.done(), asked, "{state}");
+        assert_eq!((engine.runs_one("notes"), engine.done()), (true, vec![CONNECT.to_owned()]), "{state}");
     }
 }
 
@@ -709,10 +890,10 @@ fn a_connector_that_is_a_process_runs_wherever_its_package_applies_and_nowhere_o
     let (_, context) = launch_of(&desk);
     let used = ConnectorLaunch { directory: Some(site.clone()), ..global(Some("FAKE-1")) };
     let instance = launcher.launch(&used, &context).unwrap();
-    assert!(instance.answers() && told("/work/site", "FAKE-1") && !told("/other", "FAKE-1"));
+    assert!(told("/work/site", "FAKE-1") && !told("/other", "FAKE-1"));
     assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
-    assert!(instance.answers(), "the conversations of that folder use it");
-    assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+    assert!(engine.runs_one("notes"), "the conversations of that folder use it");
+    assert_eq!(engine.done(), ["PUT notes in /work/site", "connect notes in /work/site"]);
 
     // Now everywhere, and with another key.
     launcher.follow(&[turn_of(&global(Some("FAKE-1")), true)], &[global(Some("FAKE-1"))]);
@@ -782,6 +963,63 @@ fn a_folder_that_was_just_opened_gets_the_connectors_of_its_project_and_leaves_t
     // What goes with a package is what came with it.
     launcher.follow(&[turn_of(&tracker, false)], &[global]);
     assert_eq!((key("/work/site", "tracker"), key("/other", "tracker")), (None, Some(json!("own"))));
+}
+
+/// An engine says of the connectors it was told of how they are as they are set now, each by the folder where it is
+/// worst off. To ask it does nothing else, and starts none.
+#[test]
+fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_now() {
+    let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+    let runs = Runs { folders: vec!["/work/a", "/work/b"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("listed", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let of_b = RuntimeScope::Project { scope_key: "b".into(), project_path: "/work/b".into() };
+    let notes = || process("local:1", "notes", RuntimeScope::Global, Some("FAKE-notes"));
+    let on = [
+        notes(),
+        process("local:2", "tracker", RuntimeScope::Global, Some("FAKE-tracker")),
+        process("local:3", "board", of_b, Some("FAKE-board")),
+        // No folder of its project is open.
+        process(
+            "local:4",
+            "shop",
+            RuntimeScope::Project { scope_key: "c".into(), project_path: "/work/c".into() },
+            Some("FAKE-shop"),
+        ),
+    ];
+    let says = |on: &[ConnectorLaunch]| launcher.listed(on).map(|(_, works)| works);
+    assert_eq!(says(&on), None, "no engine is started for it");
+    let (_, context) = launch_of(&desk);
+    launcher.launch(&ConnectorLaunch { directory: Some(folder("/work/a")), ..on[0].clone() }, &context).unwrap();
+    {
+        // The user has a `tracker` of their own in both.
+        let mut said = engine.said.lock().unwrap();
+        let runs = said.runs.as_mut().unwrap();
+        for path in ["/work/a", "/work/b"] {
+            runs.held.insert((path.into(), "tracker".into()), (json!({ "command": ["my-tracker"] }), "failed"));
+        }
+    }
+    launcher.opened(&[folder("/work/a"), folder("/work/b")], &on);
+    engine.done();
+    assert_eq!(says(&on), Some(vec![Works::Yes, Works::Unseen, Works::Yes, Works::Unseen]));
+    assert_eq!(launcher.listed(&on).map(|(by, _)| by), desk.engine.running_generation());
+
+    for (state, works) in [
+        ("failed", Works::Failed(None)),
+        ("needs_auth", Works::NeedsSignIn),
+        ("pending", Works::Loading),
+        ("disabled", Works::Yes),
+    ] {
+        let mut said = engine.said.lock().unwrap();
+        said.runs.as_mut().unwrap().held.get_mut(&("/work/b".into(), "notes".into())).unwrap().1 = state;
+        drop(said);
+        assert_eq!(says(&on).unwrap()[0], works, "{state} in one of its folders");
+    }
+    let mut updated = notes();
+    updated.package.package_root = "/another/version".into();
+    assert_eq!(says(&[updated]), Some(vec![Works::Unseen]), "it was not told of that yet");
+    assert_eq!(engine.done(), Vec::<String>::new(), "to ask does nothing");
 }
 
 /// An engine that does not say what a folder has, or has not opened it in time, did not say that the name is free.
@@ -858,9 +1096,14 @@ fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
     assert_eq!(prompt("/work/site"), told("/work/site"));
     assert_eq!(prompt("/work/site"), ["prompt"], "it has it");
     assert_eq!(prompt("/other"), told("/other"), "another project");
-    // Set to something else, and forgotten because the engine opened the folder anew.
+    // Set to something else: the old live process is taken off and verified gone before the new setup is PUT once
+    // (I-46 / AC-14: a prior live listing must never be confused with the new setup).
     *on.lock().unwrap() = vec![notes("/packages/two")];
-    assert_eq!(prompt("/work/site"), told("/work/site"));
+    assert_eq!(
+        prompt("/work/site"),
+        ["disconnect notes in /work/site", "DELETE notes in /work/site", "PUT notes in /work/site", "prompt"]
+    );
+    // Forgotten because the engine opened the folder anew.
     engine.said.lock().unwrap().runs.as_mut().unwrap().held.clear();
     assert_eq!(prompt("/work/site"), told("/work/site"));
     // One of the user's own under that name stays, and so does one that broke: nobody asked for it.
@@ -905,6 +1148,57 @@ fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
     assert_eq!(prompt("/other"), ["prompt"]);
 }
 
+/// `engineRestart`: the engine that follows one that is gone knows of no connector, whatever this process told the
+/// earlier one. It is told of them once more, before whatever goes on first in the folder: a message, one that waited
+/// and is sent at once, or the sum of a chat, behind which what waits there goes out. That goes out once.
+#[test]
+fn an_engine_that_follows_one_that_is_gone_is_told_of_the_connectors_before_the_chat_goes_on() {
+    let new_process = || Some(Runs { folders: vec!["/work/site"], ..Runs::default() });
+    let engine = Engine::start(Said { runs: new_process(), ..Said::default() });
+    let desk = desk("follows", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let on = [process("local:1", "notes", RuntimeScope::Global, Some("FAKE"))];
+    desk.engine.prepare_folders_with(move |folder| launcher.prepare(folder, &on));
+    let prompt = |id: &str| {
+        let submission = json!({ "messageId": id, "sessionId": "ses_1", "directory": "/work/site",
+            "delivery": "queue", "text": "ask it", "parts": [] });
+        desk.engine.submit(&serde_json::from_value(submission).unwrap());
+        engine.done()
+    };
+    assert_eq!(prompt("msg_1"), ["PUT notes in /work/site", "prompt"]);
+    assert_eq!(prompt("msg_2"), ["prompt"], "it has it");
+
+    let (session, directory) = (SessionId::new("ses_1").unwrap(), CanonicalDirectory::new("/work/site").unwrap());
+    let key = DraftKey {
+        window: WindowId::new(1),
+        workspace: WorkspaceId::new("ws_1").unwrap(),
+        session: Some(session.clone()),
+    };
+    let waits = SendNow {
+        key,
+        session: session.clone(),
+        directory: directory.clone(),
+        item: InboxItemId::new("msg_0").unwrap(),
+        tier: Some(PermissionTier::Auto),
+        is_chosen: false,
+    };
+    let compact = EngineControl::Compact { session, directory, tier: None };
+    let goes_on = |control: &EngineControl| {
+        // Which is refused, as this engine has no chat.
+        desk.engine.control(control).unwrap_err();
+        engine.done()
+    };
+    let ways: [&dyn Fn() -> Vec<String>; 3] =
+        [&|| prompt("msg_3"), &|| goes_on(&EngineControl::SendNow(waits.clone())), &|| goes_on(&compact)];
+    for (at, goes_on) in ways.into_iter().enumerate() {
+        let before = desk.engine.running_generation();
+        desk.engine.end_running(EngineDemand::user("test"));
+        engine.said.lock().unwrap().runs = new_process();
+        assert_eq!(goes_on(), ["PUT notes in /work/site", "prompt"], "{at}");
+        assert!(desk.engine.running_generation() > before, "{at}: it is another one");
+    }
+}
+
 /// Two projects may each have a connector of one name, and one of them may stand in for one of all projects.
 #[test]
 fn a_connector_that_goes_off_leaves_those_of_the_same_name_of_other_packages_running() {
@@ -941,6 +1235,81 @@ fn a_connector_that_goes_off_leaves_those_of_the_same_name_of_other_packages_run
     let done = engine.done();
     assert!(done.iter().all(|done| done.ends_with(" in /work/a")), "{done:?}");
     assert_eq!((key("/work/a"), key("/work/b")), (None, Some(json!("FAKE-project"))));
+}
+
+/// Whatever is asked for is this server.
+struct ToTestServer(TcpListener);
+
+impl EgressDialer for ToTestServer {
+    fn dial(&self, _: &EgressTarget, _: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+        TcpStream::connect(self.0.local_addr().unwrap()).map_err(|_| DialFailure::Unreachable)
+    }
+}
+
+/// Knows what the connectors reach, and nothing else.
+struct Reached(Arc<EngineConnectors>);
+
+impl KnownDestinations for Reached {
+    fn knows(&self, asked: &EgressDestination) -> bool {
+        self.0.reaches(|url| url.contains(asked.host()))
+    }
+}
+
+/// A command reaches the service of a connector while somebody works in its project. What it still holds open to it
+/// then ends with the folder the engine has left (scene `pooled`, net:AC-18).
+#[test]
+fn a_connection_to_the_service_of_a_project_ends_once_the_engine_has_left_that_project() {
+    let folders = ["/work/a", "/work/b"];
+    let [a, b] = folders.map(|folder| CanonicalDirectory::new(folder).unwrap());
+    let engine =
+        Engine::start(Said { runs: Some(Runs { folders: folders.to_vec(), ..Runs::default() }), ..Said::default() });
+    let (clock, ids) = (ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1)), SequentialIdMint::default());
+    let dialer = Arc::new(ToTestServer(TcpListener::bind("127.0.0.1:0").unwrap()));
+    let desk = desk_with("left", &engine, |policy| {
+        Some(EgressDesk::new(policy, Arc::new(clock), Arc::new(ids), dialer, [1; 16]))
+    });
+    let egress = desk.egress.clone().unwrap();
+    egress.send_engines_to(Arc::new(Reached(Arc::clone(&desk.connectors))));
+    let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+    let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
+    let (port, lease) = (egress.listen(&proxy, fence).unwrap(), proxy.mint_engine_lease(fence).unwrap());
+    let opens = |host: &str| {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let bearer = lease.token.expose_secret();
+        write!(client, "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Bearer {bearer}\r\n\r\n")
+            .unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            answer.extend(byte);
+        }
+        assert!(answer.starts_with(b"HTTP/1.1 200"), "{host}");
+        client
+    };
+    let is_open = |client: &mut TcpStream| match client.read(&mut [0; 8]) {
+        Ok(count) => count > 0,
+        Err(error) => error.kind() != std::io::ErrorKind::ConnectionReset,
+    };
+
+    let service = |project: &CanonicalDirectory, host: &str| ConnectorService {
+        project: Some(project.clone()),
+        url: format!("https://{host}/mcp"),
+    };
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    launcher.serve(vec![service(&a, "a.example"), service(&b, "b.example")]);
+    let (_, context) = launch_of(&desk);
+    let used = process("local:1", "used", RuntimeScope::Global, Some("FAKE"));
+    launcher.launch(&ConnectorLaunch { directory: Some(a.clone()), ..used.clone() }, &context).unwrap();
+    launcher.opened(&[a, b], std::slice::from_ref(&used));
+    let (mut in_a, mut in_b) = (opens("a.example"), opens("b.example"));
+
+    engine.said.lock().unwrap().runs.as_mut().unwrap().folders.remove(0);
+    launcher.follow(&[turn_of(&used, true)], std::slice::from_ref(&used));
+    assert!(!is_open(&mut in_a), "nobody works there any more");
+    in_b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    assert!(is_open(&mut in_b), "there the engine still works");
 }
 
 /// The user has a service of their own under the name of a connector of a package, which leaves it alone.
@@ -1016,7 +1385,8 @@ fn the_place_an_engine_holds_for_a_connector_of_a_package_is_taken_by_it() {
     let [site, other] = folders.map(|folder| CanonicalDirectory::new(folder).unwrap());
     for launch in [&remote, &tracker] {
         let used = ConnectorLaunch { directory: Some(site.clone()), ..launch.clone() };
-        assert!(launcher.launch(&used, &context).unwrap().answers());
+        launcher.launch(&used, &context).unwrap();
+        assert!(engine.runs_one(launch.entry().unwrap().host_name.as_deref().unwrap()));
     }
     launcher.opened(&[other], &[remote, tracker]);
     for folder in folders {
@@ -1097,7 +1467,7 @@ fn a_connector_that_is_a_process_starts_in_the_engine_without_the_folder_that_wa
 
     let used = ConnectorLaunch { directory: Some(site.clone()), ..notes.clone() };
     let (_, context) = launch_of(&desk);
-    let instance = thread::scope(|scope| {
+    thread::scope(|scope| {
         engine.looks.store(0, Ordering::SeqCst);
         let test = scope.spawn(|| launcher.launch(&used, &context));
         // Asked for the second time it waits.
@@ -1108,8 +1478,8 @@ fn a_connector_that_is_a_process_starts_in_the_engine_without_the_folder_that_wa
         desk.engine.give_back(chat);
         test.join().unwrap().unwrap()
     });
-    assert!(instance.answers());
-    assert_eq!((engine.done(), engine.starts.load(Ordering::SeqCst)), (vec!["PUT notes in /work/site".into()], 2));
+    let started = ["PUT notes in /work/site", "connect notes in /work/site"].map(str::to_owned);
+    assert_eq!((engine.done(), engine.starts.load(Ordering::SeqCst)), (started.to_vec(), 2));
 }
 
 /// A service elsewhere writes in no folder of this computer: nobody waits to use it.
@@ -1120,8 +1490,8 @@ fn a_connector_that_is_a_service_is_tested_on_the_engine_that_works() {
     let _chat = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
     desk.engine.folder_taken_back();
     let (launch, context) = launch_of(&desk);
-    let instance = EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context).unwrap();
-    assert!(instance.answers() && engine.starts.load(Ordering::SeqCst) == 1);
+    EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context).unwrap();
+    assert!(engine.runs_one("notes") && engine.starts.load(Ordering::SeqCst) == 1);
 }
 
 /// What runs in its fence ends with it, and nobody has to send something first.
@@ -1136,4 +1506,429 @@ fn an_engine_that_nothing_needs_ends_as_a_folder_is_taken_back() {
     desk.engine.give_back(chat);
     desk.engine.folder_taken_back();
     assert!(!runs(), "it still has the folder open");
+}
+
+/// I-46 / AC-14 / AC-19: a local connector whose follow-up lookup after PUT was lost is already registered;
+/// the next round looks first and neither PUTs nor starts it a second time.
+#[test]
+fn a_local_connector_whose_lookup_after_put_was_lost_is_not_registered_or_started_again() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs { folders: vec!["/work/site"], drop_get_after_put: true, ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("lost-get-after-put", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+    let turn = turn_of(&notes, true);
+    let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+    assert_eq!(left, vec![turn.clone()], "follow-up lookup was lost so it is checked once more");
+    assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+    // Now the engine answers GET /api/mcp with `notes` connected: look first, settle without a second PUT.
+    let left = launcher.follow(&left, std::slice::from_ref(&notes));
+    assert_eq!(left, [], "confirmed running by lookup");
+    assert_eq!(engine.done(), Vec::<String>::new(), "registered once, never PUT or started a second time");
+    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+    // Preparing the folder before a prompt does not PUT it again either.
+    launcher.prepare(&site, std::slice::from_ref(&notes));
+    assert_eq!(engine.done(), Vec::<String>::new());
+}
+
+/// I-46 / AC-14 / AC-19: a local connector whose PUT answer itself was lost looks first on the next turn;
+/// if the engine lists it running it confirms without a second PUT (and can still turn it off later), and if
+/// the engine does not confirm it, it stops as unclear without blindly sending a second PUT.
+#[test]
+fn a_local_connector_whose_put_answer_was_lost_looks_first_and_never_registers_twice() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let turn = turn_of(&notes, true);
+
+    // Case 1: PUT took effect on the engine, but the HTTP answer was lost.
+    {
+        let runs = Runs { folders: vec!["/work/site"], drop_put_answer: Some(true), ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("lost-put-applied", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+        assert_eq!(left, vec![turn.clone()]);
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+        // Next turn looks first: sees `notes` connected, confirms it without a second PUT.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes));
+        assert_eq!(left, []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "never PUT a second time");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+
+        // Because the domain retained ownership of the unconfirmed registration, turning it off still ends it.
+        let off = turn_of(&notes, false);
+        assert_eq!(launcher.follow(&[off], &[]), []);
+        assert_eq!(engine.done(), ["disconnect notes in /work/site", "DELETE notes in /work/site"]);
+    }
+
+    // Case 2: PUT answer was lost and the engine does not list it yet (effect unclear -> no automatic second PUT).
+    {
+        let runs = Runs { folders: vec!["/work/site"], drop_put_answer: Some(false), ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("lost-put-unclear", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+        assert_eq!(left, vec![turn.clone()]);
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+
+        // Look first finds nothing: effect of the lost PUT stays unclear -> stops retrying, never PUTs twice.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes));
+        assert_eq!(left, [], "stays unclear without automatic second PUT");
+        assert_eq!(engine.done(), Vec::<String>::new(), "zero automatic second PUT when effect is unknown");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        // Preparing a folder before a prompt does not blindly re-PUT an unclear registration either.
+        launcher.prepare(&site, std::slice::from_ref(&notes));
+        assert_eq!(engine.done(), Vec::<String>::new());
+    }
+}
+
+/// Review #1 (I-46 / AC-14): when a live connector (`FAKE-1`) has its key replaced (`FAKE-2`), the old live
+/// listing never confirms the new registration; the old one is taken off first, looked up as gone, then
+/// registered once so the old key is never left running and the page never says ready while unclear.
+#[test]
+fn a_changed_local_key_whose_put_answer_is_lost_never_confirms_the_old_key_as_ready() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let notes_1 = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let notes_2 = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-2"));
+    let turn_1 = turn_of(&notes_1, true);
+    let turn_2 = turn_of(&notes_2, true);
+    let key_in = |engine: &Arc<Engine>, expected: &str| {
+        engine
+            .said
+            .lock()
+            .unwrap()
+            .runs
+            .as_ref()
+            .unwrap()
+            .config("/work/site", "notes")
+            .is_some_and(|cfg| cfg.pointer("/environment/KEY").and_then(Value::as_str) == Some(expected))
+    };
+
+    // Sub-case A: FAKE-1 runs, FAKE-2 is saved, PUT is lost BEFORE it arrived.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("key-replace-lost-before", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_1)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert!(key_in(&engine, "FAKE-1"));
+        engine.done();
+
+        // Replace with FAKE-2; next PUT drops before reaching the engine.
+        engine.said.lock().unwrap().runs.as_mut().unwrap().drop_put_answer = Some(false);
+        let left = launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2));
+        assert_eq!(left, vec![turn_2.clone()]);
+        assert_eq!(
+            engine.done(),
+            ["disconnect notes in /work/site", "DELETE notes in /work/site", "PUT notes in /work/site"],
+            "old FAKE-1 must be taken off before PUTting FAKE-2"
+        );
+        assert!(!key_in(&engine, "FAKE-1"), "old key must no longer be running after user replaced it");
+        assert_eq!(
+            launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w),
+            Some(vec![Works::Unseen]),
+            "page must not say ready while new key is unconfirmed"
+        );
+
+        // Next look sees nothing -> settles as unclear with zero automatic second PUT and zero old key.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes_2));
+        assert_eq!(left, []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "no automatic second PUT");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert!(!key_in(&engine, "FAKE-1"));
+        launcher.prepare(&site, std::slice::from_ref(&notes_2));
+        assert_eq!(engine.done(), Vec::<String>::new());
+    }
+
+    // Sub-case B: FAKE-1 runs, FAKE-2 is saved, PUT is lost AFTER it arrived.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("key-replace-lost-after", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
+        assert!(key_in(&engine, "FAKE-1"));
+        engine.done();
+
+        // Replace with FAKE-2; next PUT is applied by engine and then its HTTP answer drops.
+        engine.said.lock().unwrap().runs.as_mut().unwrap().drop_put_answer = Some(true);
+        let left = launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2));
+        assert_eq!(left, vec![turn_2.clone()]);
+        assert_eq!(
+            engine.done(),
+            ["disconnect notes in /work/site", "DELETE notes in /work/site", "PUT notes in /work/site"],
+            "old FAKE-1 taken off first so live listing after PUT proves FAKE-2"
+        );
+        assert!(key_in(&engine, "FAKE-2") && !key_in(&engine, "FAKE-1"));
+
+        // Next look sees FAKE-2 live: confirms without a second PUT.
+        let left = launcher.follow(&left, std::slice::from_ref(&notes_2));
+        assert_eq!(left, []);
+        assert_eq!(engine.done(), Vec::<String>::new(), "never PUT FAKE-2 a second time");
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+    }
+}
+
+/// Review #2 (AC-18): after an automatic turn ended as unclear, the user's explicit press on the connection
+/// test is a new request: it looks first, sees the slot is free, and registers once for that press.
+#[test]
+fn after_an_unclear_registration_a_user_connection_test_registers_once_and_connects() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs { folders: vec!["/work/site"], drop_put_answer: Some(false), ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("unclear-then-user-test", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let turn = turn_of(&notes, true);
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+    // Automatic turn loses PUT before arriving, then looks and settles as Unclear.
+    let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+    assert_eq!(launcher.follow(&left, std::slice::from_ref(&notes)), []);
+    assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+
+    // Explicit user press on the connection test looks first, sees nothing, registers once and connects.
+    let used = ConnectorLaunch { directory: Some(site), ..notes.clone() };
+    let (_, context) = launch_of(&desk);
+    let instance = launcher.launch(&used, &context).expect("explicit user test must register once when absent");
+    assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
+    assert_eq!(
+        engine.done(),
+        ["PUT notes in /work/site", "connect notes in /work/site"],
+        "registered once and connected for the user's press"
+    );
+    assert_eq!(launcher.listed(std::slice::from_ref(&notes)).map(|(_, w)| w), Some(vec![Works::Yes]));
+}
+
+/// Review #6: a failure the engine itself lists is shown as that failure even while the registration is
+/// unconfirmed/unclear, and triggers no automatic retry.
+#[test]
+fn an_engine_failure_listed_while_registration_is_unclear_is_shown_without_retrying() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs {
+        folders: vec!["/work/site"],
+        put_starts_as: Some("disabled"),
+        drop_connect_answer_as: Some(("failed", "missing runtime binary")),
+        ..Runs::default()
+    };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("unclear-listed-failed", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let turn = turn_of(&notes, true);
+    let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+    // PUT succeeds (disabled), then connect's HTTP answer is lost while the engine records a failure.
+    let left = launcher.follow(std::slice::from_ref(&turn), std::slice::from_ref(&notes));
+    assert_eq!(left, vec![turn.clone()]);
+    assert_eq!(engine.done(), ["PUT notes in /work/site", "connect notes in /work/site"]);
+
+    // Page listing shows the engine's reported failure (not Unseen) even before/after follow settles unclear.
+    assert!(
+        matches!(
+            launcher.listed(std::slice::from_ref(&notes)).as_ref().map(|(_, w)| w.as_slice()),
+            Some([Works::Failed(_)])
+        ),
+        "listed failure must be shown while unconfirmed"
+    );
+    assert_eq!(launcher.follow(&left, std::slice::from_ref(&notes)), []);
+    assert_eq!(engine.done(), Vec::<String>::new(), "no automatic retry on listed failure");
+    assert!(
+        matches!(
+            launcher.listed(std::slice::from_ref(&notes)).as_ref().map(|(_, w)| w.as_slice()),
+            Some([Works::Failed(_)])
+        ),
+        "listed failure must still be shown while unclear"
+    );
+    launcher.prepare(&site, std::slice::from_ref(&notes));
+    assert_eq!(engine.done(), Vec::<String>::new(), "prepare does not retry unclear failure");
+}
+
+/// Review #1a (I-46 / AC-14): when the old local connector stays listed after the first DELETE, it becomes
+/// unclear without PUTting beside it and without looping; on the next turn that needs it AND on an explicit
+/// user press it takes off again, verifies absent, and registers once — never two local processes at once.
+#[test]
+fn a_local_connector_that_stayed_after_first_delete_recovers_on_next_turn_and_user_press_with_one_process() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let notes_1 = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let notes_2 = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-2"));
+    let turn_1 = turn_of(&notes_1, true);
+    let turn_2 = turn_of(&notes_2, true);
+    let key_in = |engine: &Arc<Engine>, expected: &str| {
+        engine
+            .said
+            .lock()
+            .unwrap()
+            .runs
+            .as_ref()
+            .unwrap()
+            .config("/work/site", "notes")
+            .is_some_and(|cfg| cfg.pointer("/environment/KEY").and_then(Value::as_str) == Some(expected))
+    };
+    let max_procs = |engine: &Arc<Engine>| engine.said.lock().unwrap().runs.as_ref().unwrap().max_concurrent_local;
+
+    // Sub-case A: automatic turn (prepare before next prompt) recovers when 2nd DELETE clears the old one.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("sticky-delete-auto", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
+        assert!(key_in(&engine, "FAKE-1") && max_procs(&engine) == 1);
+        engine.done();
+
+        // First DELETE leaves old FAKE-1 still listed -> unclear, no PUT, no loop, never ready.
+        engine.said.lock().unwrap().runs.as_mut().unwrap().keep_on_delete = 1;
+        let left = launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2));
+        assert_eq!(left, [], "stops as unclear without looping by itself");
+        assert_eq!(engine.done(), ["disconnect notes in /work/site", "DELETE notes in /work/site"]);
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+        assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
+
+        // Next turn that needs it (prepare) takes off again (now cleared), looks absent, registers FAKE-2 once.
+        launcher.prepare(&site, std::slice::from_ref(&notes_2));
+        assert_eq!(engine.done(), ["DELETE notes in /work/site", "PUT notes in /work/site"]);
+        assert!(key_in(&engine, "FAKE-2") && !key_in(&engine, "FAKE-1"));
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
+    }
+
+    // Sub-case B: explicit user press recovers when 2nd DELETE clears old one; stays out-of-reach if still stuck.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("sticky-delete-press", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_1), std::slice::from_ref(&notes_1)), []);
+        engine.done();
+
+        // First DELETE and second DELETE both leave it listed; third DELETE finally removes it.
+        engine.said.lock().unwrap().runs.as_mut().unwrap().keep_on_delete = 2;
+        assert_eq!(launcher.follow(std::slice::from_ref(&turn_2), std::slice::from_ref(&notes_2)), []);
+        engine.done();
+
+        // First user press: tries DELETE #2, old one is STILL listed -> reports out-of-reach (never connects old!).
+        let used_2 = ConnectorLaunch { directory: Some(site.clone()), ..notes_2.clone() };
+        let (_, context) = launch_of(&desk);
+        let err = launcher.launch(&used_2, &context).err().expect("still-present old connector must stay unclear");
+        assert_eq!(err.code.as_str(), "connector-out-of-reach");
+        assert_eq!(engine.done(), ["DELETE notes in /work/site"]);
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+
+        // Second user press: tries DELETE #3, old one is now gone -> PUTs FAKE-2 once and connects cleanly.
+        let instance = launcher.launch(&used_2, &context).expect("recovers once old connector is gone");
+        assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
+        assert_eq!(
+            engine.done(),
+            ["DELETE notes in /work/site", "PUT notes in /work/site", "connect notes in /work/site"]
+        );
+        assert!(key_in(&engine, "FAKE-2"));
+        assert_eq!(launcher.listed(std::slice::from_ref(&notes_2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(max_procs(&engine), 1, "never two processes of one name beside each other");
+    }
+}
+
+/// Review #1b (I-46 / AC-14): a remote connector whose changed address PUT lost its answer (before or after
+/// arriving) stops without looping, never says ready while unclear, and is made clear by one replacement PUT
+/// on the next turn that needs it or on a user press, starting zero local processes.
+#[test]
+fn a_remote_connector_whose_changed_address_put_was_lost_recovers_once_per_turn_or_press_without_looping() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let remote = |desk: &Desk, url: &str| {
+        let (mut launch, ctx) = launch_of(desk);
+        launch.connector.endpoint = codepuppy_extensions::definition::ConnectorEndpoint::Http {
+            url: Some(url.to_owned()),
+            event_stream: false,
+        };
+        launch.package.entries[0].entry["url"] = json!([url]);
+        launch.package.manifest_digest = Sha256Digest::hash_bytes(url.as_bytes());
+        (launch, ctx)
+    };
+    let url_in = |engine: &Arc<Engine>, expected: &str| {
+        engine
+            .said
+            .lock()
+            .unwrap()
+            .runs
+            .as_ref()
+            .unwrap()
+            .config("/work/site", "notes")
+            .is_some_and(|cfg| cfg.get("url").and_then(Value::as_str) == Some(expected))
+    };
+
+    // Sub-case A: remote PUT lost BEFORE arriving -> stops without looping, next turn (prepare) makes it clear once.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("remote-change-lost-before", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let (r1, _) = remote(&desk, "https://notes-v1.example/mcp");
+        let (r2, _) = remote(&desk, "https://notes-v2.example/mcp");
+        assert_eq!(launcher.follow(&[turn_of(&r1, true)], std::slice::from_ref(&r1)), []);
+        assert!(url_in(&engine, "https://notes-v1.example/mcp"));
+        engine.done();
+
+        engine.said.lock().unwrap().runs.as_mut().unwrap().drop_put_answer = Some(false);
+        let left = launcher.follow(&[turn_of(&r2, true)], std::slice::from_ref(&r2));
+        assert_eq!(left, [], "unclear remote replacement must not loop automatically");
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+
+        // Next turn that needs it sends replacement PUT once -> confirmed with v2, 0 local processes.
+        launcher.prepare(&site, std::slice::from_ref(&r2));
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+        assert!(url_in(&engine, "https://notes-v2.example/mcp"));
+        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(engine.said.lock().unwrap().runs.as_ref().unwrap().max_concurrent_local, 0);
+    }
+
+    // Sub-case B: remote PUT lost AFTER arriving -> stops without looping, user press confirms with one PUT.
+    {
+        let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk("remote-change-lost-after", &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let _running = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+
+        let (r1, _) = remote(&desk, "https://notes-v1.example/mcp");
+        let (r2, ctx) = remote(&desk, "https://notes-v2.example/mcp");
+        assert_eq!(launcher.follow(&[turn_of(&r1, true)], std::slice::from_ref(&r1)), []);
+        engine.done();
+
+        engine.said.lock().unwrap().runs.as_mut().unwrap().drop_put_answer = Some(true);
+        let left = launcher.follow(&[turn_of(&r2, true)], std::slice::from_ref(&r2));
+        assert_eq!(left, [], "unclear remote replacement must not loop automatically");
+        assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Unseen]));
+
+        // User press sends the same replacement PUT once (idempotent on engine) and tests the connection.
+        let used_2 = ConnectorLaunch { directory: Some(site), ..r2.clone() };
+        let instance = launcher.launch(&used_2, &ctx).expect("user press must clear and test remote connector");
+        assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
+        assert_eq!(engine.done(), ["PUT notes in /work/site", "connect notes in /work/site"]);
+        assert!(url_in(&engine, "https://notes-v2.example/mcp"));
+        assert_eq!(launcher.listed(std::slice::from_ref(&r2)).map(|(_, w)| w), Some(vec![Works::Yes]));
+        assert_eq!(engine.said.lock().unwrap().runs.as_ref().unwrap().max_concurrent_local, 0);
+    }
 }

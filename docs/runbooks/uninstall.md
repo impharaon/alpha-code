@@ -9,7 +9,7 @@ summary: "卸载 Code Puppy 与数据残留清单(C16)"
 
 > 单一真源声明:本清单与 app 内「数据 ▸ 清除数据…」的清除引擎同源
 > (`packages/ui-mac/src/main/data-clear.ts` 的 manifest/planClear)。改引擎清单必须同步本文档。
-> 最后更新:2026-11-30（S14 / ADR-053）。
+> 最后更新:2026-12-24（原生客户端一节）。
 
 拖 app 进废纸篓**只删除应用本体**,不清除任何数据(macOS 无标准卸载 hook)。完整卸载 = 两步:
 
@@ -19,6 +19,22 @@ summary: "卸载 Code Puppy 与数据残留清单(C16)"
 2. **再把 Code Puppy.app 拖进废纸篓**。
 
 本页用 `U` 表示本渠道桌面根：macOS prod 为 `~/Library/Application Support/com.tide.codepuppy`，beta/dev 分别追加 `.beta` / `.dev`；Windows/Linux 取 Electron 的 appData，再拼同一 ID。`D` 为 `($XDG_DATA_HOME || ~/.local/share)/codepuppy/<环境>/opencode`。G4 位于 `U/state/engine/engine-global`。旧 `ai.opencode.desktop*` 桌面根与独立 OpenCode 的 data/config 根是升级来源，清空不删除它们；来源保留和降级语义见 [S14 §9](../design/data-sovereignty-migration-i45.md#9-回退与零数据丢失的含义)。
+
+## 原生客户端（0.4.0 起）
+
+步骤相同：先用菜单 **数据 ▸ 清除数据…**，再把 Code Puppy.app 拖进废纸篓。原生客户端的数据与旧客户端分开存放，下面各节只讲旧客户端。
+
+`N` 为 `com.tide.codepuppy.native`，测试版追加 `.beta`，开发版追加 `.dev`。
+
+| 路径 | 内容 | 清除数据时 |
+|---|---|---|
+| `~/Library/Application Support/<N>/` | 设置、对话、凭证、自动化、扩展、日志与备份 | 清空 |
+| `~/Library/WebKit/com.tide.codepuppy*/` | 应用里打开过的网页留下的数据 | 清空 |
+| `~/Library/Caches/<N>/updates/` | 下载好、等待安装的新版本 | 保留，可以手动删 |
+| 钥匙串里的 `com.tide.codepuppy.desktop` | 打开本机凭证的钥匙 | 保留；凭证删掉后它不再打开任何东西，可以手动删 |
+| `~/.local/bin/codepuppy` | 在设置里装过的命令行工具 | 保留，可以手动删 |
+| `~/Library/LaunchAgents/com.tide.codepuppy*.wake.*` | 到点打开应用的自动化登记 | 撤掉 |
+| 你的项目文件 | | 从不触碰 |
 
 ## 残留路径清单(app 内清除各级覆盖范围)
 

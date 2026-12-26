@@ -16,29 +16,12 @@ import fs from "node:fs"
 import { createRequire } from "node:module"
 import path from "node:path"
 
-import { OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../../ext/host/shared/document-build-paths.ts"
+import { OFFICE_RUNTIME_BUILD_DIR } from "../../ext/host/shared/document-build-paths.ts"
+import { machOArchs } from "../../ext/host/shared/binary-target.ts"
+import { SUPPORTED_ARCHS, TARGET_ARCH_ENV, checkBundledRipgrep, checkOfficeRuntime, filesOf, readHead, resolveTargetArch, type TargetArch } from "../../ext/scripts/program-artifacts.ts"
 
 import { parseAsarHeader } from "../src/shared/asar-header.ts"
-import { ENGINE_ASSETS_DIR, RIPGREP_BUILD_DIR, VIDEO_RUNTIME_BUILD_DIR } from "./bundled-runtimes.manifest.ts"
-
-export const TARGET_ARCH_ENV = "CODEPUPPY_TARGET_ARCH"
-
-export type TargetArch = "arm64" | "x64"
-const SUPPORTED: readonly TargetArch[] = ["arm64", "x64"]
-
-/** 目标架构:显式 env 优先;缺省 = 宿主架构。非法值直接抛(不静默回落 —— 回落就是本票要修的缺陷)。 */
-export function resolveTargetArch(env: Record<string, string | undefined> = process.env, hostArch: string = process.arch): TargetArch {
-  const raw = env[TARGET_ARCH_ENV]?.trim()
-  const arch = raw ? raw : hostArch
-  if (!(SUPPORTED as readonly string[]).includes(arch)) {
-    throw new Error(
-      raw
-        ? `${TARGET_ARCH_ENV}=${raw} 不受支持(只接受 ${SUPPORTED.join(" | ")})`
-        : `宿主架构 ${hostArch} 不受支持;请显式设置 ${TARGET_ARCH_ENV}=${SUPPORTED.join("|")}`,
-    )
-  }
-  return arch as TargetArch
-}
+import { ENGINE_ASSETS_DIR } from "./bundled-runtimes.manifest.ts"
 
 /** mac 打包只出 Apple 芯片产物;通用解析仍保留 x64,供其它平台构建使用。 */
 export function resolveMacTargetArch(env: Record<string, string | undefined> = process.env, hostArch: string = process.arch) {
@@ -64,48 +47,6 @@ export function macNativePackages(arch: TargetArch): string[] {
 }
 
 /**
- * #1564:随包 Office 运行时(Python + 文档库)的构建产物根,相对 packages/ui-mac,下面每个目标架构一份
- * (`<这里>/<arch>/bin/python3`)。build-office-runtime.ts 写它,electron-builder 的 extraResources 把
- * `<这里>/<arch>/` 装成 `<Resources>/office-runtime/`,beforePack 用 checkOfficeRuntime 在装包前核对它。
- */
-export { OFFICE_RUNTIME_BUILD_DIR }
-
-/**
- * DESIGN-domestic-cloud-connectivity §4.8:随包 ripgrep 的构建产物根,相对 packages/ui-mac,下面每个目标架构一份
- * (`<这里>/<arch>/rg` + 许可文件)。build-ripgrep.ts 写它,electron-builder 的 extraResources 把 `<这里>/<arch>/` 装成
- * `<Resources>/ripgrep/`,afterPack 用 checkBundledRipgrep 核对包里的那一份。
- */
-export { RIPGREP_BUILD_DIR }
-
-/** First-party media native/helper closure, selected by electron-builder os/arch macros. */
-export { VIDEO_RUNTIME_BUILD_DIR }
-
-// ── Mach-O 头解析(不依赖 `file` / `lipo`,linux 上的单测也能跑)────────────────────────────
-
-export { machOArchs } from "../src/shared/binary-target"
-import { machOArchs } from "../src/shared/binary-target"
-
-function walk(dir: string, out: string[] = []): string[] {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name)
-    if (e.isDirectory()) walk(p, out)
-    else if (e.isFile()) out.push(p)
-  }
-  return out
-}
-
-function readHead(file: string): Uint8Array {
-  const fd = fs.openSync(file, "r")
-  try {
-    const buf = Buffer.alloc(4096)
-    const n = fs.readSync(fd, buf, 0, buf.length, 0)
-    return buf.subarray(0, n)
-  } finally {
-    fs.closeSync(fd)
-  }
-}
-
-/**
  * 核对一个原生包:存在、package.json 的 cpu 声明含目标架构、包内**每一个** Mach-O 文件都含目标架构片,
  * 且至少有一个 `.node`。返回问题清单(空 = 通过)。
  */
@@ -123,7 +64,7 @@ export function checkNativePackage(pkgName: string, arch: TargetArch, resolveFro
   const meta = JSON.parse(fs.readFileSync(pkgJson, "utf8")) as { cpu?: string[] }
   if (meta.cpu && !meta.cpu.includes(arch)) problems.push(`${pkgName}/package.json 声明 cpu=${JSON.stringify(meta.cpu)},不含 ${arch}`)
   let nodeFiles = 0
-  for (const file of walk(dir)) {
+  for (const file of filesOf(dir)) {
     const archs = machOArchs(readHead(file))
     if (file.endsWith(".node")) nodeFiles++
     if (archs === null) {
@@ -145,7 +86,7 @@ export function checkBundledNodePty(outMainDir: string, platform: string, arch: 
   const want = nodePtyPackage(platform, arch)
   const pattern = new RegExp(`@lydell/node-pty-${platform}-([a-z0-9]+)`, "g")
   const seen = new Set<string>()
-  for (const file of walk(outMainDir)) {
+  for (const file of filesOf(outMainDir)) {
     if (!file.endsWith(".js")) continue
     for (const m of fs.readFileSync(file, "utf8").matchAll(pattern)) seen.add(m[0])
   }
@@ -158,33 +99,6 @@ export function checkBundledNodePty(outMainDir: string, platform: string, arch: 
   return problems
 }
 
-/**
- * #1564 AC5:随包 Office 运行时在、`bin/python3` 在,且目录里**每一个** Mach-O(解释器、libpython、
- * 各库的 `.so`)都含目标架构片。返回问题清单(空 = 通过)。符号链接不跟(`bin/python3` → `python3.11` 只判一次)。
- */
-export function checkOfficeRuntime(dir: string, arch: TargetArch, platform: string = process.platform): string[] {
-  if (!fs.existsSync(officePythonPath(dir, platform)))
-    return [`${path.join(dir, "bin", "python3")} 不存在(先跑 \`${TARGET_ARCH_ENV}=${arch} bun ./scripts/build-office-runtime.ts\`)`]
-  const problems: string[] = []
-  if (platform === "win32") {
-    const native = walk(dir).filter((file) => /\.(exe|dll|pyd)$/i.test(file))
-    return native.flatMap((file) => {
-      const bytes = fs.readFileSync(file)
-      const offset = bytes.length >= 64 ? bytes.readUInt32LE(60) : 0
-      return offset > 0 && offset + 6 <= bytes.length && bytes.toString("ascii", offset, offset + 4) === "PE\0\0" && bytes.readUInt16LE(offset + 4) === 0x8664 ? [] : [`${file}: expected win32-x64 PE binary`]
-    })
-  }
-  let machO = 0
-  for (const file of walk(dir)) {
-    const archs = machOArchs(readHead(file))
-    if (archs === null) continue
-    machO++
-    if (!archs.includes(arch)) problems.push(`office-runtime/${path.relative(dir, file)} 只含 [${archs.join(", ")}],缺 ${arch}`)
-  }
-  if (machO === 0) problems.push(`${dir} 里没有任何 Mach-O 文件`)
-  return problems
-}
-
 // ── `#1669` 引擎原生资源在包里的落点(afterPack)────────────────────────────────────────
 
 /**
@@ -192,7 +106,6 @@ export function checkOfficeRuntime(dir: string, arch: TargetArch, platform: stri
  * 引擎 chunk 的前导代码按 `import.meta.url` 找它(packages/cli/vite.node.config.ts 的 nodePrelude)。
  * electron-builder.config.ts 的 asarUnpack 解包这整棵树。
  */
-export { ENGINE_ASSETS_DIR }
 
 /**
  * 引擎前导代码交给各原生加载点的文件(键 = 资源目录下的相对路径):node-pty 的 pty.node 与它直接执行的 spawn-helper、
@@ -256,23 +169,9 @@ export function checkPackagedEngineAssets(resourcesDir: string, arch: TargetArch
   return problems
 }
 
-/**
- * §4.8:打好的包里随包 ripgrep(`<Resources>/ripgrep/rg`)是必需的可执行文件 —— 在、带执行位、含目标架构片。
- * 缺了它应用照样能跑(引擎退回自己的下载路径),所以打包时就拦,而不是等国内用户第一次搜索失败。返回问题清单(空 = 通过)。
- */
-export function checkBundledRipgrep(resourcesDir: string, arch: TargetArch): string[] {
-  const file = path.join(resourcesDir, "ripgrep", "rg")
-  if (!fs.existsSync(file)) return ["ripgrep/rg 不存在(搜索工具随包的 ripgrep)"]
-  if ((fs.statSync(file).mode & 0o111) === 0) return ["ripgrep/rg 没有执行位"]
-  const archs = machOArchs(readHead(file))
-  if (archs === null) return ["ripgrep/rg 不是 Mach-O 文件"]
-  if (!archs.includes(arch)) return [`ripgrep/rg 只含 [${archs.join(", ")}],缺 ${arch}`]
-  return []
-}
-
 /** electron-builder afterPack 调用(签名之前):checkPackagedEngineAssets 与 checkBundledRipgrep 不过即抛,拒绝出包。 */
 export function assertPackagedEngineAssets(input: { resourcesDir: string; packingArch: string }): void {
-  const problems = (SUPPORTED as readonly string[]).includes(input.packingArch)
+  const problems = (SUPPORTED_ARCHS as readonly string[]).includes(input.packingArch)
     ? [
         ...checkPackagedEngineAssets(input.resourcesDir, input.packingArch as TargetArch),
         ...checkBundledRipgrep(input.resourcesDir, input.packingArch as TargetArch),
@@ -302,7 +201,7 @@ export function assertMacTargetArch(input: {
   else {
     problems.push(...checkBundledNodePty(path.join(input.packageDir, "out", "main"), "darwin", target))
     for (const pkg of macNativePackages(target)) problems.push(...checkNativePackage(pkg, target, input.packageDir))
-    problems.push(...checkOfficeRuntime(path.join(input.packageDir, OFFICE_RUNTIME_BUILD_DIR, target), target))
+    problems.push(...checkOfficeRuntime(path.join(input.packageDir, "../ext", OFFICE_RUNTIME_BUILD_DIR, target), target))
   }
   if (problems.length) throw new Error(`[target-arch] 拒绝打 mac-${input.packingArch} 包:\n  - ${problems.join("\n  - ")}`)
 }

@@ -4,25 +4,30 @@
 //! L0/L1  settings document, window, first frame, input
 //! L2     models of the last run and custom endpoints     folders the windows open
 //!        stored sign-in → pending cloud runs     automations     extensions ledger, metadata index
-//! L3     the engine and everything else, each when something needs it
+//! L3     the engine, once all of that was read     everything else when something needs it
 //! ```
 //!
 //! L2 runs on the background lanes and only starts once the first frame is drawn, or when the
 //! operating system resumes an existing schedule without a window. Each part is restored once,
 //! whatever asked for it first. Work that needs a part queues it ahead of itself, so nothing ever
 //! runs on state that was not read yet.
+//!
+//! All of it is the host's: what is due is of the start, what is read is of the use case it belongs to, and the order
+//! in which they come and end is of neither.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
-use codepuppy_platform::RootOwnership;
+use codepuppy_platform::system::scheduled_wake::wake_launch;
 use codepuppy_storage::CredentialFileStore;
 
 use super::*;
 use crate::bootstrap::LaterLaunch;
 use crate::composition::CompositionError;
+use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
 use crate::runtime::{DROP_GRACE, ResourceKind, ShutdownReport};
 
 /// How long the schedule without a window rests between two looks while work is on its way, and while
@@ -48,10 +53,33 @@ pub enum BackgroundResume {
     NothingScheduled,
 }
 
+/// Why a process the system started without a window goes on or ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Woken {
+    /// Everything that was due has ended.
+    Done,
+    /// The user started the application meanwhile: this is the process that opens its window.
+    WindowAsked,
+}
+
+/// How long a wake stays for something due that does not start, as without a network. What is still due then
+/// is made up for by the next wake or the next start.
+pub(crate) const GIVES_UP_AFTER: Duration = Duration::from_secs(600);
+
+/// Where the start of the engine nobody asked for yet stands.
+enum WarmUp {
+    Over,
+    Due,
+    /// Once what a sign-in has fetched is there: an engine started before would be of no use after it.
+    DueAfterSignIn,
+    Starting(StartingEngine),
+}
+
 /// What a staged start still has to restore.
 pub(super) struct StagedStart {
     order: StartOrder,
     models_due: bool,
+    layout_due: bool,
     schedule_due: bool,
     extensions_due: bool,
     /// Where the stored sign-in is read from, until it is.
@@ -59,6 +87,8 @@ pub(super) struct StagedStart {
     /// The sign-in is restored; the cloud runs are read under its epoch.
     account_known: bool,
     cloud_due: bool,
+    warm_up: WarmUp,
+    kept_due: bool,
     /// Why the parts are restored: a drawn frame, or a resumed schedule.
     trigger: (ActivationPolicy, ActivationReason),
     /// The latest revision of each background plan that was resumed.
@@ -71,11 +101,14 @@ impl StagedStart {
         Self {
             order,
             models_due: staged,
+            layout_due: staged,
             schedule_due: staged,
             extensions_due: staged,
             account_due: staged.then_some(credentials),
             account_known: !staged,
             cloud_due: staged,
+            warm_up: if staged { WarmUp::Due } else { WarmUp::Over },
+            kept_due: staged,
             trigger: (ActivationPolicy::AfterFirstFrame, ActivationReason::FirstFrameReady),
             resumed: BTreeMap::new(),
         }
@@ -92,7 +125,12 @@ impl StagedStart {
 
     /// Whether a part is still to be read. The cloud runs follow the sign-in by themselves.
     const fn is_due(&self) -> bool {
-        self.models_due || self.schedule_due || self.extensions_due || self.account_due.is_some()
+        self.models_due
+            || self.layout_due
+            || self.schedule_due
+            || self.extensions_due
+            || self.kept_due
+            || self.account_due.is_some()
     }
 
     /// Whether it was read who is signed in.
@@ -115,6 +153,11 @@ impl StagedStart {
 
     pub(super) const fn account_restored(&mut self) {
         self.account_known = true;
+    }
+
+    /// Whether an engine starts that nobody asked for yet.
+    pub(super) const fn is_warming_up(&self) -> bool {
+        matches!(self.warm_up, WarmUp::Starting(_))
     }
 }
 
@@ -139,13 +182,18 @@ impl HostCore {
             LaneName::Request(_)
             | LaneName::Decision
             | LaneName::Prompt
+            | LaneName::Command(_)
             | LaneName::Control
+            | LaneName::Renewal
             | LaneName::Cloud
             | LaneName::Files
             | LaneName::Folder
+            | LaneName::Terminal
             | LaneName::Engine
             | LaneName::ConnectorSignIn
-            | LaneName::ExtensionIo => Ok(()),
+            | LaneName::ExtensionIo
+            | LaneName::Models
+            | LaneName::Update => Ok(()),
         }
     }
 
@@ -158,6 +206,32 @@ impl HostCore {
         self.read_stored_endpoints()?;
         self.start.models_due = false;
         self.note_restore("model-catalog");
+        Ok(())
+    }
+
+    /// Queues the restore of the stored models, which a start without a window leaves alone until a run is due.
+    /// Returns whether it did.
+    pub(super) fn look_which_models_there_are(&mut self) -> bool {
+        self.start.models_due && self.restore_models().is_ok()
+    }
+
+    /// Reads how the windows were arranged, on the host lane.
+    fn restore_layout(&mut self) -> Result<(), TaskSubmitError> {
+        if !self.start.layout_due {
+            return Ok(());
+        }
+        self.read_arrangement()?;
+        self.start.layout_due = false;
+        self.note_restore("window-layout");
+        Ok(())
+    }
+
+    /// Reads what was typed and not sent or not saved before, on the host lane.
+    fn restore_kept(&mut self) -> Result<(), TaskSubmitError> {
+        if self.start.kept_due {
+            self.read_kept()?;
+            self.start.kept_due = false;
+        }
         Ok(())
     }
 
@@ -178,16 +252,11 @@ impl HostCore {
         if !self.models.is_known() {
             self.restore_account()?;
             for lane in [LaneName::Account, LaneName::Host] {
-                let ended = self.lane(lane).finish();
+                let ended = self.kernel.lane(lane).finish();
                 self.absorb_jobs(ended);
             }
         }
         Ok(())
-    }
-
-    /// The proof that this process is the one of the data root; `None` for a host that only looks at it.
-    pub(super) fn root_ownership(&self) -> Option<RootOwnership> {
-        self.kernel.instance.as_ref().map(|instance| instance.ownership().clone())
     }
 
     /// Reads the automations and reconciles unfinished runs read-only, on the automation lane.
@@ -230,13 +299,86 @@ impl HostCore {
             return;
         }
         if self.start.is_due() {
-            // A part a lane refuses stays due. The models go first: a page is waiting for them.
+            // A part a lane refuses stays due. What a page is waiting for goes first: its text and the models.
+            self.restore_kept().ok();
             self.restore_models().ok();
+            self.restore_layout().ok();
             self.restore_account().ok();
             self.restore_schedule().ok();
             self.restore_extensions().ok();
         }
         self.restore_cloud();
+        self.start_warm_up();
+    }
+
+    /// Starts the engine as soon as it is known what it starts with: the projects and chats come from it, and
+    /// the first message finds it running. It signs nobody in, asks no model and takes no lane away from what
+    /// the user does, whose own work joins the same start.
+    fn start_warm_up(&mut self) {
+        let is_due = match self.start.warm_up {
+            WarmUp::Due => true,
+            WarmUp::DueAfterSignIn => !self.kernel.is_fetching(),
+            WarmUp::Over | WarmUp::Starting(_) => false,
+        };
+        let is_known = !self.start.is_due() && self.start.account_known && self.models.is_known();
+        if !is_due || !is_known || self.may_begin().is_err() {
+            return;
+        }
+        self.start.warm_up = WarmUp::Over;
+        let Some(engine) = self.server.engine().cloned() else { return };
+        self.server.chats_are_due();
+        match engine.request(LeaseOwner::Application, EngineDemand::PREWARM) {
+            Ok(EngineAnswer::Ready(held)) => drop(EngineHold::new(engine, held)),
+            Ok(EngineAnswer::Starting(starting)) => self.start.warm_up = WarmUp::Starting(starting),
+            Err(_) => self.chats_unlisted(None),
+        }
+    }
+
+    /// The engine ended for one that is to take its place, which starts as soon as it is gone. What asks for an
+    /// engine meanwhile joins that start.
+    pub(super) fn start_next_engine(&mut self) {
+        if matches!(self.start.warm_up, WarmUp::Over) {
+            self.start.warm_up = WarmUp::Due;
+            self.start_warm_up();
+        }
+    }
+
+    /// The engine that was warmed up is of no use any more, and nobody said yet which chats there are: the
+    /// next one is warmed up as the first was.
+    pub(super) fn warm_up_again(&mut self) {
+        let next = if self.start.is_staged() { WarmUp::DueAfterSignIn } else { WarmUp::Over };
+        if let WarmUp::Starting(starting) = std::mem::replace(&mut self.start.warm_up, next)
+            && let Some(engine) = self.server.engine()
+        {
+            engine.cancel(&starting);
+        }
+    }
+
+    /// Lets go of the engine that was warmed up once it runs. No window is told when it does not, which the
+    /// list of the chats says.
+    pub(super) fn follow_warm_up(&mut self, engine: &Arc<LazyEngine>) {
+        let WarmUp::Starting(starting) = &self.start.warm_up else { return };
+        let answer = engine.poll(starting);
+        self.warmed_up(engine, answer);
+    }
+
+    /// Waits for the engine that is warmed up. Off the frame only.
+    pub(super) fn finish_warm_up(&mut self) {
+        let Some(engine) = self.server.engine().cloned() else { return };
+        let WarmUp::Starting(starting) = &self.start.warm_up else { return };
+        let answer = engine.wait(starting).map_or_else(EnginePoll::Failed, EnginePoll::Ready);
+        self.warmed_up(&engine, answer);
+        self.follow_engine();
+    }
+
+    fn warmed_up(&mut self, engine: &Arc<LazyEngine>, answer: EnginePoll) {
+        match answer {
+            EnginePoll::Starting => return,
+            EnginePoll::Ready(held) => drop(EngineHold::new(Arc::clone(engine), held)),
+            EnginePoll::Failed(_) => self.chats_unlisted(None),
+        }
+        self.start.warm_up = WarmUp::Over;
+        self.kernel.redraw();
     }
 
     /// Both ledgers, restored here when their lanes cannot take them. Off the frame only.
@@ -256,8 +398,8 @@ impl HostCore {
     /// Applies what every lane finishes by `deadline`.
     fn finish_lanes(&mut self, deadline: Instant) {
         self.finish_settings_until(deadline);
-        for lane in LaneName::ALL {
-            let ended = self.lane(lane).finish_until(deadline);
+        for lane in LaneName::ALL.into_iter().filter(|lane| *lane != LaneName::Update) {
+            let ended = self.kernel.lane(lane).finish_until(deadline);
             self.absorb_jobs(ended);
         }
     }
@@ -272,7 +414,7 @@ impl HostCore {
         left.count(&waiting);
         self.absorb_jobs(waiting);
         for lane in LaneName::ALL {
-            let ended = self.lane(lane).end();
+            let ended = self.kernel.lane(lane).end();
             left.count(&ended);
             self.absorb_jobs(ended);
         }
@@ -285,11 +427,13 @@ impl HostCore {
         // None accepts anything more before the first is waited for, so they end side by side.
         self.settings.close();
         for lane in LaneName::ALL {
-            self.lane(lane).close();
+            self.kernel.lane(lane).close();
         }
         self.settings.stop_until(deadline);
         for lane in LaneName::ALL {
-            self.lane(lane).stop_until(deadline);
+            // Whatever an update is at, the next start goes on from there.
+            let soon = deadline.min(Instant::now() + DROP_GRACE);
+            self.kernel.lane(lane).stop_until(if lane == LaneName::Update { soon } else { deadline });
         }
     }
 
@@ -298,6 +442,7 @@ impl HostCore {
         if !self.start.is_staged() {
             return;
         }
+        self.restore_kept().ok();
         self.finish_models().ok();
         self.finish_jobs();
         self.restore_account().ok();
@@ -323,12 +468,14 @@ impl DesktopHost {
     pub fn schedule_l2_restore(&self) -> bool {
         let mut core = self.core.borrow_mut();
         core.restore_after_frame();
-        !core.start.is_due() && !core.start.cloud_due
+        let is_warm_up_due = matches!(core.start.warm_up, WarmUp::Due | WarmUp::DueAfterSignIn);
+        !core.start.is_due() && !core.start.cloud_due && !is_warm_up_due
     }
 
     /// Resumes an existing background schedule without a window: the automations and the extensions
-    /// ledger are restored and nothing else, no credentials, no cloud and no page. Each revision of
-    /// a plan is resumed once. Never called from a frame.
+    /// ledger are restored and nothing else, no credentials, no models, no cloud and no page. A run that is due
+    /// has the sign-in and the models restored before its engine starts. Each revision of a plan is resumed
+    /// once. Never called from a frame.
     pub fn resume_background_schedule(&self, plan: &BackgroundPlan) -> BackgroundResume {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
@@ -362,9 +509,45 @@ impl DesktopHost {
         while !stop() {
             self.poll_background();
             self.poll_automation_schedule();
-            std::thread::sleep(if self.pending_background_jobs() == 0 { IDLE_TICK } else { BUSY_TICK });
+            // Whoever has something for this thread wakes it.
+            std::thread::park_timeout(if self.pending_background_jobs() == 0 { IDLE_TICK } else { BUSY_TICK });
         }
         resumed
+    }
+
+    /// Does what is due in a process the system started for that alone, without a window, and says whether a
+    /// window is asked for by then. It ends nothing: [`Self::shutdown`] does.
+    pub fn run_woken(&self) -> Woken {
+        let itself = std::thread::current();
+        self.wake_on_launch(move || itself.unpark());
+        let clock = Arc::clone(&self.core.borrow().kernel.clock);
+        // When the last run was on its way.
+        let worked = Cell::new(clock.monotonic());
+        let is_over = || {
+            if self.keep_launches() {
+                return true;
+            }
+            let core = self.core.borrow();
+            let view = core.automations();
+            if view.has_unfinished() {
+                worked.set(clock.monotonic());
+            }
+            let waited = u128::from(clock.monotonic().saturating_elapsed_since(worked.get()));
+            let rests = view.is_at_rest(clock.as_ref()) || waited >= GIVES_UP_AFTER.as_nanos();
+            drop(core);
+            rests && self.pending_background_jobs() == 0
+        };
+        let plan = BackgroundPlan { id: String::from("wake"), revision: 1 };
+        self.run_background_schedule(&plan, is_over);
+        if self.keep_launches() { Woken::WindowAsked } else { Woken::Done }
+    }
+
+    /// Keeps the launches that arrived for the window that takes them. Whether there are any.
+    fn keep_launches(&self) -> bool {
+        let arrived = self.later_launches();
+        let mut core = self.core.borrow_mut();
+        core.kernel.kept_launches.extend(arrived);
+        !core.kernel.kept_launches.is_empty()
     }
 
     /// Has this host take the launches that reach `instance`, the place of this process on its data root.
@@ -381,15 +564,48 @@ impl DesktopHost {
 
     /// Has `wake` called, on any thread, when a later launch has arrived.
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
-        if let Some(instance) = &self.core.borrow().kernel.instance {
-            instance.on_launch(wake);
+        let core = self.core.borrow();
+        let wake = Arc::new(wake);
+        if let Some(notices) = core.system.notices() {
+            let wake = Arc::clone(&wake);
+            notices.clicks.on_click(move || wake());
+        }
+        if let Some(instance) = &core.kernel.instance {
+            instance.on_launch(move || wake());
         }
     }
 
-    /// The later launches that arrived since the last look, in order.
+    /// Has `wake` called, on any thread, when a lane has finished something or a terminal has output: a
+    /// window nobody touches draws nothing by itself.
+    pub(crate) fn wake_on_news(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let core = self.core.borrow();
+        core.kernel.waker.wakes(wake);
+        if let Some(pty) = core.workspace.terminals() {
+            let waker = core.kernel.waker.clone();
+            pty.wake_on_output(Arc::new(move || waker.wake()));
+        }
+    }
+
+    /// The later launches that arrived since the last look, in order, and the clicks on notices, each of
+    /// which asks for what its link says. A wake of the system is none: what is due starts here, and nothing
+    /// comes forward.
     pub(crate) fn later_launches(&self) -> Vec<LaterLaunch> {
-        let launches = self.core.borrow().kernel.instance.as_ref().map(RunningInstance::take_launches);
-        launches.unwrap_or_default().into_iter().map(LaterLaunch::from).collect()
+        let (mut launches, arrived) = {
+            let mut core = self.core.borrow_mut();
+            let arrived = core.kernel.instance.as_ref().map(RunningInstance::take_launches);
+            let mut launches = std::mem::take(&mut core.kernel.kept_launches);
+            launches.extend(core.system.notices().map(|notices| notices.clicks.take()).unwrap_or_default());
+            (launches, arrived.unwrap_or_default())
+        };
+        for arrived in arrived {
+            if arrived.launch == wake_launch() {
+                self.on_system_wake();
+                arrived.receipt.acted();
+            } else {
+                launches.push(LaterLaunch::from(arrived));
+            }
+        }
+        launches
     }
 
     /// Ends the host's background work: later launches are not taken any more, waiting requests are told,
@@ -401,13 +617,17 @@ impl DesktopHost {
         let deadline = Instant::now() + within;
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
+        core.kernel.is_ending = true;
         // A launch from now on waits for the end of this process and runs after it.
         if let Some(instance) = &core.kernel.instance {
             instance.close();
         }
         // Nothing due starts any more.
         core.kernel.ticker = None;
+        core.system.updates().stop();
+        core.runtimes.stop();
         core.take_back_sends(|_| true);
+        core.store_kept();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
         let left = deadline.saturating_duration_since(Instant::now());
         let engines = core
@@ -418,6 +638,11 @@ impl DesktopHost {
         let end_terminals = || terminals.as_ref().map_or(0, |pty| pty.shutdown(deadline));
         end_terminals();
         core.finish_lanes(deadline);
+        // What was changed last is told to the system as well: nobody is here when it is due. So is the user of
+        // what ended last, and what the end of that work left unsent is written, too.
+        if core.tell_when_to_wake() | core.tell_of_ended_runs() | core.store_kept() {
+            core.finish_lanes(deadline);
+        }
         let unwiped = core.finish_epoch_wipe(deadline);
         core.stop_lanes(deadline);
         // A lane may have opened one that was asked for before.
@@ -475,7 +700,7 @@ mod tests {
         let host = runtime.state.host();
         assert_eq!(host.pending_deep_links(), 2, "a refused link takes no other with it");
         let project = CanonicalDirectory::new(project.to_string_lossy().into_owned()).unwrap();
-        assert_eq!(host.core.borrow().workspace.default_directory(), Some(&project));
+        assert_eq!(host.core.borrow().workspace.first_folder(), Some((project, true)), "the user named it");
         drop(runtime);
         // The place stays taken until the process has ended.
         assert!(claim_root(&root).unwrap().is_none());
@@ -496,9 +721,9 @@ mod tests {
         };
         let host = desktop_host(&run_at(Some(&own)).unwrap(), None).unwrap();
         assert_eq!(host.answer_launches(claim(&other)), Err(CompositionError::OtherDataRoot));
-        assert!(host.core.borrow().root_ownership().is_none(), "it goes by the place on another data root");
+        assert!(host.core.borrow().kernel.root_ownership().is_none(), "it goes by the place on another data root");
         assert!(claim_root(&other).unwrap().is_some(), "a place nobody goes by is still taken");
         host.answer_launches(claim(&own)).unwrap();
-        assert!(host.core.borrow().root_ownership().is_some_and(|ownership| ownership.is_of(&own)));
+        assert!(host.core.borrow().kernel.root_ownership().is_some_and(|ownership| ownership.is_of(&own)));
     }
 }

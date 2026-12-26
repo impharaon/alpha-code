@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { frameAt, selectedTimes } from "../../resources/video-mcp/frames"
+import { frameAt, selectedTimes } from "../../../ext/resources/video-mcp/frames"
 
 test("frame selection preserves request order and actual presentation times, including the first scene", () => {
   // Source-time selection inputs are our own internal domain, not fake ffprobe output.
@@ -19,21 +19,21 @@ test("frame selection preserves request order and actual presentation times, inc
 })
 
 test("OCR helper bounds numerical edge overshoot inside the image",async()=>{
- const {ocrBox}=await import("../../resources/video-mcp/ocr")
+ const {ocrBox}=await import("../../../ext/resources/video-mcp/ocr")
  expect(ocrBox(-0.01,-0.02,100.03,100.04,100,100)).toEqual([0,0,1,1])
  expect(ocrBox(25,20,75,80,100,100)).toEqual([0.25,0.2,0.5,0.6])
 })
 
 test("a timestamp pick seeks and reads PTS from the same extraction without enumerating the stream",async()=>{
  const {spyOn}=await import("bun:test")
- const {framesOf}=await import("../../resources/video-mcp/frames")
- const {sourceOf}=await import("../../resources/video-mcp/source")
+ const {framesOf}=await import("../../../ext/resources/video-mcp/frames")
+ const {sourceOf}=await import("../../../ext/resources/video-mcp/source")
  const {mkdtemp,rm,copyFile}=await import("node:fs/promises")
  const path=await import("node:path"),os=await import("node:os")
- const process=await import("../../resources/video-mcp/process")
+ const process=await import("../../../ext/resources/video-mcp/process")
  const root=await mkdtemp(path.join(os.tmpdir(),"frame-seek-"))
  const controls=await Bun.file(path.join(import.meta.dir,"fixtures/video/frame-control.json")).json()
- const runtime:import("../../resources/video-mcp/runtime").VideoRuntime={directory:root,cacheRoot:root,platform:"darwin-arm64",recipe:{speech:"test",frames:"test",media:"test"},signal:new AbortController().signal,progress:()=>{},component:async name=>({path:String(name),digest:"captured-pinned-engine"})}
+ const runtime:import("../../../ext/resources/video-mcp/runtime").VideoRuntime={directory:root,cacheRoot:root,platform:"darwin-arm64",recipe:{speech:"test",frames:"test",media:"test"},signal:new AbortController().signal,progress:()=>{},component:async name=>({path:String(name),digest:"captured-pinned-engine"})}
  const source=await sourceOf({kind:"path",path:path.join(import.meta.dir,"fixtures/video/frame-source.mp4")},runtime)
  source.info={durationMs:200,startMs:0,audioStartMs:0,videoStartMs:0,streams:[{kind:"video",codec:"h264"}]}
  let scanAtExtraction:unknown

@@ -11,7 +11,6 @@
     "OnEvent": ["RequiredHook","CapabilityDiscovery","Subscription","Attachment","Recovery","AuthorizationCheck"],
     "OnSchedule": ["ScheduledTask","HealthCheck","Recovery"]
   },
-  "capabilityFields": ["toolId","description","schemaRef","source","version","digest","permissions","activation","availability","reason"],
   "invalidateOn": ["packageDigest","configRevision","policyRevision","authorization","credentialEpoch","accountEpoch","workspaceTrust","engineGeneration","toolIdentity","registration"],
   "components": {
     "settings": {"writer":"settings-merge","resource":"app","triggers":{"L0":["ApplicationBootstrap"]}},

@@ -1,8 +1,11 @@
 //! Frame projection: what one window draws now, recorded as what it showed.
 
-use codepuppy_ui::{Columns, I18nCatalog};
+use codepuppy_ui::{Columns, I18nCatalog, PageRoom};
 
+use super::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
 use super::*;
+use crate::bindings::gone;
+use crate::shell::SystemAsk;
 use crate::windows::{PresentedSettings, PresentedWorkspace};
 
 impl HostCore {
@@ -11,25 +14,51 @@ impl HostCore {
     fn places(&self, window: WindowId, settings: &SettingsSnapshot) -> Option<Places> {
         let state = self.windows.get(&window)?;
         let models = self.window_models(window, settings);
-        let workspace = state.shows(Surface::Workspace).then(|| PresentedWorkspace {
-            workspace: state.chat.as_ref().map(|chat| chat.workspace.clone()),
-            props: self.workspace_page_props(window, state),
+        let surface = state.summary.surface;
+        // A page that failed is left alone until the user wants it again.
+        let mut broken = state.parts.system().broken_on(surface);
+        let of_workspace = if surface == Surface::Workspace { Place::Page } else { Place::Rail };
+        let shows_workspace = state.shows(Surface::Workspace) && !broken.contains(&of_workspace);
+        let workspace = shows_workspace.then(|| {
+            let workspace = state.chat.as_ref().map(|chat| chat.workspace.clone());
+            let props = unless_it_fails(of_workspace, Step::Facts, || self.workspace_page_props(window, state));
+            if props.is_none() {
+                broken.push(of_workspace);
+            }
+            Some(PresentedWorkspace { workspace, props: props? })
         });
-        let page = match state.summary.surface {
-            Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
-                rules: state.parts.approvals().saved_rules().cloned(),
-                props: self.settings_props(state, settings, &models),
-            }))),
-            Surface::Models => {
-                Some(PresentedPage::Models(Box::new(self.models_props(window, state, settings, &models))))
-            }
-            Surface::Customization => {
-                Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
-            }
-            Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
-            Surface::Conversation | Surface::Workspace | Surface::Account => None,
-        };
-        let sidebar = self.sidebar(state);
+        let workspace = workspace.flatten();
+        let page = (!broken.contains(&Place::Page)).then(|| {
+            unless_it_fails(Place::Page, Step::Facts, || match surface {
+                Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
+                    rules: state.parts.approvals().saved_rules().cloned(),
+                    tools: state.parts.tool_rules().of().cloned(),
+                    props: self.settings_props(window, state, settings),
+                }))),
+                Surface::Models if state.parts.models().shows_providers() => {
+                    Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))
+                }
+                Surface::Models => {
+                    Some(PresentedPage::Models(Box::new(self.models_props(window, state, settings, &models))))
+                }
+                Surface::Customization => {
+                    Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
+                }
+                Surface::Automations => {
+                    Some(PresentedPage::Automations(Box::new(self.automation_props(state, settings))))
+                }
+                Surface::Conversation if !state.misses_chat() => {
+                    Some(PresentedPage::Conversation(Box::new(self.chat_page(window, state, &models))))
+                }
+                Surface::Conversation | Surface::Workspace | Surface::Account => None,
+            })
+        });
+        if page.as_ref().is_some_and(Option::is_none) {
+            broken.push(Place::Page);
+        }
+        let page = page.flatten().flatten();
+        let sidebar = self.sidebar(window, state, settings);
+        let problems = self.problem_views(state);
         let drawing = Drawing {
             window,
             state,
@@ -37,35 +66,63 @@ impl HostCore {
             workspace: workspace.as_ref(),
             page: page.as_ref(),
             sidebar: &sidebar,
+            problems: &problems,
         };
-        let mut nodes: BTreeMap<Place, Node> =
-            Place::ALL.into_iter().filter_map(|place| Some((place, self.draw(place, &drawing, settings)?))).collect();
-        if let Some((field, preedit)) = &state.page_composing {
-            nodes.values_mut().for_each(|node| show_composition(node, field, preedit));
+        let mut nodes = BTreeMap::new();
+        for place in Place::ALL {
+            let draws = || self.draw(place, &drawing, settings);
+            let drawn = match holds_a_page(place) {
+                true if broken.contains(&place) => None,
+                true => unless_it_fails(place, Step::Page, draws),
+                false => Some(draws()),
+            };
+            if drawn.is_none() && !broken.contains(&place) {
+                broken.push(place);
+            }
+            if let Some(node) = drawn.unwrap_or_else(|| Some(instead_of(place))) {
+                nodes.insert(place, node);
+            }
         }
-        Some(Places { nodes, workspace, page, sidebar })
+        if let Some(open) = &state.page_composing {
+            nodes.values_mut().for_each(|node| node.show_composition(open.field, &open.shown));
+        }
+        Some(Places { nodes, workspace, page, sidebar, problems, broken })
     }
 
-    /// What the avatar shows and is read as.
-    fn avatar(&self, locale: Locale) -> (String, String) {
-        let account = self.account.service();
-        account_binding::avatar(account.map(|account| account.snapshot()).as_ref(), &I18nCatalog::new(locale))
-    }
-
-    /// The title of `state`, in its title bar.
-    fn title(&self, state: &WindowState) -> String {
+    /// What the title bar of `window` says, whose state is `state`.
+    fn title(&self, window: WindowId, state: &WindowState) -> WindowTitle {
         let catalog = I18nCatalog::new(state.summary.locale);
         let surface = state.summary.surface;
         let page = catalog.text(match surface {
             Surface::Settings => state.parts.settings().section().message(),
             surface => surface.label(),
         });
-        match surface.mode() {
+        let name = match surface.mode() {
+            SurfaceMode::Chat if shows_no_chat(state) => String::new(),
             SurfaceMode::Settings => format!("{} › {page}", catalog.text(Message::SettingsTitle)),
-            SurfaceMode::Chat => self.chat_title(state).unwrap_or_else(|| page.to_owned()),
+            SurfaceMode::Chat => match self.chat_title(window, state) {
+                Some(title) => return title,
+                None => page.to_owned(),
+            },
             SurfaceMode::Extensions | SurfaceMode::Automations => page.to_owned(),
-        }
+        };
+        WindowTitle { name, ..WindowTitle::default() }
     }
+}
+
+/// What the title bar of a window says.
+#[derive(Default)]
+pub(crate) struct WindowTitle {
+    /// What the page is in: the folder of a chat.
+    pub(crate) within: Option<String>,
+    pub(crate) name: String,
+    /// What a chat is at.
+    pub(crate) status: Option<Node>,
+}
+
+/// Whether the page of `state` stands for a chat that is gone.
+fn shows_no_chat(state: &WindowState) -> bool {
+    state.summary.surface == Surface::Conversation && state.misses_chat()
 }
 
 /// The trees of one window by the place each stands in.
@@ -74,25 +131,9 @@ struct Places {
     workspace: Option<PresentedWorkspace>,
     page: Option<PresentedPage>,
     sidebar: Sidebar,
-}
-
-/// Shows the input method's open composition after the text of the editable field keyed `field`.
-fn show_composition(node: &mut Node, field: &str, composition: &str) {
-    match node {
-        Node::Column { children, .. } | Node::Row { children, .. } | Node::Section { children, .. } => {
-            children.iter_mut().for_each(|child| show_composition(child, field, composition));
-        }
-        Node::Textbox { key, preedit, .. } if *key == field => *preedit = Some(composition.to_owned()),
-        Node::TextInput { key, label_message, value, editable: true, .. } if *key == field => {
-            *node = Node::Textbox {
-                key,
-                message: label_message,
-                value: std::mem::take(value),
-                preedit: Some(composition.to_owned()),
-            };
-        }
-        _ => {}
-    }
+    problems: Vec<ProblemView>,
+    /// The places whose page failed.
+    broken: Vec<Place>,
 }
 
 impl DesktopHost {
@@ -129,9 +170,9 @@ pub(crate) enum Frame {
 pub(crate) struct OpenFrame {
     pub(crate) summary: WindowSummary,
     pub(crate) theme: DesktopTheme,
-    pub(crate) title: String,
-    /// What the avatar shows and is read as.
-    pub(crate) account: (String, String),
+    pub(crate) title: WindowTitle,
+    /// The room the page has beside the columns.
+    pub(crate) room: PageRoom,
     pub(crate) columns: Columns,
     pub(crate) places: BTreeMap<Place, Node>,
     pub(crate) account_epoch: AccountEpoch,
@@ -151,8 +192,10 @@ impl DesktopHost {
             && !state.links_ready
         {
             state.links_ready = true;
-            state.opening.extend(core.links.mark_ready(window).into_iter().map(Opening::Link));
+            let links = core.links.mark_ready(window).into_iter();
+            state.opening.extend(links.map(|route| Opening::Link { route, by_user: false }));
             core.open_waiting(window);
+            core.observe_home(window);
         }
         if let Some(state) = core.windows.get_mut(&window) {
             state.columns.fit(width);
@@ -160,49 +203,64 @@ impl DesktopHost {
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
         let places = core.places(window, &settings);
-        let title = core.windows.get(&window).map(|state| core.title(state));
-        let locale = core.windows.get(&window).map_or(core.kernel.locale, |state| state.summary.locale);
-        let account = core.avatar(locale);
+        if let Some(places) = &places {
+            core.found_broken(window, &places.broken);
+        }
+        let title = core.windows.get(&window).map(|state| core.title(window, state));
+        let is_gone = core.windows.get(&window).is_some_and(shows_no_chat);
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
-        let approval = core
-            .windows
-            .get(&window)
-            .and_then(|state| core.approvals.view().shown_in(state))
-            .map(PendingApproval::presented);
+        let approval =
+            core.windows.get(&window).and_then(|state| core.shown_approval(state)).map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
-        let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
+        let offers = core.open_offers(window).map(|open| open.lines());
         let draft = core.draft_key(window);
         let (Some(state), Some(places)) = (core.windows.get_mut(&window), places) else {
             let look = DesktopTheme::for_env(ui.appearance.color_scheme, env, ui.appearance.font_size);
-            return Frame::Closed { locale: core.kernel.locale, theme: look.with_fonts(&ui.appearance) };
+            return Frame::Closed { locale: core.kernel.locale, theme: look };
         };
         let summary = state.summary;
         let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
-        let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size).with_fonts(&ui.appearance);
+        let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size);
+        let was_gone = state.presented.as_ref().is_some_and(|before| {
+            before.places.get(&Place::Page).is_some_and(|page| page.find(gone::GONE_KEY).is_some())
+        });
+        let is_chat =
+            !places.broken.contains(&Place::Page) && matches!(places.page, Some(PresentedPage::Conversation(_)));
+        let room = match is_chat {
+            true => PageRoom::Whole,
+            false if is_gone => PageRoom::Width,
+            false => PageRoom::Column,
+        };
         let account_epoch = account_epoch.unwrap_or(published_epoch);
         state.presented = Some(Arc::new(Presented {
             surface: summary.surface,
             theme,
             system_dark: env.system_dark,
             settings: settings.ui.clone(),
+            document: settings.state,
             account_epoch,
             followup: ui.general.followup,
             font_size: ui.appearance.font_size,
             places: places.nodes.clone(),
             approval,
             elicitation,
-            chats,
             draft,
             sidebar: places.sidebar,
+            problems: places.problems,
+            offers,
             workspace: places.workspace,
             page: places.page,
         }));
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
-        Frame::Open(Box::new(OpenFrame { summary, theme, title, account, columns, places, account_epoch }))
+        if is_gone && !was_gone {
+            // What had the keyboard on the page before is gone with the chat.
+            core.windows.ask_system(window, SystemAsk::Focus(gone::NEW_KEY));
+        }
+        Frame::Open(Box::new(OpenFrame { summary, theme, title, room, columns, places, account_epoch }))
     }
 }
 

@@ -18,8 +18,6 @@ use serde_json::value::RawValue;
 use crate::sha256::revision_of;
 use crate::validate::decode_ui;
 
-const KNOWN_SECTIONS: [&str; 5] = ["v", "ui", "desktop", "updater", "endpoints"];
-
 /// Exact text of a stored `ui` section that failed validation. Its `Debug` shows the length
 /// only: the text may hold paths or other private values.
 #[derive(Clone)]
@@ -45,49 +43,19 @@ impl fmt::Debug for RawUiJson {
     }
 }
 
-/// Top-level members this version does not know, carried verbatim through every rewrite.
-#[derive(Clone, Default)]
-pub struct UnknownSections(BTreeMap<String, Box<RawValue>>);
-
-impl UnknownSections {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
-    }
-}
-
-impl PartialEq for UnknownSections {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().zip(&other.0).all(|((a, x), (b, y))| a == b && x.get() == y.get())
-    }
-}
-
-impl Eq for UnknownSections {}
-
-impl fmt::Debug for UnknownSections {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.keys()).finish()
-    }
-}
-
 /// Classification of the stored document.
 #[derive(Clone, PartialEq, Eq)]
 pub enum SettingsDocument {
     /// No file: the default document, never written by a read.
     Missing { document: UserSettingsV1, revision: RevisionToken },
-    /// The document and its normalised `ui` section.
-    Valid { document: UserSettingsV1, revision: RevisionToken, unknown: UnknownSections },
+    /// The document. A field nobody knows was left out of it, and is not written again.
+    Valid { document: UserSettingsV1, revision: RevisionToken },
     /// `v` and the other sections are usable; `ui` is not. The `ui` text is kept exactly.
     UiInvalid {
         raw_ui_json: RawUiJson,
         desktop: DesktopSettingsSection,
         updater: UpdaterPersistentStateV1,
         endpoints: EndpointOverridesV1,
-        unknown: UnknownSections,
         raw_revision: RevisionToken,
     },
     /// Not UTF-8 JSON, not an object, a missing or unsupported `v`, or a malformed section.
@@ -98,9 +66,7 @@ impl fmt::Debug for SettingsDocument {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing { revision, .. } => f.debug_struct("Missing").field("revision", revision).finish(),
-            Self::Valid { revision, unknown, .. } => {
-                f.debug_struct("Valid").field("revision", revision).field("unknown", unknown).finish()
-            }
+            Self::Valid { revision, .. } => f.debug_struct("Valid").field("revision", revision).finish_non_exhaustive(),
             Self::UiInvalid { raw_ui_json, raw_revision, .. } => f
                 .debug_struct("UiInvalid")
                 .field("raw_ui_json", raw_ui_json)
@@ -177,9 +143,7 @@ pub fn decode_settings_document(raw: &RawReadOutcome) -> SettingsDocument {
     if !version_ok {
         return corrupt();
     }
-    let raw_ui = members.remove("ui");
-    let unknown = UnknownSections(members);
-    let ui = match raw_ui {
+    let ui = match members.remove("ui") {
         None => CodePuppySettings::default(),
         Some(raw) => match serde_json::from_str(raw.get()).ok().and_then(|value| decode_ui(&value).ok()) {
             Some(ui) => ui,
@@ -190,14 +154,13 @@ pub fn decode_settings_document(raw: &RawReadOutcome) -> SettingsDocument {
                     desktop,
                     updater,
                     endpoints,
-                    unknown,
                 };
             }
         },
     };
     let revision = ui_revision(&ui);
     let document = UserSettingsV1 { v: SettingsDocumentVersion, ui, desktop, updater, endpoints };
-    SettingsDocument::Valid { document, revision, unknown }
+    SettingsDocument::Valid { document, revision }
 }
 
 /// The `ui` member written into the next document.
@@ -214,7 +177,6 @@ pub struct Sections {
     pub desktop: DesktopSettingsSection,
     pub updater: UpdaterPersistentStateV1,
     pub endpoints: EndpointOverridesV1,
-    pub unknown: UnknownSections,
 }
 
 struct DocumentOut<'a> {
@@ -233,15 +195,12 @@ impl Serialize for UiPayload<'_> {
 
 impl Serialize for DocumentOut<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(KNOWN_SECTIONS.len() + self.sections.unknown.0.len()))?;
+        let mut map = serializer.serialize_map(Some(5))?;
         map.serialize_entry("v", &SettingsDocumentVersion)?;
         map.serialize_entry("ui", &self.ui)?;
         map.serialize_entry("desktop", &self.sections.desktop)?;
         map.serialize_entry("updater", &self.sections.updater)?;
         map.serialize_entry("endpoints", &self.sections.endpoints)?;
-        for (key, value) in &self.sections.unknown.0 {
-            map.serialize_entry(key, value)?;
-        }
         map.end()
     }
 }
@@ -265,15 +224,6 @@ pub(crate) mod tests {
     /// Shared golden vector, embedded at compile time (the domain performs no file I/O).
     const EXAMPLE: &str = include_str!("../../../../scripts/native-architecture/baseline/settings.example.json");
 
-    /// The sample, with the scheme a document without one means as long as the sample itself has none.
-    pub(crate) fn example() -> String {
-        if EXAMPLE.contains("colorScheme") {
-            return EXAMPLE.to_owned();
-        }
-        let terminal = "\"terminal\": \"\"";
-        EXAMPLE.replacen(terminal, &format!("{terminal},\n      \"colorScheme\": \"system\""), 1)
-    }
-
     fn bytes(text: &str) -> RawReadOutcome {
         RawReadOutcome::Bytes(text.as_bytes().to_vec())
     }
@@ -286,46 +236,44 @@ pub(crate) mod tests {
         };
         assert_eq!(document, UserSettingsV1::default());
         let encoded = encode_settings_document(UiPayload::Typed(&document.ui), &Sections::default()).unwrap();
-        assert_eq!(String::from_utf8(encoded).unwrap(), example());
-        let SettingsDocument::Valid { document: stored, revision: stored_revision, unknown } =
+        assert_eq!(String::from_utf8(encoded).unwrap(), EXAMPLE);
+        let SettingsDocument::Valid { document: stored, revision: stored_revision } =
             decode_settings_document(&bytes(EXAMPLE))
         else {
             panic!("the example must decode as valid")
         };
         assert_eq!(stored, document);
         assert_eq!(stored_revision, revision, "the revision depends on the ui value only");
-        assert!(unknown.is_empty());
         assert_eq!(revision, ui_revision(&CodePuppySettings::default()));
     }
 
     #[test]
     fn partial_ui_is_normalised_and_its_revision_is_canonical() {
-        let compact = r#"{"v":1,"ui":{"general":{"followup":"steer","shouldDisplayTabsToast":true}}}"#;
-        let spaced = "{ \"ui\" : { \"general\" : { \"shouldDisplayTabsToast\" : true , \"followup\" : \"steer\" } } , \"v\" : 1 }";
+        let compact = r#"{"v":1,"ui":{"general":{"followup":"steer","releaseNotes":false}}}"#;
+        let spaced =
+            "{ \"ui\" : { \"general\" : { \"releaseNotes\" : false , \"followup\" : \"steer\" } } , \"v\" : 1 }";
         let first = decode_settings_document(&bytes(compact));
         let second = decode_settings_document(&bytes(spaced));
         let authority = first.authority().unwrap();
         assert_eq!(authority.value.general.followup, PromptDelivery::Steer);
-        assert!(!authority.value.general.should_display_tabs_toast);
+        assert!(!authority.value.general.release_notes);
         assert_eq!(authority.value.appearance.font_size, 14);
         assert_eq!(second.authority(), Some(authority));
     }
 
     #[test]
     fn an_invalid_ui_keeps_its_exact_text_and_the_other_sections() {
-        let ui = r#"{ "appearance": { "fontSize": 99 }, "general": { "showSearch": "/Users/alice/secret" } }"#;
+        let ui = r#"{ "appearance": { "fontSize": 99 }, "general": { "openFilesWith": "/Users/alice/secret" } }"#;
         let text = format!(
-            r#"{{"v":1,"ui":{ui},"desktop":{{"pinchZoomEnabled":true}},"endpoints":{{"web":"https://pinned.test"}},"later":[1,2]}}"#
+            r#"{{"v":1,"ui":{ui},"desktop":{{"pinchZoomEnabled":true}},"endpoints":{{"web":"https://pinned.test"}}}}"#
         );
         let decoded = decode_settings_document(&bytes(&text));
-        let SettingsDocument::UiInvalid { raw_ui_json, desktop, endpoints, unknown, raw_revision, .. } = &decoded
-        else {
+        let SettingsDocument::UiInvalid { raw_ui_json, desktop, endpoints, raw_revision, .. } = &decoded else {
             panic!("expected ui-invalid, got {decoded:?}")
         };
         assert_eq!(raw_ui_json.as_str(), ui);
         assert_eq!(desktop.pinch_zoom_enabled, Some(true));
         assert_eq!(endpoints.web.as_deref(), Some("https://pinned.test"));
-        assert_eq!(unknown.names().collect::<Vec<_>>(), ["later"]);
         assert_eq!(*raw_revision, revision_of(ui.as_bytes()));
         assert!(!format!("{decoded:?}").contains("/Users/"), "debug output must not leak the stored text");
         assert_eq!(decoded.authority(), None);
@@ -352,10 +300,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn encoding_keeps_raw_ui_and_unknown_members_verbatim() {
+    fn encoding_keeps_a_raw_ui_verbatim_and_leaves_what_nobody_knows_out() {
         let ui = "{\"appearance\":{\"fontSize\":  99}}";
         let text = format!(r#"{{"v":1,"ui":{ui},"zeta":{{"keep":true}}}}"#);
-        let SettingsDocument::UiInvalid { raw_ui_json, unknown, .. } = decode_settings_document(&bytes(&text)) else {
+        let SettingsDocument::UiInvalid { raw_ui_json, .. } = decode_settings_document(&bytes(&text)) else {
             panic!("expected ui-invalid")
         };
         let sections = Sections {
@@ -363,19 +311,17 @@ pub(crate) mod tests {
                 wsl_servers: Some(vec![WslServerConfigV1 { id: "w1".into(), distro: "Ubuntu".into() }]),
                 ..DesktopSettingsSection::default()
             },
-            unknown,
             ..Sections::default()
         };
         let encoded =
             String::from_utf8(encode_settings_document(UiPayload::Raw(&raw_ui_json), &sections).unwrap()).unwrap();
-        assert!(encoded.contains(ui), "{encoded}");
-        let SettingsDocument::UiInvalid { raw_ui_json: again, desktop, unknown, .. } =
+        assert!(encoded.contains(ui) && !encoded.contains("zeta"), "{encoded}");
+        let SettingsDocument::UiInvalid { raw_ui_json: again, desktop, .. } =
             decode_settings_document(&bytes(&encoded))
         else {
             panic!("expected ui-invalid after the rewrite")
         };
         assert_eq!(again, raw_ui_json);
         assert_eq!(desktop, sections.desktop);
-        assert_eq!(unknown, sections.unknown);
     }
 }

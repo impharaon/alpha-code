@@ -74,6 +74,7 @@ import {
 } from "./codepuppy-prompts"
 import { REBRAND_RULES } from "./prompt-rebrand"
 import type { PolicyDenyReason } from "./policy/gate"
+import type { PackageInstallOutcome } from "@opencode/plugin/codepuppy-package-manager"
 
 /** 计量单位:UTF-8 字节。全模块只此一处量长度。 */
 export function contextBytes(text: string): number {
@@ -624,9 +625,11 @@ function toolFailureFragments(): (TemplateFragment | TextFragment | WrapperFragm
     ),
     ...Object.entries(WEB_SEARCH_OFF_TEMPLATES).map(([id, template]) => defineTemplate({ id, sink: "tool-failure", template, maxBytes: CAP_DESCRIPTION })),
     defineText({ id: WRITE_REFUSED_ID, sink: "tool-failure", text: WRITE_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
+    defineText({ id: WRITE_NO_RIGHT_ID, sink: "tool-failure", text: WRITE_NO_RIGHT_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: OPERATION_REFUSED_ID, sink: "tool-failure", text: OPERATION_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: WRITE_APPROVED_RETRY_ID, sink: "tool-failure", text: WRITE_APPROVED_RETRY_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: NOTHING_PRODUCED_ID, sink: "tool-failure", text: NOTHING_PRODUCED_NOTE, maxBytes: CAP_DESCRIPTION }),
+    defineText({ id: INSTALL_CUT_OFF_ID, sink: "tool-failure", text: INSTALL_CUT_OFF_NOTE, maxBytes: CAP_DESCRIPTION }),
     // SPEC-computer-use BR-08(ADR-005 第 3 层):main 的桌面操控宿主经桥接交回模型的缺权引导、中途断开与包已关的话(computer-use-service.ts)。
     ...Object.entries(COMPUTER_USE_PERMISSION_NOTES).map(([item, text]) => defineText({ id: `tool-failure.computer-use.permission.${item}`, sink: "tool-failure", text, maxBytes: CAP_DESCRIPTION })),
     defineText({ id: "tool-failure.computer-use.interrupted", sink: "tool-failure", text: COMPUTER_USE_INTERRUPTED_NOTE, maxBytes: CAP_DESCRIPTION }),
@@ -652,19 +655,21 @@ function toolFailureFragments(): (TemplateFragment | TextFragment | WrapperFragm
  * EPERM/project-relative paths do not establish the main open-register fact.
  * The execute.after hook uses this neutral instruction for every observed refusal.
  */
-// `#1757`(DESIGN-v033-plugins-preview-office §4.2):按这次通知的态与原因各一句,五句都登记(两个 sink 各一条);
-// `networkEgressNote` 只在这五句里选,不拼字符串。
+// `#1757`(DESIGN-v033-plugins-preview-office §4.2):按这次通知的态与原因各一句,六句都登记(两个 sink 各一条);
+// `networkEgressNote` 只在这六句里选,不拼字符串。被拒的几句都说清原因和在哪里放行:curl 会丢掉代理的正文,助手只读得到这一句。
 const NETWORK_EGRESS_NOTES = {
-  waiting: "联网正在等待用户批准，这是 Code Puppy 的联网保护，不是电脑网络故障；请等待决定后重试，不要排查网络或绕开代理。",
-  "user-denied": "用户拒绝了这次联网，这是 Code Puppy 的联网保护，不是电脑网络故障；不要重试同一地址，也不要排查网络或绕开代理。",
-  "non-public": "目标不是公网地址，Code Puppy 的联网保护按规则不连接，不是电脑网络故障；不要排查网络或绕开代理。",
-  "timed-out": "这次联网等待批准超时，连接已失败，不是电脑网络故障；可请用户批准后重试，不要排查网络或绕开代理。",
+  waiting: "联网正在等待用户在对话里的卡片上批准，这是 Code Puppy 的联网保护，不是电脑网络故障；请等待决定后重试，不要排查网络或绕开代理。",
+  "user-denied": "用户拒绝了这次联网，这是 Code Puppy 的联网保护，不是电脑网络故障；不要重试同一地址，也不要排查网络或绕开代理。用户改变主意后再访问，对话里会重新询问。",
+  "non-public": "目标不是公网地址，Code Puppy 的联网保护按规则不连接，不是电脑网络故障；不要排查网络或绕开代理。如果是单位内网的域名，请告诉用户：把这个对话的权限改为「请求审批」后再访问，就会询问是否允许；直接写内网 IP 的地址不放行。",
+  "this-computer": "这个网址指向用户自己的电脑，Code Puppy 的联网保护不连接这台电脑上的服务，允许站点也不例外，不是电脑网络故障；不要重试同一地址，也不要排查网络或绕开代理。",
+  "timed-out": "这次联网等待批准超时，连接已失败，不是电脑网络故障；请用户留意对话里的卡片，重试时会重新询问，不要排查网络或绕开代理。",
   unavailable: "联网批准暂时不可用，连接已失败，不是电脑网络故障；请稍后重试，不要排查网络或绕开代理。",
 } as const
+type EgressDenial = "user-denied" | "non-public" | "this-computer"
 export function networkEgressNote(state: "waiting" | "timed-out" | "unavailable"): string
-export function networkEgressNote(state: "denied", detail: "user-denied" | "non-public" | undefined): string
-export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "unavailable", detail?: "user-denied" | "non-public"): string
-export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "unavailable", detail?: "user-denied" | "non-public"): string {
+export function networkEgressNote(state: "denied", detail: EgressDenial | undefined): string
+export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "unavailable", detail?: EgressDenial): string
+export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "unavailable", detail?: EgressDenial): string {
   if (state === "denied") return NETWORK_EGRESS_NOTES[detail ?? "user-denied"]
   return NETWORK_EGRESS_NOTES[state]
 }
@@ -672,6 +677,10 @@ export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "u
 export const WRITE_REFUSED_ID = "sandbox.write-refused"
 export const WRITE_REFUSED_NOTE =
   "The system refused this write (operation not permitted). Do not try other ways to write it and do not look for workarounds; stop and tell the user which write was refused."
+/** The same where this user has no right to write, `/usr/share` for one: no card opens it (R6 `no-right`). */
+export const WRITE_NO_RIGHT_ID = "sandbox.write-no-right"
+export const WRITE_NO_RIGHT_NOTE =
+  "This write was refused because the user's own account on this computer has no right to write there, as with the folders of the system, and nothing they can allow in Code Puppy opens it. Do not try other ways to write it. Tell the user which place it is and that this is the reason, and offer a folder of their own instead."
 /**
  * #2018: a shell refusal the output shows is not a write (a set-id program such as `ps`, a script's interpreter, a `/dev/tcp`
  * connection): the same stop, without calling it a write (policy/display.ts `attachWriteDenied`).
@@ -697,6 +706,34 @@ export const NOTHING_PRODUCED_ID = "tool-failure.nothing-produced"
 export const NOTHING_PRODUCED_NOTE =
   "This call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
 
+/** After a command that installs software and was cut off, by the user or because the engine broke down. */
+export const INSTALL_CUT_OFF_ID = "install.cut-off"
+export const INSTALL_CUT_OFF_NOTE =
+  "This command was cut off, and how far it came is not known: what it installs may be there, in part, or not at all. Look first, and run it again only if it is missing. Do not say that it is installed before you have seen it."
+
+/** A subagent that works with another model than the one named for it (`work-model.ts`). */
+export const WORK_MODEL_ID = "subagent.work-model"
+
+/** A model-picking tool that works with another model than the one named for it (`work-model.ts`). */
+export const TOOL_MODEL_ID = "tool.work-model"
+
+/**
+ * What the app found where an install puts its programs, once its command had ended. A manager only says that it is done: whether
+ * the program can be called is another question, and a folder on no PATH is the usual reason why it cannot.
+ */
+export const INSTALL_OUTCOME_ID = "install.outcome"
+export function installOutcomeNote({ manager, folder, isTheirs, found, hidden, shadowed, fenced }: PackageInstallOutcome): string {
+  const lines = [
+    ...(isTheirs ? [] : ["The user's account may not write to this folder. Approving it does not change that: do not ask for it again, and tell the user."]),
+    ...found.map((name) => `${name}: ready, call it by its name.`),
+    ...hidden.map((name) => `${name}: this folder is not on the user's PATH. Commands you run find it by its name from now on; in their own terminal the user calls ${folder}/${name} or adds the folder to their PATH. Tell them.`),
+    ...shadowed.map(({ name, by }) => `${name}: its name calls another program, ${by}. Call ${folder}/${name}, and tell the user.`),
+    ...(fenced ? [`${manager} stayed in the sandbox, where it cannot write to this folder: Code Puppy runs it outside only when the command names it plainly. Do not work around this. Run the install again as a command of its own, with nothing in front of it (sudo, nohup, a variable) and not inside if, for or $(...).`] : []),
+    ...(isTheirs && !fenced && !found.length && !hidden.length && !shadowed.length ? ["No new program is there."] : []),
+  ]
+  return renderWrapper(INSTALL_OUTCOME_ID, { label: `${manager}, ${folder}`, body: lines.join("\n") })
+}
+
 /**
  * #1994(DESIGN-desktop-sole-authority-and-ux §4.1.2):引擎自带的管理 / 资源工具移到 `codepuppy` namespace(upstream-rehome.ts)后,
  * Code Mode 目录里那个 namespace 的说明。顶替上游 worktree 提示的那一句是 prompt-rebrand.ts 的 `worktree-hint` 规则。
@@ -721,6 +758,9 @@ export const CONTEXT_INJECTIONS: readonly ContextInjection[] = Object.freeze([
   defineWrapper({ id: PACKAGE_LANGUAGE_RESULT_ID, sink: "tool-output", template: "Language server {label}\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_LANGUAGE_CONTEXT_ID, sink: "system", template: "Language server diagnostics from a file opened in the app: {label}\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_MEMORY_ID, sink: "system", template: "Agent memory file: {label}\nUse the existing file tools and permissions to read and update durable notes there.\n{body}", maxBytes: CAP_DESCRIPTION }),
+  defineWrapper({ id: WORK_MODEL_ID, sink: "tool-output", template: "This subagent works with {label}, not with {body}: the other model would change who pays, and only the user decides that.", maxBytes: CAP_DESCRIPTION }),
+  defineWrapper({ id: TOOL_MODEL_ID, sink: "tool-output", template: "This call uses {label}, not {body}: the named model would change who pays, and only the user decides that.", maxBytes: CAP_DESCRIPTION }),
+  defineWrapper({ id: INSTALL_OUTCOME_ID, sink: "tool-output", template: "Where this command installs programs ({label}):\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineTemplate({ id: PACKAGE_PARTIAL_ID, sink: "system", template: "Partial task: {name}. Continue the child session for remaining work.", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: USER_MEMORY_CONTEXT_ID, sink: "system", template: USER_MEMORY_CONTEXT_TEMPLATE, maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_OUTPUT_STYLE_ID, sink: "command-description", template: "Set this conversation's output style: {label}{body}, or default", maxBytes: CAP_DESCRIPTION }),

@@ -70,7 +70,7 @@ fn drafts_are_isolated_per_window_workspace_and_session() {
     assert_eq!(drafts[&a_new].text, "新会话");
     // Window B edits and discards never touch window A.
     sessions.apply(Command::EditDraft { key: b.clone(), text: String::from("改写") }).unwrap();
-    sessions.apply(Command::DiscardDraft { key: b.clone() }).unwrap();
+    sessions.apply(Command::WindowClosed { window: b.window }).unwrap();
     assert_eq!(sessions.snapshot().drafts[&a].text, "窗口 A 的草稿");
     assert!(!sessions.snapshot().drafts.contains_key(&b));
 }
@@ -99,14 +99,7 @@ fn admitted_clears_only_the_submitting_window_and_records_the_message_once() {
     let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Absent);
     let outcome = submit(&mut sessions, &a, &engine, &ids);
     let message = message_of(&outcome);
-    assert_eq!(
-        outcome,
-        SubmitOutcome::Admitted {
-            session_id: Some(session("ses_1")),
-            message_id: message.clone(),
-            draft_cleared: true
-        }
-    );
+    assert_eq!(outcome, SubmitOutcome::Admitted { session_id: Some(session("ses_1")), message_id: message.clone() });
     let snapshot = sessions.snapshot();
     assert!(!snapshot.drafts.contains_key(&a));
     assert_eq!(snapshot.drafts[&b].text, TEXT, "window B keeps its draft");
@@ -169,7 +162,7 @@ fn ambiguous_outcome_confirmed_by_read_only_probe_is_admitted_without_resend() {
         let engine = ScriptedEngine::new([ambiguous(cause)], ReconcileOutcome::Accepted);
         let outcome = submit(&mut sessions, &a, &engine, &ids);
         let message = message_of(&outcome);
-        assert!(matches!(outcome, SubmitOutcome::Admitted { draft_cleared: true, .. }), "{cause:?}");
+        assert!(matches!(outcome, SubmitOutcome::Admitted { .. }), "{cause:?}");
         assert_eq!(engine.sent_ids(), vec![message.clone()], "sent exactly once");
         assert_eq!(engine.probed.lock().unwrap().as_slice(), [(session("ses_1"), message.clone())]);
         assert!(!sessions.snapshot().drafts.contains_key(&a));

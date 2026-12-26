@@ -26,7 +26,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 
 use crate::egress_cua::normalize_egress_host;
-use crate::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk, path_within};
+use crate::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
 
 /// The only supported capability rules document version.
 pub const CAPABILITY_RULES_VERSION: u32 = 1;
@@ -94,8 +94,11 @@ impl PolicySelector {
             Self::Tool(tool) => facts.canonical_tool_id == *tool,
             Self::DirectoryScope(dir) => {
                 let targets = directory_targets(facts);
-                let covered =
-                    |target: &Option<String>| target.as_deref().is_some_and(|path| path_within(path, dir.as_str()));
+                let covered = |target: &Option<String>| {
+                    target
+                        .as_deref()
+                        .is_some_and(|path| crate::directory_fence::directory_path_covers(dir.as_str(), path))
+                };
                 match purpose {
                     MatchPurpose::Grant => !targets.is_empty() && targets.iter().all(covered),
                     // A target that cannot be placed cannot be shown to lie outside the scope.
@@ -116,10 +119,6 @@ impl PolicySelector {
                 let Some(resources) = requested_resources(facts, &grant.action) else {
                     return false;
                 };
-                // What "always" saves for a command line names all of it, not each of its commands.
-                if grant.action == SHELL_ACTION && grant.exact && purpose == MatchPurpose::Grant {
-                    return exact_command(facts).is_some_and(|line| line == grant.resource);
-                }
                 let covered = |resource: &Option<String>| resource.as_deref().is_some_and(|text| grant.covers(text));
                 let granted = |resource: &Option<String>| {
                     // A `*` would reach across an operator into the command behind it.
@@ -128,7 +127,8 @@ impl PolicySelector {
                     covered(resource) && resource.as_deref().is_some_and(whole)
                 };
                 match purpose {
-                    // Nor does it speak for a line of several commands, which come one by one.
+                    // A single wildcard pattern does not speak for a line of several commands, which come one by one;
+                    // exact per-command grants are combined across the layer in `layer_verdict`.
                     MatchPurpose::Grant if grant.action == SHELL_ACTION && resources.len() > 1 => false,
                     MatchPurpose::Grant => resources.iter().all(granted),
                     MatchPurpose::Refuse => resources.iter().any(|resource| resource.is_none() || covered(resource)),
@@ -174,8 +174,10 @@ fn placed_resources(facts: &ApprovalFacts) -> Vec<Option<String>> {
 
 /// The engine permission action of a shell command.
 pub const SHELL_ACTION: &str = "shell";
-/// The engine permission action of a path outside the workspace.
+/// The engine permission action of a folder opened outside the workspace for writing (enters the fence).
 pub const EXTERNAL_DIRECTORY_ACTION: &str = "external_directory";
+/// Saved capability rule action for reading a folder outside the workspace (never enters the write fence).
+pub const EXTERNAL_DIRECTORY_READ_ACTION: &str = "external_directory_read";
 
 /// When a grant was saved: an ISO 8601 date-time, kept as written.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -337,7 +339,12 @@ impl CapabilityGrant {
     }
 
     /// Whether this grant covers one requested resource (`capabilityRulesAllow`).
+    /// Folder grants (`external_directory` and `external_directory_read`) treat `*` and `?` in the
+    /// folder's name as literal characters and cover only that literal folder and paths below it.
     pub fn covers(&self, resource: &str) -> bool {
+        if self.action == EXTERNAL_DIRECTORY_ACTION || self.action == EXTERNAL_DIRECTORY_READ_ACTION {
+            return folder_grant_covers(&self.resource, self.exact, resource);
+        }
         if self.exact { resource == self.resource } else { wildcard_match(resource, &self.resource) }
     }
 
@@ -446,17 +453,6 @@ fn shell_commands(facts: &ApprovalFacts) -> Option<Vec<String>> {
     commands.iter().any(|command| !command.trim().is_empty()).then_some(commands)
 }
 
-/// The one resource an exact grant names a shell call by. No two different calls have the same one:
-/// a single command is its own text, as V1 saves it, and several are their JSON array. A single
-/// command whose text reads as such an array is written as an array of one.
-fn exact_command(facts: &ApprovalFacts) -> Option<String> {
-    let commands = shell_commands(facts)?;
-    Some(match commands.as_slice() {
-        [command] if serde_json::from_str::<Vec<String>>(command).is_err() => command.clone(),
-        commands => serde_json::Value::from(commands).to_string(),
-    })
-}
-
 /// The resources a call asks an engine permission action for; `None` when its facts do not
 /// state that action, so no grant of it covers the call. A resource that cannot be placed is
 /// `None`.
@@ -475,23 +471,139 @@ fn requested_resources(facts: &ApprovalFacts, action: &str) -> Option<Vec<Option
             }
             (!resources.is_empty()).then_some(resources)
         }
+        EXTERNAL_DIRECTORY_READ_ACTION => {
+            if facts.target_identity.is_some() || !matches!(facts.action, ApprovalAction::Read) {
+                return None;
+            }
+            let resources = placed_resources(facts);
+            (!resources.is_empty()).then_some(resources)
+        }
         _ => None,
     }
 }
 
 /// The rules that remember "always allow" for this call in the capability rules document.
 ///
-/// A shell call is saved as exactly its commands (`match: "exact"`): allowing `cargo test` allows
-/// `cargo test` again and nothing else, and allowing several commands allows none of them alone. No
-/// other call states an engine permission action and resource in its facts, so it is refused rather
-/// than widened to the whole tool.
+/// Each parsed command of a shell call is saved as its own exact grant (`match: "exact"`), matching
+/// `capabilityRulesAllow` of `packages/ext/src/policy/store.ts` so both Rust and ext read and write
+/// one format. No non-shell call is widened to its whole tool here.
 pub fn persistable_rules_for_call(
     facts: &ApprovalFacts,
     saved_at: SavedAt,
 ) -> Result<Vec<CapabilityRule>, RulesDocumentError> {
-    let command = exact_command(facts).ok_or(RulesDocumentError::NotPersistable)?;
-    let grant = CapabilityGrant { action: SHELL_ACTION.to_owned(), resource: command, exact: true, saved_at };
-    Ok(vec![CapabilityRule::from(grant)])
+    let commands = shell_commands(facts).ok_or(RulesDocumentError::NotPersistable)?;
+    let mut rules = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for command in &commands {
+        if command.trim().is_empty() || seen.contains(&command.as_str()) {
+            continue;
+        }
+        seen.push(command.as_str());
+        let grant = CapabilityGrant {
+            action: SHELL_ACTION.to_owned(),
+            resource: command.clone(),
+            exact: true,
+            saved_at: saved_at.clone(),
+        };
+        rules.push(CapabilityRule::from(grant));
+    }
+    (!rules.is_empty()).then_some(rules).ok_or(RulesDocumentError::NotPersistable)
+}
+
+/// Normalizes a folder path for literal folder-rule comparison, optionally stripping one trailing
+/// `/*` card wildcard suffix. Rejects empty paths, filesystem roots and `..` traversal segments.
+pub fn normalize_literal_folder_path(raw: &str, strip_trailing_wildcard: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    let is_unc = trimmed.starts_with("//") || trimmed.starts_with("\\\\");
+    let mut normalized = trimmed.replace('\\', "/");
+    if strip_trailing_wildcard && let Some(stripped) = normalized.strip_suffix("/*") {
+        normalized = stripped.to_owned();
+    }
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if !is_unc {
+        while normalized.contains("//") {
+            normalized = normalized.replace("//", "/");
+        }
+    }
+    if normalized.is_empty() || normalized.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    let is_drive_only = matches!(normalized.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic());
+    let has_path = normalized.starts_with('/')
+        || matches!(normalized.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+        || normalized
+            .split_once(':')
+            .is_some_and(|(prefix, rest)| !prefix.is_empty() && rest.starts_with('/') && rest.len() > 1);
+    (!is_drive_only && has_path).then_some(normalized)
+}
+
+fn folder_grant_covers(rule_resource: &str, exact: bool, requested: &str) -> bool {
+    let Some(rule_folder) = normalize_literal_folder_path(rule_resource, !exact) else {
+        return false;
+    };
+    let Some(target) = normalize_literal_folder_path(requested, true) else {
+        return false;
+    };
+    crate::directory_fence::directory_path_covers(&rule_folder, &target)
+}
+
+/// The exact literal folder rules that remember a read-only external directory card (`external_directory_read`):
+/// strips at most one trailing `/*` card suffix so `*` and `?` in the folder's own name are stored as literal
+/// characters (`exact: true`), collapsing any subfolder already covered by an ancestor in `resources`.
+pub fn literal_folder_read_rules(resources: &[String], saved_at: SavedAt) -> Option<Vec<CapabilityRule>> {
+    let mut folders: Vec<String> = Vec::new();
+    for raw in resources {
+        let folder = normalize_literal_folder_path(raw, true)?;
+        if folders.iter().any(|open| crate::directory_fence::directory_path_covers(open, &folder)) {
+            continue;
+        }
+        folders.retain(|open| !crate::directory_fence::directory_path_covers(&folder, open));
+        folders.push(folder);
+    }
+    let mut rules = Vec::with_capacity(folders.len());
+    for folder in folders {
+        let grant = CapabilityGrant {
+            action: EXTERNAL_DIRECTORY_READ_ACTION.to_owned(),
+            resource: folder,
+            exact: true,
+            saved_at: saved_at.clone(),
+        };
+        if grant.validate().is_err() {
+            return None;
+        }
+        rules.push(CapabilityRule::from(grant));
+    }
+    (!rules.is_empty()).then_some(rules)
+}
+
+/// The capability rules that remember what a non-shell capability request explicitly named in
+/// `request.save` (`edit`, `read`, `webfetch`, `task`, …). Returns `None`
+/// when `action` or `save` carries nothing persistable.
+pub fn capability_rules_from_save(action: &str, save: &[String], saved_at: SavedAt) -> Option<Vec<CapabilityRule>> {
+    if action.is_empty() {
+        return None;
+    }
+    let mut rules = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for resource in save {
+        if resource.is_empty() || seen.contains(&resource.as_str()) {
+            continue;
+        }
+        let grant = CapabilityGrant {
+            action: action.to_owned(),
+            resource: resource.clone(),
+            exact: false,
+            saved_at: saved_at.clone(),
+        };
+        if grant.validate().is_err() || grant.allows_every_command() {
+            return None;
+        }
+        seen.push(resource.as_str());
+        rules.push(CapabilityRule::from(grant));
+    }
+    (!rules.is_empty()).then_some(rules)
 }
 
 /// `#[serde(with)]` codec for an optional digest in the `sha256:<hex>` form.
@@ -891,12 +1003,33 @@ impl CapabilityRulesDocument {
         self.grants_for(partition).iter().cloned().map(CapabilityRule::from).collect()
     }
 
-    /// Whether the user allowed this very call for good in `partition`: what "always" saves for it is
-    /// saved there. A wider grant somebody wrote by hand answers nothing here.
+    /// Whether the user allowed every command (or directory-write target) of this call for good in
+    /// `partition`, matching `capabilityRulesAllow` of `ext`.
     pub fn remembers(&self, partition: &PolicyPartition, facts: &ApprovalFacts) -> bool {
-        let Some(command) = exact_command(facts) else { return false };
-        let same = |grant: &CapabilityGrant| grant.exact && grant.key() == (SHELL_ACTION, command.as_str());
-        self.grants_for(partition).iter().any(same)
+        let grants = self.grants_for(partition);
+        if let Some(targets) = &facts.target_identity {
+            return targets.iter().all(|target| {
+                grants.iter().any(|grant| {
+                    grant.action == EXTERNAL_DIRECTORY_ACTION
+                        && !grant.exact
+                        && grant.covers(target.canonical_dir.as_str())
+                })
+            });
+        }
+        let Some(commands) = shell_commands(facts) else { return false };
+        commands
+            .iter()
+            .all(|command| grants.iter().any(|grant| grant.exact && grant.key() == (SHELL_ACTION, command.as_str())))
+    }
+
+    /// Whether `partition` has saved grants covering every resource of `action` (`capabilityRulesAllow`
+    /// in `packages/ext/src/policy/store.ts`).
+    pub fn remembers_action(&self, partition: &PolicyPartition, action: &str, resources: &[String]) -> bool {
+        if action.is_empty() || resources.is_empty() {
+            return false;
+        }
+        let grants = self.grants_for(partition);
+        resources.iter().all(|resource| grants.iter().any(|grant| grant.action == action && grant.covers(resource)))
     }
 
     /// Saves a rule the document can state — an `allow` of one [`PolicySelector::Capability`]
@@ -1173,10 +1306,41 @@ fn governance_verdict(governance: &GovernanceMaterialized, facts: &ApprovalFacts
 
 /// The deciding `Allow` / `Ask` rule of one layer, if any rule there matches.
 fn layer_verdict(layer: RuleLayer, rules: &[CapabilityRule], facts: &ApprovalFacts) -> Option<PolicyVerdict> {
-    let matching: Vec<&CapabilityRule> = rules
+    let mut matching: Vec<&CapabilityRule> = rules
         .iter()
         .filter(|rule| rule.effect != RuleEffect::Deny && rule.selector.matches(facts, MatchPurpose::Grant))
         .collect();
+    // A multi-command shell call is covered when every command has an exact `shell` Allow grant in this
+    // layer, unless an Ask `shell` rule in this layer matches any command.
+    if let Some(commands) = shell_commands(facts).filter(|commands| commands.len() > 1) {
+        let shell_ask = rules.iter().find(|rule| {
+            rule.effect == RuleEffect::Ask
+                && matches!(
+                    &rule.selector,
+                    PolicySelector::Capability(grant)
+                        if grant.action == SHELL_ACTION && commands.iter().any(|cmd| grant.covers(cmd))
+                )
+        });
+        if let Some(ask) = shell_ask {
+            matching.push(ask);
+        } else {
+            let exact_allow = |cmd: &str| {
+                rules.iter().find(|rule| {
+                    rule.effect == RuleEffect::Allow
+                        && matches!(
+                            &rule.selector,
+                            PolicySelector::Capability(grant)
+                                if grant.exact && grant.key() == (SHELL_ACTION, cmd)
+                        )
+                })
+            };
+            if let Some(first) = commands.first().and_then(|cmd| exact_allow(cmd))
+                && commands.iter().all(|cmd| exact_allow(cmd).is_some())
+            {
+                matching.push(first);
+            }
+        }
+    }
     let best = matching.iter().map(|rule| rule.selector.specificity()).max()?;
     let chosen: Vec<&&CapabilityRule> = matching.iter().filter(|rule| rule.selector.specificity() == best).collect();
     if let Some(ask) = chosen.iter().find(|rule| rule.effect == RuleEffect::Ask) {

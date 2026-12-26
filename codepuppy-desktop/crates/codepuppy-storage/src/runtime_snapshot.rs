@@ -11,9 +11,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_extensions::key::engine_project_key;
+use codepuppy_extensions::published::{NoList, PublishedList};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::io::read_raw;
 use crate::packages_db::TrustDecision;
 
 /// `v` of every snapshot this build writes.
@@ -65,21 +69,34 @@ fn trust_column<S: Serializer>(decision: &TrustDecision, serializer: S) -> Resul
     serializer.serialize_str(decision.column())
 }
 
-/// Where a package is installed: `"global"` or the project's key and folder.
+/// Where a package is installed: `"global"` or the project's key and folder. `scope_key` is the ledger's; the engine
+/// is told [`Self::engine_key`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeScope {
     Global,
     Project { scope_key: String, project_path: String },
 }
 
+impl RuntimeScope {
+    /// What the engine calls its project (`scopeKey` of `packages/plugin/src/codepuppy-runtime-plugins.ts`); `None`
+    /// where it is global.
+    pub fn engine_key(&self) -> Option<String> {
+        match self {
+            Self::Global => None,
+            Self::Project { project_path, .. } => Some(engine_project_key(project_path)),
+        }
+    }
+}
+
 impl Serialize for RuntimeScope {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Global => serializer.serialize_str("global"),
-            Self::Project { scope_key, project_path } => {
+            Self::Project { project_path, .. } => {
+                let key = engine_project_key(project_path);
                 let mut scope = BTreeMap::new();
                 scope.insert("projectPath", project_path);
-                scope.insert("scopeKey", scope_key);
+                scope.insert("scopeKey", &key);
                 scope.serialize(serializer)
             }
         }
@@ -231,6 +248,15 @@ impl ExtensionRuntimeSnapshotV1 {
         let mut bytes = serde_json::to_vec(&value)?;
         bytes.push(b'\n');
         Ok(bytes)
+    }
+}
+
+/// The installed packages as the engine is told of them in the file at `path`, or why nobody can tell.
+pub fn read_published(path: &Path) -> Result<PublishedList, NoList> {
+    match read_raw(path) {
+        Ok(RawReadOutcome::Bytes(bytes)) => PublishedList::read(&bytes),
+        Ok(RawReadOutcome::Missing) => Err(NoList::Missing),
+        Err(_) => Err(NoList::Unreadable),
     }
 }
 

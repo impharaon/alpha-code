@@ -2,12 +2,15 @@
 // product entry, the input method, the keyboard, the screen reader tree, a second window, a fault and the whole journey
 // (HC-05) through the real window. Four parts:
 // - feature-action: a press is followed from the page to its effect. Each command a `view` draws is taken by the
-//   `intent_action` of that page, each variant of the seven `FeatureAction` enums is asked for there or by a key, and
-//   the application has an arm that acts on it. No arm answers an action, or a choice inside one, with
-//   `HostError::NotConnected`; an answer that depends on the state (an adapter that is not there) stays allowed.
+//   `intent_action` of that page, each variant of the seven `FeatureAction` enums is asked for there, by a row of the
+//   sidebar or by a key, and the application has an arm that acts on it. A module of the page with a `view` and an
+//   `intent_action` of its own is another place of it, such as the menu at the picture of the account, and is held to
+//   the same. No arm answers an action, or a choice inside one, with `HostError::NotConnected`; an answer that depends
+//   on the state (an adapter that is not there) stays allowed.
 // - surface-route: each `Surface` is drawn by the `view` of its own page and pressed into the use case of its own page.
-// - accessible-view, input-route: the pages are built of keyed `Node`s, a text box reaches a screen reader as a text
-//   input, and every place that takes typing takes keys, compositions and commits, without a file or the network.
+// - accessible-view, input-route: the pages are built of keyed `Node`s and components, a text box reaches a screen reader
+//   as a text input, and every place that takes typing takes keys, compositions and commits, without a file or the
+//   network.
 // - gate-test, proof: the test target is registered, runs by default, skips nothing and leaves no test early, and each
 //   part of PROOFS has a test of its own in it.
 // It reads tokens and small syntax trees, not types: a call is followed by its name, and what a called domain service
@@ -25,7 +28,7 @@ import {
   type RustToken,
 } from "./rules"
 import { type Expr, type Pattern, readBody, readValue } from "./rust-expr"
-import { lineOf, parseItems, pathResolver, type RustItem, walkModules } from "./rust-items"
+import { implHeader, lineOf, type ModuleNode, parseItems, pathResolver, type RustItem, walkModules } from "./rust-items"
 import { type Arm, armsOf, below, type Func, functionsOf, paramsOf, partsOf, pathsOf } from "./rust-walk"
 
 export type G8Rule = "feature-action" | "surface-route" | "accessible-view" | "input-route" | "gate-test" | "proof"
@@ -56,10 +59,9 @@ const ACTION = "FeatureAction"
 /** The actions no control and no key asks for: they are left of an older page and only tests send them. One that is
  *  asked for again has to go from this list. */
 const UNOFFERED: Partial<Record<Area, string[]>> = {
-  // The composer edits the draft both pages share, through the actions of the models page.
-  conversation: ["EditDraft"],
-  // The font and endpoint fields arrive together as `ApplyText`.
-  settings: ["SetFont", "SetEndpoint"],
+  // The composer edits the draft both pages share, through the actions of the models page. A file is picked in the
+  // dialog of the system instead of being named, and the past chats are listed in the side bar.
+  conversation: ["EditDraft", "Attach", "ToggleChats"],
 }
 /** The parts of the application crate a press, a key or an input method event runs through on the UI thread. */
 const FRAME_PATH = /\/src\/(?:shell|windows|commands|navigation)\.rs$|\/src\/(?:application|bindings)(?:\/|\.rs$)/
@@ -210,11 +212,15 @@ function literalsOf(pattern: Pattern): string[] {
   return pattern.kind === "tuple" || pattern.kind === "or" || pattern.kind === "variant" ? pattern.items.flatMap(literalsOf) : []
 }
 /** `from` and what it names among `known`, directly or through one another. */
-function reachOf(from: Func[], known: Map<string, Func[]>): Func[] {
+function reachOf(from: Func[], known: Map<string, Func[]>, isElsewhere: (one: Func) => boolean = () => false): Func[] {
   const reached = [...from]
   for (const one of reached) {
-    for (const { path } of chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])) {
-      for (const next of known.get(path.at(-1)!) ?? []) if (!reached.includes(next)) reached.push(next)
+    for (const { path, at } of chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])) {
+      // A name alone is of a function, or behind a dot of a method, and never of what is elsewhere: `.notice()` does not say
+      // whose it is.
+      const isMethod = one.node.tokens[at - 1]?.value === "."
+      const isMeant = (next: Func) => path.length > 1 || (!!next.owner === isMethod && !isElsewhere(next))
+      for (const next of known.get(path.at(-1)!) ?? []) if (!reached.includes(next) && isMeant(next)) reached.push(next)
     }
   }
   return reached
@@ -298,11 +304,30 @@ export function collectG8Violations(
     }
   }
 
-  /** The functions of the application's input module that a key or an input method event runs through. */
-  const typing = appFunctions.filter(one => inApplication(one) && (one.name === "handle_key" || one.name === "handle_ime"))
+  /** The functions of the application called `names`, with those of its own module each runs through. */
+  const running = (...names: string[]) => appFunctions.filter(one => inApplication(one) && names.includes(one.name))
     .flatMap(one => reachOf([one], Map.groupBy(appFunctions.filter(other => other.node === one.node), other => other.name)))
+  /** The functions of the application's input module that a key or an input method event runs through. */
+  const typing = running("handle_key", "handle_ime")
+  /** Those a press on the sidebar runs through: it stands left of every page and asks for what is in it. */
+  const beside = running("sidebar_intent")
   /** Every place that takes typing: what each asks the focused key, by function. */
   const probed = focusProbes(typing, byName)
+
+  const ui = crates.get("codepuppy-ui")
+  const uiModules = ui ? walkModules(ui.root) : []
+  const drawers = uiModules.flatMap(functionsOf)
+  const inUi = (node: ModuleNode, name: string) => [rustIdent("codepuppy-ui"), ...node.path, name].join("::")
+  /** The components of codepuppy-ui that are text boxes. */
+  const boxes = new Set(uiModules.flatMap(node => node.items.flatMap(item => {
+    const { trait, selfType } = item.kind === "impl" && item.body ? implHeader(node.tokens, item) : {}
+    const isBox = trait?.at(-1) === "Part" && [...chainsIn(node.tokens, ...item.body!)].some(({ path }) => path.join("::") === "Role::Textbox")
+    return isBox && selfType ? [inUi(node, selfType.at(-1)!)] : []
+  })))
+  /** What makes a component of codepuppy-ui, by its full name, and whether that is a text box. It takes the key the component is
+   *  drawn under first: `Stack::column("account/root")`. */
+  const makers = new Map(drawers.filter(one => one.owner && one.item.visibility === "pub" && paramsOf(one)[0] === "key")
+    .map(one => [inUi(one.node, one.owner!) + "::" + one.name, boxes.has(inUi(one.node, one.owner!))]))
 
   // ── the actions of the seven pages ──
   let actions = 0
@@ -324,9 +349,21 @@ export function collectG8Violations(
       const found = resolve(file, offset, path)
       return found?.[0] === ident && found.at(-1) === ACTION
     }
-    /** The actions the page nests in its own (`Picker(PickerAction)`) are held to the same. */
+    const own = modules.flatMap(functionsOf)
+    const ownByName = Map.groupBy(own, one => one.name)
+    /** The module the crate root offers `name` from: its own, or the one it re-exports it from. */
+    const homeOf = (name: string) => resolve(crate.root.file, 0, [name])?.slice(1, -1).join("::")
+    const inModule = (name: string, module: string | undefined) => own.filter(one => one.name === name && !one.owner && one.node.path.join("::") === module)
+    const offeredAs = (name: string) => inModule(name, homeOf(name))
+    /** The other places of the page: the modules that draw and take presses themselves. One that is not offered to the
+     *  application is a part of the page, which asks it. */
+    const places = modules.map(node => node.path.join("::")).filter(module => module !== homeOf("view") && inModule("view", module).length
+      && inModule("intent_action", module).some(one => one.item.visibility === "pub"))
+    const answersWith = (name: string) => places.flatMap(module => inModule("intent_action", module))
+      .some(one => one.node.tokens.slice(one.item.head, one.item.body![0]).some(tok => tok.kind === "ident" && tok.value === name))
+    /** The actions the page nests in its own (`Picker(PickerAction)`) and those of its other places are held to the same. */
     const inner = modules.flatMap(node => node.items.flatMap(nested => nested.kind === "enum" && nested.name !== ACTION && nested.name?.endsWith("Action")
-      && owner.tokens.slice(...item.body!).some(tok => tok.kind === "ident" && tok.value === nested.name) ? [{ node, item: nested }] : []))
+      && (answersWith(nested.name) || owner.tokens.slice(...item.body!).some(tok => tok.kind === "ident" && tok.value === nested.name)) ? [{ node, item: nested }] : []))
     const kinds = new Set([ACTION, ...inner.map(({ item }) => item.name!)])
     const variants = [{ node: owner, item }, ...inner].flatMap(({ node, item }) => variantsOf(node.tokens, item)
       .map(({ name, offset }) => ({ kind: item.name!, name, file: node.file, offset, subject: area + "/" + item.name + "::" + name })))
@@ -409,20 +446,33 @@ export function collectG8Violations(
     }
 
     // ── what the page asks for ──
-    const own = modules.flatMap(functionsOf)
-    const ownByName = Map.groupBy(own, one => one.name)
-    /** The function the crate root offers under `name`; the module it re-exports it from may be another one. */
-    const offeredAs = (name: string) => {
-      const home = resolve(crate.root.file, 0, [name])?.slice(1, -1).join("::")
-      return own.filter(one => one.name === name && !one.owner && one.node.path.join("::") === home)
+    /** What `one` names of this page. */
+    const namesOf = (one: Func) => [...chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])].flatMap(({ path, at: idx }) => {
+      const found = placed(one.node.file, one.node.tokens[idx]!.offset ?? 0, path)
+      return found?.crate === ident ? [found.path] : []
+    })
+    /** The surface of the page, then its other places: what draws each, what says what a press there means, and the use
+     *  case that takes the presses. One is not reached from another because the functions have the same name. */
+    const sites = [undefined, ...places].map(module => {
+      const entry = (name: string) => module === undefined ? offeredAs(name) : inModule(name, module)
+      const foreign = new Set(["view", "intent_action"].flatMap(name => [undefined, ...places].filter(other => other !== module)
+        .flatMap(other => other === undefined ? offeredAs(name) : inModule(name, other))))
+      const known = Map.groupBy(own.filter(one => !foreign.has(one)), one => one.name)
+      const others = places.filter(other => other !== module)
+      const isElsewhere = (one: Func) => others.some(other => (one.node.path.join("::") + "::").startsWith(other + "::"))
+      const uses = appFunctions.filter(one => inApplication(one) && (module === undefined ? one.name === area + "_intent"
+        : namesOf(one).some(path => path.at(-1) === "intent_action" && path.slice(1, -1).join("::") === module)))
+      /** What else the use case asks the page about a press, such as a move of its own window. */
+      const moving = uses.flatMap(one => namesOf(one).flatMap(path => entry(path.at(-1)!)))
+      const [asking, moves, drawing] = [entry("intent_action"), moving, entry("view")].map(from => reachOf(from, known, isElsewhere))
+      return { module, uses, asking: asking!, moves: moves!, drawing: drawing! }
+    })
+    const uses = sites.flatMap(site => site.uses), asking = sites.flatMap(site => site.asking)
+    for (const site of sites) {
+      if (!site.asking.length) report("feature-action", area, crate.root.file, "feature-" + area + " has no intent_action that says what a press means")
+      if (!site.uses.length) report("feature-action", area, home, "the application has no " + (site.module === undefined
+        ? area + "_intent that takes the presses of feature-" + area : "use case that takes the presses of " + site.module + " of feature-" + area))
     }
-    const uses = appFunctions.filter(one => inApplication(one) && one.name === area + "_intent")
-    const asking = reachOf(offeredAs("intent_action"), ownByName)
-    /** What else the use case asks the page about a press, such as a move of its own window. */
-    const moving = uses.flatMap(one => [...chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])].flatMap(({ path, at: idx }) =>
-      placed(one.node.file, one.node.tokens[idx]!.offset ?? 0, path)?.crate === ident ? offeredAs(path.at(-1)!) : []))
-    if (!asking.length) report("feature-action", area, crate.root.file, "feature-" + area + " has no intent_action that says what a press means")
-    if (!uses.length) report("feature-action", area, home, "the application has no " + area + "_intent that takes the presses of feature-" + area)
     for (const one of uses) {
       const calls = [...chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])]
       const asks = calls.some(({ path, at: idx }) => {
@@ -435,9 +485,10 @@ export function collectG8Violations(
     }
     for (const one of [...asking, ...uses]) if (one.unread) report("feature-action", area, place(one), one.name + " cannot be read (" + one.unread + ")")
 
-    /** The actions asked for by a press, or by a key through what the input module calls of this page. */
+    /** The actions asked for by a press here or on the sidebar, or by a key through what the input module calls of this
+     *  page. */
     const byKey = reachOf(typing, ownByName).filter(one => typing.includes(one) || own.includes(one))
-    const asked = new Set([...asking, ...byKey].flatMap(one => one.body ? [...below(one.body)].flatMap(expr => {
+    const asked = new Set([...asking, ...beside, ...byKey].flatMap(one => one.body ? [...below(one.body)].flatMap(expr => {
       if (expr.kind !== "path" && expr.kind !== "struct") return []
       const name = expr.segments.at(-1)!
       const type = one.owner === ACTION && expr.segments[0] === "Self" ? ACTION : placed(one.node.file, expr.offset, expr.segments)?.type ?? ""
@@ -507,8 +558,6 @@ export function collectG8Violations(
       if (expr.kind === "opaque" && expr.parts.length > 1) for (const name of namedIn(file, expr)) taken.add(name)
       for (const part of partsOf(expr)) take(file, part)
     }
-    for (const one of new Set([...asking, ...reachOf(moving, ownByName), ...uses])) take(one.node.file, one.body)
-    const drawing = reachOf(offeredAs("view"), ownByName)
     /** The key of a list whose entries are pressed, or of the helper that draws one under a key it is given. */
     const listKeys = (one: Func) => (one.body ? [...below(one.body)] : []).flatMap(expr => {
       if (expr.kind !== "struct" || !["Listbox", "Tabs", "ActionList"].includes(expr.segments.at(-1)!) || expr.segments.at(-2) !== "Node") return []
@@ -516,27 +565,32 @@ export function collectG8Violations(
       if (expr.fields.some(field => field.name === "enabled" && isName(field.value, "false"))) return []
       return expr.fields.flatMap(field => field.name === "key" && field.value.kind === "path" ? [field.value] : [])
     })
-    const listHelpers = new Map(drawing.flatMap((one): Array<[string, number]> => {
-      const at = listKeys(one).map(key => paramsOf(one).indexOf(key.segments.join("::"))).find(at => at !== -1)
-      return at === undefined ? [] : [[one.name, at]]
-    }))
-    const missed = new Set<string>()
-    for (const one of drawing) {
-      if (one.unread) report("accessible-view", area, place(one), one.name + " cannot be read (" + one.unread + ")")
-      // The function a choice answers its command with is read where it is called.
-      if (!one.body || /(?:^|_)command$/.test(one.name)) continue
-      const { file } = one.node
-      const keys = new Set<Expr>(listKeys(one))
-      for (const expr of below(one.body)) {
-        const helper = expr.kind === "call" && expr.callee.kind === "path" ? listHelpers.get(expr.callee.segments.at(-1)!) : undefined
-        if (helper !== undefined && expr.kind === "call" && expr.args[helper]) keys.add(expr.args[helper])
-        const literal = expr.kind === "struct" ? expr.fields.filter(field => /^command$|_cmd$/.test(field.name) && field.value.kind === "text") : []
-        const names = expr.kind === "path" ? [keys.has(expr) ? constantOf(file, expr.offset, expr.segments) : commandOf(file, expr.offset, expr.segments)]
-          : [readCommand(expr), ...literal.map(field => field.value.kind === "text" ? field.value.value : undefined)]
-        for (const name of names) {
-          if (!name || taken.has(name) || missed.has(name)) continue
-          missed.add(name)
-          report("feature-action", area + "/" + name, at(file, expr.offset), "the page of feature-" + area + " draws a control for " + name + ", which its intent_action answers with nothing")
+    for (const site of sites) {
+      taken.clear()
+      for (const one of new Set([...site.asking, ...site.moves, ...site.uses])) take(one.node.file, one.body)
+      const listHelpers = new Map(site.drawing.flatMap((one): Array<[string, number]> => {
+        const at = listKeys(one).map(key => paramsOf(one).indexOf(key.segments.join("::"))).find(at => at !== -1)
+        return at === undefined ? [] : [[one.name, at]]
+      }))
+      const missed = new Set<string>()
+      for (const one of site.drawing) {
+        if (one.unread) report("accessible-view", area, place(one), one.name + " cannot be read (" + one.unread + ")")
+        // The function a choice answers its command with is read where it is called.
+        if (!one.body || /(?:^|_)command$/.test(one.name)) continue
+        const { file } = one.node
+        const keys = new Set<Expr>(listKeys(one))
+        for (const expr of below(one.body)) {
+          const helper = expr.kind === "call" && expr.callee.kind === "path" ? listHelpers.get(expr.callee.segments.at(-1)!) : undefined
+          if (helper !== undefined && expr.kind === "call" && expr.args[helper]) keys.add(expr.args[helper])
+          const given = expr.kind === "struct" ? expr.fields.filter(field => /^command$|_cmd$/.test(field.name)).map(field => field.value)
+            : expr.kind === "method" && expr.name === "press" ? expr.args : []
+          const names = expr.kind === "path" ? [keys.has(expr) ? constantOf(file, expr.offset, expr.segments) : commandOf(file, expr.offset, expr.segments)]
+            : [readCommand(expr), ...given.map(value => value.kind === "text" ? value.value : undefined)]
+          for (const name of names) {
+            if (!name || taken.has(name) || missed.has(name)) continue
+            missed.add(name)
+            report("feature-action", area + "/" + name, at(file, expr.offset), "the page of feature-" + area + " draws a control for " + name + ", which its intent_action answers with nothing")
+          }
         }
       }
     }
@@ -556,16 +610,29 @@ export function collectG8Violations(
       continue
     }
     let keyed = 0
+    const drawing = new Set(sites.flatMap(site => site.drawing))
+    const unnamed = (file: string, offset: number | undefined, path: string[]) => report("accessible-view", area, at(file, offset),
+      path.join("::") + " of feature-" + area + " has no key a screen reader or a test can name it by")
     for (const one of drawing) {
       const { tokens, file } = one.node
       for (const { path, at: idx, end } of chainsIn(tokens, one.item.body![0], one.item.body![1])) {
         if (path.length < 2 || tokens[end]?.value !== "{" || !isNode(file, tokens[idx]!.offset ?? 0, path.slice(0, -1))) continue
         const key = keyOf(tokens, end)
         if (key === undefined) continue
-        if (key === false || key.trim() === "") {
-          report("accessible-view", area, at(file, tokens[idx]!.offset), path.join("::") + " of feature-" + area + " has no key a screen reader or a test can name it by")
-        } else keyed += 1
+        if (key === false || key.trim() === "") unnamed(file, tokens[idx]!.offset, path)
+        else keyed += 1
       }
+    }
+    /** The components the page makes, each with the key it is handed. */
+    const made = [...drawing].flatMap(one => [...one.body ? below(one.body) : []].flatMap(expr => {
+      if (expr.kind !== "call" || expr.callee.kind !== "path") return []
+      const maker = resolve(one.node.file, expr.offset, expr.callee.segments) ?? []
+      const isBox = makers.get(maker.join("::"))
+      return isBox === undefined ? [] : [{ file: one.node.file, path: expr.callee.segments, name: maker.at(-2)!, isBox, offset: expr.offset, key: expr.args[0] }]
+    }))
+    for (const { file, path, offset, key } of made) {
+      if (key?.kind === "text" && !key.value.trim()) unnamed(file, offset, path)
+      else keyed += 1
     }
     if (!keyed) report("accessible-view", area, place(views[0]!), "the view of feature-" + area + " builds no keyed Node")
 
@@ -575,6 +642,14 @@ export function collectG8Violations(
       const found = resolve(one.node.file, one.node.tokens[idx]!.offset ?? 0, path)
       return found?.[0] === ident ? [found.join("::"), "any"] : []
     })))
+    const typesIn = (kind: string, file: string, offset: number, key: Expr | undefined) => {
+      const known = key?.kind === "path" ? resolve(file, key.offset, key.segments) : undefined
+      // A key that is worked out is matched by the type that works it out, which is not followed here.
+      if (taught.has(known ? known.join("::") : "any")) return
+      report("input-route", area + "/" + (known?.at(-1) ?? kind), at(file, offset),
+        "the text box " + (known?.at(-1) ?? "with a computed key") + " of feature-" + area + " takes no typing: neither handle_key nor handle_ime asks for it")
+    }
+    for (const { file, name, isBox, offset, key } of made) if (isBox) typesIn(name, file, offset, key)
     for (const one of drawing) {
       for (const expr of one.body ? below(one.body) : []) {
         if (expr.kind !== "struct" || !isNode(one.node.file, expr.offset, expr.segments.slice(0, -1))) continue
@@ -582,12 +657,7 @@ export function collectG8Violations(
         const field = (name: string) => expr.fields.find(field => field.name === name)?.value
         const editable = field("editable")
         if (kind !== "Textbox" && (kind !== "TextInput" || !editable || isName(editable, "false"))) continue
-        const key = field("key")
-        const known = key?.kind === "path" ? resolve(one.node.file, key.offset, key.segments) : undefined
-        // A key that is worked out is matched by the type that works it out, which is not followed here.
-        if (taught.has(known ? known.join("::") : "any")) continue
-        report("input-route", area + "/" + (known?.at(-1) ?? kind), at(one.node.file, expr.offset),
-          "the text box " + (known?.at(-1) ?? "with a computed key") + " of feature-" + area + " takes no typing: neither handle_key nor handle_ime asks for it")
+        typesIn(kind, one.node.file, expr.offset, field("key"))
       }
     }
   }
@@ -646,10 +716,9 @@ export function collectG8Violations(
   }
 
   // ── a text box to a screen reader ──
-  const ui = crates.get("codepuppy-ui")
-  const drawers = ui ? walkModules(ui.root).flatMap(functionsOf) : []
   const uiFile = ui?.root.file ?? "Cargo.toml"
-  for (const [kind, why] of textInputGaps(drawers, resolve)) {
+  const { gaps: textGaps, visits: textInputVisits } = textInputGaps(drawers, resolve)
+  for (const [kind, why] of textGaps) {
     const { offset, one, message } = why
     report("accessible-view", "codepuppy-ui/" + kind, one ? at(one.node.file, offset) : uiFile, message)
   }
@@ -691,7 +760,9 @@ export function collectG8Violations(
   }
   /** The texts each of the two edits, by the function that asks whether one has the focus. */
   const places = new Map<string, Set<string>>()
-  for (const [hook, target] of [["on_key", "handle_key"], ["on_ime", "handle_ime"]] as const) {
+  // What Rune hears first, whatever has the focus and also in a dialog over the page; what is left runs a command.
+  routed("on_key", "run_key")
+  for (const [hook, target] of [["on_key_capture", "handle_key"], ["on_ime", "handle_ime"]] as const) {
     for (const one of routed(hook, target)) {
       const words = wordsOf(one)
       if (!words.has("surface") || !words.has("focused")) {
@@ -769,7 +840,7 @@ export function collectG8Violations(
         + proof.asserts.filter(group => group.length).map(group => ", one on " + group.join(" or ")).join("") + ")")
     }
   }
-  return { violations, actions, tests: journeys.length }
+  return { violations, actions, tests: journeys.length, textInputVisits }
 }
 
 /** Whether an assertion names `word`, alone, as a part of a path or in a longer name such as `A11yRole::Alert`. */
@@ -893,8 +964,9 @@ function payloadOf(pattern: Pattern, name: string): string[] {
 type Gap = { one?: Func; offset?: number; message: string }
 /** Where a text box of codepuppy-ui is not a text input for a screen reader. Rune publishes `Role::TextInput` for its own
  *  `text_input` only; any other element is a group, whatever its `role` says. */
-function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>): Array<[string, Gap]> {
+function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>): { gaps: Array<[string, Gap]>; visits: number } {
   const gaps: Array<[string, Gap]> = []
+  let visits = 0
   const byName = Map.groupBy(drawers, one => one.name)
   const isTextbox = (expr: Expr | undefined): boolean => !!expr && [...below(expr)].some(part => (part.kind === "path" && part.segments.at(-1) === "Textbox") || (part.kind === "text" && part.value === "textbox"))
   /** The calls made on the element `expr` starts from, with that start. */
@@ -904,11 +976,15 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
     for (; root.kind === "method"; root = root.receiver) steps.push(root)
     return { root, steps }
   }
-  const publishes = (one: Func, expr: Expr | undefined, seen: Func[]): boolean => {
+  /** The functions whose element is such a text box, found outwards from `text_input`: dozens share a name (`new`, `draw`),
+   *  and the paths of calls between them have no end. */
+  const published = new Set<Func>()
+  const publishes = (one: Func, expr: Expr | undefined): boolean => {
+    visits += 1
     if (!expr) return false
-    if (expr.kind === "if") return publishes(one, expr.then, seen) && publishes(one, expr.otherwise, seen)
-    if (expr.kind === "match") return expr.arms.length > 0 && expr.arms.every(arm => publishes(one, arm.body, seen))
-    if (expr.kind === "block" && (expr.tail?.kind === "if" || expr.tail?.kind === "match")) return publishes(one, expr.tail, seen)
+    if (expr.kind === "if") return publishes(one, expr.then) && publishes(one, expr.otherwise)
+    if (expr.kind === "match") return expr.arms.length > 0 && expr.arms.every(arm => publishes(one, arm.body))
+    if (expr.kind === "block" && (expr.tail?.kind === "if" || expr.tail?.kind === "match")) return publishes(one, expr.tail)
     const inner = new Set([...below(expr)].flatMap(part => part.kind === "method" ? [part.receiver] : []))
     return [...below(expr)].some(part => {
       if ((part.kind !== "method" && part.kind !== "call") || inner.has(part)) return false
@@ -917,8 +993,12 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
       if (steps.some(step => step.name === "a11y_hidden" || step.name === "disabled" || (step.name === "role" && !isTextbox(step.args[0])))) return false
       const path = root.callee.segments
       if (resolve(one.node.file, root.offset, path)?.join("::") === "rune::text_input") return steps.some(step => step.name === "key")
-      return (byName.get(path.at(-1)!) ?? []).some(next => !seen.includes(next) && publishes(next, next.body, [...seen, next]))
+      return (byName.get(path.at(-1)!) ?? []).some(next => published.has(next))
     })
+  }
+  for (let known = -1; known < published.size;) {
+    known = published.size
+    for (const one of drawers) if (!published.has(one) && publishes(one, one.body)) published.add(one)
   }
   const answers = (one: Func, type: string) => {
     const head = one.node.tokens.slice(one.item.head, one.item.body![0])
@@ -931,7 +1011,7 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
     const drawing = drawers.filter(one => answers(one, "El")).flatMap(one => armsFor(one, kind).map(arm => ({ one, arm })))
     if (!drawing.length) gaps.push([kind, { message: "codepuppy-ui draws no Node::" + kind }])
     for (const { one, arm } of drawing) {
-      if (publishes(one, arm.body, [])) continue
+      if (publishes(one, arm.body)) continue
       gaps.push([kind, { one, offset: arm.body.offset, message: "Node::" + kind + " is drawn without a keyed text_input of Rune, so a screen reader finds a group and no text input" }])
     }
   }
@@ -944,7 +1024,7 @@ function textInputGaps(drawers: Func[], resolve: ReturnType<typeof pathResolver>
       }
     }
   }
-  return gaps
+  return { gaps, visits }
 }
 
 /** The key of the node literal whose brace is at `open`: its text, a word for one that is computed, `false` for none,

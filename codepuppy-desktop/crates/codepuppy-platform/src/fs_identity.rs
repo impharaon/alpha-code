@@ -78,6 +78,13 @@ pub struct ContainedFile {
     identity: (u64, u64),
 }
 
+impl ContainedFile {
+    /// Whether it can be read now.
+    pub fn check_readable(&self) -> Result<(), ContainmentError> {
+        open_contained_file(self).map(drop)
+    }
+}
+
 /// Why a path does not name a regular file inside a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainmentError {
@@ -140,6 +147,102 @@ pub(crate) fn open_contained_file(contained: &ContainedFile) -> Result<(File, Me
     Ok((file, opened))
 }
 
+/// The revision of the regular file at `path`: the SHA-256 of its content when it is at most
+/// `digest_up_to` bytes, otherwise its [`stat_revision`].
+pub fn file_revision(path: &Path, digest_up_to: u64) -> io::Result<Sha256Digest> {
+    let canonical = canonical_path(path)?;
+    let mut file = open_refusing_links(&canonical)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    if metadata.len() <= digest_up_to {
+        let mut hasher = Sha256Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = match file.read(&mut buffer) {
+                Ok(0) => return Ok(hasher.finalize()),
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            hasher.update(&buffer[..read]);
+        }
+    }
+    stat_revision(&canonical, &metadata)
+}
+
+/// The revision of the regular file `canonical` by what the system says of it, without a look at its content: a
+/// SHA-256 over its file identity, length, modification time, and (on macOS/Linux) inode change time (`ctime` with
+/// nanoseconds, which no user program can roll back via `cp -p`, `rsync -t`, or `touch -r`).
+///
+/// Windows: Rust's `std::os::windows::fs::MetadataExt` exposes only creation/access/write time, not NTFS ChangeTime
+/// (`ctime`), so `ctime` is NOT included in `stat_revision` on Windows.
+pub(crate) fn stat_revision(canonical: &Path, metadata: &Metadata) -> io::Result<Sha256Digest> {
+    let (device, inode) = identity_of(canonical, metadata)?;
+    let modified = metadata.modified()?;
+    let (mtime_sign, mtime_sec, mtime_nsec) = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => ('+', since.as_secs(), since.subsec_nanos()),
+        Err(before) => {
+            let diff = before.duration();
+            ('-', diff.as_secs(), diff.subsec_nanos())
+        }
+    };
+    #[cfg(unix)]
+    let stamp = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "stat:v2:{device}:{inode}:{}:{mtime_sign}{mtime_sec}:{mtime_nsec}:{}:{}",
+            metadata.len(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    };
+    #[cfg(not(unix))]
+    let stamp = {
+        // Windows: `std::os::windows::fs::MetadataExt` does not expose NTFS ChangeTime (`ctime`), so `ctime` is not
+        // included here on Windows.
+        format!("stat:v1:{device}:{inode}:{}:{mtime_sign}{mtime_sec}:{mtime_nsec}", metadata.len())
+    };
+    Ok(Sha256Digest::hash_bytes(stamp.as_bytes()))
+}
+
+/// Reads and hashes the regular file `path` in chunks ONLY if its current [`stat_revision`] (including Unix `ctime`)
+/// matches `expected_stamp` both before and after reading.
+///
+/// Used by `WorkspaceGit::put_back` to turn a drawn-list metadata stamp into a content digest before
+/// `WorkspaceFileStore::commit_file` swaps/renames the file (because `renamex_swap` and `rename` advance the
+/// displaced inode's `st_ctime` on macOS/Linux).
+pub(crate) fn digest_if_stamp_matches(path: &Path, expected_stamp: &Sha256Digest) -> io::Result<Option<Sha256Digest>> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if !link_meta.is_file() || link_meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let canonical = canonical_path(path)?;
+    let mut file = open_refusing_links(&canonical)?;
+    let before = file.metadata()?;
+    if !before.is_file() || &stat_revision(path, &before)? != expected_stamp {
+        return Ok(None);
+    }
+    let mut hasher = Sha256Hasher::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(&buffer[..read]);
+    }
+    let after = file.metadata()?;
+    let after_link = std::fs::symlink_metadata(path)?;
+    if after_link.file_type().is_symlink() || &stat_revision(path, &after)? != expected_stamp {
+        return Ok(None);
+    }
+    Ok(Some(hasher.finalize()))
+}
+
 /// The size and digest of the regular file `relative` below `root` as it is now, read in pieces:
 /// it may be larger than memory. A link that leads out of `root` is refused.
 pub fn digest_contained_file(root: &Path, relative: &Path) -> Result<(u64, Sha256Digest), ContainmentError> {
@@ -196,20 +299,20 @@ pub fn contained_file(root: &Path, relative: &Path) -> io::Result<ContainedFile>
 
 /// Which file or directory `metadata`, read at the real path `canonical`, describes.
 #[cfg(unix)]
-fn identity_of(_canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn identity_of(_canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Ok((metadata.dev(), metadata.ino()))
 }
 
 /// Which file or directory `metadata`, read at the real path `canonical`, describes.
 #[cfg(windows)]
-fn identity_of(canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn identity_of(canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
     use std::os::windows::fs::MetadataExt;
     Ok(identity_of_path(canonical, metadata.creation_time()))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn identity_of(_canonical: &Path, _metadata: &Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn identity_of(_canonical: &Path, _metadata: &Metadata) -> io::Result<(u64, u64)> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no stable directory identity on this platform"))
 }
 
@@ -367,5 +470,205 @@ mod tests {
         assert_eq!(repo, identity_of_path(Path::new(r"C:\repo"), 133_000_000_000_000_000));
         assert_ne!(repo, identity_of_path(Path::new(r"C:\other"), 133_000_000_000_000_000), "a link swapped in");
         assert_ne!(repo, identity_of_path(Path::new(r"C:\repo"), 133_000_000_000_000_001), "created in its place");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_revision_hashes_content_up_to_limit_and_uses_stat_identity_above_it() {
+        use std::time::{Duration, SystemTime};
+
+        let root = std::env::temp_dir().join(format!("cp-fs-revision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let small = root.join("small.txt");
+        std::fs::write(&small, b"hello").unwrap();
+        assert_eq!(file_revision(&small, 16).unwrap(), Sha256Digest::hash_bytes(b"hello"));
+
+        let large = root.join("large.bin");
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        std::fs::write(&large, b"0123456789abcdef0123").unwrap();
+        File::options().write(true).open(&large).unwrap().set_modified(t1).unwrap();
+        let r1 = file_revision(&large, 8).unwrap();
+        assert_ne!(r1, Sha256Digest::hash_bytes(b"0123456789abcdef0123"));
+        assert_eq!(file_revision(&large, 8).unwrap(), r1);
+
+        // Length change
+        std::fs::write(&large, b"0123456789abcdef01234").unwrap();
+        File::options().write(true).open(&large).unwrap().set_modified(t1).unwrap();
+        let r_len = file_revision(&large, 8).unwrap();
+        assert_ne!(r_len, r1);
+
+        // Modification time change
+        File::options().write(true).open(&large).unwrap().set_modified(t2).unwrap();
+        let r_mtime = file_revision(&large, 8).unwrap();
+        assert_ne!(r_mtime, r_len);
+
+        // Identity change with identical length and mtime
+        let other = root.join("other.bin");
+        std::fs::write(&other, b"0123456789abcdef01234").unwrap();
+        File::options().write(true).open(&other).unwrap().set_modified(t2).unwrap();
+        std::fs::rename(&other, &large).unwrap();
+        let r_id = file_revision(&large, 8).unwrap();
+        assert_ne!(r_id, r_mtime);
+
+        assert!(file_revision(&root, 16).is_err(), "directories are refused");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Same-length in-place overwrite whose mtime is restored (`cp -p`, `rsync -t`, `touch -r`)
+    /// keeps identical `(dev, ino, len, mtime)`; on Unix `stat_revision` must still change via `ctime`.
+    #[cfg(unix)]
+    #[test]
+    fn stat_revision_catches_same_length_overwrite_with_mtime_restored() {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        let root = std::env::temp_dir().join(format!("cp-fs-ctime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("same-len.bin");
+        let fixed_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::write(&file_path, b"0123456789abcdef").unwrap();
+        File::options().write(true).open(&file_path).unwrap().set_modified(fixed_mtime).unwrap();
+        let before_meta = std::fs::symlink_metadata(&file_path).unwrap();
+        let before = stat_revision(&file_path, &before_meta).unwrap();
+
+        std::thread::sleep(Duration::from_millis(5));
+        let mut f = File::options().write(true).open(&file_path).unwrap();
+        f.write_all(b"FEDCBA9876543210").unwrap();
+        f.sync_all().unwrap();
+        f.set_modified(fixed_mtime).unwrap();
+        drop(f);
+
+        let after_meta = std::fs::symlink_metadata(&file_path).unwrap();
+        assert_eq!(before_meta.len(), after_meta.len());
+        assert_eq!(before_meta.modified().unwrap(), after_meta.modified().unwrap());
+        let after = stat_revision(&file_path, &after_meta).unwrap();
+        assert_ne!(after, before, "same-length overwrite with restored mtime must change stat_revision via ctime");
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"FEDCBA9876543210");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Real exFAT image measurement: verifies exFAT's 10 ms timestamp quantum and lack of independent
+    /// `ctime` (`st_ctime == st_mtime`), proving what `stat_revision` can and cannot detect there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exfat_coarse_timestamp_measurement_and_stamp_blind_spot() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        fn run_bounded(mut cmd: Command, limit: Duration) -> bool {
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let Ok(mut child) = cmd.spawn() else { return false };
+            let deadline = Instant::now() + limit;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return status.success(),
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                }
+            }
+        }
+
+        struct ExfatImage {
+            root: PathBuf,
+            dmg: PathBuf,
+            mount: PathBuf,
+        }
+        impl Drop for ExfatImage {
+            fn drop(&mut self) {
+                for force in [false, true] {
+                    let mut cmd = Command::new("/usr/bin/hdiutil");
+                    cmd.args(["detach", "-quiet"]);
+                    if force {
+                        cmd.arg("-force");
+                    }
+                    cmd.arg(&self.mount);
+                    if run_bounded(cmd, Duration::from_secs(30)) {
+                        break;
+                    }
+                }
+                let _ = std::fs::remove_file(&self.dmg);
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("cp-exfat-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mount = root.join("mnt");
+        let dmg = root.join("coarse.dmg");
+        std::fs::create_dir_all(&mount).unwrap();
+        let img = ExfatImage { root, dmg: dmg.clone(), mount: mount.clone() };
+        let mut create = Command::new("/usr/bin/hdiutil");
+        create.args(["create", "-quiet", "-size", "8m", "-fs", "ExFAT", "-volname", "CPEXST", "-ov"]).arg(&dmg);
+        assert!(run_bounded(create, Duration::from_secs(30)), "hdiutil create failed");
+        let mut attach = Command::new("/usr/bin/hdiutil");
+        attach.args(["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint"]).arg(&mount).arg(&dmg);
+        assert!(run_bounded(attach, Duration::from_secs(30)), "hdiutil attach failed");
+
+        let probe = img.mount.join("probe.txt");
+        std::fs::write(&probe, b"00000").unwrap();
+        let mut mtimes: Vec<i128> = Vec::new();
+        let mut all_ctime_eq_mtime = true;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for i in 0..40u32 {
+            assert!(Instant::now() < deadline, "exFAT probe exceeded time limit");
+            let mut f = File::options().write(true).open(&probe).unwrap();
+            f.write_all(format!("{i:05}").as_bytes()).unwrap();
+            f.flush().unwrap();
+            drop(f);
+            let meta = std::fs::symlink_metadata(&probe).unwrap();
+            let m_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            let c_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+            if c_ns != m_ns {
+                all_ctime_eq_mtime = false;
+            }
+            mtimes.push(m_ns);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        mtimes.sort_unstable();
+        mtimes.dedup();
+        let min_step_ns = mtimes.windows(2).map(|w| w[1] - w[0]).min().expect("multiple ticks observed");
+        // macOS exFAT stores timestamps in 10 ms increments and mirrors mtime as ctime (no independent ctime).
+        assert!(min_step_ns >= 10_000_000, "expected >= 10 ms exFAT step, got {min_step_ns} ns");
+        assert_eq!(min_step_ns % 10_000_000, 0, "expected multiple of 10 ms exFAT step, got {min_step_ns} ns");
+        assert!(all_ctime_eq_mtime, "exFAT on macOS has no independent ctime (mirrors mtime)");
+
+        // Blind spot: same-length in-place overwrite with mtime restored yields identical stat_revision on exFAT.
+        let mut f1 = File::options().write(true).open(&probe).unwrap();
+        f1.write_all(b"11111").unwrap();
+        drop(f1);
+        let meta1 = std::fs::symlink_metadata(&probe).unwrap();
+        let stamp1 = stat_revision(&probe, &meta1).unwrap();
+        let saved_mtime = meta1.modified().unwrap();
+
+        std::thread::sleep(Duration::from_millis(25));
+        let mut f2 = File::options().write(true).open(&probe).unwrap();
+        f2.write_all(b"22222").unwrap();
+        f2.set_modified(saved_mtime).unwrap();
+        drop(f2);
+        let meta2 = std::fs::symlink_metadata(&probe).unwrap();
+        assert_eq!(
+            stat_revision(&probe, &meta2).unwrap(),
+            stamp1,
+            "exFAT lacks independent ctime: same-length in-place overwrite with restored mtime keeps identical stamp"
+        );
+        assert_eq!(std::fs::read(&probe).unwrap(), b"22222");
+
+        // Beyond the 10 ms quantum (without restoring mtime), or on any length change, stat_revision DOES change.
+        std::thread::sleep(Duration::from_millis(25));
+        let mut f3 = File::options().write(true).open(&probe).unwrap();
+        f3.write_all(b"33333").unwrap();
+        drop(f3);
+        let meta3 = std::fs::symlink_metadata(&probe).unwrap();
+        assert_ne!(stat_revision(&probe, &meta3).unwrap(), stamp1, "write > 10 ms later advances exFAT stamp");
+        assert_eq!(std::fs::read(&probe).unwrap(), b"33333");
     }
 }

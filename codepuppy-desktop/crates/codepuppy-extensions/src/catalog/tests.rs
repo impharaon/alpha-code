@@ -52,6 +52,19 @@ fn the_published_catalog_reads_whole() {
 }
 
 #[test]
+fn a_package_carries_its_entries_that_run_in_the_cloud_whole() {
+    let payload = published();
+    let catalog = read(&payload).unwrap();
+    let tasks = &find(&catalog, "package:cloud-tasks").definition;
+    let ids: Vec<&str> = tasks.cloud.iter().filter_map(|entry| entry["id"].as_str()).collect();
+    assert_eq!(ids, ["cloud:code-review", "cloud:research", "cloud:docs"]);
+    let entries = payload["packages"].as_array().unwrap().iter().find(|own| own["id"] == "package:cloud-tasks");
+    let entries = entries.unwrap()["manifest"]["entries"].as_array().unwrap();
+    assert!(tasks.cloud.iter().all(|entry| entries.contains(entry)));
+    assert!(find(&catalog, "package:github").definition.cloud.is_empty());
+}
+
+#[test]
 fn a_newer_package_is_named_and_never_interpreted() {
     let mut payload = published();
     payload["packages"][0]["minKernelRevision"] = json!(KERNEL_REVISION + 1);

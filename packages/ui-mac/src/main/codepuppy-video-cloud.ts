@@ -1,4 +1,4 @@
-import { preparedVideoPath } from "../../resources/video-mcp/prepare"
+import { preparedVideoPath } from "../../../ext/resources/video-mcp/prepare"
 import path from "node:path"
 import { constants } from "node:fs"
 import { open, realpath } from "node:fs/promises"
@@ -10,9 +10,9 @@ import {
   type VideoUnderstandingResultV1,
   type VideoSourceRange,
 } from "@codepuppy/contracts-consumer"
-import { cachePath, digest, fileDigest, readJson, writeJson, type Published } from "../../resources/video-mcp/cache"
+import { cachePath, digest, fileDigest, readJson, writeJson, type Published } from "../../../ext/resources/video-mcp/cache"
 import { preparedVideo } from "../../../ext/host/video-mcp/contracts"
-import type { Source } from "../../resources/video-mcp/source"
+import type { Source } from "../../../ext/resources/video-mcp/source"
 import { guardCloudEnvelope } from "./cloud-envelope-guard"
 import { createVideoUploadSnapshot } from "./codepuppy-upload-manifest"
 import { videoFits, type dispatchVideoUpload } from "./codepuppy-video-transport"

@@ -35,9 +35,9 @@ use crate::client::wire::lock;
 use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
 use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
 use crate::sidecar_wire::{
-    BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineHeartbeat, EngineLaunch,
-    EngineRuntime, FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment,
-    PermissionStep, StartCommand, StartCommandInput, UnattendedSession, WireError,
+    BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineLaunch, EngineRuntime,
+    FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment, PermissionStep,
+    StartCommand, StartCommandInput, UnattendedSession, WireError,
 };
 use crate::sse::EngineEventStream;
 
@@ -45,6 +45,7 @@ mod environment;
 mod link;
 mod tool_policy;
 
+pub use self::environment::{OutsideVariables, outside_variables};
 pub use self::link::{
     EngineStreamChannel, PendingReply, PublishedUnattended, PushedRevision, RevisionDelivery, SidecarCall,
     SidecarReply, StreamEnded, UnattendedDelivery,
@@ -208,6 +209,10 @@ pub trait SidecarHost: Send + Sync {
         let _ = pid;
     }
 
+    /// The engine of `generation` printed `line`, or sent what nobody could take. No secret it was given is in it.
+    /// Called from the threads that read its pipes, before anything else it sends is taken: it is only kept here.
+    fn printed(&self, _generation: EngineGeneration, _line: &str) {}
+
     /// The engine opened a stream. A host that takes none cancels it, which dropping it does.
     fn stream_opened(&self, stream: EngineStreamChannel) {
         drop(stream);
@@ -301,7 +306,7 @@ impl Running {
     }
 
     fn has_exited(&self) -> bool {
-        matches!(lock(&self.child).try_status(), Ok(Some(_)))
+        matches!(lock(&self.child).try_leader_status(), Ok(Some(_)))
     }
 
     fn wait_ready(&self, deadline: MonotonicInstant) -> Result<ServerEndpoint, StartError> {
@@ -335,6 +340,7 @@ impl Running {
         let connection = self.connections.open(spec)?;
         let _ = self.connection.set(connection.clone());
         let info = connection.handshake()?;
+        connection.look_for_left_work();
         let events = connection.subscribe();
         if !connection.subscription().wait_connected(self.left(deadline)) {
             return Err(StartError::NoEvents);
@@ -359,6 +365,8 @@ impl Running {
         if let Some(report) = stopped.filter(StopReport::is_released) {
             return report;
         }
+        // One whose pipe is closed hears nothing any more, and gets no time for what it would do then.
+        let drain = if self.link.has_ended() { Duration::ZERO } else { drain };
         // A degraded engine is drained instead; one already stopping is tried again.
         let _ = self.step(RuntimeEvent::Invalidate) || self.step(RuntimeEvent::Drain);
         let deadline = self.after(drain);
@@ -376,9 +384,16 @@ impl Running {
         report
     }
 
-    /// Ends the process if it still runs and takes what it last wrote.
+    /// Ends the process and every process group it started, then takes what it last wrote.
     fn release(&self, unconfirmed_requests: usize) -> StopReport {
-        let process = lock(&self.child).stop(TERMINATE_GRACE);
+        let mut child = lock(&self.child);
+        // If the engine already exited, drain final frames from the pipe before stopping its
+        // remaining process groups so detached groups reported right before exit are tracked.
+        if matches!(child.try_leader_status(), Ok(Some(_))) {
+            self.link.wait_ended(LAST_FRAMES);
+        }
+        let process = child.stop(TERMINATE_GRACE);
+        drop(child);
         self.link.wait_ended(LAST_FRAMES);
         self.link.end();
         let report = StopReport {
@@ -440,15 +455,22 @@ impl ManagedEngineProcess {
         self.running.link.runtime()
     }
 
-    /// The last sign of life, which the engine gives only while it answers requests.
-    pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
-        self.running.link.heartbeat()
-    }
-
     /// How often the bridge in front of the engine asked it something over a socket of its own so far
     /// (`assets/pipe-parent-port.mjs`): once before it called the engine ready, and once for each heartbeat.
     pub fn bridge_checks(&self) -> u64 {
-        u64::from(self.connection().is_some()) + self.running.link.heartbeats()
+        u64::from(self.connection().is_some()) + self.heartbeats()
+    }
+
+    /// How often it gave a sign of life so far, which it does only while it answers requests. The host is told what
+    /// it says with each.
+    pub fn heartbeats(&self) -> u64 {
+        self.running.link.heartbeats()
+    }
+
+    /// Gives up an engine that hangs, which would not hear that it is to stop: its pipe counts as closed. It is ended
+    /// with everything it started, and the host is told of it as of any engine that is lost.
+    pub fn give_up(&self) {
+        self.running.link.end();
     }
 
     /// The engine's last output lines, without credentials.
@@ -630,13 +652,16 @@ impl ManagedEngineSupervisor {
 
     fn launch(&self, spec: &ManagedEngineSpec, command: &StartCommand) -> Result<ManagedEngineProcess, StartError> {
         let failed = |error: io::Error| StartError::Launch(error.kind());
-        let mut child = ManagedChild::spawn(&environment::process(spec, PARENT_PORT_BRIDGE)).map_err(failed)?;
+        let mut child =
+            ManagedChild::spawn(&environment::process(spec, PARENT_PORT_BRIDGE).with_tree_mark()).map_err(failed)?;
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.take_stdin(), child.take_stdout(), child.take_stderr())
         else {
             return Err(StartError::Launch(io::ErrorKind::BrokenPipe));
         };
         self.host.process_started(child.pid());
-        let (link, calls) = Link::open(spec.generation, Pipes { stdin, stdout, stderr })?;
+        let groups = child.group_tracker();
+        let (link, calls) =
+            Link::open(spec.generation, Pipes { stdin, stdout, stderr }, Arc::clone(&self.host), groups)?;
         // Before anyone else can see the process, so nothing reaches the engine ahead of its start.
         link.start(command)?;
         let running = Arc::new(Running {

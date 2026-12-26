@@ -67,7 +67,7 @@ import { detectExternalSources, discoverExternalCandidates, importSelectedCandid
 // REQ-099(ADR-028):main-only 安装计划 + v2 账本。随包 catalog 快照 = 验签远端/缓存不可用时的
 // 兜底真源(ADR-023 两级真源;与 renderer 的 B20 兜底同一字节)。
 import { verifyCatalogSnapshot, type DecodedCatalog, type SignedCatalogSnapshot } from "./catalog-channels"
-import bundledSnapshot from "../../resources/catalog-v2/snapshot.json"
+import bundledSnapshot from "../../../ext/resources/catalog-v2/snapshot.json"
 import type { Catalog } from "../renderer/extensions/catalog-types"
 import { assertCodePuppyEnvironmentIdentity, getCodePuppyEnvironment } from "../../../ext/host/main/codepuppy-environment"
 import { createInventoryQuery } from "./ext-inventory"

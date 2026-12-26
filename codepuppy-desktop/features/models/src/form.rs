@@ -5,6 +5,7 @@
 
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_ui::components::Checked;
 use codepuppy_ui::{Choice, Message, Node, UiIntent};
 
 use crate::picker::PickerAction;
@@ -16,6 +17,9 @@ pub const SAVE_BYOK_KEY_COMMAND: &str = "models.byok.save";
 
 const FORM_KEY: &str = "models/custom-form";
 const PROTOCOL_KEY: &str = "models/custom-protocol";
+/// Keys of two fields of the dialog: which interface the endpoint has, and whether its models read images.
+pub(crate) const DIALOG_PROTOCOL_KEY: &str = "models/provider-protocol";
+pub(crate) const IMAGES_KEY: &str = "models/custom-images-field";
 const PROTOCOL_OPTION_KEY: &str = "models/custom-protocol-option";
 const PROBLEM_KEY: &str = "models/custom-problem";
 const BUTTONS_KEY: &str = "models/custom-buttons";
@@ -82,7 +86,7 @@ pub enum EndpointProtocol {
 impl EndpointProtocol {
     pub const ALL: [EndpointProtocol; 2] = [Self::OpenAi, Self::Anthropic];
 
-    const fn label(self) -> Message {
+    pub const fn label(self) -> Message {
         match self {
             Self::OpenAi => Message::ModelsCustomProtocolOpenAi,
             Self::Anthropic => Message::ModelsCustomProtocolAnthropic,
@@ -90,8 +94,32 @@ impl EndpointProtocol {
     }
 }
 
+/// What is stored of a part of the form that was changed elsewhere as well.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoredPart {
+    Name(String),
+    Protocol(EndpointProtocol),
+    BaseUrl(String),
+    Models(String),
+    /// Those of the models that read images.
+    Images(String),
+}
+
+impl StoredPart {
+    /// Key of the field it is in.
+    pub const fn field(&self) -> &'static str {
+        match self {
+            Self::Name(_) => CustomProviderField::Name.key(),
+            Self::Protocol(_) => DIALOG_PROTOCOL_KEY,
+            Self::BaseUrl(_) => CustomProviderField::BaseUrl.key(),
+            Self::Models(_) => CustomProviderField::Model.key(),
+            Self::Images(_) => IMAGES_KEY,
+        }
+    }
+}
+
 /// Why the last save of the form did not work. What was typed stays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormProblem {
     /// The models domain does not admit what this field holds.
     Refused(CustomProviderField),
@@ -99,12 +127,24 @@ pub enum FormProblem {
     NotSaved(Message),
     /// The endpoint may be stored; the list shows whether it is.
     Unconfirmed,
+    /// These parts were changed elsewhere as well, so nothing was stored; none of them when the endpoint was removed.
+    /// The next save is of what the form says.
+    Changed(Vec<StoredPart>),
+}
+
+impl FormProblem {
+    /// What is said of a change that was made elsewhere.
+    pub(crate) const fn changed(elsewhere: &[StoredPart]) -> Message {
+        if elsewhere.is_empty() { Message::ModelsCustomGone } else { Message::ModelsCustomClash }
+    }
 }
 
 /// What a window typed into the open form and has not saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomProviderForm {
-    /// The built-in provider whose key the form takes, and nothing else; `None` for a custom endpoint.
+    /// It adds a provider and asks which one, instead of taking a key of one or changing an endpoint.
+    pub is_adding: bool,
+    /// The provider whose key the form takes, and nothing else; `None` for a custom endpoint.
     pub built_in: Option<ProviderId>,
     /// The endpoint being edited; `None` adds a new one. Its id stays: the key and the engine know it
     /// by that.
@@ -114,14 +154,23 @@ pub struct CustomProviderForm {
     pub protocol: EndpointProtocol,
     pub base_url: String,
     pub model: String,
-    /// A new key. Blank keeps the one that is stored.
+    /// Whether the models read images: the stored ones, and [`Checked::Mixed`] says it of some of them.
+    pub images: Checked,
+    /// A new key. Blank keeps the one that is stored, which goes along to another address.
     pub api_key: Redacted<String>,
+    /// The endpoint got another key since the form was opened. That one was not given for an address typed here.
+    pub is_behind: bool,
     /// The save that has exactly this text on its way; none once the text changed since.
     pub saving: Option<u64>,
     pub problem: Option<FormProblem>,
 }
 
 impl CustomProviderForm {
+    /// The form that adds a key of `provider`, or a custom endpoint while there is no such provider.
+    pub fn adding(provider: Option<ProviderId>) -> Self {
+        Self { is_adding: true, built_in: provider, ..Self::default() }
+    }
+
     /// The form that takes the key of the built-in provider `provider`.
     pub fn for_key_of(provider: ProviderId) -> Self {
         Self { built_in: Some(provider), ..Self::default() }
@@ -158,18 +207,45 @@ impl CustomProviderForm {
         self.built_in.as_ref() == built_in && self.saving == Some(seq)
     }
 
-    pub const fn set_protocol(&mut self, protocol: EndpointProtocol) {
+    pub fn set_protocol(&mut self, protocol: EndpointProtocol) {
         self.protocol = protocol;
         self.changed();
     }
 
-    const fn changed(&mut self) {
+    /// The models read images, or none of them does.
+    pub fn set_images(&mut self, on: bool) {
+        self.images = if on { Checked::On } else { Checked::Off };
+        self.changed();
+    }
+
+    /// What is added is a key of `provider`, or a custom endpoint. A key that was typed for another one goes.
+    pub fn choose(&mut self, provider: Option<ProviderId>) {
+        self.built_in = provider;
+        self.api_key = Redacted::default();
+        self.changed();
+    }
+
+    /// What has to be filled in before anything can be done with the form.
+    pub fn missing(&self) -> Option<Message> {
+        let is_blank = |field| self.text(field).trim().is_empty();
+        let needed = [
+            (CustomProviderField::Name, Message::ProvidersFillName),
+            (CustomProviderField::BaseUrl, Message::ProvidersFillAddress),
+            (CustomProviderField::Model, Message::ProvidersFillModels),
+        ];
+        let endpoint = needed.into_iter().filter(|_| self.built_in.is_none());
+        let needs_key = self.editing.is_none();
+        let key = needs_key.then_some((CustomProviderField::ApiKey, Message::ProvidersFillKey));
+        endpoint.chain(key).find(|(field, _)| is_blank(*field)).map(|(_, words)| words)
+    }
+
+    fn changed(&mut self) {
         self.saving = None;
         self.problem = None;
     }
 
     /// What the field shows: its text, or a dot for each character of a key.
-    fn shown(&self, field: CustomProviderField) -> String {
+    pub(crate) fn shown(&self, field: CustomProviderField) -> String {
         match field {
             CustomProviderField::ApiKey => KEY_DOT.repeat(self.api_key.expose_secret().chars().count()),
             field => self.text(field).to_owned(),
@@ -212,10 +288,11 @@ fn view_key_form(form: &CustomProviderForm, provider: &ProviderId) -> Node {
             preedit: None,
         },
     ];
-    children.extend(form.problem.map(|problem| match problem {
+    children.extend(form.problem.as_ref().map(|problem| match problem {
         FormProblem::Refused(_) => problem_node(Message::SettingsErrorInvalidInput),
-        FormProblem::NotSaved(reason) => problem_node(reason),
+        FormProblem::NotSaved(reason) => problem_node(*reason),
         FormProblem::Unconfirmed => problem_node(Message::AppOperationUnconfirmed),
+        FormProblem::Changed(elsewhere) => problem_node(FormProblem::changed(elsewhere)),
     }));
     children.push(Node::Row {
         key: BYOK_BUTTONS_KEY,
@@ -242,9 +319,10 @@ pub(crate) fn view_form(form: &CustomProviderForm) -> Node {
             children.push(protocol_node(form.protocol));
         }
     }
-    match form.problem {
-        Some(FormProblem::NotSaved(reason)) => children.push(problem_node(reason)),
+    match &form.problem {
+        Some(FormProblem::NotSaved(reason)) => children.push(problem_node(*reason)),
         Some(FormProblem::Unconfirmed) => children.push(problem_node(Message::ModelsCustomUnconfirmed)),
+        Some(FormProblem::Changed(elsewhere)) => children.push(problem_node(FormProblem::changed(elsewhere))),
         Some(FormProblem::Refused(_)) | None => {}
     }
     children.push(Node::Row {

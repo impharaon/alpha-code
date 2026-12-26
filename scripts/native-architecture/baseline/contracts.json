@@ -1,7 +1,7 @@
 {
   "version": 1,
   "status": "draft",
-  "alphaCode": "db9055be81a1f551a73b0567679c0049a75b2f6f",
+  "alphaCode": "a811806d86e977221cd832e89c700f8b39ce01db",
   "contracts": {
     "EnvironmentsV1": {
       "writer": "endpoint-routing", "tasks": ["T01", "T13"], "tier": "STRICT_CLOSED",

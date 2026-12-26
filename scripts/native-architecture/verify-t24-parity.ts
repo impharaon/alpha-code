@@ -1735,7 +1735,7 @@ export const T24_MUTATIONS: Mutation[] = [
       entry.verificationTests.push(JOURNEY)
       Object.assign(entry, { evidenceLevel: "⑥", provenBy: JOURNEY })
     },
-    expects: "surface route.home has no native counterpart and claims more than a gap at ②",
+    expects: `surface route.home is proven by ${JOURNEY}, which does not have`,
   },
   {
     name: "a chat without an id is proven by one that is opened by its id",
@@ -1814,16 +1814,16 @@ export const T24_MUTATIONS: Mutation[] = [
   {
     name: "a missing feature is given a native level",
     change: (manifest) => {
-      entryOf(manifest.systemCallbacks, "cli-installer").evidenceLevel = "④"
+      entryOf(manifest.systemCallbacks, "feedback-report").evidenceLevel = "④"
     },
-    expects: "system callback cli-installer has no native counterpart and claims more than a gap at ②",
+    expects: "system callback feedback-report has no native counterpart and claims more than a gap at ②",
   },
   {
     name: "a missing feature is there after all",
     change: (manifest) => {
-      entryOf(manifest.systemCallbacks, "cli-installer").absentInNative!.push("launch_config")
+      entryOf(manifest.systemCallbacks, "feedback-report").absentInNative!.push("launch_config")
     },
-    expects: "system callback cli-installer says the native desktop has no `launch_config`, and",
+    expects: "system callback feedback-report says the native desktop has no `launch_config`, and",
   },
   ...UPSTREAM_GROUPS.map((id) => ({
     name: `upstream group ${id} is deleted`,
@@ -1922,7 +1922,7 @@ export const T24_MUTATIONS: Mutation[] = [
       home.id = "route.directory"
       directory.id = "route.home"
     },
-    expects: "surface route.directory does not say that `DeepLinkRoute` is absent, which is what would do it",
+    expects: "surface route.directory does not name `DeepLinkRoute`, which is what does it",
   },
   {
     name: "a command is owned by a crate that does not do it",

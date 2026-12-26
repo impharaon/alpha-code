@@ -18,14 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{AuthState, Command as AccountCommand};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::Redacted;
-use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::ResourceKind;
@@ -86,11 +86,9 @@ fn hourly(name: &str) -> AutomationTask {
         prompt: String::from("brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -112,28 +110,37 @@ fn the_first_frame_waits_for_nothing_and_each_part_is_restored_once_after_it() {
     assert_eq!(host.pending_background_jobs(), 0);
     assert_eq!(restored(&host), []);
     assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L0);
-    assert_eq!(outside.keys.asked(), 0);
+    assert_eq!((outside.keys.asked(), outside.engine.start_count()), (0, 0));
 
     let rt = runtime(shell, false);
     assert!(host.timeline().elapsed_nanos(StartupMilestone::FirstFrame).is_some());
     poll_until(&host, "the restore", settled);
     let parts = restored(&host);
-    assert_eq!(names(&parts), ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in"]);
+    assert_eq!(
+        names(&parts),
+        ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in", "window-layout"]
+    );
     assert!(parts.iter().all(|(_, why)| *why == AFTER_FRAME), "{parts:?}");
     for _ in 0..5 {
         host.poll_background();
     }
     host.flush_background();
-    assert_eq!(restored(&host).len(), 5, "nothing is restored twice");
+    assert_eq!(restored(&host).len(), 6, "nothing is restored twice");
 
     // A second window is a first frame of its own, not a second start.
     let (_, _rt2) = open_drawn(&host, Surface::Settings);
     host.flush_background();
-    assert_eq!(restored(&host).len(), 5);
+    assert_eq!(restored(&host).len(), 6);
+    // One engine is there for whoever asks first, and nothing else was started by itself.
     for kind in ResourceKind::ALL {
-        assert_eq!(host.resource_states(kind), [], "{kind:?} started without anyone asking for it");
+        let there: &[RuntimeState] = if kind == ResourceKind::Engine { &[RuntimeState::Ready] } else { &[] };
+        assert_eq!(host.resource_states(kind), there, "{kind:?}");
     }
-    assert_eq!(outside.engine.start_count(), 0);
+    assert_eq!(outside.engine.start_count(), 1);
+    let activations = host.runtime_diagnostics().activations();
+    let engine = activations.iter().filter(|entry| entry.kind == Some(ResourceKind::Engine));
+    let why: Vec<_> = engine.map(|entry| (entry.record.policy, entry.record.reason)).collect();
+    assert_eq!(why, [(ActivationPolicy::AfterFirstFrame, ActivationReason::Prewarm)]);
     assert_eq!(outside.http.sent(), []);
     assert!(outside.browser.opened().is_empty());
     let diagnostics = host.runtime_diagnostics();
@@ -141,16 +148,18 @@ fn the_first_frame_waits_for_nothing_and_each_part_is_restored_once_after_it() {
     drop(rt);
 }
 
-/// What an application that ran on `root` before leaves: what `did` stored, and the models its engine
-/// registered after that. The engine of the next run is a new one that registers the same.
+/// What an application that ran on `root` twice before leaves: what `did` stored in the first run, and the
+/// models the engine of the second registered. The engine of the next run is a new one that registers the same.
 fn left_by_a_run(root: &TempRoot, models: &[(&str, &str)], did: impl Fn(&DesktopHost)) -> Outside {
     let mut outside = Outside::new(CountingEngine::managed());
     outside.engine.registers(models);
     let host = outside.start(root);
-    let (window, rt) = open_drawn(&host, Surface::Models);
+    let opened = open_drawn(&host, Surface::Models);
     poll_until(&host, "the restore", settled);
     did(&host);
-    host.models_action(window, feature_models::FeatureAction::TogglePicker).unwrap();
+    drop((opened, host));
+    let host = outside.start(root);
+    let (_, rt) = open_drawn(&host, Surface::Models);
     poll_until(&host, "the models of the engine", |host| {
         host.models_snapshot().engine.facts != EngineModelFacts::NotReady && settled(host)
     });
@@ -226,7 +235,6 @@ fn building_the_host_and_drawing_its_first_frame_read_no_stored_file_and_resolve
     assert_eq!(host.draft(window), "carry on");
     assert_eq!(host.workspaces_snapshot().open.len(), 1, "the window left the folder it started in");
     assert_eq!(read_here(&host), (0, 0), "L2");
-    assert_eq!(outside.engine.start_count(), 0);
 }
 
 #[test]
@@ -304,14 +312,18 @@ fn an_endpoint_added_before_the_restore_keeps_the_stored_ones() {
 }
 
 #[test]
-fn asking_for_models_before_the_stored_ones_are_read_starts_no_engine_for_what_is_on_disk() {
+fn asking_for_models_before_the_stored_ones_are_read_asks_no_engine_for_what_is_on_disk() {
     let root = TempRoot::new("c4-early-picker", BuildChannel::Dev);
     let outside = stored_models(&root);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
     host.models_action(window, feature_models::FeatureAction::TogglePicker).unwrap();
     poll_until(&host, "the restore", settled);
-    assert_eq!(outside.engine.start_count(), 0, "the last run said which models there are");
+    let discovered = |host: &DesktopHost| {
+        let asked = host.runtime_diagnostics().separate_activations();
+        asked.get(&ActivationReason::CapabilityDiscovery).copied()
+    };
+    assert_eq!(discovered(&host), None, "the last run said which models there are");
     drop(host);
 
     // Without a run that ever said, the same press asks the engine, once the start knows that.
@@ -319,7 +331,7 @@ fn asking_for_models_before_the_stored_ones_are_read_starts_no_engine_for_what_i
     let host = outside.start(&fresh);
     let (window, _rt) = open_drawn(&host, Surface::Models);
     host.models_action(window, feature_models::FeatureAction::TogglePicker).unwrap();
-    poll_until(&host, "the engine", |_| outside.engine.start_count() == 1);
+    poll_until(&host, "the engine", |host| discovered(host) == Some(1));
 }
 
 #[test]
@@ -338,7 +350,7 @@ fn a_send_pressed_before_the_stored_models_are_read_goes_out_once_they_are() {
     press_send(&host, window, "early");
     host.models_action(window, feature_models::FeatureAction::Send).unwrap();
     poll_until(&host, "the read of the models", |_| gate.entered() == 1);
-    assert_eq!(host.draft(window), "early", "nothing is lost meanwhile");
+    assert_eq!(on_its_way(&host, window), ["early"], "nothing is lost meanwhile");
     assert_eq!(outside.engine.start_count(), 0, "and no engine is asked for what is on disk");
 
     gate.open();
@@ -400,9 +412,11 @@ fn a_callback_of_a_cold_start_waits_for_the_stored_challenge_it_answers() {
     let (exchanges, after): (Vec<_>, Vec<_>) = sent.iter().partition(|one| one.url.ends_with("/auth/token"));
     assert_eq!(exchanges.len(), 1, "one code, one exchange: {sent:?}");
     assert!(!exchanges[0].bearer && sent[0].url == exchanges[0].url, "the exchange comes first: {sent:?}");
-    // What follows is the signed-in account's own status, asked for once.
-    assert_eq!(after.len(), 1, "{sent:?}");
-    assert!(after[0].bearer && after[0].url.ends_with("/v1/cloud/account-status"), "{sent:?}");
+    // What follows is what its page shows of the signed-in account, each asked for once.
+    let shown =
+        ["/v1/cloud/account-status", "/v1/account/summary", "/v1/billing/transactions?view=statement&limit=200"];
+    assert_eq!(after.len(), shown.len(), "{sent:?}");
+    assert!(after.iter().zip(shown).all(|(one, path)| one.bearer && one.url.ends_with(path)), "{sent:?}");
 }
 
 #[test]
@@ -432,7 +446,10 @@ fn an_existing_schedule_resumes_without_a_window_once_per_revision() {
     let (_, _rt) = open_drawn(&host, Surface::Automations);
     poll_until(&host, "the restore", settled);
     let parts = restored(&host);
-    assert_eq!(names(&parts), ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in"]);
+    assert_eq!(
+        names(&parts),
+        ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in", "window-layout"]
+    );
     assert_eq!(parts[2].1, AFTER_FRAME);
 }
 
@@ -464,7 +481,7 @@ fn a_change_made_before_the_restore_never_replaces_what_was_not_read_yet() {
 }
 
 #[test]
-fn pending_cloud_runs_are_read_under_the_restored_account_and_frozen_when_it_changes() {
+fn pending_cloud_runs_are_of_the_account_that_was_restored_and_wait_once_it_leaves() {
     let root = TempRoot::new("c4-cloud", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let first = outside.start(&root);
@@ -473,6 +490,8 @@ fn pending_cloud_runs_are_read_under_the_restored_account_and_frozen_when_it_cha
     let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
     let outcome = first.cloud_dispatch(&call).unwrap();
     assert!(matches!(outcome, DispatchOutcome::Unconfirmed { .. }), "the network is gone: {outcome:?}");
+    let sends = || outside.http.sent().iter().filter(|sent| sent.url.ends_with("/v1/cloud/jobs")).count();
+    let before = sends();
     drop((rt, first));
 
     let host = outside.start(&root);
@@ -481,13 +500,13 @@ fn pending_cloud_runs_are_read_under_the_restored_account_and_frozen_when_it_cha
     poll_until(&host, "the restore", settled);
     let pending = host.cloud_snapshot().unwrap().pending;
     assert_eq!(pending.len(), 1);
-    assert!(!pending[0].is_frozen(), "it belongs to the account that is signed in");
-    let sends = outside.http.sent().iter().filter(|sent| sent.url.ends_with("/v1/cloud/jobs")).count();
-    assert_eq!(sends, 1, "a restart never sends it again");
+    assert_eq!(Some(&pending[0].account), host.account_snapshot().unwrap().account.as_ref());
+    assert_eq!(host.epoch_log().last().unwrap().waiting_cloud_runs, 0);
+    assert_eq!(sends(), before, "a restart never sends it again");
 
     sign_out(&host, window);
-    assert!(host.cloud_snapshot().unwrap().pending[0].is_frozen());
-    assert_eq!(host.epoch_log().last().unwrap().frozen_cloud_runs, 1);
+    assert_eq!(host.cloud_snapshot().unwrap().pending, pending, "nothing of it is gone");
+    assert_eq!(host.epoch_log().last().unwrap().waiting_cloud_runs, 1);
 }
 
 #[test]

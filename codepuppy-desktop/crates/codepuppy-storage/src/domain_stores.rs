@@ -1,11 +1,12 @@
 //! Owner-only, atomically replaced documents of the remaining controlled paths: the engine's runtime
-//! snapshot, custom providers, policy documents, automation definitions and runs, and cloud state.
+//! snapshot, custom providers, policy documents, automation definitions and runs, cloud state, the texts
+//! that were not sent and what was typed in files and not saved.
 //! Reads never create, rename or repair anything; each commit is one [`write_durable`]. The stores own
 //! paths and durability; a document's encoding is the domain's, except the published wire documents this
 //! crate checks for the engine and the published reader (the runtime snapshot, custom providers).
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,8 @@ use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
 use codepuppy_contracts::layout::{CloudStateFile, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_session::UnsentTexts;
+use codepuppy_workspace::UnsavedFiles;
 
 use crate::custom_providers_document::{CustomProvidersDocumentV1, CustomProvidersInvalid};
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
@@ -23,21 +26,21 @@ use crate::runtime_snapshot::ExtensionRuntimeSnapshotV1;
 
 /// One owner-only document at a fixed path.
 #[derive(Clone)]
-struct DocumentFile {
+pub(crate) struct DocumentFile {
     path: PathBuf,
     hardening: Arc<dyn WriteHardening>,
 }
 
 impl DocumentFile {
-    fn new(path: &Path, hardening: Arc<dyn WriteHardening>) -> Self {
+    pub(crate) fn new(path: &Path, hardening: Arc<dyn WriteHardening>) -> Self {
         Self { path: path.to_path_buf(), hardening }
     }
 
-    fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+    pub(crate) fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
         read_raw(&self.path)
     }
 
-    fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+    pub(crate) fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 }
@@ -48,9 +51,9 @@ impl std::fmt::Debug for DocumentFile {
     }
 }
 
-/// The engine's only installation and trust input (`ExtensionRuntimeSnapshotV1`). It is published only
-/// from committed ledger rows: every publication needs a [`LedgerCommit`], which only a committed
-/// `packages.db` transaction or a completed recovery hands out.
+/// The engine's only installation and trust input (`ExtensionRuntimeSnapshotV1`). Whatever is installed is published
+/// only from committed ledger rows: that needs a [`LedgerCommit`], which only a committed `packages.db` transaction
+/// or a completed recovery hands out.
 #[derive(Clone, Debug)]
 pub struct ExtensionRuntimeSnapshotStore {
     file: DocumentFile,
@@ -84,6 +87,22 @@ impl ExtensionRuntimeSnapshotStore {
         _committed: &LedgerCommit,
         snapshot: &ExtensionRuntimeSnapshotV1,
     ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.write(snapshot)
+    }
+
+    /// Atomically replaces the snapshot with one that says that nothing is installed, for a data root without a
+    /// ledger. The first change of a ledger that is created counts more than it. An engine without any snapshot
+    /// starts no connector but a project's, not those of the user's own configuration either.
+    pub fn publish_nothing_installed(&self) -> Result<(), MutationFailure<StorageFailure>> {
+        self.write(&ExtensionRuntimeSnapshotV1 {
+            revision: 0,
+            project_trust: Vec::new(),
+            enabled_skill_dirs: Vec::new(),
+            packages: Vec::new(),
+        })
+    }
+
+    fn write(&self, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), MutationFailure<StorageFailure>> {
         let bytes = snapshot.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         self.file.commit(&bytes)
     }
@@ -215,6 +234,11 @@ impl PolicyJsonStores {
         self.layout.path(document.layout_key())
     }
 
+    /// The write-locations document of this data root (where allowed install destinations live).
+    pub fn write_locations(&self) -> crate::write_locations_store::WriteLocationsStore {
+        crate::write_locations_store::WriteLocationsStore::new(&self.layout, Arc::clone(&self.hardening))
+    }
+
     fn file(&self, document: PolicyDocument) -> DocumentFile {
         DocumentFile::new(self.path(document), Arc::clone(&self.hardening))
     }
@@ -225,6 +249,29 @@ impl PolicyJsonStores {
 
     pub fn commit(&self, document: PolicyDocument, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         self.file(document).commit(bytes)
+    }
+
+    /// Writes `lines` after the first `end` bytes of a document that holds one record per line; what a write
+    /// that broke off left behind those goes. It is refused when the document is shorter than that by now.
+    pub fn append(&self, document: PolicyDocument, end: usize, lines: &[u8]) -> Result<(), StorageFailure> {
+        let failed = |error: std::io::Error| classify(&error);
+        let opened = OpenOptions::new().write(true).open(self.path(document));
+        let mut file = match opened {
+            Err(error) if error.kind() == ErrorKind::NotFound && end == 0 => {
+                return match self.commit(document, lines) {
+                    Err(MutationFailure::Definite { error }) => Err(error),
+                    // They may not outlast a crash, like all that follow.
+                    Ok(()) | Err(MutationFailure::Ambiguous { .. }) => Ok(()),
+                };
+            }
+            opened => opened.map_err(failed)?,
+        };
+        let end = u64::try_from(end).map_err(|_| StorageFailure::Other)?;
+        if file.metadata().map_err(failed)?.len() < end {
+            return Err(StorageFailure::Other);
+        }
+        file.set_len(end).and_then(|()| file.seek(SeekFrom::End(0))).map_err(failed)?;
+        file.write_all(lines).map_err(failed)
     }
 }
 
@@ -403,6 +450,68 @@ impl codepuppy_automation::AutomationStoragePort for AutomationsFileStore {
     }
 }
 
+/// The document of the unsent texts inside the data root's state.
+const UNSENT_TEXTS_FILE: &str = "drafts.json";
+
+/// The texts that were typed in the chats and not sent. A data clear takes them with the rest.
+#[derive(Clone, Debug)]
+pub struct UnsentTextsFileStore {
+    file: DocumentFile,
+}
+
+impl UnsentTextsFileStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { file: DocumentFile::new(&layout.path(LayoutKey::State).join(UNSENT_TEXTS_FILE), hardening) }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.file.path
+    }
+
+    /// The texts as they are kept. There are none where nothing can be read.
+    pub fn read(&self) -> UnsentTexts {
+        match self.file.read() {
+            Ok(RawReadOutcome::Bytes(bytes)) => UnsentTexts::decode(&bytes),
+            Ok(RawReadOutcome::Missing) | Err(_) => UnsentTexts::default(),
+        }
+    }
+
+    pub fn commit(&self, texts: &UnsentTexts) -> Result<(), MutationFailure<StorageFailure>> {
+        self.file.commit(&texts.encode())
+    }
+}
+
+/// The document of the unsaved files inside the data root's state.
+const UNSAVED_FILES_FILE: &str = "unsaved-files.json";
+
+/// What was typed in files and is not in them. A data clear takes it with the rest.
+#[derive(Clone, Debug)]
+pub struct UnsavedFilesStore {
+    file: DocumentFile,
+}
+
+impl UnsavedFilesStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { file: DocumentFile::new(&layout.path(LayoutKey::State).join(UNSAVED_FILES_FILE), hardening) }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.file.path
+    }
+
+    /// The files as they are kept. There are none where nothing can be read.
+    pub fn read(&self) -> UnsavedFiles {
+        match self.file.read() {
+            Ok(RawReadOutcome::Bytes(bytes)) => UnsavedFiles::decode(&bytes),
+            Ok(RawReadOutcome::Missing) | Err(_) => UnsavedFiles::default(),
+        }
+    }
+
+    pub fn commit(&self, files: &UnsavedFiles) -> Result<(), MutationFailure<StorageFailure>> {
+        self.file.commit(&files.encode())
+    }
+}
+
 /// Cloud-owned state (D3): pending runs and the chat archive cursor live in the cloud state directory,
 /// never in the application lifecycle file.
 #[derive(Clone)]
@@ -457,6 +566,37 @@ mod tests {
     use crate::test_support::root;
 
     const AT: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
+
+    #[test]
+    fn unsaved_files_are_kept_for_their_owner_and_read_without_making_anything() {
+        let (root, layout, hardening) = root("stores-unsaved");
+        let store = UnsavedFilesStore::new(&layout, hardening.clone());
+        assert_eq!(store.read(), UnsavedFiles::default());
+        assert!(!root.0.exists(), "reading makes nothing");
+        let files = UnsavedFiles::decode(
+            br#"{"v":1,"files":[{"directory":"/repo","path":"a.txt","base":"one\n","text":"mine\n","line":0}]}"#,
+        );
+        assert_ne!(files, UnsavedFiles::default());
+        store.commit(&files).unwrap();
+        assert_eq!((store.path(), store.read()), (root.0.join("state").join("unsaved-files.json").as_path(), files));
+        assert!(hardening.restricted() > 0);
+    }
+
+    #[test]
+    fn unsent_texts_are_kept_for_their_owner_and_read_without_making_anything() {
+        let (root, layout, hardening) = root("stores-unsent");
+        let store = UnsentTextsFileStore::new(&layout, hardening.clone());
+        assert_eq!(store.read(), UnsentTexts::default());
+        assert!(!root.0.exists(), "reading makes nothing");
+        let texts = UnsentTexts::decode(
+            br#"{"v":2,"newChat":{"text":"a new idea"},"chats":{"ses_1":{"text":"half a thought"}}}"#,
+        );
+        store.commit(&texts).unwrap();
+        assert_eq!(store.path(), root.0.join("state").join("drafts.json"));
+        assert_eq!((store.read(), hardening.restricted() > 0), (texts, true));
+        fs::write(store.path(), b"{").unwrap();
+        assert_eq!(store.read(), UnsentTexts::default());
+    }
 
     #[test]
     fn the_runtime_snapshot_is_published_from_committed_ledger_state() {
@@ -524,6 +664,19 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no temporary file remains");
         assert_eq!(hardening.restricted(), 4 + PolicyDocument::ALL.len());
+    }
+
+    #[test]
+    fn lines_go_after_the_whole_ones_of_a_log() {
+        let (_root, layout, hardening) = root("stores-log");
+        let policy = PolicyJsonStores::new(&layout, hardening);
+        let log = PolicyDocument::EgressPasses;
+        assert_eq!(policy.append(log, 2, b"b\n"), Err(StorageFailure::Other), "it was never there");
+        policy.append(log, 0, b"a\n").unwrap();
+        policy.append(log, 2, b"b\nc").unwrap();
+        policy.append(log, 4, b"d\n").unwrap();
+        assert_eq!(policy.read(log), Ok(RawReadOutcome::Bytes(b"a\nb\nd\n".to_vec())), "the broken line goes");
+        assert_eq!(policy.append(log, 7, b"e\n"), Err(StorageFailure::Other), "it is another one by now");
     }
 
     #[test]

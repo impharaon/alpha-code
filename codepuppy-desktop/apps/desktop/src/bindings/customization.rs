@@ -3,32 +3,57 @@
 //! Center page. The ledger, its recovery and admission belong to the extensions host; this binding
 //! decides nothing.
 
-use codepuppy_contracts::entities::{InstallScope, ProjectId};
+use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_extensions::admission::LedgerEntryKind;
+use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS};
+use codepuppy_extensions::connector_failure::{ConnectorFailure, NetLayer};
 use codepuppy_extensions::conversion::ConversionNotice;
-use codepuppy_extensions::definition::PackageDefinition;
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
+use codepuppy_extensions::foreign::{
+    EntryOutcome, ExistingMatch, ForeignEntry, ForeignKind, ForeignScope, ForeignTool, NameConflict,
+    UnimportableReason, UnmappedField, UnmappedFieldKind,
+};
+use codepuppy_extensions::foreign_import::ForeignImportPhase;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
-use codepuppy_storage::packages_db::{LedgerComponentKind, LedgerPackage};
+use codepuppy_extensions::standing::{ConnectorWait, Held, PackageRuntimeState, Unagreed, Works};
+use codepuppy_storage::packages_db::LedgerPackage;
+use codepuppy_ui::components::ToastLook;
+use codepuppy_ui::i18n::I18nCatalog;
+use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
-    CatalogItemCard, ConnectorRowView, ConnectorTransport, ConsentPrompt, CustomizationChannel, InstallPrompt, ItemRef,
-    QuarantineBannerView, QuarantinedEntry, RuntimeStatus, SkillPrompt, SkillRef, ViewProps,
+    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorNeed, ConnectorView, ConsentPrompt,
+    CustomizationChannel, ForeignImportView, ForeignPhase, ForeignRowStatus, ForeignRowView, InstallPrompt,
+    InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading, RuleView,
+    RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
-use crate::application::CustomizationWindow;
-use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
+use crate::application::extensions_host::{ConsentView, ExtensionsView, HeldConnector, PackageView};
+use crate::application::{CustomizationWindow, ForeignFailure, language};
 use crate::windows::dots;
 
-const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
+/// What `package` is called in `language`; never by its id as it stands, which says where it is from too.
+pub fn name_of(package: &LedgerPackage, language: &str) -> String {
+    let named = package.texts.as_ref().map(|texts| texts.text(language).name.trim());
+    let id = package.key.id.as_str();
+    let bare = id.split_once(':').map_or(id, |(_, name)| name);
+    named.filter(|name| !name.is_empty()).unwrap_or(bare).to_owned()
+}
+
+/// The status of a package or a connector on the page, for the word the domain has for it.
+pub(super) const fn status(state: PackageRuntimeState) -> RuntimeStatus {
     match state {
         PackageRuntimeState::Active => RuntimeStatus::Enabled,
+        PackageRuntimeState::Works => RuntimeStatus::Ready,
+        PackageRuntimeState::Failed => RuntimeStatus::Failed,
         PackageRuntimeState::Disabled => RuntimeStatus::Disabled,
-        PackageRuntimeState::NeedsAuth => RuntimeStatus::NeedsAuth,
-        PackageRuntimeState::NeedsConsent if awaits_project_trust => RuntimeStatus::NeedsProjectTrust,
-        PackageRuntimeState::NeedsConsent => RuntimeStatus::NeedsConsent,
+        PackageRuntimeState::NeedsAuth(ConnectorWait::Key) => RuntimeStatus::NeedsKey,
+        PackageRuntimeState::NeedsAuth(ConnectorWait::SignIn) => RuntimeStatus::NeedsAuth,
+        PackageRuntimeState::NeedsConsent(Unagreed::Project) => RuntimeStatus::NeedsProjectTrust,
+        PackageRuntimeState::NeedsConsent(Unagreed::ProjectDenied | Unagreed::Code) => RuntimeStatus::NeedsConsent,
         PackageRuntimeState::Quarantined(_) => RuntimeStatus::Quarantined,
         PackageRuntimeState::PendingReload => RuntimeStatus::PendingReload,
+        PackageRuntimeState::NotLoaded => RuntimeStatus::NotLoaded,
     }
 }
 
@@ -49,98 +74,313 @@ pub fn skill_ref(asked: &AskedSkill) -> Option<SkillRef> {
     Some(SkillRef { project, server, uri, content: (*content)?, revision: *revision })
 }
 
-/// The Customization Center of `window`, for the project open in its chat and what the window was
-/// `asked` to agree to. Package texts are shown in `language`.
-pub fn props(
-    view: &ExtensionsView,
-    window: &CustomizationWindow,
-    project: Option<&ProjectId>,
-    asked: Option<&ConsentView>,
-    language: &str,
-) -> ViewProps {
-    let item = |package: &LedgerPackage| ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() };
-    let wanted = |package: &LedgerPackage| {
-        let kind = match window.channel() {
-            CustomizationChannel::Skills => LedgerComponentKind::Skill,
-            CustomizationChannel::Agents => LedgerComponentKind::Agent,
-            CustomizationChannel::Connectors => LedgerComponentKind::Mcp,
-            CustomizationChannel::Packages => return true,
-        };
-        package.components.iter().any(|component| component.kind == kind)
+/// The page of the Customization Center that has `package`: the first of those it has something for.
+pub fn channel_of(package: &LedgerPackage) -> CustomizationChannel {
+    let has = |kind| package.components.iter().any(|component| component.kind == kind);
+    let pages = [
+        (LedgerEntryKind::Mcp, CustomizationChannel::Connectors),
+        (LedgerEntryKind::Skill, CustomizationChannel::Skills),
+        (LedgerEntryKind::Agent, CustomizationChannel::Agents),
+    ];
+    let page = pages.into_iter().find(|(kind, _)| has(*kind));
+    page.map_or(CustomizationChannel::Packages, |(_, channel)| channel)
+}
+
+/// Whether the page `channel` lists `package`.
+pub fn lists(channel: CustomizationChannel, package: &LedgerPackage) -> bool {
+    let kind = match channel {
+        CustomizationChannel::Skills => LedgerEntryKind::Skill,
+        CustomizationChannel::Agents => LedgerEntryKind::Agent,
+        CustomizationChannel::Connectors => LedgerEntryKind::Mcp,
+        CustomizationChannel::Packages => return true,
     };
-    let describe = |package: &LedgerPackage| {
-        package.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join(" · ")
-    };
-    let mut props = ViewProps {
-        channel: window.channel(),
-        selected: window.selected().cloned(),
-        import_path: window.import_input().to_owned(),
-        ..ViewProps::default()
-    };
-    for PackageView { package, state, connector, transport, awaits_project_trust, options, .. } in
-        view.packages.iter().filter(|row| wanted(&row.package))
-    {
-        if window.selected() == Some(&item(package)) {
-            props.options.clone_from(options);
-            for option in &mut props.options {
-                let draft = window.option_draft(&option.key).map(Redacted::expose_secret);
-                option.draft = draft.map(|draft| if option.sensitive { dots(draft) } else { draft.clone() });
-            }
-        }
-        if window.channel() == CustomizationChannel::Connectors {
-            let reported = connector.map(|facts| facts.transport);
-            let transport = transport.or(reported).unwrap_or(ConnectorTransport::Stdio);
-            props.connectors.push(ConnectorRowView {
-                item: item(package),
-                name: package.key.id.as_str().to_owned(),
-                description: describe(package),
-                transport,
-                status: status(*state, *awaits_project_trust),
-            });
-        } else {
-            props.installed.push(CatalogItemCard {
-                item: item(package),
-                name: package.key.id.as_str().to_owned(),
-                description: describe(package),
-                status: status(*state, *awaits_project_trust),
-            });
-        }
+    package.components.iter().any(|component| component.kind == kind)
+}
+
+/// What of the host the page shows, beside what is the window's own.
+pub struct Known<'a> {
+    pub view: &'a ExtensionsView,
+    /// How far the installed packages were read.
+    pub ledger: Reading,
+    pub catalog: Reading,
+    /// The project that is open in the chat of the window.
+    pub project: Option<(ProjectId, CanonicalDirectory)>,
+    /// What the window was asked to agree to.
+    pub asked: Option<&'a ConsentView>,
+    pub is_signed_in: bool,
+    pub is_checking: bool,
+    pub locale: Locale,
+}
+
+const fn kind_of(kind: LedgerEntryKind) -> PartKind {
+    match kind {
+        LedgerEntryKind::Mcp => PartKind::Connector,
+        LedgerEntryKind::Skill | LedgerEntryKind::Command => PartKind::Skill,
+        LedgerEntryKind::Agent => PartKind::Agent,
+        LedgerEntryKind::Cloud => PartKind::Cloud,
+        LedgerEntryKind::Hook
+        | LedgerEntryKind::Lsp
+        | LedgerEntryKind::Monitor
+        | LedgerEntryKind::OutputStyle
+        | LedgerEntryKind::HostPlugin => PartKind::Other,
     }
-    let offered = |definition: &PackageDefinition| {
-        let kind = match window.channel() {
-            CustomizationChannel::Skills => LedgerEntryKind::Skill,
-            CustomizationChannel::Agents => LedgerEntryKind::Agent,
-            CustomizationChannel::Connectors => LedgerEntryKind::Mcp,
-            CustomizationChannel::Packages => return true,
-        };
-        definition.entries.iter().any(|entry| entry.kind == kind)
+}
+
+/// The words of the released client for a cloud task that is published without any.
+fn cloud_words(id: &str) -> Option<(Message, Message)> {
+    Some(match id {
+        "cloud:code-review" => (Message::CustomizationCloudReview, Message::CustomizationCloudReviewDetail),
+        "cloud:research" => (Message::CustomizationCloudResearch, Message::CustomizationCloudResearchDetail),
+        "cloud:docs" => (Message::CustomizationCloudDocs, Message::CustomizationCloudDocsDetail),
+        _ => return None,
+    })
+}
+
+/// The first line of `text`, which is all a card has room for.
+fn first_line(text: &str) -> String {
+    text.trim().lines().next().unwrap_or_default().trim_end().to_owned()
+}
+
+fn part(facts: &ComponentFacts, is_on: bool) -> PartView {
+    let title = facts.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).unwrap_or(&facts.name);
+    let (title, description) = match cloud_words(&facts.id) {
+        Some((title, description)) => (title.into(), description.into()),
+        None => (ChoiceLabel::from(title.to_owned()), first_line(&facts.description).into()),
     };
-    props.catalog = view
-        .catalog
-        .iter()
-        .map(|offer| &offer.definition)
-        .filter(|definition| offered(definition))
-        .map(|definition| {
-            let text = definition.text(language);
-            CatalogItemCard {
-                item: ItemRef { id: definition.id.clone(), scope: InstallScope::Global },
-                name: text.name.clone(),
-                description: text.description.clone(),
-                status: if definition.host_code { RuntimeStatus::NeedsConsent } else { RuntimeStatus::Disabled },
-            }
-        })
-        .collect();
-    props.notice = window.notice();
-    props.consent = asked.map(|asked| {
+    PartView {
+        id: facts.id.clone(),
+        kind: kind_of(facts.kind),
+        name: facts.name.clone(),
+        title,
+        description,
+        is_on,
+        sends: facts.sends.clone(),
+        minutes: facts.minutes,
+        reach: facts.reach.as_ref().map(|reach| match reach {
+            facts::Reach::Program(command) => Reach::Program(command.clone()),
+            facts::Reach::Address(address) => Reach::Address(address.clone()),
+        }),
+        connector: None,
+    }
+}
+
+/// What the user reads about what a connector failed at, as the released client says it (`mcpFailureReason`).
+pub const fn failure_words(failure: ConnectorFailure) -> Option<Message> {
+    Some(match failure {
+        ConnectorFailure::Net(NetLayer::Policy) => Message::CustomizationFailurePolicy,
+        ConnectorFailure::Net(NetLayer::Dns) => Message::CustomizationFailureDns,
+        ConnectorFailure::Net(NetLayer::Tcp) => Message::CustomizationFailureTcp,
+        ConnectorFailure::Net(NetLayer::ConnectTimeout) => Message::CustomizationFailureConnectTimeout,
+        ConnectorFailure::Net(NetLayer::TlsSilent) => Message::CustomizationFailureTlsSilent,
+        ConnectorFailure::Net(NetLayer::TlsFailed) => Message::CustomizationFailureTlsFailed,
+        ConnectorFailure::Net(NetLayer::TlsCertificate) => Message::CustomizationFailureTlsCertificate,
+        ConnectorFailure::Net(NetLayer::Http) => Message::CustomizationFailureHttp,
+        ConnectorFailure::Net(NetLayer::Timeout) => Message::CustomizationFailureTimeout,
+        ConnectorFailure::NothingServes => Message::CustomizationFailureNothingServes,
+        ConnectorFailure::FolderMissing => Message::CustomizationFailureFolder,
+        ConnectorFailure::FolderNoRepository => Message::CustomizationFailureRepository,
+        ConnectorFailure::ProgramMissing => Message::CustomizationFailureProgram,
+        ConnectorFailure::DockerMissing => Message::CustomizationFailureDockerMissing,
+        ConnectorFailure::DockerStopped => Message::CustomizationFailureDockerStopped,
+        ConnectorFailure::NotDownloaded => Message::CustomizationFailureDownload,
+        ConnectorFailure::AppMissing => Message::CustomizationFailureAppMissing,
+        ConnectorFailure::AppClosed => Message::CustomizationFailureAppClosed,
+        ConnectorFailure::AppSilent => Message::CustomizationFailureAppSilent,
+        ConnectorFailure::AppDisplaced => Message::CustomizationFailureAppDisplaced,
+        ConnectorFailure::NotStarted => Message::CustomizationFailureStart,
+        ConnectorFailure::StartTimeout => Message::CustomizationFailureStartTimeout,
+        ConnectorFailure::SignIn
+        | ConnectorFailure::ClientInvalid
+        | ConnectorFailure::ClientUnknown
+        | ConnectorFailure::Denied
+        | ConnectorFailure::Expired => Message::CustomizationFailureSignIn,
+        ConnectorFailure::Protocol => Message::CustomizationFailureProtocol,
+        ConnectorFailure::Broken => Message::CustomizationFailureBroken,
+        ConnectorFailure::Cancelled => return None,
+    })
+}
+
+fn connector(held: &HeldConnector) -> ConnectorView {
+    ConnectorView {
+        transport: held.transport,
+        status: status(held.standing.state()),
+        needs: held.standing.needs().map(|needs| match needs {
+            ConnectorWait::Key => ConnectorNeed::Key,
+            ConnectorWait::SignIn => ConnectorNeed::SignIn,
+        }),
+        failed_at: match held.standing.works {
+            Works::Failed(Some(failure)) => failure_words(failure),
+            _ => None,
+        },
+    }
+}
+
+fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&str) -> bool) -> AboutPackage {
+    let parts = facts.components.iter().map(|facts| part(facts, is_on(&facts.id))).collect();
+    AboutPackage {
+        description: first_line(description),
+        version: facts.version.clone(),
+        author: facts.author.clone(),
+        support: match facts.support {
+            SupportTier::FirstParty => Support::FirstParty,
+            SupportTier::Curated => Support::Curated,
+            SupportTier::Community => Support::Community,
+        },
+        is_reviewed: facts.is_reviewed,
+        category: facts.category.clone(),
+        licence: facts.licence.clone(),
+        programs: facts.programs.clone(),
+        tools: facts.tools.clone(),
+        keys: facts.keys.clone(),
+        parts,
+        name,
+    }
+}
+
+fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow) -> InstalledPackage {
+    let package = &row.package;
+    let language = language(known.locale);
+    let description = package.texts.as_ref().map(|texts| texts.text(language).description.as_str());
+    let is_on = |id: &str| package.components.iter().any(|part| part.entry_id == id && part.enabled);
+    let mut about = about(&package.facts, name_of(package, language), description.unwrap_or_default(), is_on);
+    for part in &mut about.parts {
+        part.connector = row.connectors.iter().find(|held| held.entry_id == part.id).map(connector);
+    }
+    let mut shelf = known.view.shelf.iter().flatten();
+    InstalledPackage {
+        item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
+        about,
+        status: status(row.standing.state()),
+        has_options: !row.options.is_empty(),
+        update: row.update.clone(),
+        is_from_catalog: package.is_from_catalog,
+        is_withdrawn: row.is_withdrawn,
+        runs_code: package.components.iter().any(|part| part.kind == LedgerEntryKind::HostPlugin),
+        place: shelf.position(|id| *id == package.key.id),
+        is_busy: window.waits_for(&package.key.id),
+    }
+}
+
+/// More of the part with the id `part` in `package`, for its own page.
+fn part_text(package: &LedgerPackage, part: &str) -> PartText {
+    let parts = &package.facts.components;
+    let Some(facts) = parts.iter().find(|facts| facts.id == part) else { return PartText::default() };
+    let rule = |own: &facts::RuleFacts| RuleView {
+        tool: own.tool.clone(),
+        pattern: own.pattern.clone(),
+        rule: match own.rule {
+            facts::ToolRule::Allowed => ToolRule::Allowed,
+            facts::ToolRule::Asked => ToolRule::Asked,
+            facts::ToolRule::Denied => ToolRule::Denied,
+        },
+    };
+    let title = |name: &String| {
+        let skill = parts.iter().find(|part| part.kind == LedgerEntryKind::Skill && part.name == *name);
+        skill.and_then(|skill| skill.title.clone()).unwrap_or_else(|| name.clone())
+    };
+    let agent = &facts.agent;
+    PartText {
+        instruction: facts.instruction.clone(),
+        files: facts.files.clone(),
+        rules: facts.rules.iter().map(rule).collect(),
+        model: agent.model.clone(),
+        effort: agent.effort.clone(),
+        memory: agent.memory.clone(),
+        turns: agent.turns,
+        skills: agent.skills.iter().map(title).collect(),
+    }
+}
+
+/// The abilities the engine brings itself in the order of the page, with what the user changed about them.
+pub fn builtin(policy: &BuiltinPolicy) -> Vec<BuiltinView> {
+    let agents = AGENTS.into_iter().map(|name| BuiltinView {
+        ability: Builtin::Agent(name.to_owned()),
+        is_hidden: policy.hidden.contains(name),
+        is_disabled: policy.disabled.contains(name),
+        text: policy.instructions.get(name).cloned(),
+    });
+    let commands = COMMANDS.into_iter().map(|name| BuiltinView {
+        ability: Builtin::Command(name.to_owned()),
+        is_hidden: false,
+        is_disabled: false,
+        text: policy.templates.get(name).cloned(),
+    });
+    agents.chain(commands).collect()
+}
+
+/// The change of the page as the extensions domain takes it.
+pub fn builtin_edit(change: BuiltinChange) -> BuiltinEdit {
+    match change {
+        BuiltinChange::Hide { agent, is_hidden } => BuiltinEdit::Hide { agent, is_hidden },
+        BuiltinChange::Disable { agent, is_disabled } => BuiltinEdit::Disable { agent, is_disabled },
+        BuiltinChange::Rewrite { ability: Builtin::Agent(agent), text } => BuiltinEdit::Instruct { agent, text },
+        BuiltinChange::Rewrite { ability: Builtin::Command(command), text } => BuiltinEdit::Template { command, text },
+        BuiltinChange::Defaults => BuiltinEdit::Reset,
+    }
+}
+
+/// The Customization Center of `window`.
+pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
+    let Known { view, locale, .. } = known;
+    let language = language(*locale);
+    let project = known.project.as_ref().map(|(project, _)| project);
+    let rows = || view.packages.iter().filter(|row| row.package.key.counts_with(project));
+    let mut packages: Vec<_> = rows().map(|row| installed(row, known, window)).collect();
+    packages.sort_by_cached_key(|package| package.about.name.to_lowercase());
+
+    let shown = window.selected();
+    let shown = rows()
+        .find(|row| shown.is_some_and(|item| row.package.key.id == item.id && row.package.key.scope == item.scope));
+    let mut options = shown.map(|row| row.options.clone()).unwrap_or_default();
+    for option in &mut options {
+        let draft = window.option_draft(&option.key).map(Redacted::expose_secret);
+        option.draft = draft.map(|draft| if option.sensitive { dots(draft) } else { draft.clone() });
+    }
+    let part = match (shown, window.shown()) {
+        (Some(row), Shown::Part { part, .. }) => part_text(&row.package, part),
+        _ => PartText::default(),
+    };
+
+    let is_there = |id: &PackageId| {
+        view.packages.iter().any(|row| row.package.key.id == *id && row.package.key.scope == InstallScope::Global)
+    };
+    let offers = view.catalog.iter().filter(|offer| !is_there(&offer.definition.id)).map(|offer| {
+        let (id, text) = (&offer.definition.id, offer.definition.text(language));
+        Offer {
+            package: id.clone(),
+            about: about(&offer.facts, text.name.clone(), &text.description, |_| true),
+            place: view.shelf.iter().flatten().position(|own| own == id).unwrap_or(usize::MAX),
+            is_busy: window.waits_for(id),
+        }
+    });
+
+    let say = I18nCatalog::new(*locale);
+    let window_notice = window.notice().map(|said| NoticeView {
+        look: said.look,
+        words: match said.about {
+            Some(ChoiceLabel::Message(about)) => say.filled(said.message, say.text_or_key(about)).into(),
+            Some(ChoiceLabel::Text(about)) => say.filled(said.message, &about).into(),
+            None => said.message.into(),
+        },
+    });
+    let notice = match window_notice {
+        Some(notice) if notice.look == ToastLook::Busy => Some(notice),
+        _ if view.key_store_unavailable => {
+            Some(NoticeView { look: ToastLook::Warning, words: Message::AppKeychainUnavailable.into() })
+        }
+        other => other,
+    };
+    let consent = known.asked.map(|asked| {
         let text = asked.definition.text(language);
         ConsentPrompt {
             item: ItemRef { id: asked.key.id.clone(), scope: asked.key.scope.clone() },
             name: text.name.clone(),
             description: text.description.clone(),
+            runs_code: asked.definition.host_code,
             notes: asked.notices.iter().map(note).collect(),
         }
     });
-    props.requested = view.requested.first().map(|asked| {
+    let requested = view.requested.first().map(|asked| {
         let text = asked.definition.text(language);
         InstallPrompt {
             request: asked.request.clone(),
@@ -155,26 +395,199 @@ pub fn props(
         let AskedSkill { name, server_name, description, .. } = asked.clone();
         Some(SkillPrompt { skill: skill_ref(asked)?, name, server_name, description })
     };
-    props.skills = view.skills.iter().filter_map(prompt).collect();
-    props.unserved_shell.clone_from(&view.unserved_shell);
-    props.quarantine = QuarantineBannerView {
-        entries: view
-            .packages
-            .iter()
-            .filter(|row| row.quarantined)
-            .map(|row| &row.package)
-            .map(|package| QuarantinedEntry { item: item(package), name: package.key.id.as_str().to_owned() })
-            .collect(),
+    let awaits_trust = |project: &&ProjectId| {
+        let mut own = rows().filter(|row| row.package.key.project() == Some(project.as_str()));
+        own.any(|row| row.standing.allowed == Err(Held::Unagreed(Unagreed::Project)))
     };
-    props.project_trust = project
-        .filter(|project| {
-            view.packages.iter().any(|row| {
-                matches!(&row.package.key.scope, InstallScope::Project { project_id } if project_id == *project)
-                    && row.awaits_project_trust
+    ViewProps {
+        locale: *locale,
+        channel: window.channel(),
+        shown: window.shown().clone(),
+        search: window.search().to_owned(),
+        installed: packages,
+        ledger: known.ledger,
+        builtin: if known.ledger == Reading::Known { builtin(&view.builtin) } else { Vec::new() },
+        builtin_text: window.builtin_text().to_owned(),
+        offers: offers.collect(),
+        catalog: known.catalog,
+        project: known
+            .project
+            .as_ref()
+            .map(|(_, directory)| directory.as_str().rsplit('/').next().unwrap_or_default().to_owned()),
+        is_signed_in: known.is_signed_in,
+        is_checking: known.is_checking,
+        tab: window.tab(),
+        part,
+        dialog: window.dialog(),
+        import_path: window.import_input().to_owned(),
+        foreign: foreign_import_view(&say, known, window),
+        options,
+        project_trust: project.filter(awaits_trust).cloned(),
+        is_not_loaded: view.is_not_loaded,
+        notice,
+        consent,
+        requested,
+        skills: view.skills.iter().filter_map(prompt).collect(),
+        cloud_tasks: Vec::new(),
+    }
+}
+
+fn unimportable_words(say: &I18nCatalog, reason: &UnimportableReason) -> ChoiceLabel {
+    match reason {
+        UnimportableReason::FileTooLarge { .. } => Message::CustomizationForeignReasonTooLarge.into(),
+        UnimportableReason::InvalidUtf8 => Message::CustomizationForeignReasonUtf8.into(),
+        UnimportableReason::InvalidJson => Message::CustomizationForeignReasonJson.into(),
+        UnimportableReason::InvalidToml => Message::CustomizationForeignReasonToml.into(),
+        UnimportableReason::InvalidFrontmatter => Message::CustomizationForeignReasonFrontmatter.into(),
+        UnimportableReason::InvalidPath => Message::CustomizationForeignReasonPath.into(),
+        UnimportableReason::EmptyDefinition => Message::CustomizationForeignReasonEmpty.into(),
+        UnimportableReason::MissingInstructions => Message::CustomizationForeignReasonInstructions.into(),
+        UnimportableReason::MissingReferencedFile { path } => {
+            say.filled(Message::CustomizationForeignReasonMissingFile, path).into()
+        }
+        UnimportableReason::UnsupportedTransport { transport } => {
+            say.filled(Message::CustomizationForeignReasonTransport, transport).into()
+        }
+        UnimportableReason::MissingEndpoint => Message::CustomizationForeignReasonMissingEndpoint.into(),
+        UnimportableReason::AmbiguousEndpoint => Message::CustomizationForeignReasonAmbiguousEndpoint.into(),
+        UnimportableReason::InvalidField { field } => {
+            say.filled(Message::CustomizationForeignReasonInvalidField, field).into()
+        }
+        UnimportableReason::RejectedPackage(_) => Message::CustomizationForeignReasonRejected.into(),
+    }
+}
+
+const fn conflict_message(conflict: &NameConflict) -> Message {
+    match conflict {
+        NameConflict::AlreadyInstalled { .. } => Message::CustomizationForeignConflictInstalled,
+        NameConflict::OtherSource { .. } => Message::CustomizationForeignConflictOther,
+        NameConflict::UserAndProject { .. } => Message::CustomizationForeignConflictScope,
+        NameConflict::BuiltinCommand => Message::CustomizationForeignConflictBuiltin,
+    }
+}
+
+fn unmapped_words(say: &I18nCatalog, field: &UnmappedField) -> ChoiceLabel {
+    let message = match field.kind {
+        UnmappedFieldKind::UnsupportedCapability => Message::CustomizationForeignUnmappedCapability,
+        UnmappedFieldKind::UnsupportedSetting => Message::CustomizationForeignUnmappedSetting,
+        UnmappedFieldKind::UnknownField => Message::CustomizationForeignUnmappedField,
+    };
+    say.filled(message, &field.field).into()
+}
+
+const fn foreign_failure_message(failure: ForeignFailure) -> Message {
+    match failure {
+        ForeignFailure::KeyStoreUnavailable => Message::CustomizationForeignFailKeyStore,
+        ForeignFailure::SecretTooLarge => Message::CustomizationForeignFailSecretTooLarge,
+        ForeignFailure::ComponentConflict => Message::CustomizationForeignFailConflict,
+        ForeignFailure::ProjectClosed => Message::CustomizationForeignFailProjectClosed,
+        ForeignFailure::WriteFailed => Message::CustomizationForeignFailWrite,
+        ForeignFailure::InvalidDefinition => Message::CustomizationForeignFailInvalid,
+    }
+}
+
+fn foreign_row(
+    say: &I18nCatalog,
+    known: &Known<'_>,
+    window: &CustomizationWindow,
+    entry: &ForeignEntry,
+    scanned_project: Option<&ProjectId>,
+    missing_env: &[String],
+) -> ForeignRowView {
+    let session = &window.foreign().session;
+    let tool = match entry.tool {
+        ForeignTool::ClaudeCode => Message::CustomizationForeignClaude,
+        ForeignTool::Codex => Message::CustomizationForeignCodex,
+    };
+    let scope = match entry.scope {
+        ForeignScope::User => Message::CustomizationForeignScopeUser,
+        ForeignScope::Project => Message::CustomizationForeignScopeProject,
+    };
+    let kind = match entry.kind {
+        ForeignKind::McpServer => Message::CustomizationForeignKindMcp,
+        ForeignKind::Agent => Message::CustomizationForeignKindAgent,
+        ForeignKind::Command => Message::CustomizationForeignKindCommand,
+    };
+    let (status, disabled_in_source, allowed_tools, unmapped) = match &entry.outcome {
+        EntryOutcome::Unimportable(reason) => {
+            (ForeignRowStatus::Unimportable(unimportable_words(say, reason)), false, Vec::new(), &[][..])
+        }
+        EntryOutcome::Importable(item) => {
+            let status = match entry.existing {
+                ExistingMatch::Unchanged => ForeignRowStatus::Imported,
+                ExistingMatch::Changed { .. } => ForeignRowStatus::Changed,
+                ExistingMatch::New | ExistingMatch::SameIdentity => ForeignRowStatus::New,
+            };
+            (status, item.disabled_in_source, item.allowed_tools(), item.unmapped_fields.as_slice())
+        }
+    };
+    let mut notes: Vec<ChoiceLabel> = Vec::new();
+    let mut seen_conflicts: Vec<Message> = Vec::new();
+    for conflict in &entry.conflicts {
+        let message = conflict_message(conflict);
+        if !seen_conflicts.contains(&message) {
+            seen_conflicts.push(message);
+            notes.push(message.into());
+        }
+    }
+    for var in missing_env {
+        notes.push(say.filled(Message::CustomizationForeignMissingEnv, var).into());
+    }
+    for field in unmapped {
+        notes.push(unmapped_words(say, field));
+    }
+    let install_scope = match entry.scope {
+        ForeignScope::User => Some(InstallScope::Global),
+        ForeignScope::Project => scanned_project.cloned().map(|project_id| InstallScope::Project { project_id }),
+    };
+    let live_status = entry
+        .identity
+        .package_id()
+        .zip(install_scope)
+        .and_then(|(id, scope)| known.view.state_of(&id, &scope))
+        .map(self::status);
+    ForeignRowView {
+        name: entry.name.clone(),
+        install_name: entry.install_name.clone(),
+        tool,
+        scope,
+        kind,
+        source_file: entry.source_file.clone(),
+        status,
+        selected: session.selected().contains(&entry.identity),
+        disabled_in_source,
+        allowed_tools,
+        notes,
+        failure: session.failures().get(&entry.identity).copied().map(foreign_failure_message),
+        live_status,
+    }
+}
+
+const fn foreign_phase(phase: ForeignImportPhase) -> ForeignPhase {
+    match phase {
+        ForeignImportPhase::Idle => ForeignPhase::Idle,
+        ForeignImportPhase::Loading => ForeignPhase::Loading,
+        ForeignImportPhase::Ready => ForeignPhase::Ready,
+        ForeignImportPhase::Importing => ForeignPhase::Importing,
+    }
+}
+
+fn foreign_import_view(say: &I18nCatalog, known: &Known<'_>, window: &CustomizationWindow) -> ForeignImportView {
+    let foreign = window.foreign();
+    let session = &foreign.session;
+    let project = foreign.project.as_ref().map(|(id, _)| id);
+    let rows = match session.report() {
+        Some(report) => report
+            .entries
+            .iter()
+            .map(|entry| {
+                let missing = foreign.missing_env.get(&entry.identity).map(Vec::as_slice).unwrap_or(&[]);
+                foreign_row(say, known, window, entry, project, missing)
             })
-        })
-        .cloned();
-    props
+            .collect(),
+        None => Vec::new(),
+    };
+    ForeignImportView { phase: foreign_phase(session.phase()), rows }
 }
 
 #[cfg(test)]
@@ -183,7 +596,8 @@ mod tests {
 
     #[test]
     fn needs_consent_distinguishes_project_trust_from_permission_consent() {
-        assert_eq!(status(PackageRuntimeState::NeedsConsent, true), RuntimeStatus::NeedsProjectTrust);
-        assert_eq!(status(PackageRuntimeState::NeedsConsent, false), RuntimeStatus::NeedsConsent);
+        let of = |what| status(PackageRuntimeState::NeedsConsent(what));
+        assert_eq!(of(Unagreed::Project), RuntimeStatus::NeedsProjectTrust);
+        assert_eq!([of(Unagreed::Code), of(Unagreed::ProjectDenied)], [RuntimeStatus::NeedsConsent; 2]);
     }
 }

@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "原生权限验收单条证据（脱敏引用）",
+  "type": "object",
+  "required": [
+    "caseId",
+    "revision",
+    "entrypoint",
+    "platform",
+    "environment",
+    "subject",
+    "scope",
+    "precondition",
+    "authority",
+    "legacyReference",
+    "independentExpectation",
+    "observed",
+    "evidence",
+    "difference",
+    "ownerTask",
+    "fromTier",
+    "toTier",
+    "compatibility",
+    "correctness"
+  ],
+  "properties": {
+    "caseId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "entrypoint": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform": {
+      "type": "string",
+      "minLength": 1
+    },
+    "environment": {
+      "type": "string",
+      "minLength": 1
+    },
+    "subject": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string",
+      "minLength": 1
+    },
+    "precondition": {
+      "type": "string",
+      "minLength": 1
+    },
+    "authority": {
+      "type": "string",
+      "minLength": 1
+    },
+    "legacyReference": {
+      "type": "string",
+      "minLength": 1
+    },
+    "independentExpectation": {
+      "type": "string",
+      "minLength": 1
+    },
+    "observed": {
+      "type": "string",
+      "minLength": 1
+    },
+    "evidence": {
+      "type": "string",
+      "minLength": 1
+    },
+    "difference": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ownerTask": {
+      "type": "string",
+      "minLength": 1
+    },
+    "fromTier": {
+      "enum": [
+        "read",
+        "ask",
+        "auto",
+        "unsandboxed"
+      ]
+    },
+    "toTier": {
+      "enum": [
+        "read",
+        "ask",
+        "auto",
+        "unsandboxed"
+      ]
+    },
+    "compatibility": {
+      "enum": [
+        "pass",
+        "fail",
+        "unverified",
+        "notApplicable"
+      ]
+    },
+    "correctness": {
+      "enum": [
+        "pass",
+        "fail",
+        "unverified",
+        "notApplicable"
+      ]
+    },
+    "blockedReason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "candidate": {
+      "type": "string",
+      "minLength": 1
+    },
+    "defect": {
+      "type": "object",
+      "required": [
+        "before",
+        "fix",
+        "after",
+        "integrated"
+      ],
+      "properties": {
+        "before": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fix": {
+          "type": "string",
+          "minLength": 1
+        },
+        "after": {
+          "type": "string",
+          "minLength": 1
+        },
+        "integrated": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "compatibility": {
+                "enum": [
+                  "unverified",
+                  "notApplicable"
+                ]
+              }
+            }
+          },
+          {
+            "properties": {
+              "correctness": {
+                "enum": [
+                  "unverified",
+                  "notApplicable"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "required": [
+          "blockedReason"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ownerTask": {
+            "const": "T25"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "candidate"
+        ]
+      }
+    }
+  ]
+}

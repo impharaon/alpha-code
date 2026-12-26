@@ -6,37 +6,59 @@
 #![forbid(unsafe_code)]
 
 mod app_state;
+pub mod commit;
 mod deeplink;
 mod files;
 mod identity;
+mod layout;
+mod line_diff;
+mod links;
 mod memory;
+mod produced;
+mod projects;
 mod registry;
+mod review;
+mod review_lines;
 mod sha256;
 mod terminal;
+mod terminal_input;
+mod unsaved;
 
-use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-pub use work::{DRAFT_ROWS, DraftKey, FileDraft, ParkedPage, SaveState, TypedLine, WindowWork};
+pub use work::{
+    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, FileRevision, LineChange, ParkedPage, SaveRecord, SaveState,
+    TypedLine, WindowWork, missing_unsaved_entries,
+};
 
 pub use app_state::{
     AppStateCommand, AppStateDocument, AppStateV1, AppStateVersion, ClearAbortReason, ClearError, ClearGeneration,
-    ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, UnsupportedAppStateVersion, WipeAuthorization,
-    decode_app_state, encode_app_state,
+    ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, InterfaceLanguage, UnsupportedAppStateVersion,
+    WipeAuthorization, decode_app_state, encode_app_state,
+};
+pub use commit::{
+    COMMIT_ASIDE_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX, CommitJournal, CommitKind,
+    CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget, FileVersion, HardLinkResult,
+    MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind, PlaceholderResult, RecoveryVerdict,
+    TargetMatch, TargetState, UnknownCommit, UnprovenWindow, commit_target, compare_target, is_own_aside_name,
+    is_own_stage_name, recover_commit,
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
-    MAX_DEEP_LINK_BYTES, SettingsSectionId, parse_deep_link,
+    MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_chat, link_to_run, parse_deep_link,
 };
 pub use files::{
-    ChangesFound, Closes, FOLDER_ENTRIES, FileError, FileFailure, FileRecoveryAction, FileReplacePort, FileSave,
-    FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk, GitLineKind, SaveOutcome,
-    TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind,
+    ChangesFound, Closes, CommitSource, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
+    FileReplacePort, FileSave, FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
+    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind, is_protected_path,
 };
 pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
     WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, wsl_unc_path,
 };
+pub use layout::{LayoutChange, SidebarLayoutV1, ZoomStep};
+pub use links::{LinkTarget, link_target};
 pub use memory::{
     DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
     MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_INJECTION_MAX_BYTES,
@@ -44,13 +66,26 @@ pub use memory::{
     MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection, decode_memory,
     encode_memory, memory_context_limit, memory_revision,
 };
+pub use produced::{FinishedFile, ToolWrite, WriteKind};
+pub use projects::{OpenedProjects, ProjectChange};
 pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, VIEW_RETRY_MS, WorkspaceRegistry};
-pub use terminal::{TERMINAL_LINE_CELLS, TERMINAL_LINES, TerminalText};
+pub use review::{
+    REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,
+    TurnPatch, block_row,
+};
+pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
+pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
+pub use terminal_input::{
+    MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
+    TerminalModes, TerminalMods,
+};
+pub use unsaved::UnsavedFiles;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ProjectId, ServerEndpoint, ServerOwner, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, ResourceLease};
+use terminal::HeldTerminal;
 
 /// One open workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,8 +174,6 @@ pub enum DomainError {
     File(#[from] FileError),
     #[error("the terminal did not start")]
     TerminalNotStarted,
-    #[error("nothing runs in this terminal")]
-    TerminalEnded,
 }
 
 /// Workspace resources owned by adapters.
@@ -171,22 +204,52 @@ struct LastFolder {
     settled: bool,
 }
 
+/// What is in the middle of being done on the workspace pages.
+#[derive(Default)]
+struct Work {
+    /// Of a window that closed only what it typed in files and did not save is left, until another one shows the
+    /// file.
+    windows: BTreeMap<WindowId, WindowWork>,
+    /// What was typed in files in earlier runs and not saved, until a window shows the file.
+    earlier: Vec<(DraftKey, FileDraft)>,
+}
+
+impl Work {
+    /// What was typed in files and is not in them, that of earlier runs first.
+    fn unsaved(&self) -> impl Iterator<Item = (&DraftKey, &FileDraft)> {
+        let earlier = self.earlier.iter().map(|(key, draft)| (key, draft));
+        let now = self.windows.values().flat_map(|work| &work.drafts);
+        earlier.chain(now).filter(|(_, draft)| draft.is_changed())
+    }
+}
+
 /// Serial owner of the workspace registry. Identity resolution and lease release run outside
 /// the registry lock, so an adapter call never blocks a reader of the registry.
 pub struct WorkspaceService<P> {
     ports: P,
     options: IdentityOptions,
     registry: Mutex<WorkspaceRegistry>,
-    /// What the terminals of held leases wrote; it goes with the lease.
-    terminals: Mutex<BTreeMap<LeaseId, TerminalText>>,
-    /// What each window is in the middle of on its workspace page; it goes with the window.
-    work: Mutex<BTreeMap<WindowId, WindowWork>>,
+    /// The terminals of held leases; one goes with its lease.
+    terminals: Mutex<BTreeMap<LeaseId, Arc<HeldTerminal>>>,
+    work: Mutex<Work>,
     last: Mutex<LastFolder>,
 }
 
 impl<P> std::fmt::Debug for WorkspaceService<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkspaceService").field("options", &self.options).finish_non_exhaustive()
+    }
+}
+
+/// `window` is closed: of what it was in the middle of only text that is in no file stays, and that of a save which
+/// still runs.
+fn keep_unsaved(all: &mut BTreeMap<WindowId, WindowWork>, window: WindowId) {
+    let Some(WindowWork { mut drafts, save, .. }) = all.remove(&window) else { return };
+    if save.state != SaveState::Saving {
+        drafts.retain(|_, draft| draft.is_changed());
+    }
+    if !drafts.is_empty() {
+        all.insert(window, WindowWork { drafts, save, closed: true, ..WindowWork::default() });
     }
 }
 
@@ -201,7 +264,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn terminals(&self) -> MutexGuard<'_, BTreeMap<LeaseId, TerminalText>> {
+    fn terminals(&self) -> MutexGuard<'_, BTreeMap<LeaseId, Arc<HeldTerminal>>> {
         self.terminals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -209,21 +272,21 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry().snapshot()
     }
 
-    /// Adds what the terminal of `lease` wrote. `false` when no workspace holds the lease any more:
-    /// late output of a closed terminal is dropped.
-    pub fn terminal_wrote(&self, lease: LeaseId, bytes: &[u8]) -> bool {
-        // The registry stays locked, so a release cannot come between the check and the text.
-        let registry = self.registry();
-        let held = registry.holds(lease);
-        if held {
-            self.terminals().entry(lease).or_default().feed(bytes);
-        }
-        held
+    /// Has `act` change the terminal of `lease`, and shows what became of it. `None`, with nothing done,
+    /// when no workspace holds the lease any more. It takes as long as `act` does and keeps nobody from
+    /// anything else: what is shown of the terminal meanwhile is what was there before.
+    pub fn with_terminal<R>(&self, lease: LeaseId, act: impl FnOnce(&mut TerminalScreen) -> R) -> Option<R> {
+        let terminal = {
+            // The registry stays locked, so a release cannot come between the check and the terminal.
+            let registry = self.registry();
+            registry.holds(lease).then(|| Arc::clone(self.terminals().entry(lease).or_default()))?
+        };
+        Some(terminal.change(act))
     }
 
-    /// The text of the terminal of `lease`; `None` while it wrote nothing or once it closed.
-    pub fn terminal_text(&self, lease: LeaseId) -> Option<String> {
-        self.terminals().get(&lease).map(TerminalText::text)
+    /// What is shown of the terminal of `lease`; `None` before anything was done with it and once it closed.
+    pub fn terminal(&self, lease: LeaseId) -> Option<TerminalShown> {
+        self.terminals().get(&lease).map(|terminal| terminal.shown())
     }
 
     fn last(&self) -> MutexGuard<'_, LastFolder> {
@@ -252,13 +315,67 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         !std::mem::replace(&mut self.last().settled, true)
     }
 
-    fn work(&self) -> MutexGuard<'_, BTreeMap<WindowId, WindowWork>> {
+    fn work(&self) -> MutexGuard<'_, Work> {
         self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a window has `workspace` still, be it that it shows another one now.
+    pub fn is_attached(&self, workspace: &WorkspaceId) -> bool {
+        self.registry().is_attached(workspace)
     }
 
     /// Lets `act` read or change what `window` is in the middle of.
     pub fn with_work<R>(&self, window: WindowId, act: impl FnOnce(&mut WindowWork) -> R) -> R {
-        act(self.work().entry(window).or_default())
+        act(self.work().windows.entry(window).or_default())
+    }
+
+    /// Gives `window` what was typed in the file `key` in a window that closed since, or in an earlier run, unless it
+    /// edits that file itself. One that is still being saved waits for how that ends. `false` when there is none.
+    pub fn take_up(&self, window: WindowId, key: &DraftKey) -> bool {
+        let Work { windows: all, earlier } = &mut *self.work();
+        if all.get(&window).is_some_and(|work| work.drafts.contains_key(key)) {
+            return false;
+        }
+        let settled = all.values_mut().filter(|work| work.closed && !work.is_saving());
+        let of_earlier = || Some(earlier.remove(earlier.iter().rposition(|(of, _)| of == key)?).1);
+        let Some(draft) = settled.rev().find_map(|work| work.drafts.remove(key)).or_else(of_earlier) else {
+            return false;
+        };
+        all.retain(|_, work| !work.closed || !work.drafts.is_empty());
+        all.entry(window).or_default().drafts.insert(key.clone(), draft);
+        true
+    }
+
+    /// The files of `directory` with something typed in a window that closed since, or in an earlier run.
+    pub fn left_in(&self, directory: &CanonicalDirectory) -> BTreeSet<String> {
+        let Work { windows, earlier } = &*self.work();
+        let left = windows.values().filter(|work| work.closed).flat_map(|work| work.drafts.keys());
+        let left = left.chain(earlier.iter().map(|(key, _)| key));
+        left.filter(|key| key.directory == *directory).map(|key| key.path.clone()).collect()
+    }
+
+    /// `save` of a window that closed meanwhile ended with `outcome`.
+    pub fn settle_closed(&self, window: WindowId, save: FileSave, outcome: SaveOutcome) {
+        let all = &mut self.work().windows;
+        if let Some(work) = all.get_mut(&window).filter(|work| work.closed) {
+            work.settle_save(save, outcome);
+            keep_unsaved(all, window);
+        }
+    }
+
+    /// What was typed in files and is not in them, in whatever window, for the next run.
+    pub fn unsaved(&self) -> UnsavedFiles {
+        UnsavedFiles::of(self.work().unsaved())
+    }
+
+    /// Whether that is what `files` keep.
+    pub fn unsaved_are(&self, files: &UnsavedFiles) -> bool {
+        files.are(self.work().unsaved())
+    }
+
+    /// Earlier runs left `files` unsaved.
+    pub fn unsaved_read(&self, files: UnsavedFiles) {
+        self.work().earlier.splice(..0, files.into_drafts());
     }
 
     /// Takes what the engine that watches an open folder reported. `false` when it is no news: no
@@ -314,11 +431,11 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             Command::SwitchActive { workspace, window } => (None, self.registry().switch_active(&workspace, window)?),
             Command::Detach { workspace, window } => {
                 let released = self.registry().detach(&workspace, window)?;
-                self.work().get_mut(&window).and_then(|work| work.parked.remove(&workspace));
+                self.work().windows.get_mut(&window).and_then(|work| work.parked.remove(&workspace));
                 (None, released)
             }
             Command::CloseWindow { window } => {
-                self.work().remove(&window);
+                keep_unsaved(&mut self.work().windows, window);
                 (None, self.registry().close_window(window))
             }
             Command::AcquireLease { workspace, lease } => {
@@ -331,7 +448,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             }
             Command::Release { workspace } => {
                 let released = self.registry().release(&workspace)?;
-                self.work().values_mut().for_each(|work| drop(work.parked.remove(&workspace)));
+                self.work().windows.values_mut().for_each(|work| drop(work.parked.remove(&workspace)));
                 (None, released)
             }
         };
@@ -361,9 +478,11 @@ mod work {
     use std::collections::{BTreeMap, BTreeSet};
 
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
-    use codepuppy_contracts::primitives::LeaseId;
+    use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
 
+    use crate::commit::ObjectIdentity;
     use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
+    use crate::line_diff::changed;
 
     /// Lines of a draft a page lists at a time.
     pub const DRAFT_ROWS: usize = 400;
@@ -401,13 +520,65 @@ mod work {
         Unconfirmed,
     }
 
+    /// Whole-file revision used to match a save record against a shown preview.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FileRevision {
+        /// SHA-256 of the whole file's bytes (when the preview read the entire file).
+        Content(Sha256Digest),
+        /// Whole-file filesystem revision stamp (when the preview only read a 4 MiB excerpt).
+        Disk(Sha256Digest),
+    }
+
+    /// What the last save of a window belongs to: one file, its state, and (when saved) the whole-file revision.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct SaveRecord {
+        pub file: Option<DraftKey>,
+        pub state: SaveState,
+        /// Whole-file content digest of the bytes written when `state == SaveState::Saved`.
+        pub revision: Option<Sha256Digest>,
+        /// Whole-file disk stamp observed when `state == SaveState::Saved`, for truncated previews.
+        pub disk_revision: Option<Sha256Digest>,
+    }
+
+    /// Unsaved file paths under `folder` that are absent from the listed filesystem entries, together with
+    /// existing child folders in `folder` that contain an unsaved descendant.
+    ///
+    /// Each returned missing entry is `(workspace_relative_path, display_name_relative_to_folder)`.
+    pub fn missing_unsaved_entries(
+        folder: &str,
+        listed_files: &BTreeSet<&str>,
+        listed_folders: &BTreeSet<&str>,
+        changed: &BTreeSet<String>,
+    ) -> (BTreeSet<String>, Vec<(String, String)>) {
+        let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+        let mut dirty_folders = BTreeSet::new();
+        let mut missing = Vec::new();
+        for path in changed {
+            let Some(relative) = path.strip_prefix(&prefix) else { continue };
+            if relative.is_empty() {
+                continue;
+            }
+            if let Some((child_dir, _)) = relative.split_once('/') {
+                let child_folder = format!("{prefix}{child_dir}");
+                if listed_folders.contains(child_folder.as_str()) {
+                    dirty_folders.insert(child_folder);
+                    continue;
+                }
+            }
+            if !listed_files.contains(path.as_str()) {
+                missing.push((path.clone(), relative.to_owned()));
+            }
+        }
+        (dirty_folders, missing)
+    }
+
     /// The page of a workspace as the window left it for another one.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct ParkedPage {
-        pub expanded_folders: BTreeSet<String>,
+        /// The folder whose files it listed, by its path; empty for the open one.
+        pub folder: String,
         pub folder_limits: BTreeMap<String, usize>,
         pub tree_row_limit: usize,
-        pub selected_file: Option<String>,
         pub selected_change: Option<String>,
         pub selected_terminal: Option<LeaseId>,
         /// The file its preview was on.
@@ -422,60 +593,158 @@ mod work {
         /// What was typed for the page before the line went elsewhere; it is there again afterwards.
         pub left: String,
         pub drafts: BTreeMap<DraftKey, FileDraft>,
-        pub save: SaveState,
+        pub save: SaveRecord,
         /// It goes with the window's attachment to the workspace.
         pub parked: BTreeMap<WorkspaceId, ParkedPage>,
+        /// The window is gone.
+        pub closed: bool,
     }
 
     impl WindowWork {
+        /// Whether any save is currently in flight in this window.
+        pub fn is_saving(&self) -> bool {
+            self.save.state == SaveState::Saving
+        }
+
+        /// Whether a save of `key` is currently in flight.
+        pub fn is_saving_file(&self, key: &DraftKey) -> bool {
+            self.save.state == SaveState::Saving && self.save.file.as_ref() == Some(key)
+        }
+
+        /// Clears a finished save record belonging to `key`; leaves an in-flight save or another file's
+        /// record untouched.
+        pub fn clear_save_of(&mut self, key: &DraftKey) {
+            if !self.is_saving() && self.save.file.as_ref() == Some(key) {
+                self.save = SaveRecord::default();
+            }
+        }
+
+        /// Save status to show for `shown` (whose whole-file revision is `shown_revision` when ready).
+        /// Status belongs strictly to one file and, for `Saved`, strictly to the saved whole-file revision.
+        pub fn save_for(&self, shown: Option<&DraftKey>, shown_revision: Option<FileRevision>) -> SaveState {
+            let Some(key) = shown else { return SaveState::None };
+            if self.is_saving_file(key) {
+                return SaveState::Saving;
+            }
+            if let Some(draft) = self.drafts.get(key) {
+                return match draft.error() {
+                    Some(FileError::Unconfirmed) => SaveState::Unconfirmed,
+                    Some(_) => SaveState::Failed,
+                    None if draft.is_changed() => {
+                        if self.save.file.as_ref() == Some(key) && self.save.state == SaveState::Failed {
+                            SaveState::Failed
+                        } else {
+                            SaveState::None
+                        }
+                    }
+                    None if self.save.file.as_ref() == Some(key) => match self.save.state {
+                        SaveState::Saved if self.save.revision == Some(Sha256Digest::hash_bytes(&draft.bytes())) => {
+                            SaveState::Saved
+                        }
+                        SaveState::Failed => SaveState::Failed,
+                        SaveState::Unconfirmed => SaveState::Unconfirmed,
+                        _ => SaveState::None,
+                    },
+                    None => SaveState::None,
+                };
+            }
+            if self.save.state == SaveState::Saved && self.save.file.as_ref() == Some(key) {
+                let matches = match shown_revision {
+                    Some(FileRevision::Content(digest)) => self.save.revision == Some(digest),
+                    Some(FileRevision::Disk(stamp)) => self.save.disk_revision == Some(stamp),
+                    None => false,
+                };
+                if matches {
+                    return SaveState::Saved;
+                }
+            }
+            SaveState::None
+        }
+
         /// Whether the window still holds something of `key` that is not in the file.
         pub fn is_changed(&self, key: &DraftKey) -> bool {
             self.drafts.get(key).is_some_and(FileDraft::is_changed)
+        }
+
+        /// The text of `key` as the window shows it, when that is not in the file.
+        pub fn unsaved(&self, key: &DraftKey) -> Option<Vec<u8>> {
+            self.drafts.get(key).filter(|draft| draft.is_changed()).map(FileDraft::bytes)
         }
 
         /// Begins to save the draft of `key`; `None` while the window saves already, or has no such draft.
         /// `knowingly` writes over the version the draft was shown to conflict with, and over no later one.
         /// A save whose outcome is not known is looked up, whatever was typed or asked for since.
         pub fn start_save(&mut self, key: &DraftKey, knowingly: bool) -> Option<FileSave> {
-            let draft = self.drafts.get_mut(key).filter(|_| self.save != SaveState::Saving)?;
+            let saving = self.is_saving();
+            let draft = self.drafts.get_mut(key).filter(|_| !saving)?;
             let save = match &draft.problem {
                 Some(SaveProblem::Unconfirmed(save)) => FileSave { sent: true, ..save.clone() },
                 problem => {
-                    if let Some(SaveProblem::Conflict { now }) = problem.clone().filter(|_| knowingly) {
+                    if let Some(SaveProblem::Conflict { now, identity }) = problem.clone().filter(|_| knowingly) {
                         draft.base = now;
+                        draft.base_identity = identity;
                         draft.problem = None;
                     }
-                    FileSave { file: key.clone(), expected: draft.base.clone(), bytes: draft.bytes(), sent: false }
+                    FileSave {
+                        file: key.clone(),
+                        expected: draft.base.clone(),
+                        expected_identity: draft.base_identity,
+                        bytes: draft.bytes(),
+                        sent: false,
+                    }
                 }
             };
-            self.save = SaveState::Saving;
+            draft.in_flight = Some(save.clone());
+            self.save = SaveRecord { file: Some(key.clone()), state: SaveState::Saving, ..SaveRecord::default() };
             Some(save)
         }
 
         /// The save that was begun never left the window: everything is as before it.
         pub fn save_not_sent(&mut self, key: &DraftKey) {
+            if let Some(draft) = self.drafts.get_mut(key) {
+                draft.in_flight = None;
+            }
             let unknown = self.drafts.get(key).is_some_and(|draft| draft.error() == Some(FileError::Unconfirmed));
-            self.save = if unknown { SaveState::Unconfirmed } else { SaveState::Failed };
+            let state = if unknown { SaveState::Unconfirmed } else { SaveState::Failed };
+            self.save = SaveRecord { file: Some(key.clone()), state, ..SaveRecord::default() };
         }
 
         /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
         pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
-            let problem = match outcome {
-                SaveOutcome::Saved => None,
-                SaveOutcome::Conflict { now } => Some(SaveProblem::Conflict { now }),
-                SaveOutcome::Refused(error) => Some(SaveProblem::Refused(error)),
-                SaveOutcome::Unconfirmed => Some(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() })),
+            self.settle_save_at(save, outcome, None)
+        }
+
+        /// Like [`Self::settle_save`], also recording the whole-file `disk_revision` observed after a
+        /// successful save so truncated (>4 MiB) previews still recognize the saved revision.
+        pub fn settle_save_at(
+            &mut self,
+            save: FileSave,
+            outcome: SaveOutcome,
+            disk_revision: Option<Sha256Digest>,
+        ) -> Option<FileError> {
+            let (saved_identity, problem) = match outcome {
+                SaveOutcome::Saved { identity, .. } => (identity, None),
+                SaveOutcome::Conflict { now, identity, .. } => (None, Some(SaveProblem::Conflict { now, identity })),
+                SaveOutcome::Refused(error) => (None, Some(SaveProblem::Refused(error))),
+                SaveOutcome::Unconfirmed => {
+                    (None, Some(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() })))
+                }
             };
             let error = problem.as_ref().map(SaveProblem::error);
-            self.save = match error {
+            let state = match error {
                 None => SaveState::Saved,
                 Some(FileError::Unconfirmed) => SaveState::Unconfirmed,
                 Some(_) => SaveState::Failed,
             };
+            let revision = error.is_none().then(|| Sha256Digest::hash_bytes(&save.bytes));
+            let disk_revision = if error.is_none() { disk_revision } else { None };
+            self.save = SaveRecord { file: Some(save.file.clone()), state, revision, disk_revision };
             if let Some(draft) = self.drafts.get_mut(&save.file) {
+                draft.in_flight = None;
                 draft.problem = problem;
                 if error.is_none() {
                     draft.base = Some(save.bytes);
+                    draft.base_identity = saved_identity;
                 }
             }
             error
@@ -488,6 +757,7 @@ mod work {
         /// The file holds this instead of what the draft was made of; `None` when it is gone.
         Conflict {
             now: Option<Vec<u8>>,
+            identity: Option<ObjectIdentity>,
         },
         Refused(FileError),
         Unconfirmed(FileSave),
@@ -496,8 +766,8 @@ mod work {
     impl SaveProblem {
         const fn error(&self) -> FileError {
             match self {
-                Self::Conflict { now: Some(_) } => FileError::ChangedOutside,
-                Self::Conflict { now: None } => FileError::Gone,
+                Self::Conflict { now: Some(_), .. } => FileError::ChangedOutside,
+                Self::Conflict { now: None, .. } => FileError::Gone,
                 Self::Refused(error) => *error,
                 Self::Unconfirmed(_) => FileError::Unconfirmed,
             }
@@ -518,6 +788,10 @@ mod work {
         /// What the file held when the draft was made of it, last saved or knowingly written over; `None`
         /// for one that was gone by then.
         base: Option<Vec<u8>>,
+        /// Platform object identity bound to `base`.
+        base_identity: Option<ObjectIdentity>,
+        /// Save currently in flight on the folder lane (persisted as unconfirmed if the app is killed mid-save).
+        in_flight: Option<FileSave>,
         problem: Option<SaveProblem>,
         /// Never empty.
         lines: Vec<Line>,
@@ -536,16 +810,62 @@ mod work {
     impl FileDraft {
         /// A draft of a file that holds `base` now; `None` when that is no text.
         pub fn open(base: Vec<u8>) -> Option<Self> {
-            let text = std::str::from_utf8(&base).ok().filter(|text| !text.contains('\0'))?;
-            let line = |line: &str| {
-                let end = ["\r\n", "\n"].into_iter().find(|end| line.ends_with(end)).unwrap_or_default();
-                Line { text: line.strip_suffix(end).unwrap_or(line).to_owned(), end }
-            };
-            let mut lines: Vec<Line> = text.split_inclusive('\n').map(line).collect();
-            if lines.is_empty() {
+            Self::open_with_identity(base, None)
+        }
+
+        /// [`Self::open`] bound to the file's platform object identity.
+        pub fn open_with_identity(base: Vec<u8>, base_identity: Option<ObjectIdentity>) -> Option<Self> {
+            let lines = lines_of(text_in(&base)?);
+            Some(Self { base: Some(base), base_identity, in_flight: None, problem: None, lines, selected: 0, first: 0 })
+        }
+
+        /// What was typed in an earlier run in a file that held `base` then: `text`, last in its line `selected`.
+        pub(crate) fn of_an_earlier_run(base: Option<Vec<u8>>, text: &str, selected: usize) -> Self {
+            let mut lines = lines_of(text);
+            if selected == lines.len() && text.ends_with('\n') {
+                // The empty line below the last one was typed in.
                 lines.push(Line::default());
             }
-            Some(Self { base: Some(base), problem: None, lines, selected: 0, first: 0 })
+            let selected = selected.min(lines.len() - 1);
+            Self {
+                base,
+                base_identity: None,
+                in_flight: None,
+                problem: None,
+                first: selected.saturating_sub(DRAFT_ROWS / 2),
+                lines,
+                selected,
+            }
+        }
+
+        pub(crate) fn mark_unconfirmed_from_earlier_run(
+            &mut self,
+            file: DraftKey,
+            expected: Option<Vec<u8>>,
+            bytes: Vec<u8>,
+        ) {
+            self.problem =
+                Some(SaveProblem::Unconfirmed(FileSave { file, expected, expected_identity: None, bytes, sent: true }));
+        }
+
+        /// What the file held as the draft was made of it, as far as that is text.
+        pub(crate) fn base_text(&self) -> Option<&str> {
+            std::str::from_utf8(self.base.as_deref()?).ok()
+        }
+
+        /// Unconfirmed or in-flight save as text for persistence across restarts.
+        pub(crate) fn pending_save_text(&self) -> Option<(Option<&str>, &str)> {
+            let save = match (&self.problem, &self.in_flight) {
+                (Some(SaveProblem::Unconfirmed(save)), _) => save,
+                (_, Some(save)) => save,
+                _ => return None,
+            };
+            let text = std::str::from_utf8(&save.bytes).ok()?;
+            let expected = match save.expected.as_deref() {
+                Some(bytes) => Some(std::str::from_utf8(bytes).ok()?),
+                None => None,
+            };
+            Some((expected, text))
         }
 
         /// Why the last save of it did not work; `None` when it did or there was none.
@@ -556,7 +876,7 @@ mod work {
         /// What the file holds as far as is known; nothing when it is gone.
         fn in_file(&self) -> Option<&[u8]> {
             match &self.problem {
-                Some(SaveProblem::Conflict { now }) => now.as_deref(),
+                Some(SaveProblem::Conflict { now, .. }) => now.as_deref(),
                 _ => self.base.as_deref(),
             }
         }
@@ -566,14 +886,24 @@ mod work {
             self.lines.iter().flat_map(|line| [line.text.as_bytes(), line.end.as_bytes()]).flatten().copied().collect()
         }
 
+        /// [`Self::bytes`] as the text they are.
+        pub(crate) fn text(&self) -> String {
+            self.lines.iter().flat_map(|line| [&*line.text, line.end]).collect()
+        }
+
         /// Whether it says something its file does not.
         pub fn is_changed(&self) -> bool {
-            let Some(mut rest) = self.in_file() else { return true };
+            self.in_file().is_none_or(|file| !self.says(file))
+        }
+
+        /// Whether a save writes `bytes`.
+        pub(crate) fn says(&self, bytes: &[u8]) -> bool {
+            let mut rest = bytes;
             for part in self.lines.iter().flat_map(|line| [line.text.as_bytes(), line.end.as_bytes()]) {
-                let Some(left) = rest.strip_prefix(part) else { return true };
+                let Some(left) = rest.strip_prefix(part) else { return false };
                 rest = left;
             }
-            !rest.is_empty()
+            rest.is_empty()
         }
 
         /// How many lines it has: at least one.
@@ -653,26 +983,97 @@ mod work {
             self.first = self.first.min(self.selected);
         }
 
-        /// What a save would change in the file as it is known now, as one hunk without its surroundings: the lines of the file that go
-        /// and those that come instead, `limit` of each at most.
-        pub fn changed_lines(&self, limit: usize) -> (Vec<String>, Vec<String>) {
-            let before = String::from_utf8_lossy(self.in_file().unwrap_or_default());
-            let before: Vec<&str> = before.lines().collect();
-            let after: Vec<&str> = self.lines.iter().map(|line| line.text.as_str()).collect();
-            let head = before.iter().zip(&after).take_while(|(one, other)| one == other).count();
-            let ends = before[head..].iter().rev().zip(after[head..].iter().rev());
-            let tail = ends.take_while(|(one, other)| one == other).count();
-            let part = |lines: &[&str]| {
-                lines[head..lines.len() - tail].iter().take(limit).map(|line| (*line).to_owned()).collect()
-            };
-            (part(&before), part(&after))
+        /// Everything a save would change in the file as it is known now, from the top. `None` when the file holds no
+        /// text any more: nobody can say what of it changes.
+        pub fn changed_parts(&self) -> Option<Vec<ChangedPart>> {
+            let before: Vec<(&str, &str)> = lines_in(text_in(self.in_file().unwrap_or_default())?).collect();
+            let mut after: Vec<(&str, &str)> = self.lines.iter().map(|line| (&*line.text, line.end)).collect();
+            // An empty last line that is not ended is nothing in the file.
+            after.pop_if(|line| *line == ("", ""));
+            let mut parts: Vec<ChangedPart> = Vec::new();
+            let (mut stays, mut follows) = (0, 0);
+            for place in changed(&before, &after) {
+                let between = place.before.start - stays;
+                let is_near = between <= follows + LINES_AROUND;
+                let around = if is_near { between } else { LINES_AROUND };
+                let first = place.before.start - around;
+                if !is_near || parts.is_empty() {
+                    if let Some(part) = parts.last_mut() {
+                        part.lines.extend(staying(&before[stays..stays + follows]));
+                    }
+                    parts.push(ChangedPart { begins: [first + 1, place.after.start - around + 1], lines: Vec::new() });
+                }
+                let Some(part) = parts.last_mut() else { break };
+                part.lines.extend(staying(&before[first..place.before.start]));
+                let (goes, comes) = (&before[place.before.clone()], &after[place.after.clone()]);
+                // Only the end of a line is another one, which its text does not show.
+                let is_end = goes.len() == comes.len() && goes.iter().zip(comes).all(|(old, new)| old.0 == new.0);
+                let written = |(text, end): &(&str, &str)| match *end {
+                    "\r\n" if is_end => format!("{text}␍␊"),
+                    "\n" if is_end => format!("{text}␊"),
+                    _ => (*text).to_owned(),
+                };
+                part.lines.extend(goes.iter().map(|line| (LineChange::Goes, written(line))));
+                part.lines.extend(comes.iter().map(|line| (LineChange::Comes, written(line))));
+                (stays, follows) = (place.before.end, LINES_AROUND);
+            }
+            if let Some(part) = parts.last_mut() {
+                part.lines.extend(staying(&before[stays..before.len().min(stays + follows)]));
+            }
+            Some(parts)
         }
+    }
+
+    /// Lines that stay shown above and below what changes.
+    const LINES_AROUND: usize = 3;
+
+    /// What a save makes of a line.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LineChange {
+        Stays,
+        Goes,
+        Comes,
+    }
+
+    /// Lines that change together, with a few around them that stay.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ChangedPart {
+        /// Which line of the file it begins with and which one of the draft, counted from 1.
+        pub begins: [usize; 2],
+        pub lines: Vec<(LineChange, String)>,
+    }
+
+    fn staying<'a>(lines: &'a [(&str, &str)]) -> impl Iterator<Item = (LineChange, String)> + 'a {
+        lines.iter().map(|(text, _)| (LineChange::Stays, (*text).to_owned()))
+    }
+
+    /// The text `bytes` are, if they are any.
+    fn text_in(bytes: &[u8]) -> Option<&str> {
+        std::str::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
+    }
+
+    /// The lines of `text`, each with the characters that end it.
+    fn lines_in(text: &str) -> impl Iterator<Item = (&str, &'static str)> {
+        text.split_inclusive('\n').map(|line| {
+            let end = ["\r\n", "\n"].into_iter().find(|end| line.ends_with(end)).unwrap_or_default();
+            (line.strip_suffix(end).unwrap_or(line), end)
+        })
+    }
+
+    /// The lines of a draft that says `text`: at least one.
+    fn lines_of(text: &str) -> Vec<Line> {
+        let mut lines: Vec<Line> = lines_in(text).map(|(text, end)| Line { text: text.to_owned(), end }).collect();
+        if lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines
     }
 
     #[cfg(test)]
     #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     mod tests {
         use super::*;
+        use crate::commit::TargetMatch;
 
         fn draft(text: &str) -> FileDraft {
             FileDraft::open(text.as_bytes().to_vec()).unwrap()
@@ -680,6 +1081,64 @@ mod work {
 
         fn text(draft: &FileDraft) -> String {
             String::from_utf8(draft.bytes()).unwrap()
+        }
+
+        /// The lines a save takes out of the file, and those it puts there.
+        fn changed_lines(draft: &FileDraft) -> (Vec<String>, Vec<String>) {
+            let lines: Vec<_> = draft.changed_parts().unwrap().into_iter().flat_map(|part| part.lines).collect();
+            let of = |wanted| {
+                let those = lines.iter().filter(|(change, _)| *change == wanted);
+                those.map(|(_, text)| text.clone()).collect()
+            };
+            (of(LineChange::Goes), of(LineChange::Comes))
+        }
+
+        /// The file `theirs` became another one while the draft of `file` was typed in: what `drafted` would change
+        /// in it.
+        fn against(theirs: &[u8], mut drafted: FileDraft) -> Option<Vec<ChangedPart>> {
+            drafted.problem = Some(SaveProblem::Conflict { now: Some(theirs.to_vec()), identity: None });
+            drafted.changed_parts()
+        }
+
+        /// Nothing of what a save takes back or brings is left out, wherever it is, and nothing else is said to
+        /// change.
+        #[test]
+        fn a_draft_is_compared_in_parts_and_as_a_whole() {
+            let file: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+            let mut mine = draft(&file);
+            mine.type_line("mine");
+            let theirs =
+                file.replace("line 300\n", "theirs\n").replace("line 150\n", "").replace("line 154\n", "154\n");
+            let parts = against(theirs.as_bytes(), mine).unwrap();
+            let shown: Vec<_> = parts.iter().map(|part| (part.begins, part.lines.len())).collect();
+            // One line of each kind and three below; four that stay between two places that are near; three above.
+            assert_eq!(shown, [([1, 1], 5), ([147, 147], 3 + 1 + 3 + 2 + 3), ([296, 297], 5)]);
+            let change = |change, text: &str| (change, text.to_owned());
+            assert_eq!(parts[0].lines[..2], [change(LineChange::Goes, "line 1"), change(LineChange::Comes, "mine")]);
+            assert_eq!(parts[1].lines[3], change(LineChange::Comes, "line 150"));
+            assert_eq!(
+                parts[2].lines[2..],
+                [
+                    change(LineChange::Stays, "line 299"),
+                    change(LineChange::Goes, "theirs"),
+                    change(LineChange::Comes, "line 300"),
+                ]
+            );
+
+            // More than any page shows at once is all there.
+            let other: String = (1..=5_000).map(|line| format!("other {line}\n")).collect();
+            let lines: usize =
+                against(other.as_bytes(), draft(&file)).unwrap().iter().map(|part| part.lines.len()).sum();
+            assert_eq!(lines, 5_300);
+
+            // Lines that only end otherwise say so.
+            let ends = against(b"one\r\ntwo\r\n", draft("one\ntwo\n")).unwrap();
+            let ends: Vec<&str> = ends[0].lines.iter().map(|(_, text)| text.as_str()).collect();
+            assert_eq!(ends, ["one␍␊", "two␍␊", "one␊", "two␊"]);
+            assert_eq!(against(b"one", draft("one\n")).unwrap()[0].lines.len(), 2);
+
+            assert_eq!(against(b"\0\xff", draft("one\n")), None, "it is no text any more");
+            assert_eq!((draft("").changed_parts(), draft("a\n").changed_parts()), (Some(Vec::new()), Some(Vec::new())));
         }
 
         #[test]
@@ -698,7 +1157,7 @@ mod work {
             edited.select(1);
             edited.type_line("2");
             assert_eq!((text(&edited).as_str(), edited.is_changed()), ("one\r\n2\r\nthree", true));
-            assert_eq!(edited.changed_lines(10), (vec!["two".to_owned()], vec!["2".to_owned()]));
+            assert_eq!(changed_lines(&edited), (vec!["two".to_owned()], vec!["2".to_owned()]));
             edited.type_line("two");
             assert!(!edited.is_changed(), "typed back is no change");
 
@@ -707,7 +1166,7 @@ mod work {
             edited.insert_below();
             edited.type_line("two and a half");
             assert_eq!(text(&edited), "one\r\ntwo\r\ntwo and a half\r\nthree");
-            assert_eq!(edited.changed_lines(10), (Vec::new(), vec!["two and a half".to_owned()]));
+            assert_eq!(changed_lines(&edited), (Vec::new(), vec!["two and a half".to_owned()]));
             edited.remove_line();
             assert_eq!((text(&edited).as_str(), edited.line()), ("one\r\ntwo\r\nthree", "three"));
 
@@ -748,13 +1207,35 @@ mod work {
         #[test]
         fn what_was_typed_after_a_save_began_is_still_a_change() {
             let (mut work, key) = working("one\n", "two");
+            let other = DraftKey { path: String::from("b.txt"), ..key.clone() };
             let save = work.start_save(&key, false).unwrap();
-            assert_eq!((work.save, work.start_save(&key, true)), (SaveState::Saving, None), "one at a time");
+            assert_eq!(
+                (work.save_for(Some(&key), None), work.start_save(&key, true)),
+                (SaveState::Saving, None),
+                "one at a time"
+            );
+            assert_eq!(work.save_for(Some(&other), None), SaveState::None, "saving status belongs to one file");
             work.drafts.get_mut(&key).unwrap().type_line("three");
-            assert_eq!(work.settle_save(save, SaveOutcome::Saved), None);
+            assert_eq!(work.settle_save(save, SaveOutcome::saved()), None);
             let edited = &work.drafts[&key];
-            assert_eq!((edited.is_changed(), work.save), (true, SaveState::Saved));
-            assert_eq!(edited.changed_lines(10), (vec!["two".to_owned()], vec!["three".to_owned()]));
+            assert_eq!((edited.is_changed(), work.save.state), (true, SaveState::Saved));
+            assert_eq!(work.save_for(Some(&key), None), SaveState::None, "newer unsaved text is not saved");
+            assert_eq!(changed_lines(edited), (vec!["two".to_owned()], vec!["three".to_owned()]));
+
+            let next = work.start_save(&key, false).unwrap();
+            let disk_stamp = Sha256Digest::hash_bytes(b"disk-v1");
+            let other_stamp = Sha256Digest::hash_bytes(b"disk-v2");
+            assert_eq!(work.settle_save_at(next, SaveOutcome::saved(), Some(disk_stamp)), None);
+            let saved_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"three\n"));
+            let other_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"outside\n"));
+            assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
+            work.drafts.remove(&key);
+            assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
+            assert_eq!(work.save_for(Some(&key), Some(other_rev)), SaveState::None);
+            assert_eq!(work.save_for(Some(&other), Some(saved_rev)), SaveState::None);
+            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(disk_stamp))), SaveState::Saved);
+            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(other_stamp))), SaveState::None);
+            assert_eq!(work.save_for(Some(&other), Some(FileRevision::Disk(disk_stamp))), SaveState::None);
         }
 
         /// A window that opened `file` and typed `typed` in its first line.
@@ -768,31 +1249,48 @@ mod work {
         #[test]
         fn a_version_of_somebody_else_is_shown_and_only_that_one_is_written_over() {
             let (mut work, key) = working("one\n", "mine");
-            let theirs = |text: &str| SaveOutcome::Conflict { now: Some(text.as_bytes().to_vec()) };
+            let id = |n| Some(ObjectIdentity { volume: 1, object: n });
+            let theirs = |text: &str, obj| SaveOutcome::Conflict {
+                now: Some(text.as_bytes().to_vec()),
+                identity: id(obj),
+                reason: TargetMatch::OtherContent,
+            };
             let save = work.start_save(&key, false).unwrap();
-            assert_eq!(work.settle_save(save, theirs("theirs\n")), Some(FileError::ChangedOutside));
-            assert_eq!(work.save, SaveState::Failed);
-            let shown = work.drafts[&key].changed_lines(10);
+            assert_eq!(work.settle_save(save, theirs("theirs\n", 2)), Some(FileError::ChangedOutside));
+            assert_eq!(work.save_for(Some(&key), None), SaveState::Failed);
+            let shown = changed_lines(&work.drafts[&key]);
             assert_eq!(shown, (vec!["theirs".to_owned()], vec!["mine".to_owned()]), "the two versions");
 
             // An ordinary save does not write over what it was not asked to.
             let save = work.start_save(&key, false).unwrap();
-            assert_eq!(save.expected.as_deref(), Some(&b"one\n"[..]));
-            work.settle_save(save, theirs("theirs\n"));
+            assert_eq!((save.expected.as_deref(), save.expected_identity), (Some(&b"one\n"[..]), None));
+            work.settle_save(save, theirs("theirs\n", 2));
             let save = work.start_save(&key, true).unwrap();
-            assert_eq!(save.expected.as_deref(), Some(&b"theirs\n"[..]));
+            assert_eq!(
+                (save.expected.as_deref(), save.expected_identity),
+                (Some(&b"theirs\n"[..]), id(2)),
+                "overwrite binds both the content and the identity the user saw"
+            );
             // A save that met another reason keeps what the user agreed to.
             assert_eq!(work.settle_save(save, SaveOutcome::Refused(FileError::Full)), Some(FileError::Full));
-            assert_eq!(work.start_save(&key, false).unwrap().expected.as_deref(), Some(&b"theirs\n"[..]));
+            let retry = work.start_save(&key, false).unwrap();
+            assert_eq!((retry.expected.as_deref(), retry.expected_identity), (Some(&b"theirs\n"[..]), id(2)));
         }
 
         #[test]
         fn a_file_that_is_gone_is_written_anew_only_when_asked_and_what_was_typed_counts_as_a_change() {
             let (mut work, key) = working("one\n", "one");
             let save = work.start_save(&key, false).unwrap();
-            assert_eq!(work.settle_save(save, SaveOutcome::Conflict { now: None }), Some(FileError::Gone));
+            assert_eq!(
+                work.settle_save(
+                    save,
+                    SaveOutcome::Conflict { now: None, identity: None, reason: TargetMatch::Absent }
+                ),
+                Some(FileError::Gone)
+            );
             assert!(work.is_changed(&key), "the file does not have it any more");
-            assert_eq!(work.start_save(&key, true).unwrap().expected, None);
+            let overwrite = work.start_save(&key, true).unwrap();
+            assert_eq!((overwrite.expected, overwrite.expected_identity), (None, None));
         }
 
         #[test]
@@ -800,17 +1298,38 @@ mod work {
             let (mut work, key) = working("one\n", "two");
             let sent = work.start_save(&key, false).unwrap();
             assert_eq!(work.settle_save(sent.clone(), SaveOutcome::Unconfirmed), Some(FileError::Unconfirmed));
-            assert_eq!(work.save, SaveState::Unconfirmed);
+            assert_eq!(work.save_for(Some(&key), None), SaveState::Unconfirmed);
             work.drafts.get_mut(&key).unwrap().type_line("three");
             for knowingly in [false, true] {
                 let look = work.start_save(&key, knowingly).unwrap();
                 assert_eq!((look.sent, &look.bytes, &look.expected), (true, &sent.bytes, &sent.expected));
                 work.save_not_sent(&key);
-                assert_eq!(work.save, SaveState::Unconfirmed, "it is still not known");
+                assert_eq!(work.save_for(Some(&key), None), SaveState::Unconfirmed, "it is still not known");
             }
             let look = work.start_save(&key, false).unwrap();
-            assert_eq!(work.settle_save(look, SaveOutcome::Saved), None);
-            assert_eq!(work.drafts[&key].changed_lines(10), (vec!["two".to_owned()], vec!["three".to_owned()]));
+            assert_eq!(work.settle_save(look, SaveOutcome::saved()), None);
+            assert_eq!(changed_lines(&work.drafts[&key]), (vec!["two".to_owned()], vec!["three".to_owned()]));
+        }
+
+        #[test]
+        fn missing_unsaved_entries_surface_deleted_files_and_mark_existing_parent_folders() {
+            let changed: BTreeSet<String> =
+                ["a.txt", "kept/x.txt", "gone/y.txt", "present.txt"].into_iter().map(str::to_owned).collect();
+            let listed_files = BTreeSet::from(["present.txt"]);
+            let listed_folders = BTreeSet::from(["kept"]);
+            let (dirty_folders, missing) = missing_unsaved_entries("", &listed_files, &listed_folders, &changed);
+            assert_eq!(dirty_folders, BTreeSet::from([String::from("kept")]));
+            assert_eq!(
+                missing,
+                vec![
+                    (String::from("a.txt"), String::from("a.txt")),
+                    (String::from("gone/y.txt"), String::from("gone/y.txt"))
+                ]
+            );
+            let (sub_dirty, sub_missing) =
+                missing_unsaved_entries("kept", &BTreeSet::new(), &BTreeSet::new(), &changed);
+            assert!(sub_dirty.is_empty());
+            assert_eq!(sub_missing, vec![(String::from("kept/x.txt"), String::from("x.txt"))]);
         }
 
         /// The same text would be refused again. Another one may meet a file that is one of the folder by then.
@@ -892,7 +1411,9 @@ mod tests {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
         let id = attach(&service, "/repo", 1);
         assert_eq!(attach(&service, "/link", 2), id, "a symlinked spelling reuses the workspace");
-        assert!(!service.terminal_wrote(LeaseId::new(7), b"early"), "nothing holds the lease yet");
+        let wrote = |bytes: &[u8]| service.with_terminal(LeaseId::new(7), |screen| screen.feed(bytes)).is_some();
+        let text = || service.terminal(LeaseId::new(7)).map(|shown| shown.view.text());
+        assert!(!wrote(b"early"), "nothing holds the lease yet");
         let terminal = ResourceLease {
             lease_id: LeaseId::new(7),
             owner: LeaseOwner::Workspace { id: id.clone() },
@@ -902,14 +1423,14 @@ mod tests {
         let first = service.handle(Command::CloseWindow { window: WindowId::new(1) }).unwrap();
         assert!(first.released.is_empty());
         assert!(service.ports.released.lock().unwrap().is_empty());
-        assert!(service.terminal_wrote(LeaseId::new(7), b"still here"));
-        assert_eq!(service.terminal_text(LeaseId::new(7)).as_deref(), Some("still here"));
+        assert!(wrote(b"still here"));
+        assert_eq!(text().as_deref(), Some("still here"));
         let last = service.handle(Command::CloseWindow { window: WindowId::new(2) }).unwrap();
         assert_eq!(last.released, [terminal]);
         assert_eq!(last.closed, [id]);
         assert_eq!(*service.ports.released.lock().unwrap(), [LeaseId::new(7)]);
-        assert!(!service.terminal_wrote(LeaseId::new(7), b"late"));
-        assert_eq!(service.terminal_text(LeaseId::new(7)), None, "the text goes with the lease");
+        assert!(!wrote(b"late"));
+        assert_eq!(text(), None, "the screen goes with the lease");
         assert!(last.snapshot.open.is_empty());
     }
 
@@ -963,8 +1484,62 @@ mod tests {
         assert_eq!((service.take_folder_news(&again), service.viewed_folders_due(VIEW_RENEW_MS).len()), (None, 1));
     }
 
+    /// The text of `key` as `window` shows it, when it is not in the file.
+    fn unsaved(service: &WorkspaceService<Adapter>, window: u64, key: &DraftKey) -> Option<String> {
+        let text = service.with_work(WindowId::new(window), |work| work.unsaved(key));
+        text.map(|text| String::from_utf8(text).unwrap())
+    }
+
     #[test]
-    fn what_a_window_works_on_is_its_own_and_goes_with_it() {
+    fn what_was_typed_in_a_window_that_closed_waits_for_one_that_shows_the_file() {
+        let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+        let directory = CanonicalDirectory::new("/repo").unwrap();
+        let key = |path: &str| DraftKey { directory: directory.clone(), path: String::from(path) };
+        let types = |window: u64, path: &str, text: &str| {
+            let mut draft = FileDraft::open(b"a".to_vec()).unwrap();
+            draft.type_line(text);
+            service.with_work(WindowId::new(window), |work| work.drafts.insert(key(path), draft));
+        };
+        let close = |window| drop(service.handle(Command::CloseWindow { window: WindowId::new(window) }).unwrap());
+        let takes_up = |window, path: &str| service.take_up(WindowId::new(window), &key(path));
+        types(1, "a.txt", "of the first");
+        types(1, "b.txt", "a");
+        types(2, "a.txt", "of the second");
+        assert!(!takes_up(3, "a.txt"), "both windows are there");
+        close(1);
+        assert_eq!(service.left_in(&directory), [String::from("a.txt")].into(), "nothing was typed in the other one");
+        assert!(!takes_up(2, "a.txt"), "it has its own");
+        close(2);
+        // Two texts of one file: one after the other.
+        assert!(takes_up(3, "a.txt") && !takes_up(3, "a.txt"));
+        assert_eq!(unsaved(&service, 3, &key("a.txt")).as_deref(), Some("of the second"));
+        assert!(takes_up(4, "a.txt"));
+        assert_eq!(unsaved(&service, 4, &key("a.txt")).as_deref(), Some("of the first"));
+        assert!(!takes_up(5, "a.txt") && service.left_in(&directory).is_empty());
+    }
+
+    #[test]
+    fn a_save_that_ends_after_its_window_closed_leaves_only_what_is_not_in_the_file() {
+        let key = DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: String::from("a.txt") };
+        for (outcome, is_kept) in [(SaveOutcome::saved(), false), (SaveOutcome::Refused(FileError::Full), true)] {
+            let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+            let window = WindowId::new(1);
+            let mut draft = FileDraft::open(b"a".to_vec()).unwrap();
+            draft.type_line("b");
+            let save = service.with_work(window, |work| {
+                work.drafts.insert(key.clone(), draft);
+                work.start_save(&key, false).unwrap()
+            });
+            service.handle(Command::CloseWindow { window }).unwrap();
+            assert!(!service.take_up(WindowId::new(2), &key), "nobody knows yet what is in the file");
+            service.settle_closed(window, save, outcome);
+            assert_eq!(service.take_up(WindowId::new(2), &key), is_kept);
+            assert_eq!(unsaved(&service, 2, &key).is_some(), is_kept);
+        }
+    }
+
+    #[test]
+    fn what_a_window_works_on_is_its_own() {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
         let key = DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: String::from("a.txt") };
         let (one, two) = (WindowId::new(1), WindowId::new(2));
@@ -973,8 +1548,6 @@ mod tests {
         service.with_work(one, |work| work.drafts.insert(key.clone(), draft));
         let changed = |window| service.with_work(window, |work| work.is_changed(&key));
         assert_eq!((changed(one), changed(two)), (true, false));
-        service.handle(Command::CloseWindow { window: one }).unwrap();
-        assert!(!changed(one));
     }
 
     /// The folder an attach landed in is told by the attach. A window may be shown its other folder right behind it,
@@ -1016,13 +1589,15 @@ mod tests {
         let lease =
             ResourceLease { lease_id, owner: LeaseOwner::Window { id: window }, generation: LeaseGeneration::new(1) };
         service.handle(Command::AcquireLease { workspace: left.clone(), lease }).unwrap();
-        assert!(service.terminal_wrote(lease_id, b"before "));
+        let wrote = |bytes: &[u8]| service.with_terminal(lease_id, |screen| screen.feed(bytes)).is_some();
+        let text = || service.terminal(lease_id).map(|shown| shown.view.text());
+        assert!(wrote(b"before "));
         let next = attach(&service, "/next", 1);
         service.handle(Command::SwitchActive { workspace: next.clone(), window }).unwrap();
         service.with_work(window, |work| work.parked.insert(left.clone(), ParkedPage::default()));
 
-        assert!(service.terminal_wrote(lease_id, b"and after"));
-        assert_eq!(service.terminal_text(lease_id).as_deref(), Some("before and after"));
+        assert!(wrote(b"and after"));
+        assert_eq!(text().as_deref(), Some("before and after"));
         assert_eq!(service.viewed_folders_due(0).len(), 1, "the engine of a folder nobody shows may rest");
         assert_eq!(attach(&service, "/repo", 1), left);
         service.handle(Command::SwitchActive { workspace: left.clone(), window }).unwrap();
@@ -1030,7 +1605,7 @@ mod tests {
 
         service.handle(Command::Detach { workspace: left.clone(), window }).unwrap();
         assert_eq!(*service.ports.released.lock().unwrap(), [lease_id]);
-        assert!(!service.terminal_wrote(lease_id, b"late") && service.terminal_text(lease_id).is_none());
+        assert!(!wrote(b"late") && text().is_none());
         assert!(service.with_work(window, |work| work.parked.is_empty()));
     }
 

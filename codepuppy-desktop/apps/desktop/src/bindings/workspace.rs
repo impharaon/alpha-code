@@ -1,23 +1,24 @@
 //! Workspace binding: the workspace page and its preview pane. The workspace and preview domains
 //! own the files, leases and panes; this binding only projects them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
-use codepuppy_contracts::primitives::ResourceLease;
+use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
-    DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, IdentityError, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
+    ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, FileRevision, GitChange,
+    GitChangeKind, GitError, GitHunk, GitLineKind, IdentityError, LineChange, SaveState, TreeRow, TreeRowKind,
+    TypedLine, WindowWork, missing_unsaved_entries,
 };
 use feature_workspace::{
     AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftProblemView, DraftStep, DraftView,
-    FileNodeKind, FileTreeItemView, UnifiedDiffHunkView,
+    FileNodeKind, FileTreeItemView, FilesState, UnifiedDiffHunkView,
 };
 
-use crate::application::WorkspaceFacts;
-use crate::application::WorkspaceWindow;
+use crate::application::{FolderLook, WorkspaceFacts, WorkspaceWindow};
 
 /// Why something of an open folder did not work, in words that name what to do next.
 pub const fn error_message(error: &DomainError) -> Message {
@@ -35,13 +36,12 @@ pub const fn error_message(error: &DomainError) -> Message {
         DomainError::Git(GitError::Missing) => Message::WorkspaceGitMissing,
         DomainError::Git(GitError::TimedOut) => Message::WorkspaceGitTimedOut,
         DomainError::Git(GitError::TooLarge) => Message::WorkspaceGitTooLarge,
+        DomainError::Git(GitError::Changed) => Message::WorkspaceGitChanged,
         DomainError::Git(GitError::NoRepository | GitError::Outside | GitError::Refused | GitError::NotRun(_)) => {
             Message::WorkspaceGitRefused
         }
         DomainError::TerminalNotStarted => Message::WorkspaceTerminalNotStarted,
-        DomainError::TerminalEnded | DomainError::UnknownLease | DomainError::StaleLease => {
-            Message::WorkspaceTerminalEnded
-        }
+        DomainError::UnknownLease | DomainError::StaleLease => Message::WorkspaceTerminalEnded,
         DomainError::ReleaseFailed => Message::WorkspaceTerminalLeftRunning,
         DomainError::NotOpen
         | DomainError::NotAttached
@@ -88,6 +88,8 @@ const fn preview_format(kind: &codepuppy_preview::ContentKind) -> feature_worksp
         ContentKind::OfficeDocument { format: OfficeFormat::Xlsx } => PreviewFormat::Office(OfficeKindView::Xlsx),
         ContentKind::OfficeDocument { format: OfficeFormat::Pptx } => PreviewFormat::Office(OfficeKindView::Pptx),
         ContentKind::OfficeDocument { format: OfficeFormat::Pdf } => PreviewFormat::Office(OfficeKindView::Pdf),
+        ContentKind::Recording { format } if format.is_film() => PreviewFormat::Film,
+        ContentKind::Recording { .. } => PreviewFormat::Sound,
         ContentKind::SandboxedHtml | ContentKind::RichBlock { .. } => PreviewFormat::HtmlSandbox,
         ContentKind::McpInteractiveApp => PreviewFormat::McpApp,
     }
@@ -105,6 +107,7 @@ fn document_body(rendition: &codepuppy_preview::OfficeRendition) -> feature_work
     feature_workspace::PreviewBodyView::Document {
         pages: rendition.pages.iter().map(page).collect(),
         more: rendition.advisories.iter().any(is_cut),
+        instead: rendition.advisories.contains(&OfficeAdvisory::LayoutFailed),
     }
 }
 
@@ -121,6 +124,54 @@ fn picture_view(picture: &codepuppy_preview::PictureState) -> feature_workspace:
     }
 }
 
+/// How large what the native view shows stands there. An application in it has no size to change, and neither
+/// has a player.
+fn zoom_view(pane: &codepuppy_preview::PaneSnapshot) -> Option<feature_workspace::ZoomView> {
+    use codepuppy_preview::{NativeTarget, PageFormat, PageZoom, PreviewBody, PreviewStatus};
+    let PreviewStatus::Ready(ready) = &pane.status else { return None };
+    let is_document = match &ready.body {
+        PreviewBody::Web { target: NativeTarget::Document { format, .. }, .. } => {
+            !matches!(format, Some(PageFormat::Media(_)))
+        }
+        _ => false,
+    };
+    is_document.then(|| feature_workspace::ZoomView {
+        percent: match pane.zoom {
+            PageZoom::FitWidth => None,
+            PageZoom::Percent(percent) => Some(percent),
+        },
+        can_shrink: pane.zoom.smaller().is_some(),
+        can_grow: pane.zoom.larger().is_some(),
+    })
+}
+
+/// How the words of a text stand on the page.
+fn laid_out(laid: &codepuppy_preview::TextLayout) -> feature_workspace::TextLaid {
+    use codepuppy_preview::{JsonLine, JsonValue, TextLayout};
+    use codepuppy_ui::components::{JsonRow, JsonWords};
+    use feature_workspace::TextLaid;
+    let row = |JsonLine { depth, key, value }: &JsonLine| JsonRow {
+        depth: *depth,
+        name: key.clone(),
+        value: match value {
+            JsonValue::Object { count } => JsonWords::Object(*count),
+            JsonValue::List { count } => JsonWords::List(*count),
+            JsonValue::Text { words, more } => JsonWords::Text { words: words.clone(), more: *more },
+            JsonValue::Number(number) => JsonWords::Number(number.clone()),
+            JsonValue::Bool(is_so) => JsonWords::Word(if *is_so { "true" } else { "false" }),
+            JsonValue::Null => JsonWords::Word("null"),
+        },
+    };
+    match laid {
+        TextLayout::Lines => TextLaid::Lines,
+        TextLayout::Table(table) => {
+            TextLaid::Table { rows: Arc::clone(&table.rows), more: table.more, more_columns: table.more_columns }
+        }
+        TextLayout::Tree(tree) => TextLaid::Tree { rows: tree.lines.iter().map(row).collect(), more: tree.more },
+        TextLayout::NoJson => TextLaid::NoJson,
+    }
+}
+
 /// The preview pane of one window, from the preview domain's pane.
 pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_workspace::PreviewPaneView {
     use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewFailure, PreviewStatus};
@@ -130,14 +181,19 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewResourceRef::WorkspaceFile { relative_path, .. } => Some(relative_path.clone()),
         _ => None,
     });
+    let answer = pane.current().and_then(|entry| match &entry.resource {
+        PreviewResourceRef::AnswerBlock { info, .. } => Some(codepuppy_preview::answer_language(info)),
+        _ => None,
+    });
     let state = match &pane.status {
         PreviewStatus::Empty => PreviewPaneState::Empty,
         PreviewStatus::Loading { kind, progress, .. } => {
-            PreviewPaneState::Loading { format: Some(preview_format(kind)), percent: progress.percent() }
+            let read = (progress.received_bytes > 0).then_some((progress.received_bytes, progress.total_bytes));
+            PreviewPaneState::Loading { format: Some(preview_format(kind)), read }
         }
         PreviewStatus::Converting { format, .. } => PreviewPaneState::Loading {
             format: Some(preview_format(&codepuppy_preview::ContentKind::OfficeDocument { format: *format })),
-            percent: None,
+            read: None,
         },
         PreviewStatus::Ready(ready) => PreviewPaneState::Ready {
             format: preview_format(&ready.kind),
@@ -146,7 +202,9 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
                 IntegrityStatus::Unverified => IntegrityBadge::Unverified,
             }),
             body: match &ready.body {
-                PreviewBody::Text { text, .. } => PreviewBodyView::Text { text: text.clone() },
+                PreviewBody::Text { text, truncated, laid } => {
+                    PreviewBodyView::Text { text: Arc::clone(text), more: *truncated, laid: laid_out(laid) }
+                }
                 PreviewBody::Office(rendition) => document_body(rendition),
                 PreviewBody::Image { summary, picture } => PreviewBodyView::Image(feature_workspace::ImageView {
                     media_type: summary.media_type,
@@ -168,42 +226,62 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewStatus::Failed(PreviewFailure::ConversionFailed) => PreviewPaneState::NotConverted,
         PreviewStatus::Failed(PreviewFailure::FetchFailed | PreviewFailure::Cancelled) => PreviewPaneState::Failed,
     };
-    PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), file, state }
+    PreviewPaneView {
+        can_back: pane.can_go_back(),
+        can_forward: pane.can_go_forward(),
+        file,
+        answer,
+        zoom: zoom_view(pane),
+        laying_out: pane.laying_out.is_some(),
+        state,
+    }
 }
 
-/// The rows a listing found, as the page holds them, with the paths of those that are `protected`.
-/// Which folders are open is each window's own choice, made by [`visible_files`].
-pub fn tree_items(rows: Vec<TreeRow>, protected: &BTreeSet<String>) -> Vec<FileTreeItemView> {
+/// The rows a look into the folders `asked` found, as the page holds them, with the paths of those that are
+/// `protected`, and what became of each folder.
+pub fn tree_items(
+    rows: Vec<TreeRow>,
+    protected: &BTreeSet<String>,
+    asked: BTreeSet<String>,
+) -> (Vec<FileTreeItemView>, BTreeMap<String, FolderLook>) {
+    // A folder that is not among the rows is gone: nothing was found of it.
+    let is_there = |folder: &str| {
+        let has_row = |row: &TreeRow| row.kind == TreeRowKind::Folder && row.path == folder;
+        let is_closed = |row: &TreeRow| row.kind == TreeRowKind::Unreadable && folder_of(&row.path) == folder;
+        (folder.is_empty() || rows.iter().any(has_row)) && !rows.iter().any(is_closed)
+    };
+    let looks = asked.into_iter().map(|folder| {
+        let look = if is_there(&folder) { FolderLook::Read } else { FolderLook::Unreadable };
+        (folder, look)
+    });
+    let looks = looks.collect();
     let item = |row: TreeRow| {
         let (name, kind) = match row.kind {
-            TreeRowKind::Folder => (row.name, FileNodeKind::Folder { expanded: false }),
+            TreeRowKind::Folder => (row.name, FileNodeKind::Folder),
             TreeRowKind::File => (row.name, FileNodeKind::File),
             TreeRowKind::Omitted { count, more } => (format!("… +{count}"), FileNodeKind::Omitted { more }),
+            TreeRowKind::Unreadable => return None,
         };
         let protected = protected.contains(&row.path);
-        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected }
+        Some(FileTreeItemView { path: row.path, name, kind, dirty: false, protected })
     };
-    rows.into_iter().map(item).collect()
+    (rows.into_iter().filter_map(item).collect(), looks)
 }
 
-/// The rows a window that opened `expanded` sees: a listing also holds what other windows opened.
-fn visible_files(files: &[FileTreeItemView], expanded: &BTreeSet<String>) -> Vec<FileTreeItemView> {
-    let mut visible = Vec::new();
-    // Depth of the closed folder whose content is being passed over.
-    let mut closed: Option<u16> = None;
-    for item in files {
-        if closed.is_some_and(|depth| item.depth > depth) {
-            continue;
+/// The folder a row of this path lies in; the row of what is not listed lies in the one it names.
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// What a window sees that lists the files of `folder`: a look also holds what other windows opened.
+fn files_in(facts: &WorkspaceFacts, folder: &str) -> FilesState {
+    match facts.folders.get(folder) {
+        None | Some(FolderLook::Asked) => FilesState::Reading,
+        Some(FolderLook::Unreadable) => FilesState::Failed,
+        Some(FolderLook::Read) => {
+            FilesState::Listed(facts.files.iter().filter(|file| folder_of(&file.path) == folder).cloned().collect())
         }
-        closed = None;
-        let mut item = item.clone();
-        if let FileNodeKind::Folder { expanded: open } = &mut item.kind {
-            *open = expanded.contains(&item.path);
-            closed = (!*open).then_some(item.depth);
-        }
-        visible.push(item);
     }
-    visible
 }
 
 pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
@@ -216,11 +294,12 @@ pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
         },
         additions: change.additions,
         deletions: change.deletions,
+        seen: change.seen,
     };
     changes.into_iter().map(item).collect()
 }
 
-pub fn hunk_items(hunks: Vec<GitHunk>) -> Vec<UnifiedDiffHunkView> {
+pub fn hunks_with_omitted(hunks: Vec<GitHunk>) -> (Vec<UnifiedDiffHunkView>, usize) {
     let line = |(kind, text): (GitLineKind, String)| DiffLineView {
         kind: match kind {
             GitLineKind::Context => DiffLineKind::Context,
@@ -229,60 +308,68 @@ pub fn hunk_items(hunks: Vec<GitHunk>) -> Vec<UnifiedDiffHunkView> {
         },
         text,
     };
-    let hunk =
-        |hunk: GitHunk| UnifiedDiffHunkView { header: hunk.header, lines: hunk.lines.into_iter().map(line).collect() };
-    hunks.into_iter().map(hunk).collect()
+    let mut shown = Vec::new();
+    let mut omitted = 0_usize;
+    for hunk in hunks {
+        if let Some(missing) = hunk.omitted_lines() {
+            omitted = omitted.saturating_add(missing);
+        } else {
+            shown.push(UnifiedDiffHunkView { header: hunk.header, lines: hunk.lines.into_iter().map(line).collect() });
+        }
+    }
+    (shown, omitted)
 }
 
 /// What the workspace page reads besides the window's own choices.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct WorkspaceSources<'a> {
     /// What was read of the workspace's files and changes.
     pub facts: Option<&'a WorkspaceFacts>,
-    /// The terminal leases the window may use.
-    pub terminals: &'a [ResourceLease],
-    /// Leases whose terminal a PTY backend confirmed is running.
-    pub running: &'a std::collections::BTreeSet<codepuppy_contracts::primitives::LeaseId>,
+    /// The terminals the window may use.
+    pub terminals: Vec<feature_workspace::TerminalTabView>,
 }
 
-/// The full workspace page of a window. A terminal shows as running only when a PTY backend
-/// confirmed it; a lease no backend took is shown as not running, never as a live shell.
+/// The one of `terminals` that `window` shows: the one it chose while that is there, and otherwise the
+/// first.
+pub fn selected_terminal(
+    window: &WorkspaceWindow,
+    terminals: impl Iterator<Item = LeaseId> + Clone,
+) -> Option<LeaseId> {
+    window.selected_terminal.filter(|chosen| terminals.clone().any(|lease| lease == *chosen)).or_else(|| {
+        let mut terminals = terminals;
+        terminals.next()
+    })
+}
+
+/// The full workspace page of a window.
 pub fn page_props(
     directory: Option<&CanonicalDirectory>,
     window: &WorkspaceWindow,
     sources: WorkspaceSources<'_>,
     pane: Option<&codepuppy_preview::PaneSnapshot>,
 ) -> feature_workspace::ViewProps {
-    let WorkspaceSources { facts, terminals, running } = sources;
+    let WorkspaceSources { facts, terminals } = sources;
     let mut props = feature_workspace::ViewProps::for_directory(directory.cloned());
     props.tab = window.tab;
-    props.selected_file.clone_from(&window.selected_file);
+    props.files_shown = window.files_shown;
+    props.folder.clone_from(&window.folder);
+    props.review_shown = window.review_shown;
     props.selected_change.clone_from(&window.selected_change);
     if let Some(facts) = facts {
-        props.files = visible_files(&facts.files, &window.expanded_folders);
+        props.files = files_in(facts, &window.folder);
         props.changes.clone_from(&facts.changes);
         if let Some(change) = &window.selected_change {
             props.hunks = facts.hunks.get(change).cloned().unwrap_or_default();
+            props.omitted_diff_lines = facts.hunks_omitted.get(change).copied().unwrap_or(0);
         }
     }
-    props.terminals = terminals
-        .iter()
-        .enumerate()
-        .map(|(index, lease)| feature_workspace::TerminalTabView {
-            lease: lease.clone(),
-            title: format!("{}", index + 1),
-            running: running.contains(&lease.lease_id),
-        })
-        .collect();
-    let leases = || terminals.iter().map(|lease| lease.lease_id);
-    let chosen = window.selected_terminal.filter(|chosen| leases().any(|lease| lease == *chosen));
-    props.selected_terminal = chosen.or_else(|| leases().next());
+    props.selected_terminal = selected_terminal(window, terminals.iter().map(|terminal| terminal.lease.lease_id));
+    props.terminals = terminals;
     props.preview = preview_pane(pane);
+    let shown = pane.and_then(|pane| pane.current()).map(|shown| &shown.resource);
+    props.shows_source = shown.is_some() && window.source_of.as_ref() == shown;
     props
 }
-
-/// Lines of what a save changes that a page shows, of each kind.
-const DRAFT_DIFF_LINES: usize = 200;
 
 /// Whether what `pane` shows is the text of a file, which can be edited.
 pub fn shows_text(pane: &codepuppy_preview::PaneSnapshot) -> bool {
@@ -298,16 +385,31 @@ pub fn shows_text(pane: &codepuppy_preview::PaneSnapshot) -> bool {
     }
 }
 
+fn changed_part(part: ChangedPart) -> UnifiedDiffHunkView {
+    let line = |(change, text)| {
+        let kind = match change {
+            LineChange::Stays => DiffLineKind::Context,
+            LineChange::Goes => DiffLineKind::Removed,
+            LineChange::Comes => DiffLineKind::Added,
+        };
+        DiffLineView { kind, text }
+    };
+    let [old, new] = part.begins;
+    UnifiedDiffHunkView { header: format!("@@ -{old} +{new} @@"), lines: part.lines.into_iter().map(line).collect() }
+}
+
 /// Adds to `props` what the window is in the middle of: the folder it chooses, the files it changed and
-/// has not saved, and the edit of `shown`, the file its preview is on.
+/// has not saved with those `left` so by a window that closed, and the edit of `shown`, the file its preview is on.
 pub fn show_work(
     props: &mut feature_workspace::ViewProps,
     directory: &CanonicalDirectory,
     work: &WindowWork,
+    left: BTreeSet<String>,
     shown: Option<&DraftKey>,
+    shown_revision: Option<FileRevision>,
 ) {
     props.switching = work.line == TypedLine::Folder;
-    props.auto_save = match work.save {
+    props.auto_save = match work.save_for(shown, shown_revision) {
         SaveState::None => AutoSaveStatus::Off,
         SaveState::Saving => AutoSaveStatus::Saving,
         SaveState::Saved => AutoSaveStatus::Saved,
@@ -315,26 +417,37 @@ pub fn show_work(
         SaveState::Unconfirmed => AutoSaveStatus::Unconfirmed,
     };
     let of_folder = work.drafts.iter().filter(|(key, draft)| key.directory == *directory && draft.is_changed());
-    let changed: BTreeSet<&str> = of_folder.map(|(key, _)| key.path.as_str()).collect();
-    for file in &mut props.files {
-        file.dirty = changed.contains(file.path.as_str());
+    let changed: BTreeSet<String> = of_folder.map(|(key, _)| key.path.clone()).chain(left).collect();
+    if let FilesState::Listed(files) = &mut props.files {
+        let listed_files: BTreeSet<&str> =
+            files.iter().filter(|file| file.kind == FileNodeKind::File).map(|file| file.path.as_str()).collect();
+        let listed_folders: BTreeSet<&str> =
+            files.iter().filter(|file| file.kind == FileNodeKind::Folder).map(|file| file.path.as_str()).collect();
+        let (dirty_folders, missing) = missing_unsaved_entries(&props.folder, &listed_files, &listed_folders, &changed);
+        for file in files.iter_mut() {
+            file.dirty = match file.kind {
+                FileNodeKind::Folder => dirty_folders.contains(&file.path),
+                FileNodeKind::File => changed.contains(&file.path),
+                FileNodeKind::Omitted { .. } => false,
+            };
+        }
+        for (path, name) in missing {
+            files.push(FileTreeItemView { path, name, kind: FileNodeKind::File, dirty: true, protected: false });
+        }
     }
     props.draft = shown.and_then(|key| Some((key, work.drafts.get(key)?))).map(|(key, draft)| {
-        let (gone, new) = draft.changed_lines(DRAFT_DIFF_LINES);
-        let line = |kind| move |text| DiffLineView { kind, text };
+        let parts = draft.changed_parts();
+        let incomparable = parts.is_none();
         DraftView {
             path: key.path.clone(),
             lines: draft.listed().map(|(index, text)| (index, text.to_owned())).collect(),
             line_count: draft.line_count(),
             selected: (work.line == TypedLine::File(key.clone())).then(|| draft.selected()),
             changed: draft.is_changed(),
-            saving: work.save == SaveState::Saving,
+            saving: work.is_saving(),
             problem: draft.error().map(draft_problem),
-            diff: gone
-                .into_iter()
-                .map(line(DiffLineKind::Removed))
-                .chain(new.into_iter().map(line(DiffLineKind::Added)))
-                .collect(),
+            diff: parts.unwrap_or_default().into_iter().map(changed_part).collect(),
+            incomparable,
         }
     });
 }
@@ -342,28 +455,10 @@ pub fn show_work(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
-
     use super::*;
 
     #[test]
-    fn a_terminal_shows_as_running_only_once_its_backend_confirmed_it() {
-        let lease = |id: u64| ResourceLease {
-            lease_id: LeaseId::new(id),
-            owner: LeaseOwner::Application,
-            generation: LeaseGeneration::new(1),
-        };
-        let terminals = [lease(1), lease(2)];
-        let running: BTreeSet<LeaseId> = [LeaseId::new(2)].into();
-        let sources = WorkspaceSources { facts: None, terminals: &terminals, running: &running };
-        let props = page_props(None, &WorkspaceWindow::default(), sources, None);
-        let shown: Vec<(u64, bool)> =
-            props.terminals.iter().map(|tab| (tab.lease.lease_id.get(), tab.running)).collect();
-        assert_eq!(shown, [(1, false), (2, true)], "a lease no backend took is not a live shell");
-    }
-
-    #[test]
-    fn each_window_sees_the_folders_it_opened_itself() {
+    fn each_window_sees_the_files_of_the_folder_it_is_in() {
         let row = |path: &str, depth, kind| TreeRow {
             path: path.to_owned(),
             name: path.rsplit('/').next().unwrap().to_owned(),
@@ -372,23 +467,27 @@ mod tests {
         };
         let rows = vec![
             row("docs", 0, TreeRowKind::Folder),
-            row("docs/a.md", 1, TreeRowKind::File),
+            row("docs/", 1, TreeRowKind::Unreadable),
             row("src", 0, TreeRowKind::Folder),
             row("src/src", 1, TreeRowKind::Folder),
             row("src/src/main.rs", 2, TreeRowKind::File),
             row("src/", 1, TreeRowKind::Omitted { count: 3, more: true }),
             row("README.md", 0, TreeRowKind::File),
         ];
-        let files = tree_items(rows, &BTreeSet::from([String::from("src/src/main.rs")]));
+        let asked = ["", "docs", "src", "src/src", "gone"].map(str::to_owned).into();
+        let (files, folders) = tree_items(rows, &BTreeSet::from([String::from("src/src/main.rs")]), asked);
         let closed: Vec<&str> = files.iter().filter(|file| file.protected).map(|file| file.path.as_str()).collect();
         assert_eq!(closed, ["src/src/main.rs"]);
-        let seen = |expanded: &[&str]| -> Vec<String> {
-            let expanded = expanded.iter().map(|path| (*path).to_owned()).collect();
-            visible_files(&files, &expanded).into_iter().map(|item| item.path).collect()
+        let facts = WorkspaceFacts { files, folders, ..WorkspaceFacts::default() };
+        let seen = |folder: &str| match files_in(&facts, folder) {
+            FilesState::Listed(files) => files.into_iter().map(|item| item.name).collect(),
+            state => vec![format!("{state:?}")],
         };
-        assert_eq!(seen(&[]), ["docs", "src", "README.md"]);
-        assert_eq!(seen(&["src", "src/src"]), ["docs", "src", "src/src", "src/src/main.rs", "src/", "README.md"]);
-        assert_eq!(seen(&["src/src", "docs"]), ["docs", "docs/a.md", "src", "README.md"]);
-        assert_eq!(files[5].name, "… +3");
+        assert_eq!(seen(""), ["docs", "src", "README.md"]);
+        assert_eq!(seen("src"), ["src", "… +3"]);
+        assert_eq!(seen("src/src"), ["main.rs"]);
+        // One that cannot be read says so, one that is gone too, and one nobody looked into is awaited.
+        assert_eq!((seen("docs"), seen("gone")), (vec![String::from("Failed")], vec![String::from("Failed")]));
+        assert_eq!(seen("src/tests"), ["Reading"]);
     }
 }

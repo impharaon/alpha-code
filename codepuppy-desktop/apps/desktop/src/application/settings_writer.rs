@@ -5,9 +5,9 @@
 //! host drains when a window polls; until then every window keeps showing the last published
 //! snapshot.
 //!
-//! A window that queues several edits before it has seen its first one land would otherwise
-//! submit them all against the same, now stale, revision. The writer remembers what each window's
-//! last commit produced and uses it as the base of the next edit that still names the old one.
+//! A window may change the same setting again while the first change waits: it is written once, as the last one has it,
+//! and both end as that did. What an edit is made to, when the window has not been shown its last one
+//! yet, is the settings domain's to say ([`codepuppy_settings::ShownTo`]).
 //!
 //! Every edit is numbered in the order it was made, refused ones included: an edit the full queue
 //! refused is known before the older ones ahead of it have landed, and the number is what tells
@@ -21,83 +21,129 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use codepuppy_contracts::entities::WindowId;
-use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
+use codepuppy_engine::configuration::InEffect;
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityEditError, CapabilityEditService, DomainError as SettingsError,
+    CapabilityDocument, CapabilityEditError, CapabilityEditService, ClashingPlace, DomainError as SettingsError,
 };
 use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use super::HostError;
-use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
+use super::memory_worker::MemorySyncOutcome;
+use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view, set_new_chat_model};
 use crate::composition::local::MemoryContext;
 use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, TaskSubmitError, WriteGate};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
 
-/// One queued settings action of one window.
+/// What a window has written into the settings.
+#[derive(Debug)]
+pub enum SettingsEdit {
+    /// What their page asks for.
+    Page(SettingsAction),
+    /// The model new chats start on, which the page of the models offers.
+    NewChatModel(String),
+}
+
+/// One queued settings edit of one window.
 #[derive(Debug)]
 pub struct WriteJob {
     pub window: WindowId,
     /// The authority the window showed when the user acted.
     pub base: Option<SettingsAuthority>,
-    pub action: SettingsAction,
+    pub edit: SettingsEdit,
 }
 
-/// What a queued action did, for the window that asked.
+/// What a queued edit did, for the window that asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteDone {
     pub window: WindowId,
     /// The edit's place among every edit handed to the writer.
     pub seq: u64,
+    /// The row of the page that says how it went; the page itself does for `None`.
+    pub row: Option<&'static str>,
     pub effect: SettingsEffect,
+    /// Whether `memory-context/` was brought into sync with the committed or reloaded memory settings.
+    pub memory_sync: Option<MemorySyncOutcome>,
 }
 
-/// The writer's own state: the queue it writes through and the per-window chain of commits.
+/// Outcome of one job on the settings writer lane.
+#[derive(Clone, Debug)]
+struct WriteOutcome {
+    effect: SettingsEffect,
+    memory_sync: Option<MemorySyncOutcome>,
+}
+
+/// The window an accepted edit is of, its number and its row ([`WriteDone`]).
+type Edit = (WindowId, u64, Option<&'static str>);
+
+/// What the writer writes through.
 struct WriterState {
     service: Arc<DesktopSettings>,
-    /// window → (the base revision its last commit was queued against, what that commit produced).
-    chain: BTreeMap<WindowId, (Option<RevisionToken>, SettingsAuthority)>,
     /// What running engines read of the memory; `None` until the composition connects it.
     context: Option<Arc<MemoryContext>>,
+}
+
+/// The changes a window made of one setting while none of them was written.
+#[derive(Default)]
+enum SameSetting {
+    /// The last of them.
+    Waits(Box<WriteJob>),
+    #[default]
+    Begun,
+    Ended(WriteOutcome),
 }
 
 impl WriteDone {
     /// An edit that did not reach the disk as far as anyone knows, for `reason`: it was not accepted, or the
     /// writer ended before it. The next edit names the revision the window shows, so one that did
     /// commit is never overwritten blind.
-    const fn refused((window, seq): (WindowId, u64), reason: HostError) -> WriteDone {
-        WriteDone { window, seq, effect: SettingsEffect::Refused(reason) }
+    const fn refused((window, seq, row): Edit, reason: HostError) -> WriteDone {
+        WriteDone { window, seq, row, effect: SettingsEffect::Refused(reason), memory_sync: None }
     }
 }
 
 impl WriterState {
-    fn run(&mut self, job: WriteJob) -> SettingsEffect {
-        let named = job.base.as_ref().map(|base| base.revision.clone());
-        let stored = self.service.shared_snapshot().ui.as_ref().map(|ui| ui.revision.clone());
-        let base = match self.chain.get(&job.window) {
-            // The window has not shown its own last commit yet: build on what it produced. What the window
-            // names may be what is stored once more, as after a clear: then that commit is gone.
-            Some((from, produced)) if *from == named && stored != named => Some(produced.clone()),
-            _ => job.base,
+    fn run(&self, job: WriteJob) -> WriteOutcome {
+        let shown = self.service.shown_to(job.window, job.base);
+        let effect = match &job.edit {
+            SettingsEdit::Page(action) => apply(&self.service, shown, action),
+            SettingsEdit::NewChatModel(reference) => set_new_chat_model(shown, reference),
         };
-        let (effect, produced) = apply(&self.service, base.as_ref(), &job.action);
-        if let Some(produced) = produced {
-            self.chain.insert(job.window, (named, produced));
-        }
-        // Whether and how much memory goes along holds for engines that run already. A choice they do
-        // not hear of did not take effect, and making it again tries again.
+        // Whether and how much memory goes along holds for engines that run already. Both a memory setting
+        // edit and a Reload (external hand-edit) refresh `memory-context/` and report whether engines heard it.
         let carries = matches!(
-            job.action,
-            SettingsAction::SetMemoryInject(_) | SettingsAction::SetMemoryMaxItems(_) | SettingsAction::Repair
+            &job.edit,
+            SettingsEdit::Page(action) if action.sets_memory() || *action == SettingsAction::Reload
         );
-        let context = self.context.as_ref().filter(|_| carries && matches!(effect, SettingsEffect::Committed { .. }));
-        match context.map(|context| context.refresh()) {
-            Some(Err(failure)) => SettingsEffect::Refused(SettingsError::Unwritten(failure).into()),
-            _ => effect,
-        }
+        let can_sync = match &effect {
+            SettingsEffect::Committed { .. } => true,
+            SettingsEffect::Read => self.service.shared_snapshot().ui.is_some(),
+            SettingsEffect::Refused(_) => false,
+        };
+        let memory_sync = self.context.as_ref().filter(|_| carries && can_sync).map(|context| {
+            let (seq, res) = context.refresh_numbered();
+            MemorySyncOutcome { seq, result: res.map_err(|failure| SettingsError::Unwritten(failure).into()) }
+        });
+        WriteOutcome { effect, memory_sync }
+    }
+
+    /// Writes what `same` has by now, unless an earlier one of these changes did.
+    fn run_same(&self, same: &Mutex<SameSetting>) -> WriteOutcome {
+        let lock = || same.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = std::mem::replace(&mut *lock(), SameSetting::Begun);
+        let outcome = match first {
+            SameSetting::Waits(job) => self.run(*job),
+            SameSetting::Ended(outcome) => outcome,
+            // The worker ended on it.
+            SameSetting::Begun => {
+                WriteOutcome { effect: SettingsEffect::Refused(HostError::Interrupted), memory_sync: None }
+            }
+        };
+        *lock() = SameSetting::Ended(outcome.clone());
+        outcome
     }
 }
 
@@ -105,16 +151,13 @@ impl WriterState {
 pub type DesktopCapabilities = CapabilityEditService<CapabilityConfigFileStore>;
 
 /// The capability document as the windows edit it. A window's text is its own draft; what is known here
-/// is the stored text it is compared with and the revision it was typed over. Reads and saves run on a
-/// background lane, never here.
+/// is the stored text it is compared with. Reads and saves run on a background lane, never here.
 #[derive(Default)]
 pub struct CapabilityDesk {
     /// `None` until the composition connects the editor: no page then offers one.
     service: Option<Arc<DesktopCapabilities>>,
     /// The document as last read; `None` until a window asked for it.
     stored: Option<Result<CapabilityDocument, CapabilityEditError>>,
-    /// window → the revision its text was typed over, once the stored document moved on from it.
-    typed_over: BTreeMap<WindowId, RevisionToken>,
     /// The texts on their way to the disk.
     saving: Vec<(WindowId, String)>,
 }
@@ -128,28 +171,40 @@ impl CapabilityDesk {
         self.service.clone()
     }
 
-    /// The document with `typed`, the text of the window it is shown in.
-    pub fn view(&self, typed: Option<&String>) -> Option<CapabilityDocumentView> {
+    /// The document with `typed`, the text of the window it is shown in, which met `clashes` when it was saved.
+    /// What is stored counts from `in_effect` on.
+    pub fn view(
+        &self,
+        typed: Option<&String>,
+        clashes: &[ClashingPlace],
+        in_effect: InEffect,
+    ) -> Option<CapabilityDocumentView> {
         let saving = typed.is_some_and(|typed| self.saving.iter().any(|(_, text)| text == typed));
         let file = self.service.as_ref()?.ports().path();
-        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, file))
+        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, clashes, file, in_effect))
     }
 
-    /// The document was read again. Every window of `typing` has a text of its own: it stays an edit of
-    /// what that window showed when it was typed, so saving it over anything newer is a conflict.
-    pub fn read(
-        &mut self,
-        found: Result<CapabilityDocument, CapabilityEditError>,
-        typing: impl IntoIterator<Item = WindowId>,
-    ) {
-        let typing: Vec<WindowId> = typing.into_iter().collect();
-        self.typed_over.retain(|window, _| typing.contains(window));
-        if let Some(Ok(before)) = &self.stored {
-            for window in typing {
-                self.typed_over.entry(window).or_insert_with(|| before.revision.clone());
-            }
+    /// Whether what was last read has no effect: the engine goes on with the last one it could use.
+    pub fn is_broken(&self) -> bool {
+        match &self.stored {
+            None => false,
+            Some(Ok(stored)) => !stored.is_usable,
+            Some(Err(_)) => true,
         }
+    }
+
+    /// The document was read again.
+    pub fn read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>) {
         self.stored = Some(found);
+    }
+
+    /// The text of the document, which is what is typed over; the reason why there is none while none was read.
+    pub fn stored(&self) -> Result<&str, HostError> {
+        match &self.stored {
+            None => Err(SettingsError::Write(SettingsWriteError::ReadFailed).into()),
+            Some(Err(error)) => Err(error.clone().into()),
+            Some(Ok(stored)) => Ok(&stored.text),
+        }
     }
 
     /// Whether an earlier text of `window` is still on its way.
@@ -157,23 +212,14 @@ impl CapabilityDesk {
         self.saving.iter().any(|(saving, _)| *saving == window)
     }
 
-    /// Takes `text` of `window` for saving and returns the revision it is an edit of; the reason why there
-    /// is none while no document it could be an edit of was read.
-    pub fn begin_save(&mut self, window: WindowId, text: &str) -> Result<RevisionToken, HostError> {
-        let shown = match &self.stored {
-            None => return Err(SettingsError::Write(SettingsWriteError::ReadFailed).into()),
-            Some(Err(error)) => return Err(error.clone().into()),
-            Some(Ok(stored)) => stored.revision.clone(),
-        };
-        let base = self.typed_over.get(&window).cloned().unwrap_or(shown);
-        self.saving.push((window, text.to_owned()));
-        Ok(base)
+    /// `text` of `window` is on its way to the disk.
+    pub fn begin_save(&mut self, window: WindowId, text: String) {
+        self.saving.push((window, text));
     }
 
-    /// The save of `window` ended, however it did. Its text is an edit of the document read since.
+    /// The save of `window` ended, however it did.
     pub fn save_ended(&mut self, window: WindowId) {
         self.saving.retain(|(saving, _)| *saving != window);
-        self.typed_over.remove(&window);
     }
 
     /// Forgets the document and every edit of it; the editor stays connected.
@@ -184,10 +230,11 @@ impl CapabilityDesk {
 
 /// The host's handle on the background writer.
 pub struct SettingsWriter {
-    /// Each accepted edit is known by its window and number.
-    lane: SerialLane<SettingsEffect, (WindowId, u64)>,
-    /// The writer's chain of commits; only the lane's worker uses it, one job at a time.
+    lane: SerialLane<WriteOutcome, Edit>,
+    /// Only the lane's worker uses it, one job at a time.
     state: Arc<Mutex<WriterState>>,
+    /// The last changes of each setting a window made.
+    same: BTreeMap<(WindowId, &'static str), Arc<Mutex<SameSetting>>>,
     /// Refusals of jobs the lane did not accept.
     local: Vec<WriteDone>,
     /// The number of the last edit handed over.
@@ -201,7 +248,8 @@ impl SettingsWriter {
     pub fn start(service: Arc<DesktopSettings>, writes: Arc<WriteGate>) -> SettingsWriter {
         SettingsWriter {
             lane: SerialLane::start_behind("codepuppy-settings-writer", QUEUE_CAPACITY, Some(writes)),
-            state: Arc::new(Mutex::new(WriterState { service, chain: BTreeMap::new(), context: None })),
+            state: Arc::new(Mutex::new(WriterState { service, context: None })),
+            same: BTreeMap::new(),
             local: Vec::new(),
             seq: 0,
             capability: CapabilityDesk::default(),
@@ -222,24 +270,64 @@ impl SettingsWriter {
     /// Queues `job` and returns its number. Never waits for a commit; a full or stopped writer refuses the
     /// job.
     pub fn submit(&mut self, job: WriteJob) -> u64 {
-        let edit = (job.window, self.number_edit());
+        let row = match &job.edit {
+            SettingsEdit::Page(action) => action.saving_row(),
+            SettingsEdit::NewChatModel(_) => None,
+        };
+        let edit = (job.window, self.number_edit(), row);
         let state = Arc::clone(&self.state);
-        let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
-        if let Err(refused) = self.lane.submit(edit, run) {
+        let accepted = match row {
+            None => {
+                // It may be of several settings: what is changed after it stays after it.
+                self.same.retain(|(window, _), _| *window != job.window);
+                self.lane.submit(edit, move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job))
+            }
+            Some(row) => {
+                let known = self.same.entry((job.window, row)).or_default();
+                if !matches!(*known.lock().unwrap_or_else(PoisonError::into_inner), SameSetting::Waits(_)) {
+                    *known = Arc::default();
+                }
+                let of_all = Arc::clone(known);
+                // Held until the change is in it, for the writer may be at it at once.
+                let mut same = known.lock().unwrap_or_else(PoisonError::into_inner);
+                let write = move || state.lock().unwrap_or_else(PoisonError::into_inner).run_same(&of_all);
+                let accepted = self.lane.submit(edit, write);
+                if accepted.is_ok() {
+                    *same = SameSetting::Waits(Box::new(job));
+                }
+                accepted
+            }
+        };
+        if let Err(refused) = accepted {
             self.local.push(WriteDone::refused(refused.meta, refused.reason.into()));
         }
         edit.1
     }
 
+    /// Has the settings read once more behind the edits before it: another program may have written them. A full or
+    /// stopped writer leaves what is known. `window` is where the user is.
+    pub fn read_again(&mut self, window: WindowId) {
+        let state = Arc::clone(&self.state);
+        let job = WriteJob { window, base: None, edit: SettingsEdit::Page(SettingsAction::Reload) };
+        let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
+        let look = (window, self.number_edit(), None);
+        self.lane.submit(look, run).ok();
+    }
+
     /// What `ended` and the refusals since the last drain did, in the order the edits were made.
-    fn settled(&mut self, ended: Vec<LaneOutcome<SettingsEffect, (WindowId, u64)>>) -> Vec<WriteDone> {
+    fn settled(&mut self, ended: Vec<LaneOutcome<WriteOutcome, Edit>>) -> Vec<WriteDone> {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().map(|outcome| match outcome {
-            LaneOutcome::Completed { meta: (window, seq), result: effect } => WriteDone { window, seq, effect },
+            LaneOutcome::Completed { meta: (window, seq, row), result: WriteOutcome { effect, memory_sync } } => {
+                WriteDone { window, seq, row, effect, memory_sync }
+            }
             LaneOutcome::Aborted { meta } => WriteDone::refused(meta, HostError::Interrupted),
             LaneOutcome::NotBegun { meta } => WriteDone::refused(meta, TaskSubmitError::WorkerStopped.into()),
         }));
         ready.sort_by_key(|done| done.seq);
+        if self.lane.pending() == 0 {
+            self.same.clear();
+        }
         ready
     }
 

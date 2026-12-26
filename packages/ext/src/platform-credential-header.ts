@@ -16,7 +16,7 @@
 // 错误消息不含路径与任何文件内容。
 
 import { codepuppyBootstrap, type CodePuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
-import { readCodePuppyCredential } from "../../util/src/codepuppy-credentials"
+import { readCodePuppyCredential, refreshCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
 import { LoadAPIKeyError } from "@ai-sdk/provider"
 import { FILE_REF } from "@opencode/plugin/alpha-cloud-authority"
 import { isPlatformProvider } from "./platform-output-cap"
@@ -54,6 +54,29 @@ export function platformRequestCredentialHeader(input: {
   const base = platform.modelProxyBaseURL
   const under = !!base && isUnderBase(input.requestURL, base)
   return platformCredentialHeader({ providerBaseURL: under ? base : undefined, platform, readFile: input.readFile })
+}
+
+/**
+ * 睡眠醒来后第一次续期常因网络还没恢复而落空,主进程 30 秒后再试(codepuppy-account `renewal.rs` 的 `PAUSE_MS`)。等得到这第二次,
+ * 长回合才不会断在睡眠上;再久就照旧以具名错误结束这一轮。
+ */
+const RENEWAL_PATIENCE_MS = 75_000
+const LOOK_MS = 100
+
+/**
+ * 平台请求发出前的凭据,只问主进程一处:先拉一次此刻的整表(拉不到 ⇒ 用手上这张)。那一项在而为空 ⇒ 它已过期、续期在路上
+ * (`managed_engine.rs` 的 `CredentialSources::table`),等续期推来的那一张;没有那一项 ⇒ 没有谁会给出,立即抛。
+ */
+export async function currentPlatformRequestCredentialHeader(
+  input: { requestURL: string; platform?: Platform; signal?: AbortSignal; patienceMs?: number },
+): Promise<string | undefined> {
+  const platform = input.platform ?? codepuppyBootstrap().platform
+  if (!platform.modelProxyBaseURL || !isUnderBase(input.requestURL, platform.modelProxyBaseURL)) return undefined
+  await refreshCodePuppyCredentials().catch(() => undefined)
+  const until = performance.now() + (input.patienceMs ?? RENEWAL_PATIENCE_MS)
+  while (readCredential(platform.credentialRef, readCodePuppyCredential) === "" && !input.signal?.aborted && performance.now() < until)
+    await new Promise((resolve) => setTimeout(resolve, LOOK_MS))
+  return platformRequestCredentialHeader({ requestURL: input.requestURL, platform })
 }
 
 /** 同源(协议、主机不分大小写且末尾一个点不算、默认端口不算)且路径按段以平台节点的路径开头(`/v1x` 不算 `/v1` 之下)。 */

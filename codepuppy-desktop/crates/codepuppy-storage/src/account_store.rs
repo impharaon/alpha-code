@@ -5,8 +5,8 @@
 //!   key store the write is refused, so a sign-in lives in memory only for this run and a BYOK
 //!   edit is refused; plaintext login credentials are never written.
 //! - `Pkce` is the short-lived pending browser sign-in (ADR-017): owner-only JSON, single use.
-//! - `EnvFile` is the user's own `KEY=VALUE` secrets file: owner-only, read like the desktop
-//!   baseline reads it.
+//! - `EnvFile` is the user's own hand-written `KEY=VALUE` secrets file: read-only on startup
+//!   (and removed on a data clear); the app never writes plaintext `codepuppy.env`.
 //! - The last login discovery is an ordinary, rebuildable cache (`{"schema_version":1,...}`).
 //!
 //! Every write is atomic with a file and a directory sync. Reads change nothing: an unreadable
@@ -18,13 +18,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(test)]
+use codepuppy_account::UnavailableSealer;
 use codepuppy_account::{
     AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialSlot,
     CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, Persisted, PkceChallengeState,
-    PlatformPurposeScope, Ports, RestoredAccount, StoredAuth, TokenPurpose,
+    PlatformPurposeScope, Ports, RestoredAccount, SealError, ServiceAt, StoredAuth, TokenPurpose,
 };
-#[cfg(test)]
-use codepuppy_account::{SealError, UnavailableSealer};
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
@@ -38,6 +38,10 @@ use crate::io::{WriteHardening, classify, read_raw, write_durable};
 const ENVELOPE_VERSION: u64 = 1;
 /// Version of the discovery cache.
 const DISCOVERY_SCHEMA: u64 = 1;
+/// Version of the note about a sign-in that is over.
+const OVER_SCHEMA: u64 = 1;
+/// Below the state folder, so it can be written where the credentials cannot be: `{"v":1,"epoch":<epoch>}`.
+const OVER_FILE: &str = "signed-out.json";
 /// Purpose name of the archive credential inside a sealed auth record.
 const ARCHIVE_PURPOSE: &str = "archive";
 
@@ -53,6 +57,7 @@ pub struct CredentialReadReport {
 #[derive(Clone)]
 pub struct CredentialFileStore {
     auth: PathBuf,
+    over: PathBuf,
     pkce: PathBuf,
     byok: PathBuf,
     env: PathBuf,
@@ -75,6 +80,7 @@ impl CredentialFileStore {
     ) -> Self {
         Self {
             auth: layout.path(LayoutKey::Auth).to_path_buf(),
+            over: layout.path(LayoutKey::State).join(OVER_FILE),
             pkce: layout.path(LayoutKey::Pkce).to_path_buf(),
             byok: layout.path(LayoutKey::ByokKeys).to_path_buf(),
             env: layout.path(LayoutKey::EnvFile).to_path_buf(),
@@ -102,14 +108,22 @@ impl CredentialFileStore {
         serde_json::to_vec(&envelope).map_err(|_| MutationFailure::definite(StorageFailure::Other))
     }
 
-    fn opened(&self, bytes: &[u8]) -> Option<Value> {
-        let envelope: Value = serde_json::from_slice(bytes).ok()?;
-        if envelope.get("v")?.as_u64()? != ENVELOPE_VERSION {
-            return None;
+    fn opened(&self, bytes: &[u8]) -> Result<Value, SealError> {
+        let envelope: Value = serde_json::from_slice(bytes).map_err(|_| SealError::Unreadable)?;
+        let is_ours = envelope.get("v").and_then(Value::as_u64) == Some(ENVELOPE_VERSION);
+        let sealed = envelope.get("enc").filter(|_| is_ours).and_then(Value::as_str).and_then(decode_base64);
+        let plaintext = self.sealer.open(&sealed.ok_or(SealError::Unreadable)?)?;
+        serde_json::from_slice(&plaintext).map_err(|_| SealError::Unreadable)
+    }
+
+    /// The stored provider keys, for a change that writes all of them. A file nobody can open holds none, as when a start
+    /// restores them; one that cannot be read, or not without the key store, may hold some.
+    pub fn read_keys(&self) -> Result<ByokKeyTable, StorageFailure> {
+        let RawReadOutcome::Bytes(bytes) = read_raw(&self.byok)? else { return Ok(ByokKeyTable::default()) };
+        match self.opened(&bytes) {
+            Err(SealError::Unavailable) => Err(StorageFailure::KeyStoreUnavailable),
+            opened => Ok(opened.ok().as_ref().and_then(decode_byok).unwrap_or_default()),
         }
-        let sealed = decode_base64(envelope.get("enc")?.as_str()?)?;
-        let plaintext = self.sealer.open(&sealed).ok()?;
-        serde_json::from_slice(&plaintext).ok()
     }
 
     /// Reads every credential file once. Nothing is created, renamed, repaired or deleted.
@@ -129,9 +143,9 @@ impl CredentialFileStore {
         let env = read(LayoutKey::EnvFile, &self.env);
         let discovery = read(LayoutKey::DiscoveredEndpoints, &self.discovery);
         let mut unreadable = |key: LayoutKey| report.unreadable.push(key);
-        let mut restored = RestoredAccount::default();
+        let mut restored = RestoredAccount { over_before: self.over_before(), ..RestoredAccount::default() };
         if let Some(bytes) = auth {
-            match self.opened(&bytes).as_ref().and_then(decode_auth) {
+            match self.opened(&bytes).ok().as_ref().and_then(decode_auth) {
                 Some(stored) => restored.auth = Some(stored),
                 None => unreadable(LayoutKey::Auth),
             }
@@ -143,7 +157,7 @@ impl CredentialFileStore {
             }
         }
         if let Some(bytes) = byok {
-            match self.opened(&bytes).as_ref().and_then(decode_byok) {
+            match self.opened(&bytes).ok().as_ref().and_then(decode_byok) {
                 Some(keys) => restored.byok = keys,
                 None => unreadable(LayoutKey::ByokKeys),
             }
@@ -162,6 +176,20 @@ impl CredentialFileStore {
         }
         report.restored = restored;
         report
+    }
+
+    fn over_before(&self) -> Option<AccountEpoch> {
+        match read_raw(&self.over).ok()? {
+            RawReadOutcome::Bytes(bytes) => decode_over(&bytes),
+            RawReadOutcome::Missing => None,
+        }
+    }
+
+    /// The sign-in the note was about is not there any more. A note that stays is about no later one.
+    fn forget_note(&self, slot: CredentialSlot) {
+        if slot == CredentialSlot::Auth {
+            self.remove(&self.over).ok();
+        }
     }
 
     fn remove(&self, path: &Path) -> Persisted {
@@ -187,13 +215,21 @@ impl Ports for CredentialFileStore {
             }
             CredentialRecord::ByokKeys(keys) => self.sealed(&encode_byok(keys))?,
             CredentialRecord::Pkce(pending) => encode_pkce(pending),
-            CredentialRecord::EnvAllowlist(secrets) => encode_env(secrets)?,
         };
-        write_durable(self.path(slot), &bytes, slot.confidentiality(), self.hardening.as_ref())
+        write_durable(self.path(slot), &bytes, slot.confidentiality(), self.hardening.as_ref())?;
+        self.forget_note(slot);
+        Ok(())
     }
 
     fn clear(&self, slot: CredentialSlot) -> Persisted {
-        self.remove(self.path(slot))
+        self.remove(self.path(slot))?;
+        self.forget_note(slot);
+        Ok(())
+    }
+
+    fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted {
+        let note = json!({ "v": OVER_SCHEMA, "epoch": epoch.get() }).to_string();
+        write_durable(&self.over, note.as_bytes(), Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 
     fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted {
@@ -264,6 +300,7 @@ fn encode_auth(
         })),
         "edition": edition.map(edition_wire),
         "refresh_token": table.refresh_token().map(|token| token.expose_secret().clone()),
+        "received_at_ms": table.received_at().map(|at| at.epoch_millis()),
         "tokens": tokens,
     })
 }
@@ -287,8 +324,15 @@ fn decode_auth(value: &Value) -> Option<StoredAuth> {
         tokens.insert(purpose, AccessToken::new(access, expires_at).ok()?);
     }
     let refresh = Redacted::new(value.get("refresh_token")?.as_str()?.to_owned());
-    let table = CredentialTable::from_stored(tokens, refresh).ok()?;
+    let received_at = value.get("received_at_ms").and_then(Value::as_i64).map(UtcTimestamp::from_epoch_millis);
+    let table = CredentialTable::from_stored(tokens, refresh, received_at).ok()?;
     Some(StoredAuth { epoch: AccountEpoch::new(value.get("epoch")?.as_u64()?), identity, edition, table })
+}
+
+fn decode_over(bytes: &[u8]) -> Option<AccountEpoch> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let is_known = value.get("v")?.as_u64()? == OVER_SCHEMA;
+    is_known.then(|| value.get("epoch")?.as_u64().map(AccountEpoch::new)).flatten()
 }
 
 fn encode_byok(keys: &ByokKeyTable) -> Value {
@@ -298,13 +342,21 @@ fn encode_byok(keys: &ByokKeyTable) -> Value {
             map.insert(provider.as_str().to_owned(), Value::String(key.expose_secret().clone()));
         }
     }
-    json!({ "keys": Value::Object(map) })
+    let services = keys.services().map(|(service, key)| {
+        json!({ "id": service.provider.as_str(), "address": service.address, "key": key.expose_secret() })
+    });
+    json!({ "keys": Value::Object(map), "services": services.collect::<Vec<_>>() })
 }
 
 fn decode_byok(value: &Value) -> Option<ByokKeyTable> {
     let mut keys = ByokKeyTable::default();
     for (provider, key) in value.get("keys")?.as_object()? {
         keys.set(ProviderId::new(provider.as_str()).ok()?, Redacted::new(key.as_str()?.to_owned())).ok()?;
+    }
+    for service in value.get("services")?.as_array()? {
+        let text = |name: &str| Some(service.get(name)?.as_str()?.to_owned());
+        let at = ServiceAt { provider: ProviderId::new(text("id")?).ok()?, address: text("address")? };
+        keys.set_service(at, Redacted::new(text("key")?)).ok()?;
     }
     Some(keys)
 }
@@ -334,32 +386,6 @@ fn decode_pkce(bytes: &[u8]) -> Option<PkceChallengeState> {
         Some(at) => Some(UtcTimestamp::from_epoch_millis(at.as_i64()?)),
     };
     Some(pending)
-}
-
-/// One `KEY=VALUE` line per secret. A value with surrounding blanks or quotes is wrapped in
-/// double quotes, which the reader strips again; a value with a line break has no line form and
-/// is refused.
-fn encode_env(secrets: &AllowedEnvSecrets) -> Result<Vec<u8>, MutationFailure<StorageFailure>> {
-    let mut text = String::new();
-    for name in secrets.names() {
-        let Some(value) = secrets.value(&name) else { continue };
-        let value = value.expose_secret();
-        if value.contains(['\n', '\r']) {
-            return Err(MutationFailure::definite(StorageFailure::Other));
-        }
-        let quoted = value.trim() != value || value.starts_with(['"', '\'']) || value.ends_with(['"', '\'']);
-        text.push_str(name.as_str());
-        text.push('=');
-        if quoted {
-            text.push('"');
-            text.push_str(value);
-            text.push('"');
-        } else {
-            text.push_str(value);
-        }
-        text.push('\n');
-    }
-    Ok(text.into_bytes())
 }
 
 /// Reads the file the way the desktop baseline loads it: blank lines and `#` comments are

@@ -12,15 +12,12 @@ import path from "node:path"
 
 import {
   CUA_DRIVER_PINS,
-  checkCuaRuntime,
-  cuaDriverSigningOptions,
   cuaRuntimeReusable,
-  finalizeCuaSignatures,
   installCuaDriver,
   writeCuaRuntimeStamp,
   type CuaDriverPin,
-  type CuaTarget,
-} from "../../scripts/build-cua-runtime"
+} from "../../../ext/scripts/build-cua-runtime"
+import { checkCuaRuntime, cuaDriverSigningOptions, finalizeCuaSignatures, type CuaTarget } from "../../../ext/scripts/cua-runtime-artifacts"
 
 const dirs: string[] = []
 afterEach(() => dirs.splice(0).forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })))
@@ -209,7 +206,7 @@ describe("cache reuse (cuaRuntimeReusable)", () => {
 describe("signing (DESIGN-computer-use §6)", () => {
   test("only Resources/cua-driver/cua-driver gets the cua entitlements and hardened runtime; the file grants Apple Events and nothing else", () => {
     const app = "/dist/mac-arm64/Code Puppy.app"
-    const entitlements = path.join(import.meta.dir, "..", "..", "resources", "cua-driver-entitlements.plist")
+    const entitlements = path.join(import.meta.dir, "../../../ext/resources/cua-driver-entitlements.plist")
     expect(cuaDriverSigningOptions(`${app}/Contents/Resources/cua-driver/cua-driver`, app, entitlements)).toEqual({ entitlements, hardenedRuntime: true })
     for (const other of [`${app}/Contents/Resources/connector-launchers/node/bin/node`, `${app}/Contents/Resources/cua-driver/LICENSE`, `${app}/Contents/MacOS/Code Puppy`])
       expect(cuaDriverSigningOptions(other, app, entitlements)).toBeUndefined()

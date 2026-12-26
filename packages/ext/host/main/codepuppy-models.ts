@@ -274,8 +274,10 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
   const custom = readCustomProviderTruth(customProviderTruthPath(userDataPath), { readFileSync: fs.readFileSync, log: console.warn })
   for (const record of custom.ok ? custom.providers : []) {
     if (Object.prototype.hasOwnProperty.call(provider, record.id)) continue
-    const secret = customProviderSecretName(record.id)
-    if (!hasUsableKey(userDataPath, secret, platform.credential)) continue
+    // The key of this address where the host keeps one per address (native), else the one of the id (Electron).
+    const names = [customProviderSecretName(record.id, record.baseURL), customProviderSecretName(record.id)]
+    const secret = names.find((name) => hasUsableKey(userDataPath, name, platform.credential))
+    if (!secret) continue
     // REQ-228 #1420:只有用户在记录里显式声明的模型能看图(custom-provider-truth.ts `imageInput`);自定义地址上的同名模型
     // 不一定是 models.dev 里那一个,所以不猜。
     const models: Record<string, { name: string; modalities: InputModalities }> = {}

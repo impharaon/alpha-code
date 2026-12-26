@@ -26,7 +26,7 @@
 
 门禁不写死记录的日期或文件夹。T08、T12、候选包、T22、T24、T25 的回执由 [records.ts](records.ts) 按文件名查找，取唯一一份写着 `scope: native` 且没有被取代的记录。新记录接替旧记录时，旧的改为 `status: superseded`；两份同时有效、一份都没有或没写归属都失败。
 
-G4 R5 负责包与基础 I/O 限制。G5 按 Rust 引用核对 `apps/desktop/src/application.rs` 及 `application/` 生产代码中的别名和直接引用，复用 G4 的 std、tokio 模块判据，按 architecture.json 的 io_only_external_crates 补查 reqwest、rusqlite 等外部库引用。保留端口调用、适配器数据类型和测试代码。[g5-policy.ts](g5-policy.ts) 按裁决类型的取值识别应用层与绑定层自行裁决，换用其他类型重写的同一业务规则仍须人工审查。[g5-host.ts](g5-host.ts) 按 `use_cases!` 清单核对宿主：整个 `HostCore` 不得交给任何回执、闭包、别名、辅助函数或重导出；一个用例的状态只能在它自己的模块里写。经锁共享的服务（例如扩展宿主）仍须人工审查。[g5-owners.ts](g5-owners.ts) 核对默认模型与事件流的唯一属主，按类型、端口、方法和请求路径识别，不看函数或文件叫什么；[rust-types.ts](rust-types.ts) 为它沿局部变量、闭包、辅助函数、别名、再导出、宏和条件编译推出值的类型。显示默认值、列出全部模型、按给定的模型或用户点中的行查找都不算自选。模型的来源或事件流的接收者推不出类型时按违反报告，属主的类型或方法改名后也会失败。`codepuppy-models` 与 `codepuppy-engine` 内部怎样选、怎样登记模型不在这条规则内，由各自的测试证明。
+G4 R5 负责包与基础 I/O 限制。G5 按 Rust 引用核对 `apps/desktop/src/application.rs` 及 `application/` 生产代码中的别名和直接引用，复用 G4 的 std、tokio 模块判据，按 architecture.json 的 io_only_external_crates 补查 reqwest、rusqlite 等外部库引用。保留端口调用、适配器数据类型和测试代码。[g5-policy.ts](g5-policy.ts) 按裁决类型的取值识别应用层与绑定层自行裁决，换用其他类型重写的同一业务规则仍须人工审查。[g5-host.ts](g5-host.ts) 按 `use_cases!` 清单核对宿主：整个 `HostCore` 不得交给任何回执、闭包、别名、辅助函数或重导出；一个用例的状态只能在它自己的模块里写，别处只能只读引用，或调用该模块提供的方法。[g5-methods.ts](g5-methods.ts) 基于语法树（`readBody`，自动展开括号与借用接收者）核对 `HostCore` 的方法是否真的在连接用例：连同它调用的方法一起，只碰一个用例的归该用例，只碰内核的归内核，两者都不碰的不是宿主的方法。门禁按已审完的整文件清单 `LOOKED_THROUGH`（含其子模块）强制执行，拒绝在宏内或 `impl HostCore` 内展开隐藏宿主方法，并将逐方法审定结论（五选一：`violation` / `coordination of several domains` / `window` / `pure helper` / `not clear`）随 `(file, method, touchDigest)` 存于同文件 `REVIEWED_HINTS`；所触范围变动时摘要失效（在强制文件内直接失败，未列文件内于报告标 `void`）；沿历史追踪所有曾驻于 `LOOKED_THROUGH` 的方法，移入未列文件（含已提交移动）按名称报出，读取失败直接报错退出。运行 `bun scripts/native-architecture/g5-methods.ts [--compact]` 可输出覆盖 `src/application/` 全部生产文件的非门禁提示报告（按方法实际行域含自身前置注释、不含下一方法注释统计改动频次，`--compact` 低于 6,000 字符），并核对 `application/use_cases.rs` 与设计 §6.14 的全部 17 项宿主作用域一致。经锁共享的服务（例如扩展宿主）仍须人工审查。[g5-owners.ts](g5-owners.ts) 核对默认模型与事件流的唯一属主，按类型、端口、方法和请求路径识别，不看函数或文件叫什么；[rust-types.ts](rust-types.ts) 为它沿局部变量、闭包、辅助函数、别名、再导出、宏和条件编译推出值的类型。显示默认值、列出全部模型、按给定的模型或用户点中的行查找都不算自选。模型的来源或事件流的接收者推不出类型时按违反报告，属主的类型或方法改名后也会失败。`codepuppy-models` 与 `codepuppy-engine` 内部怎样选、怎样登记模型不在这条规则内，由各自的测试证明。
 
 原生检查针对自有 `codepuppy-desktop`。工作区之外的 `Cargo.toml` 不再按目录前缀放行，只有与固定上游清单完全一致的（路径，包名）才能通过。G1–G11、T08 与 T24 随 `bun scripts/native-architecture/check.ts` 默认一并执行。其中 G9、G10 核对已提交的回执与证据，不会重跑探针或候选包。静态检查只识别声明、锁文件闭包、源码模式与 G6/G7 能追踪的取值，读不懂的写法按未证明处理并失败，无法单独证明运行路径均合规；后续样板与迁移任务仍须提交真实运行正反证据。
 
@@ -37,14 +37,17 @@ G4 R5 负责包与基础 I/O 限制。G5 按 Rust 引用核对 `apps/desktop/src
 ```sh
 bun scripts/native-architecture/impact.ts --port codepuppy-settings::Ports::commit_document
 bun scripts/native-architecture/impact.ts --module codepuppy-settings
+bun scripts/native-architecture/impact.ts --task T15 --compact
 bun scripts/native-architecture/impact.ts --diff <git-ref>
 ```
 
-`--port` 给出定义者、使用者、提供者与装配方、允许依赖、受影响契约与测试目标、回退验证范围和原始依据，并把登记目标与源码观测分开列出差异。经 `super::`/`crate::`、通配或其他包再导出的名字按定义处归属；文件没有写出端口名、只有同名方法调用时列入 `consumer.unresolved` 与差异 `consumer-unresolved`，供人工核对，不静默丢弃。`--diff` 判定私有重排（只需本包测试，无需架构决定）、公开接口变化或依赖图变化（需要架构决定）。`review` 与判定类别相互独立：有公开接口变化就列出使用者、错误分支与黄金样本，有依赖图变化就列出依赖图，两者可同时出现。输出均为 JSON，携带输入版本和源码位置。
+`--task <T..>` 面向派发与集成（设计 §4.12 I-42/I-43），直接读取随受控快照导入的 [plan-tables.json](baseline/plan-tables.json)（来自协调仓的 `plan.md` 任务表、收敛批次、门禁表、模块覆盖核对与六项收敛表——从两列措辞分别派生实施、开工前置、联合验收与证据复用四种角色，不手抄第二份依赖图、不依赖本地存在协调仓），结合 Cargo 清单、模块与契约索引、端口真实调用及 `docs/verification/` 当期原生回执，按组返回 `revision / task / phase / prerequisites`（开工与联调分列）、`owner / write_paths / shared_files / integrator`、`applicable_gates / evidence / gaps`（区分样板门禁、本次适用检查、后续联调、候选待证与持续生效门禁；缺证与未传在途派发记录均列入 `gaps`）。传入 `--dispatch <json>` 时按记录对记录双向核对（覆盖同任务双写者、writer/branch/revision/paths，缺路径时明示以计划范围补齐，仅在记录具名有效移交 `(from, to, revision)` 时豁免）；仅传 `--active-tasks <T1,T2>` 时仅作静态对照返回 `static-only` 并保留缺口，绝不报 `disjoint`。未知任务、畸形/缺失派发文件或过期快照/记录修订均以非零退出码返回具体缺项与位置。`--compact` 输出不超过 40 行且不超过 6,000 字符的合法 JSON 且在 3 秒内完成；`handoffs` 逐行保留本任务作为交出方、接收方或消费方的每条接口移交（路径、当前写者、下一写者），其余 `shared_files` 列表与 `gaps` 只展开本任务范围并以计数加 `fullQuery` 提示。相关用例见 [impact-tasks.cases.ts](impact-tasks.cases.ts)。
+
+`--port` 给出定义者、允许边界、实际生产调用与装配模式（区分正式使用、仅记日志、仅构造未传入、无写入/拒绝、开发回退与仅测试接线，多层传递不重复计数）、实现者与委托分支、最终写者与落盘路径（按实际读到的写入原语记录，区分直接调用与声明态 `declared` 实现，覆盖一步封装如 `DocumentFile::commit`，明确标注 `compared: { file: true, sqlite: "not-compared" }`，检出同一文件目标的第二写者与跨属主错分区）、检查入口（门禁、能力与测试目标）、回退验证范围及来源版本。结论严格分为三类：`known`（已证实）、`unknown`（经宏、装箱或具名方法值、未列出的文件/外部写入、运行时 trait 分发、未解析接收者或不可读函数体而无法追完的路径，带 `file:line`，从不折算为“无使用者”或“允许”）与 `proven-wrong`（缺失定义、无生产使用者、仅测试接线、仅构造未传入、错误登记、未登记/未允许调用、第二最终写者、跨属主写错分区）；实际出现的调用从不自动转为授权。`--compact` 保持合法 JSON、保留契约名、去掉重复数据，每端口不超过 40 行且不超过 6,000 字符（移除 `--compact` 展开完整证据）。经 `super::`/`crate::`、通配或其他包再导出的名字按定义处归属；文件没有写出端口名、只有同名方法调用时列入 `consumer.unresolved` 与差异 `consumer-unresolved`，供人工核对，不静默丢弃。`--diff` 判定私有重排（只需本包测试，无需架构决定）、公开接口变化或依赖图变化（需要架构决定）。`review` 与判定类别相互独立：有公开接口变化就列出使用者、错误分支与黄金样本，有依赖图变化就列出依赖图，两者可同时出现。输出均为 JSON，携带输入版本和源码位置。相关正反例见 [impact-ports.cases.ts](impact-ports.cases.ts)。
 
 ## 更新基线
 
-[锁文件](baseline/source.lock.json) 记录协调仓库的已合并提交和十二个文件的摘要：五个原始规则输入、四个运行时输入和三个架构输入（设计 §6.8）。baseline 只存来源快照。原始规则或接口变动时先核对业务依据和行为证据，更新来源，合并后从本地仓库导入。不要手改快照或删除反例。日常检查不依赖兄弟仓和网络。
+[锁文件](baseline/source.lock.json) 记录协调仓库的已合并提交和十五个文件的摘要：五个原始规则输入、四个运行时输入、三个架构输入、两份权限输入以及由 `snapshot.ts` 从 `plan.md` 与 `design.md` §6.14 机械提取的 `plan-tables.json`（设计 §6.8、§4.12、§6.14）。baseline 只存来源快照。原始规则、计划表或接口变动时先核对业务依据和行为证据，更新来源，合并后从本地仓库导入。不要手改快照或删除反例。日常检查不依赖兄弟仓和网络。
 
 ```sh
 bun scripts/native-architecture/snapshot.ts "$DOCS_REPO" "$MERGED_COMMIT"

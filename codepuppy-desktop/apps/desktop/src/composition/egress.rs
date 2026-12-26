@@ -11,22 +11,20 @@
 //! Only on macOS does a fence keep a process from every other way out, so only there is anything sent
 //! through these proxies. Elsewhere it goes the way the user set up, their own proxy included (BR-06).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use codepuppy_contracts::entities::AccountEpoch;
+use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::primitives::Redacted;
-use codepuppy_contracts::storage::RawReadOutcome;
-use codepuppy_extensions::definition::{ConnectorEndpoint, connector_definitions};
 use codepuppy_models::classify_base_url;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyBindError, ProxyFence};
-use codepuppy_platform::{HostTarget, OsSecretSource, host_target};
-use codepuppy_storage::{CustomProvidersFileStore, ExtensionRuntimeSnapshotStore};
-use serde_json::Value;
+use codepuppy_platform::{HostTarget, OsSecretSource, PackageManagers, host_target};
+use codepuppy_storage::CustomProvidersFileStore;
 
 use super::account_link::AccountLink;
+use super::connectors::EngineConnectors;
 use super::engine::EngineStart;
-use crate::application::approval_desk::EgressDesk;
+use crate::application::approval_desk::{EgressDesk, TellEngine};
 use crate::runtime::StartFailure;
 
 /// The loopback proxy could not be opened.
@@ -108,15 +106,39 @@ impl EngineEgress {
         (order(fence) >= order(self.engine.current_fence())).then(|| self.engine.advance_fence(fence).len())
     }
 
-    /// Ends every lease and tunnel of the earlier account. Returns how many tunnels that revoked.
+    /// Ends every lease and tunnel of the earlier account, including terminal egress and "for this run"
+    /// passes. Returns how many engine tunnels that revoked.
     pub fn account_changed(&self, account_epoch: AccountEpoch) -> usize {
         let _moving = self.moving.lock().unwrap_or_else(PoisonError::into_inner);
-        self.engine.advance_fence(ProxyFence { account_epoch, ..self.engine.current_fence() }).len()
+        let revoked = self.engine.advance_fence(ProxyFence { account_epoch, ..self.engine.current_fence() }).len();
+        {
+            let mut opened = self.terminals_out.lock().unwrap_or_else(PoisonError::into_inner);
+            let fence = self.terminals.current_fence();
+            self.terminals
+                .advance_fence(ProxyFence { account_epoch, engine_generation: fence.engine_generation.next() });
+            *opened = None;
+        }
+        if let Some(desk) = self.desk() {
+            desk.account_changed(account_epoch);
+        }
+        revoked
     }
 
     /// What asks the user about the connections of the engine.
     pub fn desk(&self) -> Option<Arc<EgressDesk>> {
         self.listener.as_ref()?.desk()
+    }
+
+    /// The engine of `generation` hears by `tell` what becomes of the connections nobody had allowed.
+    pub fn speak_to(&self, generation: EngineGeneration, tell: TellEngine) {
+        if let Some(desk) = self.desk() {
+            desk.speak_to(&self.engine, generation, tell);
+        }
+    }
+
+    /// What the shells of the engines may have run outside their fence, reached over the proxy they leave through.
+    pub fn package_managers(&self) -> &PackageManagers {
+        self.engine.package_managers()
     }
 
     /// How the engine of `start` leaves: its proxy accepts connections, under the identity of that
@@ -127,6 +149,10 @@ impl EngineEgress {
         let fence = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
         self.advance(fence).ok_or_else(superseded)?;
         let Some(listener) = self.listener() else { return Ok(None) };
+        if let Some(desk) = listener.desk() {
+            // Nothing runs in this one yet.
+            desk.set_pass_basis(start.generation, None);
+        }
         let unavailable = || StartFailure::clean("engine-egress-unavailable");
         let port = listener.listen(&self.engine, fence).map_err(|NotListening| unavailable())?;
         let minted = self.engine.mint_engine_lease(fence).map_err(|error| match error {
@@ -136,17 +162,17 @@ impl EngineEgress {
         Ok(Some(WayOut { port, credential: minted.token }))
     }
 
-    /// Forgets everything the user allowed: the remembered sites, and what the terminals were let
-    /// through for once, whose connections end. What the engines were let through for once is their
-    /// account's and ends as that one changes. The document of the sites is written here, so this runs
-    /// before the data root is emptied. Not from a frame.
+    /// Forgets everything the user allowed: the remembered sites, every "for this run" egress pass,
+    /// and what the terminals were let through for once, whose connections end. The document of the
+    /// sites is written here, so this runs before the data root is emptied. Not from a frame.
     pub fn reset(&self) {
         if let Some(desk) = self.desk() {
-            desk.set_pass_basis(None);
+            desk.set_pass_basis(self.engine.current_fence().engine_generation, None);
             // A document that cannot be read allowed nothing.
             for record in desk.sites().unwrap_or_default() {
                 desk.forget_site(&record.site).ok();
             }
+            desk.clear_this_run();
         }
         let mut opened = self.terminals_out.lock().unwrap_or_else(PoisonError::into_inner);
         let fence = self.terminals.current_fence();
@@ -198,12 +224,12 @@ const HTTPS_PORT: u16 = 443;
 
 /// The destinations the engines of one data root are set up for: the static ones, the endpoints and
 /// model providers of the current account, the user's own model endpoints and the remote connectors
-/// they installed. Each source lies outside what a fenced engine can write, so no engine adds one.
+/// that are on. Each source lies outside what a fenced engine can write, so no engine adds one.
 pub struct EngineDestinations {
     pub account: Arc<AccountLink>,
     pub custom_providers: CustomProvidersFileStore,
-    /// The installed connectors, as the engine is given them.
-    pub extensions: ExtensionRuntimeSnapshotStore,
+    /// The proxy is part of the engine these run on, so it does not keep them. Without an engine there are none.
+    pub connectors: Weak<EngineConnectors>,
 }
 
 /// Where requests to `url` go. Only HTTPS to another computer counts, as when the user adds it.
@@ -215,33 +241,19 @@ fn destination(url: &str) -> Option<EgressDestination> {
     EgressDestination::new(host, if port.is_empty() { HTTPS_PORT } else { port.parse().ok()? }).ok()
 }
 
-/// The addresses of the remote connectors in a runtime snapshot.
-fn connector_urls(snapshot: &[u8]) -> Vec<String> {
-    let Ok(snapshot) = serde_json::from_slice::<Value>(snapshot) else { return Vec::new() };
-    let packages = snapshot.get("packages").and_then(Value::as_array).into_iter().flatten();
-    let entries = packages.filter_map(|package| package.get("entries")?.as_array()).flatten();
-    let declared: Vec<Value> = entries.filter_map(|entry| entry.get("entry").cloned()).collect();
-    let remote = connector_definitions(&declared, &[]).into_iter().filter_map(|connector| match connector.endpoint {
-        ConnectorEndpoint::Http { url, .. } => url,
-        ConnectorEndpoint::Stdio { .. } | ConnectorEndpoint::LocalApp { .. } | ConnectorEndpoint::Container { .. } => {
-            None
-        }
-    });
-    remote.collect()
-}
-
 impl KnownDestinations for EngineDestinations {
     /// A source that cannot be read names nothing: its destinations are asked about.
     fn knows(&self, asked: &EgressDestination) -> bool {
         if asked.port() == HTTPS_PORT && STATIC_HOSTS.contains(&asked.host()) {
             return true;
         }
-        let among = |urls: Vec<String>| urls.iter().any(|url| destination(url).as_ref() == Some(asked));
+        let is_it = |url: &str| destination(url).as_ref() == Some(asked);
+        let among = |urls: Vec<String>| urls.iter().any(|url| is_it(url));
         among(self.account.engine_addresses())
             || self.custom_providers.read_document().ok().flatten().is_some_and(|document| {
                 among(document.providers.into_iter().map(|provider| provider.base_url).collect())
             })
-            || matches!(self.extensions.read(), Ok(RawReadOutcome::Bytes(bytes)) if among(connector_urls(&bytes)))
+            || self.connectors.upgrade().is_some_and(|connectors| connectors.reaches(is_it))
     }
 }
 
@@ -249,6 +261,7 @@ impl KnownDestinations for EngineDestinations {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use codepuppy_contracts::entities::{EngineGeneration, EnginePurpose};
+    use serde_json::Value;
 
     use super::*;
     use crate::runtime::resource_registry::CancelFlag;
@@ -268,6 +281,7 @@ mod tests {
         let at = |host, port| Some(EgressDestination::new(host, port).unwrap());
         assert_eq!(destination("https://API.deepseek.com/v1"), at("api.deepseek.com", 443));
         assert_eq!(destination("https://models.example:8443?x=1"), at("models.example", 8443));
+        assert_eq!(destination("https://192.168.1.50:8443/v1"), at("192.168.1.50", 8443));
         for refused in ["http://models.example/v1", "https://localhost:8443", "https://[::1]/v1", "models.example", ""]
         {
             assert_eq!(destination(refused), None, "{refused}");

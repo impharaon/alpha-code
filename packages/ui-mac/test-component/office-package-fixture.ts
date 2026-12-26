@@ -5,7 +5,7 @@ import { mkdirSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { readPreinstallSeed, seedPackageFiles, type PreinstallSeedPackage } from "../src/main/first-party-seed"
 
-export const UI_MAC_RESOURCES = join(import.meta.dir, "../resources")
+export const UI_MAC_RESOURCES = join(import.meta.dir, "../../ext/resources")
 // 与 src/main/document-office-skills.ts 的 OFFICE_PACKAGE_ID / OFFICE_DOCS_SKILL 同值;那边的生产解析读的就是这两个,
 // installOfficePackage 之后经它解析不到会让 document-generation.test.ts 当场红。
 const OFFICE_PACKAGE = "package:office"

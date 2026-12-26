@@ -80,6 +80,7 @@ export function effectiveFor(
     caps: { managed: snapshot.managed, hardDeny },
     user: snapshot.user,
     fallback: snapshot.fallback,
+    packageLimits: snapshot.packageLimits,
   })
 }
 

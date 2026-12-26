@@ -4,8 +4,8 @@ import type { ConnectorLaunchFailure, PinnedFileDelivery } from "@opencode/util/
  * `client.ts` (classification at the source), `connection.ts` (start concurrency) and `index.ts` (background
  * reconnect). One definition of each rule; the re-taken files only call it.
  *
- *   · AC2  a start that fails names its cause: workspace_missing / dependency_missing / spawn_failed for a local
- *          server, handshake_timeout, auth, protocol, or the network layer Code Puppy's classifier attributes
+ *   · AC2  a start that fails names its cause: workspace_missing / dependency_missing / docker_missing /
+ *          docker_stopped / download_failed / spawn_failed for a local server, handshake_timeout, auth, protocol, or the network layer Code Puppy's classifier attributes
  *          (packages/schema/src/codepuppy-net-failure.ts) for a remote one; `transport` when no layer is attributed.
  *   · AC3  a failed remote server reconnects in the background after 30 s, doubling per consecutive failure up to
  *          10 min, reset by a success. Deterministic answers another attempt will not change (auth, policy,
@@ -47,6 +47,22 @@ export const nameStartFailure = <E extends object>(error: E, cause: StartFailure
 }
 export const namedStartFailure = (error: unknown): StartFailure | undefined =>
   typeof error === "object" && error !== null ? startFailures.get(error) : undefined
+
+/** #1563, #2000: the registered code of a launch that failed before its server ran. */
+export function launchFailureCode(failure: ConnectorLaunchFailure): StartFailure["code"] {
+  switch (failure.kind) {
+    case "dependency":
+      return "dependency_missing"
+    case "workspace":
+      return failure.reason === "missing" ? "workspace_missing" : "workspace_not_git" // a distinct reason, not a spawn failure
+    case "docker":
+      return failure.state === "not-installed" ? "docker_missing" : "docker_stopped"
+    case "download":
+      return "download_failed"
+    default:
+      return "spawn_failed"
+  }
+}
 
 const RECONNECT_CODES = new Set([
   "transport",

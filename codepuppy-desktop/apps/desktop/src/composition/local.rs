@@ -7,10 +7,11 @@
 //! domain what a decision releases and where it counts. The storage writes the documents the engine's
 //! fence and policy read, and the engine adapter says what the engine calls a project.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{
@@ -31,18 +32,19 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
-use codepuppy_platform::fence::{is_there, real_path};
+use codepuppy_platform::fence::{OfficeSockets, is_there, led_through, real_path};
+use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
-    restat_directory, xdg_environment,
+    own_folder, plan_directory, restat_directory, restat_within, user_folders, user_home,
 };
-use codepuppy_preview::{
-    AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
-};
+use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_settings::SettingsService;
 use codepuppy_storage::io::classify;
-use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, write_durable};
+use codepuppy_storage::{
+    ClearGate, PolicyJsonStores, RootWipeOutcome, RootWipePort, read_raw, relative_path, write_durable,
+};
 use codepuppy_workspace::{
     DirectoryRequest, DomainError as WorkspaceError, IdentityOptions, MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR,
     MEMORY_CONTEXT_LIMIT_FILE, MemoryCommitError, MemoryContextKey, MemoryPorts, MemoryScope, MemoryService,
@@ -50,7 +52,76 @@ use codepuppy_workspace::{
 };
 
 use super::engine::{DirectoryOpened, EngineDemand, LazyEngine};
+use super::free_places::{HOMEBREW, ToolPlaces, tool_homes};
 use super::{PlatformWriteHardening, SettingsPortsBox};
+
+/// Platform opened-root wiper bound to [`codepuppy_platform::RootOwnership`] when claimed.
+pub(crate) struct PlatformOwnedRootWiper(pub Option<codepuppy_platform::RootOwnership>);
+
+impl PlatformOwnedRootWiper {
+    fn translate(outcome: codepuppy_platform::system::wipe::OpenedRootWipeOutcome) -> RootWipeOutcome {
+        match outcome {
+            codepuppy_platform::system::wipe::OpenedRootWipeOutcome::Wiped { removed, remaining } => {
+                RootWipeOutcome::Wiped { removed, remaining }
+            }
+            codepuppy_platform::system::wipe::OpenedRootWipeOutcome::ForeignRoot => RootWipeOutcome::ForeignRoot,
+        }
+    }
+}
+
+impl RootWipePort for PlatformOwnedRootWiper {
+    fn wipe_root(&self, root: &Path) -> RootWipeOutcome {
+        Self::translate(codepuppy_platform::system::wipe::wipe_owned_root(root, self.0.as_ref()))
+    }
+
+    fn wipe_subpath(&self, root: &Path, relative: &Path) -> RootWipeOutcome {
+        Self::translate(codepuppy_platform::system::wipe::wipe_owned_subpath(root, relative, self.0.as_ref()))
+    }
+}
+
+fn normalize_root(root: &Path) -> PathBuf {
+    codepuppy_platform::directory_identity(root).map(|id| id.canonical).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn clear_gates() -> &'static Mutex<HashMap<PathBuf, Arc<ClearGate>>> {
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<ClearGate>>>> = OnceLock::new();
+    GATES.get_or_init(Mutex::default)
+}
+
+/// Returns the scoped [`ClearGate`] registered for `root` (creating a shared entry if none was bound yet).
+pub(crate) fn clear_gate_for_root(root: &Path) -> Arc<ClearGate> {
+    let key = normalize_root(root);
+    let mut table = clear_gates().lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(table.entry(key).or_default())
+}
+
+/// Keeps a host's [`ClearGate`] bound to its data root for the lifetime of the host.
+pub(crate) struct ClearGateRegistration {
+    root: PathBuf,
+    gate: Arc<ClearGate>,
+}
+
+impl Drop for ClearGateRegistration {
+    fn drop(&mut self) {
+        let mut table = clear_gates().lock().unwrap_or_else(PoisonError::into_inner);
+        if table.get(&self.root).is_some_and(|existing| Arc::ptr_eq(existing, &self.gate)) {
+            table.remove(&self.root);
+        }
+    }
+}
+
+/// Evicts cached login-shell exports from process memory when a data root is wiped.
+pub(crate) fn clear_cached_shell_env() {
+    super::login_shell::clear_cached();
+}
+
+/// Binds `gate` to `root` so background writers (`pinned-file`, `login-shell`) register with their
+/// name and scope at the same [`ClearGate`].
+pub(crate) fn register_clear_gate(root: &Path, gate: Arc<ClearGate>) -> ClearGateRegistration {
+    let key = normalize_root(root);
+    clear_gates().lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), Arc::clone(&gate));
+    ClearGateRegistration { root: key, gate }
+}
 
 /// The directory of every open workspace, as the host attached it. The preview adapter reads it on
 /// whatever thread the preview domain asks from.
@@ -105,24 +176,19 @@ impl LocalPreviewAuthority {
         if !stays_below(relative) {
             return Err(refused);
         }
-        // A file that is gone or closed to the user is not one this application refuses.
-        let contained = codepuppy_platform::resolve_contained_file(Path::new(root.as_str()), Path::new(relative))
-            .map_err(PreviewReadError::from)?;
-        let (real_root, real) = (contained.root, contained.file);
-        let root = CanonicalDirectory::new(real_root.to_string_lossy().into_owned()).map_err(|_| refused.clone())?;
-        let real_path = real.to_string_lossy().into_owned();
-        let name = real.file_name().map_or_else(|| relative.to_owned(), |name| name.to_string_lossy().into_owned());
+        // Path resolution, link containment, target-name classification and size checks run in the
+        // background reader, never on the frame; `name` is only a fallback for non-resolving test readers.
+        let real_path = Path::new(root.as_str()).join(relative).to_string_lossy().into_owned();
+        let name = Path::new(relative)
+            .file_name()
+            .map_or_else(|| relative.to_owned(), |name| name.to_string_lossy().into_owned());
         Ok(AuthorisedResource {
             fence: fence.clone(),
             location: Some(ResolvedLocation { root, real_path }),
             // A workspace file has no recorded digest: its bytes are shown as unverified.
             plan: ReadPlan::Bytes {
                 facts: ContentFacts { name, ..ContentFacts::default() },
-                integrity: ExpectedIntegrity {
-                    total_bytes: Some(contained.bytes),
-                    final_digest: None,
-                    chunk_digests: Vec::new(),
-                },
+                integrity: ExpectedIntegrity::default(),
             },
         })
     }
@@ -143,8 +209,9 @@ impl codepuppy_preview::Ports for LocalPreviewAuthority {
     }
 }
 
-/// The largest workspace file a preview of this host reads.
-pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest workspace file a preview of this host reads, as in the released client
+/// (`FILE_VIEWER_DOC_MAX_BYTES`, `packages/ui-mac/src/shared/file-viewer.ts`).
+pub const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The reader of the workspace files [`LocalPreviewAuthority`] authorises.
 pub fn workspace_file_reader() -> PlatformPreviewReader {
@@ -181,43 +248,87 @@ impl EngineProjects {
 /// and W12 of `packages/ext/host/main/process-fence-profile.ts`).
 const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
 
-/// The folders of a data root nobody a fence holds may read.
+/// What nobody a fence holds may read of a data root. Users export keys in the files of their shell. The runtime of
+/// the connectors is none of them: they are prepared and run in there, and nothing secret is kept in it
+/// (`plugin-package-v2-and-config-4layer`, §4.1).
 const CREDENTIAL_STORES: [LayoutKey; 4] =
-    [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+    [LayoutKey::Credentials, LayoutKey::Crashpad, LayoutKey::Partitions, LayoutKey::ShellEnv];
 
 /// `protected` with what the home of the user who runs this process keeps. It looks at the disk, so
 /// never from a frame.
 pub fn protected_for_user(protected: ProtectedRoots) -> ProtectedRoots {
-    let home = xdg_environment().ok().map(|user| user.home);
-    protected_for(protected, home.as_deref())
+    let home = user_home().ok();
+    protected_for(protected, home.as_deref(), &HOMEBREW)
 }
 
-/// `protected` with what its data roots, `home` and the pages of the wallet keep, each location also under the
-/// path it really has: a fence knows no other, and a folder of settings is often a link into a repository.
-fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoots {
+/// `protected` with what its data roots, `home`, the prefixes of `homebrew` and the pages of the wallet keep,
+/// each location also under the path it really has: a fence knows no other, and a folder of settings is often a
+/// link into a repository.
+fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&str]) -> ProtectedRoots {
     // The configuration every managed engine starts from, and the tool policy its extension goes by.
     let policy = format!("{}/data/opencode/{TOOL_POLICY_FOLDER}", relative_path(LayoutKey::Opencode));
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
     let credentials = CREDENTIAL_STORES.map(relative_path);
+    let config = home.and(user_folders().config).and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
+    let protected = config.iter().fold(protected, ProtectedRoots::with_config);
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
     let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
-        listed.with_home(home).with_command(home, is_there)
+        listed.with_home(home).with_own_files(home, &jobs_in_home(), |folder| Path::new(folder).is_dir())
+    });
+    let listed = homebrew.iter().fold(listed, |listed, prefix| match real_path(&format!("{prefix}/bin/brew")) {
+        Some(launcher) => listed.with_homebrew(prefix, &launcher, is_there),
+        None => listed,
     });
     let pages = web_view_storage().and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
-    pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
+    pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(led_through)
+}
+
+/// What is protected in a fence of the data root of `layout`, whose real folder is `data_root`, for the user whose
+/// home is `home` and around an engine that keeps its data in `engine_data`.
+pub(super) fn protected_in(
+    layout: &ResolvedDataLayout,
+    data_root: &CanonicalDirectory,
+    home: Option<&Path>,
+    engine_data: Option<&CanonicalDirectory>,
+) -> Option<ProtectedRoots> {
+    // A data root that is spelled another way still is this one.
+    let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
+    let roots = [Some(data_root.clone()), spelled.filter(|spelled| spelled != data_root)];
+    let listed = ProtectedRoots::new(roots.into_iter().flatten().collect());
+    Some(protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home, &HOMEBREW))
+}
+
+/// How long a fence waits for the folders the user granted.
+pub(super) const FOLDERS_ANSWER: Duration = Duration::from_secs(2);
+
+/// Which of `folders`, which the user granted, are open: those that still are what they were then, as `found`
+/// says, and what was new in the home, which was opened as itself and may be a file. One whose drive does not answer
+/// stays granted. What is known of it is its real path of that time, and a fence goes by real paths: whatever a link
+/// leads to by now is open by its own path or not at all.
+fn still_opened(
+    folders: &[CanonicalDirectory],
+    found: Vec<Option<Result<DirectoryStat, DirectoryStatFailure>>>,
+    listed: &ProtectedRoots,
+) -> impl Iterator<Item = CanonicalDirectory> {
+    folders.iter().zip(found).filter_map(|(folder, found)| match found {
+        Some(Ok(found)) => found.still_opened(folder.as_str(), listed),
+        Some(Err(_)) => (listed.is_right_in_home(folder.as_str()) && !listed.closes(folder)).then(|| folder.clone()),
+        None => (!listed.closes(folder)).then(|| folder.clone()),
+    })
 }
 
 /// The fence everything that works for the user in this data root starts from: it writes `scratch`,
-/// the temporary folders and `folders`, which the user granted. The data root, whose real folder is
-/// `data_root`, stays read-only, what is protected stays closed in every folder that is granted and
-/// the credential files are out of reach (ADR-051#sandbox). There is no way to the network in it yet.
+/// the temporary folders, `folders`, which the user granted, and what the package managers and the usual tools
+/// write. The data root, whose real folder is `data_root`, stays read-only but for the caches of the package
+/// managers, what is protected stays closed in every folder that is granted and the credential files are out of
+/// reach (ADR-051#sandbox). There is no way to the network in it yet.
 pub(super) fn data_root_fence(
     layout: &ResolvedDataLayout,
     folders: &[CanonicalDirectory],
     data_root: CanonicalDirectory,
     scratch: CanonicalDirectory,
 ) -> Option<FencePolicySpec> {
-    let home = xdg_environment().ok().map(|user| user.home);
+    let home = user_home().ok();
     data_root_fence_of(layout, folders, data_root, scratch, home.as_deref(), None)
 }
 
@@ -231,30 +342,32 @@ pub(super) fn data_root_fence_of(
     home: Option<&Path>,
     engine_data: Option<&CanonicalDirectory>,
 ) -> Option<FencePolicySpec> {
-    // A data root that is spelled another way still is this one.
-    let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
-    let roots = [Some(data_root.clone()), spelled.filter(|spelled| *spelled != data_root)];
-    let listed = ProtectedRoots::new(roots.into_iter().flatten().collect());
-    let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home);
+    let listed = protected_in(layout, &data_root, home, engine_data)?;
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
-    for folder in folders.iter().map(CanonicalDirectory::as_str) {
-        let found = restat_directory(folder).ok();
-        if let Some(folder) = found.and_then(|found| found.still_opened(folder, &listed))
-            && !writable_roots.contains(&folder)
-        {
+    // Both looks begin here, so that no drive is waited for longer than once.
+    let tools = home.and_then(tool_homes).map(ToolPlaces::seek);
+    let looked: Vec<_> = folders.iter().map(CanonicalDirectory::as_str).collect();
+    for folder in still_opened(folders, restat_within(&looked, FOLDERS_ANSWER), &listed) {
+        if !writable_roots.contains(&folder) {
             writable_roots.push(folder);
         }
     }
+    let open = tools.map(|tools| tools.open_in(layout, &listed, FOLDERS_ANSWER)).unwrap_or_default();
+    writable_roots.extend(open.caches);
+    let caches = own_folder(&data_root, relative_path(LayoutKey::PackageManagers));
+    let office_sockets = home.and_then(|home| OfficeSockets::of(Path::new(data_root.as_str()), home));
     Some(FencePolicySpec {
         writable_roots,
-        engine_storage: Vec::new(),
+        free_places: open.places,
+        engine_storage: caches.into_iter().collect(),
         scratch,
         protected: listed.configuration().iter().map(FenceTarget::from).collect(),
         desktop_data_root: Some(data_root),
         credential_stores: listed.credentials().iter().map(FenceTarget::from).collect(),
         loopback_egress_proxy_port: None,
         unix_sockets: Vec::new(),
+        office_sockets,
     })
 }
 
@@ -268,10 +381,18 @@ pub struct LocalDirectoryApprovals<'a> {
 
 impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-        restat_directory(requested_path)
+        plan_directory(requested_path)
     }
 
     fn grant_fence_directories(
+        &self,
+        _directories: &[CanonicalDirectory],
+        _fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        Ok(())
+    }
+
+    fn revoke_fence_directories(
         &self,
         _directories: &[CanonicalDirectory],
         _fence: &EpochFence,
@@ -287,6 +408,22 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
         let partition =
             partition_of(scope, self.account.as_ref()).ok_or(MutationFailure::definite(StorageFailure::Other))?;
         self.stores.save_rules(std::slice::from_ref(&partition), rules)
+    }
+
+    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
+        let partition = partition_of(scope, self.account.as_ref())?;
+        self.stores.has_rules_in(std::slice::from_ref(&partition), rules)
+    }
+
+    fn rollback_folder_rules(
+        &self,
+        scope: &ApprovalScope,
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let Some(partition) = partition_of(scope, self.account.as_ref()) else {
+            return Ok(());
+        };
+        self.stores.rollback_rules_in(std::slice::from_ref(&partition), rules)
     }
 }
 
@@ -331,6 +468,26 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         }
     }
 
+    fn revoke_fence_directories(
+        &self,
+        directories: &[CanonicalDirectory],
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        let running = self.engine.as_ref();
+        let closed =
+            running.map(|engine| engine.close_directories(fence.engine_generation, directories, FENCE_REVISION));
+        match closed.unwrap_or(DirectoryOpened::NoFence) {
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => {
+                self.local.revoke_fence_directories(directories, fence)
+            }
+            DirectoryOpened::Refused => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
+            DirectoryOpened::Unconfirmed => Err(MutationFailure::Ambiguous {
+                correlation_id: directories.first().map(|first| first.as_str().to_owned()).unwrap_or_default(),
+                cause: AmbiguousCause::Timeout,
+            }),
+        }
+    }
+
     fn persist_folder_rules(
         &self,
         scope: &ApprovalScope,
@@ -341,6 +498,20 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
             return Err(MutationFailure::definite(StorageFailure::Other));
         }
         self.local.stores.save_rules(&partitions, rules)
+    }
+
+    fn folder_rules_are_persisted(&self, scope: &ApprovalScope, rules: &[CapabilityRule]) -> Option<bool> {
+        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
+        self.local.stores.has_rules_in(&partitions, rules)
+    }
+
+    fn rollback_folder_rules(
+        &self,
+        scope: &ApprovalScope,
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let partitions = partitions_of(scope, self.local.account.as_ref(), self.engines.clone());
+        self.local.stores.rollback_rules_in(&partitions, rules)
     }
 }
 
@@ -466,6 +637,9 @@ pub struct MemoryContext {
     made_of: Mutex<Option<ReadMemories>>,
     /// Held for a whole refresh: the last one to run reads everything after every earlier one.
     writing: Mutex<()>,
+    /// Monotonic sequence number for every refresh execution or refusal on this `MemoryContext`,
+    /// so an older unread refresh result never overwrites a newer one.
+    sync_seq: AtomicU64,
 }
 
 impl MemoryContext {
@@ -477,8 +651,14 @@ impl MemoryContext {
         workspaces: Arc<DesktopWorkspaces>,
     ) -> Self {
         let folder = root.join(MEMORY_CONTEXT_DIR);
-        let (followed, made_of, writing) = (Mutex::default(), Mutex::default(), Mutex::default());
-        Self { folder, settings, memory, workspaces, followed, made_of, writing }
+        let (followed, made_of, writing, sync_seq) =
+            (Mutex::default(), Mutex::default(), Mutex::default(), AtomicU64::new(0));
+        Self { folder, settings, memory, workspaces, followed, made_of, writing, sync_seq }
+    }
+
+    /// Next monotonic sequence number for a refresh attempt or refusal on this context.
+    pub fn next_sync_seq(&self) -> u64 {
+        self.sync_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// `None` while the settings cannot be read: what the user wants is not known, so the files stay.
@@ -488,43 +668,56 @@ impl MemoryContext {
         Some(CarriedUnder { settings, open: open.into_iter().map(|open| (open.project, open.directory)).collect() })
     }
 
-    /// Whether the settings or the open projects changed since the last refresh or the last time this
-    /// was asked: the caller refreshes then. Reads no file.
-    pub fn take_due(&self) -> bool {
+    /// Whether the settings or the open projects changed since the last refresh that succeeded.
+    /// Reads no file and never advances `followed`.
+    pub fn is_due(&self) -> bool {
         let Some(now) = self.now() else { return false };
-        let mut followed = self.followed.lock().unwrap_or_else(PoisonError::into_inner);
-        if followed.as_ref() == Some(&now) {
-            return false;
-        }
-        *followed = Some(now);
-        true
+        self.followed.lock().unwrap_or_else(PoisonError::into_inner).as_ref() != Some(&now)
     }
 
     /// [`Self::refresh`], unless every memory in the files is stored as it was when they were made of it.
     /// The user edits and removes those in other programs too, where nobody tells of it. Off the frame
     /// only.
     pub fn refresh_if_edited(&self) -> Result<(), MutationFailure<StorageFailure>> {
+        self.refresh_if_edited_numbered().map_or(Ok(()), |(_, res)| res)
+    }
+
+    /// Like [`Self::refresh_if_edited`], returning the execution sequence number when a refresh ran.
+    pub fn refresh_if_edited_numbered(&self) -> Option<(u64, Result<(), MutationFailure<StorageFailure>>)> {
         let made_of = self.made_of.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let as_it_was = |(scope, at): &(MemoryScope, _)| self.memory.stored_revision(scope).ok() == *at;
-        if made_of.is_some_and(|made_of| made_of.iter().all(as_it_was)) { Ok(()) } else { self.refresh() }
+        if !self.is_due() && made_of.is_some_and(|made_of| made_of.iter().all(as_it_was)) {
+            None
+        } else {
+            Some(self.refresh_numbered())
+        }
     }
 
     /// Brings the files up to date with the memory and the settings as they are now. A file that says
     /// so already is not written again, and a data root with nothing to carry gets none. One that
     /// cannot be written keeps no other from being brought up to date. Off the frame only.
     pub fn refresh(&self) -> Result<(), MutationFailure<StorageFailure>> {
+        self.refresh_numbered().1
+    }
+
+    /// Like [`Self::refresh`], returning the monotonic sequence number minted under the refresh lock.
+    pub fn refresh_numbered(&self) -> (u64, Result<(), MutationFailure<StorageFailure>>) {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = self.next_sync_seq();
+        (seq, self.refresh_locked())
+    }
+
+    fn refresh_locked(&self) -> Result<(), MutationFailure<StorageFailure>> {
         let Some(now) = self.now() else { return Ok(()) };
-        *self.followed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now.clone());
         // Until all of it worked the files are not known to say what is stored.
         let made_of = |of| *self.made_of.lock().unwrap_or_else(PoisonError::into_inner) = of;
         made_of(None);
         let mut read = ReadMemories::new();
         let written = self.written_before()?;
         let mut scopes = BTreeMap::from([(MemoryContextKey::user_private(), Some(MemoryScope::UserPrivate))]);
-        let open = now.open.into_iter();
-        scopes
-            .extend(open.map(|(id, folder)| (MemoryContextKey::of_directory(&folder), Some(MemoryScope::Project(id)))));
+        for (id, folder) in &now.open {
+            scopes.insert(MemoryContextKey::of_directory(folder), Some(MemoryScope::Project(id.clone())));
+        }
         for key in written.iter().flatten() {
             scopes.entry(key.clone()).or_insert_with(|| project_of(key));
         }
@@ -548,6 +741,7 @@ impl MemoryContext {
             let outcomes: Vec<_> = files.iter().map(|(name, text)| self.write(name, text)).collect();
             outcomes.into_iter().collect::<Result<(), _>>()?;
         }
+        *self.followed.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
         made_of(Some(read));
         Ok(())
     }
@@ -612,13 +806,13 @@ mod tests {
         let root = DataRoot::new("/data").unwrap();
         let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
         let layout = layout.unwrap();
-        let listed = protected_for(ProtectedRoots::new(vec![CanonicalDirectory::new("/data").unwrap()]), None);
+        let listed = protected_for(ProtectedRoots::new(vec![CanonicalDirectory::new("/data").unwrap()]), None, &[]);
         let at = |path: &Path| ProtectedLocation::Subtree(path.to_str().unwrap().to_owned());
         let sorted = |mut listed: Vec<ProtectedLocation>| {
             listed.sort_unstable();
             listed
         };
-        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+        let stores = [LayoutKey::Credentials, LayoutKey::Crashpad, LayoutKey::Partitions, LayoutKey::ShellEnv];
         let pages = web_view_storage();
         assert_eq!(pages.is_some(), codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs);
         let mut closed: Vec<_> =
@@ -633,11 +827,66 @@ mod tests {
         assert_eq!(listed.configuration(), configuration);
     }
 
+    /// The drive of a folder the user granted may be away when an engine or a terminal starts.
+    #[test]
+    fn a_granted_folder_that_does_not_answer_stays_open_by_its_real_path_and_a_protected_one_closed() {
+        let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+        let listed = ProtectedRoots::new(vec![folder("/data")]).with_home(&folder("/home/u"));
+        let [silent, moved, missing, own] = ["/share/project", "/work/link", "/work/gone", "/data/engine"].map(folder);
+        let [new, file, linked, kept] =
+            ["new", "note.txt", "link", ".opencode"].map(|name| folder(&format!("/home/u/{name}")));
+        let elsewhere = || {
+            let canonical_dir = folder("/elsewhere");
+            Some(Ok(DirectoryStat { canonical_dir, device_id: 1, inode_id: 2, is_there: true }))
+        };
+        let is_missing = || Some(Err(DirectoryStatFailure::Missing));
+        let is_a_file = Some(Err(DirectoryStatFailure::Unreadable));
+        let found = vec![None, elsewhere(), is_missing(), None, is_missing(), is_a_file, elsewhere(), is_missing()];
+        let granted = [silent.clone(), moved, missing, own, new.clone(), file.clone(), linked, kept];
+        let open: Vec<_> = still_opened(&granted, found, &listed).collect();
+        assert_eq!(open, [silent, new, file]);
+    }
+
     #[test]
     fn only_paths_that_stay_below_their_root_are_relative() {
         assert!(stays_below("src/report.rs"));
         for refused in ["", "../etc/passwd", "/etc/passwd", "src/../../x", "./src"] {
             assert!(!stays_below(refused), "{refused}");
         }
+    }
+
+    #[test]
+    fn a_failed_memory_context_refresh_does_not_advance_followed() {
+        let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let stamp = own.as_str();
+        let dir = std::env::temp_dir().join(format!("cp-mem-ctx-followed-{stamp}"));
+        let layout = codepuppy_contracts::layout::DataRootLayout {
+            channel: codepuppy_contracts::layout::BuildChannel::Dev,
+            root: codepuppy_contracts::layout::DataRoot::new(dir.clone()).unwrap(),
+        };
+        let composed =
+            crate::compose(&layout, &codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let settings = Arc::new(SettingsService::new(SettingsPortsBox::new(Box::new(composed.settings))));
+        settings.reload().unwrap();
+        let memory = Arc::new(DesktopMemory::new(
+            MemoryPortsBox(Box::new(composed.memory)),
+            SharedClock(Arc::new(codepuppy_platform::SystemClock::new())),
+        ));
+        let workspaces = Arc::new(DesktopWorkspaces::new(
+            HostWorkspaces { folders: Arc::new(LexicalWorkspaces), pty: None },
+            IdentityOptions::default(),
+        ));
+        let context = MemoryContext::new(&dir, settings, memory, workspaces);
+        assert!(context.is_due(), "fresh context has not synced yet");
+
+        let blocker = dir.join(MEMORY_CONTEXT_DIR);
+        write_durable(&blocker, b"blocked", Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        assert!(context.refresh().is_err(), "refresh must fail while memory-context is a file");
+        assert!(context.is_due(), "failed refresh must not advance followed");
+
+        codepuppy_platform::own_files::remove_folder(&dir).unwrap();
+        context.refresh().unwrap();
+        assert!(!context.is_due(), "successful refresh advances followed");
+        codepuppy_platform::own_files::remove_folder(&dir).unwrap();
     }
 }

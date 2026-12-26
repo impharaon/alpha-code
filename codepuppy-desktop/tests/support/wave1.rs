@@ -32,7 +32,8 @@ use codepuppy_ui::Locale;
 use codepuppy_ui::host::Runtime;
 
 use crate::support::{
-    PLATFORM, TempRoot, catalog, environment, host_of, press, refresh, workspace, write_engine_models,
+    PLATFORM, TempRoot, catalog, environment, host_of, refresh, settle_writes, start_sign_in, workspace,
+    write_engine_models,
 };
 
 /// `support::clock()` starts here; issued tokens stay valid for an hour past it.
@@ -138,12 +139,14 @@ impl NativeWebViewBackend for NullWebViews {
 }
 
 pub fn issued(tag: &str) -> IssuedCredentials {
-    let expires_at = UtcTimestamp::from_epoch_millis(NOW_MS + HOUR_MS);
+    let (issued_at, expires_at) =
+        (UtcTimestamp::from_epoch_millis(NOW_MS), UtcTimestamp::from_epoch_millis(NOW_MS + HOUR_MS));
     let platform: BTreeMap<_, _> = PlatformPurposeScope::ROUTE_BUNDLE
         .into_iter()
         .map(|scope| (scope, AccessToken::new(Redacted::new(format!("{tag}-{}", scope.wire())), expires_at).unwrap()))
         .collect();
-    IssuedCredentials { platform, archive: None, refresh_token: Redacted::new(format!("{tag}-refresh")) }
+    let refresh_token = Redacted::new(format!("{tag}-refresh"));
+    IssuedCredentials { issued_at, platform, archive: None, refresh_token }
 }
 
 pub fn grant(tag: &str, edition: Edition, discovery: Option<DiscoveredEndpoints>) -> SignInGrant {
@@ -182,9 +185,11 @@ pub fn signed_out_config() -> HostConfig {
 
 /// A data root whose login credentials are sealed by [`ReversibleSealer`].
 pub fn sealed_composition(root: &TempRoot) -> Composition {
+    let sealer: Arc<dyn CredentialSealer> = Arc::new(ReversibleSealer);
     let composition =
-        compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, Arc::new(ReversibleSealer))
-            .unwrap();
+        compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, Arc::clone(&sealer))
+            .unwrap()
+            .with_package_sealer(sealer);
     write_engine_models(&composition, &[(PLATFORM, "fable")]);
     composition
 }
@@ -227,7 +232,8 @@ pub fn start(composition: &Composition, gateway: &Arc<ScriptedGateway>, extras: 
 /// authorize page received.
 pub fn browser_sign_in(rt: &mut Runtime<WindowShell>, gateway: &ScriptedGateway, button: &str, code: &str) {
     let opened = gateway.authorized.lock().unwrap().len();
-    press(rt, button);
+    start_sign_in(rt, button);
+    settle_writes(rt);
     assert_eq!(gateway.authorized.lock().unwrap().len(), opened + 1, "{button} opened the authorize page");
     let (_, nonce, challenge) = gateway.last_authorized();
     let outcome = host_of(rt).ingest_deep_link(&format!("codepuppy://auth/callback?state={nonce}&code={code}"));

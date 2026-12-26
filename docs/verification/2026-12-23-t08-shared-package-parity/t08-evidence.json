@@ -16,7 +16,7 @@
     "node": "v22.22.3"
   },
   "corpus": {
-    "definitions.json": "a1530fd78732611f971a7eef1d7d79b712a2d313403d53960292ff075c6cad53",
+    "definitions.json": "bb1245ce52ab7d2b6b16e53939aa344484efb5e09f6f80d5c9de910610244e9d",
     "conversions.json": "9ea2ec2c59fd9373e273c18ce409282da725461be2c12c2c206a9ef0c6fc9b07",
     "record-conversions.ts": "47fdb9f815e81e8ff55b40bd6d1fa86be14b8de004abbacda3e6f03176a8ba06"
   },
@@ -60,12 +60,6 @@
         "kernel": "accepts",
         "desktop": "Unreadable(materialization)",
         "why": "a linked folder has no captured tree to judge"
-      },
-      {
-        "case": "cloud task",
-        "kernel": "accepts",
-        "desktop": "Unreadable(entries)",
-        "why": "the shared contracts model no cloud component"
       },
       {
         "case": "Hangul beside Han",
@@ -241,7 +235,7 @@
       "callbackAddresses": 51,
       "conversions": 8,
       "staging": 2,
-      "namedDifferences": 10,
+      "namedDifferences": 9,
       "role": "a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact. It converts nothing and checks what the converter recorded"
     },
     "ext runtime snapshot reader": {

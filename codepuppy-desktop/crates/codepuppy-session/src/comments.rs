@@ -1,0 +1,354 @@
+//! What the user wrote on lines of the changes of a turn. It waits in the draft's window and goes behind the next
+//! message there, as the released client sends it (`stores/session-review-comments.ts`), and comes back with it when
+//! it does not arrive. A message that calls something goes without them: of what may be a call they stay until it is
+//! known that it was none, and are gone then unless they were changed meanwhile. Like a picked file they do not
+//! outlive the application.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::{
+    ChangeSide, CommentId, CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot, SentComment,
+};
+
+use crate::{DraftKey, SessionService, Snapshot, slash_call};
+
+/// What the user wrote on one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewComment {
+    pub id: CommentId,
+    /// Which of its texts this is.
+    revision: u32,
+    pub line: CommentedLine,
+    pub note: String,
+}
+
+/// How much of a comment its name says.
+const NAMED: usize = 24;
+
+impl ReviewComment {
+    /// What it is called over the message: its file, its line and how it begins.
+    pub fn label(&self) -> String {
+        let file = self.line.path.rsplit('/').next().unwrap_or_default();
+        let note = self.note.split_whitespace().collect::<Vec<_>>().join(" ");
+        let begins: String = note.chars().take(NAMED).collect();
+        let more = if begins.len() < note.len() { "…" } else { "" };
+        format!("{file}:{} · \"{}{more}\"", self.line.line, begins.trim_end())
+    }
+
+    pub(crate) fn is_same_revision(&self, other: &ReviewComment) -> bool {
+        (self.id, self.revision) == (other.id, other.revision)
+    }
+}
+
+/// A comment restored from a sent message so it can return above the composer during an edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RestoredComment {
+    pub(crate) line: CommentedLine,
+    pub(crate) note: String,
+}
+
+/// The comments a message takes along, each as it was then.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Claim {
+    taken: Vec<ReviewComment>,
+    /// Whether they really go with it: what looks like a call is only known once the engine was asked.
+    pub(crate) is_sure: bool,
+    /// Those about lines of an older turn.
+    outdated: BTreeSet<CommentId>,
+}
+
+impl Claim {
+    pub fn is_empty(&self) -> bool {
+        self.taken.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.taken.len()
+    }
+
+    pub(crate) fn taken(&self) -> &[ReviewComment] {
+        &self.taken
+    }
+
+    /// It without what went along with `other`.
+    pub(crate) fn without(&self, other: &Claim) -> Claim {
+        let is_there = |comment: &ReviewComment| other.is_sure && other.taken.iter().any(|sent| sent.id == comment.id);
+        Claim { taken: self.taken.iter().filter(|comment| !is_there(comment)).cloned().collect(), ..self.clone() }
+    }
+
+    /// How the model reads it, behind the other parts of its message.
+    pub(crate) fn part(&self) -> Option<PromptPartSnapshotV1> {
+        let told = self.taken.iter().map(|comment| told(comment, self.outdated.contains(&comment.id)));
+        joined(told.collect()).map(|text| PromptPartSnapshotV1::Text { text })
+    }
+}
+
+/// The claims of messages the engine has while it is not known whether they called something, by message.
+pub(crate) type OpenClaims = BTreeMap<MessageId, (DraftKey, Claim)>;
+
+fn joined(told: Vec<String>) -> Option<String> {
+    (!told.is_empty()).then(|| format!("{OPENS}\n{}\n{CLOSES}", told.join("\n")))
+}
+
+const OPENS: &str = "<review-comments>";
+const CLOSES: &str = "</review-comments>";
+
+pub(crate) fn is_comments(part: &PromptPartSnapshotV1) -> bool {
+    matches!(part, PromptPartSnapshotV1::Text { text } if text.starts_with(OPENS) && text.ends_with(CLOSES))
+}
+
+/// One comment, as the model reads it.
+fn told(ReviewComment { line, note, .. }: &ReviewComment, is_outdated: bool) -> String {
+    let CommentedLine { path, side, line: number, is_changed, text, excerpt, .. } = line;
+    let (side, change) = match side {
+        ChangeSide::New => ("new", "add"),
+        ChangeSide::Old => ("old", "del"),
+    };
+    let kind = if *is_changed { change } else { "context" };
+    let outdated = if is_outdated { ", outdated" } else { "" };
+    let mut told = vec![format!("- {path}:{number} ({side}, {kind}{outdated})"), format!("  > {text}")];
+    if let Some(excerpt) = excerpt {
+        // Nothing in the lines ends the fence around them.
+        let longest = excerpt.split(|sign| sign != '`').map(str::len).max().unwrap_or_default();
+        let fence = "`".repeat(longest.max(2) + 1);
+        told.push(format!("  hunk:\n  {fence}diff"));
+        told.extend(excerpt.split('\n').map(|line| format!("  {line}")));
+        told.push(format!("  {fence}"));
+    }
+    let mut lines = note.split('\n');
+    told.push(format!("  note: {}", lines.next().unwrap_or_default()));
+    told.extend(lines.map(|line| format!("    {line}")));
+    told.join("\n")
+}
+
+/// One comment parsed from a `<review-comments>` block with all metadata needed to display or restore it.
+struct ParsedComment {
+    sent: SentComment,
+    side: ChangeSide,
+    is_changed: bool,
+    excerpt: Option<String>,
+}
+
+/// The comments [`told`] wrote as `block`. `None` for anything else.
+fn read_parsed(block: &str) -> Option<Vec<ParsedComment>> {
+    let mut lines = block.split('\n').peekable();
+    let mut comments = Vec::new();
+    while let Some(place) = lines.next() {
+        let (place, kind) = place.strip_prefix("- ")?.strip_suffix(')')?.rsplit_once(" (")?;
+        let (path, number) = place.rsplit_once(':')?;
+        let (kind_head, is_outdated) = match kind.strip_suffix(", outdated") {
+            Some(head) => (head, true),
+            None => (kind, false),
+        };
+        let (side, is_changed) = match kind_head {
+            "new, add" => (ChangeSide::New, true),
+            "old, del" => (ChangeSide::Old, true),
+            "new, context" => (ChangeSide::New, false),
+            "old, context" => (ChangeSide::Old, false),
+            _ => (ChangeSide::New, true),
+        };
+        let text = lines.next()?.strip_prefix("  > ")?;
+        let mut said = lines.next()?;
+        let mut excerpt = None;
+        if said == "  hunk:" {
+            let fence = lines.next()?.strip_suffix("diff")?;
+            let mut hunk = Vec::new();
+            let mut closed = false;
+            for line in lines.by_ref() {
+                if line == fence {
+                    closed = true;
+                    break;
+                }
+                hunk.push(line.strip_prefix("  ").unwrap_or(line));
+            }
+            if !closed {
+                return None;
+            }
+            excerpt = Some(hunk.join("\n"));
+            said = lines.next()?;
+        }
+        let mut note = said.strip_prefix("  note: ")?.to_owned();
+        while let Some(more) = lines.next_if(|line| line.starts_with("    ")) {
+            note.extend(["\n", &more[4..]]);
+        }
+        let (path, text) = (path.to_owned(), text.to_owned());
+        let sent = SentComment { path, line: number.parse().ok()?, text, note, is_outdated };
+        comments.push(ParsedComment { sent, side, is_changed, excerpt });
+    }
+    Some(comments)
+}
+
+fn split_comments(text: &str) -> Option<(&str, Vec<ParsedComment>)> {
+    let block = text.strip_suffix(CLOSES)?.strip_suffix('\n')?;
+    // No line of a comment begins like the block does: the last one that does begins it.
+    let (before, block) = match block.rsplit_once(&format!("\n{OPENS}\n")) {
+        Some(parted) => parted,
+        None => ("", block.strip_prefix(OPENS)?.strip_prefix('\n')?),
+    };
+    Some((before, read_parsed(block)?))
+}
+
+/// What the user wrote in the message `text`, and the comments that went behind it. What only looks like those is
+/// something the user wrote.
+pub fn said(text: &str) -> (&str, Vec<SentComment>) {
+    match split_comments(text) {
+        Some((before, parsed)) => (before, parsed.into_iter().map(|c| c.sent).collect()),
+        None => (text, Vec::new()),
+    }
+}
+
+/// Like [`said`], restoring the [`CommentedLine`] details so the comments can return above the composer during edit.
+pub(crate) fn said_with_lines<'a>(text: &'a str, turn: &MessageId) -> (&'a str, Vec<RestoredComment>) {
+    match split_comments(text) {
+        Some((before, parsed)) => {
+            let restored = parsed
+                .into_iter()
+                .map(|ParsedComment { sent, side, is_changed, excerpt }| {
+                    let patch = Sha256Digest::hash_bytes(excerpt.as_deref().unwrap_or(&sent.text).as_bytes());
+                    let line = CommentedLine {
+                        path: sent.path,
+                        side,
+                        line: sent.line,
+                        is_changed,
+                        text: sent.text,
+                        excerpt,
+                        turn: turn.clone(),
+                        patch,
+                    };
+                    RestoredComment { line, note: sent.note }
+                })
+                .collect();
+            (before, restored)
+        }
+        None => (text, Vec::new()),
+    }
+}
+
+/// `submission` as it goes to what it calls: without the comments.
+pub(crate) fn without_comments(submission: &PromptSubmissionSnapshot) -> PromptSubmissionSnapshot {
+    let mut submission = submission.clone();
+    submission.parts.retain(|part| !is_comments(part));
+    submission
+}
+
+impl Snapshot {
+    /// What the user wrote on lines and did not send from the draft of `key`, in the order it was written.
+    pub fn comments_of(&self, key: &DraftKey) -> &[ReviewComment] {
+        self.comments.get(key).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The comments that go along with the next message from the draft of `key`, as the model reads them.
+    /// `is_outdated` says which lines are of an older turn. `None` without any.
+    pub fn comments_text(&self, key: &DraftKey, is_outdated: &dyn Fn(&CommentedLine) -> bool) -> Option<String> {
+        let comments = self.comments_of(key).iter();
+        let told: Vec<String> = comments.map(|comment| told(comment, is_outdated(&comment.line))).collect();
+        joined(told)
+    }
+
+    /// `parts` of a message from the draft of `key` with the comments behind them in place of those it had, and
+    /// which ones these are.
+    pub(crate) fn with_comments(
+        &self,
+        key: &DraftKey,
+        text: &str,
+        mut parts: Vec<PromptPartSnapshotV1>,
+        is_outdated: &dyn Fn(&CommentedLine) -> bool,
+    ) -> (Vec<PromptPartSnapshotV1>, Claim) {
+        let outdated = self.comments_of(key).iter().filter(|comment| is_outdated(&comment.line));
+        let outdated = outdated.map(|comment| comment.id).collect();
+        let claim = Claim { taken: self.comments_of(key).to_vec(), is_sure: slash_call(text).is_none(), outdated };
+        parts.retain(|part| !is_comments(part));
+        parts.extend(claim.part());
+        (parts, claim)
+    }
+
+    /// The comments of `claim` are over the composer of `key` no more, except what was changed since.
+    pub(crate) fn without_comments_of(&mut self, key: &DraftKey, claim: &Claim) {
+        let is_taken = |comment: &ReviewComment| {
+            claim.taken.iter().any(|taken| (taken.id, taken.revision) == (comment.id, comment.revision))
+        };
+        self.change_comments(key, |comments| comments.retain(|comment| !is_taken(comment)));
+    }
+
+    /// The comments of `claim` are over the composer of `key` again, before those written since.
+    pub(crate) fn comments_back(&mut self, key: &DraftKey, claim: &Claim) {
+        self.change_comments(key, |comments| {
+            let is_there = |taken: &&ReviewComment| comments.iter().any(|comment| comment.id == taken.id);
+            let back: Vec<_> = claim.taken.iter().filter(|taken| !is_there(taken)).cloned().collect();
+            comments.splice(..0, back);
+        });
+    }
+
+    pub(crate) fn clear_comments(&mut self, key: &DraftKey) {
+        self.comments.remove(key);
+    }
+
+    pub(crate) fn change_comments(&mut self, key: &DraftKey, change: impl FnOnce(&mut Vec<ReviewComment>)) {
+        let mut comments = self.comments.remove(key).unwrap_or_default();
+        change(&mut comments);
+        if !comments.is_empty() {
+            self.comments.insert(key.clone(), comments);
+        }
+    }
+}
+
+impl SessionService {
+    /// The user wrote `note` on `line`, for the next message from the draft of `key`.
+    pub fn comment(&mut self, key: &DraftKey, line: CommentedLine, note: String) -> CommentId {
+        self.comments_written += 1;
+        let id = CommentId(self.comments_written);
+        self.snapshot.change_comments(key, |comments| comments.push(ReviewComment { id, revision: 0, line, note }));
+        id
+    }
+
+    /// The comment `id` says `note` now.
+    pub fn rewrite_comment(&mut self, key: &DraftKey, id: CommentId, note: String) {
+        self.snapshot.change_comments(key, |comments| {
+            let written = comments.iter_mut().find(|comment| comment.id == id && comment.note != note);
+            if let Some(comment) = written {
+                comment.note = note;
+                comment.revision += 1;
+            }
+        });
+    }
+
+    pub fn remove_comment(&mut self, key: &DraftKey, id: CommentId) {
+        self.snapshot.change_comments(key, |comments| comments.retain(|comment| comment.id != id));
+    }
+
+    /// The engine has the message `message` from the draft of `key`, and with it what `claim` says.
+    pub(crate) fn comments_sent(&mut self, message: &MessageId, key: &DraftKey, claim: Claim) {
+        if claim.is_sure {
+            self.snapshot.without_comments_of(key, &claim);
+        } else if !claim.is_empty() {
+            self.open_claims.insert(message.clone(), (key.clone(), claim));
+        }
+    }
+
+    /// The answer to the message `message` says whether it called something; `None` when it says nothing. What was
+    /// called has no comments.
+    pub(crate) fn message_called(&mut self, message: &MessageId, called: Option<bool>) {
+        let Some(called) = called else { return };
+        let sent = self.snapshot.submissions.get_mut(message).map(|record| &mut record.comments);
+        if let Some(claim) = sent {
+            match called {
+                true => *claim = Claim::default(),
+                false => claim.is_sure = true,
+            }
+        }
+        if let Some((key, claim)) = self.open_claims.remove(message).filter(|_| !called) {
+            self.comments_sent(message, &key, Claim { is_sure: true, ..claim });
+        }
+    }
+
+    /// What was written in `since` is behind what there is.
+    pub(crate) fn comments_join(&mut self, since: BTreeMap<DraftKey, Vec<ReviewComment>>) {
+        for (key, comments) in since {
+            for ReviewComment { line, note, .. } in comments {
+                self.comment(&key, line, note);
+            }
+        }
+    }
+}

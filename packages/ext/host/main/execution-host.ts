@@ -83,6 +83,8 @@ export async function installExecutionHost(input: {
       decisions.set(origin, decision)
       return yield* Effect.promise(() => decision)
     })
+  // Each is for one command, whose tool call has an origin of its own.
+  const fences = new WeakMap<ExecutionOrigin, string>()
   const files: ExecutionLifecycleHost["files"] = (origin) =>
     Object.fromEntries(
       EXECUTION_FILE_METHODS.map((key) => [
@@ -131,22 +133,31 @@ export async function installExecutionHost(input: {
   }
   const host: ExecutionLifecycleHost = {
     decide,
+    within: (origin, profile) => void fences.set(origin, profile),
     files,
     fsUtil,
     spawner: (origin) =>
       make((command) =>
         Effect.gen(function* () {
           const decision = yield* decide(origin)
+          const fence = origin && fences.get(origin)
+          if (origin) fences.delete(origin)
           yield* Effect.promise(refreshPackageManagerEnvironment)
           const grants: ReturnType<typeof floor.grant>[] = []
           const project = (command: ChildProcess.Command): ChildProcess.Command => {
             if (command._tag === "PipedCommand")
               return ChildProcess.pipeTo(project(command.left), project(command.right), command.options)
-            if (decision.fenced) return command
+            const args = command.args.map((arg) => (Redacted.isRedacted(arg) ? Redacted.value(arg) : arg))
+            if (decision.fenced) {
+              if (fence === undefined) return command
+              const grant = floor.fence(command.command, args, fence)
+              grants.push(grant)
+              return ChildProcess.make(command.command, command.args, { ...command.options, env: { ...command.options.env, ...grant.environment } })
+            }
             const env = withEgressProxyEnv({ ...(command.options.extendEnv === false ? {} : process.env), ...command.options.env }, { NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY, ...input.originalProxyEnvironment })
             const grant = floor.grant(
               command.command,
-              command.args.map((arg) => (Redacted.isRedacted(arg) ? Redacted.value(arg) : arg)),
+              args,
               decision.rootSessionID,
               decision.callID,
             )

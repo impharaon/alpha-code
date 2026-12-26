@@ -17,13 +17,14 @@ import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../../.
 import { createCredentialRequester, publishAcknowledged } from "../../../../../../packages/ext/host/main/sidecar-credentials"
 import { assertExtPluginActive } from "../../../../../../packages/ext/host/main/sidecar-ext-ready"
 import { prewarmInitialLocation } from "../../../../../../packages/ext/host/main/sidecar-location-prewarm"
+import { startHeartbeat } from "../../../../../../packages/ext/host/main/sidecar-heartbeat"
 import { sidecarNativeSources } from "../../../../../../packages/ext/host/main/sidecar-native-sources"
 import { parseSidecarCommand, type StartCommand } from "../../../../../../packages/ext/host/main/sidecar-protocol"
 import { buildReadyMessage } from "../../../../../../packages/ext/host/main/sidecar-ready-message"
 import { stopSidecarEngine, type StoppableEngine } from "../../../../../../packages/ext/host/main/sidecar-stop"
 import { readRuntimeSnapshot } from "../../../../../../packages/ext/host/shared/extension-runtime-snapshot-read"
 import { createPackageManagerEnvironmentRequester, installPackageManagerEnvironment } from "../../../../../../packages/ext/host/shared/package-manager-environment"
-import { bindRuntimePluginHost, createRuntimePluginHost, runtimePluginRefusals } from "../../../../../../packages/plugin/src/codepuppy-runtime-plugins"
+import { bindRuntimePluginHost, createRuntimePluginHost } from "../../../../../../packages/plugin/src/codepuppy-runtime-plugins"
 import {
   installCodePuppyCredentialSource,
   installCodePuppyInlineConfigSource,
@@ -42,8 +43,10 @@ async function start(command: StartCommand) {
     const { paths } = bootstrap
     publishCodePuppyCredentials(command.credentials)
     installCodePuppyCredentialSource(() => credentials.pull())
+    const goesBy = startHeartbeat(post, paths.globalRoot)
     const snapshot = command.runtimeSnapshot ??
       readRuntimeSnapshot(paths.globalRoot) ?? { v: 1 as const, revision: 0, packages: [], projectTrust: [], enabledSkillDirs: [] }
+    goesBy(snapshot.revision)
     const hostCode = createHostCodeRequester(post)
     port.on("message", (event: { data: unknown }) => hostCode.receive(event.data as never))
     bindRuntimePluginHost(
@@ -98,7 +101,6 @@ async function start(command: StartCommand) {
     await ext
     await assertExtPluginActive(inProcess!, paths.initialDirectory, paths.extPlugin)
     post(buildReadyMessage(injection, prewarmed))
-    post({ type: "engine.heartbeat", refusals: runtimePluginRefusals() })
   } catch (error) {
     post({ type: "error", error: { message: error instanceof Error ? error.message : String(error) } })
     setImmediate(() => process.exit(1))

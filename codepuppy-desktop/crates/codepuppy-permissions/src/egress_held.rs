@@ -108,7 +108,7 @@ pub struct PassedDestination {
 pub fn summarize_passes<'a>(records: impl IntoIterator<Item = &'a EgressPassRecord>) -> Vec<PassedDestination> {
     let mut passes: BTreeMap<(String, u16), PassedDestination> = BTreeMap::new();
     for record in records {
-        let (host, port, at) = (record.host().to_owned(), record.port(), record.at());
+        let (host, port, at) = (record.host().to_owned(), record.port(), record.at().clone());
         let known = passes.entry((host.clone(), port)).or_insert_with(|| PassedDestination {
             host,
             port,

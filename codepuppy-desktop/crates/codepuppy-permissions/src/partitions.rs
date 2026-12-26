@@ -399,7 +399,7 @@ mod tests {
             assert_eq!(partitions_of(&passing, None, named("engine-1")), []);
         }
         let everywhere = partition_of(&ApprovalScope::User, None).unwrap();
-        assert_eq!(partitions_of(&ApprovalScope::User, None, named("engine-1")), [everywhere]);
+        assert_eq!(partitions_of(&ApprovalScope::User, None, named("engine-1")), [everywhere.clone()]);
         let without = partitions_of(&project("prj_1"), None, None);
         assert_eq!(without, [partition_of(&project("prj_1"), None).unwrap()], "the engine has no project for it");
 

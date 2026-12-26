@@ -458,9 +458,18 @@ impl FileReplacePort for TestGitStore {
             }
             Ok(meta) => {
                 let stamp = files.git_stamp(&target, &target);
-                let digest = (meta.len() <= SEEN_BYTES)
-                    .then(|| std::fs::read(&target).ok().map(|b| RevisionToken::of_bytes(&b)))
-                    .flatten();
+                let digest = std::fs::File::open(&target).ok().and_then(|mut f| {
+                    let mut hasher = codepuppy_contracts::primitives::Sha256Hasher::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        match std::io::Read::read(&mut f, &mut buf) {
+                            Ok(0) => return Some(RevisionToken::from_digest(hasher.finalize())),
+                            Ok(n) => hasher.update(&buf[..n]),
+                            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => return None,
+                        }
+                    }
+                });
                 codepuppy_workspace::TargetState::RegularFile {
                     identity: files.object_facts(&target).and_then(|f| f.identity),
                     bytes: meta.len(),
@@ -867,14 +876,20 @@ fn what_was_saved_since_a_long_list_was_drawn_stays_whatever_its_place_in_the_li
     let listed = git.changes().unwrap();
     assert_eq!(listed.len(), names.len());
     let read = |path: &str| std::fs::read_to_string(scratch.path().join(path)).unwrap();
-    let [first, untouched, last] = [0, listed.len() - 2, listed.len() - 1].map(|at| &listed[at]);
-    let after = [first, last].map(|change| {
+    let staged = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+    // Check 1-based files 1, 256 (last inside open budget), 257 (first past budget), 258 (untouched), and 259 (last).
+    let [first, f256, f257, untouched, f259] =
+        [0, SEEN_FILES - 1, SEEN_FILES, SEEN_FILES + 1, SEEN_FILES + 2].map(|at| &listed[at]);
+    let after = [first, f256, f257, f259].map(|change| {
         put(&scratch, &change.path, "theirs\n");
         (git_revert(&git, &change.path, change.seen.as_ref()), read(&change.path))
     });
     let stays = || (Err(GitError::Changed), String::from("theirs\n"));
-    assert_eq!(after, [stays(), stays()], "the first and the last of {} changes", listed.len());
-    assert_eq!(git.stage(&last.path, last.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(after, [stays(), stays(), stays(), stays()], "files 1, 256, 257, and 259 of {}", listed.len());
+    for change in [f256, f257, f259] {
+        assert_eq!(git.stage(&change.path, change.seen.as_ref()), Err(GitError::Changed));
+        assert_eq!(&*staged(&change.path), b"staged\n", "git index retains staged version of {}", change.path);
+    }
     git_revert(&git, &untouched.path, untouched.seen.as_ref()).unwrap();
     assert_eq!(read(&untouched.path), "staged\n");
 }
@@ -919,8 +934,70 @@ fn what_was_saved_after_byte_budget_exhausted_stays_on_revert_and_stage() {
         Err(GitError::Changed),
         "stage of untracked file after byte budget must reject external write"
     );
+    assert_eq!(
+        std::fs::read_to_string(scratch.path().join("u-changed.txt")).unwrap(),
+        "theirs-untracked-after-bytes\n"
+    );
+    assert_eq!(git.run(&["show", ":z-changed.txt"], GIT_READ_TIMEOUT).unwrap().1, b"staged\n");
+    assert!(git.run(&["ls-files", "--", "u-changed.txt"], GIT_READ_TIMEOUT).unwrap().1.is_empty());
 
     git_revert(&git, &z_untouched.path, z_untouched.seen.as_ref()).unwrap();
     assert_eq!(std::fs::read_to_string(scratch.path().join("z-untouched.txt")).unwrap(), "staged\n");
     git.stage(&u_untouched.path, u_untouched.seen.as_ref()).unwrap();
+}
+
+/// On files beyond the 256-file open budget (file 257 and 259), a same-length in-place overwrite —
+/// including one that restores the previous `mtime` (`cp -p`, `rsync -t`, `touch -r`) — is detected
+/// via `ctime` so neither `revert` nor `stage` loses the external bytes.
+#[cfg(unix)]
+#[test]
+fn stamped_same_length_and_mtime_restored_edits_stay_on_revert_and_stage() {
+    use std::io::Write;
+
+    let names: Vec<String> = (0..SEEN_FILES + 3).map(|at| format!("f{at:03}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "staged\n")).collect();
+    let (scratch, git) = repository("same-len-ctime", &files);
+    for name in &names {
+        put(&scratch, name, "mine01\n");
+    }
+    let listed = git.changes().unwrap();
+    assert_eq!(listed.len(), SEEN_FILES + 3);
+    let read = |path: &str| std::fs::read_to_string(scratch.path().join(path)).unwrap();
+    let staged = |path: &str| git.run(&["show", &format!(":{path}")], GIT_READ_TIMEOUT).unwrap().1;
+
+    // 1-based file 257 (index 256, first beyond open budget): same length (7 B), normal mtime advance.
+    let f257 = &listed[SEEN_FILES];
+    let p257 = scratch.path().join(&f257.path);
+    std::thread::sleep(Duration::from_millis(5));
+    let mut file257 = std::fs::OpenOptions::new().write(true).open(&p257).unwrap();
+    file257.write_all(b"same02\n").unwrap();
+    drop(file257);
+    assert_eq!(git_revert(&git, &f257.path, f257.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(git.stage(&f257.path, f257.seen.as_ref()), Err(GitError::Changed));
+    assert_eq!(read(&f257.path), "same02\n");
+    assert_eq!(&*staged(&f257.path), b"staged\n");
+
+    // 1-based file 259 (index 258, last): same length (7 B) AND mtime explicitly restored to original.
+    let f259 = &listed[SEEN_FILES + 2];
+    let p259 = scratch.path().join(&f259.path);
+    let orig_mtime = std::fs::symlink_metadata(&p259).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let mut file259 = std::fs::OpenOptions::new().write(true).open(&p259).unwrap();
+    file259.write_all(b"back03\n").unwrap();
+    file259.sync_all().unwrap();
+    file259.set_modified(orig_mtime).unwrap();
+    drop(file259);
+    assert_eq!(std::fs::symlink_metadata(&p259).unwrap().modified().unwrap(), orig_mtime);
+    assert_eq!(
+        git_revert(&git, &f259.path, f259.seen.as_ref()),
+        Err(GitError::Changed),
+        "revert must reject same-length overwrite with restored mtime via ctime"
+    );
+    assert_eq!(
+        git.stage(&f259.path, f259.seen.as_ref()),
+        Err(GitError::Changed),
+        "stage must reject same-length overwrite with restored mtime via ctime"
+    );
+    assert_eq!(read(&f259.path), "back03\n");
+    assert_eq!(&*staged(&f259.path), b"staged\n");
 }

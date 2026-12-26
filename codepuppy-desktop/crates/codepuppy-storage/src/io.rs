@@ -103,21 +103,7 @@ pub fn write_durable(
     confidentiality: Confidentiality,
     hardening: &dyn WriteHardening,
 ) -> Result<(), MutationFailure<StorageFailure>> {
-    write_durable_by(path, bytes, confidentiality, hardening, |new| {
-        fs::rename(new, path).map_err(|error| classify(&error))
-    })
-}
-
-/// [`write_durable`] where `put` gives the new file, whose path it gets, the place of the old one. Its refusal is
-/// `Definite`.
-pub(crate) fn write_durable_by<E: From<StorageFailure>>(
-    path: &Path,
-    bytes: &[u8],
-    confidentiality: Confidentiality,
-    hardening: &dyn WriteHardening,
-    put: impl FnOnce(&Path) -> Result<(), E>,
-) -> Result<(), MutationFailure<E>> {
-    let failed = |failure: StorageFailure| MutationFailure::definite(E::from(failure));
+    let failed = MutationFailure::definite;
     let parent = path.parent().ok_or_else(|| failed(StorageFailure::NotAFile))?;
     if let Ok(metadata) = fs::metadata(path)
         && !metadata.is_file()
@@ -134,10 +120,10 @@ pub(crate) fn write_durable_by<E: From<StorageFailure>>(
         file.sync_all()
     })();
     drop(file);
-    let replaced = staged.map_err(|error| classify(&error).into()).and_then(|()| put(&temp));
+    let replaced = staged.and_then(|()| fs::rename(&temp, path)).map_err(|error| classify(&error));
     if let Err(error) = replaced {
         let _ = fs::remove_file(&temp);
-        return Err(MutationFailure::definite(error));
+        return Err(failed(error));
     }
     hardening.sync_directory(parent).map_err(|_| MutationFailure::Ambiguous {
         correlation_id: path.display().to_string(),

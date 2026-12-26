@@ -1536,3 +1536,77 @@ fn i45_automation_crash_after_answer_and_file_before_manifest_never_duplicates()
     assert_eq!(world.platform.count("POST /v1/cloud/schedules"), 1, "schedule creation POST must happen once");
     host.shutdown(PATIENCE);
 }
+
+#[test]
+fn p0_2_unopenable_project_folder_waits_for_files_names_folder_and_fetches_on_return_and_button() {
+    let world = World::new("p0-2-folder-unplugged");
+    let project = std::fs::canonicalize(&world.folder.path).unwrap();
+    let project_str = project.to_str().unwrap().to_owned();
+    let (host, mut rt) = opened_on(&world);
+    let _guard = ShutdownOnDrop(Some(host));
+    make(&mut rt, DAILY, true);
+
+    // 1. Project folder is unopenable when job_1 completes: waits for files, names folder, missing == 0, shows retry.
+    std::fs::remove_dir_all(&project).unwrap();
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+    }
+    pass(&world, &mut rt, 120_000);
+    let result_0 = text_of(&rt, "automation/run-0-result").unwrap_or_default();
+    assert!(
+        result_0.contains(&project_str),
+        "page must name the unopenable project folder ({project_str}), got: {result_0:?}"
+    );
+    assert!(
+        !result_0.contains("could not be saved"),
+        "unopenable folder must wait for files instead of marking them lost: {result_0:?}"
+    );
+    assert!(element(&rt, "automation/fetch#0").is_some(), "retry button must be drawn while waiting for folder");
+    let run_0 = &written(&world)["cloudRuns"][0];
+    assert_eq!((run_0["awaitsFiles"].as_bool(), run_0.get("missing")), (Some(true), None), "{run_0}");
+
+    // Folder returns -> pressing retry button saves the file.
+    std::fs::create_dir_all(&project).unwrap();
+    press(&mut rt, "automation/fetch#0");
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, "automation/run-0-result").as_deref(), Some("report.md"), "{:?}", page(&rt));
+    assert!(element(&rt, "automation/fetch#0").is_none());
+    assert_eq!(std::fs::read(project.join(".codepuppy/runs/job_1/artifacts/report.md")).unwrap(), REPORT);
+
+    // 2. Folder unopenable again for job_2 -> when folder returns, next poll delivers automatically without button.
+    std::fs::remove_dir_all(&project).unwrap();
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_2"), NOW + 180_000));
+        state.schedules.files.insert(String::from("job_2"), vec![("art_auto", "auto.md", ANOTHER)]);
+        state.jobs.insert(String::from("job_2"), json!("completed"));
+    }
+    pass(&world, &mut rt, 61_000);
+    assert!(text_of(&rt, "automation/run-0-result").unwrap_or_default().contains(&project_str));
+    std::fs::create_dir_all(&project).unwrap();
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(text_of(&rt, "automation/run-0-result").as_deref(), Some("auto.md"), "{:?}", page(&rt));
+    assert_eq!(std::fs::read(project.join(".codepuppy/runs/job_2/artifacts/auto.md")).unwrap(), ANOTHER);
+
+    // 3. Lost is ONLY what the cloud no longer has (404 NotFound).
+    std::fs::remove_dir_all(&project).unwrap();
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_3"), NOW + 260_000));
+        state.schedules.files.insert(String::from("job_3"), vec![("art_gone", "gone.md", REPORT)]);
+        state.jobs.insert(String::from("job_3"), json!("completed"));
+    }
+    pass(&world, &mut rt, 61_000);
+    assert!(text_of(&rt, "automation/run-0-result").unwrap_or_default().contains(&project_str));
+    std::fs::create_dir_all(&project).unwrap();
+    world
+        .platform
+        .state()
+        .next
+        .insert(String::from("GET /v1/cloud/jobs/job_3/artifacts"), [Fate::Refused(404, "not_found")].into());
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(text_of(&rt, "automation/run-0-result").as_deref(), Some("1 files could not be saved"));
+}

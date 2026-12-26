@@ -611,7 +611,7 @@ fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
             "PATCH /v1/cloud/schedules/sch_1 HTTP/1.1",
             "GET /v1/cloud/schedules HTTP/1.1",
             "GET /v1/cloud/schedules/sch_1/runs HTTP/1.1",
-            "GET /v1/cloud/jobs?since=5&origin=schedule HTTP/1.1",
+            "GET /v1/cloud/jobs?since=5&origin=schedule&limit=100 HTTP/1.1",
             "GET /v1/cloud/jobs/job_1/artifacts HTTP/1.1",
             "DELETE /v1/cloud/schedules/sch_1 HTTP/1.1",
         ]

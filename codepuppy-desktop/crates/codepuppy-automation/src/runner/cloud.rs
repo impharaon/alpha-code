@@ -159,7 +159,9 @@ impl CloudLedgerRecord {
                     answer: None,
                     files: Vec::new(),
                     missing: 0,
+                    pending_files: 0,
                     awaits_files: false,
+                    awaits_folder: false,
                 });
             }
         }
@@ -220,12 +222,18 @@ pub struct CloudRun {
     /// The files it made, as paths below that project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
-    /// How many of its files could not be saved.
+    /// How many of its files could not be saved because the cloud no longer has them.
     #[serde(default, skip_serializing_if = "is_none")]
     pub missing: u32,
-    /// It ended, and the cloud did not hand over all of its files yet.
+    /// How many of its files are still waiting to be saved while `awaits_files` is true.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub pending_files: u32,
+    /// It ended, and its files are still waited for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaits_files: bool,
+    /// Its files are waited for because the local project folder cannot be opened or written right now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaits_folder: bool,
 }
 
 impl CloudRun {

@@ -1050,6 +1050,11 @@ impl AutomationView {
         self.is_read
     }
 
+    /// Last observed off-frame engine readiness for unattended runs.
+    pub(crate) fn engine_takes_runs(&self) -> bool {
+        self.watch.watched().facts.engine_takes_runs
+    }
+
     /// Updates the start-admissibility facts handed from the host into `codepuppy-automation`.
     pub(crate) fn sync_context(&self, epoch: AccountEpoch, is_sign_in_unreadable: bool, facts: StartFacts) {
         let mut watched = self.watch.watched();

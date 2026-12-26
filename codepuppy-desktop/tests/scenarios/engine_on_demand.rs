@@ -457,9 +457,10 @@ fn a_late_answer_finds_the_chat_it_is_for_and_not_the_new_chat_begun_meanwhile()
         let outside = Outside::new(CountingEngine::managed());
         let both = [(PLATFORM, "fable"), (BYOK, "deepseek-chat")];
         let (host, window, _rt) = signed_in_host_with(&root, &outside, &both);
-        // The platform's model is picked; without a pick a chat runs on the one the user has a key of.
+        // The user's own model is picked; without a pick a signed-in chat with usable balance runs on the platform's default.
         save_own_key(&host);
-        let picked = model_key(ModelSource::Platform, PLATFORM, "fable");
+        let picked = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        host.models_action(window, ModelsAction::Select(picked.clone())).unwrap();
         let gate = if starting { outside.engine.hold_starts() } else { outside.engine.prompts.hold() };
         press_send(&host, window, "the first chat");
         poll_until(&host, "the wait", |_| gate.entered() == 1);
@@ -481,7 +482,7 @@ fn a_late_answer_finds_the_chat_it_is_for_and_not_the_new_chat_begun_meanwhile()
         let sent = outside.engine.prompts.submitted();
         let ran = |at: usize| (sent[at].text.as_str(), sent[at].model.clone());
         assert_eq!(ran(0), ("the first chat", Some(picked.engine_ref())), "{name}");
-        assert_eq!(ran(1), ("the second", Some(model_ref(BYOK, "deepseek-chat"))), "{name}");
+        assert_eq!(ran(1), ("the second", Some(model_ref(PLATFORM, "fable"))), "{name}");
         assert_ne!(sent[0].session_id, sent[1].session_id, "{name}");
         assert_eq!(host.chat(window).unwrap().session, sent[1].session_id, "{name}");
         // The first chat is there to be gone back to, on the model it was started with.

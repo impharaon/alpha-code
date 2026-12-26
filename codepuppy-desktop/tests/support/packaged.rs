@@ -283,8 +283,12 @@ impl<'a> Run<'a> {
 
     /// Waits for an engine that is not `gone`, which nobody asks for by a message.
     pub fn is_back(&mut self, gone: u32) {
-        let chat = Rc::clone(&self.chat);
-        self.wait("the next engine", |_| chat.pid().is_some_and(|pid| pid != gone));
+        let (chat, bench) = (Rc::clone(&self.chat), self.bench);
+        self.wait("the next engine", |_| {
+            // It comes after a pause, and that is over only when the clock of the computer goes on.
+            bench.time_passes();
+            chat.pid().is_some_and(|pid| pid != gone)
+        });
     }
 
     /// Opens `folder` in place of the one that is open, and goes to a chat in it.

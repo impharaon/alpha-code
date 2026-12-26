@@ -105,11 +105,12 @@ fn an_engine_that_does_not_come_back_is_brought_back_by_hand() {
     let mut ended = 0;
     while node(&run.rt, OUT_OF_REACH).is_none() {
         assert!(ended < 10, "it starts engines without an end");
-        run.chat.kills();
+        let gone = run.chat.kills();
         ended += 1;
         let chat = Rc::clone(&run.chat);
         run.wait("the next engine, or that there is none", |rt| {
-            chat.pid().is_some() || node(rt, OUT_OF_REACH).is_some()
+            bench.time_passes();
+            chat.pid().is_some_and(|pid| pid != gone) || node(rt, OUT_OF_REACH).is_some()
         });
     }
     press(&mut run.rt, READ_AGAIN);
@@ -140,6 +141,7 @@ fn one_notice_tells_of_a_turn_that_is_cut_off_without_a_window() {
     let end = Instant::now() + ENGINE_PATIENCE;
     while told.notices.lock().unwrap().is_empty() {
         assert!(Instant::now() < end, "nobody was told");
+        bench.time_passes();
         chat.host.flush_background();
         std::thread::sleep(Duration::from_millis(50));
     }

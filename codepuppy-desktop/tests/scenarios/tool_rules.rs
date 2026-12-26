@@ -32,10 +32,10 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::WindowShell;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_ui::components::{SaveStatus, Select, SettingRow, Text};
-use codepuppy_ui::host::{ElementInfo, Runtime};
+use codepuppy_ui::host::{ElementInfo, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, list_item_key};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::{COMPOSER, SEND};
 use feature_settings::allowed::SITES;
 use serde_json::Value;
 use support::*;
@@ -285,8 +285,7 @@ fn the_model_reads_why_a_connection_was_refused_and_where_to_allow_it() {
     assert!(asked.is_empty() && told.starts_with("ended=56"), "{told}");
     assert!(told.contains("Code Puppy 的联网保护") && told.contains("改为「请求审批」后再访问"), "{told}");
 
-    press(&mut run.chat, TIER_BUTTON);
-    press(&mut run.chat, "conversation/tier-ask");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
     let (asked, told) = run.runs("denied", &command("www.denied.test"), &["allow-once", "deny"]);
     assert_eq!(asked.last().map(String::as_str), Some("www.denied.test:443"));
     assert_eq!(asked.len(), 2, "the command and its connection, and no more: {asked:?}");
@@ -301,27 +300,29 @@ fn the_model_reads_why_a_connection_was_refused_and_where_to_allow_it() {
 fn a_command_at_work_is_asked_about_after_its_chat_was_given_the_automatic_tier() {
     let machine = machine("tool-rules-steps");
     let mut run = Run::start(&machine);
-    press(&mut run.chat, TIER_BUTTON);
-    press(&mut run.chat, "conversation/tier-ask");
+    choose_tier(&mut run.chat, PermissionTier::Ask);
     let waits =
         "while [ ! -e go ]; do sleep 0.1; done; curl -s -m 20 -w 'proxy said %{http_connect}' https://late.test/";
     run.is_asked("late", waits);
     press(&mut run.chat, &card("allow-once"));
     until_within(&mut run.chat, ENGINE_PATIENCE, "the command", |rt| element(rt, &card("title")).is_none());
 
-    press(&mut run.chat, TIER_BUTTON);
-    press(&mut run.chat, "conversation/tier-auto");
-    machine.gateway.says_next("said after both");
+    choose_tier(&mut run.chat, PermissionTier::Auto);
     fill(&mut run.chat, COMPOSER, "go on by yourself");
-    press(&mut run.chat, "conversation/send");
-    until(&mut run.chat, "the message", |rt| host_of(rt).pending_background_jobs() == 0);
+    key(&mut run.chat, Key::Enter, Mods::NONE);
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the queue", |rt| waiting(rt) == ["go on by yourself"]);
+    for said in ["it got nowhere", "said after both"] {
+        machine.gateway.says_next(said);
+    }
     write(&Path::new(machine.world.directory().as_str()).join("go"), b"");
     until_within(&mut run.chat, ENGINE_PATIENCE, "a card, or the end of it", |rt| {
-        element(rt, &card("title")).is_some() || shows(rt, "said after both")
+        asks_for(rt).is_some() || shows(rt, "said after both")
     });
-    assert_eq!(text_of(&run.chat, &card("title")).as_deref(), Some("late.test:443"), "it still asks");
+    assert_eq!(asks_for(&run.chat).as_deref(), Some("late.test:443"), "it still asks");
     press(&mut run.chat, &card("deny"));
-    until_within(&mut run.chat, ENGINE_PATIENCE, "the answer", |rt| shows(rt, "said after both"));
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the answer", |rt| {
+        shows(rt, "said after both") && element(rt, SEND).is_some()
+    });
     assert_eq!(run.connects("next", "next.test", &[]), (Vec::new(), true), "the next step works by itself");
     run.quits();
 }

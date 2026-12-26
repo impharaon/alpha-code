@@ -205,16 +205,16 @@ impl<'a> Run<'a> {
     /// The engine is gone, and nobody presses anything until the chat says what became of its turn.
     fn loses_its_engine(&mut self) {
         let process = self.kills_its_engine();
-        self.gets_another_than(process, 10);
+        self.gets_another_than(process);
     }
 
     /// Nobody presses anything until the chat says what became of its turn, and then another engine than `process`
-    /// runs. The clock goes on by `step` at a time; returns how many milliseconds went by.
-    fn gets_another_than(&mut self, process: u32, step: u32) -> u32 {
+    /// runs. Returns how many milliseconds went by.
+    fn gets_another_than(&mut self, process: u32) -> u32 {
         let (clock, passed) = (Arc::clone(&self.machine.world.clock), std::cell::Cell::new(0));
         self.wait("what became of the turn", |rt| {
-            clock.advance_millis(step);
-            passed.set(passed.get() + step);
+            clock.advance_millis(10);
+            passed.set(passed.get() + 10);
             node(rt, CUT_OFF).is_some()
         });
         assert!(node(&self.rt, STOP).is_none() && node(&self.rt, "conversation/syncing").is_none());
@@ -1235,7 +1235,15 @@ fn an_engine_that_stands_still_in_a_turn_is_replaced_and_the_chat_goes_on() {
     run.begins();
     let held = run.is_answered("a long story", "once upon");
     let process = run.signals_its_engine("-STOP");
-    let passed = run.gets_another_than(process, 1_000);
+    // The clock runs ahead of the machine only while nothing is due yet. What follows takes the time it takes: no engine
+    // comes up in the moment in which a minute goes by here.
+    for _ in 0..115 {
+        machine.world.clock.advance_millis(1_000);
+        refresh(&mut run.rt);
+    }
+    assert_eq!(run.engine.process(EnginePurpose::Interactive).map(|engine| engine.pid()), Some(process));
+    assert!(node(&run.rt, STOP).is_some());
+    let passed = 115_000 + run.gets_another_than(process);
     drop(held);
     assert!((120_000..180_000).contains(&passed), "{passed}");
     assert_eq!((rows(&run.rt), told(&machine).len()), (vec!["a long story".to_owned(), "once upon".to_owned()], 1));
@@ -1355,8 +1363,9 @@ fn a_message_that_waited_is_sent_at_once_on_the_next_engine_as_on_the_one_before
     std::fs::remove_file(&outside).ok();
     assert_eq!(written, "kept\n", "{:?}", drawn(&run.rt));
     run.ends_with("it is kept");
+    // The engine passes on what waits in the order it came in, and the note came last.
     let users = told(&machine);
-    let [asked, note, next] = users[1].as_slice() else { panic!("{users:?}") };
+    let [asked, next, note] = users[1].as_slice() else { panic!("{users:?}") };
     assert_eq!((asked.as_str(), next.as_str()), ("build it", "keep it"), "in one go");
     assert!(note.contains("shell") && note.contains("nobody knows what became of them"), "{note}");
     lets_it_end(&machine);
@@ -1387,9 +1396,9 @@ fn what_waited_behind_the_sum_of_a_chat_goes_out_with_what_became_of_its_command
     run.ends_with("then that");
     let users = told(&machine);
     assert_eq!(users.len(), before + 2, "the sum and one answer: {users:?}");
-    let last = users.last().unwrap();
-    assert_eq!(last.last().map(String::as_str), Some("and then"), "{last:?}");
-    assert!(last.iter().any(|text| text.contains("nobody knows what became of them")), "{last:?}");
+    let [.., sent, note] = users.last().unwrap().as_slice() else { panic!("{users:?}") };
+    assert_eq!(sent, "and then", "{users:?}");
+    assert!(note.contains("nobody knows what became of them"), "{users:?}");
     assert!(waiting(&run.rt).is_empty() && element(&run.rt, WINDOW_ERROR_KEY).is_none());
     lets_it_end(&machine);
     run.quits();

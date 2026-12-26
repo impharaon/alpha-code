@@ -127,3 +127,31 @@ fn the_platform_says_what_the_account_has_and_whether_the_task_is_taken() {
     let refused = Some(Verdict::Refused(String::from("account_wallet_insufficient")));
     assert_eq!(decode(&status), TaskAdmission { week: None, verdict: refused, ..ready });
 }
+
+#[test]
+fn i46_prepared_task_authorizes_only_exact_originating_account_and_epoch() {
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId, CanonicalDirectory};
+    use crate::{AccountNow, DomainError};
+
+    let form = TaskForm::of(&described()).unwrap();
+    let values = filled(&[("prompt", "summarize")]);
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
+    let a_epoch1 = AccountNow { epoch: AccountEpoch::new(1), id: Some(acct_a.clone()) };
+    let b_epoch2 = AccountNow { epoch: AccountEpoch::new(2), id: Some(acct_b) };
+    let a_epoch3 = AccountNow { epoch: AccountEpoch::new(3), id: Some(acct_a.clone()) };
+    let signed_out = AccountNow { epoch: AccountEpoch::new(2), id: None };
+    let folder = CanonicalDirectory::new("/work/out").unwrap();
+
+    assert!(form.prepare(&values, &signed_out).is_none(), "signed out prepares nothing");
+    let prepared = form.prepare(&values, &a_epoch1).unwrap();
+    assert_eq!(prepared.check_current(&b_epoch2), Err(DomainError::StaleEpoch), "switched account freezes");
+    assert_eq!(prepared.check_current(&a_epoch3), Err(DomainError::StaleEpoch), "re-signed-in same account freezes");
+    assert_eq!(prepared.check_current(&signed_out), Err(DomainError::StaleEpoch));
+    assert_eq!(prepared.clone().authorize(&b_epoch2, folder.clone()), Err(DomainError::StaleEpoch));
+    assert_eq!(prepared.clone().authorize(&a_epoch3, folder.clone()), Err(DomainError::StaleEpoch));
+
+    let (authorized_acct, call) = prepared.authorize(&a_epoch1, folder.clone()).unwrap();
+    assert_eq!(authorized_acct, acct_a);
+    assert_eq!(call.order.unwrap().folder, folder);
+}

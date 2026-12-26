@@ -24,7 +24,8 @@ pub mod wallet;
 
 pub use archive::{
     ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass, ArchiveTurnOutcome,
-    ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn, CursorStep, classify_archive_response,
+    ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn, CursorStep, PendingArchive, PendingArchiveState,
+    classify_archive_response,
 };
 pub use moderation::{
     ContentBlockSource, KeywordHit, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot,

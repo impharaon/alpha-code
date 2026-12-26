@@ -226,10 +226,46 @@ pub(super) struct ClearedDomains {
     pub(super) automation: AutomationView,
 }
 
+/// What stayed behind after an attempted data clear, one flag per independent part so no failure hides another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LeftBehind {
+    pub(super) files: bool,
+    pub(super) account: bool,
+    pub(super) wallets: bool,
+    pub(super) wakes: bool,
+}
+
+impl LeftBehind {
+    /// Abort reason for the clear coordinator: `WakesLeft` holds only when data, credentials and wallets all went.
+    pub(super) const fn reason(self) -> Result<(), ClearAbortReason> {
+        match (self.files, self.account, self.wallets, self.wakes) {
+            (false, false, false, false) => Ok(()),
+            (false, false, false, true) => Err(ClearAbortReason::WakesLeft),
+            _ => Err(ClearAbortReason::WipeFailed),
+        }
+    }
+
+    /// Exact copy for what stayed behind when the catalog has a dedicated message.
+    pub(super) const fn stays(self) -> Option<Message> {
+        match (self.files, self.account, self.wallets, self.wakes) {
+            (false, false, false, false) => None,
+            (false, false, false, true) => Some(Message::SettingsClearWakesLeft),
+            (false, true, false, false) => Some(Message::SettingsClearCredentialsStay),
+            (false, false, true, false) => Some(Message::SettingsClearWalletStays),
+            (false, true, true, false) => Some(Message::SettingsClearCredentialsAndWalletStay),
+            _ => None,
+        }
+    }
+}
+
 /// What became of the data root a clear emptied.
 pub(super) struct Emptied {
-    /// Whether nothing is left in it, nor of it in the system.
-    pub(super) removed: Result<(), ClearAbortReason>,
+    /// Whether the data root files went.
+    pub(super) files_gone: bool,
+    /// Whether what wallet pages stored with the system went.
+    pub(super) wallets_gone: bool,
+    /// Whether the scheduled system wakes went.
+    pub(super) wakes_gone: bool,
     pub(super) domains: Box<ClearedDomains>,
 }
 
@@ -330,13 +366,9 @@ impl ClearedRoot {
         // registers it for what is still there.
         let wakes_gone = self.wakes.as_ref().is_none_or(ScheduledWakes::clear);
         let wallets_gone = self.forget_wallets();
-        let removed = match self.diagnostics.while_nothing_is_written(|| self.wiper.wipe(authorization)) {
-            Ok(_) if !wakes_gone => Err(ClearAbortReason::WakesLeft),
-            Ok(_) if wallets_gone => Ok(()),
-            _ => Err(ClearAbortReason::WipeFailed),
-        };
+        let files_gone = self.diagnostics.while_nothing_is_written(|| self.wiper.wipe(authorization)).is_ok();
         self.app_state.forget_pending();
-        Emptied { removed, domains: self.read() }
+        Emptied { files_gone, wallets_gone, wakes_gone, domains: self.read() }
     }
 
     /// Reads every domain from what is there now.

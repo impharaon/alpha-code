@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use codepuppy_workspace::{ClearAbortReason, WipeAuthorization};
 
-use super::steps::{ClearedDomains, ClearedRoot, Emptied, Running, forget_account};
+use super::steps::{ClearedDomains, ClearedRoot, Emptied, LeftBehind, Running, forget_account};
 use super::{
-    Around, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, Left, StepEnded, TERMINALS_WITHIN, went,
+    Around, CLEAR_WITHIN, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, Left, StepEnded,
+    TERMINALS_WITHIN, went,
 };
 use crate::application::*;
 use crate::bindings::dialog::ClearQuestion;
@@ -217,8 +218,14 @@ impl HostCore {
             // What was begun since the windows forgot the rest.
             self.leave_data_root(true);
             self.reopen_extensions(self.extensions.source().unopened());
-            let Emptied { removed, domains } = self.cleared_root().empty(&leave);
-            (is_done.and(removed), Some(domains))
+            let Emptied { files_gone, wallets_gone, wakes_gone, domains } = self.cleared_root().empty(&leave);
+            let left = LeftBehind {
+                files: !files_gone,
+                account: is_done.is_err(),
+                wallets: !wallets_gone,
+                wakes: !wakes_gone,
+            };
+            (left.reason(), Some(domains))
         } else {
             (Err(ClearAbortReason::WipeFailed), Some(self.cleared_root().read()))
         };
@@ -422,10 +429,15 @@ impl DesktopHost {
             }
             ClearLevel::Data => None,
         };
-        // Whatever runs by now ends first, or nothing goes.
-        if !core.running(level).end(Instant::now() + TERMINALS_WITHIN) {
-            let stopped = core.data_clear.clear.coordinator.stopped(authorization, ClearSubsystem::EngineSidecars);
-            let phase = stopped.cloned();
+        // Whatever runs by now ends first. When an engine just signed out connectors, give it the full
+        // clear budget and never report "nothing was cleared" if it fails to stop after removing them.
+        let wait_for = if signed_out.is_some() { CLEAR_WITHIN } else { TERMINALS_WITHIN };
+        if !core.running(level).end(Instant::now() + wait_for) {
+            let phase = if signed_out.is_some() {
+                core.data_clear.clear.finish(authorization, Err(ClearAbortReason::WipeFailed))
+            } else {
+                core.data_clear.clear.coordinator.stopped(authorization, ClearSubsystem::EngineSidecars).cloned()
+            };
             core.data_clear.clear.answer_again();
             core.kernel.redraw();
             return Ok(phase?);

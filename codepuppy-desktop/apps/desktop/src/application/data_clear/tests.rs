@@ -97,7 +97,10 @@ fn first_run() -> Box<ClearedDomains> {
 }
 
 fn wiped() -> StepEnded {
-    StepEnded::Wiped { credentials_gone: true, emptied: Emptied { removed: Ok(()), domains: first_run() } }
+    StepEnded::Wiped {
+        credentials_gone: true,
+        emptied: Emptied { files_gone: true, wallets_gone: true, wakes_gone: true, domains: first_run() },
+    }
 }
 
 /// Whether the last of `effects` tells the window that pressed: `error`, or what the clear stopped at.
@@ -207,16 +210,59 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
 }
 
-/// The data root is empty and the account could not say that a credential went: whoever asked hears of it.
+/// The data root is empty and the account could not say that a credential went: whoever asked hears what stayed.
 #[test]
 fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
     let mut clearing = Clearing::new();
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    let emptied = Emptied { removed: Ok(()), domains: first_run() };
+    let emptied = Emptied { files_gone: true, wallets_gone: true, wakes_gone: true, domains: first_run() };
     let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone: false, emptied });
+    let stays = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearCredentialsStay);
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
-    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
+    assert!(is_told(&effects, Some(&stays)));
+    assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
+}
+
+/// Every stayed part of a data clear is accounted for independently: a stayed credential or wallet names itself,
+/// and wakes left alongside stayed files, credentials, or wallets never claim that all data was cleared.
+#[test]
+fn a_data_clear_names_what_stayed_without_hiding_one_part_behind_another() {
+    use codepuppy_ui::Message as M;
+
+    let cases = [
+        // (files_gone, credentials_gone, wallets_gone, wakes_gone, expected_abort, expected_told)
+        (true, false, true, true, Some(ClearAbortReason::WipeFailed), Some(M::SettingsClearCredentialsStay)),
+        (true, true, false, true, Some(ClearAbortReason::WipeFailed), Some(M::SettingsClearWalletStays)),
+        (true, false, false, true, Some(ClearAbortReason::WipeFailed), Some(M::SettingsClearCredentialsAndWalletStay)),
+        (true, true, true, false, Some(ClearAbortReason::WakesLeft), Some(M::SettingsClearWakesLeft)),
+        // Multi-part combinations with wakes must never report WakesLeft ("数据已清除").
+        (true, true, false, false, Some(ClearAbortReason::WipeFailed), None),
+        (true, false, true, false, Some(ClearAbortReason::WipeFailed), None),
+        (false, true, true, false, Some(ClearAbortReason::WipeFailed), None),
+        (true, true, true, true, None, None),
+    ];
+    let mut clearing = Clearing::new();
+    for (files_gone, credentials_gone, wallets_gone, wakes_gone, expected_abort, expected_stays) in cases {
+        let ticket = clearing.press();
+        clearing.begin_wipe(ticket);
+        let emptied = Emptied { files_gone, wallets_gone, wakes_gone, domains: first_run() };
+        let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone, emptied });
+        assert_eq!(
+            clearing.aborted(),
+            expected_abort.as_ref(),
+            "files={files_gone} cred={credentials_gone} wallets={wallets_gone} wakes={wakes_gone}"
+        );
+        if expected_abort.is_some() {
+            let told = expected_stays.map(HostError::OperationRefused);
+            assert!(
+                is_told(&effects, told.as_ref()),
+                "files={files_gone} cred={credentials_gone} wallets={wallets_gone} wakes={wakes_gone}"
+            );
+        } else {
+            assert_eq!(effects.len(), 1);
+        }
+    }
 }
 
 /// What is left of the credentials is named, those of the connectors and of the wallet pages apart from those of the

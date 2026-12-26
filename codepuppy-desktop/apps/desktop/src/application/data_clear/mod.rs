@@ -32,7 +32,7 @@ use super::*;
 use crate::bindings::dialog::ClearQuestion;
 use crate::bindings::status::clear_error;
 use crate::windows::LeftInWindow;
-use steps::{ClearedDomains, Emptied, Forgotten, Quiesce, Running};
+use steps::{ClearedDomains, Emptied, Forgotten, LeftBehind, Quiesce, Running};
 
 /// How long a pressed clear waits for what still writes before it gives up with nothing removed, and
 /// again for what was started while it removed.
@@ -370,8 +370,14 @@ impl DataClear {
             self.pressed = Some(pressed);
             return;
         }
-        let Emptied { removed, domains } = emptied;
-        self.end(pressed, went(credentials_gone && alone).and(removed), None, Some(domains), effects);
+        let Emptied { files_gone, wallets_gone, wakes_gone, domains } = emptied;
+        let left = LeftBehind {
+            files: !files_gone || !alone,
+            account: !credentials_gone,
+            wallets: !wallets_gone,
+            wakes: !wakes_gone,
+        };
+        self.end(pressed, left.reason(), left.stays(), Some(domains), effects);
     }
 
     /// Ends `pressed`, `done` or with what is left of it, and has every window show that. The window that pressed

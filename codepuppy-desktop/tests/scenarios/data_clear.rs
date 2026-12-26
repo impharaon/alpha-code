@@ -988,7 +988,7 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
     let kept = clear(&host, window);
     host.flush_background();
     assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
-    assert_eq!(host.job_error(window), Some(INCOMPLETE));
+    assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::SettingsClearWalletStays)));
     assert!(pages.is_before.load(Ordering::SeqCst), "the data root was emptied first");
     assert_eq!((pages.stored.lock().unwrap().len(), is_empty(&root)), (1, true), "all that can go is gone");
 

@@ -269,6 +269,567 @@ impl Turns {
     }
 }
 
+/// Where an engine holds a connector: one name in one open folder of one engine generation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectorPlace {
+    pub generation: EngineGeneration,
+    pub name: String,
+    pub folder: CanonicalDirectory,
+}
+
+/// The operation identity of registering a connector at a [`ConnectorPlace`]: which package's
+/// project it belongs to, its package-level setup digest, the digest of the exact launch config
+/// (local command/cwd/env/timeouts or remote URL), and whether it is a remote service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorSpec {
+    pub project: Option<CanonicalDirectory>,
+    pub setup: Option<Sha256Digest>,
+    pub config: Sha256Digest,
+    pub is_remote: bool,
+}
+
+/// What the engine currently reports for a connector name in a folder when looked up (`GET`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListedConnector {
+    /// The engine does not list this name in this folder.
+    Absent,
+    /// Listed as disabled; `signs_in` is true when an OAuth sign-in is attached.
+    Disabled {
+        signs_in: bool,
+    },
+    Pending,
+    Connected,
+    NeedsSignIn,
+    Failed,
+}
+
+impl ListedConnector {
+    /// Whether the engine runs nothing under this name (absent, or a disabled placeholder with no sign-in).
+    pub const fn is_free(self) -> bool {
+        matches!(self, Self::Absent | Self::Disabled { signs_in: false })
+    }
+
+    /// Whether the engine already confirms this connector is live, connecting, or awaiting sign-in.
+    pub const fn is_confirmed_live(self) -> bool {
+        matches!(self, Self::Connected | Self::Pending | Self::NeedsSignIn)
+    }
+
+    /// Whether the engine lists it in a stopped/failed state that needs an explicit `connect`.
+    pub const fn needs_connect(self) -> bool {
+        matches!(self, Self::Disabled { .. } | Self::Failed)
+    }
+}
+
+/// Where one connector registration stands in the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationPhase {
+    /// Confirmed registered and active (or awaiting sign-in / failed after start).
+    Confirmed,
+    /// Explicitly switched off while preserving a remote sign-in.
+    Off,
+    /// `PUT` succeeded (2xx), and the follow-up read (`GET`) or `connect` has not finished yet.
+    PutConfirmed,
+    /// `PUT` was sent and its answer was lost (`Unconfirmed`): look first on the next turn, never blindly re-PUT.
+    PutUnconfirmed,
+    /// `POST /connect` was sent and its answer was lost (`Unconfirmed`): look first, never blindly re-connect.
+    ConnectUnconfirmed,
+    /// After a lost answer, looking at the engine did not confirm it live: stays unclear with no automatic retry.
+    Unclear,
+}
+
+/// What this process knows of a connector registered at a [`ConnectorPlace`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldRegistration {
+    pub spec: ConnectorSpec,
+    pub phase: RegistrationPhase,
+    /// True ONLY when nothing with this name was live or registered in the engine right before the
+    /// `PUT` for `spec` left (`ListedConnector::Absent`). A live listing alone confirms an
+    /// unconfirmed write ONLY when this is true.
+    pub clean_before_put: bool,
+}
+
+/// Why an enable decision is being asked: automatic reconciliation vs an explicit user press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnableReason {
+    /// Automatic turn, folder open, or pre-prompt prepare: never repeats an unconfirmed write.
+    Automatic,
+    /// Explicit user press (e.g. testing the connection): a new user request that looks first and
+    /// may register once when the slot is free.
+    UserRequest,
+}
+
+/// What the adapter should do for one connector at a [`ConnectorPlace`] after looking first (`GET`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnableAction {
+    /// Already registered as requested (or owned by the user): do nothing.
+    Done,
+    /// Register once with `PUT`. `clean_before` says whether nothing with this name was live or
+    /// registered before this `PUT` left.
+    Put { clean_before: bool },
+    /// Take the old connector off by its name (idempotent `disconnect` + `DELETE`), look (`GET`)
+    /// that it is gone (`Absent`), then register `spec` once with `PUT`.
+    TakeOffAndPut,
+    /// `PUT` already succeeded and the engine lists it disabled/failed: send `POST /connect` once.
+    Connect,
+    /// An earlier sent `PUT`/`connect` lost its answer and still is not confirmed live: stop
+    /// without an automatic second write.
+    Unclear,
+}
+
+/// Fact reported by the adapter after attempting one write (`PUT` or `POST /connect`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// Engine answered 2xx.
+    Ok,
+    /// Definite not sent: no byte left this process (or folder taken back before send).
+    NotSent,
+    /// Request left and no usable answer came back: effect is unknown.
+    Unconfirmed,
+    /// Definite refusal or malformed answer from the engine.
+    Refused,
+}
+
+/// What the adapter does immediately after [`ConnectorRegistrations::record_put`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutNext {
+    /// `PUT` succeeded (2xx): read back once (`GET`) to see whether `connect` is needed.
+    ReadAfterPut,
+    /// Keep the turn for a later check (`NotSent` may try again; clean `Unconfirmed` looks first without re-PUTting).
+    AskAgain,
+    /// Definite refusal: settle without retrying.
+    Done,
+    /// Unconfirmed replacement while an older entry was already present: stop without looping until the next turn
+    /// that needs it or an explicit user press.
+    Unclear,
+}
+
+/// What the adapter does after the follow-up `GET` following a confirmed `PUT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterPut {
+    /// Confirmed live (or absent/unclear without looping).
+    Done,
+    /// Engine lists it disabled/failed: send `POST /connect` once.
+    Connect,
+    /// Follow-up read was lost (`Opening` / `Unavailable`): keep `PutConfirmed` and look again later, never re-PUT.
+    AskAgain,
+}
+
+/// Whether a connector turn needs another pass, settled cleanly, or stayed unclear without looping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FollowUp {
+    Done,
+    AskAgain,
+    Unclear,
+}
+
+/// What `prepare` should do before a prompt runs in a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrepareAction {
+    /// Already active as set, owned by the user, or stayed unclear: do nothing.
+    Skip,
+    /// Remove the stopped/failed entry we previously registered so a fresh `PUT` starts it while the prompt runs.
+    Replace,
+    /// Hand to the normal look-first enable flow (`add`).
+    Enable,
+}
+
+/// Tracks every connector this process has registered in running engines, and is the single place
+/// that decides whether a connector is already registered, registers once, connects once, looks
+/// again by the same operation identity, or stops as unclear when a write's answer was lost.
+#[derive(Debug, Default)]
+pub struct ConnectorRegistrations {
+    held: BTreeMap<ConnectorPlace, HeldRegistration>,
+}
+
+impl ConnectorRegistrations {
+    pub fn get(&self, place: &ConnectorPlace) -> Option<&HeldRegistration> {
+        self.held.get(place)
+    }
+
+    pub fn places_of(&self, generation: EngineGeneration) -> Vec<ConnectorPlace> {
+        self.held.keys().filter(|place| place.generation == generation).cloned().collect()
+    }
+
+    /// Drops records for folders of `generation` that the engine no longer has open.
+    pub fn retain_folders(&mut self, generation: EngineGeneration, open: &[CanonicalDirectory]) {
+        self.held.retain(|place, _| place.generation != generation || open.contains(&place.folder));
+    }
+
+    fn record(&mut self, place: ConnectorPlace, entry: HeldRegistration) {
+        self.held.retain(|other, _| other.generation >= place.generation);
+        self.held.insert(place, entry);
+    }
+
+    /// Decides what to do for `spec` at `place` after reading `listed` from the engine.
+    pub fn decide_enable(
+        &mut self,
+        place: &ConnectorPlace,
+        spec: &ConnectorSpec,
+        listed: ListedConnector,
+        reason: EnableReason,
+    ) -> EnableAction {
+        let Some(existing) = self.held.get_mut(place) else {
+            return if listed == ListedConnector::Absent {
+                EnableAction::Put { clean_before: true }
+            } else if listed.is_free() {
+                EnableAction::Put { clean_before: false }
+            } else {
+                EnableAction::Done
+            };
+        };
+        if existing.spec != *spec {
+            if listed == ListedConnector::Absent {
+                return EnableAction::Put { clean_before: true };
+            }
+            if !existing.spec.is_remote {
+                return EnableAction::TakeOffAndPut;
+            }
+            return EnableAction::Put { clean_before: false };
+        }
+        match existing.phase {
+            RegistrationPhase::Confirmed => {
+                if listed == ListedConnector::Absent {
+                    EnableAction::Put { clean_before: true }
+                } else if listed.is_free() {
+                    EnableAction::Put { clean_before: false }
+                } else {
+                    EnableAction::Done
+                }
+            }
+            RegistrationPhase::Off => EnableAction::Put { clean_before: listed == ListedConnector::Absent },
+            RegistrationPhase::PutConfirmed => {
+                if listed.is_confirmed_live() {
+                    existing.phase = RegistrationPhase::Confirmed;
+                    EnableAction::Done
+                } else if listed.needs_connect() {
+                    EnableAction::Connect
+                } else {
+                    existing.phase = RegistrationPhase::Unclear;
+                    EnableAction::Unclear
+                }
+            }
+            RegistrationPhase::PutUnconfirmed | RegistrationPhase::ConnectUnconfirmed | RegistrationPhase::Unclear => {
+                if listed.is_confirmed_live() && existing.clean_before_put {
+                    existing.phase = RegistrationPhase::Confirmed;
+                    EnableAction::Done
+                } else if !existing.clean_before_put {
+                    if existing.spec.is_remote {
+                        // Remote PUT replaces in place and starts no local process
+                        // (`packages/core/src/mcp/index.ts:1812-1827, 2184-2190`): once per turn that needs it
+                        // and once per user press, never in a loop of its own.
+                        EnableAction::Put { clean_before: listed == ListedConnector::Absent }
+                    } else if listed == ListedConnector::Absent {
+                        if existing.phase == RegistrationPhase::Unclear || reason == EnableReason::UserRequest {
+                            EnableAction::Put { clean_before: true }
+                        } else {
+                            existing.phase = RegistrationPhase::Unclear;
+                            EnableAction::Unclear
+                        }
+                    } else {
+                        // Local old connector stayed listed: taking off by name is safe to repeat, and PUT leaves
+                        // only after confirming `Absent` so two processes of one name never run beside each other.
+                        EnableAction::TakeOffAndPut
+                    }
+                } else if reason == EnableReason::UserRequest && listed.is_free() {
+                    if listed == ListedConnector::Absent {
+                        EnableAction::Put { clean_before: true }
+                    } else if !existing.spec.is_remote {
+                        EnableAction::TakeOffAndPut
+                    } else {
+                        EnableAction::Put { clean_before: false }
+                    }
+                } else {
+                    existing.phase = RegistrationPhase::Unclear;
+                    EnableAction::Unclear
+                }
+            }
+        }
+    }
+
+    /// Records the outcome of `PUT` for `spec` at `place`. `clean_before_put` must be `true` ONLY
+    /// when nothing with this name was live or registered before the `PUT` left.
+    pub fn record_put(
+        &mut self,
+        place: ConnectorPlace,
+        spec: ConnectorSpec,
+        outcome: SendOutcome,
+        clean_before_put: bool,
+    ) -> PutNext {
+        match outcome {
+            SendOutcome::Ok => {
+                self.record(
+                    place,
+                    HeldRegistration { spec, phase: RegistrationPhase::PutConfirmed, clean_before_put: true },
+                );
+                PutNext::ReadAfterPut
+            }
+            SendOutcome::Unconfirmed => {
+                let is_remote = spec.is_remote;
+                if is_remote && !clean_before_put {
+                    self.record(
+                        place,
+                        HeldRegistration { spec, phase: RegistrationPhase::Unclear, clean_before_put: false },
+                    );
+                    PutNext::Unclear
+                } else {
+                    self.record(
+                        place,
+                        HeldRegistration { spec, phase: RegistrationPhase::PutUnconfirmed, clean_before_put },
+                    );
+                    PutNext::AskAgain
+                }
+            }
+            SendOutcome::NotSent => PutNext::AskAgain,
+            SendOutcome::Refused => PutNext::Done,
+        }
+    }
+
+    /// Marks `place` as unclear when an old entry could not be cleared before registering `spec`.
+    pub fn record_unclear(&mut self, place: ConnectorPlace, spec: ConnectorSpec) {
+        self.record(place, HeldRegistration { spec, phase: RegistrationPhase::Unclear, clean_before_put: false });
+    }
+
+    /// Records the outcome of the follow-up `GET` right after a confirmed `PUT`.
+    pub fn record_after_put(&mut self, place: &ConnectorPlace, read: Option<ListedConnector>) -> AfterPut {
+        let Some(listed) = read else {
+            return AfterPut::AskAgain;
+        };
+        if listed.is_confirmed_live() {
+            if let Some(held) = self.held.get_mut(place) {
+                held.phase = RegistrationPhase::Confirmed;
+            }
+            AfterPut::Done
+        } else if listed.needs_connect() {
+            AfterPut::Connect
+        } else {
+            if let Some(held) = self.held.get_mut(place) {
+                held.phase = RegistrationPhase::Unclear;
+            }
+            AfterPut::Done
+        }
+    }
+
+    /// Records the outcome of `POST /connect` at `place`.
+    pub fn record_connect(&mut self, place: &ConnectorPlace, outcome: SendOutcome) -> FollowUp {
+        match outcome {
+            SendOutcome::Ok | SendOutcome::Refused => {
+                if let Some(held) = self.held.get_mut(place) {
+                    held.phase = RegistrationPhase::Confirmed;
+                }
+                FollowUp::Done
+            }
+            SendOutcome::Unconfirmed => {
+                if let Some(held) = self.held.get_mut(place) {
+                    held.phase = RegistrationPhase::ConnectUnconfirmed;
+                }
+                FollowUp::AskAgain
+            }
+            SendOutcome::NotSent => FollowUp::AskAgain,
+        }
+    }
+
+    /// Directly confirms a connector registered outside the turn loop (e.g. during sign-in).
+    pub fn record_confirmed(&mut self, place: ConnectorPlace, spec: ConnectorSpec) {
+        self.record(place, HeldRegistration { spec, phase: RegistrationPhase::Confirmed, clean_before_put: true });
+    }
+
+    /// Marks a remote connector at `place` as switched off while preserving its sign-in.
+    pub fn record_off(&mut self, place: &ConnectorPlace) {
+        if let Some(held) = self.held.get_mut(place) {
+            held.phase = RegistrationPhase::Off;
+        }
+    }
+
+    /// Forgets a local connector that was removed from the engine.
+    pub fn remove(&mut self, place: &ConnectorPlace) {
+        self.held.remove(place);
+    }
+
+    /// Whether `place` holds a local (non-remote) registration.
+    pub fn is_local_held(&self, place: &ConnectorPlace) -> bool {
+        self.held.get(place).is_some_and(|held| !held.spec.is_remote)
+    }
+
+    /// Whether `place` holds an active registration matching `project` and `setup`.
+    pub fn is_owned_for_setup(
+        &self,
+        place: &ConnectorPlace,
+        project: Option<&CanonicalDirectory>,
+        setup: Option<Sha256Digest>,
+    ) -> bool {
+        self.held.get(place).is_some_and(|held| {
+            held.phase != RegistrationPhase::Off && held.spec.project.as_ref() == project && held.spec.setup == setup
+        })
+    }
+
+    /// If `place` is held active for `project`, returns whether it is remote (`true`) or local (`false`).
+    pub fn active_is_remote(&self, place: &ConnectorPlace, project: Option<&CanonicalDirectory>) -> Option<bool> {
+        self.held
+            .get(place)
+            .filter(|held| held.phase != RegistrationPhase::Off && held.spec.project.as_ref() == project)
+            .map(|held| held.spec.is_remote)
+    }
+
+    /// Active `(name, project)` registrations held in `folder` of `generation`.
+    pub fn active_in_folder(
+        &self,
+        generation: EngineGeneration,
+        folder: &CanonicalDirectory,
+    ) -> Vec<(String, Option<CanonicalDirectory>)> {
+        self.held
+            .iter()
+            .filter(|(place, held)| {
+                place.generation == generation && place.folder == *folder && held.phase != RegistrationPhase::Off
+            })
+            .map(|(place, held)| (place.name.clone(), held.spec.project.clone()))
+            .collect()
+    }
+
+    /// Whether `place` is currently switched off (`Off`) for `project` (keeping its remote sign-in).
+    pub fn is_off_for(&self, place: &ConnectorPlace, project: Option<&CanonicalDirectory>) -> bool {
+        self.held
+            .get(place)
+            .is_some_and(|held| held.phase == RegistrationPhase::Off && held.spec.project.as_ref() == project)
+    }
+
+    /// Whether `place` is held by us (not switched off) for `project`: includes unconfirmed/unclear
+    /// registrations so switching the package off still tears down anything that took effect late.
+    pub fn is_owned_active(&self, place: &ConnectorPlace, project: Option<&CanonicalDirectory>) -> bool {
+        self.active_is_remote(place, project).is_some()
+    }
+
+    /// Whether `place` is known to belong to `project` (even if currently switched off).
+    pub fn is_known_for(&self, place: &ConnectorPlace, project: Option<&CanonicalDirectory>) -> bool {
+        self.held.get(place).is_some_and(|held| held.spec.project.as_ref() == project)
+    }
+
+    /// Whether a connector of `project` that was switched off still remains active in any of `folders`.
+    pub fn still_active_anywhere(
+        &self,
+        generation: EngineGeneration,
+        folders: &[CanonicalDirectory],
+        name: &str,
+        project: Option<&CanonicalDirectory>,
+    ) -> bool {
+        folders.iter().any(|folder| {
+            let place = ConnectorPlace { generation, name: name.to_owned(), folder: folder.clone() };
+            self.is_owned_active(&place, project)
+        })
+    }
+
+    /// Whether a status read (`listed`) should report the engine's state for `(project, setup)` at `place`,
+    /// promoting a late-confirmed registration ONLY when nothing with that name existed before the `PUT`.
+    /// A failure the engine itself lists (`ListedConnector::Failed`) is always shown as that failure without retrying.
+    pub fn observe_listed(
+        &mut self,
+        place: &ConnectorPlace,
+        project: Option<&CanonicalDirectory>,
+        setup: Option<Sha256Digest>,
+        listed: ListedConnector,
+    ) -> bool {
+        let Some(held) = self.held.get_mut(place) else { return false };
+        if held.spec.project.as_ref() != project || held.spec.setup != setup {
+            return false;
+        }
+        match held.phase {
+            RegistrationPhase::Confirmed => true,
+            RegistrationPhase::Off => false,
+            RegistrationPhase::PutConfirmed
+            | RegistrationPhase::PutUnconfirmed
+            | RegistrationPhase::ConnectUnconfirmed
+            | RegistrationPhase::Unclear => {
+                if listed == ListedConnector::Failed {
+                    return true;
+                }
+                if listed.is_confirmed_live() && held.clean_before_put {
+                    held.phase = RegistrationPhase::Confirmed;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Decides what `prepare` should do before a prompt runs in `place.folder`.
+    pub fn decide_prepare(
+        &mut self,
+        place: &ConnectorPlace,
+        spec: &ConnectorSpec,
+        listed: ListedConnector,
+    ) -> PrepareAction {
+        let Some(existing) = self.held.get_mut(place) else {
+            return if listed.is_free() { PrepareAction::Enable } else { PrepareAction::Skip };
+        };
+        if existing.spec != *spec {
+            if !existing.spec.is_remote {
+                return PrepareAction::Enable;
+            }
+            return if listed.is_free() || listed == ListedConnector::Failed {
+                PrepareAction::Replace
+            } else {
+                PrepareAction::Enable
+            };
+        }
+        match existing.phase {
+            RegistrationPhase::Confirmed => {
+                if !listed.is_free() {
+                    PrepareAction::Skip
+                } else if listed == ListedConnector::Absent {
+                    PrepareAction::Enable
+                } else {
+                    PrepareAction::Replace
+                }
+            }
+            RegistrationPhase::Off => {
+                if listed.is_free() || listed == ListedConnector::Failed {
+                    PrepareAction::Replace
+                } else {
+                    PrepareAction::Enable
+                }
+            }
+            RegistrationPhase::PutConfirmed => {
+                if listed.is_confirmed_live() {
+                    existing.phase = RegistrationPhase::Confirmed;
+                    PrepareAction::Skip
+                } else {
+                    PrepareAction::Enable
+                }
+            }
+            RegistrationPhase::PutUnconfirmed | RegistrationPhase::ConnectUnconfirmed | RegistrationPhase::Unclear => {
+                if listed.is_confirmed_live() && existing.clean_before_put {
+                    existing.phase = RegistrationPhase::Confirmed;
+                    PrepareAction::Skip
+                } else if !existing.clean_before_put {
+                    PrepareAction::Enable
+                } else {
+                    existing.phase = RegistrationPhase::Unclear;
+                    PrepareAction::Skip
+                }
+            }
+        }
+    }
+
+    /// Whether an explicit user connection test (`launch`) must run `add(..., UserRequest)` before
+    /// connecting: true whenever the slot is free, the spec changed, or an earlier write stayed unclear.
+    pub fn launch_needs_enable(&self, place: &ConnectorPlace, spec: &ConnectorSpec, listed: ListedConnector) -> bool {
+        let Some(existing) = self.held.get(place) else {
+            return listed.is_free();
+        };
+        if existing.spec != *spec {
+            return true;
+        }
+        match existing.phase {
+            RegistrationPhase::Confirmed => listed.is_free(),
+            RegistrationPhase::Off => true,
+            RegistrationPhase::PutConfirmed => !listed.is_confirmed_live(),
+            RegistrationPhase::PutUnconfirmed | RegistrationPhase::ConnectUnconfirmed | RegistrationPhase::Unclear => {
+                !(listed.is_confirmed_live() && existing.clean_before_put)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -405,5 +966,202 @@ mod tests {
         assert_eq!(turns.turned(), [turn("docs", "2", true)]);
         assert!(turns.again());
         assert_eq!(turns.turned(), [turn("docs", "2", true), turn("notes", "2", false)]);
+    }
+
+    #[test]
+    fn connector_registration_looks_first_and_never_repeats_an_unconfirmed_write() {
+        let place = ConnectorPlace {
+            generation: EngineGeneration::new(1),
+            name: "notes".into(),
+            folder: CanonicalDirectory::new("/work/site").unwrap(),
+        };
+        let spec = |config: &str| ConnectorSpec {
+            project: None,
+            setup: Some(digest("pkg")),
+            config: digest(config),
+            is_remote: false,
+        };
+        let mut regs = ConnectorRegistrations::default();
+
+        // 1. User's own connector (not held, already live): left alone.
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v1"), ListedConnector::Connected, EnableReason::Automatic),
+            EnableAction::Done
+        );
+
+        // 2. PUT succeeds, follow-up GET is lost: next turn looks first and never sends a second PUT.
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v1"), ListedConnector::Absent, EnableReason::Automatic),
+            EnableAction::Put { clean_before: true }
+        );
+        assert_eq!(regs.record_put(place.clone(), spec("v1"), SendOutcome::Ok, true), PutNext::ReadAfterPut);
+        assert_eq!(regs.record_after_put(&place, None), AfterPut::AskAgain);
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v1"), ListedConnector::Connected, EnableReason::Automatic),
+            EnableAction::Done
+        );
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v1"), ListedConnector::Connected, EnableReason::Automatic),
+            EnableAction::Done
+        );
+        assert!(regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Connected));
+
+        // 3. New config (e.g. rotated key) while live: takes old one off first, never PUTs beside it.
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v2"), ListedConnector::Connected, EnableReason::Automatic),
+            EnableAction::TakeOffAndPut
+        );
+        // Once removed and verified absent, definite NotSent may retry later.
+        regs.remove(&place);
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v2"), ListedConnector::Absent, EnableReason::Automatic),
+            EnableAction::Put { clean_before: true }
+        );
+        assert_eq!(regs.record_put(place.clone(), spec("v2"), SendOutcome::NotSent, true), PutNext::AskAgain);
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v2"), ListedConnector::Absent, EnableReason::Automatic),
+            EnableAction::Put { clean_before: true }
+        );
+
+        // 4. PUT succeeds, follow-up GET lost, next lookup sees Disabled -> Connect only (no second PUT);
+        // if connect loses its answer and engine lists Failed, failure is shown without retrying.
+        assert_eq!(regs.record_put(place.clone(), spec("v2"), SendOutcome::Ok, true), PutNext::ReadAfterPut);
+        assert_eq!(regs.record_after_put(&place, None), AfterPut::AskAgain);
+        assert_eq!(
+            regs.decide_enable(
+                &place,
+                &spec("v2"),
+                ListedConnector::Disabled { signs_in: false },
+                EnableReason::Automatic
+            ),
+            EnableAction::Connect
+        );
+        assert_eq!(regs.record_connect(&place, SendOutcome::Unconfirmed), FollowUp::AskAgain);
+        assert!(
+            regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Failed),
+            "listed engine failure is shown even while unconfirmed"
+        );
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v2"), ListedConnector::Failed, EnableReason::Automatic),
+            EnableAction::Unclear,
+            "lost connect answer with failed state stays unclear without re-connecting"
+        );
+        assert!(
+            regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Failed),
+            "listed engine failure stays shown while unclear"
+        );
+
+        // 5. PUT sent with clean_before_put == false (prior live local connector): a live listing NEVER confirms it,
+        // and the next turn that needs it clears the old one first rather than dead-ending!
+        assert_eq!(regs.record_put(place.clone(), spec("v2b"), SendOutcome::Unconfirmed, false), PutNext::AskAgain);
+        assert!(!regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Connected));
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v2b"), ListedConnector::Connected, EnableReason::Automatic),
+            EnableAction::TakeOffAndPut
+        );
+        assert_eq!(regs.decide_prepare(&place, &spec("v2b"), ListedConnector::Connected), PrepareAction::Enable);
+        assert!(!regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Connected));
+
+        // 6. PUT answer itself lost when clean before PUT: Absent stays Unclear automatically,
+        // explicit user press may register once when absent, and late Connected confirms.
+        regs.remove(&place);
+        assert_eq!(regs.record_put(place.clone(), spec("v3"), SendOutcome::Unconfirmed, true), PutNext::AskAgain);
+        assert!(regs.is_owned_active(&place, None), "still owned if user turns package off");
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v3"), ListedConnector::Absent, EnableReason::Automatic),
+            EnableAction::Unclear
+        );
+        assert_eq!(regs.decide_prepare(&place, &spec("v3"), ListedConnector::Absent), PrepareAction::Skip);
+        assert!(!regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Absent));
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v3"), ListedConnector::Absent, EnableReason::UserRequest),
+            EnableAction::Put { clean_before: true },
+            "explicit user press may register once when absent"
+        );
+        // Late confirmation via status poll promotes to Confirmed because clean_before_put is true.
+        assert!(regs.observe_listed(&place, None, Some(digest("pkg")), ListedConnector::Connected));
+        assert_eq!(
+            regs.decide_enable(&place, &spec("v3"), ListedConnector::Connected, EnableReason::Automatic),
+            EnableAction::Done
+        );
+    }
+
+    #[test]
+    fn unclear_old_local_and_changed_remote_recover_without_dead_end_or_loop() {
+        let place = ConnectorPlace {
+            generation: EngineGeneration::new(1),
+            name: "notes".into(),
+            folder: CanonicalDirectory::new("/work/site").unwrap(),
+        };
+        let local = |config: &str| ConnectorSpec {
+            project: None,
+            setup: Some(digest(config)),
+            config: digest(config),
+            is_remote: false,
+        };
+        let remote =
+            |url: &str| ConnectorSpec { project: None, setup: Some(digest(url)), config: digest(url), is_remote: true };
+
+        // 1a (local): old connector stayed listed after first DELETE (`record_unclear`).
+        let mut regs = ConnectorRegistrations::default();
+        regs.record_unclear(place.clone(), local("v2"));
+        assert!(!regs.observe_listed(&place, None, Some(digest("v2")), ListedConnector::Connected));
+        assert_eq!(
+            regs.decide_prepare(&place, &local("v2"), ListedConnector::Connected),
+            PrepareAction::Enable,
+            "next turn that needs it must retry taking off the old local connector"
+        );
+        assert_eq!(
+            regs.decide_enable(&place, &local("v2"), ListedConnector::Connected, EnableReason::Automatic),
+            EnableAction::TakeOffAndPut,
+            "automatic turn retries taking off old local connector, never dead-ends"
+        );
+        assert_eq!(
+            regs.decide_enable(&place, &local("v2"), ListedConnector::Connected, EnableReason::UserRequest),
+            EnableAction::TakeOffAndPut,
+            "user press retries taking off old local connector, never dead-ends"
+        );
+
+        // 1b (remote): changed URL whose PUT answer was lost does not loop, never says ready, and
+        // is made clear by one replacement PUT on the next turn that needs it or on user press.
+        let mut regs = ConnectorRegistrations::default();
+        regs.record_confirmed(place.clone(), remote("https://a.example/mcp"));
+        assert_eq!(
+            regs.decide_enable(
+                &place,
+                &remote("https://b.example/mcp"),
+                ListedConnector::Connected,
+                EnableReason::Automatic
+            ),
+            EnableAction::Put { clean_before: false }
+        );
+        assert_ne!(
+            regs.record_put(place.clone(), remote("https://b.example/mcp"), SendOutcome::Unconfirmed, false),
+            PutNext::AskAgain,
+            "unclear remote replacement must not spin in an automatic loop of its own"
+        );
+        assert!(!regs.observe_listed(&place, None, Some(digest("https://b.example/mcp")), ListedConnector::Connected));
+        assert_eq!(
+            regs.decide_prepare(&place, &remote("https://b.example/mcp"), ListedConnector::Connected),
+            PrepareAction::Enable
+        );
+        assert_eq!(
+            regs.decide_enable(
+                &place,
+                &remote("https://b.example/mcp"),
+                ListedConnector::Connected,
+                EnableReason::Automatic
+            ),
+            EnableAction::Put { clean_before: false }
+        );
+        assert_eq!(
+            regs.decide_enable(
+                &place,
+                &remote("https://b.example/mcp"),
+                ListedConnector::Connected,
+                EnableReason::UserRequest
+            ),
+            EnableAction::Put { clean_before: false }
+        );
     }
 }

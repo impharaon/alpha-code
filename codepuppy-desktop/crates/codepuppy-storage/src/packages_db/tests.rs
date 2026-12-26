@@ -230,16 +230,49 @@ fn an_install_commits_its_rows_with_the_journal_and_finishes_after_publication()
     assert_eq!(package.content, Some(ContentDigest::new(digest(110))));
     assert_eq!(package.components.len(), 2);
     assert_eq!(count(&db, "grants"), 1);
-    // A second commit of the same prepared transaction is refused.
+    // A second commit or abort of the same prepared transaction is refused without touching staging.
     assert_eq!(
         db.install_package_tx(&prepared, &install("pkg.beta", LedgerScope::Global, 11), AT),
         Err(PackagesDbError::TransactionState)
     );
+    assert_eq!(db.abort(&prepared, AT), Err(PackagesDbError::TransactionState));
+    assert!(prepared.staging_dir().is_dir(), "refused abort leaves committed staging intact until finish");
     let staging = prepared.staging_dir().to_path_buf();
     let tx = committed.tx_id().clone();
     db.finish(committed, AT).unwrap();
     assert_eq!(tx_state(&db, &tx), "done");
     assert!(!staging.exists(), "finishing removes the staging directory");
+}
+
+#[test]
+fn reusing_a_committed_prepared_tx_changes_no_secret_file() {
+    let (_root, layout, hardening, db) = open("db-reuse-tx-secret");
+    let pkg = install("pkg.alpha", LedgerScope::Global, 10);
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let old_cfg = config(&[], &[("token", "FAKE-old-committed")]);
+    let committed = db.install_package_with_config_tx(&prepared, &pkg, Some(&old_cfg), AT).unwrap();
+
+    // Handing the same PreparedTx in again (install or save_prepared_config) is refused BEFORE
+    // sealing or writing any file, leaving the committed secret untouched.
+    let new_cfg = config(&[], &[("token", "FAKE-overwritten")]);
+    assert_eq!(
+        db.install_package_with_config_tx(&prepared, &pkg, Some(&new_cfg), AT),
+        Err(PackagesDbError::TransactionState)
+    );
+    assert_eq!(db.save_prepared_config(&prepared, &alpha, &new_cfg, AT), Err(PackagesDbError::TransactionState));
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-old-committed"))]);
+
+    db.finish(committed, AT).unwrap();
+    // Reusing an already-finished PreparedTx also changes nothing.
+    assert_eq!(
+        db.install_package_with_config_tx(&prepared, &pkg, Some(&new_cfg), AT),
+        Err(PackagesDbError::TransactionState)
+    );
+    drop(db);
+    let db = reopen(&layout, &hardening);
+    db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-old-committed"))]);
 }
 
 #[test]

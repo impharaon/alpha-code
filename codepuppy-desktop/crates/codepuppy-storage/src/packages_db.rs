@@ -18,6 +18,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -321,9 +322,22 @@ impl RecoveryReport {
     }
 }
 
+/// Exclusive in-process claim on one `prepared` transaction while it stages files and commits.
+struct PreparedTxClaim<'a> {
+    in_flight: &'a Mutex<HashSet<String>>,
+    tx_id: String,
+}
+
+impl Drop for PreparedTxClaim<'_> {
+    fn drop(&mut self) {
+        self.in_flight.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.tx_id);
+    }
+}
+
 /// The open extensions ledger of one data root. The main process owns the only connection.
 pub struct PackagesDb {
     connection: Mutex<Connection>,
+    in_flight_tx: Mutex<HashSet<String>>,
     path: PathBuf,
     staging: PathBuf,
     packages: PathBuf,
@@ -600,6 +614,7 @@ impl PackagesDb {
         migrate(&mut connection, version)?;
         let db = Self {
             connection: Mutex::new(connection),
+            in_flight_tx: Mutex::new(HashSet::new()),
             path,
             staging: layout.path(LayoutKey::Staging).to_path_buf(),
             packages: layout.path(LayoutKey::Packages).to_path_buf(),
@@ -659,6 +674,32 @@ impl PackagesDb {
 
     fn require_recovered(&self) -> Result<(), PackagesDbError> {
         if self.recovered.load(Ordering::SeqCst) { Ok(()) } else { Err(PackagesDbError::NotRecovered) }
+    }
+
+    /// Exclusively claims `prepared` and verifies its `tx_log` row is still `prepared` before any
+    /// file is sealed or written. A concurrent caller or a reused/committed/aborted handle is
+    /// refused with [`PackagesDbError::TransactionState`] without touching the disk.
+    fn claim_prepared(&self, prepared: &PreparedTx) -> Result<PreparedTxClaim<'_>, PackagesDbError> {
+        let tx_id = prepared.tx_id.as_str().to_owned();
+        {
+            let mut active = self.in_flight_tx.lock().unwrap_or_else(PoisonError::into_inner);
+            if !active.insert(tx_id.clone()) {
+                return Err(PackagesDbError::TransactionState);
+            }
+        }
+        let claim = PreparedTxClaim { in_flight: &self.in_flight_tx, tx_id };
+        self.immediate(|transaction| {
+            let state: Option<String> = transaction
+                .query_row("SELECT state FROM tx_log WHERE tx_id = ?1", params![prepared.tx_id.as_str()], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if state.as_deref() != Some("prepared") {
+                return Err(PackagesDbError::TransactionState);
+            }
+            Ok(())
+        })?;
+        Ok(claim)
     }
 
     /// Runs `change` in one `BEGIN IMMEDIATE` transaction; any error rolls everything back.
@@ -767,6 +808,7 @@ impl PackagesDb {
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
         self.require_recovered()?;
+        let _claim = self.claim_prepared(prepared)?;
         validate_install(install)?;
         if let Some(cfg) = config {
             validate_config(cfg)?;
@@ -800,10 +842,13 @@ impl PackagesDb {
             if let Some(cfg) = config {
                 write_config(transaction, pkg, cfg, &written, tx)?;
             }
-            transaction.execute(
+            let changed = transaction.execute(
                 "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
                 params![tx, after_json],
             )?;
+            if changed == 0 {
+                return Err(PackagesDbError::TransactionState);
+            }
             Ok(())
         })?;
         Ok(CommittedTx {
@@ -814,10 +859,10 @@ impl PackagesDb {
         })
     }
 
-    /// Rolls back a prepared transaction: removes its staging directory and marks it `aborted`.
+    /// Rolls back a prepared transaction: marks it `aborted` before removing its staging and
+    /// prepared secret directories, so reusing an already-committed handle touches nothing.
     pub fn abort(&self, prepared: &PreparedTx, at: UtcTimestamp) -> Result<Cleanup, PackagesDbError> {
-        let mut cleanup = Cleanup::default();
-        remove_tree(&prepared.staging, &mut cleanup);
+        let _claim = self.claim_prepared(prepared)?;
         let changed = self.immediate(|transaction| {
             Ok(transaction.execute(
                 "UPDATE tx_log SET state = 'aborted', finished_at = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
@@ -827,6 +872,8 @@ impl PackagesDb {
         if changed == 0 {
             return Err(PackagesDbError::TransactionState);
         }
+        let mut cleanup = Cleanup::default();
+        remove_tree(&prepared.staging, &mut cleanup);
         for dir in self.prepared_secrets(&prepared.tx_id)? {
             remove_tree(&dir, &mut cleanup);
         }
@@ -942,11 +989,15 @@ impl PackagesDb {
         }
         if !sealed_entries.is_empty() {
             let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
-            self.immediate(|transaction| {
-                transaction
-                    .execute("UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1", params![tx, dirs])?;
-                Ok(())
+            let changed = self.immediate(|transaction| {
+                Ok(transaction.execute(
+                    "UPDATE tx_log SET prepared_secret_dirs_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
+                    params![tx, dirs],
+                )?)
             })?;
+            if changed == 0 {
+                return Err(PackagesDbError::TransactionState);
+            }
         }
         let mut written = Vec::with_capacity(sealed_entries.len());
         for (id, file, content) in &sealed_entries {
@@ -982,6 +1033,7 @@ impl PackagesDb {
         config: &PackageConfig,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
+        let _claim = self.claim_prepared(prepared)?;
         let tx = prepared.tx_id.as_str();
         let written = self.stage_prepared_config(prepared, package, config)?;
         let after = AfterCommit::PACKAGE_CHANGE;

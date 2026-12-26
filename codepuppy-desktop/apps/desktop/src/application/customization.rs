@@ -36,7 +36,7 @@ use super::extensions_host::{
 };
 pub use super::local_import::ForeignSourceEnv;
 use super::local_import::{
-    WindowForeignImport, apply_foreign_tool_rules, classify_foreign_error, read_import, scan_foreign,
+    ToolRulesRollback, WindowForeignImport, apply_foreign_tool_rules, classify_foreign_error, read_import, scan_foreign,
 };
 use super::receipts::nothing;
 use super::*;
@@ -719,8 +719,9 @@ impl ExtensionsScope {
             })
     }
 
-    /// Commits one chosen foreign entry per serial `Host` job, chaining tool-rule persistence when
-    /// needed and advancing through the domain [`ForeignBatchRunner`] until done or account change.
+    /// Commits one chosen foreign entry per serial `Host` job: writes any MCP tool-policy limits
+    /// FIRST into the scope's partition, then installs the package (rolling the rules back if the
+    /// install fails), advancing through the domain [`ForeignBatchRunner`] until done or account change.
     fn foreign_import_step(
         &self,
         press: Press,
@@ -753,25 +754,69 @@ impl ExtensionsScope {
         let scope = item.scope;
         let install_name = item.install_name;
         let tool_filter = item.tool_filter;
+        let project_dir = project.as_ref().map(|(_, dir)| dir.clone());
+        let engine_for_work = engine.clone();
+        let account_for_work = account.clone();
         let work = move || {
-            let (outcome, look, tool_policy_dir) = match (target_scope, item.plugin) {
+            let (outcome, look) = match (target_scope, item.plugin) {
                 (Ok(ledger_scope), Ok(plugin)) => {
-                    let (result, look) = act_and_look(&host, |host| {
-                        let policy_dir = host.tool_policy_dir();
-                        let installed = host.install_foreign(
+                    let prepared = {
+                        let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
+                        held.prepare_foreign_install(
                             plugin,
                             &item.extracted,
-                            ledger_scope,
-                            desired_state,
-                            &tool_filter,
+                            &ledger_scope,
                             item.content_fingerprint,
                             clock.now_utc(),
-                        );
-                        (installed, policy_dir)
-                    });
-                    (result.0.map_err(|err| classify_foreign_error(&err)), Some(look), result.1)
+                        )
+                    };
+                    match prepared {
+                        Err(err) => (Err(classify_foreign_error(&err)), None),
+                        Ok(prepared) => {
+                            let needs_rules = !prepared.already_committed
+                                && (!tool_filter.is_empty() || prepared.previous_filter.is_some());
+                            let rules = if needs_rules {
+                                apply_foreign_tool_rules(
+                                    engine_for_work.as_ref(),
+                                    prepared.tool_policy_dir.as_deref(),
+                                    account_for_work.as_ref(),
+                                    scope,
+                                    project_dir.as_ref(),
+                                    &install_name,
+                                    &tool_filter,
+                                    prepared.previous_filter.as_ref(),
+                                    clock.now_utc(),
+                                )
+                            } else {
+                                Ok(ToolRulesRollback::None)
+                            };
+                            match rules {
+                                Err(reason) => (Err(reason), None),
+                                Ok(rollback) => {
+                                    let (installed, look) = act_and_look(&host, |host| {
+                                        host.install_foreign(
+                                            prepared.accepted,
+                                            &item.extracted,
+                                            ledger_scope,
+                                            desired_state,
+                                            &tool_filter,
+                                            item.content_fingerprint,
+                                            clock.now_utc(),
+                                        )
+                                    });
+                                    match installed {
+                                        Ok(committed) => (Ok(committed), Some(look)),
+                                        Err(err) => {
+                                            rollback.restore(engine_for_work.as_ref(), clock.now_utc());
+                                            (Err(classify_foreign_error(&err)), Some(look))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                (Err(reason), _) | (_, Err(reason)) => (Err(reason), None, None),
+                (Err(reason), _) | (_, Err(reason)) => (Err(reason), None),
             };
             Box::new(move |own: &mut Own<'_, Self>, standing: Standing, effects: &mut Effects| {
                 if let Some(look) = look {
@@ -783,55 +828,7 @@ impl ExtensionsScope {
                     }
                     return None;
                 }
-                let (step_result, previous_filter) = match outcome {
-                    Ok((committed, prev)) => (Ok(committed), prev),
-                    Err(reason) => (Err(reason), None),
-                };
-                let needs_rules =
-                    matches!(step_result, Ok(true)) && (!tool_filter.is_empty() || previous_filter.is_some());
-                let progress = runner.record_step(identity, step_result);
-                if needs_rules {
-                    let project_dir = project.as_ref().map(|(_, dir)| dir.clone());
-                    let engine_for_rules = engine.clone();
-                    let account_for_rules = account.clone();
-                    let rule_clock = Arc::clone(&own.clock);
-                    let rule_job = Job::on(LaneName::Engine, move || {
-                        apply_foreign_tool_rules(
-                            engine_for_rules.as_ref(),
-                            tool_policy_dir.as_deref(),
-                            account_for_rules.as_ref(),
-                            scope,
-                            project_dir.as_ref(),
-                            &install_name,
-                            &tool_filter,
-                            previous_filter.as_ref(),
-                            rule_clock.now_utc(),
-                        );
-                        Box::new(move |own: &mut Own<'_, Self>, standing: Standing, effects: &mut Effects| {
-                            if !standing.is_current() {
-                                if let Some(page) = own.window(press.window) {
-                                    page.foreign.session.abort_batch();
-                                }
-                                return None;
-                            }
-                            own.settle_foreign_progress(
-                                press, dialog, project, runner, progress, engine, account, effects,
-                            );
-                            None
-                        }) as Settle<Self>
-                    })
-                    .asked_in(press.window)
-                    .within(&[Scope::Account])
-                    .for_its_account()
-                    .if_lost(move |own, _, effects| {
-                        if let Some(page) = own.window(press.window) {
-                            page.foreign.session.abort_batch();
-                        }
-                        effects.look_again(ExtensionsEffect::LookAgain);
-                    });
-                    effects.go_on(rule_job);
-                    return None;
-                }
+                let progress = runner.record_step(identity, outcome);
                 own.settle_foreign_progress(press, dialog, project, runner, progress, engine, account, effects);
                 None
             }) as Settle<Self>
@@ -2965,12 +2962,38 @@ mod tests {
         }
 
         fn start_alone_in(&self, project: &Path, foreign_env: ForeignSourceEnv) -> Runtime<WindowShell> {
+            self.start_alone_with_engine(project, foreign_env, None)
+        }
+
+        fn start_alone_with_engine(
+            &self,
+            project: &Path,
+            foreign_env: ForeignSourceEnv,
+            activator: Option<Arc<dyn crate::composition::engine::EngineActivatorPort>>,
+        ) -> Runtime<WindowShell> {
             let mut environment = HostEnvironment::system(|_| None);
             environment.clock = Arc::<ManualClock>::clone(&self.clock);
             environment.engine_generation = GENERATION;
             environment.approvals = Some(Arc::<Replies>::clone(&self.replies));
+            let composed = self.compose();
+            if let Some(activator) = activator {
+                let site = crate::composition::engine::EngineSite {
+                    channel: BuildChannel::Dev,
+                    data_root: crate::runtime::resource_registry::DataRootKey::of_path(composed.layout.root()),
+                    account_epoch: ACCOUNT,
+                    generation: GENERATION,
+                };
+                let lazy = Arc::new(crate::composition::engine::LazyEngine::new(
+                    activator,
+                    site,
+                    Arc::clone(&environment.clock),
+                    Arc::clone(&environment.ids),
+                    Arc::clone(&environment.diagnostics),
+                ));
+                environment.engine = Some(lazy);
+            }
             let config = crate::bootstrap::launch_config(Some(project)).unwrap();
-            let host = self.compose().desktop_host(config, environment);
+            let host = composed.desktop_host(config, environment);
             host.set_foreign_source_env(foreign_env);
             let window = host.open_window(Surface::Customization);
             let mut rt = window.headless((960.0, 4000.0), Env::new(false, 2.0));
@@ -2986,7 +3009,16 @@ mod tests {
         }
 
         fn start_with_foreign(&self, project: &Path, foreign_env: ForeignSourceEnv) -> Runtime<WindowShell> {
-            let mut rt = self.start_alone_in(project, foreign_env);
+            self.start_with_foreign_and_engine(project, foreign_env, None)
+        }
+
+        fn start_with_foreign_and_engine(
+            &self,
+            project: &Path,
+            foreign_env: ForeignSourceEnv,
+            activator: Option<Arc<dyn crate::composition::engine::EngineActivatorPort>>,
+        ) -> Runtime<WindowShell> {
+            let mut rt = self.start_alone_with_engine(project, foreign_env, activator);
             let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Signatures)));
             let services = CustomizationServices {
                 http: Arc::<Web>::clone(&self.web),
@@ -3028,6 +3060,16 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "{change} {outcome:?}");
                 settle(rt);
             }
+        }
+
+        fn installed_count(&self) -> usize {
+            PackagesDb::open_existing_with_sealer(
+                &self.compose().layout,
+                Arc::new(PlatformWriteHardening),
+                self.package_sealer(),
+            )
+            .unwrap()
+            .map_or(0, |db| db.installed_packages().unwrap().len())
         }
 
         /// The ledger opened beside the app, as another reader or a process that dies would.
@@ -7366,6 +7408,391 @@ X-Api-Key = "{CANARY_CODEX_HDR}"
         let records2 = doc2["records"].as_array().unwrap();
         assert!(records2.iter().any(|r| r["selector"]["canonical"] == "mcp:scoped:list" && r["state"] == "ask"));
         assert!(!records2.iter().any(|r| r["selector"]["canonical"] == "mcp:scoped:read"));
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingIdleEngine {
+        starts: Arc<Mutex<Vec<crate::composition::engine::EngineStart>>>,
+    }
+
+    impl CountingIdleEngine {
+        fn started(&self) -> usize {
+            self.starts.lock().unwrap().len()
+        }
+    }
+
+    impl codepuppy_session::PromptTransportPort for CountingIdleEngine {
+        fn submit(
+            &self,
+            _: &codepuppy_contracts::session::PromptSubmissionSnapshot,
+        ) -> codepuppy_contracts::session::PromptAdmission {
+            codepuppy_contracts::session::PromptAdmission::Admitted
+        }
+    }
+
+    impl codepuppy_session::PromptReconcilePort for CountingIdleEngine {
+        fn probe_admitted(
+            &self,
+            _: &codepuppy_contracts::entities::SessionId,
+            _: &codepuppy_contracts::entities::MessageId,
+        ) -> codepuppy_session::ReconcileOutcome {
+            codepuppy_session::ReconcileOutcome::StillUnknown
+        }
+    }
+
+    impl codepuppy_session::EngineControlPort for CountingIdleEngine {
+        fn control(&self, _: &codepuppy_session::EngineControl) -> Result<(), codepuppy_session::ControlFailure> {
+            Ok(())
+        }
+    }
+
+    impl codepuppy_permissions::ApprovalReplyPort for CountingIdleEngine {
+        fn reply_once(
+            &self,
+            _: &codepuppy_contracts::entities::ApprovalRequestId,
+            _: &codepuppy_contracts::primitives::EpochFence,
+        ) -> Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_permissions::DomainError>> {
+            Ok(())
+        }
+
+        fn reply_reject(
+            &self,
+            _: &codepuppy_contracts::entities::ApprovalRequestId,
+            _: &codepuppy_contracts::primitives::EpochFence,
+        ) -> Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_permissions::DomainError>> {
+            Ok(())
+        }
+    }
+
+    impl codepuppy_models::RegistrationSource for CountingIdleEngine {
+        fn snapshot(&self) -> Result<codepuppy_models::EngineModelsSnapshot, codepuppy_models::CatalogError> {
+            Err(codepuppy_models::CatalogError::Unavailable)
+        }
+    }
+
+    impl codepuppy_automation::AutomationEnginePort for CountingIdleEngine {
+        fn stage(
+            &self,
+            _: &codepuppy_automation::StageRequest,
+        ) -> Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_automation::EngineRefusal>> {
+            Ok(())
+        }
+
+        fn steer(
+            &self,
+            _: &codepuppy_contracts::entities::StagedPromptRef,
+        ) -> Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_automation::EngineRefusal>> {
+            Ok(())
+        }
+
+        fn cancel(
+            &self,
+            _: &codepuppy_contracts::entities::StagedPromptRef,
+        ) -> Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_automation::EngineRefusal>> {
+            Ok(())
+        }
+
+        fn probe(&self, _: &codepuppy_contracts::entities::StagedPromptRef) -> codepuppy_automation::StagedProbe {
+            codepuppy_automation::StagedProbe::Unreachable {
+                cause: codepuppy_contracts::primitives::AmbiguousCause::Transport,
+            }
+        }
+    }
+
+    impl crate::composition::engine::EngineLivePort for CountingIdleEngine {
+        fn next_notification(&self) -> Option<codepuppy_engine::EngineLiveNotification> {
+            None
+        }
+
+        fn history(
+            &self,
+            _: &codepuppy_contracts::entities::SessionId,
+        ) -> Result<codepuppy_session::HistorySnapshot, codepuppy_engine::EngineReadError> {
+            Err(codepuppy_engine::EngineReadError::SessionNotFound)
+        }
+
+        fn pending_approvals(
+            &self,
+            _: &codepuppy_contracts::entities::SessionId,
+        ) -> Result<Vec<codepuppy_engine::EngineApproval>, codepuppy_engine::EngineReadError> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl crate::composition::engine::EngineActivatorPort for CountingIdleEngine {
+        fn engine_owner(&self) -> codepuppy_contracts::entities::ServerOwner {
+            codepuppy_contracts::entities::ServerOwner::Managed
+        }
+
+        fn activate_engine(
+            &self,
+            start: &crate::composition::engine::EngineStart,
+        ) -> Result<crate::composition::engine::EngineRuntimePorts, StartFailure> {
+            let instance = {
+                let mut starts = self.starts.lock().unwrap();
+                starts.push(start.clone());
+                crate::composition::engine::EngineInstanceId(starts.len() as u64)
+            };
+            let port = Arc::new(self.clone());
+            Ok(crate::composition::engine::EngineRuntimePorts {
+                instance,
+                generation: start.generation,
+                prompts: port.clone(),
+                control: port.clone(),
+                approvals: port.clone(),
+                registration: port.clone(),
+                automation: port.clone(),
+                live: port,
+            })
+        }
+
+        fn deactivate_engine(&self, _: crate::composition::engine::EngineInstanceId, _: u32) -> StopReport {
+            StopReport::Released
+        }
+
+        fn disconnect_engine(&self, _: crate::composition::engine::EngineInstanceId) {}
+
+        fn is_behind(
+            &self,
+            _: crate::composition::engine::EngineInstanceId,
+            _: crate::composition::engine::Aspect,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn foreign_import_window_closed_never_leaves_server_without_tool_rules() {
+        use codepuppy_permissions::partitions::account_partition;
+        use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
+        use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
+
+        let fx = ForeignFixture::new("rules-close");
+        let desk = Desk::new("foreign-rules-close");
+        fx.put(
+            &fx.home.join(".codex/config.toml"),
+            b"[mcp_servers.guarded]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/guarded\"]\nenabled_tools = [\"read\"]\n",
+        );
+        let partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
+        let policy_file = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
+
+        // 1a. Hold Engine lane so a separate rule_job cannot run; as soon as Host installs the
+        // server, close the window and end the host before Engine drains. Either nothing is
+        // installed, or BOTH package and its tool limits are already on disk.
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        let release_engine = host(&rt).core.borrow_mut().hold_lane(LaneName::Engine);
+        let h = host(&rt).clone();
+        let win = rt.state.window();
+        h.customization_action(win, CustomizationAction::ImportForeign).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while h.core.borrow().extensions.view.packages.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "host install did not settle");
+            h.poll_background();
+            rt.frame(0.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.close_window(win);
+        let read_at_close = read_raw(&policy_file).unwrap();
+        drop(release_engine);
+        drop(h);
+        drop(rt);
+        assert_eq!(desk.installed_count(), 1);
+        let RawReadOutcome::Bytes(policy_bytes) = read_at_close else {
+            panic!("server installed without its tool policy rules when window closed mid-import");
+        };
+        let doc: Value = serde_json::from_slice(&policy_bytes).unwrap();
+        let records = doc["records"].as_array().unwrap();
+        assert!(records.iter().any(|r| {
+            r["selector"] == json!({ "level": "service", "source": "mcp", "origin": "guarded" })
+                && r["state"] == "disabled"
+        }));
+        assert!(records.iter().any(|r| {
+            r["selector"] == json!({ "level": "tool", "canonical": "mcp:guarded:read" }) && r["state"] == "ask"
+        }));
+
+        // 1b. Account changes between Host install and any deferred Engine job: server must still
+        // already have its tool limits on disk (no lost rule_job).
+        let fx_acct = ForeignFixture::new("rules-account-switch");
+        let desk_acct = Desk::new("foreign-rules-account-switch");
+        fx_acct.put(
+            &fx_acct.home.join(".codex/config.toml"),
+            b"[mcp_servers.guarded]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/guarded\"]\nenabled_tools = [\"read\"]\n",
+        );
+        let policy_file_acct =
+            desk_acct.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
+        let mut rt_acct = desk_acct.start_with_foreign(&fx_acct.project_a, fx_acct.env(BTreeMap::new()));
+        press(&mut rt_acct, "app/customize-connectors");
+        open_foreign_import(&mut rt_acct);
+        let release_engine_acct = host(&rt_acct).core.borrow_mut().hold_lane(LaneName::Engine);
+        host(&rt_acct).customization_action(rt_acct.state.window(), CustomizationAction::ImportForeign).unwrap();
+        let deadline_acct = std::time::Instant::now() + Duration::from_secs(5);
+        while host(&rt_acct).core.borrow().extensions.view.packages.is_empty() {
+            assert!(std::time::Instant::now() < deadline_acct, "host install did not settle");
+            host(&rt_acct).poll_background();
+            rt_acct.frame(0.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        host(&rt_acct).core.borrow_mut().account.set_epoch(AccountEpoch::new(9));
+        drop(release_engine_acct);
+        settle(&mut rt_acct);
+        assert_eq!(desk_acct.installed_count(), 1);
+        assert!(
+            matches!(read_raw(&policy_file_acct).unwrap(), RawReadOutcome::Bytes(_)),
+            "server installed without its tool policy rules when account changed mid-import"
+        );
+        drop(rt_acct);
+
+        // 2. If the install itself fails (locked key store), rules written before it are taken away.
+        let fx2 = ForeignFixture::new("rules-rollback");
+        let desk2 = Desk::new("foreign-rules-rollback");
+        fx2.put(
+            &fx2.home.join(".codex/config.toml"),
+            b"[mcp_servers.guarded_secret]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/guarded\"]\nenabled_tools = [\"read\"]\n[mcp_servers.guarded_secret.env]\nAPI_KEY = \"CANARY_ROLLBACK_RULES_1\"\n",
+        );
+        let policy_file2 = desk2.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
+        desk2.keys.set_locked(true);
+        let mut rt2 = desk2.start_with_foreign(&fx2.project_a, fx2.env(BTreeMap::new()));
+        press(&mut rt2, "app/customize-connectors");
+        open_foreign_import(&mut rt2);
+        press(&mut rt2, FOREIGN_IMPORT_KEY);
+        let props2 = props_of(&rt2);
+        let row = props2.foreign.rows.iter().find(|r| r.name == "guarded_secret").unwrap();
+        assert_eq!(row.failure, Some(Message::CustomizationForeignFailKeyStore));
+        assert_eq!(desk2.installed_count(), 0);
+        if let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(&policy_file2) {
+            let doc: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                doc["records"].as_array().unwrap().is_empty(),
+                "failed install must roll back tool policy rules: {doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_import_refused_tool_rules_fails_row_and_installs_nothing() {
+        use codepuppy_permissions::partitions::account_partition;
+        use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
+        use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
+
+        let fx = ForeignFixture::new("rules-refused");
+        let desk = Desk::new("foreign-rules-refused");
+        fx.put(
+            &fx.home.join(".codex/config.toml"),
+            b"[mcp_servers.refused_srv]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/refused\"]\nenabled_tools = [\"read\"]\n",
+        );
+        let partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
+        let policy_file = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
+        write_durable(&policy_file, b"{corrupt-tool-policy", Confidentiality::Ordinary, &PlatformWriteHardening)
+            .unwrap();
+
+        let mut rt = desk.start_with_foreign(&fx.project_a, fx.env(BTreeMap::new()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+
+        let props = props_of(&rt);
+        assert_eq!(props.dialog, Some(PageDialog::Import), "dialog stays open when tool rules are refused");
+        let row = props.foreign.rows.iter().find(|r| r.name == "refused_srv").unwrap();
+        assert_eq!(row.failure, Some(Message::CustomizationForeignFailWrite));
+        assert_eq!(desk.installed_count(), 0, "nothing may be installed when tool rules cannot be written");
+        assert_eq!(read(&policy_file), b"{corrupt-tool-policy", "damaged policy file must not be overwritten");
+    }
+
+    #[test]
+    fn foreign_import_project_tool_rules_land_in_project_partition_and_start_engine_when_idle() {
+        use codepuppy_contracts::runtime::ActivationReason;
+        use codepuppy_permissions::partitions::account_partition;
+        use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
+        use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
+
+        let fx = ForeignFixture::new("rules-project");
+        let desk = Desk::new("foreign-rules-project");
+        let project_a_canon = codepuppy_platform::directory_identity(&fx.project_a).unwrap().canonical;
+        let project_a_dir = CanonicalDirectory::new(project_a_canon.to_string_lossy()).unwrap();
+        fx.put(
+            &fx.project_a.join(".codex/config.toml"),
+            b"[mcp_servers.proj_scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/proj-scoped\"]\nenabled_tools = [\"read\"]\n",
+        );
+
+        let engine = Arc::new(CountingIdleEngine::default());
+        let mut rt =
+            desk.start_with_foreign_and_engine(&project_a_canon, fx.env(BTreeMap::new()), Some(engine.clone()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        assert_eq!(engine.started(), 0, "scanning starts no engine");
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+        assert_eq!(desk.ledger().installed_packages().unwrap().len(), 1);
+        assert_eq!(engine.started(), 1, "project-scoped rule write starts the idle engine to resolve its partition");
+        assert_eq!(
+            host(&rt).runtime_diagnostics().separate_activations().get(&ActivationReason::CapabilityDiscovery),
+            Some(&1),
+            "engine start for project partition lookup is counted as CapabilityDiscovery"
+        );
+
+        let project_workspace =
+            crate::composition::local::EngineProjects::default().name(&project_a_dir).expect("project partition name");
+        let project_partition =
+            ToolPolicyPartition::new(account_partition(None).key(), project_workspace.as_str()).unwrap();
+        let everywhere_partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
+        let policy_dir = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER);
+        let project_file = policy_dir.join(project_partition.file_name());
+        let everywhere_file = policy_dir.join(everywhere_partition.file_name());
+
+        let RawReadOutcome::Bytes(bytes) = read_raw(&project_file).unwrap() else {
+            panic!("project server tool rules must land in project partition {}", project_partition.workspace());
+        };
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        let records = doc["records"].as_array().unwrap();
+        assert!(records.iter().any(|r| {
+            r["selector"] == json!({ "level": "service", "source": "mcp", "origin": "proj_scoped" })
+                && r["state"] == "disabled"
+        }));
+        assert!(records.iter().any(|r| {
+            r["selector"] == json!({ "level": "tool", "canonical": "mcp:proj_scoped:read" }) && r["state"] == "ask"
+        }));
+        assert_eq!(
+            read_raw(&everywhere_file).unwrap(),
+            RawReadOutcome::Missing,
+            "project server rules must never leak into EVERYWHERE"
+        );
+    }
+
+    #[test]
+    fn foreign_import_user_tool_rules_start_no_engine() {
+        use codepuppy_permissions::partitions::account_partition;
+        use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
+        use codepuppy_permissions::tool_policy::{EVERYWHERE, ToolPolicyPartition};
+
+        let fx = ForeignFixture::new("rules-user-no-engine");
+        let desk = Desk::new("foreign-rules-user-no-engine");
+        fx.put(
+            &fx.home.join(".codex/config.toml"),
+            b"[mcp_servers.user_scoped]\ncommand = \"npx\"\nargs = [\"-y\", \"@ex/user-scoped\"]\nenabled_tools = [\"read\"]\n",
+        );
+
+        let engine = Arc::new(CountingIdleEngine::default());
+        let mut rt = desk.start_with_foreign_and_engine(&fx.project_a, fx.env(BTreeMap::new()), Some(engine.clone()));
+        press(&mut rt, "app/customize-connectors");
+        open_foreign_import(&mut rt);
+        press(&mut rt, FOREIGN_IMPORT_KEY);
+        assert_eq!(props_of(&rt).dialog, None);
+        assert_eq!(desk.ledger().installed_packages().unwrap().len(), 1);
+        assert_eq!(engine.started(), 0, "user-level import needs no engine and must start none");
+
+        let partition = ToolPolicyPartition::new(account_partition(None).key(), EVERYWHERE).unwrap();
+        let policy_file = desk.compose().engine_storage.data.join(TOOL_POLICY_FOLDER).join(partition.file_name());
+        let doc: Value = serde_json::from_slice(&read(&policy_file)).unwrap();
+        let records = doc["records"].as_array().unwrap();
+        assert!(records.iter().any(|r| {
+            r["selector"] == json!({ "level": "service", "source": "mcp", "origin": "user_scoped" })
+                && r["state"] == "disabled"
+        }));
+        assert!(records.iter().any(|r| {
+            r["selector"] == json!({ "level": "tool", "canonical": "mcp:user_scoped:read" }) && r["state"] == "ask"
+        }));
     }
 
     #[test]

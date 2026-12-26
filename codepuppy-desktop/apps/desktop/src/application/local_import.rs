@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use codepuppy_contracts::entities::{AccountId, CanonicalDirectory, ProjectId, ToolOrigin};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
-use codepuppy_engine::sidecar_wire::ToolPolicyWriteRequest;
-use codepuppy_engine::{ToolRulesError, ToolRulesOf};
+use codepuppy_engine::sidecar_wire::{ToolPolicyWriteReply, ToolPolicyWriteRequest};
+use codepuppy_engine::{EngineConnectionHandle, ToolRulesError, ToolRulesOf};
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_extensions::conversion::local::{LocalFile, LocalFileRefusal, convert};
 use codepuppy_extensions::foreign::{
@@ -26,7 +27,7 @@ use codepuppy_extensions::foreign_import::{
 };
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::tool_policy::{
-    EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState,
+    EVERYWHERE, ToolPolicyPartition, ToolPolicyRecord, ToolPolicySelector, ToolPolicyState, tool_policy_document,
 };
 use codepuppy_platform::directory_identity;
 use codepuppy_platform::filesystem::{FolderFiles, list_tree_with_limits, read_folder, read_named_file};
@@ -34,10 +35,12 @@ use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::read_raw;
 use codepuppy_workspace::TreeRowKind;
+use serde::Deserialize;
 
 use super::extensions_host::CustomizationError;
 use crate::composition::PlatformWriteHardening;
 use crate::composition::engine::{EngineDemand, LazyEngine};
+use crate::composition::local::EngineProjects;
 
 const SKILL: &str = "SKILL.md";
 const DEFINITION_CAP: u64 = 4 * 1024 * 1024;
@@ -225,6 +228,78 @@ pub(super) fn scan_foreign(
     ScannedForeign { project, existing, report, missing_env }
 }
 
+const PROJECT_TOOL_RULES_DEMAND: EngineDemand = EngineDemand {
+    policy: ActivationPolicy::OnEvent,
+    reason: ActivationReason::CapabilityDiscovery,
+    ..EngineDemand::user("customization.foreign.tool_rules")
+};
+
+const USER_TOOL_RULES_DEMAND: EngineDemand = EngineDemand {
+    policy: ActivationPolicy::OnEvent,
+    reason: ActivationReason::RequiredHook,
+    ..EngineDemand::user("customization.foreign.tool_rules")
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredToolPolicyDoc {
+    version: u32,
+    partition: ToolPolicyPartition,
+    records: Vec<ToolPolicyRecord>,
+}
+
+/// Captures how to undo tool-policy rules written before `install_foreign` if that install fails.
+pub(super) enum ToolRulesRollback {
+    None,
+    File {
+        folder: PathBuf,
+        partition: ToolPolicyPartition,
+        previous_records: Vec<ToolPolicyRecord>,
+    },
+    Rpc {
+        scope: ForeignScope,
+        project_dir: Option<CanonicalDirectory>,
+        touched: Vec<(ToolPolicySelector, Option<ToolPolicyRecord>)>,
+        file_fallback: Option<(PathBuf, ToolPolicyPartition, Vec<ToolPolicyRecord>)>,
+    },
+}
+
+impl ToolRulesRollback {
+    pub(super) fn restore(self, engine: Option<&Arc<LazyEngine>>, at: UtcTimestamp) {
+        match self {
+            Self::None => {}
+            Self::File { folder, partition, previous_records } => {
+                let _ = write_tool_policy(
+                    &folder,
+                    &ToolPolicyWriteRequest::Save { partition, records: previous_records },
+                    at,
+                    &PlatformWriteHardening,
+                );
+            }
+            Self::Rpc { scope, project_dir, touched, file_fallback } => {
+                let of = if scope == ForeignScope::User { ToolRulesOf::Everywhere } else { ToolRulesOf::Folder };
+                let dir = (scope == ForeignScope::Project).then_some(project_dir.as_ref()).flatten();
+                let undone = engine
+                    .and_then(|eng| Some((eng, eng.running_generation()?)))
+                    .and_then(|(eng, running)| {
+                        eng.on_connection_of(running, USER_TOOL_RULES_DEMAND, |conn| {
+                            restore_via_rpc(conn, dir, of, &touched);
+                        })
+                    })
+                    .is_some();
+                if !undone && let Some((folder, partition, previous_records)) = file_fallback {
+                    let _ = write_tool_policy(
+                        &folder,
+                        &ToolPolicyWriteRequest::Save { partition, records: previous_records },
+                        at,
+                        &PlatformWriteHardening,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn selector_of(rule: &McpToolRule) -> ToolPolicySelector {
     match rule.canonical_tool_id() {
         Some(canonical) => ToolPolicySelector::Tool { canonical },
@@ -232,6 +307,94 @@ fn selector_of(rule: &McpToolRule) -> ToolPolicySelector {
     }
 }
 
+fn classify_tool_rules_error(error: ToolRulesError) -> ForeignFailure {
+    match error {
+        ToolRulesError::InvalidRule => ForeignFailure::InvalidDefinition,
+        _ => ForeignFailure::WriteFailed,
+    }
+}
+
+fn read_policy_records(folder: &Path, expected: &ToolPolicyPartition) -> Result<Vec<ToolPolicyRecord>, ForeignFailure> {
+    match read_raw(&folder.join(expected.file_name())) {
+        Ok(RawReadOutcome::Missing) => Ok(Vec::new()),
+        Ok(RawReadOutcome::Bytes(bytes)) => {
+            let doc: StoredToolPolicyDoc = serde_json::from_slice(&bytes).map_err(|_| ForeignFailure::WriteFailed)?;
+            if doc.version != 1 || doc.partition != *expected {
+                return Err(ForeignFailure::WriteFailed);
+            }
+            tool_policy_document(&doc.partition, &doc.records).map_err(|_| ForeignFailure::WriteFailed)?;
+            Ok(doc.records)
+        }
+        Err(_) => Err(ForeignFailure::WriteFailed),
+    }
+}
+
+fn resolve_policy_partition(
+    engine: Option<&Arc<LazyEngine>>,
+    account: Option<&AccountId>,
+    scope: ForeignScope,
+    project_dir: Option<&CanonicalDirectory>,
+) -> Result<ToolPolicyPartition, ForeignFailure> {
+    let workspace = match scope {
+        ForeignScope::User => EVERYWHERE.to_owned(),
+        ForeignScope::Project => {
+            let dir = project_dir.ok_or(ForeignFailure::ProjectClosed)?;
+            EngineProjects::new(engine.cloned())
+                .name(dir)
+                .map_or_else(|| EVERYWHERE.to_owned(), |id| id.as_str().to_owned())
+        }
+    };
+    ToolPolicyPartition::new(account_partition(account).key(), workspace).map_err(|_| ForeignFailure::WriteFailed)
+}
+
+fn restore_via_rpc(
+    conn: &EngineConnectionHandle,
+    dir: Option<&CanonicalDirectory>,
+    of: ToolRulesOf,
+    touched: &[(ToolPolicySelector, Option<ToolPolicyRecord>)],
+) {
+    for (sel, prior) in touched.iter().rev() {
+        match prior {
+            Some(record) => {
+                let _ = conn.set_tool_rule(dir, of, record);
+            }
+            None => {
+                let _ = conn.remove_tool_rule(dir, of, sel);
+            }
+        }
+    }
+}
+
+fn apply_rules_via_rpc(
+    conn: &EngineConnectionHandle,
+    dir: Option<&CanonicalDirectory>,
+    of: ToolRulesOf,
+    removals: &[ToolPolicySelector],
+    new_records: &[ToolPolicyRecord],
+    prior_by_id: &BTreeMap<String, ToolPolicyRecord>,
+) -> Result<Vec<(ToolPolicySelector, Option<ToolPolicyRecord>)>, ToolRulesError> {
+    let mut applied: Vec<(ToolPolicySelector, Option<ToolPolicyRecord>)> = Vec::new();
+    for sel in removals {
+        if let Err(err) = conn.remove_tool_rule(dir, of, sel) {
+            restore_via_rpc(conn, dir, of, &applied);
+            return Err(err);
+        }
+        applied.push((sel.clone(), prior_by_id.get(&sel.rule_id()).cloned()));
+    }
+    for rec in new_records {
+        if let Err(err) = conn.set_tool_rule(dir, of, rec) {
+            restore_via_rpc(conn, dir, of, &applied);
+            return Err(err);
+        }
+        applied.push((rec.selector().clone(), prior_by_id.get(&rec.selector().rule_id()).cloned()));
+    }
+    Ok(applied)
+}
+
+/// Persists MCP `enabled_tools`/`disabled_tools` rules BEFORE installing the server into the
+/// partition belonging to `scope`. Project-scoped imports resolve the project partition through
+/// the engine (starting one under `CapabilityDiscovery` if idle); user-level imports write to
+/// `EVERYWHERE` without ever starting an engine. Any refusal fails the row before install.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_foreign_tool_rules(
     engine: Option<&Arc<LazyEngine>>,
@@ -243,49 +406,66 @@ pub(super) fn apply_foreign_tool_rules(
     filter: &SourceToolFilter,
     previous_filter: Option<&SourceToolFilter>,
     at: UtcTimestamp,
-) {
+) -> Result<ToolRulesRollback, ForeignFailure> {
     let (to_set, to_remove) = filter.diff_mcp_tool_rules(install_name, previous_filter);
-    let new_records: Vec<ToolPolicyRecord> = to_set
-        .iter()
-        .filter_map(|r| {
-            let state = if r.allow { ToolPolicyState::Ask } else { ToolPolicyState::Disabled };
-            ToolPolicyRecord::new(selector_of(r), state, None).ok()
-        })
-        .collect();
+    let mut new_records = Vec::with_capacity(to_set.len());
+    for rule in &to_set {
+        let state = if rule.allow { ToolPolicyState::Ask } else { ToolPolicyState::Disabled };
+        let record =
+            ToolPolicyRecord::new(selector_of(rule), state, None).map_err(|_| ForeignFailure::InvalidDefinition)?;
+        new_records.push(record);
+    }
     let removals: Vec<ToolPolicySelector> = to_remove.iter().map(selector_of).collect();
     if new_records.is_empty() && removals.is_empty() {
-        return;
+        return Ok(ToolRulesRollback::None);
     }
-    let of = if scope == ForeignScope::User { ToolRulesOf::Everywhere } else { ToolRulesOf::Folder };
-    let dir = (scope == ForeignScope::Project).then_some(project_dir).flatten();
-    let rpc_ok = engine
-        .and_then(|eng| {
-            eng.on_connection(EngineDemand::user("customization.foreign.tool_rules"), |conn| {
-                for sel in &removals {
-                    conn.remove_tool_rule(dir, of, sel)?;
-                }
-                for rec in &new_records {
-                    conn.set_tool_rule(dir, of, rec)?;
-                }
-                Ok::<(), ToolRulesError>(())
-            })
-        })
-        .is_some_and(|res| res.is_ok());
-    if rpc_ok {
-        return;
+    if scope == ForeignScope::Project && project_dir.is_none() {
+        return Err(ForeignFailure::ProjectClosed);
     }
-    let Some(folder) = tool_policy_dir else { return };
-    let Ok(partition) = ToolPolicyPartition::new(account_partition(account).key(), EVERYWHERE) else { return };
-    let mut records: Vec<ToolPolicyRecord> = match read_raw(&folder.join(partition.file_name())) {
-        Ok(RawReadOutcome::Missing) => Vec::new(),
-        Ok(RawReadOutcome::Bytes(bytes)) => {
-            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
-            let Some(arr) = doc.get("records").and_then(serde_json::Value::as_array) else { return };
-            let Ok(parsed) = arr.iter().map(|v| serde_json::from_value(v.clone())).collect() else { return };
-            parsed
+
+    let file_fallback = tool_policy_dir.and_then(|folder| {
+        let partition = resolve_policy_partition(engine, account, scope, project_dir).ok()?;
+        let previous = read_policy_records(folder, &partition).ok()?;
+        Some((folder.to_path_buf(), partition, previous))
+    });
+    let mut prior_by_id: BTreeMap<String, ToolPolicyRecord> = file_fallback
+        .as_ref()
+        .map(|(_, _, prev)| prev.iter().map(|r| (r.selector().rule_id(), r.clone())).collect())
+        .unwrap_or_default();
+    if prior_by_id.is_empty()
+        && let Some(prev) = previous_filter
+    {
+        for rule in prev.diff_mcp_tool_rules(install_name, None).0 {
+            let state = if rule.allow { ToolPolicyState::Ask } else { ToolPolicyState::Disabled };
+            if let Ok(rec) = ToolPolicyRecord::new(selector_of(&rule), state, None) {
+                prior_by_id.insert(rec.selector().rule_id(), rec);
+            }
         }
-        Err(_) => return,
+    }
+
+    let rpc_outcome = match scope {
+        ForeignScope::User => {
+            engine.and_then(|eng| Some((eng, eng.running_generation()?))).and_then(|(eng, running)| {
+                eng.on_connection_of(running, USER_TOOL_RULES_DEMAND, |conn| {
+                    apply_rules_via_rpc(conn, None, ToolRulesOf::Everywhere, &removals, &new_records, &prior_by_id)
+                })
+            })
+        }
+        ForeignScope::Project => engine.and_then(|eng| {
+            eng.on_connection(PROJECT_TOOL_RULES_DEMAND, |conn| {
+                apply_rules_via_rpc(conn, project_dir, ToolRulesOf::Folder, &removals, &new_records, &prior_by_id)
+            })
+        }),
     };
+    if let Some(result) = rpc_outcome {
+        let touched = result.map_err(classify_tool_rules_error)?;
+        return Ok(ToolRulesRollback::Rpc { scope, project_dir: project_dir.cloned(), touched, file_fallback });
+    }
+
+    let folder = tool_policy_dir.ok_or(ForeignFailure::WriteFailed)?;
+    let partition = resolve_policy_partition(engine, account, scope, project_dir)?;
+    let previous_records = read_policy_records(folder, &partition)?;
+    let mut records = previous_records.clone();
     let drop_ids: BTreeSet<String> = removals
         .iter()
         .map(ToolPolicySelector::rule_id)
@@ -293,8 +473,19 @@ pub(super) fn apply_foreign_tool_rules(
         .collect();
     records.retain(|existing| !drop_ids.contains(&existing.selector().rule_id()));
     records.extend(new_records);
-    let _ =
-        write_tool_policy(folder, &ToolPolicyWriteRequest::Save { partition, records }, at, &PlatformWriteHardening);
+    match write_tool_policy(
+        folder,
+        &ToolPolicyWriteRequest::Save { partition: partition.clone(), records },
+        at,
+        &PlatformWriteHardening,
+    ) {
+        ToolPolicyWriteReply::Written { ok: true, .. } => {
+            Ok(ToolRulesRollback::File { folder: folder.to_path_buf(), partition, previous_records })
+        }
+        ToolPolicyWriteReply::Written { ok: false, .. } | ToolPolicyWriteReply::Failed { .. } => {
+            Err(ForeignFailure::WriteFailed)
+        }
+    }
 }
 
 fn resolve_home(cffixed: Option<std::ffi::OsString>, fallback: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {

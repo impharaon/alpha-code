@@ -80,7 +80,9 @@ use codepuppy_extensions::connection::{
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::local::LocalFileRefusal;
-use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
+use codepuppy_extensions::conversion::{
+    AcceptedConversion, ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files,
+};
 use codepuppy_extensions::definition::{
     ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
     connector_definitions,
@@ -266,6 +268,14 @@ impl From<PublishError> for CustomizationError {
             PublishError::SnapshotUnpublished => Self::SnapshotUnpublished,
         }
     }
+}
+
+/// Validated foreign entry ready for tool-policy rule persistence and atomic ledger install.
+pub(super) struct PreparedForeignInstall {
+    pub(super) accepted: AcceptedConversion,
+    pub(super) tool_policy_dir: Option<PathBuf>,
+    pub(super) previous_filter: Option<SourceToolFilter>,
+    pub(super) already_committed: bool,
 }
 
 /// One installed package as pages and readers see it.
@@ -2716,24 +2726,60 @@ impl ExtensionsHost {
         project_existing_entries(&projected)
     }
 
-    /// Installs (or updates) one converted foreign entry and its sealed credentials through the
+    /// Validates a converted foreign entry and its extracted secrets before tool-policy rules are
+    /// written, returning the tool-policy directory, prior tool filter, and idempotency status.
+    pub(super) fn prepare_foreign_install(
+        &mut self,
+        plugin: ConvertedPlugin,
+        secrets: &[ExtractedSecret],
+        scope: &LedgerScope,
+        content_fingerprint: Sha256Digest,
+        at: UtcTimestamp,
+    ) -> Result<PreparedForeignInstall, CustomizationError> {
+        self.observe(at);
+        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
+        accepted.definition.check_names().map_err(CustomizationError::Refused)?;
+        let key = PackageKey { id: accepted.definition.id.clone(), scope: scope.install_scope() };
+        let (project, expected_scope) = match scope {
+            LedgerScope::Global => (None, ForeignScope::User),
+            LedgerScope::Project { project, .. } => (Some(project), ForeignScope::Project),
+        };
+        let previous_filter = self
+            .committed
+            .runtime(&key)
+            .and_then(|rt| rt.options.get(FOREIGN_TOOL_FILTER_OPTION))
+            .and_then(Value::as_str)
+            .and_then(SourceToolFilter::from_json_str);
+        let existing = self.existing_foreign_entries(project);
+        let already_committed = decide_foreign_install(&existing, expected_scope, &key.id, content_fingerprint)
+            == ForeignInstallDecision::AlreadyCommitted;
+        if !already_committed {
+            let _ = prepare_foreign_secrets(secrets).map_err(CustomizationError::Setting)?;
+        }
+        Ok(PreparedForeignInstall {
+            accepted,
+            tool_policy_dir: self.tool_policy_dir(),
+            previous_filter,
+            already_committed,
+        })
+    }
+
+    /// Installs (or updates) one validated foreign entry and its sealed credentials through the
     /// single ordinary `install_with` transaction, preserving user-disabled state on update and
     /// retrying any previously unpublished commit without duplicating it.
     #[allow(clippy::too_many_arguments)]
-    pub fn install_foreign(
+    pub(super) fn install_foreign(
         &mut self,
-        plugin: ConvertedPlugin,
+        accepted: AcceptedConversion,
         secrets: &[ExtractedSecret],
         scope: LedgerScope,
         desired_state: DesiredState,
         tool_filter: &SourceToolFilter,
         content_fingerprint: Sha256Digest,
         at: UtcTimestamp,
-    ) -> Result<(bool, Option<SourceToolFilter>), CustomizationError> {
+    ) -> Result<bool, CustomizationError> {
         self.observe(at);
         let published = self.flush_unpublished(at)?;
-        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
-        accepted.definition.check_names().map_err(CustomizationError::Refused)?;
         let definition = &accepted.definition;
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         let (project, expected_scope) = match &scope {
@@ -2750,7 +2796,7 @@ impl ExtensionsHost {
         if decide_foreign_install(&existing, expected_scope, &key.id, content_fingerprint)
             == ForeignInstallDecision::AlreadyCommitted
         {
-            return Ok((published.contains(&key), previous_filter));
+            return Ok(published.contains(&key));
         }
         let secret_map = prepare_foreign_secrets(secrets).map_err(CustomizationError::Setting)?;
         let desired_state = match self.committed.packages.iter().find(|row| row.key == key) {
@@ -2789,7 +2835,7 @@ impl ExtensionsHost {
             programs: executable_paths(definition),
         };
         self.install_with(&install, &[tree], config.as_ref(), at)?;
-        Ok((true, previous_filter))
+        Ok(true)
     }
 
     // ── connectors ───────────────────────────────────────────────────────────────────────────

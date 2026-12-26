@@ -205,10 +205,7 @@ fn a_key_is_tested_saved_replaced_and_removed() {
     opens_dialog(&mut rt, ADD);
     fill(&mut rt, TYPED_KEY, "sk-wrong");
     press(&mut rt, TEST_TYPED);
-    until_says(
-        &mut rt,
-        "Can’t connect: The key was not accepted · HTTP 401 · {\"error\":{\"message\":\"Incorrect API key provided: ••••\"}}",
-    );
+    until_says(&mut rt, "Can’t connect: The key was not accepted · HTTP 401 · Incorrect API key provided: ••••");
     assert!(!says_now(&rt, "sk-wrong"), "a service that repeats the key does not put it on the page");
     empty(&mut rt, TYPED_KEY);
     assert!(!says_now(&rt, "HTTP 401"), "it was said of another key");

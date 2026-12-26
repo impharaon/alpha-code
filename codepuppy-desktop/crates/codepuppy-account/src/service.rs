@@ -836,10 +836,6 @@ impl AccountService {
                 keys.keep_services(&kept);
                 Ok(())
             }),
-            Command::SetEnvSecret { name, value } => self.edit_env(|secrets| secrets.set(name, value)),
-            Command::RemoveEnvSecret { name } => self.edit_env(|secrets| {
-                secrets.remove(&name);
-            }),
             Command::RecordAccountStatus { expected_epoch, status } => {
                 let mut state = self.state();
                 if state.epoch != expected_epoch {
@@ -873,15 +869,6 @@ impl AccountService {
         state.byok = next;
         state.byok_known = true;
         state.revision = state.revision.next();
-        Ok(self.applied(&state, Ok(())))
-    }
-
-    fn edit_env(&self, edit: impl FnOnce(&mut AllowedEnvSecrets)) -> Result<Applied, DomainError> {
-        let mut state = self.state();
-        let mut next = state.env_secrets.clone();
-        edit(&mut next);
-        self.ports.store(CredentialRecord::EnvAllowlist(&next)).map_err(DomainError::CredentialStore)?;
-        state.take_env_secrets(next);
         Ok(self.applied(&state, Ok(())))
     }
 

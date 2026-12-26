@@ -76,7 +76,7 @@ function compactReport(result: ReturnType<typeof analyzePort>) {
   return { text, lines: text.split("\n"), parsed }
 }
 
-test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (account defines, platform implements, storage + wallet partition use, connectors do not)", () => {
+test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (account defines, platform implements, storage for account and packages + wallet partition use, connectors do not)", () => {
   const impact = analyzePort(baseRealModel(), "codepuppy-account::CredentialSealer")
 
   expect(impact.definition).toMatchObject({
@@ -84,7 +84,7 @@ test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (accou
     kind: "trait",
     definesMember: true,
     at: placeOf("crates/codepuppy-account/src/sealing.rs", "pub trait CredentialSealer: Send + Sync {"),
-    methods: ["seal", "open"],
+    methods: ["seal", "open", "open_many"],
   })
   expect(impact.revision).toEqual({ snapshot: lock.commit, workspace: "test-head" })
 
@@ -106,34 +106,44 @@ test.if(hasRealWorkspace)("impact --port sample 1: CredentialSealer truth (accou
     }),
   ]))
 
-  // Real production consumers: storage (account_store) AND platform (wallet partition), NOT account and NOT connectors.
+  // Real production consumers: storage (account_store, packages_db) AND platform (wallet partition), NOT account and NOT connectors.
   const consumers = impact.consumer.observed.map(item => item.package).sort()
   expect(consumers).toEqual(["codepuppy-platform", "codepuppy-storage"])
   expect(impact.consumer.observed.find(item => item.package === "codepuppy-storage")?.at).toEqual([
     placeOf("crates/codepuppy-storage/src/account_store.rs", "self.sealer.seal("),
     placeOf("crates/codepuppy-storage/src/account_store.rs", "self.sealer.open("),
+    placeOf("crates/codepuppy-storage/src/packages_db.rs", "self.sealer.seal("),
+    placeOf("crates/codepuppy-storage/src/packages_db.rs", "sealer.open_many(&"),
   ])
   expect(impact.consumer.observed.find(item => item.package === "codepuppy-platform")?.at).toEqual([
-    placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "self.sealer.as_ref()?.open("),
-    placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "self.sealer.as_ref().ok_or(SealError::Unavailable)?.seal("),
+    placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "sealer.open(&sealed)"),
+    placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "self.sealer_for(handle, partition)?.seal("),
   ])
   expect(consumers).not.toContain("codepuppy-account")
   expect(consumers).not.toContain("codepuppy-extensions")
 
   // Wiring separates real production wiring (built AND handed on), dev/fallback UnavailableSealer, and test-only impls.
+  // The account and the packages each have a sealer of their own, and every partition of the wallet has one.
   expect(impact.wiring).toContainEqual(expect.objectContaining({
     mode: "real",
     handedOn: true,
     package: "codepuppy-desktop",
     implType: "PlatformCredentialSealer",
-    at: placeOf("apps/desktop/src/composition/production.rs", "PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))"),
+    at: placeOf("apps/desktop/src/composition/production.rs", "Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))"),
+  }))
+  expect(impact.wiring).toContainEqual(expect.objectContaining({
+    mode: "real",
+    handedOn: true,
+    package: "codepuppy-desktop",
+    implType: "PlatformCredentialSealer",
+    at: placeOf("apps/desktop/src/composition/production.rs", "let sealer = PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))"),
   }))
   expect(impact.wiring).toContainEqual(expect.objectContaining({
     mode: "real",
     handedOn: true,
     package: "codepuppy-platform",
     implType: "PlatformCredentialSealer",
-    at: placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource))"),
+    at: placeOf("crates/codepuppy-platform/src/web_surface/partitioned.rs", "PlatformCredentialSealer::new(store, label, Arc::new(OsSecretSource))"),
   }))
   expect(impact.wiring).toContainEqual(expect.objectContaining({
     mode: "dev-or-fallback",
@@ -692,17 +702,28 @@ test.if(hasRealWorkspace)("impact --port counterexample 6d: built-not-handed-on 
   }))
   expect(notHanded.finalWriters.targets[0]!.via.some(v => v.startsWith("JournalOnly"))).toBe(false)
 
-  const noProdSealer = editFile(
-    editFile(
-      realTree(),
-      "apps/desktop/src/composition/production.rs",
-      "Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))",
-      "Err(CompositionError::InvalidStorageRoot(std::path::PathBuf::new()))",
-    ),
-    "crates/codepuppy-platform/src/web_surface/partitioned.rs",
-    "let sealer = label.map(|label| PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));",
-    "let sealer = None;",
+  const noAccountSealer = editFile(
+    realTree(),
+    "apps/desktop/src/composition/production.rs",
+    "Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))",
+    "Err(CompositionError::InvalidStorageRoot(std::path::PathBuf::new()))",
   )
+  const noPackageSealer = editFile(
+    noAccountSealer,
+    "apps/desktop/src/composition/production.rs",
+    `let sealer = PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))
+        .with_purpose("package-secrets");
+    Ok(Arc::new(sealer))`,
+    "Err(CompositionError::InvalidStorageRoot(std::path::PathBuf::new()))",
+  )
+  const noProdSealer = editFile(
+    noPackageSealer,
+    "crates/codepuppy-platform/src/web_surface/partitioned.rs",
+    `Ok(PlatformCredentialSealer::new(store, label, Arc::new(OsSecretSource)).with_purpose("wallet-session"))`,
+    "Err(SealError::Unavailable)",
+  )
+  // One real sealer left is a real use, whichever it is.
+  expect(analyzePort(buildWorkspaceModel(noPackageSealer, baseInputs), "codepuppy-account::CredentialSealer").usage).toBe("real")
   const testWiredOnly = analyzePort(buildWorkspaceModel(noProdSealer, baseInputs), "codepuppy-account::CredentialSealer")
   expect(testWiredOnly.usage).toBe("wired-in-tests-only")
   expect(testWiredOnly.verdict.provenWrong).toContainEqual(expect.objectContaining({ kind: "wired-in-tests-only" }))

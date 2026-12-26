@@ -103,7 +103,8 @@ pub(crate) fn window_error(error: &HostError) -> Message {
         // Nothing was accepted; what was typed or chosen is still there.
         HostError::Busy(TaskSubmitError::QueueFull | TaskSubmitError::Clearing)
         | HostError::DeepLink(DeepLinkError::QueueFull)
-        | HostError::Clear(ClearError::AlreadyRunning) => Message::AppBusy,
+        | HostError::Clear(ClearError::AlreadyRunning)
+        | HostError::Control(ControlFailure::Busy) => Message::AppBusy,
         HostError::DeepLink(_) => Message::AppLinkUnusable,
         HostError::Busy(TaskSubmitError::WorkerStopped) => Message::AppWorkerStopped,
         // It was accepted, and nobody can say what became of it.
@@ -708,6 +709,7 @@ mod tests {
                 ControlFailure::EngineOffline.into(),
                 ControlFailure::Unconfirmed.into(),
                 ControlFailure::Refused.into(),
+                ControlFailure::Busy.into(),
                 HostError::NoChatSession,
                 codepuppy_session::DomainError::UnknownSession.into(),
             ],

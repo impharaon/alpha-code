@@ -418,6 +418,281 @@ fn a_chat_that_was_taken_back_keeps_its_messages_until_the_next_prompt() {
     assert_eq!((chat(&sessions).checkpoint(), ids(&sessions).len()), (None, 2));
 }
 
+// ── I-46 (T15): going back is asked for once, waited by codepuppy-session, never on a timer ────────
+
+#[test]
+fn revert_waits_for_turn_end_on_busy_and_sends_twice_total() {
+    use crate::SessionEffect;
+
+    let mut sessions = begin(None);
+    let chat_key = key(1, Some("ses_1"));
+    compose(&mut sessions, &chat_key);
+    event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+
+    // Send #1
+    let revert = EngineControl::Revert { session: session("ses_1"), message: mid("msg_3") };
+    assert_eq!(sessions.edit_message(&chat_key, &mid("msg_3"), address), Some(revert.clone()));
+    assert!(sessions.take_effects().is_empty());
+
+    // Engine answers Busy: wish waits in session state, no immediate retry, no error notice yet.
+    answered(&mut sessions, Err(ControlFailure::Busy));
+    assert!(sessions.snapshot().moving.contains_key(&session("ses_1")), "waits while turn runs");
+    assert!(sessions.take_effects().is_empty(), "never retries before turn ends");
+    assert!(sessions.take_checkpoint_notices().is_empty(), "no failure while merely waiting");
+    assert_eq!(draft(&sessions, &chat_key), (String::from("half a thought"), 1), "composer is untouched and free");
+
+    // Non-end live events emit nothing.
+    event(
+        &mut sessions,
+        12,
+        TimelineEvent::TextDelta {
+            message_id: mid("msg_4"),
+            part_id: pid("msg_4:text"),
+            delta: String::from("still working"),
+        },
+    );
+    assert!(sessions.take_effects().is_empty());
+
+    // Engine reports turn ended: sends Revert ONCE more (send #2 total).
+    event(&mut sessions, 13, TimelineEvent::ExecutionIdle);
+    assert_eq!(sessions.take_effects(), vec![SessionEffect::Control(revert)]);
+
+    // Second send succeeds: edited text enters composer and waiting state clears.
+    answered(&mut sessions, Ok(()));
+    assert_eq!(draft(&sessions, &chat_key), (String::from("第二个问题"), 0));
+    assert!(sessions.snapshot().moving.is_empty());
+    assert!(sessions.take_checkpoint_notices().is_empty());
+}
+
+#[test]
+fn revert_busy_when_turn_never_ends_sends_no_more_reports_reason_and_keeps_composer_free() {
+    use crate::{CheckpointDropReason, CheckpointNotice};
+
+    // Case A: turn stays running and engine disconnects — never ends, no further send, notice reported, composer free.
+    {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+
+        assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+        answered(&mut sessions, Err(ControlFailure::Busy));
+        // History still shows running: no further send.
+        let mut running = history(None);
+        running.seq = EventSeq::new(12);
+        running.execution = HistoryExecution::Running { turn_id: None };
+        read(&mut sessions, running);
+        assert!(sessions.take_effects().is_empty(), "no further send while running");
+
+        // Composer remains free to edit while waiting.
+        types(&mut sessions, &chat_key, "half a thought, typed freely");
+        assert_eq!(draft(&sessions, &chat_key).0, "half a thought, typed freely");
+
+        // Turn never ends: stream disconnects -> wish dropped with plain notice, no further send.
+        sessions.apply(Command::StreamDisconnected).unwrap();
+        assert!(sessions.take_effects().is_empty(), "no further send");
+        assert!(sessions.snapshot().moving.is_empty(), "moving cleared");
+        assert_eq!(
+            sessions.take_checkpoint_notices(),
+            vec![CheckpointNotice { key: chat_key.clone(), reason: CheckpointDropReason::EngineChanged }]
+        );
+        assert_eq!(draft(&sessions, &chat_key).0, "half a thought, typed freely", "composer stays free");
+    }
+
+    // Case B: Busy even on the second attempt after ExecutionIdle -> no third send, reports Busy, composer free.
+    {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+
+        assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+        answered(&mut sessions, Err(ControlFailure::Busy));
+        event(&mut sessions, 12, TimelineEvent::ExecutionIdle);
+        assert_eq!(sessions.take_effects().len(), 1, "exactly one retry after turn ended");
+        answered(&mut sessions, Err(ControlFailure::Busy));
+        assert!(sessions.snapshot().moving.is_empty(), "dropped after retry also busy");
+        assert_eq!(
+            sessions.take_checkpoint_notices(),
+            vec![CheckpointNotice { key: chat_key.clone(), reason: CheckpointDropReason::Busy }]
+        );
+        event(&mut sessions, 13, TimelineEvent::ExecutionIdle);
+        assert!(sessions.take_effects().is_empty(), "no third send");
+        assert_eq!(draft(&sessions, &chat_key), (String::from("half a thought"), 1));
+    }
+}
+
+#[test]
+fn revert_unconfirmed_reconciles_from_history_before_deciding() {
+    use crate::{CheckpointDropReason, CheckpointNotice, SessionEffect};
+
+    // 1) Answer lost although it took effect (history reports checkpoint at msg_3): NOT sent again, composer swapped.
+    {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+        answered(&mut sessions, Err(ControlFailure::Unconfirmed));
+        assert!(sessions.snapshot().moving.contains_key(&session("ses_1")), "waits to reconcile");
+        assert!(sessions.take_effects().is_empty(), "never resends before reading chat");
+        assert!(sessions.take_checkpoint_notices().is_empty());
+
+        let mut after = history(Some("msg_3"));
+        after.seq = EventSeq::new(11);
+        read(&mut sessions, after);
+        assert!(sessions.take_effects().is_empty(), "took effect: must not send again");
+        assert!(sessions.snapshot().moving.is_empty());
+        assert_eq!(draft(&sessions, &chat_key), (String::from("第二个问题"), 0));
+    }
+
+    // 2) Answer lost and it did NOT take effect (history still has checkpoint None): sent ONCE more.
+    {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        let revert = EngineControl::Revert { session: session("ses_1"), message: mid("msg_3") };
+        assert_eq!(sessions.edit_message(&chat_key, &mid("msg_3"), address), Some(revert.clone()));
+        answered(&mut sessions, Err(ControlFailure::Unconfirmed));
+        assert!(sessions.take_effects().is_empty());
+
+        let mut unchanged = history(None);
+        unchanged.seq = EventSeq::new(11);
+        read(&mut sessions, unchanged);
+        assert_eq!(sessions.take_effects(), vec![SessionEffect::Control(revert)], "sent once more");
+
+        // If the second attempt is ALSO lost and history still shows no effect, do not send a third time.
+        answered(&mut sessions, Err(ControlFailure::Unconfirmed));
+        let mut still_unchanged = history(None);
+        still_unchanged.seq = EventSeq::new(12);
+        read(&mut sessions, still_unchanged);
+        assert!(sessions.take_effects().is_empty(), "at most one retry after unconfirmed");
+        assert!(sessions.snapshot().moving.is_empty());
+        assert_eq!(
+            sessions.take_checkpoint_notices(),
+            vec![CheckpointNotice { key: chat_key, reason: CheckpointDropReason::Refused }]
+        );
+    }
+}
+
+#[test]
+fn revert_waiting_wish_is_dropped_and_reported_when_chat_account_or_engine_changes() {
+    use crate::{CheckpointDropReason, CheckpointNotice};
+
+    // 1) New message submitted locally while waiting on Busy.
+    {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        let ids = SequentialIdMint::default();
+        let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Absent);
+        compose(&mut sessions, &chat_key);
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+        assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+        answered(&mut sessions, Err(ControlFailure::Busy));
+
+        sessions.submit_prompt(&chat_key, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        assert!(sessions.snapshot().moving.is_empty());
+        assert_eq!(
+            sessions.take_checkpoint_notices(),
+            vec![CheckpointNotice { key: chat_key, reason: CheckpointDropReason::ChatChanged }]
+        );
+        event(&mut sessions, 12, TimelineEvent::ExecutionIdle);
+        assert!(sessions.take_effects().is_empty(), "dropped wish must not fire on later idle");
+    }
+
+    // 2) Another going back while waiting on Busy drops the old wish and starts the new one.
+    {
+        let mut sessions = begin(None);
+        let (first, second) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+        compose(&mut sessions, &first);
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+        assert!(sessions.edit_message(&first, &mid("msg_3"), address).is_some());
+        answered(&mut sessions, Err(ControlFailure::Busy));
+
+        let next = sessions.edit_message(&second, &mid("msg_1"), address);
+        assert_eq!(next, Some(EngineControl::Revert { session: session("ses_1"), message: mid("msg_1") }));
+        assert_eq!(
+            sessions.take_checkpoint_notices(),
+            vec![CheckpointNotice { key: first, reason: CheckpointDropReason::ChatChanged }]
+        );
+    }
+
+    // 3) Account changed while waiting on Busy.
+    {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+        assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+        answered(&mut sessions, Err(ControlFailure::Busy));
+
+        sessions.apply(Command::AccountChanged).unwrap();
+        assert!(sessions.snapshot().moving.is_empty());
+        assert_eq!(
+            sessions.take_checkpoint_notices(),
+            vec![CheckpointNotice { key: chat_key, reason: CheckpointDropReason::AccountChanged }]
+        );
+        event(&mut sessions, 12, TimelineEvent::ExecutionIdle);
+        assert!(sessions.take_effects().is_empty());
+    }
+
+    // 4) Engine generation changed while waiting (both Busy and Unconfirmed).
+    for failure in [ControlFailure::Busy, ControlFailure::Unconfirmed] {
+        let mut sessions = begin(None);
+        let chat_key = key(1, Some("ses_1"));
+        compose(&mut sessions, &chat_key);
+        event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+        assert!(sessions.edit_message(&chat_key, &mid("msg_3"), address).is_some());
+        answered(&mut sessions, Err(failure));
+
+        sessions.apply(Command::StreamReconnected { generation: generation(2) }).unwrap();
+        assert!(sessions.snapshot().moving.is_empty(), "{failure}");
+        assert_eq!(
+            sessions.take_checkpoint_notices(),
+            vec![CheckpointNotice { key: chat_key, reason: CheckpointDropReason::EngineChanged }],
+            "{failure}"
+        );
+        sessions.apply_live_event(session("ses_1"), live(2, 1, TimelineEvent::ExecutionIdle));
+        assert!(sessions.take_effects().is_empty(), "{failure}");
+    }
+}
+
+#[test]
+fn revert_busy_retry_then_unconfirmed_in_running_turn_terminates_and_never_hangs() {
+    use crate::{CheckpointDropReason, CheckpointNotice, SessionEffect};
+
+    let mut sessions = begin(None);
+    let chat_key = key(1, Some("ses_1"));
+    compose(&mut sessions, &chat_key);
+    event(&mut sessions, 11, TimelineEvent::ExecutionStarted { turn_id: None });
+
+    // Attempt #1 -> Busy -> wait for turn end -> Attempt #2 (uses up the one retry).
+    let revert = EngineControl::Revert { session: session("ses_1"), message: mid("msg_3") };
+    assert_eq!(sessions.edit_message(&chat_key, &mid("msg_3"), address), Some(revert.clone()));
+    answered(&mut sessions, Err(ControlFailure::Busy));
+    event(&mut sessions, 12, TimelineEvent::ExecutionIdle);
+    assert_eq!(sessions.take_effects(), vec![SessionEffect::Control(revert)]);
+
+    // Attempt #2 comes back Unconfirmed while a turn is running again, and history shows it did not take effect.
+    answered(&mut sessions, Err(ControlFailure::Unconfirmed));
+    let mut still_running = history(None);
+    still_running.seq = EventSeq::new(13);
+    still_running.execution = HistoryExecution::Running { turn_id: None };
+    read(&mut sessions, still_running);
+
+    // Must terminate immediately with a plain notice rather than hanging forever in WaitingForTurnEnd.
+    assert!(sessions.snapshot().moving.is_empty(), "wish must end, never stay stuck in moving");
+    assert!(sessions.take_effects().is_empty(), "must not send a third time");
+    assert_eq!(
+        sessions.take_checkpoint_notices(),
+        vec![CheckpointNotice { key: chat_key.clone(), reason: CheckpointDropReason::Busy }]
+    );
+
+    // Later ExecutionIdle emits nothing and composer stays free.
+    event(&mut sessions, 14, TimelineEvent::ExecutionIdle);
+    assert!(sessions.take_effects().is_empty());
+    assert_eq!(draft(&sessions, &chat_key), (String::from("half a thought"), 1));
+}
+
 #[test]
 fn the_history_says_where_a_chat_was_taken_back_to() {
     let mut sessions = begin(Some("msg_3"));

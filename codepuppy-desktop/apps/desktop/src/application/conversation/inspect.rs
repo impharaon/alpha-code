@@ -150,12 +150,12 @@ impl HostCore {
         }
     }
 
-    /// Has the engine sum up the chat of `window` to make room.
+    /// Has the engine sum up the chat of `window` to make room, in the tier currently shown to the user.
     pub(super) fn compact_chat(&mut self, window: WindowId) -> Result<(), HostError> {
         let Some(key) = self.draft_key(window) else { return Ok(()) };
-        let tier = self.conversation.snapshot().submitted_tier(&key);
-        let Some((session, directory)) = self.chat_shown(window) else { return Ok(()) };
-        self.send_control(Some(window), EngineControl::Compact { session, directory, tier })?;
+        let Some((_, directory)) = self.chat_shown(window) else { return Ok(()) };
+        let Some(control) = self.conversation.session.compact_chat(&key, directory) else { return Ok(()) };
+        self.send_control(Some(window), control)?;
         if let Some(part) = self.own::<ConversationScope>().window(window) {
             part.context_of = None;
         }

@@ -47,7 +47,7 @@ impl HostCore {
                 }
                 if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
                     // A refused edit leaves the draft as it was; the page still opens.
-                    self.append_draft(&key, prompt).ok();
+                    self.conversation.append_draft(&key, prompt).ok();
                 }
             }
             DeepLinkRoute::OpenExtensions { tab, package_id } => {

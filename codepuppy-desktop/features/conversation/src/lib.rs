@@ -417,6 +417,8 @@ pub struct QueuedPromptView {
     pub tier: Option<PermissionTier>,
     /// Still on its way to the engine (not yet taken into the engine's inbox).
     pub is_on_its_way: bool,
+    /// Queued via another path (no kept submission) and remains in a retiring engine fence.
+    pub stays_in_old_engine: bool,
 }
 
 /// A message that is on its way to the engine. The page shows it as a question of the chat at once.

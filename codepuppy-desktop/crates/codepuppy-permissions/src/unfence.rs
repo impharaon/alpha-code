@@ -142,15 +142,6 @@ impl EngineSessions {
         self.unattended = sessions.into_iter().collect();
     }
 
-    /// The tier the first session of `lineage` works in: that of the nearest chat the user sent a prompt to.
-    /// What runs unattended works without asking. `None` when this host sent none of them anything.
-    pub fn tier(&self, lineage: &[SessionId]) -> Option<PermissionTier> {
-        if lineage.iter().any(|session| self.unattended.contains(session)) {
-            return Some(PermissionTier::Auto);
-        }
-        self.chosen(lineage)?.last().copied()
-    }
-
     /// The tiers the user chose for the nearest chat of `lineage` they sent a prompt to.
     fn chosen(&self, lineage: &[SessionId]) -> Option<&Vec<PermissionTier>> {
         lineage.iter().find_map(|session| self.tiers.get(session))
@@ -336,9 +327,8 @@ mod tests {
     #[test]
     fn a_subagent_works_in_the_tier_of_its_chat() {
         let (chat, child) = (session("ses_chat"), session("ses_child"));
-        let lineage = [child.clone(), chat.clone()];
         let mut sessions = EngineSessions::default();
-        assert_eq!(sessions.tier(&lineage), None);
+        assert_eq!(sessions.tier_of(&from("build", &[&child, &chat])), None);
         for (agent, tier) in [
             (Some("codepuppy-ask"), PermissionTier::Ask),
             (Some("reviewer"), PermissionTier::Auto),
@@ -346,11 +336,12 @@ mod tests {
             (Some("codepuppy-readonly"), PermissionTier::ReadOnly),
         ] {
             sessions.prompted(&chat, Some(tier), agent, None);
-            assert_eq!(sessions.tier(&lineage), Some(tier));
+            let step = agent.unwrap_or("build");
+            assert_eq!(sessions.tier_of(&from(step, &[&child, &chat])), Some(tier));
         }
-        sessions.set_unattended([chat]);
-        assert_eq!(sessions.tier(&lineage), Some(PermissionTier::Auto));
-        assert_eq!(sessions.tier(&[]), None);
+        sessions.set_unattended([chat.clone()]);
+        assert_eq!(sessions.tier_of(&from(UNSANDBOXED_AGENT, &[&child, &chat])), Some(PermissionTier::Auto));
+        assert_eq!(sessions.tier_of(&from("build", &[])), None);
     }
 
     #[test]
@@ -376,7 +367,7 @@ mod tests {
             let chat = session(&format!("ses_auto_{picked}"));
             let mut sessions = EngineSessions::default();
             sessions.prompted(&chat, Some(PermissionTier::Auto), Some(picked), Some(&message("msg_1")));
-            assert_eq!(sessions.tier(std::slice::from_ref(&chat)), Some(PermissionTier::Auto), "{picked}");
+            assert_eq!(sessions.tier_of(&from(picked, &[&chat])), Some(PermissionTier::Auto), "{picked}");
             let mut work = EngineWork::default();
             assert!(work.take(1, 1, WorkReport::All(vec![running(&chat, picked)])));
             assert!(work.basis_by_step(&sessions).is_some(), "Auto with {picked} must not ask for public connections");
@@ -396,7 +387,11 @@ mod tests {
             let chat = session("ses_no_sub");
             let mut sessions = EngineSessions::default();
             sessions.prompted(&chat, None, agent, Some(&message("msg_unknown")));
-            assert_eq!(sessions.tier(std::slice::from_ref(&chat)), Some(PermissionTier::Ask), "{agent:?}");
+            assert_eq!(
+                sessions.tier_of(&from(agent.unwrap_or("reviewer"), &[&chat])),
+                Some(PermissionTier::Ask),
+                "{agent:?}"
+            );
             let mut work = EngineWork::default();
             assert!(work.take(1, 1, WorkReport::All(vec![running(&chat, agent.unwrap_or("reviewer"))])));
             assert_eq!(work.basis_by_step(&sessions), None, "no submission tier ({agent:?}) must ask");
@@ -503,7 +498,6 @@ mod tests {
         let mut unknown = EngineSessions::default();
         unknown.prompted(&fresh, None, Some("reviewer"), Some(&message("msg_unknown")));
         let unknown_origin = WorkOrigin { lineage: vec![fresh.clone()], agent: "reviewer".into(), is_driven: true };
-        assert_eq!(unknown.tier(std::slice::from_ref(&fresh)), Some(PermissionTier::Ask));
         assert_eq!(unknown.tier_of(&unknown_origin), Some(PermissionTier::Ask));
         assert_eq!(unknown.may_step_leave_fence("write", &unknown_origin), Err(UnfenceRefusal::Undeclared));
         assert_eq!(unknown.may_step_leave_fence("shell", &unknown_origin), Err(UnfenceRefusal::Undeclared));

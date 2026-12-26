@@ -30,7 +30,7 @@ use codepuppy_models::{
 };
 use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
 use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
-use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use codepuppy_session::{PromptReconcilePort, PromptTransportPort, QueuedProbe, ReconcileOutcome};
 use codepuppy_ui::components::Component;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -212,10 +212,13 @@ pub fn ready(models: &[(&str, &str)]) -> EngineModelsSnapshot {
 pub struct ScriptedTransport {
     pub admissions: Mutex<VecDeque<PromptAdmission>>,
     pub probes: Mutex<VecDeque<ReconcileOutcome>>,
+    pub queued_probes: Mutex<VecDeque<QueuedProbe>>,
     pub submitted: Mutex<Vec<PromptSubmissionSnapshot>>,
     pub probed: Mutex<Vec<(SessionId, MessageId)>>,
     /// While set, every submission waits its turn here before it is answered.
     pub gate: Mutex<Option<Arc<StepGate>>>,
+    /// While set, every probe waits its turn here before it is answered.
+    pub probe_gate: Mutex<Option<Arc<StepGate>>>,
     /// The next submission ends the thread it runs on.
     pub die: std::sync::atomic::AtomicBool,
 }
@@ -225,6 +228,13 @@ impl ScriptedTransport {
     pub fn hold(&self) -> Arc<StepGate> {
         let gate = Arc::new(StepGate::default());
         *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Holds every later probe at a gate the test steps.
+    pub fn hold_probes(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.probe_gate.lock().unwrap() = Some(Arc::clone(&gate));
         gate
     }
 
@@ -265,7 +275,28 @@ impl PromptTransportPort for ScriptedTransport {
 impl PromptReconcilePort for ScriptedTransport {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         self.probed.lock().unwrap().push((session.clone(), message.clone()));
+        let gate = self.probe_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         self.probes.lock().unwrap().pop_front().unwrap_or(ReconcileOutcome::StillUnknown)
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> QueuedProbe {
+        let scripted = self.queued_probes.lock().unwrap().pop_front();
+        if let Some(outcome) = scripted {
+            self.probed.lock().unwrap().push((session.clone(), message.clone()));
+            let gate = self.probe_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.pass();
+            }
+            return outcome;
+        }
+        match self.probe_admitted(session, message) {
+            ReconcileOutcome::Absent => QueuedProbe::Absent,
+            ReconcileOutcome::Accepted => QueuedProbe::Delivered,
+            ReconcileOutcome::StillUnknown => QueuedProbe::StillUnknown,
+        }
     }
 }
 

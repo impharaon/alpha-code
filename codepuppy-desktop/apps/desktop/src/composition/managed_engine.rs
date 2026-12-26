@@ -2153,7 +2153,7 @@ impl EngineControlPort for WatchedPrompts {
             _ => return control(),
         };
         self.watch(session, Some(*tier), tier.agent_name(), message.as_ref(), control, |sent| {
-            matches!(sent, Err(ControlFailure::Refused | ControlFailure::EngineOffline))
+            matches!(sent, Err(ControlFailure::Refused | ControlFailure::Busy | ControlFailure::EngineOffline))
         })
     }
 
@@ -2186,6 +2186,10 @@ impl PromptTransportPort for WatchedPrompts {
 impl PromptReconcilePort for WatchedPrompts {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         self.connection.probe_admitted(session, message)
+    }
+
+    fn probe_queued(&self, session: &SessionId, message: &MessageId) -> codepuppy_session::QueuedProbe {
+        self.connection.probe_queued(session, message)
     }
 
     fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {

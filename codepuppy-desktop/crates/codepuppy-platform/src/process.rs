@@ -1,36 +1,49 @@
 //! Managed child processes and their bounded drain (ADR-059 `sidecar-stop-drains`).
 //!
-//! A [`ManagedChild`] is started in its own process group (Unix) or process group of the console
-//! (Windows), with explicit pipes, an explicit working directory and only the environment its
-//! [`ProcessSpec`] names. [`ManagedChild::stop`] closes stdin, asks the whole tree to terminate
-//! (`SIGTERM` to the group, `taskkill /T`), waits until a deadline and then kills the tree
-//! (`SIGKILL` to the group, `taskkill /F /T`). It reports the child stopped only once the child is
-//! reaped and the end of its tree is confirmed; anything less is [`StopOutcome::Unreaped`]. No path,
-//! dropping included, waits for a child without a limit.
+//! [`ManagedChild`] is the sole owner of which operating-system processes belong to an engine or
+//! managed server, and never sends any signal without checking the target's `(pid, start_time)`
+//! identity right before:
+//! - **Windows**: the child is spawned suspended, assigned to an unnamed kill-on-close job object
+//!   without breakaway permission, and resumed (`process/windows_job.rs`). At an orderly stop,
+//!   headless members are ended one by one while any process owning a visible top-level window is
+//!   spared and `KILL_ON_JOB_CLOSE` is cleared before closing the job handle; if the host itself
+//!   crashes, the job still ends everything (named Windows limit). `taskkill` by number is never used.
+//! - **macOS and Linux**: the child runs in its own process group (`process/unix_sys.rs`), carries
+//!   an inherited `CODEPUPPY_PROCESS_TREE` environment mark when tree tracking is requested, and
+//!   records `(pid, birth_stamp, ppid, pgid)` descent whenever the bridge reports a child start or
+//!   exit and on every tree check. On macOS `PROC_PIDUNIQIDENTIFIERINFO` excludes any process
+//!   forked directly by `launchd` (`p_puniqueid == 1`, such as apps opened via `open --env`), while
+//!   children left behind by an exited launcher (`ppid == 1`, `p_puniqueid != 1`) stay ours. What can still escape on Unix without a subreaper/cgroup is an
+//!   intermediate native launcher that strips its environment (`env -i` — or on macOS spawns an
+//!   Apple SIP platform binary whose `KERN_PROCARGS2` environment XNU redacts), creates a new
+//!   process group, and exits before any observation: such a process leaves no kernel provenance
+//!   and is never guessed.
 //!
-//! Windows has no process group to signal, and the job object that would bind a tree to its owner
-//! needs an unsafe API this crate does not call. A tree is ended through its leader while that runs
-//! and through the children that name it as their parent afterwards; a descendant whose own parent
-//! had already exited before that is out of reach of both.
-//!
-//! [`ProcessSupervisor`] keeps which servers this process owns. Only a server it spawned
-//! ([`ServerOwner::Managed`]) is drained and terminated on release; an external server is only
-//! disconnected and never signalled, whatever its process id.
+//! [`ManagedChild::stop`] closes stdin, asks every group of the tree to terminate first, begins
+//! each group's grace countdown only after its terminate request has been sent, and forces any
+//! remaining members once that grace has elapsed.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::ServerOwner;
 
-use crate::subprocess::{ToolRun, run, windows_system_tool};
+use crate::subprocess::{ToolRun, run};
 
 mod left_behind;
+#[cfg(unix)]
+mod unix_sys;
+#[cfg(windows)]
+mod windows_job;
 
 pub(crate) use left_behind::{StartedProcess, end_left_behind, started_with};
 /// What the process of the desktop itself ends with, for whoever started it.
@@ -38,14 +51,16 @@ pub use std::process::ExitCode;
 
 /// Interval between exit checks while draining.
 const DRAIN_POLL: Duration = Duration::from_millis(10);
-/// Deadline of one signalling tool run.
+/// Deadline of one signalling tool run or forced tree confirmation.
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a forced kill waits for the child to be reaped.
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Deadline of one signalling tool run while a child is dropped.
+/// Deadline of one signalling pass while a child is dropped.
 const DROP_SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long dropping a child waits for it to be reaped after the kill.
 const DROP_REAP_TIMEOUT: Duration = Duration::from_millis(250);
+
+static NEXT_TREE_MARK: AtomicU64 = AtomicU64::new(1);
 
 /// What a managed child runs.
 #[derive(Clone, PartialEq, Eq)]
@@ -54,6 +69,7 @@ pub struct ProcessSpec {
     args: Vec<OsString>,
     working_dir: PathBuf,
     env: Vec<(OsString, OsString)>,
+    mark_tree: bool,
 }
 
 impl std::fmt::Debug for ProcessSpec {
@@ -72,7 +88,13 @@ impl std::fmt::Debug for ProcessSpec {
 impl ProcessSpec {
     /// Runs `program` in `working_dir` with an empty environment.
     pub fn new(program: impl Into<PathBuf>, working_dir: impl Into<PathBuf>) -> Self {
-        Self { program: program.into(), args: Vec::new(), working_dir: working_dir.into(), env: Vec::new() }
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            working_dir: working_dir.into(),
+            env: Vec::new(),
+            mark_tree: false,
+        }
     }
 
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
@@ -95,6 +117,14 @@ impl ProcessSpec {
                 self = self.env(*name, value);
             }
         }
+        self
+    }
+
+    /// Marks the spawned child with a unique inherited tree identifier so detached grandchildren
+    /// whose intermediate launcher already exited are still proven to belong to this child.
+    #[must_use]
+    pub fn with_tree_mark(mut self) -> Self {
+        self.mark_tree = true;
         self
     }
 
@@ -135,22 +165,328 @@ trait ProcessTree: std::fmt::Debug + Send + Sync {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
     /// Kills the leader alone.
     fn kill_leader(&mut self) -> io::Result<()>;
-    /// Asks the whole tree to terminate, or kills it when `force`. Takes at most a few `timeout`s.
+    /// Asks the whole tree to terminate, or kills it when `force`.
     fn signal(&mut self, force: bool, timeout: Duration) -> TreeSignal;
     /// Whether a process of the tree still runs, as far as that can be told.
     fn is_left(&mut self, timeout: Duration) -> bool;
+    /// Asks any newly discovered groups and returns remaining grace when a group was asked more
+    /// recently than the initial tree ask.
+    fn remaining_grace(&mut self, _grace: Duration, _timeout: Duration) -> Option<Duration> {
+        None
+    }
 }
 
-/// A tree led by a child this process spawned. The handle keeps the leader's process id from being
-/// reused on Windows; on Unix the unreaped leader does.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct UnixDescent {
+    leader_pid: u32,
+    leader_stamp: Option<unix_sys::ProcessStamp>,
+    leader_started_key: u64,
+    mark_entry: Option<Vec<u8>>,
+    /// Every process proven to belong to this tree, keyed by `pid` with its verified birth stamp.
+    members: BTreeMap<u32, unix_sys::UnixProcess>,
+    /// Process groups created by a proven member (`pgid == member.pid`), with the creator's stamp.
+    groups: BTreeMap<u32, unix_sys::ProcessStamp>,
+}
+
+#[cfg(unix)]
+impl UnixDescent {
+    fn new(leader_pid: u32, mark: Option<&str>) -> Self {
+        let mark_entry = mark.map(|m| format!("{}={m}", unix_sys::TREE_MARK_ENV).into_bytes());
+        let mut descent = Self {
+            leader_pid,
+            leader_stamp: None,
+            leader_started_key: 0,
+            mark_entry,
+            members: BTreeMap::new(),
+            groups: BTreeMap::new(),
+        };
+        if let Some(info) = unix_sys::process_of(leader_pid) {
+            descent.leader_stamp = Some(info.stamp);
+            descent.leader_started_key = info.started_key;
+            descent.members.insert(info.pid, info);
+            if info.pgid == info.pid && info.pgid > 1 {
+                descent.groups.insert(info.pgid, info.stamp);
+            }
+        }
+        descent
+    }
+
+    /// Updates the recorded descent from a fresh kernel snapshot and returns `(snapshot, host_pgid, live_proven)`.
+    fn refresh(&mut self) -> Option<(Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>)> {
+        let rows = unix_sys::processes()?;
+        Some(self.refresh_from(rows, std::process::id(), unix_sys::has_tree_mark))
+    }
+
+    /// Pure descent step over a snapshot `rows`.
+    fn refresh_from(
+        &mut self,
+        rows: Vec<unix_sys::UnixProcess>,
+        host_pid: u32,
+        has_mark: impl Fn(u32, &[u8]) -> bool,
+    ) -> (Vec<unix_sys::UnixProcess>, Option<u32>, Vec<unix_sys::UnixProcess>) {
+        let host_pgid = rows.iter().find(|row| row.pid == host_pid).map(|row| row.pgid);
+        let forbidden_pgid = |pgid: u32| pgid <= 1 || pgid == host_pid || host_pgid.is_some_and(|own| pgid == own);
+
+        let by_pid: BTreeMap<u32, unix_sys::UnixProcess> = rows.iter().map(|row| (row.pid, *row)).collect();
+
+        // Evict any recorded pid or group id whose pid has since been reused by a different process incarnation.
+        self.members.retain(|pid, recorded| by_pid.get(pid).is_none_or(|live| live.stamp.matches(recorded.stamp)));
+        self.groups.retain(|pgid, creator| by_pid.get(pgid).is_none_or(|live| live.stamp.matches(*creator)));
+
+        if let Some(ls) = self.leader_stamp
+            && let Some(&live_leader) = by_pid.get(&self.leader_pid)
+            && live_leader.stamp.matches(ls)
+        {
+            self.members.insert(live_leader.pid, live_leader);
+            if live_leader.pgid == live_leader.pid && !forbidden_pgid(live_leader.pgid) {
+                self.groups.insert(live_leader.pgid, live_leader.stamp);
+            }
+        }
+
+        if let Some(mark_entry) = &self.mark_entry {
+            for &row in &rows {
+                if row.pid <= 1 || row.pid == host_pid || row.is_born_of_system || self.members.contains_key(&row.pid) {
+                    continue;
+                }
+                if row.started_key.saturating_add(2) < self.leader_started_key {
+                    continue;
+                }
+                if self.leader_stamp.is_some_and(|ls| !row.stamp.not_before(ls)) {
+                    continue;
+                }
+                if has_mark(row.pid, mark_entry) {
+                    self.members.insert(row.pid, row);
+                    if row.pgid == row.pid && !forbidden_pgid(row.pgid) {
+                        self.groups.insert(row.pgid, row.stamp);
+                    }
+                }
+            }
+        }
+
+        loop {
+            let before = (self.members.len(), self.groups.len());
+            for &row in &rows {
+                if row.pid <= 1 || row.pid == host_pid || row.is_born_of_system || self.members.contains_key(&row.pid) {
+                    continue;
+                }
+                let by_parent = self.members.get(&row.ppid).is_some_and(|parent| row.stamp.not_before(parent.stamp));
+                let by_group = !forbidden_pgid(row.pgid)
+                    && self.groups.get(&row.pgid).is_some_and(|creator| row.stamp.not_before(*creator));
+                if by_parent || by_group {
+                    self.members.insert(row.pid, row);
+                    if row.pgid == row.pid && !forbidden_pgid(row.pgid) {
+                        self.groups.insert(row.pgid, row.stamp);
+                    }
+                }
+            }
+            if (self.members.len(), self.groups.len()) == before {
+                break;
+            }
+        }
+
+        let live_proven: Vec<unix_sys::UnixProcess> = rows
+            .iter()
+            .copied()
+            .filter(|row| self.members.get(&row.pid).is_some_and(|recorded| row.stamp.matches(recorded.stamp)))
+            .collect();
+        // Ended processes and empty groups leave the record.
+        self.members.retain(|pid, recorded| by_pid.get(pid).is_some_and(|live| live.stamp.matches(recorded.stamp)));
+        self.groups.retain(|&pgid, _| live_proven.iter().any(|member| member.pgid == pgid));
+        (rows, host_pgid, live_proven)
+    }
+}
+
+/// Bridge-fed handle through which child process starts and exits are reported into [`ManagedChild`].
+/// `codepuppy-platform::process` alone verifies and records who belongs to the tree.
+#[derive(Clone, Debug, Default)]
+pub struct ProcessGroupTracker {
+    #[cfg(unix)]
+    descent: Arc<Mutex<UnixDescent>>,
+}
+
+impl ProcessGroupTracker {
+    #[cfg(unix)]
+    fn for_unix(leader_pid: u32, mark: Option<&str>) -> Self {
+        Self { descent: Arc::new(Mutex::new(UnixDescent::new(leader_pid, mark))) }
+    }
+
+    #[cfg(not(unix))]
+    fn for_non_unix() -> Self {
+        Self {}
+    }
+
+    /// Notes that the managed child started a detached process group led by `pgid`.
+    pub fn track(&self, pgid: u32) {
+        self.observe_start(pgid, Some(pgid));
+    }
+
+    /// Snapshots the kernel tree when the engine bridge reports a child start while the parent chain stands.
+    pub fn observe_start(&self, pid: u32, pgid: Option<u32>) {
+        if pid <= 1 || pid == std::process::id() {
+            return;
+        }
+        let _ = pgid;
+        #[cfg(unix)]
+        {
+            let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = descent.refresh();
+        }
+    }
+
+    /// Records a child process exit reported by the engine bridge, capturing any descendants it
+    /// spawned before the chain disappears.
+    pub fn observe_exit(&self, _pid: u32) {
+        #[cfg(unix)]
+        {
+            let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = descent.refresh();
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn insert_synthetic_historical(&self, pid: u32, start_us: u64) {
+        let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+        let stamp = unix_sys::ProcessStamp { abstime: Some(0), start_us };
+        let synthetic = unix_sys::UnixProcess {
+            pid,
+            ppid: 1,
+            pgid: pid,
+            stamp,
+            started_key: start_us / 1_000_000,
+            is_born_of_system: false,
+        };
+        descent.members.insert(pid, synthetic);
+        descent.groups.insert(pid, stamp);
+    }
+}
+
+#[cfg(unix)]
 #[derive(Debug)]
-struct SpawnedTree {
+struct SpawnedUnixTree {
     child: Child,
-    /// Milliseconds since the Unix epoch just before the leader was started.
-    started: u128,
+    descent: Arc<Mutex<UnixDescent>>,
+    /// Timestamp recorded immediately AFTER `SIGTERM` was sent to each group id.
+    asked_groups: BTreeMap<u32, Instant>,
 }
 
-impl ProcessTree for SpawnedTree {
+#[cfg(unix)]
+impl SpawnedUnixTree {
+    fn proven_stamps(descent: &UnixDescent) -> BTreeMap<u32, unix_sys::ProcessStamp> {
+        descent.members.iter().map(|(&pid, proc_info)| (pid, proc_info.stamp)).collect()
+    }
+
+    /// Sends `SIGTERM` to every live group/member (or only unasked groups when `only_unasked`) and
+    /// stamps `asked_groups` immediately AFTER each group's request has been sent.
+    fn ask_groups(&mut self, only_unasked: bool) -> TreeSignal {
+        let (rows, host_pgid, live_proven, proven_stamps) = {
+            let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
+                return TreeSignal::Failed;
+            };
+            let stamps = Self::proven_stamps(&descent);
+            (rows, host_pgid, live_proven, stamps)
+        };
+        if live_proven.is_empty() {
+            return TreeSignal::Gone;
+        }
+
+        let mut by_group: BTreeMap<u32, Vec<unix_sys::UnixProcess>> = BTreeMap::new();
+        for member in live_proven {
+            by_group.entry(member.pgid).or_default().push(member);
+        }
+
+        let (mut delivered, mut failed) = (false, false);
+        for (pgid, members) in by_group {
+            if only_unasked && self.asked_groups.contains_key(&pgid) {
+                continue;
+            }
+            if let Some(group_res) =
+                unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, false)
+            {
+                match group_res {
+                    TreeSignal::Delivered => delivered = true,
+                    TreeSignal::Gone => {}
+                    TreeSignal::Failed => failed = true,
+                }
+            }
+            for member in members {
+                match unix_sys::signal_verified_process(member.pid, member.stamp, false) {
+                    TreeSignal::Delivered => delivered = true,
+                    TreeSignal::Gone => {}
+                    TreeSignal::Failed => failed = true,
+                }
+            }
+            // The grace period of this group begins now, after its terminate request has been sent.
+            self.asked_groups.entry(pgid).or_insert_with(Instant::now);
+        }
+
+        if failed {
+            TreeSignal::Failed
+        } else if delivered {
+            TreeSignal::Delivered
+        } else {
+            TreeSignal::Gone
+        }
+    }
+
+    fn force_all(&mut self, timeout: Duration) -> TreeSignal {
+        let deadline = Instant::now() + timeout;
+        let mut ever_delivered = false;
+        loop {
+            let (rows, host_pgid, live_proven, proven_stamps) = {
+                let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some((rows, host_pgid, live_proven)) = descent.refresh() else {
+                    return TreeSignal::Failed;
+                };
+                let stamps = Self::proven_stamps(&descent);
+                (rows, host_pgid, live_proven, stamps)
+            };
+            if live_proven.is_empty() {
+                return if ever_delivered { TreeSignal::Delivered } else { TreeSignal::Gone };
+            }
+
+            let mut by_group: BTreeMap<u32, Vec<unix_sys::UnixProcess>> = BTreeMap::new();
+            for member in &live_proven {
+                by_group.entry(member.pgid).or_default().push(*member);
+            }
+            for (pgid, members) in by_group {
+                if let Some(res) = unix_sys::signal_verified_group_if_pure(pgid, host_pgid, &rows, &proven_stamps, true)
+                {
+                    match res {
+                        TreeSignal::Delivered => ever_delivered = true,
+                        TreeSignal::Gone => {}
+                        TreeSignal::Failed => return TreeSignal::Failed,
+                    }
+                }
+                for member in members {
+                    match unix_sys::signal_verified_process(member.pid, member.stamp, true) {
+                        TreeSignal::Delivered => ever_delivered = true,
+                        TreeSignal::Gone => {}
+                        TreeSignal::Failed => return TreeSignal::Failed,
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+                return match descent.refresh() {
+                    Some((_, _, remaining)) if remaining.is_empty() => {
+                        if ever_delivered {
+                            TreeSignal::Delivered
+                        } else {
+                            TreeSignal::Gone
+                        }
+                    }
+                    _ => TreeSignal::Failed,
+                };
+            }
+            thread::sleep(DRAIN_POLL);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl ProcessTree for SpawnedUnixTree {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
@@ -160,17 +496,55 @@ impl ProcessTree for SpawnedTree {
     }
 
     fn signal(&mut self, force: bool, timeout: Duration) -> TreeSignal {
-        let leader = self.child.id();
-        if cfg!(target_os = "windows") {
-            signal_windows_tree(leader, self.started, force, timeout)
-        } else {
-            signal_group(leader, force, timeout)
-        }
+        if force { self.force_all(timeout) } else { self.ask_groups(false) }
     }
 
-    fn is_left(&mut self, timeout: Duration) -> bool {
-        // Windows knows a tree by its leader alone, so what became of the rest is not told before it is killed.
-        cfg!(target_os = "windows") || group_is_left(self.child.id(), timeout)
+    fn is_left(&mut self, _timeout: Duration) -> bool {
+        let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+        descent.refresh().is_none_or(|(_, _, live_proven)| !live_proven.is_empty())
+    }
+
+    fn remaining_grace(&mut self, grace: Duration, _timeout: Duration) -> Option<Duration> {
+        let _ = self.ask_groups(true);
+        let live_groups: BTreeSet<u32> = {
+            let mut descent = self.descent.lock().unwrap_or_else(PoisonError::into_inner);
+            let (_, _, live_proven) = descent.refresh()?;
+            live_proven.into_iter().map(|m| m.pgid).collect()
+        };
+        let now = Instant::now();
+        live_groups
+            .into_iter()
+            .filter_map(|pgid| {
+                let asked_at = *self.asked_groups.get(&pgid)?;
+                (asked_at + grace).checked_duration_since(now)
+            })
+            .max()
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct SpawnedWindowsTree {
+    child: Child,
+    job: windows_job::WindowsJob,
+}
+
+#[cfg(windows)]
+impl ProcessTree for SpawnedWindowsTree {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn kill_leader(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    fn signal(&mut self, force: bool, timeout: Duration) -> TreeSignal {
+        self.job.signal(force, timeout)
+    }
+
+    fn is_left(&mut self, _timeout: Duration) -> bool {
+        self.job.is_left()
     }
 }
 
@@ -178,6 +552,7 @@ impl ProcessTree for SpawnedTree {
 #[derive(Debug)]
 pub struct ManagedChild {
     tree: Box<dyn ProcessTree>,
+    tracker: ProcessGroupTracker,
     pid: u32,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
@@ -185,27 +560,18 @@ pub struct ManagedChild {
     exited: Option<ExitStatus>,
     /// True once the leader has exited and nothing it left behind is known or feared to run.
     tree_ended: bool,
+    /// True after a forced tree kill failed; a later stop must confirm signalling succeeded.
+    stop_failed: bool,
 }
 
-#[cfg(unix)]
-fn isolate(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
+fn next_tree_mark() -> String {
+    let seq = NEXT_TREE_MARK.fetch_add(1, Ordering::Relaxed);
+    format!("{}:{}:{seq}", std::process::id(), left_behind::now_ms())
 }
-
-#[cfg(windows)]
-fn isolate(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    /// `CREATE_NEW_PROCESS_GROUP`: console control events of the parent do not reach the tree.
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn isolate(_command: &mut Command) {}
 
 impl ManagedChild {
-    /// Starts `spec` with piped stdin, stdout and stderr in its own process group.
+    /// Starts `spec` with piped stdin, stdout and stderr in its own process group (Unix) or
+    /// kill-on-close job object (Windows).
     pub fn spawn(spec: &ProcessSpec) -> io::Result<Self> {
         let mut command = Command::new(&spec.program);
         command
@@ -216,16 +582,74 @@ impl ManagedChild {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        isolate(&mut command);
-        let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
-        let mut child = command.spawn()?;
-        let (pid, stdin, stdout, stderr) = (child.id(), child.stdin.take(), child.stdout.take(), child.stderr.take());
-        let tree = Box::new(SpawnedTree { child, started });
-        Ok(Self { tree, pid, stdin, stdout, stderr, exited: None, tree_ended: false })
+
+        #[cfg(unix)]
+        let mark = spec.mark_tree.then(next_tree_mark);
+        #[cfg(unix)]
+        if let Some(mark) = &mark {
+            command.env(unix_sys::TREE_MARK_ENV, mark);
+        }
+
+        #[cfg(unix)]
+        let (mut child, tracker, tree): (Child, ProcessGroupTracker, Box<dyn ProcessTree>) = {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            let child = command.spawn()?;
+            let tracker = ProcessGroupTracker::for_unix(child.id(), mark.as_deref());
+            let tree = Box::new(SpawnedUnixTree {
+                child,
+                descent: Arc::clone(&tracker.descent),
+                asked_groups: BTreeMap::new(),
+            });
+            // Re-borrow pid/pipes via `tree.child` below is avoided by taking pipes before boxing:
+            return Self::finish_unix(tree, tracker);
+        };
+
+        #[cfg(windows)]
+        {
+            let (mut child, job) = windows_job::WindowsJob::spawn(&mut command)?;
+            let (pid, stdin, stdout, stderr) =
+                (child.id(), child.stdin.take(), child.stdout.take(), child.stderr.take());
+            let tracker = ProcessGroupTracker::for_non_unix();
+            let tree: Box<dyn ProcessTree> = Box::new(SpawnedWindowsTree { child, job });
+            return Ok(Self {
+                tree,
+                tracker,
+                pid,
+                stdin,
+                stdout,
+                stderr,
+                exited: None,
+                tree_ended: false,
+                stop_failed: false,
+            });
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    #[cfg(unix)]
+    fn finish_unix(mut tree: Box<SpawnedUnixTree>, tracker: ProcessGroupTracker) -> io::Result<Self> {
+        let (pid, stdin, stdout, stderr) =
+            (tree.child.id(), tree.child.stdin.take(), tree.child.stdout.take(), tree.child.stderr.take());
+        Ok(Self { tree, tracker, pid, stdin, stdout, stderr, exited: None, tree_ended: false, stop_failed: false })
     }
 
     pub const fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// A handle through which the engine bridge reports child process starts and exits.
+    pub fn group_tracker(&self) -> ProcessGroupTracker {
+        self.tracker.clone()
+    }
+
+    /// Records a detached process group started by this child.
+    pub fn track_group(&self, pgid: u32) {
+        self.tracker.track(pgid);
     }
 
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
@@ -240,6 +664,15 @@ impl ManagedChild {
         self.stderr.take()
     }
 
+    /// The exit status once the leader itself has exited; reaps it without signalling remaining
+    /// process groups. Call [`Self::stop`] afterwards to ask and then end what the leader started.
+    pub fn try_leader_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.exited.is_none() {
+            self.exited = self.tree.try_wait()?;
+        }
+        Ok(self.exited)
+    }
+
     /// The exit status once the child has exited; reaps it. The tree lives as long as its leader:
     /// when the exit is first seen, members the leader left behind are killed right away, before
     /// the group id could ever be reused.
@@ -250,9 +683,9 @@ impl ManagedChild {
     fn observe_exit(&mut self, signal_timeout: Duration) -> io::Result<Option<ExitStatus>> {
         if self.exited.is_none() {
             self.exited = self.tree.try_wait()?;
-            if self.exited.is_some() {
-                self.tree_ended = self.tree.signal(true, signal_timeout) != TreeSignal::Failed;
-            }
+        }
+        if self.exited.is_some() && !self.tree_ended {
+            self.tree_ended = self.tree.signal(true, signal_timeout) != TreeSignal::Failed;
         }
         Ok(self.exited)
     }
@@ -272,17 +705,23 @@ impl ManagedChild {
         self.clear(grace);
     }
 
-    /// Asks everything of the tree to end and kills what is left of it after `grace`.
+    /// Asks everything of the tree to end and kills what is left of it after `grace` (counted
+    /// after the terminate request has been sent).
     fn clear(&mut self, grace: Duration) {
-        let deadline = Instant::now() + grace;
         self.tree.signal(false, SIGNAL_TIMEOUT);
-        while Instant::now() < deadline {
+        let first_deadline = Instant::now() + grace;
+        let safety_cap = Instant::now() + grace.saturating_mul(4).max(SIGNAL_TIMEOUT);
+        loop {
             if self.exited.is_none() {
                 self.exited = self.tree.try_wait().ok().flatten();
             }
             if self.exited.is_some() && !self.tree.is_left(SIGNAL_TIMEOUT) {
                 self.tree_ended = true;
                 return;
+            }
+            let more = self.tree.remaining_grace(grace, SIGNAL_TIMEOUT);
+            if Instant::now() >= first_deadline && (more.is_none() || Instant::now() >= safety_cap) {
+                break;
             }
             thread::sleep(DRAIN_POLL);
         }
@@ -303,32 +742,97 @@ impl ManagedChild {
         }
     }
 
+    /// Reaps the leader until `limit` has passed, at least once, without signalling the tree.
+    fn reap_leader_within(&mut self, limit: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.try_leader_status() {
+                Ok(None) if Instant::now() < deadline => thread::sleep(DRAIN_POLL),
+                Ok(status) => return status,
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// Kills the tree, and the leader by its handle in case the tree could not be signalled.
     fn kill(&mut self, signal_timeout: Duration) {
-        // What this reached does not count: the tree is settled once the leader is seen to exit.
         self.tree.signal(true, signal_timeout);
         let _ = self.tree.kill_leader();
     }
 
-    /// Closes stdin, asks the tree to terminate, waits up to `grace`, then kills the tree.
+    /// Closes stdin, asks the tree (including any remaining descendant groups after the leader
+    /// exited) to terminate, waits up to `grace` counted after each request was sent, then forces
+    /// every remaining member.
     pub fn stop(&mut self, grace: Duration) -> StopOutcome {
         self.stop_within(grace, REAP_TIMEOUT)
     }
 
     fn stop_within(&mut self, grace: Duration, reap: Duration) -> StopOutcome {
-        if let Ok(Some(status)) = self.try_status() {
-            return self.settled(StopOutcome::AlreadyExited(status));
+        let already_exited = self.try_leader_status().ok().flatten();
+        if let Some(status) = already_exited
+            && (self.tree_ended || (!self.stop_failed && !self.tree.is_left(SIGNAL_TIMEOUT)))
+        {
+            self.tree_ended = true;
+            return StopOutcome::AlreadyExited(status);
         }
-        drop(self.stdin.take());
-        // A tree that does not take the request is killed when the grace period ends.
-        self.tree.signal(false, SIGNAL_TIMEOUT);
-        if let Some(status) = self.exited_within(grace, SIGNAL_TIMEOUT) {
-            return self.settled(StopOutcome::Drained(status));
+        let had_stdin = self.stdin.take().is_some();
+        // Ask every process group of the tree to terminate first; the grace countdown begins only
+        // after the terminate request has been sent.
+        let asked = self.tree.signal(false, SIGNAL_TIMEOUT);
+        let classify_exit = |status: ExitStatus| {
+            let did_nothing = !had_stdin && asked == TreeSignal::Gone;
+            #[cfg(unix)]
+            let crashed_by_signal =
+                std::os::unix::process::ExitStatusExt::signal(&status).is_some_and(|sig| sig != 15 && sig != 9);
+            #[cfg(not(unix))]
+            let crashed_by_signal = false;
+            if already_exited.is_some() || did_nothing || crashed_by_signal {
+                StopOutcome::AlreadyExited(status)
+            } else {
+                StopOutcome::Drained(status)
+            }
+        };
+        let first_deadline = Instant::now() + grace;
+        let safety_cap = Instant::now() + grace.saturating_mul(4).max(SIGNAL_TIMEOUT);
+        if asked == TreeSignal::Gone
+            && !self.stop_failed
+            && !self.tree.is_left(SIGNAL_TIMEOUT)
+            && let Some(status) = self.exited.or_else(|| self.try_leader_status().ok().flatten())
+        {
+            self.tree_ended = true;
+            return classify_exit(status);
         }
-        self.kill(SIGNAL_TIMEOUT);
-        match self.exited_within(reap, SIGNAL_TIMEOUT) {
-            Some(_) => self.settled(StopOutcome::Killed),
-            None => StopOutcome::Unreaped,
+        if !self.stop_failed {
+            loop {
+                if self.exited.is_none() {
+                    let _ = self.try_leader_status();
+                }
+                if let Some(status) = self.exited
+                    && !self.tree.is_left(SIGNAL_TIMEOUT)
+                {
+                    self.tree_ended = true;
+                    return classify_exit(status);
+                }
+                let more = self.tree.remaining_grace(grace, SIGNAL_TIMEOUT);
+                if Instant::now() >= first_deadline && (more.is_none() || Instant::now() >= safety_cap) {
+                    break;
+                }
+                thread::sleep(DRAIN_POLL);
+            }
+        }
+        let exited_before_kill = self.exited;
+        let killed = self.tree.signal(true, SIGNAL_TIMEOUT);
+        if self.exited.is_none() {
+            let _ = self.tree.kill_leader();
+        }
+        self.tree_ended = killed != TreeSignal::Failed;
+        self.stop_failed = !self.tree_ended;
+        let status = self.reap_leader_within(reap);
+        match (already_exited, exited_before_kill, status) {
+            (Some(status), _, _) => self.settled(StopOutcome::AlreadyExited(status)),
+            (None, Some(status), _) => self.settled(classify_exit(status)),
+            (None, None, Some(_)) => self.settled(StopOutcome::Killed),
+            (None, None, None) => StopOutcome::Unreaped,
         }
     }
 
@@ -342,6 +846,9 @@ impl Drop for ManagedChild {
     /// A child is never left running when its handle goes away. One that cannot be reaped is left
     /// to the operating system: waiting for it could hold a window, or the application's exit.
     fn drop(&mut self) {
+        if self.exited.is_some() && self.tree_ended {
+            return;
+        }
         if matches!(self.observe_exit(DROP_SIGNAL_TIMEOUT), Ok(Some(_))) {
             return;
         }
@@ -355,27 +862,25 @@ fn signal_tool(program: &Path, args: Vec<OsString>, timeout: Duration) -> Option
     run(ToolRun { program, args, stdin: Vec::new(), timeout, stdout_cap: 4096 }).ok()?.status.code()
 }
 
-/// Signals the Unix process group `leader` leads.
-fn signal_group(leader: u32, force: bool, timeout: Duration) -> TreeSignal {
+/// Signals the Unix process group `leader` leads when only the group id is known (`package_managers`).
+fn signal_group_by_id(leader: u32, force: bool, timeout: Duration) -> TreeSignal {
     let signal = if force { "KILL" } else { "TERM" };
-    // The negative id addresses the group.
     let args = ["-s", signal, "--", &format!("-{leader}")].map(OsString::from).to_vec();
     match signal_tool(Path::new("/bin/kill"), args, timeout) {
         Some(0) => TreeSignal::Delivered,
-        // `kill` finds no process it may signal in the group.
         Some(_) => TreeSignal::Gone,
         None => TreeSignal::Failed,
     }
 }
 
-/// Asks the Unix process group `leader` leads to end, and kills what is left of it after `grace`. It may be of
-/// somebody else's making, so nobody here waits for its exit.
+/// Asks the Unix process group `leader` leads to end, and kills what is left of it after `grace`
+/// (counted after the terminate request has been sent).
 pub(crate) fn end_group(leader: u32, grace: Duration) {
+    signal_group_by_id(leader, false, SIGNAL_TIMEOUT);
     let deadline = Instant::now() + grace;
-    signal_group(leader, false, SIGNAL_TIMEOUT);
     while group_is_left(leader, SIGNAL_TIMEOUT) {
         if Instant::now() >= deadline {
-            signal_group(leader, true, SIGNAL_TIMEOUT);
+            signal_group_by_id(leader, true, SIGNAL_TIMEOUT);
             return;
         }
         thread::sleep(DRAIN_POLL);
@@ -388,52 +893,35 @@ fn group_is_left(leader: u32, timeout: Duration) -> bool {
     signal_tool(Path::new("/bin/kill"), args, timeout).is_none_or(|code| code == 0)
 }
 
-/// Signals the Windows process tree below `leader`, which was started at `started`.
-fn signal_windows_tree(leader: u32, started: u128, force: bool, timeout: Duration) -> TreeSignal {
-    let mut args = ["/PID", &leader.to_string(), "/T"].map(OsString::from).to_vec();
-    if force {
-        args.push(OsString::from("/F"));
+/// Signals a leftover process from an earlier run (`left_behind.rs`), verifying `(pid, started_ms)`
+/// right before sending any signal.
+fn signal_verified_leftover_group(pid: u32, started_ms: u64, force: bool, timeout: Duration) -> TreeSignal {
+    #[cfg(windows)]
+    {
+        let _ = timeout;
+        windows_job::signal_verified_leftover(pid, started_ms, force)
     }
-    match taskkill_signal(signal_tool(&windows_system_tool("taskkill.exe"), args, timeout)) {
-        // `taskkill` finds a tree only through a running leader, so an exited one says nothing
-        // about the children it left.
-        TreeSignal::Gone if force => {
-            let powershell = windows_system_tool("WindowsPowerShell\\v1.0\\powershell.exe");
-            let script = windows_orphan_script(leader, started);
-            let args = ["-NoProfile", "-NonInteractive", "-Command", &script].map(OsString::from).to_vec();
-            match signal_tool(&powershell, args, timeout) {
-                Some(0) => TreeSignal::Gone,
-                _ => TreeSignal::Failed,
+    #[cfg(unix)]
+    {
+        if pid <= 1 || pid == std::process::id() {
+            return TreeSignal::Gone;
+        }
+        let _ = started_ms;
+        // On macOS `start_us` is Unix epoch microseconds; re-verify right before signalling.
+        #[cfg(target_os = "macos")]
+        if let Some(live) = unix_sys::process_of(pid) {
+            let live_ms = live.stamp.start_us / 1_000;
+            if live_ms > 0 && live_ms.abs_diff(started_ms) > left_behind::SAME_START_MS {
+                return TreeSignal::Gone;
             }
         }
-        signal => signal,
+        signal_group_by_id(pid, force, timeout)
     }
-}
-
-/// What an exit code of `taskkill` says about the tree. Everything but success and "no such
-/// process" (128) leaves at least one process of it running, or unknown.
-fn taskkill_signal(code: Option<i32>) -> TreeSignal {
-    match code {
-        Some(0) => TreeSignal::Delivered,
-        Some(128) => TreeSignal::Gone,
-        _ => TreeSignal::Failed,
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, started_ms, force, timeout);
+        TreeSignal::Failed
     }
-}
-
-/// PowerShell that kills the trees of the children `leader` left behind and exits 0 only once none
-/// of them runs. An orphan keeps its parent's id on Windows; children older than the leader belong
-/// to an earlier process of the same id and are not touched.
-fn windows_orphan_script(leader: u32, started: u128) -> String {
-    format!(
-        "$ErrorActionPreference='Stop';\
-         $since=[DateTimeOffset]::FromUnixTimeMilliseconds({started}).LocalDateTime;\
-         function Left {{ Get-CimInstance Win32_Process -Filter 'ParentProcessId={leader}' | \
-         Where-Object {{ $_.CreationDate -ge $since }} }};\
-         foreach ($child in @(Left)) {{ \
-         & ($env:SystemRoot + '\\System32\\taskkill.exe') /PID $child.ProcessId /T /F | Out-Null }};\
-         for ($i = 0; $i -lt 10; $i++) {{ if (@(Left).Count -eq 0) {{ exit 0 }}; Start-Sleep -Milliseconds 100 }};\
-         exit 1"
-    )
 }
 
 /// Identifier of one supervised server.
@@ -489,9 +977,10 @@ impl ProcessSupervisor {
         id
     }
 
-    /// Spawns and owns a managed server.
+    /// Spawns and owns a managed server, marking its inherited process tree.
     pub fn spawn_managed(&self, spec: &ProcessSpec) -> Result<SupervisedId, SuperviseError> {
-        let child = ManagedChild::spawn(spec).map_err(|error| SuperviseError::Spawn(error.kind()))?;
+        let marked = spec.clone().with_tree_mark();
+        let child = ManagedChild::spawn(&marked).map_err(|error| SuperviseError::Spawn(error.kind()))?;
         Ok(self.insert(Supervised { owner: ServerOwner::Managed, child: Some(child) }))
     }
 
@@ -534,7 +1023,6 @@ impl ProcessSupervisor {
     /// Releases one server: an owned child is drained within `grace` and terminated, any other
     /// server is only disconnected. `None` for an unknown id.
     pub fn release(&self, id: SupervisedId, grace: Duration) -> Option<ReleaseOutcome> {
-        // Removed first, so the (possibly long) drain does not hold the table.
         let entry = self.entries.lock().unwrap_or_else(PoisonError::into_inner).remove(&id)?;
         Some(release_entry(entry, grace))
     }

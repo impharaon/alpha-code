@@ -68,9 +68,7 @@ pub use bootstrap::{
     production_host, run, run_at, wake,
 };
 pub use composition::account_link::CatalogFeedPort;
-pub use composition::engine::{
-    CommandEngineActivator, EngineActivatorPort, EngineLauncher, EngineRuntimePorts, LazyEngine,
-};
+pub use composition::engine::{EngineActivatorPort, EngineRuntimePorts, LazyEngine};
 pub use composition::production::{HostSeams, ProductionPorts};
 pub use composition::profiles::{ComposedHost, CompositionProfile, compose_for_profile};
 pub use composition::{

@@ -306,7 +306,7 @@ impl Running {
     }
 
     fn has_exited(&self) -> bool {
-        matches!(lock(&self.child).try_status(), Ok(Some(_)))
+        matches!(lock(&self.child).try_leader_status(), Ok(Some(_)))
     }
 
     fn wait_ready(&self, deadline: MonotonicInstant) -> Result<ServerEndpoint, StartError> {
@@ -384,9 +384,16 @@ impl Running {
         report
     }
 
-    /// Ends the process if it still runs and takes what it last wrote.
+    /// Ends the process and every process group it started, then takes what it last wrote.
     fn release(&self, unconfirmed_requests: usize) -> StopReport {
-        let process = lock(&self.child).stop(TERMINATE_GRACE);
+        let mut child = lock(&self.child);
+        // If the engine already exited, drain final frames from the pipe before stopping its
+        // remaining process groups so detached groups reported right before exit are tracked.
+        if matches!(child.try_leader_status(), Ok(Some(_))) {
+            self.link.wait_ended(LAST_FRAMES);
+        }
+        let process = child.stop(TERMINATE_GRACE);
+        drop(child);
         self.link.wait_ended(LAST_FRAMES);
         self.link.end();
         let report = StopReport {
@@ -645,13 +652,16 @@ impl ManagedEngineSupervisor {
 
     fn launch(&self, spec: &ManagedEngineSpec, command: &StartCommand) -> Result<ManagedEngineProcess, StartError> {
         let failed = |error: io::Error| StartError::Launch(error.kind());
-        let mut child = ManagedChild::spawn(&environment::process(spec, PARENT_PORT_BRIDGE)).map_err(failed)?;
+        let mut child =
+            ManagedChild::spawn(&environment::process(spec, PARENT_PORT_BRIDGE).with_tree_mark()).map_err(failed)?;
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.take_stdin(), child.take_stdout(), child.take_stderr())
         else {
             return Err(StartError::Launch(io::ErrorKind::BrokenPipe));
         };
         self.host.process_started(child.pid());
-        let (link, calls) = Link::open(spec.generation, Pipes { stdin, stdout, stderr }, Arc::clone(&self.host))?;
+        let groups = child.group_tracker();
+        let (link, calls) =
+            Link::open(spec.generation, Pipes { stdin, stdout, stderr }, Arc::clone(&self.host), groups)?;
         // Before anyone else can see the process, so nothing reaches the engine ahead of its start.
         link.start(command)?;
         let running = Arc::new(Running {

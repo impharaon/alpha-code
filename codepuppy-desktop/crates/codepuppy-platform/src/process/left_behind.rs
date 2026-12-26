@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{REAP_TIMEOUT, SIGNAL_TIMEOUT, TreeSignal, group_is_left, signal_group, signal_windows_tree};
+use super::{REAP_TIMEOUT, SIGNAL_TIMEOUT, TreeSignal, group_is_left, signal_verified_leftover_group};
 use crate::subprocess::{RunOutput, ToolRun, run, windows_system_tool};
 
 /// Between two looks whether they have gone.
@@ -20,7 +20,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// How far a noted start may be from what the system says: it counts whole seconds, and a note is
 /// written a moment after the start.
-const SAME_START_MS: u64 = 5_000;
+pub(super) const SAME_START_MS: u64 = 5_000;
 
 /// The most a look at the system may print: the command lines of everything this user runs.
 const PRINTED_CAP: usize = 16 * 1024 * 1024;
@@ -50,15 +50,11 @@ impl StartedProcess {
     }
 
     fn signal(&self, force: bool) -> TreeSignal {
-        if cfg!(target_os = "windows") {
-            signal_windows_tree(self.pid, u128::from(self.started_ms), force, SIGNAL_TIMEOUT)
-        } else {
-            signal_group(self.pid, force, SIGNAL_TIMEOUT)
-        }
+        signal_verified_leftover_group(self.pid, self.started_ms, force, SIGNAL_TIMEOUT)
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     u64::try_from(now.as_millis()).unwrap_or(u64::MAX)
 }

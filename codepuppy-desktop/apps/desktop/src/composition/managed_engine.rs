@@ -50,11 +50,11 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
-    EngineEventStream, EngineLiveNotification, EngineLost, EngineReadError, HostReply, LiveEngineRegistrationSource,
-    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime,
-    PerceptionFiles, ProjectionOutcome, SessionCapabilities, SidecarCall, SidecarHost, SidecarInbound, SidecarReply,
-    StartError, StartedEngine, UnattendedDelivery, factory_commands, plan_instructions, prepare_engine_directory,
-    project_user_engine_config, resolve_engine_storage,
+    EngineElicitation, EngineEventStream, EngineLiveNotification, EngineLost, EngineReadError, HostReply,
+    LiveEngineRegistrationSource, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
+    ManagedNodeRuntime, PerceptionFiles, ProjectionOutcome, SessionCapabilities, SessionLine, SidecarCall, SidecarHost,
+    SidecarInbound, SidecarReply, StartError, StartedEngine, UnattendedDelivery, factory_commands, plan_instructions,
+    prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::local_app::{AppState, NeededApp};
@@ -82,7 +82,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
-    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, InboxEvent,
+    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, InboxEvent,
     PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
@@ -93,6 +93,7 @@ use codepuppy_storage::{
     resolve_data_layout, write_durable,
 };
 use codepuppy_ui::system::show_screen_access;
+use codepuppy_workspace::{ToolWrite, TurnPatches};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -377,18 +378,21 @@ struct CredentialSources {
 struct NoTable;
 
 impl CredentialSources {
-    /// What the engine of `epoch` calls models with; `None` once another account is the current one.
-    fn models(&self, epoch: AccountEpoch) -> Option<ModelAccess> {
-        self.account.get().map_or_else(|| Some(ModelAccess::default()), |account| account.model_access(epoch))
+    /// What the engine of `epoch` calls models with; `Err` when no account port was wired, and
+    /// `Ok(None)` once another account is the current one.
+    fn models(&self, epoch: AccountEpoch) -> Result<Option<ModelAccess>, StartFailure> {
+        let account = self.account.get().ok_or_else(|| StartFailure::clean("engine-not-wired"))?;
+        Ok(account.model_access(epoch))
     }
 
     fn connectors(&self, epoch: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
-        self.connectors.get().map_or(Ok(Vec::new()), |connectors| connectors.entries(epoch))
+        self.connectors.get().ok_or(ConnectorCredentialsUnavailable)?.entries(epoch)
     }
 
     /// Whose rules an engine of `epoch` goes by.
-    fn policy_account(&self, epoch: AccountEpoch) -> AccountPartition {
-        account_partition(self.account.get().and_then(|account| account.account_id(epoch)).as_ref())
+    fn policy_account(&self, epoch: AccountEpoch) -> Result<AccountPartition, StartFailure> {
+        let account = self.account.get().ok_or_else(|| StartFailure::clean("engine-not-wired"))?;
+        Ok(account_partition(account.account_id(epoch).as_ref()))
     }
 
     /// Where the engine names the credential `name`.
@@ -534,7 +538,7 @@ impl KnownEngine {
     /// Whether it was started for somebody else, or for another endpoint of the platform, than `models` is for. One
     /// whose credential ended is still for the same.
     fn is_of_another(&self, models: &ModelAccess, sources: &CredentialSources) -> bool {
-        sources.policy_account(self.account_epoch) != self.policy_account
+        sources.policy_account(self.account_epoch).ok() != Some(self.policy_account.clone())
             || !self.has_expired(models) && usable_endpoint(models) != self.endpoint.as_ref()
     }
 
@@ -576,7 +580,7 @@ impl KnownEngine {
     /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
     /// calls another, and one whose account is gone has an empty table until it has ended.
     fn table(&self, sources: &CredentialSources) -> Result<(CredentialsTable, Given), NoTable> {
-        let Some(mut models) = sources.models(self.account_epoch) else {
+        let Some(mut models) = sources.models(self.account_epoch).map_err(|_| NoTable)? else {
             return sources.table(ModelAccess::default(), Vec::new()).ok_or(NoTable);
         };
         models.platform.take_if(|platform| Some(&platform.base_url) != self.endpoint.as_ref());
@@ -877,8 +881,9 @@ impl Question {
             let engine_alive = self.engine.as_ref().is_some_and(|engine| !engine.is_gone());
             let answers = self.answers;
             // An engine that ended meanwhile needs no answer, and a paid cloud answer stays in the ledger.
-            if self.reply.send(&answer).is_ok()
-                && engine_alive
+            if engine_alive
+                && self.reply.send(&answer).is_ok()
+                && self.engine.as_ref().is_some_and(|engine| !engine.is_gone())
                 && let (Some((answers, admitted)), Some(id)) = (answers, handover)
             {
                 answers.note_cloud_handed_over(&admitted, &id);
@@ -1945,9 +1950,9 @@ impl ManagedEngineActivator {
     }
 
     /// What the engine of `epoch` calls models with. An engine is never started for an account that
-    /// is no longer the current one.
+    /// is no longer the current one, or without an account port wired.
     fn models_of(&self, epoch: AccountEpoch) -> Result<ModelAccess, StartFailure> {
-        self.desk.credentials.models(epoch).ok_or_else(|| StartFailure::clean("engine-account-changed"))
+        self.desk.credentials.models(epoch)?.ok_or_else(|| StartFailure::clean("engine-account-changed"))
     }
 
     fn plan(&self, start: &EngineStart) -> Result<Plan, StartFailure> {
@@ -1962,7 +1967,7 @@ impl ManagedEngineActivator {
         // Before the folders: one that is taken back from here on ends this engine too.
         let taken_back = self.taken_back.load(Ordering::SeqCst);
         // The fence and the rules are one account's, also when a sign-in is restored meanwhile.
-        let account = sources.policy_account(start.account_epoch);
+        let account = sources.policy_account(start.account_epoch)?;
         let fence = (host_target() == HostTarget::MacOs).then(|| {
             let folders = [self.policy.folders_of(&account), self.projects.folders()].concat();
             let inputs = FenceInputs { layout: self.layout.clone(), folders, prepared: prepared.clone(), proxy_port };
@@ -2102,6 +2107,9 @@ impl ManagedEngineActivator {
             let starting = scope.spawn(|| self.supervisor.start(spec));
             while !starting.is_finished() {
                 if start.cancel.is_cancelled() {
+                    if let Some(answers) = self.desk.answers.get() {
+                        answers.cancel_engine_cloud_calls(start.generation);
+                    }
                     self.supervisor.stop_generation(start.purpose, start.generation, self.config.limits.drain);
                 }
                 thread::sleep(CANCEL_POLL);
@@ -2168,8 +2176,36 @@ impl EngineLivePort for LiveConnection {
         self.connection.fetch_pending_approvals(session)
     }
 
+    fn chats(&self) -> Result<ChatListing, EngineReadError> {
+        self.connection.list_chats()
+    }
+
+    fn turn_changes(&self, session: &SessionId) -> Result<TurnPatches, EngineReadError> {
+        self.connection.turn_changes(session)
+    }
+
+    fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+        self.connection.tool_writes(session)
+    }
+
+    fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
+        self.connection.fetch_pending_elicitations(directory)
+    }
+
+    fn folder_viewed(&self, directory: &CanonicalDirectory) -> bool {
+        self.connection.folder_viewed(directory).is_ok()
+    }
+
     fn connection(&self) -> Option<&EngineConnectionHandle> {
         Some(&self.connection)
+    }
+
+    fn lineage(&self, session: &SessionId, directory: &CanonicalDirectory) -> Option<Vec<SessionId>> {
+        self.connection.session_lineage(session, &self.connection.directories().to_engine(directory).ok()?)
+    }
+
+    fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
+        self.connection.session_lines(asked)
     }
 
     fn extension_active(&self) -> bool {
@@ -2197,6 +2233,10 @@ impl EngineLivePort for LiveConnection {
         fence.open(directories, &self.known.fence, |revision| {
             self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
         })
+    }
+
+    fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
+        self.open_directories(std::slice::from_ref(directory), limit)
     }
 
     fn close_directories(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
@@ -2346,14 +2386,25 @@ impl ManagedEngineActivator {
             thread::spawn(move || engine.launches.clean_up(&|place| engine.reaches(place)));
         }
     }
-}
-
-impl EngineActivatorPort for ManagedEngineActivator {
-    fn engine_owner(&self) -> ServerOwner {
-        ServerOwner::Managed
+    fn is_host_wiring_complete(&self) -> bool {
+        self.egress.get().is_some()
+            && self.desk.credentials.account.get().is_some()
+            && self.desk.credentials.connectors.get().is_some()
+            && self.desk.answers.get().is_some()
+            && self.desk.diagnostics.get().is_some()
+            && lock(&self.desk.watcher).is_some()
     }
 
-    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+    /// Standalone signed-out start used exclusively by `--engine-smoke` (`bootstrap::engine_smoke`),
+    /// which exercises the bundled installation, bootstrap and fence without composing a desktop host.
+    pub fn activate_for_smoke(&self, start: &EngineStart) -> Result<(EngineInstanceId, PathBuf), StartFailure> {
+        let _ = self.desk.credentials.account.set(Arc::new(AccountLink::default()));
+        let entry = self.spec(start)?.entry;
+        let ports = self.start_configured_engine(start)?;
+        Ok((ports.instance, entry))
+    }
+
+    fn start_configured_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
         let changes = self.desk.changes.load(Ordering::SeqCst);
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
@@ -2436,7 +2487,22 @@ impl EngineActivatorPort for ManagedEngineActivator {
                 registration.with_models_file(&self.layout, Arc::new(move || account.registers_for(&layout)));
         }
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
-        lock(&self.running).insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
+        let superseded: Vec<EngineGeneration> = {
+            let mut running = lock(&self.running);
+            let old: Vec<(EngineInstanceId, EngineGeneration)> = running
+                .iter()
+                .filter(|(_, r)| r.purpose == start.purpose && r.known.generation != start.generation)
+                .map(|(&id, r)| (id, r.known.generation))
+                .collect();
+            for (old_id, _) in &old {
+                running.remove(old_id);
+            }
+            running.insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
+            old.into_iter().map(|(_, g)| g).collect()
+        };
+        for old_gen in superseded {
+            self.desk.forget(old_gen);
+        }
         let watched = Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known });
         Ok(EngineRuntimePorts {
             instance,
@@ -2449,10 +2515,26 @@ impl EngineActivatorPort for ManagedEngineActivator {
             live: Arc::new(live),
         })
     }
+}
+
+impl EngineActivatorPort for ManagedEngineActivator {
+    fn engine_owner(&self) -> ServerOwner {
+        ServerOwner::Managed
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        if !self.is_host_wiring_complete() {
+            return Err(StartFailure::clean("engine-not-wired"));
+        }
+        self.start_configured_engine(start)
+    }
 
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
         let known = lock(&self.running).get(&instance).map(|engine| (engine.purpose, Arc::clone(&engine.known)));
         let Some((purpose, known)) = known else { return StopReport::Released };
+        if let Some(answers) = self.desk.answers.get() {
+            answers.cancel_engine_cloud_calls(known.generation);
+        }
         let within = Duration::from_millis(u64::from(within_ms));
         let deadline = Instant::now() + within;
         // They have the same time to end.
@@ -2475,7 +2557,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     /// Never asked of a managed engine; there is no connection to someone else's here.
     fn disconnect_engine(&self, instance: EngineInstanceId) {
-        lock(&self.running).remove(&instance);
+        if let Some(removed) = lock(&self.running).remove(&instance) {
+            self.desk.forget(removed.known.generation);
+        }
     }
 
     fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
@@ -2485,8 +2569,13 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn end_hung(&self, instance: EngineInstanceId) {
-        if let Some((process, _)) = self.known(instance).as_ref().and_then(|known| known.running.get()) {
-            process.give_up();
+        if let Some(known) = self.known(instance) {
+            if let Some(answers) = self.desk.answers.get() {
+                answers.cancel_engine_cloud_calls(known.generation);
+            }
+            if let Some((process, _)) = known.running.get() {
+                process.give_up();
+            }
         }
     }
 
@@ -2520,10 +2609,6 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.desk.credentials.account.set(account).ok();
     }
 
-    fn connect_with(&self, connectors: Arc<dyn ConnectorCredentials>) {
-        self.desk.credentials.connectors.set(connectors).ok();
-    }
-
     fn hand_over_configuration(&self, builtin: Map<String, Value>) -> HandOver {
         if lock(&self.desk.engines).is_empty() {
             return HandOver::NoneRuns;
@@ -2541,10 +2626,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         match aspect {
             Aspect::Account => {
                 let sources = &self.desk.credentials;
-                let models = sources.models(engine.account_epoch);
-                models.is_none_or(|models| {
-                    engine.is_of_another(&models, sources) || told_apart(&models) != engine.provider_keys
-                })
+                let Ok(Some(models)) = sources.models(engine.account_epoch) else {
+                    return true;
+                };
+                engine.is_of_another(&models, sources) || told_apart(&models) != engine.provider_keys
             }
             Aspect::Folders => self.keeps_a_folder(&engine),
             Aspect::Packages => self.desk.missed_by(&engine).is_some() || engine.failed_to_load.load(Ordering::SeqCst),
@@ -2561,7 +2646,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn refresh_models(&self, instance: EngineInstanceId) {
         let Some(engine) = self.known(instance) else { return };
         let sources = &self.desk.credentials;
-        let Some(models) = sources.models(engine.account_epoch) else {
+        let Ok(models) = sources.models(engine.account_epoch) else {
+            return;
+        };
+        let Some(models) = models else {
             // It ends for that, and until then carries nothing of whoever is gone.
             engine.keep_current(sources).ok();
             return;
@@ -2907,5 +2995,39 @@ pub(crate) mod tests {
         desk.forget(known);
         desk.step_measured(known, PermissionStep { request_id: 2, step_id: "msg_two".to_owned(), ..step.clone() });
         assert_eq!(kept.engine_permissions(), [(known, step)]);
+    }
+
+    /// While package credentials cannot be told, the table is refused rather than built without them.
+    #[test]
+    fn unavailable_connector_credentials_withhold_the_whole_table_until_available() {
+        struct Toggle(Mutex<Option<&'static str>>);
+        impl ConnectorCredentials for Toggle {
+            fn entries(&self, _: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
+                let value = lock(&self.0).ok_or(ConnectorCredentialsUnavailable)?;
+                let entry = CredentialRefEntry::new(
+                    "/connectors/notes",
+                    Redacted::new(value.to_owned()),
+                    CredentialUse::Inline,
+                )
+                .unwrap();
+                Ok(vec![entry])
+            }
+        }
+        let toggle = Arc::new(Toggle(Mutex::new(None)));
+        let sources = CredentialSources {
+            secrets: PathBuf::from("/secrets"),
+            account: OnceLock::new(),
+            connectors: OnceLock::new(),
+        };
+        let known = engine(EngineGeneration::new(1));
+        assert!(known.table(&sources).is_err(), "unwired sources must never produce a default table");
+        sources.account.set(Arc::new(AccountLink::default())).ok().unwrap();
+        assert!(known.table(&sources).is_err(), "unwired connectors must never produce an empty table");
+        sources.connectors.set(toggle.clone()).ok().unwrap();
+        assert!(known.table(&sources).is_err(), "partial table must not be returned while connectors cannot tell");
+        *lock(&toggle.0) = Some("ready");
+        let (table, given) = known.table(&sources).unwrap();
+        assert_eq!(table.len(), 1);
+        assert!(given.table.is_some());
     }
 }

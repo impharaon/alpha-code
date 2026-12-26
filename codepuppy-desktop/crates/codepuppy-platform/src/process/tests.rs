@@ -201,12 +201,14 @@ fn scripted(exits_at_check: Option<u32>, exits_when_killed: bool, forced: TreeSi
     let tree = Scripted { exits_at_check, exits_when_killed, forced, checks: 0, killed: false, calls: calls.clone() };
     let child = ManagedChild {
         tree: Box::new(tree),
+        tracker: ProcessGroupTracker::default(),
         pid: 1,
         stdin: None,
         stdout: None,
         stderr: None,
         exited: None,
         tree_ended: false,
+        stop_failed: false,
     };
     (child, calls)
 }
@@ -252,21 +254,535 @@ fn a_child_that_exited_is_not_reported_stopped_while_its_tree_may_run() {
 }
 
 #[test]
-fn only_success_and_no_such_process_count_as_an_ended_windows_tree() {
-    assert_eq!(taskkill_signal(Some(0)), TreeSignal::Delivered);
-    assert_eq!(taskkill_signal(Some(128)), TreeSignal::Gone);
-    for failed in [None, Some(1), Some(5), Some(255), Some(-1)] {
-        assert_eq!(taskkill_signal(failed), TreeSignal::Failed, "{failed:?}");
+fn a_leader_exiting_while_its_job_or_tree_still_runs_waits_for_the_tree_and_reports_unreaped_if_left() {
+    #[derive(Debug)]
+    struct JobStillOccupied {
+        active_members: u32,
+        clear_on_force: bool,
+    }
+
+    impl ProcessTree for JobStillOccupied {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            // Leader itself has already crashed/exited.
+            Ok(Some(ExitStatus::default()))
+        }
+
+        fn kill_leader(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn signal(&mut self, force: bool, _timeout: Duration) -> TreeSignal {
+            if self.active_members == 0 {
+                return TreeSignal::Gone;
+            }
+            if force {
+                if self.clear_on_force {
+                    self.active_members = 0;
+                    TreeSignal::Delivered
+                } else {
+                    TreeSignal::Failed
+                }
+            } else {
+                // Even if an exited leader gives no polite delivery, remaining job/tree members still run.
+                TreeSignal::Gone
+            }
+        }
+
+        fn is_left(&mut self, _timeout: Duration) -> bool {
+            self.active_members > 0
+        }
+    }
+
+    // When a leftover child remains in the job after leader exit and forced termination fails,
+    // `stop` must NOT report `AlreadyExited` early on `signal(false) == Gone`.
+    let mut stuck = ManagedChild {
+        tree: Box::new(JobStillOccupied { active_members: 1, clear_on_force: false }),
+        tracker: ProcessGroupTracker::default(),
+        pid: 42,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        exited: None,
+        tree_ended: false,
+        stop_failed: false,
+    };
+    assert_eq!(stuck.stop_within(SHORT, SHORT), StopOutcome::Unreaped);
+
+    // When forced job termination empties the job, `AlreadyExited` is reported only after confirmation.
+    let mut cleared = ManagedChild {
+        tree: Box::new(JobStillOccupied { active_members: 1, clear_on_force: true }),
+        tracker: ProcessGroupTracker::default(),
+        pid: 43,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        exited: None,
+        tree_ended: false,
+        stop_failed: false,
+    };
+    assert_eq!(cleared.stop_within(SHORT, SHORT), StopOutcome::AlreadyExited(ExitStatus::default()));
+}
+
+#[cfg(unix)]
+struct KillGroup(u32);
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", self.0)]).output();
+            let _ = Command::new("/bin/kill").args(["-KILL", "--", &self.0.to_string()]).output();
+        }
     }
 }
 
+#[cfg(unix)]
+fn pgid_of(pid: u32) -> Option<u32> {
+    let output = Command::new("/bin/ps").args(["-o", "pgid=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+#[cfg(unix)]
 #[test]
-fn the_windows_orphan_script_ends_only_children_of_this_leader_and_confirms_it() {
-    let script = windows_orphan_script(4242, 1_766_275_200_123);
-    assert!(script.contains("-Filter 'ParentProcessId=4242'"));
-    assert!(script.contains("FromUnixTimeMilliseconds(1766275200123)") && script.contains("-ge $since"));
-    assert!(script.contains("'\\System32\\taskkill.exe') /PID $child.ProcessId /T /F"));
-    assert!(script.contains("if (@(Left).Count -eq 0) { exit 0 }") && script.ends_with("exit 1"));
-    assert!(script.starts_with("$ErrorActionPreference='Stop';"), "a failed query is not an empty answer");
-    assert!(!script.contains('"') && !script.contains('\n'), "one argument without quoting of its own");
+fn a_leader_that_already_exited_still_asks_its_leftover_child_before_killing_it() {
+    let dir = std::env::temp_dir().join(format!("cp-proc-exited-ask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ready = dir.join("ready");
+    let term = dir.join("term");
+    let script = format!(
+        "/bin/sh -c 'trap \"printf term > \\\"$2\\\"; exit 0\" TERM; printf ready > \"$1\"; /bin/sleep 30 & wait' \
+         _ '{}' '{}' </dev/null >/dev/null 2>&1 & echo $!; \
+         while [ ! -f '{}' ]; do /bin/sleep 0.01; done; exit 0",
+        ready.display(),
+        term.display(),
+        ready.display()
+    );
+    let mut child = ManagedChild::spawn(&ProcessSpec::new("/bin/sh", &dir).arg("-c").arg(script)).unwrap();
+    let mut line = String::new();
+    BufReader::new(child.take_stdout().unwrap()).read_line(&mut line).unwrap();
+    let leftover: u32 = line.trim().parse().unwrap();
+    let _guard = KillGroup(child.pid());
+    let _guard_leftover = KillGroup(leftover);
+    assert!(gone_within(child.pid(), Duration::from_secs(3)), "the leader exited before stop");
+    assert!(alive(leftover), "the leftover child still runs");
+
+    let outcome = child.stop(Duration::from_secs(3));
+    assert!(matches!(outcome, StopOutcome::AlreadyExited(_)), "{outcome:?}");
+    assert!(gone_within(leftover, Duration::from_secs(3)), "the leftover child ended");
+    assert_eq!(
+        std::fs::read_to_string(&term).unwrap_or_default(),
+        "term",
+        "leftover child must be asked with SIGTERM before SIGKILL"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_detached_child_and_grandchild_end_with_their_leader_without_touching_others() {
+    let dir = std::env::temp_dir().join(format!("cp-proc-detached-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pids_file = dir.join("pids");
+    let term_file = dir.join("term");
+    let inner = format!(
+        "trap 'printf term > \"{term}\"; kill $GRAND 2>/dev/null; exit 0' TERM; \
+         /bin/sleep 30 & GRAND=$!; printf '%s %s\\n' $$ $GRAND > \"{pids}\"; wait",
+        term = term_file.display(),
+        pids = pids_file.display(),
+    );
+    let outer = format!("set -m; /bin/sh -c '{}' </dev/null >/dev/null 2>&1 & wait", inner.replace('\'', "'\\''"));
+    let mut leader = ManagedChild::spawn(&ProcessSpec::new("/bin/sh", &dir).arg("-c").arg(outer)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (detached_child, grandchild) = loop {
+        if let Ok(text) = std::fs::read_to_string(&pids_file) {
+            let mut parts = text.split_whitespace();
+            if let (Some(c), Some(g)) =
+                (parts.next().and_then(|s| s.parse().ok()), parts.next().and_then(|s| s.parse().ok()))
+            {
+                break (c, g);
+            }
+        }
+        assert!(Instant::now() < deadline, "detached child never wrote pids");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let _guard_c = KillGroup(detached_child);
+    let _guard_g = KillGroup(grandchild);
+    assert_eq!(pgid_of(detached_child), Some(detached_child), "child leads its own process group");
+    assert_ne!(detached_child, leader.pid());
+    assert!(alive(detached_child) && alive(grandchild));
+
+    let mut bystander = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let outcome = leader.stop(Duration::from_secs(3));
+    assert!(matches!(outcome, StopOutcome::Drained(_) | StopOutcome::Killed), "{outcome:?}");
+    assert!(gone_within(detached_child, Duration::from_secs(3)), "detached child must end with leader");
+    assert!(gone_within(grandchild, Duration::from_secs(3)), "grandchild must end with leader");
+    assert_eq!(
+        std::fs::read_to_string(&term_file).unwrap_or_default(),
+        "term",
+        "detached child must be asked with SIGTERM first"
+    );
+    assert!(alive(bystander.id()), "a process the leader did not start must stay alive");
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tracked_group_whose_pid_was_reused_by_another_process_is_not_signalled() {
+    use std::os::unix::process::CommandExt;
+
+    let mut unrelated = Command::new("/bin/sleep");
+    unrelated.arg("30").process_group(0);
+    let mut unrelated = unrelated.spawn().unwrap();
+    let mut leader = ManagedChild::spawn(&ProcessSpec::new("/bin/sleep", std::env::temp_dir()).arg("30")).unwrap();
+    let mut unrelated_after = Command::new("/bin/sleep");
+    unrelated_after.arg("30").process_group(0);
+    let mut unrelated_after = unrelated_after.spawn().unwrap();
+    // Neither a stale recorded member with an earlier birth stamp on the same pid nor an unverified
+    // pid reported over the bridge without kernel descent may ever be signalled.
+    leader.group_tracker().insert_synthetic_historical(unrelated.id(), 1);
+    leader.group_tracker().observe_start(unrelated_after.id(), Some(unrelated_after.id()));
+    assert!(matches!(leader.stop(Duration::from_secs(3)), StopOutcome::Drained(_)));
+    assert!(alive(unrelated.id()), "a process started at another time must not be signalled");
+    assert!(alive(unrelated_after.id()), "an unrelated process without kernel descent must not be signalled");
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    let _ = unrelated_after.kill();
+    let _ = unrelated_after.wait();
+}
+
+#[cfg(unix)]
+fn node_on_path() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("node"))
+        .find(|file| file.is_file())
+        .unwrap_or_else(|| PathBuf::from("/Users/tide/.hermes/node/bin/node"))
+}
+
+#[cfg(unix)]
+fn ppid_of(pid: u32) -> Option<u32> {
+    let output = Command::new("/bin/ps").args(["-o", "ppid=", "-p", &pid.to_string()]).output().ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+/// A launcher that spawns a grandchild in its own process group and exits before the engine stops
+/// must not let the grandchild escape; an unrelated process stays untouched. Also documents the
+/// exact Unix escape boundary: an unobserved native launcher that strips the inherited environment
+/// (`env -i`), creates a new process group, and exits before any snapshot cannot be guessed.
+#[cfg(unix)]
+#[test]
+fn a_launcher_that_exits_first_leaving_a_grandchild_in_its_own_group_still_ends_it() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = std::env::temp_dir().join(format!("cp-proc-exited-launcher-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = node_on_path();
+
+    let grand_pid_file = dir.join("grand.pid");
+    let grand_term_file = dir.join("grand.term");
+    let grand_js = dir.join("grand.mjs");
+    std::fs::write(
+        &grand_js,
+        format!(
+            "import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+             process.on('SIGTERM', () => {{ writeFileSync({grand_term_file:?}, 'term'); process.exit(0) }})\n\
+             writeFileSync({grand_pid_file:?} + '.tmp', String(process.pid))\n\
+             renameSync({grand_pid_file:?} + '.tmp', {grand_pid_file:?})\n\
+             setInterval(() => {{}}, 60_000)\n"
+        ),
+    )
+    .unwrap();
+    let launcher_js = dir.join("launcher.mjs");
+    std::fs::write(
+        &launcher_js,
+        format!(
+            "import {{ existsSync }} from 'node:fs'\n\
+             import {{ spawn }} from 'node:child_process'\n\
+             spawn(process.execPath, [{grand_js:?}], {{ detached: true, stdio: 'ignore' }}).unref()\n\
+             const wait = () => existsSync({grand_pid_file:?}) ? process.exit(0) : setTimeout(wait, 10)\n\
+             wait()\n"
+        ),
+    )
+    .unwrap();
+
+    let mut leader = ManagedChild::spawn(&ProcessSpec::new(&node, &dir).arg(&launcher_js).with_tree_mark()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let grand_pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&grand_pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "grandchild never wrote pid");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let _guard_leader = KillGroup(leader.pid());
+    let _guard_grand = KillGroup(grand_pid);
+    assert!(gone_within(leader.pid(), Duration::from_secs(3)), "launcher exited before stop");
+    let reparent_deadline = Instant::now() + Duration::from_secs(3);
+    while ppid_of(grand_pid) == Some(leader.pid()) && Instant::now() < reparent_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(pgid_of(grand_pid), Some(grand_pid), "grandchild leads its own group");
+    assert_ne!(ppid_of(grand_pid), Some(leader.pid()), "launcher is already gone");
+    assert!(alive(grand_pid));
+
+    let mut bystander = Command::new("/bin/sleep");
+    bystander.arg("30").process_group(0);
+    let mut bystander = bystander.spawn().unwrap();
+
+    let outcome = leader.stop(Duration::from_secs(3));
+    assert!(matches!(outcome, StopOutcome::AlreadyExited(_) | StopOutcome::Drained(_)), "{outcome:?}");
+    assert!(gone_within(grand_pid, Duration::from_secs(3)), "grandchild in its own group outlived its exited launcher");
+    assert_eq!(
+        std::fs::read_to_string(&grand_term_file).unwrap_or_default(),
+        "term",
+        "grandchild must be asked with SIGTERM before SIGKILL"
+    );
+    assert!(alive(bystander.id()), "bystander must not be touched");
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+
+    // Documented Unix escape boundary: an unobserved native launcher that wipes its environment
+    // (`env -i`), puts a child in a new session/group, and exits before any observation leaves no
+    // kernel provenance tying that child to the tree; `ManagedChild` refuses to guess.
+    let escaped_pid_file = dir.join("escaped.pid");
+    let strip_script = format!(
+        "set -m; /usr/bin/env -i /bin/sh -c '/bin/sleep 30 >/dev/null 2>&1 & echo $! > \"{}.tmp\" && /bin/mv \"{}.tmp\" \"{}\"' </dev/null >/dev/null 2>&1 & exit 0",
+        escaped_pid_file.display(),
+        escaped_pid_file.display(),
+        escaped_pid_file.display(),
+    );
+    let mut stripped =
+        ManagedChild::spawn(&ProcessSpec::new("/bin/sh", &dir).arg("-c").arg(strip_script).with_tree_mark()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let escaped_pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&escaped_pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "escaped fixture never wrote pid");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let _guard_escaped = KillGroup(escaped_pid);
+    assert!(gone_within(stripped.pid(), Duration::from_secs(3)));
+    let _ = stripped.stop(Duration::from_millis(150));
+    assert!(alive(escaped_pid), "unproven process with wiped env and exited unobserved parent is never guessed");
+    drop(_guard_escaped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_grace_period_begins_after_each_terminate_request_is_sent_and_is_measured() {
+    #[derive(Debug)]
+    struct SlowAskTree {
+        ask_delay: Duration,
+        asked_at: Arc<Mutex<Option<Instant>>>,
+        forced_at: Arc<Mutex<Option<Instant>>>,
+        killed: bool,
+    }
+
+    impl ProcessTree for SlowAskTree {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            Ok(self.killed.then(ExitStatus::default))
+        }
+
+        fn kill_leader(&mut self) -> io::Result<()> {
+            self.killed = true;
+            Ok(())
+        }
+
+        fn signal(&mut self, force: bool, _timeout: Duration) -> TreeSignal {
+            if !force {
+                thread::sleep(self.ask_delay);
+                *self.asked_at.lock().unwrap() = Some(Instant::now());
+                TreeSignal::Delivered
+            } else {
+                *self.forced_at.lock().unwrap() = Some(Instant::now());
+                self.killed = true;
+                TreeSignal::Delivered
+            }
+        }
+
+        fn is_left(&mut self, _timeout: Duration) -> bool {
+            !self.killed
+        }
+    }
+
+    let asked_at = Arc::new(Mutex::new(None));
+    let forced_at = Arc::new(Mutex::new(None));
+    let tree = SlowAskTree {
+        ask_delay: Duration::from_millis(140),
+        asked_at: Arc::clone(&asked_at),
+        forced_at: Arc::clone(&forced_at),
+        killed: false,
+    };
+    let mut child = ManagedChild {
+        tree: Box::new(tree),
+        tracker: ProcessGroupTracker::default(),
+        pid: 1,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        exited: None,
+        tree_ended: false,
+        stop_failed: false,
+    };
+    let grace = Duration::from_millis(90);
+    assert_eq!(child.stop_within(grace, SHORT), StopOutcome::Killed);
+    let interval = forced_at.lock().unwrap().unwrap().duration_since(asked_at.lock().unwrap().unwrap());
+    assert!(
+        interval >= grace,
+        "grace expired during scan/ask before tree had its full time to end: interval={interval:?}, grace={grace:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("cp-proc-grace-measured-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let node = node_on_path();
+        let ready_file = dir.join("ready");
+        let term_at_file = dir.join("term_at");
+        let script = dir.join("stubborn.mjs");
+        std::fs::write(
+            &script,
+            format!(
+                "import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({term_at_file:?}, String(Date.now())) }})\n\
+                 writeFileSync({ready_file:?}, String(process.pid))\n\
+                 setInterval(() => {{}}, 60_000)\n"
+            ),
+        )
+        .unwrap();
+        let mut real = ManagedChild::spawn(&ProcessSpec::new(&node, &dir).arg(&script)).unwrap();
+        let _guard = KillGroup(real.pid());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.is_file() {
+            assert!(Instant::now() < deadline, "stubborn child never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let real_grace = Duration::from_millis(240);
+        assert_eq!(real.stop(real_grace), StopOutcome::Killed);
+        let stopped_ms = left_behind::now_ms();
+        let term_ms: u64 = std::fs::read_to_string(&term_at_file).unwrap().trim().parse().unwrap();
+        let measured_ms = stopped_ms.saturating_sub(term_ms);
+        assert!(
+            measured_ms >= 220,
+            "measured interval between SIGTERM delivery and SIGKILL ({measured_ms}ms) was shorter than grace"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn system_born_processes_are_excluded_even_when_marked_or_grouped_while_orphaned_children_stay() {
+    let stamp = |t: u64| unix_sys::ProcessStamp { abstime: Some(t), start_us: t };
+    let row = |pid: u32, ppid: u32, pgid: u32, t: u64, is_born_of_system: bool| unix_sys::UnixProcess {
+        pid,
+        ppid,
+        pgid,
+        stamp: stamp(t),
+        started_key: t,
+        is_born_of_system,
+    };
+
+    let host = row(10, 1, 10, 100, true);
+    let leader = row(20, 10, 20, 200, false);
+    // `code .` / `open -n -a ... --env CODEPUPPY_PROCESS_TREE=...`: carries our mark, born of launchd.
+    let marked_editor = row(30, 1, 30, 300, true);
+    // Child of a command whose launcher exited: parent is now 1, carry mark, NOT born of launchd.
+    let marked_orphan = row(40, 1, 40, 310, false);
+    // Born of system while sharing our process group or parent id.
+    let grouped_system = row(50, 1, 20, 320, true);
+    let parented_system = row(60, 20, 60, 330, true);
+
+    let mut descent = UnixDescent {
+        leader_pid: leader.pid,
+        leader_stamp: Some(leader.stamp),
+        leader_started_key: leader.started_key,
+        mark_entry: Some(b"CODEPUPPY_PROCESS_TREE=10-1".to_vec()),
+        members: BTreeMap::from([(leader.pid, leader)]),
+        groups: BTreeMap::from([(leader.pgid, leader.stamp)]),
+    };
+
+    let (_, _, live_proven) = descent.refresh_from(
+        vec![host, leader, marked_editor, marked_orphan, grouped_system, parented_system],
+        host.pid,
+        |pid, entry| entry == b"CODEPUPPY_PROCESS_TREE=10-1" && matches!(pid, 30 | 40),
+    );
+    let proven_pids: Vec<u32> = live_proven.iter().map(|p| p.pid).collect();
+    assert_eq!(
+        proven_pids,
+        vec![20, 40],
+        "marked or grouped processes born of system must never be claimed, while orphaned children stay ours"
+    );
+    assert!(!descent.groups.contains_key(&30), "a system-born process's group must not be recorded");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_kernel_distinguishes_a_process_born_of_launchd_from_an_orphaned_child() {
+    let ps = Command::new("/bin/ps").args(["-axo", "uid=,pid=,ppid=,comm="]).output().unwrap();
+    let text = String::from_utf8_lossy(&ps.stdout);
+    let my_uid_out = Command::new("/usr/bin/id").arg("-u").output().unwrap();
+    let my_uid: u32 = String::from_utf8_lossy(&my_uid_out.stdout).trim().parse().unwrap();
+
+    let system_pid = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let uid: u32 = parts.next()?.parse().ok()?;
+            let pid: u32 = parts.next()?.parse().ok()?;
+            let ppid: u32 = parts.next()?.parse().ok()?;
+            let comm = parts.next()?;
+            (uid == my_uid
+                && ppid == 1
+                && (comm.ends_with("/cfprefsd")
+                    || comm.ends_with("/distnoted")
+                    || comm.ends_with("/UserEventAgent")
+                    || comm.contains("loginwindow.app")))
+            .then_some(pid)
+        })
+        .next()
+        .expect("at least one user daemon born of launchd runs on macOS");
+    let sys_info = unix_sys::process_of(system_pid).expect("system daemon is readable");
+    assert_eq!(sys_info.ppid, 1);
+    assert!(sys_info.is_born_of_system, "daemon {system_pid} started by launchd must report is_born_of_system=true");
+
+    // Spawn a launcher that waits for its child's `posix_spawn`/`execve` (`'spawn'` event) and then
+    // exits immediately so launchd adopts the already-exec'd orphan (`ppid == 1`, `p_puniqueid != 1`).
+    let node = node_on_path();
+    let mut launcher = Command::new(&node)
+        .args([
+            "-e",
+            "const { spawn } = require('node:child_process'); \
+             const c = spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' }); \
+             c.on('spawn', () => { process.stdout.write(String(c.pid) + '\\n', () => process.exit(0)); });",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(launcher.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let orphan_pid: u32 = line.trim().parse().unwrap();
+    let _guard = KillGroup(orphan_pid);
+    let _ = launcher.wait();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while ppid_of(orphan_pid) != Some(1) {
+        assert!(Instant::now() < deadline, "orphan was never reparented to launchd");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let orphan_info = unix_sys::process_of(orphan_pid).expect("orphan child is readable");
+    assert_eq!(orphan_info.ppid, 1, "orphan now has parent launchd");
+    assert!(!orphan_info.is_born_of_system, "orphan left by its parent was NOT born of launchd");
+    let _ = Command::new("/bin/kill").args(["-KILL", &orphan_pid.to_string()]).output();
 }

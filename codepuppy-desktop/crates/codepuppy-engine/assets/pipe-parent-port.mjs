@@ -10,13 +10,14 @@
 //
 // The password and the first credentials arrive in the `start` message and stay in this process. Every later
 // question for credentials goes to the host: only it knows the ones that count at that moment.
+import { ChildProcess } from "node:child_process"
 import { Console } from "node:console"
 import { EventEmitter } from "node:events"
 import { writeSync } from "node:fs"
 import * as http from "node:http"
 import { constants } from "node:os"
 import { pathToFileURL } from "node:url"
-import { Worker } from "node:worker_threads"
+import { MessageChannel, Worker } from "node:worker_threads"
 
 const CONTROL = 1
 const STREAM_OPEN = 2
@@ -63,19 +64,114 @@ for (const listening of process.listeners("newListener")) {
 
 /** Not 0 once this side knows that the host is gone. */
 const hostLost = new Int32Array(new SharedArrayBuffer(4))
+/** `[0] = watchDone`, `[1] = exitRequested`, `[2] = exitCode`. */
+const exitBox = new Int32Array(new SharedArrayBuffer(12))
+const { port1: watchPort, port2: workerPort } = new MessageChannel()
+const realExit = process.exit.bind(process)
 
 /**
- * Ends this process and what it started once the host is gone and the grace is over. It runs on a thread of its own and
- * has only what it is given: the one everything else runs on may stand, in a loop or in a call that does not return.
+ * Ends this process and every detached group it started once the host is gone. Runs on a thread of
+ * its own with an unbounded group set so main-thread hangs cannot starve it, and holds process exit
+ * until every detached group was asked (`SIGTERM`) and either ended or was forced (`SIGKILL`) after
+ * its full grace period.
  */
 function endWithoutHost() {
-  const { hostLost, host, look, grace } = require("node:worker_threads").workerData
-  while (process.ppid === host && Atomics.wait(hostLost, 0, 0, look) === "timed-out");
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, grace)
+  const { receiveMessageOnPort, workerData } = require("node:worker_threads")
+  const { hostLost, exitBox, host, look, grace, port } = workerData
+  const groups = new Set()
+
+  function groupAlive(pgid) {
+    if (process.platform === "win32" || pgid <= 1 || pgid === process.pid) return false
+    try {
+      process.kill(-pgid, 0)
+      return true
+    } catch (error) {
+      return error?.code !== "ESRCH"
+    }
+  }
+
+  function sendGroup(pgid, sig) {
+    if (process.platform === "win32" || pgid <= 1 || pgid === process.pid) return
+    try {
+      process.kill(-pgid, sig)
+    } catch {
+      // Already gone, or no group of its own.
+    }
+  }
+
+  function drainPort(onAdded) {
+    let packet
+    while ((packet = receiveMessageOnPort(port)) !== undefined) {
+      const msg = packet.message
+      if (msg?.add > 1 && msg.add !== process.pid) {
+        groups.add(msg.add)
+        if (onAdded) onAdded(msg.add)
+      }
+      if (msg?.check > 1 && !groupAlive(msg.check)) groups.delete(msg.check)
+    }
+  }
+
+  function pruneDead() {
+    for (const pgid of groups) {
+      if (!groupAlive(pgid)) groups.delete(pgid)
+    }
+  }
+
+  while (process.ppid === host && Atomics.load(hostLost, 0) === 0) {
+    Atomics.wait(hostLost, 0, 0, look)
+    drainPort()
+    pruneDead()
+  }
+  Atomics.store(hostLost, 0, 1)
+
+  const askedAt = new Map()
+  const askGroup = (pgid) => {
+    if (!askedAt.has(pgid)) {
+      sendGroup(pgid, "SIGTERM")
+      askedAt.set(pgid, Date.now())
+    }
+  }
+
+  drainPort()
+  pruneDead()
+  for (const pgid of groups) askGroup(pgid)
+
+  const engineDeadline = Date.now() + grace
+  const hardCeiling = engineDeadline + grace + 1_000
+  const sleep = new Int32Array(new SharedArrayBuffer(4))
+
+  while (Date.now() < hardCeiling) {
+    drainPort(askGroup)
+    for (const pgid of [...groups]) {
+      if (!groupAlive(pgid)) {
+        groups.delete(pgid)
+        askedAt.delete(pgid)
+        continue
+      }
+      const sent = askedAt.get(pgid) ?? 0
+      if (Date.now() - sent >= grace) sendGroup(pgid, "SIGKILL")
+    }
+    if (groups.size === 0) {
+      Atomics.store(exitBox, 0, 1)
+      if (Atomics.load(exitBox, 1) !== 0) {
+        port.postMessage({ exit: Atomics.load(exitBox, 2) })
+        Atomics.wait(sleep, 0, 0, 100)
+        break
+      }
+      if (Date.now() >= engineDeadline) break
+    }
+    Atomics.wait(sleep, 0, 0, 10)
+  }
+
+  for (const pgid of groups) sendGroup(pgid, "SIGKILL")
+  Atomics.store(exitBox, 0, 1)
+  if (Atomics.load(exitBox, 1) !== 0) {
+    port.postMessage({ exit: Atomics.load(exitBox, 2) })
+    Atomics.wait(sleep, 0, 0, 100)
+  }
   try {
     process.kill(-process.pid, "SIGKILL")
   } catch {
-    // It leads no group.
     process.kill(process.pid, "SIGKILL")
   }
 }
@@ -84,10 +180,15 @@ const watch = new Worker(`(${endWithoutHost})()`, {
   eval: true,
   // None of the options of this process, among them this very script.
   execArgv: [],
-  workerData: { hostLost, host: process.ppid, look: HOST_LOOK_MS, grace: HOST_GONE_GRACE_MS },
+  workerData: { hostLost, exitBox, host: process.ppid, look: HOST_LOOK_MS, grace: HOST_GONE_GRACE_MS, port: workerPort },
+  transferList: [workerPort],
 })
 watch.on("error", (error) => console.error("nobody looks for the host any more:", error))
 watch.unref()
+watchPort.on("message", (msg) => {
+  if (msg && typeof msg.exit === "number") realExit(msg.exit)
+})
+watchPort.unref()
 
 // How this process was started is no setting for the shells and servers the engine starts.
 delete process.env.ELECTRON_RUN_AS_NODE
@@ -146,6 +247,58 @@ let notices = 0
 /** Requests that the entry tells apart by a string of its own. */
 let namedRequests = 0
 const notice = (kind, body) => control(kind, pipeId("notice", ++notices), body)
+
+// Keep children off the binary control pipe (fd 0/1) and report every detached child process group
+// synchronously to the host so connectors, plug-in hosts and commands always end with the engine.
+const spawnChild = ChildProcess.prototype.spawn
+
+function safeStdioEntry(entry, index) {
+  if (entry === "inherit") return index === 0 ? "ignore" : index === 1 ? 2 : "inherit"
+  if (entry === 0 || entry === process.stdin || (entry && typeof entry === "object" && entry.fd === 0)) {
+    return "ignore"
+  }
+  if (entry === 1 || (entry && typeof entry === "object" && entry.fd === 1)) return 2
+  return entry
+}
+
+function safeStdio(stdio) {
+  if (stdio === "inherit") return ["ignore", 2, 2]
+  if (!Array.isArray(stdio)) return stdio
+  let changed = false
+  const mapped = stdio.map((entry, index) => {
+    const next = safeStdioEntry(entry, index)
+    if (next !== entry) changed = true
+    return next
+  })
+  return changed ? mapped : stdio
+}
+
+ChildProcess.prototype.spawn = function spawnTracked(options) {
+  const stdio = safeStdio(options?.stdio)
+  const next = stdio === options?.stdio ? options : { ...options, stdio }
+  const result = spawnChild.call(this, next)
+  if (Number.isInteger(this.pid) && this.pid > 0) {
+    const pid = this.pid
+    const pgid = next?.detached ? pid : undefined
+    if (pgid !== undefined && process.platform !== "win32") {
+      watchPort.postMessage({ add: pgid })
+      this.once("close", () => watchPort.postMessage({ check: pgid }))
+    }
+    if (generation !== undefined && !leaving) {
+      try {
+        notice("engine.process-group", pgid !== undefined ? { pid, pgid, event: "start" } : { pid, event: "start" })
+      } catch {}
+      this.once("exit", () => {
+        if (generation !== undefined && !leaving && Atomics.load(hostLost, 0) === 0) {
+          try {
+            notice("engine.process-group", { pid, event: "exit" })
+          } catch {}
+        }
+      })
+    }
+  }
+  return result
+}
 
 // ── the engine this process runs ──────────────────────────────────────────────────────────────
 
@@ -650,10 +803,22 @@ function receive(kind, payload) {
 
 let leaving = false
 
-/** The host is gone, so nothing here may outlive it: the entry closes the engine, or is ended. */
+process.exit = function guardedExit(code = 0) {
+  const normalized = Number.isInteger(code) ? code : Number(process.exitCode) || 0
+  if (!leaving && Atomics.load(hostLost, 0) === 0) return realExit(normalized)
+  if (Atomics.load(exitBox, 0) !== 0) return realExit(normalized)
+  Atomics.store(exitBox, 2, normalized)
+  Atomics.store(exitBox, 1, 1)
+  watch.ref()
+  watchPort.ref()
+}
+
+/** The host is gone, so nothing here may outlive it: descendants are asked first, and the entry closes. */
 function hostGone() {
   if (leaving) return
   leaving = true
+  watch.ref()
+  watchPort.ref()
   Atomics.store(hostLost, 0, 1)
   Atomics.notify(hostLost, 0)
   for (const stream of [...streams.values()]) stream.end("generation-ended")

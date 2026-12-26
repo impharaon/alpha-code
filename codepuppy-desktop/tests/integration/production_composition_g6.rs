@@ -2102,6 +2102,7 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     // U-28: there is one engine and one proxy, whatever the engine is needed for.
     let primary = egress.proxy();
     let engine = composed.environment.engine.clone().unwrap();
+    let _host = composed.desktop_host(outside.config());
     let run = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
     let keys = [EngineDemand::user("test"), run].map(|demand| engine.key(demand.purpose).unwrap());
     assert_eq!(keys[0], keys[1], "an automation run asks for an engine of its own");

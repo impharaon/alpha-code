@@ -67,7 +67,7 @@ use codepuppy_desktop::composition::engine::{
 };
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
-use codepuppy_desktop::runtime::{ResourceKind, ShutdownReport, StartFailure, StopReport};
+use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics, ShutdownReport, StartFailure, StopReport};
 use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostSeams, Surface, WINDOW_SIZE, WindowShell, compose_for_profile,
 };
@@ -391,6 +391,10 @@ impl EngineActivatorPort for Observed {
 
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
         self.activator.watch_losses(watcher);
+    }
+
+    fn report_to(&self, diagnostics: Arc<RuntimeDiagnostics>) {
+        self.activator.report_to(diagnostics);
     }
 
     fn leave_through(&self, egress: Arc<EngineEgress>) {

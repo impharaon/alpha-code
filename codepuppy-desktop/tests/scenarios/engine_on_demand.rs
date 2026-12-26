@@ -33,14 +33,16 @@ use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase}
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::composition::engine::{
-    EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
+    Aspect, EngineAnswer, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
 };
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
-use codepuppy_desktop::runtime::{AcquireError, ResourceKind, RuntimeDiagnostics, StartFailure, TaskSubmitError};
+use codepuppy_desktop::runtime::{
+    AcquireError, ResourceKind, RuntimeDiagnostics, StartFailure, StopReport, TaskSubmitError,
+};
 use codepuppy_desktop::{
-    CommandEngineActivator, CompositionProfile, DesktopHost, EngineActivatorPort, EngineLauncher, EngineRuntimePorts,
-    HostError, HostSeams, LazyEngine, Surface, WindowShell, compose_for_profile,
+    CompositionProfile, DesktopHost, EngineActivatorPort, EngineRuntimePorts, HostError, HostSeams, LazyEngine,
+    Surface, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::{ConnectionPhase, EngineApproval, EngineLiveNotification, ManagedLimits, ManagedNodeRuntime};
 use codepuppy_permissions::directory_fence::folder_rule;
@@ -693,6 +695,106 @@ fn a_control_never_starts_an_engine_and_reaches_the_one_that_runs() {
     assert_eq!(activator.controls.sent(), [stop]);
 }
 
+/// A child the launcher may talk to while it connects.
+struct EngineChild<'a> {
+    supervisor: &'a codepuppy_platform::ProcessSupervisor,
+    id: codepuppy_platform::SupervisedId,
+}
+
+/// What the test process handling below does not know: which command runs the engine and how to speak to it.
+trait EngineLauncher: Send + Sync {
+    fn engine_command(&self, start: &EngineStart) -> Result<ProcessSpec, StartFailure>;
+    fn connect_engine(
+        &self,
+        start: &EngineStart,
+        instance: EngineInstanceId,
+        child: Option<EngineChild<'_>>,
+    ) -> Result<EngineRuntimePorts, StartFailure>;
+}
+
+/// Runs test engines as supervised children, or connects to one that already runs.
+struct CommandEngineActivator {
+    owner: ServerOwner,
+    launcher: Arc<dyn EngineLauncher>,
+    supervisor: codepuppy_platform::ProcessSupervisor,
+    next: std::sync::atomic::AtomicU64,
+    running: std::sync::Mutex<std::collections::BTreeMap<EngineInstanceId, codepuppy_platform::SupervisedId>>,
+}
+
+impl CommandEngineActivator {
+    fn command(launcher: Arc<dyn EngineLauncher>) -> Self {
+        Self {
+            owner: ServerOwner::Managed,
+            launcher,
+            supervisor: codepuppy_platform::ProcessSupervisor::new(),
+            next: std::sync::atomic::AtomicU64::new(0),
+            running: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    fn supervised(&self) -> usize {
+        self.supervisor.len()
+    }
+
+    fn stop(&self, id: codepuppy_platform::SupervisedId, within_ms: u32) -> StopReport {
+        match self.supervisor.release(id, Duration::from_millis(u64::from(within_ms))) {
+            Some(codepuppy_platform::ReleaseOutcome::Stopped(codepuppy_platform::StopOutcome::Unreaped)) => {
+                StopReport::Unconfirmed
+            }
+            Some(codepuppy_platform::ReleaseOutcome::Stopped(_) | codepuppy_platform::ReleaseOutcome::Disconnected)
+            | None => StopReport::Released,
+        }
+    }
+}
+
+const FAILED_START_GRACE_MS: u32 = 2_000;
+
+impl EngineActivatorPort for CommandEngineActivator {
+    fn engine_owner(&self) -> ServerOwner {
+        self.owner.clone()
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        use std::sync::atomic::Ordering;
+        let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
+        let id = if self.owner == ServerOwner::Managed {
+            let spec = self.launcher.engine_command(start)?;
+            self.supervisor.spawn_managed(&spec).map_err(|_| StartFailure::clean("engine-spawn-failed"))?
+        } else {
+            self.supervisor
+                .track_external(self.owner.clone())
+                .map_err(|_| StartFailure::clean("engine-owner-mismatch"))?
+        };
+        let child = (self.owner == ServerOwner::Managed).then_some(EngineChild { supervisor: &self.supervisor, id });
+        match self.launcher.connect_engine(start, instance, child) {
+            Ok(ports) => {
+                self.running.lock().unwrap().insert(instance, id);
+                Ok(ports)
+            }
+            Err(failure) => Err(match self.stop(id, FAILED_START_GRACE_MS) {
+                StopReport::Released => failure,
+                StopReport::Unconfirmed => StartFailure { cleaned_up: false, ..failure },
+            }),
+        }
+    }
+
+    fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
+        let known = self.running.lock().unwrap().remove(&instance);
+        known.map_or(StopReport::Released, |id| self.stop(id, within_ms))
+    }
+
+    fn disconnect_engine(&self, instance: EngineInstanceId) {
+        let known = self.running.lock().unwrap().remove(&instance);
+        if let Some(id) = known {
+            self.supervisor.release(id, Duration::ZERO);
+        }
+    }
+
+    fn is_behind(&self, _instance: EngineInstanceId, _aspect: Aspect) -> bool {
+        false
+    }
+}
+
 /// A launcher whose engine is a real child process that answers nothing.
 struct SilentChild {
     connects: bool,
@@ -761,6 +863,35 @@ fn managed(root: &TempRoot, folder: &TempRoot, script: &str) -> (Arc<ManagedEngi
     let instance = root.claim();
     let activator = ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap();
     (Arc::new(activator), instance)
+}
+
+fn wire_managed_ports(activator: &ManagedEngineActivator, standalone: bool) -> DesktopHost {
+    use codepuppy_desktop::composition::account_link::AccountLink;
+    use codepuppy_desktop::composition::engine::EngineLossWatcher;
+    use codepuppy_desktop::{CompositionProfile, compose_for_profile};
+
+    struct NoopWatcher;
+    impl EngineLossWatcher for NoopWatcher {
+        fn engine_lost(&self, _: EngineGeneration) {}
+    }
+
+    let aux_root = TempRoot::new("c4-aux-ports", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = aux_root.claim();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &aux_root.layout(), &roots, outside.seams(), instance)
+            .unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let host = composed.desktop_host(outside.config());
+    if standalone {
+        activator.watch_losses(Arc::new(NoopWatcher));
+        activator.report_to(Arc::new(RuntimeDiagnostics::default()));
+    }
+    activator.answer_with(host.sidecar_answers());
+    activator.leave_through(egress);
+    activator.call_models_as(Arc::new(AccountLink::default()));
+    host
 }
 
 fn until(what: &str, done: impl Fn() -> bool) {
@@ -1050,6 +1181,7 @@ fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_befor
     let (root, folder) = (TempRoot::new("c4-lost", BuildChannel::Dev), TempRoot::new("c4-lost-app", BuildChannel::Dev));
     let (activator, _instance) = managed(&root, &folder, &protocol_engine());
     let (engine, _clock) = lazy(activator.clone());
+    let _aux = wire_managed_ports(&activator, false);
     let demand = EngineDemand::user("conversation.send");
     let first = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
     let session = SessionId::new("ses_1").unwrap();
@@ -1084,6 +1216,7 @@ fn an_engine_the_user_starts_anew_ends_with_its_turn_and_leaves_what_it_printed_
     let script = protocol_engine() + "\nconsole.error('a word of the engine, token=abcdef')\n";
     let (activator, _instance) = managed(&root, &folder, &script);
     let (engine, clock) = lazy(activator.clone());
+    let _aux = wire_managed_ports(&activator, false);
     let logs = folder.path.join("logs");
     engine.registry().diagnostics().write_to(Arc::new(LogFiles::start(&logs, clock).unwrap()));
     let own_logs = root.path.join("opencode/data/opencode/log");
@@ -1122,6 +1255,7 @@ fn a_real_start_nobody_waits_for_any_more_ends_at_once_and_leaves_no_process() {
     // Takes its start message and never says that it is ready.
     let (activator, _instance) = managed(&root, &folder, "process.parentPort.on('message', () => {})");
     let (engine, _clock) = lazy(activator.clone());
+    let _aux = wire_managed_ports(&activator, false);
     let answer = engine.request(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
     let EngineAnswer::Starting(starting) = answer else { panic!("the engine cannot be ready") };
     until("the launch", || activator.process(EnginePurpose::Interactive).is_some());
@@ -1154,6 +1288,7 @@ fn the_installation_of_the_data_root_is_looked_for_by_every_start_and_a_missing_
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let instance = root.claim();
     let activator = ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap();
+    let _aux = wire_managed_ports(&activator, true);
     for generation in 1..=2 {
         let failure = activator.activate_engine(&start_of(generation)).unwrap_err();
         assert_eq!((failure.code.as_str(), failure.cleaned_up), ("engine-not-installed", true));
@@ -1198,7 +1333,8 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
                     renameSync('told', 'told.json')\n\
                   })";
     let (activator, _instance) = managed(&root, &folder, script);
-    let (engine, _clock) = lazy(activator);
+    let (engine, _clock) = lazy(activator.clone());
+    let _aux = wire_managed_ports(&activator, false);
     let answer = engine.request(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
     let EngineAnswer::Starting(starting) = answer else { panic!("the engine cannot be ready") };
     let told = layout.path(LayoutKey::EngineScratchCwd).join("told.json");
@@ -1233,4 +1369,384 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
     assert!(fenced("/bin/cat", layout.path(LayoutKey::Settings)).status.success(), "the engine reads its inputs");
     let read = fenced("/bin/cat", &key);
     assert!(!read.status.success() && read.stdout.is_empty(), "a credential file is readable");
+}
+
+#[cfg(unix)]
+struct KillProcessGroup(u32);
+
+#[cfg(unix)]
+impl Drop for KillProcessGroup {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", self.0)]).output();
+            let _ = Command::new("/bin/kill").args(["-KILL", "--", &self.0.to_string()]).output();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let output = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    output.status.success() && !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+/// Real host account change and quit: detached child and grandchild processes started by the engine
+/// end with it (first asked with SIGTERM, then killed after grace), while what the user started in
+/// the application's own terminal is untouched.
+#[cfg(unix)]
+#[test]
+fn when_an_engine_ends_what_it_started_ends_too_and_the_users_terminal_stays() {
+    use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
+    use codepuppy_ui::host::{Key, Mods};
+    use feature_workspace::{FeatureAction as WorkspaceAction, TERMINAL_SCREEN_KEY, WorkspaceTab};
+
+    struct PlainShell(Arc<dyn PtySupervisor>);
+    impl PtySupervisor for PlainShell {
+        fn open(
+            &self,
+            lease: &codepuppy_contracts::primitives::ResourceLease,
+            spec: &PtySessionSpec,
+        ) -> Result<PtySessionHandle, PtyError> {
+            let spec = PtySessionSpec { program: "/bin/sh".into(), args: Vec::new(), ..spec.clone() };
+            self.0.open(lease, &spec)
+        }
+        fn write(&self, session: PtySessionHandle, input: &[u8]) -> Result<(), PtyError> {
+            self.0.write(session, input)
+        }
+        fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
+            self.0.resize(session, size)
+        }
+        fn takes_size(&self, session: PtySessionHandle) -> bool {
+            self.0.takes_size(session)
+        }
+        fn wake_on_output(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+            self.0.wake_on_output(wake);
+        }
+        fn is_fenced(&self, session: PtySessionHandle) -> bool {
+            self.0.is_fenced(session)
+        }
+        fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
+            self.0.take_output(session)
+        }
+        fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError> {
+            self.0.release(session, grace)
+        }
+        fn shutdown(&self, deadline: Instant) -> usize {
+            self.0.shutdown(deadline)
+        }
+    }
+
+    let (root, folder) =
+        (TempRoot::new("c4-end-tree", BuildChannel::Dev), TempRoot::new("c4-end-tree-app", BuildChannel::Dev));
+    std::fs::create_dir_all(&folder.path).unwrap();
+    let folder_real = std::fs::canonicalize(&folder.path).unwrap();
+    let work_dir = folder_real.join("project");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let stubborn_flag = folder_real.join("stubborn");
+    let grand_file = folder_real.join("grand.mjs");
+    let child_file = folder_real.join("child.mjs");
+    std::fs::write(
+        &grand_file,
+        format!(
+            "import {{ existsSync, renameSync, writeFileSync }} from 'node:fs'\n\
+             const dir = {folder_real:?}\n\
+             const gen = process.env.ENGINE_GEN\n\
+             process.on('SIGTERM', () => {{ writeFileSync(`${{dir}}/grand-term-${{gen}}`, 'term'); if (!existsSync({stubborn_flag:?})) process.exit(0) }})\n\
+             const pids = `${{dir}}/pids-${{gen}}.json`\n\
+             const tmp = pids + '.tmp'\n\
+             writeFileSync(tmp, JSON.stringify({{ child: Number(process.env.CHILD_PID), grandchild: process.pid }}))\n\
+             renameSync(tmp, pids)\n\
+             setInterval(() => {{}}, 60_000)"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &child_file,
+        format!(
+            "import {{ spawn }} from 'node:child_process'\n\
+             import {{ existsSync, writeFileSync }} from 'node:fs'\n\
+             const dir = {folder_real:?}\n\
+             const gen = process.env.ENGINE_GEN\n\
+             process.on('SIGTERM', () => {{ writeFileSync(`${{dir}}/child-term-${{gen}}`, 'term'); if (!existsSync({stubborn_flag:?})) process.exit(0) }})\n\
+             spawn(process.execPath, [{grand_file:?}], {{ stdio: 'ignore', env: {{ ...process.env, CHILD_PID: String(process.pid), ENGINE_GEN: gen }} }})\n\
+             setInterval(() => {{}}, 60_000)"
+        ),
+    )
+    .unwrap();
+    let script = format!(
+        "{}\n\
+         import {{ spawn as spawnDescendant }} from 'node:child_process'\n\
+         let spawnedTree = false\n\
+         process.parentPort.on('message', ({{ data }}) => {{\n\
+           if (data.type === 'start' && !spawnedTree) {{\n\
+             spawnedTree = true\n\
+             const gen = String(data.bootstrap?.sidecarGeneration ?? 0)\n\
+             spawnDescendant(process.execPath, [{child_file:?}], {{ detached: true, stdio: 'ignore', env: {{ ...process.env, ENGINE_GEN: gen }} }}).unref()\n\
+           }}\n\
+         }})",
+        protocol_engine()
+    );
+    let (activator, instance) = managed(&root, &folder, &script);
+    let outside = Outside::new(CountingEngine::managed());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let mut composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let pty = composed.environment.pty.take().unwrap();
+    composed.environment.pty = Some(Arc::new(PlainShell(pty)));
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+
+    // Open a real terminal in the application and start a user process inside it.
+    let (ws_win, mut ws_rt) = open_drawn(&host, Surface::Workspace);
+    host.workspace_action(ws_win, WorkspaceAction::OpenDirectory { path: work_dir.to_str().unwrap().to_owned() })
+        .unwrap();
+    host.flush_background();
+    host.workspace_action(ws_win, WorkspaceAction::SelectTab(WorkspaceTab::Terminal)).unwrap();
+    refresh(&mut ws_rt);
+    host.workspace_action(ws_win, WorkspaceAction::NewTerminal).unwrap();
+    let focus_deadline = Instant::now() + Duration::from_secs(10);
+    while focused(&ws_rt).as_deref() != Some(TERMINAL_SCREEN_KEY) {
+        assert!(Instant::now() < focus_deadline, "terminal never gained focus: {:?}", focused(&ws_rt));
+        refresh(&mut ws_rt);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let term_pid_file = work_dir.join("term-sleep.pid");
+    let cmd = format!("/bin/sleep 60 & echo $! > '{}'", term_pid_file.display());
+    type_text(&mut ws_rt, &cmd);
+    key(&mut ws_rt, Key::Enter, Mods::NONE);
+    let term_deadline = Instant::now() + Duration::from_secs(15);
+    let term_pid: u32 = loop {
+        host.poll_background();
+        if let Ok(text) = std::fs::read_to_string(&term_pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < term_deadline, "the application's own terminal never started the user's command");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _term_guard = KillProcessGroup(term_pid);
+    assert!(process_alive(term_pid), "user process in application terminal runs");
+
+    let pids_of = |gen_num: u64| folder_real.join(format!("pids-{gen_num}.json"));
+    let term_of = |who: &str, gen_num: u64| folder_real.join(format!("{who}-term-{gen_num}"));
+
+    // 1. Change of account: engine + detached child + grandchild end; user terminal process survives.
+    sign_in(&host, &outside, window, SUBJECT);
+    save_own_key(&host);
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "first");
+    poll_until(&host, "first prompt settled", |host| {
+        host.draft(window).is_empty() && host.pending_background_jobs() == 0
+    });
+    let gen1 = activator.process(EnginePurpose::Interactive).expect("first engine running");
+    let g1_num = gen1.generation().get();
+    until("first engine started its tree", || pids_of(g1_num).is_file());
+    let pids1: serde_json::Value = serde_json::from_slice(&std::fs::read(pids_of(g1_num)).unwrap()).unwrap();
+    let (child1, grand1) = (pids1["child"].as_u64().unwrap() as u32, pids1["grandchild"].as_u64().unwrap() as u32);
+    let _g1 = (KillProcessGroup(child1), KillProcessGroup(grand1));
+    assert!(process_alive(child1) && process_alive(grand1));
+
+    sign_out(&host, window);
+    poll_until(&host, "first engine stopped after account change", |_| {
+        gen1.state() == RuntimeState::Dormant && !process_alive(gen1.pid())
+    });
+    assert!(!process_alive(child1), "account change must end engine's detached child");
+    assert!(!process_alive(grand1), "account change must end engine's grandchild");
+    assert_eq!(std::fs::read_to_string(term_of("child", g1_num)).unwrap_or_default(), "term");
+    assert_eq!(std::fs::read_to_string(term_of("grand", g1_num)).unwrap_or_default(), "term");
+    assert!(process_alive(term_pid), "what the user started in the application's own terminal must stay alive");
+
+    // 2. Quit with stubborn descendants (ignoring SIGTERM): asked first, killed after grace; bystander stays.
+    std::fs::write(&stubborn_flag, "1").unwrap();
+    sign_in(&host, &outside, window, "acct_user_2");
+    save_own_key(&host);
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "second");
+    poll_until(&host, "second prompt settled", |host| {
+        host.draft(window).is_empty()
+            && host.pending_background_jobs() == 0
+            && activator.process(EnginePurpose::Interactive).is_some_and(|p| p.generation().get() > g1_num)
+    });
+    let gen2 = activator.process(EnginePurpose::Interactive).expect("second engine running");
+    let g2_num = gen2.generation().get();
+    until("second engine started its stubborn tree", || pids_of(g2_num).is_file());
+    let pids2: serde_json::Value = serde_json::from_slice(&std::fs::read(pids_of(g2_num)).unwrap()).unwrap();
+    let (child2, grand2) = (pids2["child"].as_u64().unwrap() as u32, pids2["grandchild"].as_u64().unwrap() as u32);
+    let _g2 = (KillProcessGroup(child2), KillProcessGroup(grand2));
+    assert!(process_alive(child2) && process_alive(grand2));
+
+    let mut bystander = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let _bystander_guard = KillProcessGroup(bystander.id());
+    let report = host.shutdown(Duration::from_secs(10));
+    assert_eq!(report.owned_children_remaining, 0);
+    assert!(!process_alive(child2), "quit must end engine's stubborn detached child");
+    assert!(!process_alive(grand2), "quit must end engine's stubborn grandchild");
+    assert_eq!(std::fs::read_to_string(term_of("child", g2_num)).unwrap_or_default(), "term");
+    assert_eq!(std::fs::read_to_string(term_of("grand", g2_num)).unwrap_or_default(), "term");
+    assert!(process_alive(bystander.id()), "unrelated process must stay alive after quit");
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+}
+
+/// Pressing "Send now" while the engine is being replaced and takes nothing new must send the
+/// message to the next engine, once.
+#[test]
+fn a_send_now_while_an_engine_is_being_replaced_goes_to_the_next_one_once() {
+    use codepuppy_contracts::entities::WorkspaceId;
+    use codepuppy_session::{DraftKey, ElicitationReply, SendNow};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TaggedControls {
+        generation: EngineGeneration,
+        sent: Arc<Mutex<Vec<(EngineGeneration, EngineControl)>>>,
+    }
+
+    impl EngineControlPort for TaggedControls {
+        fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+            self.sent.lock().unwrap().push((self.generation, request.clone()));
+            Ok(())
+        }
+
+        fn settle_elicitation(&self, _reply: &ElicitationReply) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+    }
+
+    struct ReplacingEngine {
+        inner: Arc<CountingEngine>,
+        sent: Arc<Mutex<Vec<(EngineGeneration, EngineControl)>>>,
+        taken_back: AtomicU64,
+        started_taken_back: Mutex<std::collections::BTreeMap<EngineInstanceId, u64>>,
+        stop_gate: Mutex<Option<Arc<StepGate>>>,
+    }
+
+    impl EngineActivatorPort for ReplacingEngine {
+        fn engine_owner(&self) -> ServerOwner {
+            self.inner.engine_owner()
+        }
+
+        fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+            let ports = self.inner.activate_engine(start)?;
+            self.started_taken_back.lock().unwrap().insert(ports.instance, self.taken_back.load(Ordering::SeqCst));
+            let control = Arc::new(TaggedControls { generation: start.generation, sent: Arc::clone(&self.sent) });
+            Ok(EngineRuntimePorts { control, ..ports })
+        }
+
+        fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
+            let gate = self.stop_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.pass();
+            }
+            self.inner.deactivate_engine(instance, within_ms)
+        }
+
+        fn disconnect_engine(&self, instance: EngineInstanceId) {
+            self.inner.disconnect_engine(instance);
+        }
+
+        fn folder_taken_back(&self) {
+            self.taken_back.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+            match aspect {
+                Aspect::Folders => self
+                    .started_taken_back
+                    .lock()
+                    .unwrap()
+                    .get(&instance)
+                    .is_some_and(|had| *had != self.taken_back.load(Ordering::SeqCst)),
+                other => self.inner.is_behind(instance, other),
+            }
+        }
+    }
+
+    let inner = CountingEngine::managed();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let activator = Arc::new(ReplacingEngine {
+        inner: Arc::clone(&inner),
+        sent: Arc::clone(&sent),
+        taken_back: AtomicU64::new(0),
+        started_taken_back: Mutex::default(),
+        stop_gate: Mutex::default(),
+    });
+    let (engine, _clock) = lazy(activator.clone());
+    let send_now = |item: &str| {
+        let session = SessionId::new("ses_1").unwrap();
+        let key = DraftKey {
+            window: WindowId::new(1),
+            workspace: WorkspaceId::new("ws_1").unwrap(),
+            session: Some(session.clone()),
+        };
+        EngineControl::SendNow(SendNow {
+            key,
+            session,
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+            item: InboxItemId::new(item).unwrap(),
+            tier: None,
+            is_chosen: false,
+        })
+    };
+
+    // 1. Busy engine gen 1 behind in Account (takes nothing new): SendNow waits for gen 2 and runs once.
+    let hold1 = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
+    let gen1 = hold1.ports().generation;
+    inner.change_access();
+    let req1 = send_now("msg_account");
+    let worker = std::thread::spawn({
+        let engine = Arc::clone(&engine);
+        let req = req1.clone();
+        move || engine.control(&req)
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(sent.lock().unwrap().is_empty(), "SendNow must not reach outdated gen 1: {:?}", *sent.lock().unwrap());
+    engine.give_back(hold1);
+    assert_eq!(worker.join().unwrap(), Ok(()));
+    let recorded = std::mem::take(&mut *sent.lock().unwrap());
+    assert_eq!(recorded.len(), 1, "sent once: {recorded:?}");
+    assert!(recorded[0].0 > gen1 && recorded[0].1 == req1, "{recorded:?}");
+
+    // 2. Busy engine gen 2 behind in Folders (takes nothing new): SendNow waits for gen 3 and runs once.
+    let hold2 = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
+    let gen2 = hold2.ports().generation;
+    engine.folder_taken_back();
+    let req2 = send_now("msg_folder");
+    let worker = std::thread::spawn({
+        let engine = Arc::clone(&engine);
+        let req = req2.clone();
+        move || engine.control(&req)
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(sent.lock().unwrap().is_empty(), "SendNow must not reach outdated gen 2: {:?}", *sent.lock().unwrap());
+    engine.give_back(hold2);
+    assert_eq!(worker.join().unwrap(), Ok(()));
+    let recorded = std::mem::take(&mut *sent.lock().unwrap());
+    assert_eq!(recorded.len(), 1, "sent once: {recorded:?}");
+    assert!(recorded[0].0 > gen2 && recorded[0].1 == req2, "{recorded:?}");
+
+    // 3. Engine gen 3 is already Stopping: SendNow waits for gen 4 and runs once.
+    let gen3 = engine.running_generation().unwrap();
+    let gate = Arc::new(StepGate::default());
+    *activator.stop_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    engine.end_running(EngineDemand::user("conversation.send"));
+    gate.wait_entered(1);
+    let req3 = send_now("msg_stopping");
+    let worker = std::thread::spawn({
+        let engine = Arc::clone(&engine);
+        let req = req3.clone();
+        move || engine.control(&req)
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(sent.lock().unwrap().is_empty(), "SendNow must not reach stopping gen 3");
+    *activator.stop_gate.lock().unwrap() = None;
+    gate.open();
+    assert_eq!(worker.join().unwrap(), Ok(()));
+    let recorded = std::mem::take(&mut *sent.lock().unwrap());
+    assert_eq!(recorded.len(), 1, "sent once: {recorded:?}");
+    assert!(recorded[0].0 > gen3 && recorded[0].1 == req3, "{recorded:?}");
 }

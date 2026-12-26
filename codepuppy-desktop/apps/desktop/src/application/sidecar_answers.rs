@@ -15,7 +15,7 @@
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, TryLockError, Weak};
+use std::sync::{Condvar, Weak};
 use std::time::{Duration, Instant};
 
 use codepuppy_automation::{CloudJobState, LinkedCloudJob};
@@ -399,15 +399,21 @@ impl SidecarAnswers {
         Self { delegated, ..self }
     }
 
-    /// The credentials of the installed packages as they count now, from memory. `None` as long as a staged
-    /// start has not read them: they are unknown then, and not none.
+    /// The credentials of the installed packages as they count now. `None` while a staged start has
+    /// not read them, the ledger is unreadable, or an enabled package secret still waits on the key store.
     pub fn package_credentials(&self) -> Option<Vec<PackageCredential>> {
-        let due = match self.packages.restore.due.try_lock() {
-            Ok(due) => *due,
-            Err(TryLockError::Poisoned(due)) => *due.into_inner(),
-            Err(TryLockError::WouldBlock) => true,
-        };
-        (!due).then(|| self.credentials.held())
+        if self.packages.restore.due.try_lock().map_or(true, |due| *due) {
+            return None;
+        }
+        if let Some(host) = self.packages.host.upgrade() {
+            let plan = host.lock().unwrap_or_else(PoisonError::into_inner).plan_secret_opens();
+            if let Some(plan) = plan {
+                host.lock().unwrap_or_else(PoisonError::into_inner).apply_secret_opens(plan.run());
+            }
+            let view = host.lock().unwrap_or_else(PoisonError::into_inner).view();
+            (!view.is_unreadable && !view.key_store_unavailable).then_some(())?;
+        }
+        Some(self.credentials.held())
     }
 
     /// The connectors that are on, with what each is started from. Waits for a staged start to read them.
@@ -706,9 +712,8 @@ impl SidecarAnswers {
         request: &CloudCallRequest,
     ) -> (CloudCallReply, Option<RequestId>) {
         // The cloud domain sends and records on this thread.
-        let called =
+        let EngineCloudCall { reply, news, credentials_moved, handover } =
             admitted.answering(|| self.cloud.call_for(engine.generation, request_id, engine.account_epoch, request));
-        let EngineCloudCall { reply, news, credentials_moved, handover } = called;
         if let Some(news) = news
             && admitted.is_current()
         {
@@ -729,13 +734,12 @@ impl SidecarAnswers {
         // What could not be written stays part of the state and is written with the next change.
         match news {
             JobNews::Accepted(job) => {
-                let Ok(session) = SessionId::new(session) else { return };
-                let job = LinkedCloudJob { job, state: CloudJobState::Queued, steps: None };
-                host.record_cloud_job(&session, job, ids, clock).ok();
+                if let Ok(session) = SessionId::new(session) {
+                    let linked = LinkedCloudJob { job, state: CloudJobState::Queued, steps: None };
+                    drop(host.record_cloud_job(&session, linked, ids, clock));
+                }
             }
-            JobNews::Status(status) => {
-                host.record_cloud_progress(&linked(&status), ids, clock).ok();
-            }
+            JobNews::Status(status) => drop(host.record_cloud_progress(&linked(&status), ids, clock)),
         }
         self.notes.automations.store(true, Ordering::SeqCst);
     }
@@ -789,11 +793,11 @@ impl HostCore {
     /// Shows what engines were told since the last look. Returns whether anything changed already.
     pub(super) fn show_answered(&mut self) -> bool {
         self.reread_ledgers();
-        let account = self.cloud.answered().account.swap(false, Ordering::SeqCst);
-        if account {
+        let moved = self.cloud.answered().account.swap(false, Ordering::SeqCst);
+        if moved {
             self.publish_account();
         }
-        account
+        moved
     }
 
     /// Reads the ledgers again that are not what the windows show any more, each on its own lane and in
@@ -801,7 +805,6 @@ impl HostCore {
     pub(super) fn reread_ledgers(&mut self) -> bool {
         let notes = Arc::clone(self.cloud.answered());
         if notes.extensions.swap(false, Ordering::SeqCst) {
-            // A lane that is full is asked again.
             notes.extensions.fetch_or(!self.reread_extensions(), Ordering::SeqCst);
         }
         if notes.automations.swap(false, Ordering::SeqCst) {

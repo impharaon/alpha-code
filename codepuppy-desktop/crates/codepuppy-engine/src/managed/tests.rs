@@ -1031,7 +1031,8 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
         stdout: child.take_stdout().unwrap(),
         stderr: child.take_stderr().unwrap(),
     };
-    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone()).unwrap();
+    let groups = child.group_tracker();
+    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone(), groups).unwrap();
     link.start(&launch.command).unwrap();
     eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
     // Closes the engine's input, as the end of this process would.
@@ -1848,4 +1849,375 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
     assert!(matches!(report.process, StopOutcome::AlreadyExited(status) if status.success()), "{report:?}");
     assert!(!group_runs(process.pid()) && !listens(&engine));
+}
+
+struct NodeProcessGuard {
+    node: PathBuf,
+    pid: u32,
+}
+
+impl Drop for NodeProcessGuard {
+    fn drop(&mut self) {
+        if self.pid > 0 {
+            let script = format!(
+                "try {{ process.kill(-{}, 'SIGKILL') }} catch {{}} try {{ process.kill({}, 'SIGKILL') }} catch {{}}",
+                self.pid, self.pid
+            );
+            let _ = Command::new(&self.node).args(["--eval", &script]).output();
+        }
+    }
+}
+
+fn port_open(port: u16) -> bool {
+    std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+fn within(limit: Duration, what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} did not happen within {limit:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn node_pid_alive(node: &Path, pid: u32) -> bool {
+    let script = format!(
+        "try {{ process.kill({pid}, 0); process.exit(0) }} catch (e) {{ process.exit(e && e.code === 'ESRCH' ? 1 : 0) }}"
+    );
+    Command::new(node).args(["--eval", &script]).status().is_ok_and(|s| s.success())
+}
+
+/// Connectors, plug-in hosts and shell commands run in detached process groups below the engine.
+/// Across planned end (including a launcher that already exited leaving a grandchild in its own
+/// group), crash and silence they are asked first and killed after the engine's own grace period
+/// if they ignore it, while unrelated processes stay untouched. Uses cross-platform Node doubles.
+#[test]
+fn an_engine_ending_ends_its_detached_child_and_grandchild_first_asked_then_killed() {
+    let bench = Bench::new("descendants");
+    let node = on_path("node");
+    let is_unix = std::env::consts::FAMILY == "unix";
+    let mut bystander = Command::new(&node).args(["--eval", "setInterval(() => {}, 60_000)"]).spawn().unwrap();
+
+    // First prove a launcher that spawns a grandchild in its own group and exits before stop.
+    {
+        let case_dir = bench.root.join("launcher-exited-first");
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let pids_path = case_dir.join("pids.json");
+        let grand_term = case_dir.join("grand-term");
+        let grand_file = case_dir.join("grand.mjs");
+        std::fs::write(
+            &grand_file,
+            format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({grand_term:?}, 'term'); process.exit(0) }})\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => {{\n\
+                   const tmp = {pids_path:?} + '.tmp'\n\
+                   writeFileSync(tmp, JSON.stringify({{ child: Number(process.env.CHILD_PID), grand: process.pid, grandPort: srv.address().port }}))\n\
+                   renameSync(tmp, {pids_path:?})\n\
+                 }})\n\
+                 setInterval(() => {{}}, 60_000)"
+            ),
+        )
+        .unwrap();
+        let child_file = case_dir.join("child.mjs");
+        std::fs::write(
+            &child_file,
+            format!(
+                "import {{ existsSync }} from 'node:fs'\n\
+                 import {{ spawn }} from 'node:child_process'\n\
+                 spawn(process.execPath, [{grand_file:?}], {{ detached: true, stdio: 'ignore', env: {{ ...process.env, CHILD_PID: String(process.pid) }} }}).unref()\n\
+                 const poll = () => existsSync({pids_path:?}) ? process.exit(0) : setTimeout(poll, 10)\n\
+                 poll()"
+            ),
+        )
+        .unwrap();
+        let entry = bench.entry(&format!(
+            "import {:?}\n\
+             import {{ spawn }} from 'node:child_process'\n\
+             process.parentPort.on('message', ({{ data }}) => {{\n\
+               if (data.told === 'spawn-tree') spawn(process.execPath, [{child_file:?}], {{ detached: true, stdio: 'ignore' }}).unref()\n\
+             }})",
+            format!("file://{}", fixture("protocol-engine.mjs").display()),
+        ));
+        let spec = ManagedEngineSpec { generation: EngineGeneration::new(100), entry, ..bench.spec() };
+        let started = bench.supervisor.start(&spec).unwrap();
+        tell(&started.process, "spawn-tree", None);
+        eventually("grandchild listening", || pids_path.is_file());
+        let pids: Value = serde_json::from_slice(&std::fs::read(&pids_path).unwrap()).unwrap();
+        let child_pid = pids["child"].as_u64().unwrap() as u32;
+        let grand_pid = pids["grand"].as_u64().unwrap() as u32;
+        let grand_port = pids["grandPort"].as_u64().unwrap() as u16;
+        let _child_guard = NodeProcessGuard { node: node.clone(), pid: child_pid };
+        let _grand_guard = NodeProcessGuard { node: node.clone(), pid: grand_pid };
+        eventually("launcher exited before stop", || !node_pid_alive(&node, child_pid));
+        assert!(port_open(grand_port), "grandchild still runs after launcher exited");
+
+        let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
+        assert!(report.is_released(), "launcher-exited-first: {report:?}");
+        within(Duration::from_secs(5), "grandchild ended", || {
+            !port_open(grand_port) && !node_pid_alive(&node, grand_pid)
+        });
+        if is_unix {
+            assert_eq!(std::fs::read_to_string(&grand_term).unwrap_or_default(), "term");
+        }
+        assert!(bystander.try_wait().unwrap().is_none(), "bystander untouched");
+    }
+
+    let mut generation = 100u64;
+    for ending in ["planned", "crash", "silent"] {
+        for stubborn in [false, true] {
+            generation += 1;
+            let case_dir = bench.root.join(format!("{ending}-{stubborn}"));
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let pids_path = case_dir.join("pids.json");
+            let child_term = case_dir.join("child-term");
+            let grand_term = case_dir.join("grand-term");
+            let grand_js = format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({grand_term:?}, 'term'); if (!{stubborn}) process.exit(0) }})\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => {{\n\
+                   const tmp = {pids_path:?} + '.tmp'\n\
+                   writeFileSync(tmp, JSON.stringify({{\n\
+                     child: Number(process.env.CHILD_PID),\n\
+                     childPort: Number(process.env.CHILD_PORT),\n\
+                     grandchild: process.pid,\n\
+                     grandPort: srv.address().port,\n\
+                   }}))\n\
+                   renameSync(tmp, {pids_path:?})\n\
+                 }})\n\
+                 setInterval(() => {{}}, 60_000)"
+            );
+            let grand_file = case_dir.join("grand.mjs");
+            std::fs::write(&grand_file, grand_js).unwrap();
+            let child_js = format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ spawn }} from 'node:child_process'\n\
+                 import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => {{ writeFileSync({child_term:?}, 'term'); if (!{stubborn}) process.exit(0) }})\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => {{\n\
+                   spawn(process.execPath, [{grand_file:?}], {{\n\
+                     stdio: 'ignore',\n\
+                     env: {{ ...process.env, CHILD_PID: String(process.pid), CHILD_PORT: String(srv.address().port) }},\n\
+                   }})\n\
+                 }})\n\
+                 setInterval(() => {{}}, 60_000)"
+            );
+            let child_file = case_dir.join("child.mjs");
+            std::fs::write(&child_file, child_js).unwrap();
+            let entry = bench.entry(&format!(
+                "import {:?}\n\
+                 import {{ spawn }} from 'node:child_process'\n\
+                 process.parentPort.on('message', ({{ data }}) => {{\n\
+                   if (data.told === 'spawn-tree') spawn(process.execPath, [{child_file:?}], {{ detached: true, stdio: 'ignore' }}).unref()\n\
+                 }})",
+                format!("file://{}", fixture("protocol-engine.mjs").display()),
+            ));
+            let spec = ManagedEngineSpec { generation: EngineGeneration::new(generation), entry, ..bench.spec() };
+            let started = bench.supervisor.start(&spec).unwrap();
+            tell(&started.process, "spawn-tree", None);
+            eventually("child and grandchild wrote pids", || pids_path.is_file());
+            let pids: Value = serde_json::from_slice(&std::fs::read(&pids_path).unwrap()).unwrap();
+            let child_pid = pids["child"].as_u64().unwrap() as u32;
+            let child_port = pids["childPort"].as_u64().unwrap() as u16;
+            let grand_pid = pids["grandchild"].as_u64().unwrap() as u32;
+            let grand_port = pids["grandPort"].as_u64().unwrap() as u16;
+            let _child_guard = NodeProcessGuard { node: node.clone(), pid: child_pid };
+            let _grand_guard = NodeProcessGuard { node: node.clone(), pid: grand_pid };
+            assert_ne!(child_pid, started.process.pid());
+            assert!(port_open(child_port) && port_open(grand_port), "{ending}/{stubborn}: both run");
+
+            let before_lost = lock(&bench.host.lost).len();
+            let begun = Instant::now();
+            match ending {
+                "planned" => {
+                    let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
+                    assert!(report.is_released(), "{ending}/{stubborn}: {report:?}");
+                }
+                "crash" => {
+                    assert!(started.connection.send(&EngineRequest::get(&["test", "exit"])).is_err());
+                    eventually("crash reported", || lock(&bench.host.lost).len() > before_lost);
+                }
+                "silent" => {
+                    let asking = thread::spawn({
+                        let connection = started.connection.clone();
+                        move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+                    });
+                    eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+                    started.process.give_up();
+                    eventually("silence reported", || lock(&bench.host.lost).len() > before_lost);
+                    assert!(asking.join().unwrap());
+                }
+                _ => unreachable!(),
+            }
+            let elapsed = begun.elapsed();
+            assert!(!listens(&started.connection), "{ending}/{stubborn}: engine gone");
+            eventually("detached child ended", || !port_open(child_port) && !node_pid_alive(&node, child_pid));
+            eventually("grandchild ended", || !port_open(grand_port) && !node_pid_alive(&node, grand_pid));
+            if is_unix {
+                assert_eq!(
+                    std::fs::read_to_string(&child_term).unwrap_or_default(),
+                    "term",
+                    "{ending}/{stubborn}: child must receive SIGTERM first"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&grand_term).unwrap_or_default(),
+                    "term",
+                    "{ending}/{stubborn}: grandchild must receive SIGTERM first"
+                );
+                if stubborn {
+                    assert!(
+                        elapsed >= TERMINATE_GRACE,
+                        "{ending}/{stubborn}: stubborn descendants must get engine grace ({elapsed:?})"
+                    );
+                }
+            }
+            assert!(bystander.try_wait().unwrap().is_none(), "{ending}/{stubborn}: unrelated process untouched");
+        }
+    }
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+}
+
+#[test]
+fn when_the_desktop_dies_detached_descendants_are_asked_first_whether_the_engine_stops_or_stands_still() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    let bench = Bench::new("desktop-dies-descendants");
+    let node = on_path("node");
+
+    for mode in ["responsive-exit", "frozen-loop"] {
+        let dir = bench.root.join(mode);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pids_file = dir.join("pids.json");
+        let polite_note = dir.join("polite-note");
+        let stubborn_note = dir.join("stubborn-note");
+        let polite_js = dir.join("polite.mjs");
+        std::fs::write(
+            &polite_js,
+            format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => setTimeout(() => {{ writeFileSync({polite_note:?}, 'drained'); process.exit(0) }}, 60))\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => console.log(srv.address().port))\n\
+                 setInterval(() => {{}}, 60_000)"
+            ),
+        )
+        .unwrap();
+        let stubborn_js = dir.join("stubborn.mjs");
+        std::fs::write(
+            &stubborn_js,
+            format!(
+                "import {{ createServer }} from 'node:net'\n\
+                 import {{ writeFileSync }} from 'node:fs'\n\
+                 process.on('SIGTERM', () => writeFileSync({stubborn_note:?}, 'asked'))\n\
+                 const srv = createServer()\n\
+                 srv.listen(0, '127.0.0.1', () => console.log(srv.address().port))\n\
+                 setInterval(() => {{}}, 60_000)"
+            ),
+        )
+        .unwrap();
+        let body = if mode == "responsive-exit" {
+            "process.parentPort.on('message', ({ data }) => { if (data?.type === 'stop') setImmediate(() => process.exit(0)) })\n\
+             setInterval(() => {}, 60_000)"
+        } else {
+            "for (;;);"
+        };
+        let entry = bench.entry(&format!(
+            "import {{ spawn }} from 'node:child_process'\n\
+             import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+             function start(script) {{\n\
+               return new Promise((resolve) => {{\n\
+                 const c = spawn(process.execPath, [script], {{ detached: true, stdio: ['ignore', 'pipe', 'ignore'] }})\n\
+                 c.stdout.once('data', (chunk) => {{ c.stdout.destroy(); c.unref(); resolve({{ pid: c.pid, port: Number(String(chunk).trim()) }}) }})\n\
+               }})\n\
+             }}\n\
+             const polite = await start({polite_js:?})\n\
+             const stubborn = await start({stubborn_js:?})\n\
+             writeFileSync({pids_file:?} + '.tmp', JSON.stringify({{ leader: process.pid, polite, stubborn }}))\n\
+             renameSync({pids_file:?} + '.tmp', {pids_file:?})\n\
+             {body}"
+        ));
+        let mut desktop = RawBridge::under_a_desktop_of_its_own(&entry);
+        eventually("engine spawned detached groups", || pids_file.is_file());
+        let pids: Value = serde_json::from_slice(&std::fs::read(&pids_file).unwrap()).unwrap();
+        let leader = pids["leader"].as_u64().unwrap() as u32;
+        let polite_pid = pids["polite"]["pid"].as_u64().unwrap() as u32;
+        let polite_port = pids["polite"]["port"].as_u64().unwrap() as u16;
+        let stubborn_pid = pids["stubborn"]["pid"].as_u64().unwrap() as u32;
+        let stubborn_port = pids["stubborn"]["port"].as_u64().unwrap() as u16;
+        let _g_leader = NodeProcessGuard { node: node.clone(), pid: leader };
+        let _g_polite = NodeProcessGuard { node: node.clone(), pid: polite_pid };
+        let _g_stubborn = NodeProcessGuard { node: node.clone(), pid: stubborn_pid };
+        assert!(port_open(polite_port) && port_open(stubborn_port));
+
+        let _ = desktop.child.kill();
+        let _ = desktop.child.wait();
+        drop(desktop.child.stdin.take());
+
+        within(Duration::from_secs(5), &format!("{mode}: polite child drained"), || !node_pid_alive(&node, polite_pid));
+        within(Duration::from_secs(5), &format!("{mode}: stubborn child killed after grace"), || {
+            !node_pid_alive(&node, stubborn_pid)
+        });
+        within(Duration::from_secs(5), &format!("{mode}: engine ended"), || !node_pid_alive(&node, leader));
+        assert_eq!(
+            std::fs::read_to_string(&polite_note).unwrap_or_default(),
+            "drained",
+            "{mode}: polite detached child must finish draining on SIGTERM before cleaner exits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&stubborn_note).unwrap_or_default(),
+            "asked",
+            "{mode}: stubborn detached child must be asked with SIGTERM before SIGKILL"
+        );
+    }
+}
+
+#[test]
+fn more_than_256_detached_groups_are_tracked_and_ended_groups_leave_the_record() {
+    if std::env::consts::FAMILY != "unix" {
+        return;
+    }
+    let bench = Bench::new("over-256-groups");
+    let node = on_path("node");
+    let pids_file = bench.root.join("pids.json");
+    let entry = bench.entry(&format!(
+        "import {{ spawn }} from 'node:child_process'\n\
+         import {{ renameSync, writeFileSync }} from 'node:fs'\n\
+         for (let i = 0; i < 40; i += 1) {{\n\
+           const transient = spawn('/usr/bin/true', [], {{ detached: true, stdio: 'ignore' }})\n\
+           await new Promise((resolve) => transient.once('close', resolve))\n\
+         }}\n\
+         const live = []\n\
+         for (let i = 0; i < 265; i += 1) {{\n\
+           const c = spawn('/bin/sleep', ['30'], {{ detached: true, stdio: 'ignore' }})\n\
+           c.unref()\n\
+           live.push(c.pid)\n\
+         }}\n\
+         writeFileSync({pids_file:?} + '.tmp', JSON.stringify({{ leader: process.pid, live }}))\n\
+         renameSync({pids_file:?} + '.tmp', {pids_file:?})\n\
+         for (;;);"
+    ));
+    let mut desktop = RawBridge::under_a_desktop_of_its_own(&entry);
+    eventually("265 detached groups running", || pids_file.is_file());
+    let pids: Value = serde_json::from_slice(&std::fs::read(&pids_file).unwrap()).unwrap();
+    let leader = pids["leader"].as_u64().unwrap() as u32;
+    let live: Vec<u32> = pids["live"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    assert_eq!(live.len(), 265);
+    let _g_leader = NodeProcessGuard { node: node.clone(), pid: leader };
+    let _guards: Vec<_> = live.iter().map(|&pid| NodeProcessGuard { node: node.clone(), pid }).collect();
+
+    let _ = desktop.child.kill();
+    let _ = desktop.child.wait();
+    drop(desktop.child.stdin.take());
+
+    within(Duration::from_secs(5), "all 265 detached groups ended with desktop", || {
+        !node_pid_alive(&node, leader) && live.iter().all(|&pid| !node_pid_alive(&node, pid))
+    });
 }

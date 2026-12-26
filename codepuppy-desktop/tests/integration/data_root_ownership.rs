@@ -156,7 +156,7 @@ struct Played {
     /// How many hosts this process composed.
     hosts: Rc<Cell<usize>>,
     host: Rc<RefCell<Option<DesktopHost>>>,
-    engine: RefCell<Option<Arc<ManagedEngineActivator>>>,
+    engine: RefCell<Option<(Arc<ManagedEngineActivator>, DesktopHost)>>,
     /// What the test tells it.
     asked: Receiver<String>,
     /// It was told to clear its data.
@@ -319,7 +319,7 @@ impl Played {
             let folder = host.chat(shell.window()).map(|chat| chat.directory.as_str().to_owned());
             json!({ "folder": folder, "memory": host.settings_section(shell.window()) == Some(SettingsSectionTab::Memory) })
         });
-        let engine = self.engine.borrow().as_ref().and_then(|engine| engine.process(EnginePurpose::Interactive));
+        let engine = self.engine.borrow().as_ref().and_then(|(engine, _)| engine.process(EnginePurpose::Interactive));
         json!({
             "hosts": self.hosts.get(),
             "windows": windows.collect::<Vec<Value>>(),
@@ -332,11 +332,37 @@ impl Played {
     }
 
     fn start_engine(&self, instance: &RunningInstance) {
+        use codepuppy_desktop::composition::account_link::AccountLink;
+        use codepuppy_desktop::composition::engine::EngineLossWatcher;
+        use codepuppy_desktop::runtime::RuntimeDiagnostics;
+
+        struct NoopWatcher;
+        impl EngineLossWatcher for NoopWatcher {
+            fn engine_lost(&self, _: EngineGeneration) {}
+        }
+
         let layout = codepuppy_storage::resolve_data_layout(&self.root.layout()).unwrap();
         let home = Some(self.outside.folder.path.join("home"));
         let config = ManagedEngineConfig { home, ..ManagedEngineConfig::bundled(&layout) };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let engine = ManagedEngineActivator::new(&self.root.layout(), &roots, config, instance.ownership()).unwrap();
+        let aux_root = TempRoot::new("ownership-aux-ports", BuildChannel::Dev);
+        let aux_outside = Outside::new(CountingEngine::managed());
+        let aux_composed = compose_for_profile(
+            CompositionProfile::Production,
+            &aux_root.layout(),
+            &roots,
+            aux_outside.seams(),
+            aux_root.claim(),
+        )
+        .unwrap();
+        let egress = aux_composed.environment.egress.clone().unwrap();
+        let aux_host = aux_composed.desktop_host(aux_outside.config());
+        engine.watch_losses(Arc::new(NoopWatcher));
+        engine.report_to(Arc::new(RuntimeDiagnostics::default()));
+        engine.answer_with(aux_host.sidecar_answers());
+        engine.leave_through(egress);
+        engine.call_models_as(Arc::new(AccountLink::default()));
         let start = EngineStart {
             purpose: EnginePurpose::Interactive,
             account_epoch: AccountEpoch::new(1),
@@ -344,7 +370,7 @@ impl Played {
             cancel: CancelFlag::default(),
         };
         engine.activate_engine(&start).unwrap();
-        *self.engine.borrow_mut() = Some(Arc::new(engine));
+        *self.engine.borrow_mut() = Some((Arc::new(engine), aux_host));
     }
 
     fn hourly(&self) -> AutomationTask {

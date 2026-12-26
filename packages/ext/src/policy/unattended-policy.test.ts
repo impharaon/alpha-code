@@ -474,15 +474,19 @@ it.effect("P0-3: 用户永久允许的目录经符号链接被无人值守自动
     const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "cp-unattended-symlink-")))
     try {
       const realDir = path.join(scratch, "real-private")
+      const unapprovedDir = path.join(scratch, "unapproved-outside")
       const linkDir = path.join(scratch, "link-out")
+      const escapeLinkDir = path.join(scratch, "link-escape")
       mkdirSync(realDir, { recursive: true })
+      mkdirSync(unapprovedDir, { recursive: true })
       symlinkSync(realDir, linkDir)
+      symlinkSync(unapprovedDir, escapeLinkDir)
 
       const location = yield* Location.Service
       const plugins = yield* Plugin.Service
       const state = createUnattendedState()
       const account = publishPolicyAccount("unattended-symlink")
-      const rulesFile = capabilityRulesFile(tryCodePuppyBootstrap()!.paths.globalRoot)
+      const rulesFile = capabilityRulesFile(tryCodePuppyBootstrap()!.paths.userData)
       mkdirSync(path.dirname(rulesFile), { recursive: true })
       writeFileSync(
         rulesFile,
@@ -511,12 +515,14 @@ it.effect("P0-3: 用户永久允许的目录经符号链接被无人值守自动
             ctx,
             state,
             async () => undefined,
+            undefined,
+            undefined,
             async (req) => ({
               revision: 1,
               targets: req.targets.map((target) => ({
                 absolute: target.absolute,
                 outcome: "writable" as const,
-                realDirectory: realDir,
+                realDirectory: target.directory === linkDir ? realDir : unapprovedDir,
                 kind: "directory" as const,
               })),
             }),
@@ -552,6 +558,23 @@ it.effect("P0-3: 用户永久允许的目录经符号链接被无人值守自动
         })
         .pipe(Effect.exit)
       expect(Exit.isSuccess(outcome)).toBe(true)
+
+      const escaped = yield* permission
+        .assert({
+          sessionID: session.id,
+          agent: "build",
+          action: "external_directory",
+          resources: [`${escapeLinkDir}/*`],
+          save: [`${escapeLinkDir}/*`],
+          metadata: {
+            directoryAccess: {
+              access: "write",
+              targets: [{ absolute: `${escapeLinkDir}/report.md`, directory: escapeLinkDir }],
+            },
+          },
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(escaped)).toBe(true)
     } finally {
       rmSync(scratch, { recursive: true, force: true })
     }

@@ -1332,7 +1332,8 @@ fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everyth
     let alpha = key("pkg.alpha", &LedgerScope::Global);
     let snapshot_manifest = |manifest: u8, rt: u8| {
         let mut pkg = install("pkg.alpha", LedgerScope::Global, manifest);
-        pkg.manifest_json = String::from(r#"{"id":"pkg.alpha","provider":"acme","name":"Alpha","entries":[]}"#);
+        pkg.manifest_json =
+            String::from(r#"{"id":"pkg.alpha","provider":"acme","name":"Alpha","entries":[],"secrets":[]}"#);
         pkg.components = Vec::new();
         let mut plugin = component(LedgerComponentKind::HostPlugin, "plug", rt);
         plugin.policy_resources_json = Some(String::from("{}"));

@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResourceRef, WorkspaceId};
 use codepuppy_contracts::primitives::EpochFence;
-use codepuppy_preview::ResolvedLocation;
+use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadPort, ReadGrant, ResolvedLocation};
 
 use super::*;
+use crate::preview_read::PlatformPreviewReader;
 
 /// A fresh directory under the system temp directory, removed on drop.
 struct Scratch(PathBuf);
@@ -117,12 +118,12 @@ fn a_symlink_swapped_in_after_authorisation_reads_nothing() {
     std::os::unix::fs::symlink(&secret, &file).unwrap();
     assert_eq!(reader.read_chunks(&authorised), Err(PreviewReadError::NotContained));
 
-    // To another file inside the root.
+    // To another file inside the root: stays readable (decided 12-25).
     let other = scratch.path().join("other.txt");
     std::fs::write(&other, b"other").unwrap();
     std::fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(&other, &file).unwrap();
-    assert_eq!(reader.read_chunks(&authorised), Err(PreviewReadError::NotContained));
+    assert_eq!(reader.read_chunks(&authorised).unwrap().concat(), b"other");
 
     // A FIFO is never opened.
     std::fs::remove_file(&file).unwrap();
@@ -812,7 +813,7 @@ fn repro_20000_untracked_files_budget_caps_opens_and_does_not_block_other_action
         res_tx.send((listed, opens)).unwrap();
     }))
     .unwrap();
-    started_rx.recv().unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).expect("changes worker did not start");
     let queued_at = Instant::now();
     let (wait_tx, wait_rx) = std::sync::mpsc::channel();
     tx.send(Box::new(move || {
@@ -821,8 +822,8 @@ fn repro_20000_untracked_files_budget_caps_opens_and_does_not_block_other_action
     }))
     .unwrap();
     drop(tx);
-    let (listed, opens) = res_rx.recv().unwrap();
-    let (kept_bytes, waited) = wait_rx.recv().unwrap();
+    let (listed, opens) = res_rx.recv_timeout(Duration::from_secs(30)).expect("changes timed out");
+    let (kept_bytes, waited) = wait_rx.recv_timeout(Duration::from_secs(10)).expect("queued read timed out");
     worker.join().unwrap();
     assert_eq!(kept_bytes, b"kept\n");
     assert_eq!(listed.len(), 20_000, "no file may be missing from the changes list");

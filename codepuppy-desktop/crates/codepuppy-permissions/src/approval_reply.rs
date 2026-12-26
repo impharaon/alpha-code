@@ -8,7 +8,10 @@ use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp}
 use crate::DomainError;
 use crate::egress_documents::EgressSite;
 use crate::fingerprint::{ApprovalAction, ApprovalFacts};
-use crate::rules::{CapabilityRule, SavedAt, capability_rules_from_save, persistable_rules_for_call};
+use crate::rules::{
+    CapabilityRule, EXTERNAL_DIRECTORY_ACTION, EXTERNAL_DIRECTORY_READ_ACTION, SavedAt, capability_rules_from_save,
+    persistable_rules_for_call,
+};
 use crate::tool_policy::{ToolPolicyRecord, ToolPolicySelector, ToolPolicyState};
 
 /// The engine's approval replies. A persistent scope never reaches the engine as `always`.
@@ -41,6 +44,9 @@ pub struct RememberBasis {
     pub save: Vec<String>,
     /// Present for identity-axis requests (`metadata.policy` is an object).
     pub policy: Option<PolicyBasis>,
+    /// True when `metadata.directoryAccess.access == "write"`. A write request without verified
+    /// `target_identity` is never saved as a read grant or through `request.save`.
+    pub directory_write: bool,
 }
 
 /// The one plan for what "always allow" saves for an approval card.
@@ -92,6 +98,25 @@ pub fn remember_plan(
                 return None;
             }
             return persistable_rules_for_call(facts, saved_at).ok().map(RememberPlan::CapabilityRules);
+        }
+        if basis.action == EXTERNAL_DIRECTORY_ACTION {
+            if basis.directory_write || basis.save.is_empty() {
+                return None;
+            }
+            let wildcard_only = |resource: &String| {
+                resource.chars().all(|ch| ch == '*' || ch == '?' || ch.is_whitespace())
+            };
+            if facts.normalized_resources.iter().any(wildcard_only) {
+                return None;
+            }
+            // Remember only what the card itself names (`facts.normalized_resources`), never a wider
+            // `request.save` root, and under `external_directory_read` so it never enters write fences.
+            return capability_rules_from_save(
+                EXTERNAL_DIRECTORY_READ_ACTION,
+                &facts.normalized_resources,
+                saved_at,
+            )
+            .map(RememberPlan::CapabilityRules);
         }
         return capability_rules_from_save(&basis.action, &basis.save, saved_at).map(RememberPlan::CapabilityRules);
     }
@@ -154,6 +179,7 @@ mod tests {
                 binding_digest,
                 directory: Some(String::from("/work/repo")),
             }),
+            directory_write: false,
         };
 
         // Identity-axis: local/remote MCP connector and cloud tool with policy + bindingDigest.
@@ -195,41 +221,122 @@ mod tests {
             None
         );
 
-        // Capability-axis: edit, reading outside, webfetch, subagent remember exact request.save.
-        for (call_facts, action, save) in [
-            (facts(ApprovalAction::Write, &["src/a.rs"]), "edit", vec![String::from("*")]),
-            (facts(ApprovalAction::Read, &["/outside/*"]), "external_directory", vec![String::from("/outside/*")]),
-            (facts(ApprovalAction::Read, &["/outside/a.txt"]), "read", vec![String::from("*")]),
+        // Capability-axis: edit, reading outside, webfetch, subagent remember what the card names.
+        for (call_facts, action, save, expected_action, expected_resource) in [
+            (facts(ApprovalAction::Write, &["src/a.rs"]), "edit", vec![String::from("*")], "edit", "*"),
+            (
+                facts(ApprovalAction::Read, &["/outside/sub/*"]),
+                "external_directory",
+                vec![String::from("/outside/*")],
+                "external_directory_read",
+                "/outside/sub/*",
+            ),
+            (facts(ApprovalAction::Read, &["/outside/a.txt"]), "read", vec![String::from("*")], "read", "*"),
             (
                 facts(ApprovalAction::Tool, &["https://example.com/docs"]),
                 "webfetch",
                 vec![String::from("https://example.com/*")],
+                "webfetch",
+                "https://example.com/*",
             ),
-            (facts(ApprovalAction::Tool, &["reviewer"]), "task", vec![String::from("reviewer")]),
+            (facts(ApprovalAction::Tool, &["reviewer"]), "task", vec![String::from("reviewer")], "task", "reviewer"),
         ] {
-            let basis = RememberBasis { action: action.to_owned(), save: save.clone(), policy: None };
+            let basis =
+                RememberBasis { action: action.to_owned(), save: save.clone(), policy: None, directory_write: false };
             let plan = remember_plan(&call_facts, Some(&basis), saved());
             let expected = vec![CapabilityRule::from(CapabilityGrant {
-                action: action.to_owned(),
-                resource: save[0].clone(),
+                action: expected_action.to_owned(),
+                resource: expected_resource.to_owned(),
                 exact: false,
                 saved_at: saved(),
             })];
             assert_eq!(plan, Some(RememberPlan::CapabilityRules(expected)), "{action}");
-            let empty_save = RememberBasis { action: action.to_owned(), save: Vec::new(), policy: None };
+            let empty_save =
+                RememberBasis { action: action.to_owned(), save: Vec::new(), policy: None, directory_write: false };
             assert_eq!(remember_plan(&call_facts, Some(&empty_save), saved()), None, "{action} empty save");
         }
+        // An unverified directory write (`directory_write: true` without `target_identity`) must never save as read.
+        let unverified_write = RememberBasis {
+            action: String::from("external_directory"),
+            save: vec![String::from("/outside/*")],
+            policy: None,
+            directory_write: true,
+        };
+        assert_eq!(
+            remember_plan(&facts(ApprovalAction::Tool, &["/outside/*"]), Some(&unverified_write), saved()),
+            None
+        );
         // A shell request whose save is explicitly empty cannot be remembered.
         let shell = facts(ApprovalAction::Shell { program: String::from("ls") }, &["ls"]);
         assert_eq!(
-            remember_plan(&shell, Some(&RememberBasis { action: "shell".into(), save: vec![], policy: None }), saved()),
+            remember_plan(
+                &shell,
+                Some(&RememberBasis { action: "shell".into(), save: vec![], policy: None, directory_write: false }),
+                saved()
+            ),
             None
         );
-        let shell_with_save = RememberBasis { action: "shell".into(), save: vec!["ls *".into()], policy: None };
+        let shell_with_save =
+            RememberBasis { action: "shell".into(), save: vec!["ls *".into()], policy: None, directory_write: false };
         let Some(RememberPlan::CapabilityRules(rules)) = remember_plan(&shell, Some(&shell_with_save), saved()) else {
             panic!("shell with save is rememberable");
         };
         assert_eq!(rules.len(), 1);
         assert!(matches!(&rules[0].selector, PolicySelector::Capability(grant) if grant.exact && grant.resource == "ls"));
+    }
+
+    #[test]
+    fn read_outside_always_allow_keeps_read_only_and_never_widens_to_save_root_or_fence() {
+        use crate::rules::{
+            AccountPartition, CapabilityRulesDocument, ExecutionContext, GovernanceMaterialized, LayerView,
+            PolicyInputs, PolicyPartition, PolicyVerdict, TierMode, WorkspacePartition, evaluate,
+        };
+        use codepuppy_contracts::entities::ProjectId;
+
+        // `file-access.ts:325-334` shows `/outside/sub/*` on the card, while widening `save` to the project root `/outside/*`.
+        let read_facts = facts(ApprovalAction::Read, &["/outside/sub/*"]);
+        let basis = RememberBasis {
+            action: String::from("external_directory"),
+            save: vec![String::from("/outside/*")],
+            policy: None,
+            directory_write: false,
+        };
+        let Some(RememberPlan::CapabilityRules(rules)) = remember_plan(&read_facts, Some(&basis), saved()) else {
+            panic!("external read with save must be rememberable");
+        };
+        assert_eq!(rules.len(), 1);
+        let PolicySelector::Capability(grant) = &rules[0].selector else {
+            panic!("expected capability grant");
+        };
+        assert_eq!(
+            (grant.action.as_str(), grant.resource.as_str(), grant.exact),
+            ("external_directory_read", "/outside/sub/*", false),
+            "read-always must keep read-only action and exact card resource, never wider save root"
+        );
+
+        let project_a = PolicyPartition {
+            account: AccountPartition::Anonymous,
+            workspace: WorkspacePartition::Project { project_id: ProjectId::new("prj_a").unwrap() },
+        };
+        let mut doc = CapabilityRulesDocument::default();
+        doc.save(std::slice::from_ref(&project_a), &rules).unwrap();
+        assert!(doc.folders_of(&AccountPartition::Anonymous).is_empty(), "read grant must never enter engine fence");
+        assert!(doc.folders_in(std::slice::from_ref(&project_a)).is_empty(), "read grant must never enter terminal fence");
+
+        // Writing to the same folder must still ask, never be allowed by a read-always grant.
+        let project_rules = doc.rules_for(&project_a);
+        let inputs = PolicyInputs {
+            governance: &GovernanceMaterialized::Unmanaged,
+            session: &[],
+            project: LayerView::Rules(&project_rules),
+            user: LayerView::Absent,
+            tier: TierMode::RequestApproval,
+            context: ExecutionContext::Interactive,
+        };
+        let write = write_facts(target("/outside/sub", "/outside/sub", 1, 2));
+        assert!(
+            matches!(evaluate(&write, &inputs).verdict, PolicyVerdict::Ask(_)),
+            "write after read-always must still ask"
+        );
     }
 }

@@ -48,7 +48,9 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonica
 use codepuppy_permissions::free_writes::{OpenPlace, OpenWrites};
 use codepuppy_permissions::network_activity::RunningWork;
 use codepuppy_permissions::partitions::partitions_of;
-use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt};
+use codepuppy_permissions::rules::{
+    EXTERNAL_DIRECTORY_ACTION, EXTERNAL_DIRECTORY_READ_ACTION, ExecutionContext, RuleEffect, SavedAt,
+};
 use codepuppy_permissions::tool_policy::ToolPolicyRecord;
 use codepuppy_permissions::{
     Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService, RememberBasis,
@@ -536,7 +538,20 @@ impl ApprovalDesk {
                 && !matches!(pending.facts.action, ApprovalAction::Shell { .. })
                 && let Some(basis) = pending.remember.as_ref().filter(|basis| basis.policy.is_none())
             {
-                rules.remembers_action_in(&partitions, &basis.action, &pending.facts.normalized_resources)
+                if basis.action == EXTERNAL_DIRECTORY_ACTION {
+                    !basis.directory_write
+                        && (rules.remembers_action_in(
+                            &partitions,
+                            EXTERNAL_DIRECTORY_READ_ACTION,
+                            &pending.facts.normalized_resources,
+                        ) || rules.remembers_action_in(
+                            &partitions,
+                            EXTERNAL_DIRECTORY_ACTION,
+                            &pending.facts.normalized_resources,
+                        ))
+                } else {
+                    rules.remembers_action_in(&partitions, &basis.action, &pending.facts.normalized_resources)
+                }
             } else {
                 rules.remembers_in(&partitions, &pending.facts)
             }
@@ -2342,6 +2357,7 @@ mod tests {
                         binding_digest: dig.map(str::to_owned),
                         directory: Some(String::from("/work/repo")),
                     }),
+                    directory_write: false,
                 }),
             );
             desk.pending().last().unwrap().presented()

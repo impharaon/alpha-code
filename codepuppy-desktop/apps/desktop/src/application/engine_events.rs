@@ -1118,7 +1118,14 @@ fn remember_basis(asked: &EngineApproval) -> RememberBasis {
         binding_digest: asked.binding_digest().map(str::to_owned),
         directory: asked.policy_directory().map(str::to_owned),
     });
-    RememberBasis { action: asked.action.clone(), save: asked.save.clone(), policy }
+    let directory_write = asked.action == EXTERNAL_DIRECTORY_ACTION
+        && asked
+            .metadata
+            .get("directoryAccess")
+            .and_then(|access| access.get("access"))
+            .and_then(serde_json::Value::as_str)
+            == Some("write");
+    RememberBasis { action: asked.action.clone(), save: asked.save.clone(), policy, directory_write }
 }
 
 /// Everything below `folder`, as a request names it.
@@ -2813,7 +2820,7 @@ mod tests {
         let ext_read = serde_json::json!({
             "directoryAccess": {
                 "access": "read",
-                "targets": [{ "absolute": "/outside/notes.md", "directory": "/outside" }]
+                "targets": [{ "absolute": "/outside/sub/notes.md", "directory": "/outside/sub" }]
             }
         });
 
@@ -2888,11 +2895,12 @@ mod tests {
         settle(&host);
 
         // Capability-axis positive kinds: edit, reading outside, webfetch, subagent offer always allow,
-        // persist exact `request.save` entries, and match subsequent requests.
+        // persist what the card names (for reading outside, `external_directory_read` on card resources,
+        // never the wider `request.save` root), and match subsequent requests.
         engine.answers.lock().unwrap().clear();
         for (index, (action, resources, save, metadata)) in [
             ("edit", ["src/main.rs"].as_slice(), ["*"].as_slice(), serde_json::Value::Null),
-            ("external_directory", ["/outside/*"].as_slice(), ["/outside/*"].as_slice(), ext_read),
+            ("external_directory", ["/outside/sub/*"].as_slice(), ["/outside/*"].as_slice(), ext_read),
             ("webfetch", ["https://example.com/docs"].as_slice(), ["https://example.com/*"].as_slice(), serde_json::Value::Null),
             ("task", ["reviewer"].as_slice(), ["reviewer"].as_slice(), serde_json::Value::Null),
         ]
@@ -2907,7 +2915,7 @@ mod tests {
             settle(&host);
             assert_eq!(host.job_error(window), None, "{action} always allow must succeed");
 
-            // Exact `request.save` entry is stored and remembers the next matching call.
+            // Exact saved rule remembers the next matching call.
             let second = format!("per_cap_again_{index}");
             ask_from_with_save(&host, &engine, ("ses_1", &directory), &second, (action, resources, save, metadata), None);
             settle(&host);
@@ -2915,6 +2923,26 @@ mod tests {
             assert!(answered.contains(&(first, true)), "{action} first answered");
             assert!(answered.contains(&(second, true)), "{action} second auto-answered by saved rule");
         }
+        // Reading outside a sibling folder under the wider save root `/outside/*` must still ask!
+        let ext_sibling = serde_json::json!({
+            "directoryAccess": {
+                "access": "read",
+                "targets": [{ "absolute": "/outside/other/secret.md", "directory": "/outside/other" }]
+            }
+        });
+        ask_from_with_save(
+            &host,
+            &engine,
+            ("ses_1", &directory),
+            "per_cap_sibling",
+            ("external_directory", &["/outside/other/*"], &["/outside/*"], ext_sibling),
+            None,
+        );
+        settle(&host);
+        assert_eq!(host.pending_approvals().len(), 1, "sibling folder under wider save root must still ask");
+        host.run_command(window, Command::ApprovalDeny).unwrap();
+        settle(&host);
+
         let rules = host.core.borrow().approvals.policy().rules().unwrap();
         let saved: Vec<_> = rules
             .grants_in(&codepuppy_permissions::partitions::partitions_of(
@@ -2930,12 +2958,16 @@ mod tests {
             .collect();
         for expected in [
             (String::from("edit"), String::from("*"), false),
-            (String::from("external_directory"), String::from("/outside/*"), false),
+            (String::from("external_directory_read"), String::from("/outside/sub/*"), false),
             (String::from("webfetch"), String::from("https://example.com/*"), false),
             (String::from("task"), String::from("reviewer"), false),
         ] {
             assert!(saved.contains(&expected), "missing saved rule {expected:?} in {saved:?}");
         }
+        assert!(
+            rules.folders_of(&codepuppy_permissions::rules::AccountPartition::Anonymous).is_empty(),
+            "read-outside rule must never enter writable engine folders"
+        );
     }
 
     /// Item 10: `packages/ext/src/policy/risk.ts` (`metadata.codepuppyRisk`) is the single risk judge;

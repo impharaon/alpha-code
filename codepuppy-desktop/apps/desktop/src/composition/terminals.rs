@@ -425,4 +425,123 @@ pub(super) mod tests {
         assert!(a_writes_user, "project A terminal must write user-global granted folder");
         assert!(b_writes_user, "project B terminal must write user-global granted folder");
     }
+
+    /// Repair Item 1: "Always" on a read-outside card must never open the folder (or its wider `save` root)
+    /// for writing in a real macOS terminal fence or in another project's engine fence.
+    #[test]
+    fn read_outside_always_allow_never_opens_folder_for_writing_in_terminal_or_other_project_engine() {
+        use codepuppy_contracts::entities::{AccountEpoch, CanonicalToolId, EngineGeneration, ToolOrigin};
+        use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+        use codepuppy_permissions::partitions::partitions_of;
+        use codepuppy_permissions::{RememberBasis, RememberPlan, remember_plan};
+        use codepuppy_platform::OsSecretSource;
+        use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
+
+        if host_target() != HostTarget::MacOs {
+            return;
+        }
+        let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let make = "cd \"$1\" && cd \"$(mktemp -d ./cp-term-read-only.XXXXXX)\" && mkdir -p data project_a project_b outside_root/sub && pwd -P";
+        let base = PathBuf::from(sh(make, &beside).trim_end());
+        assert!(base.is_absolute() && base != beside);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                sh("rm -rf \"$1\"", &self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let [data, project_a, project_b, outside_root] =
+            ["data", "project_a", "project_b", "outside_root"].map(|name| base.join(name));
+        let outside_sub = outside_root.join("sub");
+
+        let root = DataRoot::new(data).unwrap();
+        let layout =
+            codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root }).unwrap();
+        let hardening = Arc::new(PlatformWriteHardening);
+        let policy = PolicyJsonStores::new(&layout, hardening.clone());
+        let projects = ProjectsFileStore::new(&layout, hardening);
+        let account = Arc::<AccountLink>::default();
+        let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+        let egress = Arc::new(EngineEgress::new(Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence)), None));
+
+        let dir_a = real(&project_a).unwrap();
+        let project_a_id = resolve_location(
+            &LexicalWorkspaces,
+            &DirectoryRequest { owner: ServerOwner::Managed, endpoint: None, raw: dir_a.as_str().to_owned() },
+            IdentityOptions::default(),
+        )
+        .unwrap()
+        .project_id()
+        .unwrap();
+        let real_sub = real(&outside_sub).unwrap();
+        let real_root = real(&outside_root).unwrap();
+        // Exact read-outside request shape (`file-access.ts:325-334`): card names `sub/*`, `save` widens to `outside_root/*`.
+        let read_facts = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin::read").unwrap(),
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::Tool,
+            normalized_resources: vec![format!("{}/*", real_sub.as_str())],
+            binding_evidence_digest: None,
+            workspace_directory: Some(dir_a),
+            target_identity: None,
+        };
+        let basis = RememberBasis {
+            action: String::from("external_directory"),
+            save: vec![format!("{}/*", real_root.as_str())],
+            policy: None,
+            directory_write: false,
+        };
+        let Some(RememberPlan::CapabilityRules(rules)) =
+            remember_plan(&read_facts, Some(&basis), SavedAt::parse("2026-12-25").unwrap())
+        else {
+            panic!("read-outside with save must be rememberable");
+        };
+        let parts_a = partitions_of(
+            &ApprovalScope::Project { project_id: project_a_id, workspace_key: String::from("wsp_a") },
+            None,
+            None,
+        );
+        policy.save_rules(&parts_a, &rules).unwrap();
+
+        // Another project's engine reads `policy.folders_of(&account)`: read-always must contribute zero writable folders.
+        assert!(
+            policy.folders_of(&AccountPartition::Anonymous).is_empty(),
+            "read-outside always-allow must never enter engine writable_roots"
+        );
+
+        let supervisor = terminals(layout, policy, projects, account, egress);
+        let open = |id: u64, dir: &Path| {
+            let lease = ResourceLease {
+                lease_id: LeaseId::new(id),
+                owner: LeaseOwner::Application,
+                generation: LeaseGeneration::new(1),
+            };
+            let spec = PtySessionSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: Vec::new(),
+                working_dir: dir.to_path_buf(),
+                env: vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+                size: PtySize { columns: 240, rows: 30 },
+            };
+            supervisor.open(&lease, &spec).unwrap()
+        };
+        let writes = |session, file: &Path| {
+            let line =
+                format!("(echo x >>'{}') 2>/dev/null && echo wrote=$((0+1)). || echo kept=$((0+1)).", file.display());
+            ask(&supervisor, session, &line, "=1.").contains("wrote=1.")
+        };
+
+        let term_a = open(1, &project_a);
+        let term_b = open(2, &project_b);
+        let a_writes_sub = writes(term_a, &outside_sub.join("leak-sub"));
+        let a_writes_root = writes(term_a, &outside_root.join("leak-root"));
+        let b_writes_sub = writes(term_b, &outside_sub.join("leak-b"));
+        assert_eq!(supervisor.shutdown(Instant::now() + LONG), 0);
+
+        assert!(!a_writes_sub, "project A terminal must NOT write into a read-only granted folder");
+        assert!(!a_writes_root, "project A terminal must NOT write into the wider save root either");
+        assert!(!b_writes_sub, "project B terminal must NOT write into project A's read-only granted folder");
+    }
 }

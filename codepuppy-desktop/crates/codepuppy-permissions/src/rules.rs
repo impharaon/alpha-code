@@ -171,8 +171,10 @@ fn placed_resources(facts: &ApprovalFacts) -> Vec<Option<String>> {
 
 /// The engine permission action of a shell command.
 pub const SHELL_ACTION: &str = "shell";
-/// The engine permission action of a path outside the workspace.
+/// The engine permission action of a folder opened outside the workspace for writing (enters the fence).
 pub const EXTERNAL_DIRECTORY_ACTION: &str = "external_directory";
+/// Saved capability rule action for reading a folder outside the workspace (never enters the write fence).
+pub const EXTERNAL_DIRECTORY_READ_ACTION: &str = "external_directory_read";
 
 /// When a grant was saved: an ISO 8601 date-time, kept as written.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -459,6 +461,13 @@ fn requested_resources(facts: &ApprovalFacts, action: &str) -> Option<Vec<Option
             if matches!(facts.action, ApprovalAction::Read | ApprovalAction::Write) {
                 resources.extend(placed_resources(facts));
             }
+            (!resources.is_empty()).then_some(resources)
+        }
+        EXTERNAL_DIRECTORY_READ_ACTION => {
+            if facts.target_identity.is_some() || !matches!(facts.action, ApprovalAction::Read) {
+                return None;
+            }
+            let resources = placed_resources(facts);
             (!resources.is_empty()).then_some(resources)
         }
         _ => None,

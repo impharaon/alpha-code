@@ -343,13 +343,20 @@ impl PermissionsService {
                     ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                     return Err(DomainError::FenceGrantFailed);
                 }
-                Err(MutationFailure::Ambiguous { .. }) => return Err(DomainError::FenceGrantUnconfirmed),
+                Err(MutationFailure::Ambiguous { .. }) => {
+                    // No reply reached the engine; clear the journal so Deny / Once stay accepted and a restart
+                    // never claims more than what reached the engine.
+                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
+                    return Err(DomainError::FenceGrantUnconfirmed);
+                }
             }
             if is_persistent(decision.scope) {
                 let saved_at = SavedAt::from_utc(clock.now_utc());
                 let rules: Vec<_> = directories.iter().map(|opened| folder_rule(opened, saved_at.clone())).collect();
                 if directory.persist_folder_rules(decision.scope, &rules).is_err() {
-                    // The fence grant cannot be withdrawn; a retry grants again and saves again first.
+                    // No reply reached the engine; clear the journal so Deny / Once stay accepted and a restart
+                    // never claims the unsaved decision.
+                    ports.record_decision_state(decision.request, &DecisionState::Cleared).ok();
                     return Err(DomainError::SaveFailed);
                 }
             }

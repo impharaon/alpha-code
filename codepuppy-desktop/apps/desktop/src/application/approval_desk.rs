@@ -250,22 +250,29 @@ impl JournalState {
             // A confirmed or ended decision awaits nothing: the journal only holds unresolved ones.
             DecisionState::Settled(_) | DecisionState::Cleared => None,
         };
-        if let Some(store) = &self.store {
+        let result = if let Some(store) = &self.store {
             match &persisted {
-                Some(record) => store.record(request, record)?,
-                None => store.clear(request)?,
+                Some(record) => store.record(request, record),
+                None => store.clear(request),
             }
-        }
+        } else {
+            Ok(())
+        };
         match persisted {
             Some(record) => {
-                self.restored.insert(request.clone(), record);
+                if result.is_ok() {
+                    self.restored.insert(request.clone(), record);
+                    self.states.insert(request.clone(), state.clone());
+                }
             }
             None => {
+                // Always drop the in-memory unresolved record when clearing/settling so a later
+                // choice (Deny/Once) is never wedged even if the disk clear failed.
                 self.restored.remove(request);
+                self.states.insert(request.clone(), state.clone());
             }
         }
-        self.states.insert(request.clone(), state.clone());
-        Ok(())
+        result
     }
 
     /// The unresolved decision an earlier run journaled for `request` under `fence`.

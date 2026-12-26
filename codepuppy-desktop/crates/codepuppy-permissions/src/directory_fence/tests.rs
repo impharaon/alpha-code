@@ -355,8 +355,8 @@ fn fence_and_folder_rule_failures_release_nothing_and_a_retry_starts_over() {
         let cleared = world.calls().last().map(String::as_str) == Some("cleared");
         assert_eq!(
             cleared,
-            matches!(fault, DirFault::GrantDefinite | DirFault::GrantUnfenced),
-            "{fault:?}: definite fence refusal clears journal"
+            fault != DirFault::StatMissing,
+            "{fault:?}: any failure before replying to the engine clears the journal"
         );
         let kept = world.calls().iter().any(|call| call.starts_with("folder-rule"));
         assert_eq!(kept, fault == DirFault::PersistFolder, "{fault:?}: no rule for a folder that did not open");

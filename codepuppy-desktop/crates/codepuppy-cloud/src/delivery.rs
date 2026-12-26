@@ -201,6 +201,8 @@ pub enum PlaceResult {
     Occupied,
     /// Local filesystem failed to write the file or commit the manifest.
     WriteFailed(DiskFailure),
+    /// Account authorization lapsed right before the file became visible or before the manifest was written.
+    Frozen,
 }
 
 /// Outcome of adopting an already-landed file into `artifacts.json`.
@@ -211,6 +213,7 @@ pub enum AdoptResult {
     OtherContent,
     ReadFailed(DiskFailure),
     WriteFailed(DiskFailure),
+    Frozen,
 }
 
 /// Outcome of marking an already-recorded modified file as `Mismatch` in `artifacts.json`.
@@ -218,27 +221,43 @@ pub enum AdoptResult {
 pub enum MarkResult {
     Marked(Option<String>),
     WriteFailed(DiskFailure),
+    Frozen,
+}
+
+/// Outcome of closing/writing the run manifest (`artifacts.json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseResult {
+    Closed,
+    WriteFailed(DiskFailure),
+    Frozen,
 }
 
 /// Platform port for inspecting and placing files in one run folder (`.codepuppy/runs/<job>`).
-/// The adapter reports disk/manifest facts and places via `put_where_free`; `codepuppy-cloud` owns
-/// the delivery order and every decision (I-45/I-46).
+/// The adapter reports disk/manifest facts and commits through `codepuppy-storage`; `codepuppy-cloud`
+/// owns the delivery order and every decision (I-45/I-46).
 pub trait RunFolderPort {
     /// Natural run-relative path for `(id, name)` when no persisted `TrackedFile` plan exists.
     fn natural_path(&self, id: &str, name: &str) -> String;
     fn full_path(&self, saved_path: &str) -> String;
     fn inspect(&self, id: &str, planned_path: Option<&str>) -> ObservedFile;
     fn choose_free_path(&self, id: &str, name: &str, reserved: &[String]) -> Result<String, DiskFailure>;
-    fn place_new(&mut self, saved_path: &str, spec: FileSpec<'_>, bytes: &[u8]) -> PlaceResult;
+    fn place_new(
+        &mut self,
+        saved_path: &str,
+        spec: FileSpec<'_>,
+        bytes: &[u8],
+        may_publish: &dyn Fn() -> bool,
+    ) -> PlaceResult;
     fn adopt_existing(
         &mut self,
         saved_path: &str,
         spec: FileSpec<'_>,
         expected_sha256: Sha256Digest,
         expected_bytes: u64,
+        may_publish: &dyn Fn() -> bool,
     ) -> AdoptResult;
-    fn mark_modified(&mut self, id: &str) -> MarkResult;
-    fn close(&mut self) -> Result<(), DiskFailure>;
+    fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> MarkResult;
+    fn close(&mut self, may_publish: &dyn Fn() -> bool) -> CloseResult;
 }
 
 /// Where the bytes for one file of a run come from: inline (`answer.md`) or fetched on demand.
@@ -407,7 +426,7 @@ fn place_bytes(
         };
         let saved_path = order.record_plan(planned).map_err(|error| FileStep::of_error(&error))?.saved_path;
         order.authorize().map_err(|error| FileStep::of_error(&error))?;
-        match folder.place_new(&saved_path, spec, bytes) {
+        match folder.place_new(&saved_path, spec, bytes, &|| order.authorize().is_ok()) {
             PlaceResult::Saved(full_path) => {
                 return Ok(Landed { full_path, saved_path, sha256: Some(digest), size: Some(size) });
             }
@@ -416,6 +435,9 @@ fn place_bytes(
             }
             PlaceResult::WriteFailed(failure) => {
                 return Err(FileStep::IoFailed(LocalIoFailure::Write(failure)));
+            }
+            PlaceResult::Frozen => {
+                return Err(FileStep::Frozen);
             }
         }
     }
@@ -458,7 +480,7 @@ pub fn deliver_file(
             if let Err(error) = order.authorize() {
                 return FileStep::of_error(&error);
             }
-            match folder.mark_modified(spec.id) {
+            match folder.mark_modified(spec.id, &|| order.authorize().is_ok()) {
                 MarkResult::Marked(marked) => Ok(Landed {
                     full_path: marked.unwrap_or_else(|| folder.full_path(&saved_path)),
                     saved_path,
@@ -466,13 +488,14 @@ pub fn deliver_file(
                     size: tracked.as_ref().and_then(|file| file.size),
                 }),
                 MarkResult::WriteFailed(failure) => Err(FileStep::IoFailed(LocalIoFailure::Write(failure))),
+                MarkResult::Frozen => Err(FileStep::Frozen),
             }
         }
         FileDeliveryAction::AdoptLanded { saved_path, sha256, bytes } => {
             if let Err(error) = order.authorize() {
                 return FileStep::of_error(&error);
             }
-            match folder.adopt_existing(&saved_path, spec, sha256, bytes) {
+            match folder.adopt_existing(&saved_path, spec, sha256, bytes, &|| order.authorize().is_ok()) {
                 AdoptResult::Adopted(full_path) => {
                     Ok(Landed { full_path, saved_path, sha256: Some(sha256), size: Some(bytes) })
                 }
@@ -483,6 +506,7 @@ pub fn deliver_file(
                 }
                 AdoptResult::ReadFailed(failure) => Err(FileStep::IoFailed(LocalIoFailure::Read(failure))),
                 AdoptResult::WriteFailed(failure) => Err(FileStep::IoFailed(LocalIoFailure::Write(failure))),
+                AdoptResult::Frozen => Err(FileStep::Frozen),
             }
         }
         FileDeliveryAction::FetchAndAdoptOrPlaceAside { planned_path, disk_sha256, disk_bytes } => {
@@ -491,7 +515,7 @@ pub fn deliver_file(
                 let size = bytes.len() as u64;
                 if digest == disk_sha256 && size == disk_bytes {
                     order.authorize().map_err(|error| FileStep::of_error(&error))?;
-                    match folder.adopt_existing(&planned_path, spec, digest, size) {
+                    match folder.adopt_existing(&planned_path, spec, digest, size, &|| order.authorize().is_ok()) {
                         AdoptResult::Adopted(full_path) => {
                             return Ok(Landed {
                                 full_path,
@@ -506,6 +530,9 @@ pub fn deliver_file(
                         }
                         AdoptResult::WriteFailed(failure) => {
                             return Err(FileStep::IoFailed(LocalIoFailure::Write(failure)));
+                        }
+                        AdoptResult::Frozen => {
+                            return Err(FileStep::Frozen);
                         }
                     }
                 } else {
@@ -620,10 +647,16 @@ pub fn deliver_run_files(
     if let Err(error) = order.authorize() {
         return RunDelivery { paths, missing, attempt: Attempt::of_error(&error) };
     }
-    if matches!(order, DeliveryOrder::Tracked { .. })
-        && let Err(failure) = folder.close()
-    {
-        return RunDelivery { paths, missing, attempt: Attempt::LocalFailed(LocalIoFailure::Write(failure)) };
+    if matches!(order, DeliveryOrder::Tracked { .. }) {
+        match folder.close(&|| order.authorize().is_ok()) {
+            CloseResult::Closed => {}
+            CloseResult::WriteFailed(failure) => {
+                return RunDelivery { paths, missing, attempt: Attempt::LocalFailed(LocalIoFailure::Write(failure)) };
+            }
+            CloseResult::Frozen => {
+                return RunDelivery { paths, missing, attempt: Attempt::Frozen };
+            }
+        }
     }
     let attempt = if missing == 0 { Attempt::Saved } else { Attempt::Failed };
     RunDelivery { paths, missing, attempt }

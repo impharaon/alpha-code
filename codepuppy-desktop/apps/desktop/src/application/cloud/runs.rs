@@ -7,7 +7,7 @@ use std::path::Path;
 use codepuppy_cloud::delivery::{DeliveryOrder, LocalIoFailure, deliver_answer, deliver_run_files};
 use codepuppy_cloud::{Attempt, DueRun, JobPhase, MadeFile, PendingRun, Stopping};
 use codepuppy_extensions::encoding::format_iso_utc;
-use codepuppy_platform::network::cloud::runs::{RunFolder, disk_failure};
+use codepuppy_platform::network::cloud::runs::{CommitAbort, RunFolder, disk_failure};
 
 use super::*;
 
@@ -70,6 +70,7 @@ pub(in crate::application) fn save_listed(
     let Some(folder) = folder else {
         return SavedFiles { missing: listed.len() as u32, ..SavedFiles::default() };
     };
+    folder.set_store(Arc::clone(&desk.file_store));
     let order = DeliveryOrder::Account { origin_epoch: desk.line.epoch, account: &desk.live };
     let done = deliver_run_files(&order, folder, None, listed, &|artifact| desk.file(artifact));
     SavedFiles {
@@ -86,8 +87,10 @@ pub(in crate::application) fn save_answer(
     folder: Option<&mut RunFolder>,
     says: Option<&str>,
 ) -> Option<String> {
+    let folder = folder?;
+    folder.set_store(Arc::clone(&desk.file_store));
     let order = DeliveryOrder::Account { origin_epoch: desk.line.epoch, account: &desk.live };
-    deliver_answer(&order, folder?, says)
+    deliver_answer(&order, folder, says)
 }
 
 fn local_attempt(error: &OutputRefusal, is_write: bool) -> Attempt {
@@ -114,7 +117,7 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
     let mut folder = match ProjectFolder::open(Path::new(due.order.folder.as_str()))
         .and_then(|folder| RunFolder::open(folder, due.job.as_str(), now))
     {
-        Ok(folder) => folder,
+        Ok(folder) => folder.with_store(Arc::clone(&desk.file_store)),
         Err(error) => return (local_attempt(&error, false), None),
     };
     if let Some(session) = &due.order.session {
@@ -135,8 +138,10 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
     if let Err(error) = order.authorize() {
         return (Attempt::of_error(&error), None);
     }
-    if let Err(error) = folder.write("status.json", &document) {
-        return (local_attempt(&error, true), None);
+    match folder.write_authorized("status.json", &document, &|| order.authorize().is_ok()) {
+        Ok(()) => {}
+        Err(CommitAbort::Frozen) => return (Attempt::Frozen, None),
+        Err(CommitAbort::Refused(error)) => return (local_attempt(&error, true), None),
     }
     let mut made = Made { folder: due.order.folder.clone(), files: Vec::new(), answer: None };
     if due.phase != JobPhase::Completed {
@@ -497,6 +502,7 @@ mod tests {
             AccountEpoch::new(1),
         ));
         account.complete_sign_in(AccountEpoch::new(1), grant(now)).unwrap();
+        let origin_epoch = account.current_epoch();
         let service = CloudJobService::default();
         let live = LiveEpoch::Account(Arc::clone(&account));
         let ctx = CloudContext {
@@ -527,7 +533,6 @@ mod tests {
         service.record_status(&status, &ctx).unwrap();
         let due = service.due(&AccountId::new("acct_a").unwrap(), clock.monotonic()).remove(0);
 
-        let origin_epoch = account.current_epoch();
         let desk = CloudDesk {
             jobs: service.clone(),
             line: AccountLine {
@@ -538,6 +543,7 @@ mod tests {
                 cancel: codepuppy_cloud::CancelSignal::default(),
             },
             storage: Arc::clone(&storage) as Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+            file_store: crate::composition::test_system_disk(dir.0.join("file-commits.json")).store,
             limits,
             consents,
             ids,
@@ -594,6 +600,7 @@ mod tests {
                 cancel: codepuppy_cloud::CancelSignal::default(),
             },
             storage: storage as Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+            file_store: crate::composition::test_system_disk(dir.0.join("file-commits.json")).store,
             limits: codepuppy_cloud::CheckedLimits::locked().unwrap(),
             consents: UploadConsentLedger::new(),
             ids,
@@ -612,5 +619,167 @@ mod tests {
             !dir.0.join(".codepuppy").exists(),
             "save_answer must not create .codepuppy or write answer.md after account left"
         );
+    }
+
+    #[test]
+    fn account_switch_after_download_right_before_publish_freezes_before_file_is_visible() {
+        let dir = TempDir::new("switch-before-publish");
+        let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
+        let clock = Arc::new(ManualClock::starting_at(now));
+        let ids = Arc::new(SequentialIdMint::default());
+        let storage = Arc::new(MemCloudStorage(Mutex::default()));
+        let account = Arc::new(AccountService::new(
+            Box::new(ForgetsAccount),
+            Box::new(ManualClock::starting_at(now)),
+            EnvironmentsV1::locked().unwrap(),
+            EnvironmentTier::Dev,
+            AccountEpoch::new(1),
+        ));
+        account.complete_sign_in(AccountEpoch::new(1), grant(now)).unwrap();
+        let origin_epoch = account.current_epoch();
+        let service = CloudJobService::default();
+        let live = LiveEpoch::Account(Arc::clone(&account));
+        let ctx = CloudContext {
+            transport: &StaticTransport,
+            storage: storage.as_ref(),
+            ids: ids.as_ref(),
+            clock: clock.as_ref(),
+            account: &live,
+        };
+        let limits = codepuppy_cloud::CheckedLimits::locked().unwrap();
+        let consents = UploadConsentLedger::new();
+        let planner = CloudRequestPlanner::new(&limits, &consents);
+        let order = codepuppy_cloud::TaskOrder {
+            kind: Some(String::from("research")),
+            folder: CanonicalDirectory::new(dir.0.to_str().unwrap()).unwrap(),
+            session: None,
+        };
+        let call = CloudToolCall {
+            order: Some(order),
+            ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
+        };
+        service.dispatch(&call, &planner, &ctx).unwrap();
+        let status = serde_json::to_vec(&json!({
+            "schema_version": 1, "job_id": "job_1", "status": "completed",
+            "result": { "finalAnswer": "secret answer" }, "error": null
+        }))
+        .unwrap();
+        service.record_status(&status, &ctx).unwrap();
+
+        // Real WorkspaceFileStore wrapped only to simulate an account sign-out during slow disk staging
+        // (after `deliver_file`'s pre-place authorize check, right before the file becomes visible)
+        // AND on the second run right before `artifacts.json` is written.
+        struct SignOutOnCommit {
+            inner: Arc<dyn codepuppy_workspace::FileReplacePort>,
+            account: Arc<AccountService>,
+            trigger_on_place: &'static str,
+        }
+        impl codepuppy_workspace::FileReplacePort for SignOutOnCommit {
+            fn replace(
+                &self,
+                root: &CanonicalDirectory,
+                place: &str,
+                expected: Option<&[u8]>,
+                bytes: &[u8],
+            ) -> Result<(), MutationFailure<codepuppy_workspace::FileFailure>> {
+                self.inner.replace(root, place, expected, bytes)
+            }
+            fn commit_file(
+                &self,
+                request: &mut codepuppy_workspace::FileCommitRequest<'_>,
+                files: &dyn codepuppy_workspace::FolderFilesPort,
+            ) -> codepuppy_workspace::CommitOutcome {
+                let trigger = request.place.ends_with(self.trigger_on_place);
+                if trigger
+                    && let codepuppy_workspace::CommitSource::WriteToPath(writer) = &mut request.source
+                {
+                    let account = Arc::clone(&self.account);
+                    let mut wrapped = |staged: &Path| {
+                        let _ = account.sign_out();
+                        writer(staged)
+                    };
+                    let mut sub = codepuppy_workspace::FileCommitRequest {
+                        root: request.root,
+                        place: request.place,
+                        kind: request.kind,
+                        expected: request.expected.clone(),
+                        source: codepuppy_workspace::CommitSource::WriteToPath(&mut wrapped),
+                    };
+                    return self.inner.commit_file(&mut sub, files);
+                }
+                self.inner.commit_file(request, files)
+            }
+        }
+
+        let real_store = crate::composition::test_system_disk(dir.0.join("file-commits.json")).store;
+
+        // 1. Account switches during staged disk write right before `answer.md` becomes visible:
+        //    frozen before `answer.md` is published on disk.
+        let project = ProjectFolder::open(&dir.0).unwrap();
+        let mut folder = RunFolder::open(project.clone(), "job_1", format_iso_utc(now))
+            .unwrap()
+            .with_store(Arc::new(SignOutOnCommit {
+                inner: Arc::clone(&real_store),
+                account: Arc::clone(&account),
+                trigger_on_place: "artifacts/answer.md",
+            }));
+        let delivery_order = DeliveryOrder::Tracked {
+            jobs: &service,
+            job: &CloudJobId::new("job_1").unwrap(),
+            origin_epoch,
+            account: &live,
+            storage: storage.as_ref(),
+        };
+        let done = deliver_run_files(&delivery_order, &mut folder, Some("secret answer"), &[], &|_| Ok(Vec::new()));
+        assert_eq!(done.attempt, Attempt::Frozen);
+        assert!(
+            !dir.0.join(".codepuppy/runs/job_1/artifacts/answer.md").exists(),
+            "file must never become visible on disk if account changed right before publish"
+        );
+
+        // 2. Originating account signs back in, and switches right after `answer.md` lands and right
+        //    before `artifacts.json` becomes visible: frozen before `artifacts.json` is published.
+        let next_epoch = account.current_epoch();
+        account.complete_sign_in(next_epoch, grant(now)).unwrap();
+        let epoch_two = account.current_epoch();
+        let mut folder_two = RunFolder::open(project.clone(), "job_1", format_iso_utc(now))
+            .unwrap()
+            .with_store(Arc::new(SignOutOnCommit {
+                inner: Arc::clone(&real_store),
+                account: Arc::clone(&account),
+                trigger_on_place: "artifacts.json",
+            }));
+        let order_two = DeliveryOrder::Tracked {
+            jobs: &service,
+            job: &CloudJobId::new("job_1").unwrap(),
+            origin_epoch: epoch_two,
+            account: &live,
+            storage: storage.as_ref(),
+        };
+        let done_two =
+            deliver_run_files(&order_two, &mut folder_two, Some("secret answer"), &[], &|_| Ok(Vec::new()));
+        assert_eq!(done_two.attempt, Attempt::Frozen);
+        assert!(
+            !dir.0.join(".codepuppy/runs/job_1/artifacts.json").exists(),
+            "artifacts.json must never be written if account changed right before manifest write"
+        );
+
+        // 3. Originating account signs back in cleanly: planned `answer.md` is adopted once with no duplicate.
+        let resume_epoch = account.current_epoch();
+        account.complete_sign_in(resume_epoch, grant(now)).unwrap();
+        let epoch_three = account.current_epoch();
+        let mut folder_three =
+            RunFolder::open(project, "job_1", format_iso_utc(now)).unwrap().with_store(real_store);
+        let order_three = DeliveryOrder::Tracked {
+            jobs: &service,
+            job: &CloudJobId::new("job_1").unwrap(),
+            origin_epoch: epoch_three,
+            account: &live,
+            storage: storage.as_ref(),
+        };
+        let done_three =
+            deliver_run_files(&order_three, &mut folder_three, Some("secret answer"), &[], &|_| Ok(Vec::new()));
+        assert_eq!(done_three.attempt, Attempt::Saved);
+        assert!(dir.0.join(".codepuppy/runs/job_1/artifacts.json").exists());
     }
 }

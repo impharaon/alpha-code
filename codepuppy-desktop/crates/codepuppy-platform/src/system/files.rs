@@ -6,15 +6,22 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf, absolute};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_workspace::{
+    CommitKind, CommitOutcome, CommitSource, ExpectedTarget, FileCommitRequest, FileFailure, FileReplacePort,
+};
 
 use super::SystemFailure;
 use super::editors::{InstalledEditor, installed};
 use super::new_file::{put_in_place, put_where_free};
+use crate::PlatformWorkspaceFs;
+use crate::fs_identity::{canonical_path, identity_of};
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
 use crate::{HostTarget, host_target};
 
@@ -100,7 +107,6 @@ fn file_of(workspace: &Path, file: &str) -> Result<PathBuf, SystemFailure> {
 }
 
 /// The file manager and the applications of this system. The Windows side has not run yet.
-#[derive(Debug)]
 pub struct SystemFiles {
     /// `None`: this system has none.
     opener: Option<PathBuf>,
@@ -108,6 +114,17 @@ pub struct SystemFiles {
     looker: Option<PathBuf>,
     /// The quick look that is open.
     shown: Mutex<Option<Child>>,
+    /// Single file-commit executor (`codepuppy-storage`) for new-file copies on any filesystem.
+    store: Option<Arc<dyn FileReplacePort>>,
+}
+
+impl std::fmt::Debug for SystemFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemFiles")
+            .field("opener", &self.opener)
+            .field("looker", &self.looker)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for SystemFiles {
@@ -118,11 +135,17 @@ impl Default for SystemFiles {
             HostTarget::Linux | HostTarget::Other => None,
         };
         let looker = (host_target() == HostTarget::MacOs).then(|| PathBuf::from("/usr/bin/qlmanage"));
-        Self { opener, looker, shown: Mutex::default() }
+        Self { opener, looker, shown: Mutex::default(), store: None }
     }
 }
 
 impl SystemFiles {
+    pub fn with_store(store: Arc<dyn FileReplacePort>) -> Self {
+        let mut own = Self::default();
+        own.store = Some(store);
+        own
+    }
+
     /// Whether the system took `path`, which is there, with `option` before it.
     fn hand_over(&self, path: &Path, option: &[&str]) -> Result<bool, SystemFailure> {
         fs::symlink_metadata(path)?;
@@ -191,7 +214,7 @@ impl SystemFilesPort for SystemFiles {
     }
 
     fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
-        Ok(copy_to(&from.path()?, to)?)
+        copy_to_with(&from.path()?, to, self.store.as_deref())
     }
 
     fn editors(&self) -> Vec<InstalledEditor> {
@@ -201,11 +224,41 @@ impl SystemFilesPort for SystemFiles {
 
 /// Writes `text` to `to` under the same terms as [`SystemFilesPort::save_copy`]. Used on a lane.
 pub fn save_text(text: &str, to: &CopyPlace) -> Result<(), SystemFailure> {
-    save_bytes(text.as_bytes(), to)
+    save_text_with(text, to, None)
+}
+
+/// Writes `text` to `to` through the single `codepuppy-storage` commit executor when supplied.
+pub fn save_text_with(
+    text: &str,
+    to: &CopyPlace,
+    store: Option<&dyn FileReplacePort>,
+) -> Result<(), SystemFailure> {
+    save_bytes_with(text.as_bytes(), to, store)
 }
 
 /// Writes `bytes` to `to` under the same terms as [`SystemFilesPort::save_copy`]. Used on a lane.
 pub fn save_bytes(bytes: &[u8], to: &CopyPlace) -> Result<(), SystemFailure> {
+    save_bytes_with(bytes, to, None)
+}
+
+/// Writes `bytes` to `to` through the single `codepuppy-storage` commit executor when supplied.
+pub fn save_bytes_with(
+    bytes: &[u8],
+    to: &CopyPlace,
+    store: Option<&dyn FileReplacePort>,
+) -> Result<(), SystemFailure> {
+    if !to.was_taken
+        && let Some(store) = store
+    {
+        return commit_new_at(&to.path, store, &mut |staged| {
+            OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(staged)
+                .and_then(|mut f| f.write_all(bytes))
+                .map_err(io_to_file_failure)
+        });
+    }
     Ok(put_at(to, |_, mut file| {
         file.set_len(0)?;
         file.write_all(bytes)
@@ -218,12 +271,64 @@ pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
     Ok(fs::create_dir_all(path)?)
 }
 
-pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> io::Result<()> {
+fn io_to_file_failure(error: io::Error) -> FileFailure {
+    match error.kind() {
+        ErrorKind::NotFound => FileFailure::Missing,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => FileFailure::NoPermission,
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => FileFailure::Full,
+        ErrorKind::IsADirectory | ErrorKind::NotADirectory => FileFailure::NotAFile,
+        _ => FileFailure::Device,
+    }
+}
+
+fn commit_new_at(
+    target: &Path,
+    store: &dyn FileReplacePort,
+    writer: &mut dyn FnMut(&Path) -> Result<(), FileFailure>,
+) -> Result<(), SystemFailure> {
+    let parent = target.parent().ok_or(SystemFailure::Gone)?;
+    let parent_real = canonical_path(parent)?;
+    let name = target.file_name().and_then(|n| n.to_str()).ok_or(SystemFailure::NotPermitted)?;
+    let root = CanonicalDirectory::new(parent_real.to_str().ok_or(SystemFailure::Unknown)?.replace('\\', "/"))
+        .map_err(|_| SystemFailure::NotPermitted)?;
+    let mut request = FileCommitRequest {
+        root: &root,
+        place: name,
+        kind: CommitKind::Save,
+        expected: ExpectedTarget::Absent,
+        source: CommitSource::WriteToPath(writer),
+    };
+    match store.commit_file(&mut request, &PlatformWorkspaceFs) {
+        CommitOutcome::Saved { .. } => Ok(()),
+        CommitOutcome::Changed { .. } => Err(SystemFailure::Taken),
+        CommitOutcome::Failed(FileFailure::NoPermission) => Err(SystemFailure::NotPermitted),
+        CommitOutcome::Failed(FileFailure::Missing) => Err(SystemFailure::Gone),
+        CommitOutcome::Failed(_) | CommitOutcome::Unknown(_) => Err(SystemFailure::Unknown),
+    }
+}
+
+pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> Result<(), SystemFailure> {
+    copy_to_with(from, to, None)
+}
+
+fn copy_to_with(from: &Path, to: &CopyPlace, store: Option<&dyn FileReplacePort>) -> Result<(), SystemFailure> {
     let source = fs::canonicalize(from)?;
     if to.was_taken && fs::canonicalize(&to.path).is_ok_and(|there| there == source) {
         return Ok(());
     }
-    put_at(to, |path, _| fs::copy(&source, path).map(drop))
+    if !to.was_taken
+        && let Some(store) = store
+    {
+        return commit_new_at(&to.path, store, &mut |staged| {
+            let mut src = File::open(&source).map_err(io_to_file_failure)?;
+            if !src.metadata().map_err(io_to_file_failure)?.is_file() {
+                return Err(FileFailure::NotAFile);
+            }
+            let mut dst = OpenOptions::new().write(true).truncate(true).open(staged).map_err(io_to_file_failure)?;
+            io::copy(&mut src, &mut dst).map(drop).map_err(io_to_file_failure)
+        });
+    }
+    Ok(put_at(to, |path, _| fs::copy(&source, path).map(drop))?)
 }
 
 /// Has `write` fill the file at `to`: beside it first, so that what is there stays until the new one is whole.
@@ -243,7 +348,7 @@ fn put_at(to: &CopyPlace, write: impl Fn(&Path, File) -> io::Result<()>) -> io::
 }
 
 /// `write` gets what is there as it is. What was begun in an empty place and could not be finished is taken away
-/// again.
+/// again only when the path still points to the exact object this call created.
 fn put_straight_to(to: &Path, replaces: bool, write: impl Fn(&Path, File) -> io::Result<()>) -> io::Result<()> {
     let (file, is_new) = match OpenOptions::new().write(true).create_new(true).open(to) {
         Err(error) if replaces && error.kind() == io::ErrorKind::AlreadyExists => {
@@ -251,8 +356,13 @@ fn put_straight_to(to: &Path, replaces: bool, write: impl Fn(&Path, File) -> io:
         }
         opened => (opened?, true),
     };
+    let created_id = is_new.then(|| file.metadata().and_then(|meta| identity_of(to, &meta)).ok()).flatten();
     let written = write(to, file);
-    if written.is_err() && is_new {
+    if written.is_err()
+        && is_new
+        && let Some(expected_id) = created_id
+        && fs::symlink_metadata(to).and_then(|meta| identity_of(to, &meta)).is_ok_and(|now_id| now_id == expected_id)
+    {
         fs::remove_file(to).ok();
     }
     written
@@ -379,6 +489,191 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// Finding #1: if direct exclusive creation (`create_new`) opened `to`, another writer renamed a
+    /// user file onto `to` meanwhile, and the write subsequently failed, cleanup must verify object
+    /// identity and never unlink the user's file at `to`.
+    #[cfg(unix)]
+    #[test]
+    fn failed_direct_write_never_deletes_user_file_placed_at_target_meanwhile() {
+        let folder = folder("direct-race");
+        let slow = folder.join("slow.fifo");
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&slow).status().unwrap().success());
+        let user_tmp = folder.join("user.tmp");
+        let to = folder.join("target.md");
+        fs::write(&user_tmp, "user kept").unwrap();
+
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| put_straight_to(&to, false, |path, _| fs::copy(&slow, path).map(drop)));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !to.exists() {
+                assert!(std::time::Instant::now() < deadline, "put_straight_to never created target");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            fs::rename(&user_tmp, &to).unwrap();
+            drop(OpenOptions::new().write(true).open(&slow).unwrap());
+            assert!(writer.join().unwrap().is_err());
+        });
+
+        assert_eq!(
+            fs::read_to_string(&to).ok().as_deref(),
+            Some("user kept"),
+            "failed write cleanup must never delete a user file placed at target meanwhile"
+        );
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Findings #11 & #1 (Cause 1, I-45): saving a new copy through `FileReplacePort::commit_file`
+    /// on a filesystem without hard links uses 1x payload space (renaming staged over a 0-byte
+    /// placeholder rather than copying a second full file) and never deletes a user file placed at
+    /// the target path meanwhile.
+    #[test]
+    fn non_hardlink_store_commit_uses_single_copy_space_and_preserves_user_file_on_conflict() {
+        use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
+        use codepuppy_workspace::{
+            COMMIT_STAGE_PREFIX, CommitOps, CommitSlot, ExchangeResult, FolderFilesPort, HardLinkResult,
+            MoveAsideResult, PlaceholderResult, TargetState, commit_target,
+        };
+
+        struct NonHardlinkCommitStore {
+            peak_dest_bytes: std::sync::atomic::AtomicU64,
+        }
+        impl FileReplacePort for NonHardlinkCommitStore {
+            fn replace(
+                &self,
+                _: &CanonicalDirectory,
+                _: &str,
+                _: Option<&[u8]>,
+                _: &[u8],
+            ) -> Result<(), MutationFailure<FileFailure>> {
+                Ok(())
+            }
+            fn commit_file(&self, req: &mut FileCommitRequest<'_>, files: &dyn FolderFilesPort) -> CommitOutcome {
+                let root = Path::new(req.root.as_str());
+                let target = root.join(req.place);
+                let staged = root.join(format!("{COMMIT_STAGE_PREFIX}1"));
+                let _ = fs::remove_file(&staged);
+                let desired = match &mut req.source {
+                    CommitSource::Bytes { bytes, .. } => {
+                        let slice: &[u8] = bytes;
+                        fs::write(&staged, slice).unwrap();
+                        RevisionToken::of_bytes(slice)
+                    }
+                    CommitSource::WriteToPath(writer) => {
+                        File::create(&staged).unwrap();
+                        if let Err(err) = writer(&staged) {
+                            let _ = fs::remove_file(&staged);
+                            return CommitOutcome::Failed(err);
+                        }
+                        RevisionToken::of_bytes(&fs::read(&staged).unwrap())
+                    }
+                };
+                let measure = || {
+                    let total: u64 = fs::read_dir(root)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                        .sum();
+                    self.peak_dest_bytes.fetch_max(total, std::sync::atomic::Ordering::SeqCst);
+                };
+                measure();
+                struct Ops<'a> {
+                    target: &'a Path,
+                    staged: &'a Path,
+                    files: &'a dyn FolderFilesPort,
+                    measure: &'a dyn Fn(),
+                }
+                impl CommitOps for Ops<'_> {
+                    fn inspect(&self, slot: CommitSlot, _: bool) -> Result<TargetState, FileFailure> {
+                        let p = match slot {
+                            CommitSlot::Target => self.target,
+                            _ => self.staged,
+                        };
+                        match fs::symlink_metadata(p) {
+                            Err(e) if e.kind() == ErrorKind::NotFound => Ok(TargetState::Absent),
+                            Err(e) => Err(io_to_file_failure(e)),
+                            Ok(m) if m.is_file() => {
+                                let bytes = fs::read(p).map_err(io_to_file_failure)?;
+                                Ok(TargetState::regular(
+                                    self.files.object_facts(p).and_then(|f| f.identity),
+                                    m.len(),
+                                    RevisionToken::of_bytes(&bytes),
+                                ))
+                            }
+                            Ok(_) => Err(FileFailure::NotAFile),
+                        }
+                    }
+                    fn exchange(&self) -> ExchangeResult {
+                        ExchangeResult::Unsupported
+                    }
+                    fn move_target_to_aside(&self) -> MoveAsideResult {
+                        MoveAsideResult::TargetMissing
+                    }
+                    fn hard_link_staged(&self) -> HardLinkResult {
+                        (self.measure)();
+                        HardLinkResult::Unsupported
+                    }
+                    fn create_empty_placeholder(&self) -> PlaceholderResult {
+                        let res = match OpenOptions::new().write(true).create_new(true).open(self.target) {
+                            Ok(_) => PlaceholderResult::Created(
+                                self.files.object_facts(self.target).and_then(|f| f.identity),
+                            ),
+                            Err(e) if e.kind() == ErrorKind::AlreadyExists => PlaceholderResult::AlreadyExists,
+                            Err(e) => PlaceholderResult::Failed(io_to_file_failure(e)),
+                        };
+                        (self.measure)();
+                        res
+                    }
+                    fn rename_to_target(&self, _: CommitSlot) -> Result<(), FileFailure> {
+                        let r = fs::rename(self.staged, self.target).map_err(io_to_file_failure);
+                        (self.measure)();
+                        r
+                    }
+                    fn remove(&self, slot: CommitSlot) {
+                        let p = match slot {
+                            CommitSlot::Target => self.target,
+                            _ => self.staged,
+                        };
+                        let _ = fs::remove_file(p);
+                    }
+                    fn sync_directory(&self) -> Result<(), FileFailure> {
+                        Ok(())
+                    }
+                }
+                let id = files.object_facts(&staged).and_then(|f| f.identity);
+                commit_target(&Ops { target: &target, staged: &staged, files, measure: &measure }, &req.expected, &desired, id)
+            }
+        }
+
+        let src_dir = folder("non-hl-src");
+        let dst_dir = folder("non-hl-dst");
+        let payload = vec![b'x'; 65_536];
+        let from = src_dir.join("big.bin");
+        fs::write(&from, &payload).unwrap();
+
+        let store = Arc::new(NonHardlinkCommitStore { peak_dest_bytes: std::sync::atomic::AtomicU64::new(0) });
+        let files = SystemFiles::with_store(Arc::clone(&store) as Arc<dyn FileReplacePort>);
+        let to = dst_dir.join("saved.bin");
+        let place = now(&to);
+        files.save_copy(Handed::Own(&from), &place).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), payload);
+        assert_eq!(
+            store.peak_dest_bytes.load(std::sync::atomic::Ordering::SeqCst),
+            payload.len() as u64,
+            "destination folder on non-hardlink volume must use 1x payload space, never 2x"
+        );
+
+        // User places a file at free target after dialog selection -> Taken, user's file untouched.
+        let taken_path = dst_dir.join("user.bin");
+        let taken_place = now(&taken_path);
+        fs::write(&taken_path, b"user file").unwrap();
+        assert_eq!(files.save_copy(Handed::Own(&from), &taken_place), Err(SystemFailure::Taken));
+        assert_eq!(fs::read(&taken_path).unwrap(), b"user file");
+
+        fs::remove_dir_all(&src_dir).unwrap();
+        fs::remove_dir_all(&dst_dir).unwrap();
+    }
+
     #[test]
     fn a_folder_is_made_once_and_never_in_the_place_of_a_file() {
         let folder = folder("made");
@@ -410,7 +705,7 @@ mod tests {
         assert_eq!(files.open(Handed::Own(&folder.join("missing")), None), Err(SystemFailure::Gone));
         assert_eq!(files.reveal(Handed::Own(&folder.join("missing"))), Err(SystemFailure::Gone));
         assert_eq!(files.look(Handed::Own(&folder.join("missing"))), Err(SystemFailure::Gone));
-        let none = SystemFiles { opener: None, looker: None, shown: Mutex::default() };
+        let none = SystemFiles { opener: None, looker: None, shown: Mutex::default(), store: None };
         assert_eq!(none.reveal(Handed::Own(&file)), Err(SystemFailure::Unsupported));
         assert_eq!(none.look(Handed::Own(&file)), Err(SystemFailure::Unsupported));
 
@@ -418,7 +713,7 @@ mod tests {
         let opener = folder.join("open");
         fs::write(&opener, format!("#!/bin/sh\nprintf '%s ' \"$@\" > '{}'\n", said.display())).unwrap();
         fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
-        let files = SystemFiles { opener: Some(opener), looker: None, shown: Mutex::default() };
+        let files = SystemFiles { opener: Some(opener), looker: None, shown: Mutex::default(), store: None };
         files.reveal(Handed::Own(&file)).unwrap();
         assert_eq!(fs::read_to_string(&said).unwrap(), format!("-R {} ", file.display()));
 
@@ -426,7 +721,7 @@ mod tests {
         let looker = folder.join("look");
         fs::write(&looker, "#!/bin/sh\nprintf '%s ' \"$@\" > \"$2.seen\"\nexec /bin/sleep 60\n").unwrap();
         fs::set_permissions(&looker, fs::Permissions::from_mode(0o700)).unwrap();
-        let files = SystemFiles { opener: None, looker: Some(looker), shown: Mutex::default() };
+        let files = SystemFiles { opener: None, looker: Some(looker), shown: Mutex::default(), store: None };
         let open = || files.shown.lock().unwrap().as_ref().map(Child::id).unwrap();
         let runs = |id: u32| Command::new("/bin/ps").args(["-p", &id.to_string()]).output().unwrap().status.success();
         files.look(Handed::Own(&file)).unwrap();
@@ -465,7 +760,7 @@ mod tests {
         let opener = folder.join("open");
         fs::write(&opener, format!("#!/bin/sh\necho \"$*\" >> '{}'\n", said.display())).unwrap();
         fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
-        let files = SystemFiles { opener: Some(opener), looker: None, shown: Mutex::default() };
+        let files = SystemFiles { opener: Some(opener), looker: None, shown: Mutex::default(), store: None };
         let to = folder.join("copy.md");
         let three = |file: &str| {
             let file = Handed::OfWorkspace { workspace: &workspace, file };

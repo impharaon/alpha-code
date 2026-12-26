@@ -4,7 +4,7 @@
 //! the system runs on the folder lane.
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort, make_folder, save_bytes};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort, make_folder, save_bytes_with};
 use codepuppy_preview::opens_in_editor;
 use codepuppy_workspace::{LinkTarget, link_target};
 use feature_workspace::FolderChoiceView;
@@ -276,8 +276,9 @@ impl HostCore {
         let Some(text) = self.own::<WorkspaceScope>().unsaved(window, &file) else {
             return self.hand_on(file, window, HandOn::CopyTo(place));
         };
+        let store = Arc::clone(&self.workspace.disk.store);
         let write = move || -> Settle<WorkspaceScope> {
-            let written = save_bytes(&text, &place).err();
+            let written = save_bytes_with(&text, &place, Some(store.as_ref())).err();
             let refusal = written.map(|failure| HostError::OperationRefused(HandOn::CopyTo(place).refusal(failure)));
             Box::new(move |_, _, _| refusal)
         };

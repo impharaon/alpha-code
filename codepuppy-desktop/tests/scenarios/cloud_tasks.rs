@@ -862,5 +862,88 @@ fn i45_disk_permission_failure_reports_no_permission_stays_due_and_retries_via_p
     assert!(tells(&rt, Message::CloudTaskDone), "pressing Retry must deliver the due run: {:?}", page(&rt));
     assert_eq!(std::fs::read(folder.join(".codepuppy/runs/job_acct_a_1/artifacts/report.md")).unwrap(), REPORT);
     assert_eq!(dispatched(&world).len(), 1, "retrying delivery via hurry must never resend POST /v1/cloud/jobs");
+    assert_eq!(world.platform.count(DISPATCH), 1, "wire POST count must stay 1 across delivery retries");
+    host.shutdown(PATIENCE);
+}
+
+/// Finding #10 + Cause 1 (I-45): OS `ErrorKind::QuotaExceeded` raised inside the single
+/// `codepuppy-storage` commit executor (`WorkspaceFileStore`) flows end-to-end through platform,
+/// cloud domain, and desktop bindings to `Message::WorkspaceDiskFull` on the page, and recovers
+/// when Retry is pressed after freeing quota.
+#[test]
+fn i45_quota_exceeded_from_storage_surfaces_disk_full_on_page_and_recovers_on_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct QuotaGateHardening {
+        quota_exceeded: Arc<AtomicBool>,
+        inner: codepuppy_desktop::PlatformWriteHardening,
+    }
+    impl codepuppy_storage::WriteHardening for QuotaGateHardening {
+        fn restrict_to_owner(&self, path: &Path) -> std::io::Result<()> {
+            if self.quota_exceeded.load(Ordering::SeqCst) {
+                return Err(std::io::Error::from(std::io::ErrorKind::QuotaExceeded));
+            }
+            codepuppy_storage::WriteHardening::restrict_to_owner(&self.inner, path)
+        }
+        fn sync_directory(&self, directory: &Path) -> std::io::Result<()> {
+            if self.quota_exceeded.load(Ordering::SeqCst) {
+                return Err(std::io::Error::from(std::io::ErrorKind::QuotaExceeded));
+            }
+            codepuppy_storage::WriteHardening::sync_directory(&self.inner, directory)
+        }
+        fn exchange(&self, one: &Path, other: &Path) -> std::io::Result<()> {
+            codepuppy_storage::WriteHardening::exchange(&self.inner, one, other)
+        }
+    }
+
+    let world = World::new("cloud-files-quota-exceeded-e2e");
+    publish_catalog(&world.platform);
+    let quota_exceeded = Arc::new(AtomicBool::new(false));
+    let mut composed = world.compose();
+    let files: Arc<dyn codepuppy_workspace::FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn codepuppy_workspace::FileReplacePort> = Arc::new(codepuppy_storage::WorkspaceFileStore::new(
+        &composed.composition.layout,
+        Arc::new(QuotaGateHardening {
+            quota_exceeded: Arc::clone(&quota_exceeded),
+            inner: codepuppy_desktop::PlatformWriteHardening,
+        }),
+        codepuppy_platform::pty::keep_permissions,
+    ));
+    let git = Arc::new(codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files)));
+    composed.environment.workspace_disk = Some(codepuppy_workspace::FolderDisk { files, store, git });
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    go(&mut rt, Surface::Customization);
+    until(&mut rt, "the catalog", |rt| !cards(rt, ABILITY).is_empty());
+    let ability = cards(&rt, ABILITY).remove(0).0;
+    press(&mut rt, &open_key(&ability));
+    press(&mut rt, "customization/offer-start");
+    settled(&mut rt);
+
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    fill(&mut rt, QUESTION, "Quota exceeded end-to-end");
+    start(&mut rt, START, Some(&folder));
+
+    quota_exceeded.store(true, Ordering::SeqCst);
+    done(&world, "job_acct_a_1", vec![("art_report", "report.md", REPORT)]);
+    pass(&world, &mut rt, 3_100);
+
+    assert!(
+        tells(&rt, Message::WorkspaceDiskFull),
+        "#10: QuotaExceeded in WorkspaceFileStore must surface as Message::WorkspaceDiskFull on page: {:?}",
+        page(&rt)
+    );
+    assert!(element(&rt, "cloud-task/0:failure-way").is_some(), "Retry button must be shown");
+
+    quota_exceeded.store(false, Ordering::SeqCst);
+    press(&mut rt, "cloud-task/0:failure-way");
+    settled(&mut rt);
+
+    assert!(tells(&rt, Message::CloudTaskDone), "{:?}", page(&rt));
+    assert_eq!(std::fs::read(folder.join(".codepuppy/runs/job_acct_a_1/artifacts/report.md")).unwrap(), REPORT);
+    assert_eq!(world.platform.count(DISPATCH), 1, "wire POST count must remain 1");
     host.shutdown(PATIENCE);
 }

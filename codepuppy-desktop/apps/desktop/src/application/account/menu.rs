@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_platform::system::files::{CopyPlace, save_text};
+use codepuppy_platform::system::files::{CopyPlace, save_text_with};
 use codepuppy_ui::I18nCatalog;
 use feature_account::menu::{MenuAccount, MenuAction, MenuProps};
 use feature_account::{AccountViewState, Loaded};
@@ -176,8 +176,9 @@ impl DesktopHost {
     /// The user said where `text` goes, in a dialog of `window`.
     pub(crate) fn save_text(&self, window: WindowId, place: PathBuf, text: String) {
         let place = CopyPlace::chosen_now(place);
+        let store = self.core.borrow().cloud.file_store();
         let save = move || -> Settle<AccountScope> {
-            let saved = save_text(&text, &place);
+            let saved = save_text_with(&text, &place, Some(store.as_ref()));
             let failed = |failure| {
                 HostError::OperationRefused(match failure {
                     SystemFailure::Taken => Message::WorkspaceFileCopyTaken,

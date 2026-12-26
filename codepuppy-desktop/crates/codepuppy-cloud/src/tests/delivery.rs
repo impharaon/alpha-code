@@ -11,9 +11,9 @@ use super::{Harness, account, epoch, job};
 use crate::DomainError;
 use crate::activity::{JobPhase, RunPhase};
 use crate::delivery::{
-    AdoptResult, Attempt, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction, FileDeliveryState,
-    FileSpec, FileStep, LocalIoFailure, MarkResult, ObservedFile, PlaceResult, RunFolderPort, TrackedFile,
-    decide_file_delivery, deliver_answer, deliver_file,
+    AdoptResult, Attempt, CloseResult, Delivery, DeliveryOrder, DiskFailure, FileBytes, FileDeliveryAction,
+    FileDeliveryState, FileSpec, FileStep, LocalIoFailure, MarkResult, ObservedFile, PlaceResult, RunFolderPort,
+    TrackedFile, decide_file_delivery, deliver_answer, deliver_file,
 };
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome};
 use crate::limits::CheckedLimits;
@@ -486,9 +486,18 @@ impl RunFolderPort for FakeFolder {
         }
     }
 
-    fn place_new(&mut self, saved_path: &str, spec: FileSpec<'_>, bytes: &[u8]) -> PlaceResult {
+    fn place_new(
+        &mut self,
+        saved_path: &str,
+        spec: FileSpec<'_>,
+        bytes: &[u8],
+        may_publish: &dyn Fn() -> bool,
+    ) -> PlaceResult {
         if let Some(hook) = self.on_before_place.as_mut() {
             hook(saved_path);
+        }
+        if !may_publish() {
+            return PlaceResult::Frozen;
         }
         self.events.push(format!("place:{saved_path}"));
         if let Some(failure) = self.write_failure {
@@ -513,7 +522,11 @@ impl RunFolderPort for FakeFolder {
         spec: FileSpec<'_>,
         expected_sha256: Sha256Digest,
         expected_bytes: u64,
+        may_publish: &dyn Fn() -> bool,
     ) -> AdoptResult {
+        if !may_publish() {
+            return AdoptResult::Frozen;
+        }
         self.events.push(format!("adopt:{saved_path}"));
         if let Some(result) = self.adopt_override.take() {
             return result;
@@ -531,7 +544,10 @@ impl RunFolderPort for FakeFolder {
         AdoptResult::Adopted(Self::full(saved_path))
     }
 
-    fn mark_modified(&mut self, id: &str) -> MarkResult {
+    fn mark_modified(&mut self, id: &str, may_publish: &dyn Fn() -> bool) -> MarkResult {
+        if !may_publish() {
+            return MarkResult::Frozen;
+        }
         self.events.push(format!("modified:{id}"));
         if let Some(failure) = self.write_failure {
             return MarkResult::WriteFailed(failure);
@@ -540,10 +556,13 @@ impl RunFolderPort for FakeFolder {
         MarkResult::Marked(self.manifest.get(id).map(|(path, _, _)| Self::full(path)))
     }
 
-    fn close(&mut self) -> Result<(), DiskFailure> {
+    fn close(&mut self, may_publish: &dyn Fn() -> bool) -> CloseResult {
+        if !may_publish() {
+            return CloseResult::Frozen;
+        }
         match self.write_failure {
-            Some(failure) => Err(failure),
-            None => Ok(()),
+            Some(failure) => CloseResult::WriteFailed(failure),
+            None => CloseResult::Closed,
         }
     }
 }

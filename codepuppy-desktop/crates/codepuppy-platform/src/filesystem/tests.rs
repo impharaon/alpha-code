@@ -785,3 +785,66 @@ fn copy_attributes_preserves_xattr_and_resource_fork_without_touching_data() {
     assert_eq!(String::from_utf8_lossy(&xval.stdout).trim(), "kept");
     assert_eq!(std::fs::read(format!("{}/..namedfork/rsrc", copy.display())).unwrap(), b"rsrc-payload");
 }
+
+#[test]
+fn repro_20000_untracked_files_budget_caps_opens_and_does_not_block_other_actions() {
+    let (scratch, git) = repository("many-untracked", &[("kept.txt", "kept\n")]);
+    let dir = scratch.path().join("u");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..20_000usize {
+        std::fs::write(dir.join(format!("f{i:05}.txt")), "x\n").unwrap();
+    }
+    let root_dir = root(&scratch);
+    let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    let worker = std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            job();
+        }
+    });
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let git_lane = git.clone();
+    tx.send(Box::new(move || {
+        started_tx.send(()).unwrap();
+        TEST_SEEN_OPENS.with(|c| c.set(0));
+        let listed = git_lane.changes().unwrap();
+        let opens = TEST_SEEN_OPENS.with(std::cell::Cell::get);
+        res_tx.send((listed, opens)).unwrap();
+    }))
+    .unwrap();
+    started_rx.recv().unwrap();
+    let queued_at = Instant::now();
+    let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+    tx.send(Box::new(move || {
+        let bytes = PlatformWorkspaceFs.read(&root_dir, "kept.txt").unwrap();
+        wait_tx.send((bytes, queued_at.elapsed())).unwrap();
+    }))
+    .unwrap();
+    drop(tx);
+    let (listed, opens) = res_rx.recv().unwrap();
+    let (kept_bytes, waited) = wait_rx.recv().unwrap();
+    worker.join().unwrap();
+    assert_eq!(kept_bytes, b"kept\n");
+    assert_eq!(listed.len(), 20_000, "no file may be missing from the changes list");
+    assert!(
+        opens <= SEEN_FILES,
+        "20,000 untracked files must not open every file past budget: opens={opens}, other_file_action_waited_ms={}",
+        waited.as_millis()
+    );
+    // An unread file beyond the budget keeps its name and unread page mark (+0 -0), and can still be staged!
+    let beyond = listed.iter().find(|c| c.path == "u/f19999.txt").unwrap();
+    assert_eq!((beyond.kind, beyond.additions, beyond.deletions), (GitChangeKind::Added, 0, 0));
+    git.stage(&beyond.path, beyond.seen.as_ref()).unwrap();
+
+    // Once the byte budget (64 MiB) is exhausted, even 0-byte untracked files are never opened.
+    let (scratch_b, git_b) = repository("byte-budget", &[("k.txt", "k\n")]);
+    std::fs::write(scratch_b.path().join("00-fill.bin"), vec![b'B'; SEEN_BYTES as usize]).unwrap();
+    for i in 0..50usize {
+        std::fs::write(scratch_b.path().join(format!("z{i:02}.txt")), b"").unwrap();
+    }
+    TEST_SEEN_OPENS.with(|c| c.set(0));
+    let listed_b = git_b.changes().unwrap();
+    let opens_b = TEST_SEEN_OPENS.with(std::cell::Cell::get);
+    assert_eq!(listed_b.len(), 51, "all 51 untracked files stay listed");
+    assert_eq!(opens_b, 1, "nothing is opened once SEEN_BYTES is exhausted (not even 0-byte files)");
+}

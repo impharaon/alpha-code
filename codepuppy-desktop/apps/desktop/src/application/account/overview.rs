@@ -7,8 +7,9 @@
 
 use codepuppy_account::{AccountOverview, AuthState};
 use codepuppy_cloud::tools::{CloudRequestPlanner, DirectCloudHttpRequest};
+use codepuppy_cloud::video_archive::spend::first_of_days;
 use codepuppy_cloud::{
-    AccountEpochPort, CloudAnswer, CloudFailure, DomainError as CloudError, LedgerCursor, LedgerTransaction,
+    CloudAnswer, CloudContext, CloudFailure, DomainError as CloudError, LedgerCursor, LedgerTransaction,
     decode_ledger_page,
 };
 use codepuppy_contracts::primitives::{AmbiguousCause, CurrencyCode, UtcTimestamp};
@@ -18,7 +19,7 @@ use super::*;
 use crate::application::cloud::{CloudDesk, cloud_job};
 use crate::bindings::wall_time::WallClock;
 
-/// How many lines of the ledger are asked for. What the last days cost is read off them.
+/// How many lines of the ledger are asked for at once.
 const LEDGER_LINES: usize = 200;
 /// The currency the ledger counts in, in hundredths.
 const LEDGER_CURRENCY: &str = "CNY";
@@ -137,44 +138,75 @@ impl AccountAnswer {
     /// Asks the account service for `what`, off the frame.
     fn to(what: AccountRead, desk: &CloudDesk) -> Self {
         match what {
-            AccountRead::Overview => Self::Overview(ask(
-                desk,
-                |planner, epoch, request_id| planner.plan_account_overview(epoch, request_id),
-                |body, _| AccountOverview::decode(body).ok(),
-                account_binding::moments_of_overview,
-            )),
-            AccountRead::Ledger => Self::Ledger(ask(
-                desk,
-                |planner, epoch, request_id| LedgerCursor::first(epoch).plan(planner, request_id, LEDGER_LINES),
-                |body, account| {
-                    let newest = LedgerCursor::first(account.current_epoch());
-                    let currency = CurrencyCode::parse(LEDGER_CURRENCY).ok()?;
-                    decode_ledger_page(body, &newest, LEDGER_LINES, currency, account)
-                        .ok()
-                        .map(|page| page.transactions)
-                },
-                |ledger, _| account_binding::moments_of_bills(ledger),
-            )),
+            AccountRead::Overview => {
+                Self::Overview(ask(desk, overview_of_account, account_binding::moments_of_overview))
+            }
+            AccountRead::Ledger => {
+                Self::Ledger(ask(desk, days_of_ledger, |ledger, _| account_binding::moments_of_bills(ledger)))
+            }
         }
     }
 }
 
-/// Sends the request `plan` makes and takes from the answer what `read` finds in it, with the moments of it that
-/// are `told`.
+/// What the service answered to one question, or why it did not. The error outside is that of an account that is
+/// gone: nothing was sent for it.
+type Answered<T> = Result<Result<T, ReadFailure>, CloudError>;
+
+fn overview_of_account(planner: &CloudRequestPlanner<'_>, ctx: &CloudContext<'_>) -> Answered<AccountOverview> {
+    let request = planner.plan_account_overview(ctx.account.current_epoch(), ctx.ids.mint_request_id()?)?;
+    Ok(sent(&request, ctx, |body| AccountOverview::decode(body).ok()))
+}
+
+/// The lines of the ledger, page by page, until they reach past the first of the days whose costs are shown. Without
+/// one of the pages there is no answer: a part of the lines would tell less than was paid.
+fn days_of_ledger(planner: &CloudRequestPlanner<'_>, ctx: &CloudContext<'_>) -> Answered<Vec<LedgerTransaction>> {
+    let currency = CurrencyCode::parse(LEDGER_CURRENCY).map_err(|_| CloudError::ContractIncompatible)?;
+    let since = first_of_days(account_binding::SPEND_DAYS, ctx.clock.now_utc());
+    let epoch = ctx.account.current_epoch();
+    let mut lines = Vec::new();
+    let mut next = Some(LedgerCursor::first(epoch));
+    while let Some(cursor) = next {
+        if ctx.account.current_epoch() != epoch {
+            return Err(CloudError::StaleEpoch);
+        }
+        let request = cursor.plan(planner, ctx.ids.mint_request_id()?, LEDGER_LINES)?;
+        let body = match ctx.transport.send(&request) {
+            Ok(CloudAnswer::Body(body)) => body,
+            Ok(CloudAnswer::Accepted { .. }) => return Ok(Err(ReadFailure::incompatible())),
+            Err(failure) => return Ok(Err(ReadFailure::of(failure))),
+        };
+        match decode_ledger_page(&body, &cursor, LEDGER_LINES, currency, ctx.account) {
+            Ok(page) => {
+                next = page.next_from(since);
+                lines.extend(page.transactions);
+            }
+            Err(CloudError::StaleEpoch) => return Err(CloudError::StaleEpoch),
+            Err(_) => return Ok(Err(ReadFailure::incompatible())),
+        }
+    }
+    Ok(Ok(lines))
+}
+
+/// Sends `request` and takes from the answer what `read` finds in it.
+fn sent<T>(
+    request: &DirectCloudHttpRequest,
+    ctx: &CloudContext<'_>,
+    read: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<T, ReadFailure> {
+    match ctx.transport.send(request) {
+        Ok(CloudAnswer::Body(body)) => read(&body).ok_or_else(ReadFailure::incompatible),
+        Ok(CloudAnswer::Accepted { .. }) => Err(ReadFailure::incompatible()),
+        Err(failure) => Err(ReadFailure::of(failure)),
+    }
+}
+
+/// Has `read` ask the service, and keeps with the answer the moments of it that are `told`.
 fn ask<T>(
     desk: &CloudDesk,
-    plan: impl FnOnce(&CloudRequestPlanner<'_>, AccountEpoch, RequestId) -> Result<DirectCloudHttpRequest, CloudError>,
-    read: impl FnOnce(&[u8], &dyn AccountEpochPort) -> Option<T>,
+    read: impl FnOnce(&CloudRequestPlanner<'_>, &CloudContext<'_>) -> Answered<T>,
     told: impl FnOnce(&T, UtcTimestamp) -> Vec<UtcTimestamp>,
 ) -> Result<Said<T>, ReadFailure> {
-    let answer = desk.run(|_, planner, ctx| {
-        let request = plan(planner, ctx.account.current_epoch(), ctx.ids.mint_request_id()?)?;
-        Ok(match ctx.transport.send(&request) {
-            Ok(CloudAnswer::Body(body)) => read(&body, ctx.account).ok_or_else(ReadFailure::incompatible),
-            Ok(CloudAnswer::Accepted { .. }) => Err(ReadFailure::incompatible()),
-            Err(failure) => Err(ReadFailure::of(failure)),
-        })
-    });
+    let answer = desk.run(|_, planner, ctx| read(planner, ctx));
     // Nothing was sent for an account that is gone.
     let what = answer.unwrap_or(Err(ReadFailure::NoAnswer))?;
     // It may tell of something that happened after the question, on another day too.

@@ -205,9 +205,10 @@ function checkLayout(files: Map<string, string>, report: Report) {
   // The system finds these by their name or by the identifier, whatever the data root is. Electron calls its key `<product> Safe Storage`.
   const taken = new Set<string>([...Object.values(APP_IDS), ...[...Object.values(PRODUCT_NAMES), OLDER_DEV_NAME].map(name => `${name} Safe Storage`)])
   const sources = [...files].filter(([path]) => /^(apps|crates)\/[^/]+\/src\/(?!.*\btests\b).*\.rs$/.test(path))
-  // The name stands in the call, or in a constant of that file when something else has to say it too.
-  const keys = sources.flatMap(([path, text]) => [...text.matchAll(/KeyStoreLabel::new\(\s*(?:"([^"]*)"|(\w*))/g)]
-    .map(found => ({ path, service: found[1] ?? text.match(new RegExp(`\\bconst ${found[2]}: &str = "([^"]*)"`))?.[1] })))
+  // The name stands in the call, or in a constant of that file when something else has to say it too. A file that files
+  // several entries under one name is told of that name once.
+  const keys = sources.flatMap(([path, text]) => [...new Set([...text.matchAll(/KeyStoreLabel::new\(\s*(?:"([^"]*)"|(\w*))/g)]
+    .map(found => found[1] ?? text.match(new RegExp(`\\bconst ${found[2]}: &str = "([^"]*)"`))?.[1]))].map(service => ({ path, service })))
   if (keys.length === 0) report("package-layout", "key store", APP + ":1", "no key store entry of the native client is named")
   for (const { path, service } of keys) {
     if (service === undefined) report("package-layout", "key store", path + ":1", "the name of a key store entry cannot be read")

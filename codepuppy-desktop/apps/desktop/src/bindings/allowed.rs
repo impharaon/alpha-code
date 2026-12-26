@@ -132,6 +132,11 @@ pub(crate) fn allowed_rule(
             let folder = resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*"));
             (Message::SettingsAllowedFolder, folder.unwrap_or(resource).to_owned())
         }
+        "external_directory_read" => {
+            let folder = resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*"));
+            let verb = words.text(Message::PermissionVerbRead);
+            (Message::SettingsAllowedOther, format!("{verb} · {}", folder.unwrap_or(resource)))
+        }
         "shell" | "bash" => {
             (Message::SettingsAllowedCommand, resource.strip_suffix(" *").unwrap_or(resource).to_owned())
         }
@@ -169,6 +174,7 @@ mod tests {
         for (action, resource, kind, content) in [
             ("external_directory", "/Users/a/图/*", folder, "/Users/a/图"),
             ("external_directory", "C:\\data\\*", folder, "C:\\data"),
+            ("external_directory_read", "/Users/a/图/*", other, "读文件 · /Users/a/图"),
             ("shell", "git *", command, "git"),
             ("shell", "cargo test", command, "cargo test"),
             ("edit", "*", other, "改文件"),

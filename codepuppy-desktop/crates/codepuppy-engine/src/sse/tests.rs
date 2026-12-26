@@ -863,7 +863,8 @@ fn permission_asked_preserves_save_and_policy_metadata() {
             }
         }
     });
-    let [EngineLiveNotification::ApprovalAsked(mcp)] = projector.project(&mcp_event).as_slice() else {
+    let mcp_projected = projector.project(&mcp_event);
+    let [EngineLiveNotification::ApprovalAsked(mcp)] = mcp_projected.as_slice() else {
         panic!("expected ApprovalAsked for mcp");
     };
     assert!(mcp.has_policy());
@@ -885,7 +886,8 @@ fn permission_asked_preserves_save_and_policy_metadata() {
             "metadata": {}
         }
     });
-    let [EngineLiveNotification::ApprovalAsked(fetch)] = projector.project(&fetch_event).as_slice() else {
+    let fetch_projected = projector.project(&fetch_event);
+    let [EngineLiveNotification::ApprovalAsked(fetch)] = fetch_projected.as_slice() else {
         panic!("expected ApprovalAsked for webfetch");
     };
     assert!(!fetch.has_policy());

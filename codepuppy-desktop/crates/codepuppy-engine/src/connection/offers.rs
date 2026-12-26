@@ -2,11 +2,10 @@
 //! model read, and its files.
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_extensions::builtin::AGENTS as BUILTIN_AGENTS;
 use codepuppy_permissions::rules::wildcard_match;
 use codepuppy_session::CallKind;
-use codepuppy_session::composer::{
-    AgentRole, ENGINE_AGENT, FILES_LISTED, FolderAgent, FolderOffers, FolderResource, PLAN_AGENT,
-};
+use codepuppy_session::composer::{AgentRole, ENGINE_AGENT, FILES_LISTED, FolderAgent, FolderOffers, FolderResource};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -19,9 +18,6 @@ fn described(list: Vec<Value>, field: &'static str) -> impl Iterator<Item = (Str
     list.into_iter()
         .filter_map(move |item| Some((text(&item, field)?.to_owned(), text(&item, "description").map(str::to_owned))))
 }
-
-/// Built-in visible agents shipped by the engine when an agent payload omits the `native` flag.
-const BUILTIN_AGENTS: [&str; 4] = [ENGINE_AGENT, PLAN_AGENT, "general", "explore"];
 
 fn agent(item: &Value) -> Option<FolderAgent> {
     if item.get("hidden").and_then(Value::as_bool) == Some(true) {

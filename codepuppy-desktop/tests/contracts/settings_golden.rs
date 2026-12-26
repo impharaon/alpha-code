@@ -15,10 +15,7 @@ fn example() -> String {
 #[test]
 fn settings_example_decodes_to_native_defaults() {
     let decoded: UserSettingsV1 = serde_json::from_str(&example()).unwrap();
-    let mut expected = UserSettingsV1::default();
-    // The frozen baseline sample predates the showCustomAgents=true default.
-    expected.ui.general.show_custom_agents = false;
-    assert_eq!(decoded, expected);
+    assert_eq!(decoded, UserSettingsV1::default());
 }
 
 #[test]
@@ -27,7 +24,6 @@ fn native_defaults_encode_to_the_settings_example() {
     // A document without a colour scheme means this one, and so does the sample until it names it.
     let appearance = expected["ui"]["appearance"].as_object_mut().unwrap();
     appearance.entry("colorScheme").or_insert_with(|| Value::from("system"));
-    expected["ui"]["general"]["showCustomAgents"] = Value::from(true);
     let encoded = serde_json::to_value(UserSettingsV1::default()).unwrap();
     assert_eq!(encoded, expected);
 }

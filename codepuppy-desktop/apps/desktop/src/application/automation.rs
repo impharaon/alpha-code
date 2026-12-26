@@ -3329,8 +3329,7 @@ mod tests {
         let (ended, times, error) = cleared(&world, &jobs);
         assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
         assert_eq!(times, each_hour());
-        let told = said(crate::bindings::status::window_error(&error.unwrap()));
-        assert_eq!(told, "数据已清除，但系统里还留着 Code Puppy 的定时启动，请再清一次");
+        assert_eq!(error, Some(HostError::ClearStayed(ClearLeftBehind { wakes: true, ..ClearLeftBehind::default() })));
     }
 
     #[test]

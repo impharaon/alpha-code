@@ -5,8 +5,8 @@
 //!   key store the write is refused, so a sign-in lives in memory only for this run and a BYOK
 //!   edit is refused; plaintext login credentials are never written.
 //! - `Pkce` is the short-lived pending browser sign-in (ADR-017): owner-only JSON, single use.
-//! - `EnvFile` is the user's own `KEY=VALUE` secrets file: owner-only, read like the desktop
-//!   baseline reads it.
+//! - `EnvFile` is the user's own hand-written `KEY=VALUE` secrets file: read-only on startup
+//!   (and removed on a data clear); the app never writes plaintext `codepuppy.env`.
 //! - The last login discovery is an ordinary, rebuildable cache (`{"schema_version":1,...}`).
 //!
 //! Every write is atomic with a file and a directory sync. Reads change nothing: an unreadable
@@ -215,7 +215,6 @@ impl Ports for CredentialFileStore {
             }
             CredentialRecord::ByokKeys(keys) => self.sealed(&encode_byok(keys))?,
             CredentialRecord::Pkce(pending) => encode_pkce(pending),
-            CredentialRecord::EnvAllowlist(secrets) => encode_env(secrets)?,
         };
         write_durable(self.path(slot), &bytes, slot.confidentiality(), self.hardening.as_ref())?;
         self.forget_note(slot);
@@ -387,32 +386,6 @@ fn decode_pkce(bytes: &[u8]) -> Option<PkceChallengeState> {
         Some(at) => Some(UtcTimestamp::from_epoch_millis(at.as_i64()?)),
     };
     Some(pending)
-}
-
-/// One `KEY=VALUE` line per secret. A value with surrounding blanks or quotes is wrapped in
-/// double quotes, which the reader strips again; a value with a line break has no line form and
-/// is refused.
-fn encode_env(secrets: &AllowedEnvSecrets) -> Result<Vec<u8>, MutationFailure<StorageFailure>> {
-    let mut text = String::new();
-    for name in secrets.names() {
-        let Some(value) = secrets.value(&name) else { continue };
-        let value = value.expose_secret();
-        if value.contains(['\n', '\r']) {
-            return Err(MutationFailure::definite(StorageFailure::Other));
-        }
-        let quoted = value.trim() != value || value.starts_with(['"', '\'']) || value.ends_with(['"', '\'']);
-        text.push_str(name.as_str());
-        text.push('=');
-        if quoted {
-            text.push('"');
-            text.push_str(value);
-            text.push('"');
-        } else {
-            text.push_str(value);
-        }
-        text.push('\n');
-    }
-    Ok(text.into_bytes())
 }
 
 /// Reads the file the way the desktop baseline loads it: blank lines and `#` comments are

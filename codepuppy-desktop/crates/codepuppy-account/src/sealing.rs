@@ -15,6 +15,21 @@ pub enum SealError {
 pub trait CredentialSealer: Send + Sync {
     fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError>;
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError>;
+
+    /// Opens every sealed payload in `sealed` in a single pass so key-store backed sealers read
+    /// their master key at most once. Returns `Err(SealError::Unavailable)` when the key store
+    /// itself cannot be reached.
+    fn open_many(&self, sealed: &[Vec<u8>]) -> Result<Vec<Result<Vec<u8>, SealError>>, SealError> {
+        let mut opened = Vec::with_capacity(sealed.len());
+        for bytes in sealed {
+            match self.open(bytes) {
+                Ok(plain) => opened.push(Ok(plain)),
+                Err(SealError::Unavailable) => return Err(SealError::Unavailable),
+                Err(SealError::Unreadable) => opened.push(Err(SealError::Unreadable)),
+            }
+        }
+        Ok(opened)
+    }
 }
 
 /// A build without an operating-system key store: nothing can be sealed or opened.

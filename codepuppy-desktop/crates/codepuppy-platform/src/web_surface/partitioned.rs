@@ -39,7 +39,7 @@ use super::{
     SurfacePlacement, SurfacePolicy, SurfaceSpec, ViewContainer, WebOrigin, WebSurfaceHandle, native,
     previewed_document,
 };
-use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
+use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, MasterKeyStore, PlatformCredentialSealer};
 use crate::crypto::{OsSecretSource, sha256};
 use crate::hardening::{restrict_directory_to_owner, restrict_file_to_owner, sync_directory};
 
@@ -187,9 +187,9 @@ pub struct PlatformWebSurfaceBackend {
     events: Mutex<Option<Arc<dyn PageEvents>>>,
     /// The folder of the page that lays out Office documents, and that page once it was read.
     office_page: OnceLock<(PathBuf, Arc<OnceLock<Option<OfficePage>>>)>,
-    /// Its key was made in this process and is written nowhere. What an earlier run sealed stays sealed:
-    /// its wallet is signed in anew.
-    sealer: Option<PlatformCredentialSealer>,
+    /// Process-only keys, one per wallet partition and page handle, written nowhere. What an
+    /// earlier run, another account or another page sealed cannot be opened here.
+    keys: Arc<InMemoryMasterKeyStore>,
     open: Mutex<Open>,
 }
 
@@ -206,18 +206,26 @@ impl PlatformWebSurfaceBackend {
     /// A backend that keeps persistent partitions below `partitions`. Nothing is created or read
     /// before a surface is opened.
     pub fn new(partitions: PathBuf) -> Self {
-        let label = KeyStoreLabel::new("com.tide.codepuppy.desktop.wallet", "session").ok();
-        let keys = Arc::new(InMemoryMasterKeyStore::new());
-        let sealer = label.map(|label| PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));
         Self {
             partitions,
             disk: Mutex::default(),
             documents: Mutex::default(),
             events: Mutex::default(),
             office_page: OnceLock::new(),
-            sealer,
+            keys: Arc::new(InMemoryMasterKeyStore::new()),
             open: Mutex::default(),
         }
+    }
+
+    fn key_label_for(handle: WebSurfaceHandle, partition: &str) -> Result<KeyStoreLabel, SealError> {
+        let digest = sha256(format!("{partition}\0{}", handle.0).as_bytes()).to_hex();
+        KeyStoreLabel::new("com.tide.codepuppy.desktop.wallet", &digest[..32]).map_err(|_| SealError::Unavailable)
+    }
+
+    fn sealer_for(&self, handle: WebSurfaceHandle, partition: &str) -> Result<PlatformCredentialSealer, SealError> {
+        let label = Self::key_label_for(handle, partition)?;
+        let store: Arc<dyn MasterKeyStore> = self.keys.clone();
+        Ok(PlatformCredentialSealer::new(store, label, Arc::new(OsSecretSource)).with_purpose("wallet-session"))
     }
 
     /// Has the pages opened from now on ask `events`.
@@ -310,9 +318,10 @@ impl PlatformWebSurfaceBackend {
     pub fn session_cookie(&self, handle: WebSurfaceHandle) -> Option<SessionCookie> {
         let state = self.surface(handle)?;
         let storage = state.storage?;
+        let sealer = self.sealer_for(handle, &state.policy.partition.name).ok()?;
         self.note_disk();
         let sealed = fs::read(storage.join(SESSION_FILE)).ok()?;
-        let opened = Redacted::new(String::from_utf8(self.sealer.as_ref()?.open(&sealed).ok()?).ok()?);
+        let opened = Redacted::new(String::from_utf8(sealer.open(&sealed).ok()?).ok()?);
         let mut parts = opened.expose_secret().splitn(3, '\n');
         let origin = WebOrigin::parse(parts.next()?).ok()?;
         let expires_at = UtcTimestamp::from_epoch_millis(parts.next()?.parse().ok()?);
@@ -320,10 +329,10 @@ impl PlatformWebSurfaceBackend {
         is_pinned_to(&state.policy, cookie.origin()).then_some(cookie)
     }
 
-    fn sealed(&self, cookie: &SessionCookie) -> Result<Vec<u8>, SealError> {
+    fn sealed(&self, handle: WebSurfaceHandle, partition: &str, cookie: &SessionCookie) -> Result<Vec<u8>, SealError> {
         let SessionCookie { origin, value, expires_at } = cookie;
         let text = format!("{}\n{}\n{}", origin.serialize(), expires_at.epoch_millis(), value.expose_secret());
-        self.sealer.as_ref().ok_or(SealError::Unavailable)?.seal(text.as_bytes())
+        self.sealer_for(handle, partition)?.seal(text.as_bytes())
     }
 
     fn open(&self) -> MutexGuard<'_, Open> {
@@ -655,7 +664,10 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure> {
         let mut open = self.open();
         open.captures.remove(&handle);
-        open.surfaces.remove(&handle).ok_or(BackendFailure)?;
+        let removed = open.surfaces.remove(&handle).ok_or(BackendFailure)?;
+        if let Ok(label) = Self::key_label_for(handle, &removed.policy.partition.name) {
+            self.keys.remove(&label);
+        }
         native::give(Order::Destroy { handle });
         Ok(())
     }
@@ -693,8 +705,9 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
 
     fn store_cookie(&self, handle: WebSurfaceHandle, cookie: &SessionCookie) -> Result<(), BackendFailure> {
         let state = self.surface(handle).filter(|state| is_pinned_to(&state.policy, cookie.origin()));
-        let storage = state.and_then(|state| state.storage).ok_or(BackendFailure)?;
-        let sealed = self.sealed(cookie).map_err(|_| BackendFailure)?;
+        let state = state.ok_or(BackendFailure)?;
+        let storage = state.storage.ok_or(BackendFailure)?;
+        let sealed = self.sealed(handle, &state.policy.partition.name, cookie).map_err(|_| BackendFailure)?;
         self.note_disk();
         own_file(&storage.join(SESSION_FILE), &sealed).map_err(|_| BackendFailure)
     }

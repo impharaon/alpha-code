@@ -72,8 +72,8 @@ pub use commands::{
 };
 pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_line_path, diff_part_key};
 pub use frame::{
-    ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageRoom, PageSlot, RailToggle, WindowFrame, page_window,
-    window_frame,
+    ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageRoom, PageSlot, RailToggle, WindowFrame, floating_bottom,
+    page_window, window_frame,
 };
 pub use i18n::{I18nCatalog, Locale, Message, format_change, format_money, grouped, yuan};
 pub use icons::{BrandName, IconName, ProviderMark};
@@ -710,9 +710,10 @@ pub enum ApprovalEscapeOutcome {
     Dismiss,
 }
 
-/// Decides Escape while the approval bar is shown. Escape never answers a request.
-pub const fn handle_approval_escape(focused_in_composer: bool) -> ApprovalEscapeOutcome {
-    if focused_in_composer { ApprovalEscapeOutcome::Dismiss } else { ApprovalEscapeOutcome::ReturnFocusToComposer }
+/// Decides Escape while the approval bar is shown. Escape never answers or dismisses a request:
+/// it only returns focus to the composer (`design.html` §8.6 ③).
+pub const fn handle_approval_escape(_focused_in_composer: bool) -> ApprovalEscapeOutcome {
+    ApprovalEscapeOutcome::ReturnFocusToComposer
 }
 
 /// CodePuppy brand design tokens shared by every page.

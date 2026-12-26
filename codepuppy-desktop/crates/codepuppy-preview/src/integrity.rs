@@ -66,6 +66,8 @@ pub struct VerifiedContent {
     pub digest: Sha256Digest,
     pub byte_len: u64,
     pub status: IntegrityStatus,
+    /// Whole-file filesystem revision stamp captured from the open file handle, when available.
+    pub file_revision: Option<Sha256Digest>,
 }
 
 /// Streaming verifier of one read.
@@ -133,6 +135,6 @@ impl IntegrityVerifier {
             return Err(DomainError::IntegrityMismatch);
         }
         let status = if expected.is_recorded() { IntegrityStatus::Verified } else { IntegrityStatus::Unverified };
-        Ok(VerifiedContent { digest, byte_len: progress.received_bytes, status })
+        Ok(VerifiedContent { digest, byte_len: progress.received_bytes, status, file_revision: None })
     }
 }

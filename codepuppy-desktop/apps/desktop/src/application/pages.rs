@@ -2,6 +2,7 @@
 //! what a place shows now and [`DesktopHost::take`] where a press on it goes; the window frame draws every
 //! place that has something and needs no change for it (`apps/desktop/README.md`).
 
+use codepuppy_ui::Command;
 use codepuppy_ui::components::Stack;
 
 use super::*;
@@ -26,6 +27,8 @@ pub enum Place {
     Tools,
     /// The lower right corner: what became of something the user does not see on the page.
     Notices,
+    /// Bottom center over any non-conversation page: the waiting approval of this window's project.
+    Approval,
     /// Above everything, until it is answered.
     Dialog,
     /// The search over everything, above that.
@@ -35,13 +38,14 @@ pub enum Place {
 }
 
 impl Place {
-    pub const ALL: [Place; 9] = [
+    pub const ALL: [Place; 10] = [
         Place::Page,
         Place::Rail,
         Place::Sidebar,
         Place::Account,
         Place::Tools,
         Place::Notices,
+        Place::Approval,
         Place::Dialog,
         Place::Palette,
         Place::Toasts,
@@ -77,6 +81,14 @@ impl HostCore {
                 let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
                 let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
                 failure.map(|failure| status_binding::view(&failure, &catalog))
+            }
+            Place::Approval => {
+                let state = drawing.state;
+                if state.summary.surface == Surface::Conversation && !state.misses_chat() {
+                    return None;
+                }
+                let (card, subject) = self.pending_approval_card(state)?;
+                Some(feature_conversation::approval_card_node(&card, Some(&subject), state.summary.locale))
             }
             Place::Toasts => drawing.state.parts.shell().toast().cloned().map(status_binding::toasts),
             Place::Dialog => {
@@ -203,6 +215,12 @@ impl DesktopHost {
                 Some(DialogPress::Clear(level)) => self.clear_as_asked(window, level),
                 Some(DialogPress::ClearNothing) => self.core.borrow_mut().own::<ClearScope>().clear_nothing(window),
                 None => Ok(()),
+            },
+            Place::Approval => match intent.command() {
+                Some(Command::ApprovalAllowOnce) => self.submit_approval(window, ApprovalAnswer::AllowOnce),
+                Some(Command::ApprovalAllowAlways) => self.submit_approval(window, ApprovalAnswer::AllowAlways),
+                Some(Command::ApprovalDeny) => self.submit_approval(window, ApprovalAnswer::Deny),
+                _ => Ok(()),
             },
             Place::Palette => self.palette_intent(window, intent),
             Place::Notices | Place::Toasts => Ok(()),

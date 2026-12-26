@@ -236,12 +236,34 @@ fn send(props: &ViewProps) -> SendButton {
 
 /// The messages that wait. A row sends its place twice over: to go out at once, whatever the chat does now and again
 /// after a press that failed, and one more to be taken back.
-fn queue(props: &ViewProps) -> Option<Node> {
+fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
     let rows = props.queued.iter().enumerate().map(|(index, queued)| {
-        let now = MenuItem::new(Message::ConversationQueuedNow).icon(IconName::Send).press((QUEUE, index * 2));
-        let remove = MenuItem::new(Message::ConversationQueuedRemove).icon(IconName::Trash).danger();
-        let row = QueuedInput::new(queued.text.clone()).steering(queued.delivery == PromptDelivery::Steer);
-        row.items(vec![now]).removes(remove.press((QUEUE, index * 2 + 1)))
+        let mut notes = Vec::new();
+        if queued.is_on_its_way {
+            notes.push(catalog.text(Message::ConversationWaitsToGo).to_owned());
+        }
+        if queued.comments > 0 && !queued.text.trim().is_empty() {
+            notes.push(catalog.filled(Message::ConversationComments, &queued.comments.to_string()));
+        }
+        if let Some(tier) = queued.tier {
+            notes.push(catalog.filled(Message::ConversationQueuedTier, catalog.text(name(tier))));
+        }
+        let text = if queued.text.trim().is_empty() && queued.comments > 0 {
+            catalog.filled(Message::ConversationComments, &queued.comments.to_string())
+        } else {
+            queued.text.clone()
+        };
+        let mut row = QueuedInput::new(text).steering(queued.delivery == PromptDelivery::Steer);
+        if !notes.is_empty() {
+            row = row.note(notes.join(" · "));
+        }
+        if queued.is_on_its_way {
+            row
+        } else {
+            let now = MenuItem::new(Message::ConversationQueuedNow).icon(IconName::Send).press((QUEUE, index * 2));
+            let remove = MenuItem::new(Message::ConversationQueuedRemove).icon(IconName::Trash).danger();
+            row.items(vec![now]).removes(remove.press((QUEUE, index * 2 + 1)))
+        }
     });
     let rows: Vec<QueuedInput> = rows.collect();
     let bar = |rows| QueuedInputsBar::new(QUEUE, Message::ConversationQueuedLabel, rows).clear(CLEAR_QUEUE_COMMAND);
@@ -302,7 +324,7 @@ pub(crate) fn node(props: &ViewProps, catalog: &I18nCatalog) -> Node {
         .preedit(props.preedit.clone())
         .placeholder(placeholder)
         .active(marked)
-        .queue(queue(props).into_iter().collect())
+        .queue(queue(props, catalog).into_iter().collect())
         .attachments(files.collect())
         .notice(notice(props).into_iter().map(Node::from).collect())
         .tools(tools)

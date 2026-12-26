@@ -36,7 +36,26 @@ const MAX_OPEN_REQUESTS: usize = 4096;
 struct OpenTool {
     name: String,
     input: Value,
+    metadata: Value,
     began: Option<UtcTimestamp>,
+}
+
+/// Merges metadata entries from `next` into `into`. Returns true when a subagent fact (`sessionID` or
+/// `codepuppyWorkModel`) was added or changed.
+fn merge_metadata(into: &mut Value, next: Option<&Value>) -> bool {
+    let Some(incoming) = next.and_then(Value::as_object) else { return false };
+    if !into.is_object() {
+        *into = Value::Object(serde_json::Map::new());
+    }
+    let Some(target) = into.as_object_mut() else { return false };
+    let mut has_new_fact = false;
+    for (key, value) in incoming {
+        if matches!(key.as_str(), "sessionID" | "codepuppyWorkModel") && target.get(key) != Some(value) {
+            has_new_fact = true;
+        }
+        target.insert(key.clone(), value.clone());
+    }
+    has_new_fact
 }
 
 #[derive(Debug, Default)]
@@ -367,9 +386,17 @@ impl SessionState {
         call: &str,
         (status, ended): (ToolCallStatus, Option<UtcTimestamp>),
     ) -> Option<TimelineEvent> {
-        let OpenTool { name, input, began } = self.tools.get(call)?;
+        let OpenTool { name, input, metadata, began } = self.tools.get(call)?;
         let (display, time) = (self.displays.get(call), Span { began: *began, ended });
-        let report = ToolReport { name, display, input: Some(input), status, time, error: data.get("error") };
+        let report = ToolReport {
+            name,
+            display,
+            input: Some(input),
+            metadata: Some(metadata),
+            status,
+            time,
+            error: data.get("error"),
+        };
         upsert(text(data, "assistantMessageID")?, tool_part_id(call), tool_payload(report)?)
     }
 
@@ -520,7 +547,8 @@ impl SessionState {
                 let (call, name) = (text(data, "id")?, text(data, "name")?.to_owned());
                 // A call of before under this number may have been left without an end.
                 self.displays.forget(call);
-                self.tools.insert(call.to_owned(), OpenTool { name, input: Value::Null, began: at });
+                self.tools
+                    .insert(call.to_owned(), OpenTool { name, input: Value::Null, metadata: Value::Null, began: at });
                 None
             }
             "tool.called" => {
@@ -534,16 +562,26 @@ impl SessionState {
             }
             "tool.progress" => {
                 let call = text(data, "id")?;
+                let has_new_fact = self
+                    .tools
+                    .get_mut(call)
+                    .is_some_and(|tool| merge_metadata(&mut tool.metadata, data.get("metadata")));
                 if self.displays.get(call).is_none()
                     && let Some(display) = ToolDisplay::of_metadata(data.get("metadata"))
                 {
                     self.displays.remember(call, display);
                     return one(self.tool(data, call, (ToolCallStatus::Running, None)));
                 }
+                if self.displays.get(call).is_some() && has_new_fact {
+                    return one(self.tool(data, call, (ToolCallStatus::Running, None)));
+                }
                 None
             }
             "tool.success" | "tool.failed" => {
                 let call = text(data, "id")?;
+                if let Some(tool) = self.tools.get_mut(call) {
+                    merge_metadata(&mut tool.metadata, data.get("metadata"));
+                }
                 if self.displays.get(call).is_none()
                     && let Some(display) = ToolDisplay::of_metadata(data.get("metadata"))
                 {

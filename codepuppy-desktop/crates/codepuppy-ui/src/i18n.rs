@@ -963,6 +963,10 @@ messages! {
     WorkspaceFolderCollapse = "workspace.folder.collapse" { zh: "收起目录", en: "Collapse folder" }
     WorkspaceFileTreeLabel = "workspace.file-tree.label" { zh: "文件", en: "Files" }
     WorkspaceDiffLabel = "workspace.diff.label" { zh: "改动", en: "Changes" }
+    WorkspaceDiffOmitted = "workspace.diff.omitted" {
+        zh: "改动较多，其余行未显示",
+        en: "Diff truncated; remaining lines are not shown"
+    }
     WorkspaceTerminalTab = "workspace.terminal.tab" { zh: "终端", en: "Terminal" }
     WorkspacePreviewLabel = "workspace.preview.label" { zh: "预览", en: "Preview" }
     WorkspaceBlockDiagram = "workspace.preview.block.diagram" { zh: "流程图", en: "Diagram" }
@@ -986,6 +990,14 @@ messages! {
     WorkspacePreviewRowsCut = "workspace.preview.rows-cut" {
         zh: "只显示前 500 行",
         en: "Only the first 500 rows are shown"
+    }
+    WorkspacePreviewColumnsCut = "workspace.preview.columns-cut" {
+        zh: "只显示前 200 列",
+        en: "Only the first 200 columns are shown"
+    }
+    WorkspacePreviewRowsAndColumnsCut = "workspace.preview.rows-and-columns-cut" {
+        zh: "只显示前 500 行、前 200 列",
+        en: "Only the first 500 rows and 200 columns are shown"
     }
     WorkspacePreviewPartShown = "workspace.preview.part-shown" {
         zh: "内容较多，只显示了一部分",
@@ -2455,6 +2467,7 @@ messages! {
     ConversationQueuedSteering = "conversation.queued.steering" { zh: "正在插入", en: "Being inserted" }
     ConversationQueuedNow = "conversation.queued.now" { zh: "立即发送", en: "Send now" }
     ConversationQueuedRemove = "conversation.queued.remove" { zh: "移除", en: "Remove" }
+    ConversationQueuedTier = "conversation.queued.tier" { zh: "按「{}」运行", en: "Runs in {}" }
     ModelsListSearch = "models.list.search" { zh: "搜索模型 / 供应商", en: "Search models / providers" }
     ModelsListNone = "models.list.none" { zh: "无匹配模型", en: "No matching models" }
     ModelsListLoading = "models.list.loading" { zh: "正在加载模型目录…", en: "Loading model catalog…" }
@@ -2584,6 +2597,8 @@ messages! {
     StepFromThirdParty = "step.from.third-party" { zh: "第三方", en: "Third-party" }
     StepRanHere = "step.ran.here" { zh: "本机", en: "This computer" }
     StepRanInCloud = "step.ran.cloud" { zh: "云端", en: "Cloud" }
+    StepPayerUser = "step.payer.user" { zh: "自带密钥", en: "Your own key" }
+    StepModelInsteadOf = "step.model.instead-of" { zh: "未用 {}", en: "not {}" }
 
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }
@@ -2666,6 +2681,7 @@ messages! {
         en: "Couldn’t make a transcript. The file is sent as it is."
     }
     ConversationToolUnknown = "conversation.tool.unknown" { zh: "结果未知", en: "Outcome unknown" }
+    ConversationToolNotRun = "conversation.tool.not-run" { zh: "未执行", en: "Not run" }
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
     ConversationNoChat = "conversation.no-chat" { zh: "请先打开一个对话", en: "Open a chat first." }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }

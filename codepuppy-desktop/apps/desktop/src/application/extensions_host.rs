@@ -1451,7 +1451,8 @@ impl ExtensionsHost {
     /// Opens the ledger's runtime view: interrupted transactions are rolled back, quarantines the
     /// ledger recorded are restored, and every committed transaction republishes the runtime
     /// snapshot before it is finished. A ledger that could not be opened stays reported; nothing
-    /// pretends it is empty.
+    /// pretends it is empty. No engine runs yet, or any more, that began to load code of a package
+    /// by this ledger: what it has under way the last run of the application left behind.
     pub fn open(
         ledger: crate::composition::PackagesLedger,
         snapshot: ExtensionRuntimeSnapshotStore,
@@ -1459,7 +1460,7 @@ impl ExtensionsHost {
         clock: &dyn ClockPort,
     ) -> Self {
         let mut supervisor = HostCodeSupervisor::new(SupervisorPolicy::default());
-        supervisor.engine_started(generation, clock);
+        supervisor.engine_started(generation);
         let crate::composition::PackagesLedger { existing, create } = ledger;
         let ledger = match existing {
             Ok(Some(db)) => Ledger::Open(Box::new(db)),
@@ -1557,8 +1558,8 @@ impl ExtensionsHost {
         let committed = self.read_committed(db)?;
         let before = std::mem::replace(&mut self.committed, committed);
         let is_decided = before.trusted_projects() != self.committed.trusted_projects();
-        let present = self.present();
-        self.loads.changed(&before.rows(), &self.committed.rows(), is_decided, present);
+        let list = self.committed.snapshot.as_ref().map_or(0, |list| list.revision);
+        self.loads.changed(&before.rows(), &self.committed.rows(), is_decided, list);
         self.note_turned();
         Ok(())
     }
@@ -1815,7 +1816,7 @@ impl ExtensionsHost {
 
     /// Rolls back interrupted transactions and republishes-then-finishes committed ones. The
     /// startup pass also restores recorded quarantines and republishes the snapshot from the
-    /// recovered ledger first.
+    /// recovered ledger first, and then settles the loads that were left behind.
     fn recover(&mut self, now: UtcTimestamp, startup: bool) {
         let report = match &self.ledger {
             Ledger::Open(db) => db.recover_incomplete_transactions(now),
@@ -1831,12 +1832,16 @@ impl ExtensionsHost {
         self.recovery.aborted += report.aborted.len();
         let first_read = match &self.ledger {
             Ledger::Open(db) => self.read_committed(db).and_then(|committed| {
-                let quarantined = if startup { db.load_quarantined_packages()? } else { Vec::new() };
-                Ok((committed, quarantined))
+                let (quarantined, left) = if startup {
+                    (db.load_quarantined_packages()?, db.host_code_attempts_under_way()?)
+                } else {
+                    Default::default()
+                };
+                Ok((committed, quarantined, left))
             }),
             Ledger::NotCreated | Ledger::Unavailable(_) => return,
         };
-        let (committed, quarantined) = match first_read {
+        let (committed, quarantined, left) = match first_read {
             Ok(read) => read,
             Err(error) => {
                 // Nothing was read before to keep: the ledger is reported, never shown as empty.
@@ -1868,6 +1873,23 @@ impl ExtensionsHost {
                 self.recovery.republished += 1;
             }
         }
+        if !left.is_empty() {
+            self.settle_left(left, now);
+        }
+    }
+
+    /// The loads the last run of the application `left` under way. Of an engine it has end it records that this was
+    /// planned ([`Self::host_code_let_go`]), so it went without a word.
+    fn settle_left(&mut self, left: Vec<HostCodeAttemptRecord>, now: UtcTimestamp) {
+        let begun = left.iter().map(|load| BeginAttempt {
+            attempt_id: load.attempt.clone(),
+            package_id: load.package.id.clone(),
+            generation: load.generation,
+            started_at: load.started_at,
+        });
+        let events = self.supervisor.left_under_way(begun, now);
+        self.attempts.extend(left.into_iter().map(|load| (load.attempt.clone(), load)));
+        self.record(&events, now, None);
     }
 
     pub const fn recovery(&self) -> LedgerRecovery {
@@ -2154,6 +2176,11 @@ impl ExtensionsHost {
     /// An engine that runs could not load the packages as they were with `change`. Returns whether that is news.
     pub fn engine_failed(&mut self, change: u64) -> bool {
         self.configuration.not_loaded(change) | self.loads.could_not(change)
+    }
+
+    /// The engine of `generation` goes by the published `list`. Returns whether that is news.
+    pub fn list_read(&mut self, generation: EngineGeneration, list: Option<u64>) -> bool {
+        self.loads.list_read(generation, list)
     }
 
     /// What the user changed about the abilities the engine brings itself.

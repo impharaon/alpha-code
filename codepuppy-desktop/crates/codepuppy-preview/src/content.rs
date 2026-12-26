@@ -47,10 +47,11 @@ pub enum MediaFormat {
     Ogv,
     Gif,
     Svg,
+    Avif,
 }
 
 impl MediaFormat {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Mp3,
         Self::M4a,
         Self::Aac,
@@ -64,6 +65,7 @@ impl MediaFormat {
         Self::Ogv,
         Self::Gif,
         Self::Svg,
+        Self::Avif,
     ];
 
     /// The extension of its files.
@@ -82,6 +84,7 @@ impl MediaFormat {
             Self::Ogv => "ogv",
             Self::Gif => "gif",
             Self::Svg => "svg",
+            Self::Avif => "avif",
         }
     }
 
@@ -100,11 +103,12 @@ impl MediaFormat {
             Self::Ogv => "video/ogg",
             Self::Gif => "image/gif",
             Self::Svg => "image/svg+xml",
+            Self::Avif => "image/avif",
         }
     }
 
     pub const fn is_picture(self) -> bool {
-        matches!(self, Self::Gif | Self::Svg)
+        matches!(self, Self::Gif | Self::Svg | Self::Avif)
     }
 
     pub const fn is_film(self) -> bool {
@@ -282,7 +286,9 @@ pub fn kind_of_media_type(media_type: &str) -> Option<ContentKind> {
     match essence.as_str() {
         "text/html" | "application/xhtml+xml" => Some(ContentKind::SandboxedHtml),
         "text/markdown" | "text/x-markdown" => Some(ContentKind::MarkdownDoc),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" => Some(ContentKind::ImageMedia),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" | "image/avif" => {
+            Some(ContentKind::ImageMedia)
+        }
         "application/pdf" => office(OfficeFormat::Pdf),
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => office(OfficeFormat::Docx),
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => office(OfficeFormat::Xlsx),
@@ -330,7 +336,7 @@ pub fn kind_of_extension(name: &str) -> Option<ContentKind> {
     match extension.as_str() {
         "html" | "htm" | "xhtml" => Some(ContentKind::SandboxedHtml),
         "md" | "markdown" => Some(ContentKind::MarkdownDoc),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => Some(ContentKind::ImageMedia),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" => Some(ContentKind::ImageMedia),
         "pdf" => office(OfficeFormat::Pdf),
         "docx" => office(OfficeFormat::Docx),
         "xlsx" => office(OfficeFormat::Xlsx),

@@ -115,8 +115,8 @@ pub(super) struct EngineNews {
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
     /// The sessions an engine that is gone left open: nobody knows what they are at until another one says so.
     left_open: BTreeSet<SessionId>,
-    /// An engine is gone that nobody let go of, and none has run since.
-    is_missed: bool,
+    /// The pages say that no engine comes any more by itself.
+    stays_down: bool,
     /// The list of the projects and chats, and whether the last try to read it failed.
     chats: Due<()>,
     chats_failed: bool,
@@ -161,7 +161,6 @@ pub(super) struct LookedUp {
 impl EngineNews {
     /// Another engine answers from now on; it knows nothing of the requests of the one before it.
     fn engine_replaced(&mut self) {
-        self.is_missed = false;
         self.approvals.clear();
         self.looking_up.clear();
         self.settled.clear();
@@ -407,7 +406,7 @@ impl HostCore {
             return (self.kernel.generation, self.windows.changes()) != before;
         };
         engine.registry().tick();
-        if engine.end_with_earlier_code() {
+        if engine.look_after() {
             self.start_next_engine();
         }
         for (milestone, at) in self.kernel.diagnostics.milestones() {
@@ -431,6 +430,7 @@ impl HostCore {
             return;
         }
         self.kernel.redraw();
+        self.end_unanswered();
         self.server.news.engine_replaced();
         self.advance_engine_generation(generation);
         self.server.registrations += 1;
@@ -447,12 +447,16 @@ impl HostCore {
         // One that ended before it was heard of here is the last one just as well.
         let is_lost = engine.take_loss().is_some_and(|lost| lost >= self.server.generation);
         let is_gone = engine.running_generation().is_none() && self.server.registered.take().is_some();
-        if is_lost || is_gone && self.conversation.runs_a_turn() {
+        let left_a_chat = is_gone && self.conversation.runs_a_turn();
+        if left_a_chat {
+            engine.left_a_chat();
+        }
+        if is_lost || left_a_chat {
             self.stream_changed(codepuppy_session::Command::StreamDisconnected);
             let news = &mut self.server.news;
             news.left_open.extend(news.histories.forget_all());
             news.left_open.extend(news.opened.keys().cloned());
-            news.is_missed = true;
+            self.end_unanswered();
             for request in self.approvals.view().asked_by_engine(None) {
                 self.approval_over(request);
             }
@@ -460,10 +464,18 @@ impl HostCore {
             questions.into_iter().for_each(|id| self.question_over(id));
             self.tell_desk();
         }
-        let stayed_down = engine.stays_down();
-        engine.bring_back(self.server.news.is_missed && !self.data_clear.is_running());
-        if engine.stays_down() != stayed_down {
+        engine.bring_back(!self.data_clear.is_running());
+        let stays_down = engine.stays_down();
+        if std::mem::replace(&mut self.server.news.stays_down, stays_down) != stays_down {
             self.kernel.redraw();
+        }
+    }
+
+    /// The engine that asked is gone. What the user was still asked about there never ran, which no engine can tell
+    /// later: only the desk knows.
+    fn end_unanswered(&mut self) {
+        for (session, calls) in self.approvals.view().unanswered() {
+            self.stream_moved(codepuppy_session::Command::EndUnanswered { session, calls });
         }
     }
 
@@ -892,7 +904,9 @@ impl HostCore {
 
     /// No window waits any more for what it opened, nor shows that it could not be read.
     pub(super) fn nothing_is_awaited(&mut self) {
-        self.server.news.is_missed = false;
+        if let Some(engine) = self.server.engine() {
+            engine.nobody_waits();
+        }
         self.server.news.left_open.clear();
         for (window, told) in std::mem::take(&mut self.server.news.opened).into_values().flatten() {
             self.windows.take_back(window, told);

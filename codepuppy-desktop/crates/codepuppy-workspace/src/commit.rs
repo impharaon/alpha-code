@@ -1,0 +1,1039 @@
+//! The one rule for committing a user file change (plain save, explicit overwrite, and Git restore)
+//! and recovering one interrupted by a process kill (I-45, ADR-060).
+//!
+//! Pure domain logic (zero I/O): `codepuppy-storage` alone implements [`CommitOps`] and runs
+//! [`commit_target`] / [`recover_commit`], persisting [`CommitRecord`] in `<data root>/state/`
+//! before any temporary file appears in the user's folder.
+
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::primitives::RevisionToken;
+use serde::{Deserialize, Serialize};
+
+use crate::files::FileFailure;
+
+/// Maximum atomic swap bounces while restoring a displaced version against concurrent third writers.
+pub const MAX_ROLLBACK_SWAPS: usize = 8;
+
+/// Prefixes for ephemeral files created during a commit.
+pub const COMMIT_TEMP_PREFIX: &str = ".codepuppy-";
+pub const COMMIT_STAGE_PREFIX: &str = ".codepuppy-stage-";
+pub const COMMIT_ASIDE_PREFIX: &str = ".codepuppy-aside-";
+pub const COMMIT_WINBAK_PREFIX: &str = ".codepuppy-winbak-";
+
+const JOURNAL_VERSION: u32 = 1;
+
+fn is_token_tail(tail: &str) -> bool {
+    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f' | b'-'))
+}
+
+/// Whether `name` is an exact bare staged filename produced by this build (no separators, no `..`).
+pub fn is_own_stage_name(name: &str) -> bool {
+    name.strip_prefix(COMMIT_STAGE_PREFIX).is_some_and(is_token_tail)
+}
+
+/// Whether `name` is an exact bare aside filename produced by this build (no separators, no `..`).
+pub fn is_own_aside_name(name: &str) -> bool {
+    name.strip_prefix(COMMIT_ASIDE_PREFIX).is_some_and(is_token_tail)
+}
+
+/// Platform-supplied identity of an object within one run (`(dev, ino)` on Unix, `(0, creation_time)`
+/// on Windows). Never persisted across runs: across runs content decides (Ruling 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectIdentity {
+    pub volume: u64,
+    pub object: u64,
+}
+
+/// Kind of filesystem entry observed without following a trailing symlink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ObjectKind {
+    RegularFile,
+    Symlink,
+    Directory,
+    Other,
+}
+
+/// Metadata facts about one path, reported by `codepuppy-platform`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectFacts {
+    pub kind: ObjectKind,
+    pub identity: Option<ObjectIdentity>,
+    pub bytes: u64,
+}
+
+/// A version token tagged by how it was obtained so a metadata stamp is never compared against a
+/// content digest and misclassified as "different" (Finding 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileVersion {
+    Digest(RevisionToken),
+    Stamp(RevisionToken),
+}
+
+/// What a single observation of a filesystem slot found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetState {
+    Absent,
+    RegularFile {
+        identity: Option<ObjectIdentity>,
+        bytes: u64,
+        digest: Option<RevisionToken>,
+        stamp: Option<RevisionToken>,
+    },
+    OtherObject {
+        kind: ObjectKind,
+        version: Option<FileVersion>,
+    },
+}
+
+impl TargetState {
+    pub fn regular(identity: Option<ObjectIdentity>, bytes: u64, digest: RevisionToken) -> Self {
+        Self::RegularFile { identity, bytes, digest: Some(digest), stamp: None }
+    }
+
+    pub fn regular_stamped(identity: Option<ObjectIdentity>, bytes: u64, stamp: RevisionToken) -> Self {
+        Self::RegularFile { identity, bytes, digest: None, stamp: Some(stamp) }
+    }
+
+    const fn identity(&self) -> Option<ObjectIdentity> {
+        match self {
+            Self::RegularFile { identity, .. } => *identity,
+            _ => None,
+        }
+    }
+
+    fn digest(&self) -> Option<&RevisionToken> {
+        match self {
+            Self::RegularFile { digest, .. } => digest.as_ref(),
+            _ => None,
+        }
+    }
+
+    const fn is_empty_regular(&self) -> bool {
+        matches!(self, Self::RegularFile { bytes: 0, .. })
+    }
+}
+
+/// What the caller expects to find at the target path before committing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExpectedTarget {
+    Absent,
+    Present {
+        version: FileVersion,
+        /// Counts within one run only; never persisted across runs.
+        #[serde(skip)]
+        identity: Option<ObjectIdentity>,
+    },
+    SeenObject {
+        kind: ObjectKind,
+        version: FileVersion,
+    },
+}
+
+impl ExpectedTarget {
+    pub fn present_digest(version: RevisionToken, identity: Option<ObjectIdentity>) -> Self {
+        Self::Present { version: FileVersion::Digest(version), identity }
+    }
+}
+
+/// Row of the single target-comparison table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetMatch {
+    Matches,
+    Absent,
+    CreatedMeanwhile,
+    DeletedAndRecreated {
+        content_also_changed: bool,
+    },
+    AnotherObject(ObjectKind),
+    OtherContent,
+    /// Two versions of different kinds (`Digest` vs `Stamp`): not known until the digest is read.
+    UnknownVersion,
+}
+
+impl TargetMatch {
+    /// Same content is never a conflict, whoever made the file again (Ruling 4).
+    pub const fn is_conflict(self) -> bool {
+        !matches!(self, Self::Matches | Self::DeletedAndRecreated { content_also_changed: false })
+    }
+
+    pub const fn is_match(self) -> bool {
+        !self.is_conflict()
+    }
+}
+
+fn compare_version(
+    expected: &FileVersion,
+    digest: Option<&RevisionToken>,
+    stamp: Option<&RevisionToken>,
+) -> Option<bool> {
+    match expected {
+        FileVersion::Digest(exp) => digest.map(|obs| obs == exp),
+        FileVersion::Stamp(exp) => stamp.map(|obs| obs == exp),
+    }
+}
+
+/// THE single target-comparison table for plain save, explicit overwrite, Git restore, and recovery.
+pub fn compare_target(expected: &ExpectedTarget, observed: &TargetState) -> TargetMatch {
+    match (expected, observed) {
+        (ExpectedTarget::Absent, TargetState::Absent) => TargetMatch::Matches,
+        (ExpectedTarget::Absent, TargetState::RegularFile { .. }) => TargetMatch::CreatedMeanwhile,
+        (ExpectedTarget::Absent, TargetState::OtherObject { kind, .. }) => TargetMatch::AnotherObject(*kind),
+        (ExpectedTarget::Present { .. }, TargetState::Absent) => TargetMatch::Absent,
+        (ExpectedTarget::Present { .. }, TargetState::OtherObject { kind, .. }) => TargetMatch::AnotherObject(*kind),
+        (
+            ExpectedTarget::Present { version, identity: exp_id },
+            TargetState::RegularFile { identity: obs_id, digest, stamp, .. },
+        ) => {
+            let Some(same) = compare_version(version, digest.as_ref(), stamp.as_ref()) else {
+                return TargetMatch::UnknownVersion;
+            };
+            if let (Some(e), Some(o)) = (exp_id, obs_id)
+                && e != o
+            {
+                return TargetMatch::DeletedAndRecreated { content_also_changed: !same };
+            }
+            if same { TargetMatch::Matches } else { TargetMatch::OtherContent }
+        }
+        (ExpectedTarget::SeenObject { .. }, TargetState::Absent) => TargetMatch::Absent,
+        (ExpectedTarget::SeenObject { .. }, TargetState::RegularFile { .. }) => {
+            TargetMatch::AnotherObject(ObjectKind::RegularFile)
+        }
+        (
+            ExpectedTarget::SeenObject { kind: exp_kind, version: exp_ver },
+            TargetState::OtherObject { kind: obs_kind, version: obs_ver },
+        ) => {
+            if exp_kind != obs_kind {
+                return TargetMatch::AnotherObject(*obs_kind);
+            }
+            match (exp_ver, obs_ver) {
+                (FileVersion::Digest(a), Some(FileVersion::Digest(b)))
+                | (FileVersion::Stamp(a), Some(FileVersion::Stamp(b))) => {
+                    if a == b {
+                        TargetMatch::Matches
+                    } else {
+                        TargetMatch::OtherContent
+                    }
+                }
+                _ => TargetMatch::UnknownVersion,
+            }
+        }
+    }
+}
+
+/// Whether a commit follows a leaf symlink (`Save`) or treats it as a tracked entry (`GitRestore`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommitKind {
+    Save,
+    GitRestore,
+}
+
+/// Durable commit record kept in `<data root>/state/file-commits.json` (never in the user's folder).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRecord {
+    pub id: String,
+    pub root: CanonicalDirectory,
+    pub path: String,
+    pub kind: CommitKind,
+    pub staged_name: String,
+    pub aside_name: String,
+    pub expected: ExpectedTarget,
+    /// `None` while a streaming writer (Git index filter) is still filling `staged_name`.
+    pub desired: Option<RevisionToken>,
+}
+
+impl CommitRecord {
+    pub fn is_well_formed(&self) -> bool {
+        !self.id.is_empty()
+            && !self.path.is_empty()
+            && is_own_stage_name(&self.staged_name)
+            && is_own_aside_name(&self.aside_name)
+    }
+}
+
+/// Serialized journal of in-flight file commits inside the data root.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitJournal {
+    pub v: u32,
+    pub records: Vec<CommitRecord>,
+}
+
+impl CommitJournal {
+    pub fn new(records: Vec<CommitRecord>) -> Self {
+        Self { v: JOURNAL_VERSION, records }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let parsed: Self = serde_json::from_slice(bytes).ok()?;
+        (parsed.v == JOURNAL_VERSION).then_some(parsed)
+    }
+}
+
+/// Honest record of any remaining window where a concurrent writer could be lost or superseded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnprovenWindow {
+    /// Volume lacks atomic exchange: brief absence between move-aside and placeholder rename, and the
+    /// instant between verifying our empty placeholder and renaming over it.
+    NonExchangePlaceholderGap,
+    /// A third writer replaced or deleted the target before rollback could restore an earlier displaced version.
+    DisplacedVersionSuperseded,
+}
+
+impl UnprovenWindow {
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::NonExchangePlaceholderGap => {
+                "filesystem lacks atomic exchange: brief absence after move-aside and instant between empty-placeholder check and rename"
+            }
+            Self::DisplacedVersionSuperseded => {
+                "a third writer replaced or deleted the target before rollback could restore an earlier displaced version"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommitSlot {
+    Target,
+    Staged,
+    Aside,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnknownCommit {
+    DurabilityUnconfirmed,
+    ExchangeUncertain,
+    RollbackUnconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    Saved { new_identity: Option<ObjectIdentity>, unproven: Vec<UnprovenWindow> },
+    Changed { match_kind: TargetMatch, unproven: Vec<UnprovenWindow> },
+    Failed(FileFailure),
+    Unknown(UnknownCommit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecoveryVerdict {
+    AppliedCleaned,
+    ConflictRecovered,
+    NotAppliedCleaned,
+    LeftUncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExchangeResult {
+    Swapped,
+    TargetMissing,
+    Unsupported,
+    Failed(FileFailure),
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveAsideResult {
+    Moved,
+    TargetMissing,
+    Failed(FileFailure),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaceholderResult {
+    Created(Option<ObjectIdentity>),
+    AlreadyExists,
+    Failed(FileFailure),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HardLinkResult {
+    Linked,
+    AlreadyExists,
+    Unsupported,
+    Failed(FileFailure),
+}
+
+/// Low-level slot operations implemented once by `codepuppy-storage` for commits and recovery.
+pub trait CommitOps {
+    fn inspect(&self, slot: CommitSlot, force_digest: bool) -> Result<TargetState, FileFailure>;
+    fn exchange(&self) -> ExchangeResult;
+    fn move_target_to_aside(&self) -> MoveAsideResult;
+    fn hard_link_staged(&self) -> HardLinkResult;
+    fn create_empty_placeholder(&self) -> PlaceholderResult;
+    fn rename_to_target(&self, from: CommitSlot) -> Result<(), FileFailure>;
+    fn remove(&self, slot: CommitSlot);
+    fn sync_directory(&self) -> Result<(), FileFailure>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnCheck {
+    Yes,
+    No,
+    NeedDigest,
+}
+
+fn check_own_slot(
+    state: &TargetState,
+    expected_digest: Option<&RevisionToken>,
+    expected_id: Option<ObjectIdentity>,
+) -> OwnCheck {
+    let TargetState::RegularFile { identity, digest, .. } = state else {
+        return OwnCheck::No;
+    };
+    if let (Some(e_id), Some(o_id)) = (expected_id, *identity) {
+        if e_id != o_id {
+            return OwnCheck::No;
+        }
+        return match (expected_digest, digest.as_ref()) {
+            (Some(e), Some(o)) if e != o => OwnCheck::No,
+            _ => OwnCheck::Yes,
+        };
+    }
+    match (expected_digest, digest.as_ref()) {
+        (Some(e), Some(o)) if e == o => OwnCheck::Yes,
+        (Some(_), Some(_)) | (None, _) => OwnCheck::No,
+        (Some(_), None) => OwnCheck::NeedDigest,
+    }
+}
+
+fn inspect_for_match(
+    ops: &dyn CommitOps,
+    slot: CommitSlot,
+    expected: &ExpectedTarget,
+) -> Result<(TargetState, TargetMatch), FileFailure> {
+    let state = ops.inspect(slot, false)?;
+    let m = compare_target(expected, &state);
+    if m != TargetMatch::UnknownVersion {
+        return Ok((state, m));
+    }
+    let state = ops.inspect(slot, true)?;
+    let m = compare_target(expected, &state);
+    Ok((state, m))
+}
+
+fn inspect_is_own(
+    ops: &dyn CommitOps,
+    slot: CommitSlot,
+    expected_digest: Option<&RevisionToken>,
+    expected_id: Option<ObjectIdentity>,
+) -> Result<(TargetState, bool), FileFailure> {
+    let state = ops.inspect(slot, false)?;
+    match check_own_slot(&state, expected_digest, expected_id) {
+        OwnCheck::Yes => Ok((state, true)),
+        OwnCheck::No => Ok((state, false)),
+        OwnCheck::NeedDigest => {
+            let state = ops.inspect(slot, true)?;
+            Ok((state.clone(), check_own_slot(&state, expected_digest, expected_id) == OwnCheck::Yes))
+        }
+    }
+}
+
+enum RollbackResult {
+    Restored,
+    Superseded,
+    Uncertain,
+}
+
+/// Shared guarded atomic-swap rollback for both [`commit_target`] and [`recover_commit`].
+fn rollback_swap(
+    ops: &dyn CommitOps,
+    mut target_digest: Option<RevisionToken>,
+    mut target_id: Option<ObjectIdentity>,
+    mut staged_digest: Option<RevisionToken>,
+    mut staged_id: Option<ObjectIdentity>,
+) -> RollbackResult {
+    for _ in 0..MAX_ROLLBACK_SWAPS {
+        let Ok((_, still_ours)) = inspect_is_own(ops, CommitSlot::Target, target_digest.as_ref(), target_id) else {
+            return RollbackResult::Uncertain;
+        };
+        if !still_ours {
+            return RollbackResult::Superseded;
+        }
+        match ops.exchange() {
+            ExchangeResult::Swapped => {}
+            ExchangeResult::TargetMissing => return RollbackResult::Superseded,
+            _ => return RollbackResult::Uncertain,
+        }
+        let Ok((out, came_back)) = inspect_is_own(ops, CommitSlot::Staged, target_digest.as_ref(), target_id) else {
+            return RollbackResult::Uncertain;
+        };
+        if came_back {
+            return RollbackResult::Restored;
+        }
+        // Third writer raced in right before rollback exchange: bounce their newer object back to Target.
+        target_digest = staged_digest.take();
+        target_id = staged_id.take();
+        staged_digest = out.digest().cloned();
+        staged_id = out.identity();
+    }
+    RollbackResult::Uncertain
+}
+
+enum PlaceholderOutcome {
+    Placed,
+    Occupied,
+    Failed { err: FileFailure, existing_placeholder: Option<Option<ObjectIdentity>> },
+}
+
+/// Shared non-exchange empty-placeholder placement (C): zero extra full copy, zero half-written file.
+fn place_over_placeholder(
+    ops: &dyn CommitOps,
+    from: CommitSlot,
+    existing: Option<Option<ObjectIdentity>>,
+) -> PlaceholderOutcome {
+    let placeholder_id = match existing {
+        Some(id) => id,
+        None => match ops.create_empty_placeholder() {
+            PlaceholderResult::Created(id) => id,
+            PlaceholderResult::AlreadyExists => return PlaceholderOutcome::Occupied,
+            PlaceholderResult::Failed(err) => return PlaceholderOutcome::Failed { err, existing_placeholder: None },
+        },
+    };
+    let state = match ops.inspect(CommitSlot::Target, false) {
+        Ok(state) => state,
+        Err(err) => return PlaceholderOutcome::Failed { err, existing_placeholder: Some(placeholder_id) },
+    };
+    let same_id = placeholder_id.is_none() || state.identity() == placeholder_id;
+    if !state.is_empty_regular() || !same_id {
+        return PlaceholderOutcome::Occupied;
+    }
+    match ops.rename_to_target(from) {
+        Ok(()) => PlaceholderOutcome::Placed,
+        Err(err) => PlaceholderOutcome::Failed { err, existing_placeholder: Some(placeholder_id) },
+    }
+}
+
+fn finish_synced(ops: &dyn CommitOps, outcome: CommitOutcome) -> CommitOutcome {
+    if ops.sync_directory().is_ok() { outcome } else { CommitOutcome::Unknown(UnknownCommit::DurabilityUnconfirmed) }
+}
+
+/// THE single commit rule for plain save, explicit overwrite, and Git restore.
+pub fn commit_target(
+    ops: &dyn CommitOps,
+    expected: &ExpectedTarget,
+    desired: &RevisionToken,
+    staged_id: Option<ObjectIdentity>,
+) -> CommitOutcome {
+    let mut unproven = Vec::new();
+    match inspect_for_match(ops, CommitSlot::Target, expected) {
+        Ok((_, m)) if m.is_conflict() => {
+            ops.remove(CommitSlot::Staged);
+            return CommitOutcome::Changed { match_kind: m, unproven };
+        }
+        Err(err) => {
+            ops.remove(CommitSlot::Staged);
+            return CommitOutcome::Failed(err);
+        }
+        Ok(_) => {}
+    }
+
+    if matches!(expected, ExpectedTarget::Absent) {
+        match ops.hard_link_staged() {
+            HardLinkResult::Linked => {
+                ops.remove(CommitSlot::Staged);
+                return finish_synced(ops, CommitOutcome::Saved { new_identity: staged_id, unproven });
+            }
+            HardLinkResult::AlreadyExists => {
+                ops.remove(CommitSlot::Staged);
+                return CommitOutcome::Changed { match_kind: TargetMatch::CreatedMeanwhile, unproven };
+            }
+            HardLinkResult::Failed(err) => {
+                ops.remove(CommitSlot::Staged);
+                return CommitOutcome::Failed(err);
+            }
+            HardLinkResult::Unsupported => {
+                unproven.push(UnprovenWindow::NonExchangePlaceholderGap);
+                return match place_over_placeholder(ops, CommitSlot::Staged, None) {
+                    PlaceholderOutcome::Placed => {
+                        finish_synced(ops, CommitOutcome::Saved { new_identity: staged_id, unproven })
+                    }
+                    PlaceholderOutcome::Occupied => {
+                        ops.remove(CommitSlot::Staged);
+                        CommitOutcome::Changed { match_kind: TargetMatch::CreatedMeanwhile, unproven }
+                    }
+                    PlaceholderOutcome::Failed { err, .. } => {
+                        ops.remove(CommitSlot::Staged);
+                        CommitOutcome::Failed(err)
+                    }
+                };
+            }
+        }
+    }
+
+    match ops.exchange() {
+        ExchangeResult::Swapped => {
+            let Ok((displaced, m)) = inspect_for_match(ops, CommitSlot::Staged, expected) else {
+                return CommitOutcome::Unknown(UnknownCommit::ExchangeUncertain);
+            };
+            if !m.is_conflict() {
+                ops.remove(CommitSlot::Staged);
+                return finish_synced(ops, CommitOutcome::Saved { new_identity: staged_id, unproven });
+            }
+            match rollback_swap(
+                ops,
+                Some(desired.clone()),
+                staged_id,
+                displaced.digest().cloned(),
+                displaced.identity(),
+            ) {
+                RollbackResult::Restored => {
+                    ops.remove(CommitSlot::Staged);
+                    finish_synced(ops, CommitOutcome::Changed { match_kind: m, unproven })
+                }
+                RollbackResult::Superseded => {
+                    unproven.push(UnprovenWindow::DisplacedVersionSuperseded);
+                    ops.remove(CommitSlot::Staged);
+                    CommitOutcome::Changed { match_kind: m, unproven }
+                }
+                RollbackResult::Uncertain => CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed),
+            }
+        }
+        ExchangeResult::TargetMissing => {
+            ops.remove(CommitSlot::Staged);
+            CommitOutcome::Changed { match_kind: TargetMatch::Absent, unproven }
+        }
+        ExchangeResult::Failed(err) => {
+            ops.remove(CommitSlot::Staged);
+            CommitOutcome::Failed(err)
+        }
+        ExchangeResult::Unknown => CommitOutcome::Unknown(UnknownCommit::ExchangeUncertain),
+        ExchangeResult::Unsupported => {
+            unproven.push(UnprovenWindow::NonExchangePlaceholderGap);
+            commit_without_exchange(ops, expected, staged_id, unproven)
+        }
+    }
+}
+
+fn commit_without_exchange(
+    ops: &dyn CommitOps,
+    expected: &ExpectedTarget,
+    staged_id: Option<ObjectIdentity>,
+    mut unproven: Vec<UnprovenWindow>,
+) -> CommitOutcome {
+    match ops.move_target_to_aside() {
+        MoveAsideResult::Moved => {}
+        MoveAsideResult::TargetMissing => {
+            ops.remove(CommitSlot::Staged);
+            return CommitOutcome::Changed { match_kind: TargetMatch::Absent, unproven };
+        }
+        MoveAsideResult::Failed(err) => {
+            ops.remove(CommitSlot::Staged);
+            return CommitOutcome::Failed(err);
+        }
+    }
+    let restore = |ops: &dyn CommitOps,
+                   existing: Option<Option<ObjectIdentity>>,
+                   on_placed: CommitOutcome,
+                   conflict_kind: Option<TargetMatch>,
+                   unproven: &mut Vec<UnprovenWindow>| {
+        // Free `Staged` first so restoring `Aside` needs zero extra disk space (Finding 2).
+        ops.remove(CommitSlot::Staged);
+        match place_over_placeholder(ops, CommitSlot::Aside, existing) {
+            PlaceholderOutcome::Placed => finish_synced(ops, on_placed),
+            PlaceholderOutcome::Occupied => {
+                if conflict_kind.is_some() {
+                    unproven.push(UnprovenWindow::DisplacedVersionSuperseded);
+                }
+                ops.remove(CommitSlot::Aside);
+                CommitOutcome::Changed {
+                    match_kind: conflict_kind.unwrap_or(TargetMatch::CreatedMeanwhile),
+                    unproven: unproven.clone(),
+                }
+            }
+            PlaceholderOutcome::Failed { .. } => CommitOutcome::Unknown(UnknownCommit::RollbackUnconfirmed),
+        }
+    };
+
+    match inspect_for_match(ops, CommitSlot::Aside, expected) {
+        Ok((_, m)) if m.is_conflict() => {
+            let out = CommitOutcome::Changed { match_kind: m, unproven: unproven.clone() };
+            restore(ops, None, out, Some(m), &mut unproven)
+        }
+        Err(err) => restore(ops, None, CommitOutcome::Failed(err), None, &mut unproven),
+        Ok(_) => match place_over_placeholder(ops, CommitSlot::Staged, None) {
+            PlaceholderOutcome::Placed => {
+                ops.remove(CommitSlot::Aside);
+                finish_synced(ops, CommitOutcome::Saved { new_identity: staged_id, unproven })
+            }
+            PlaceholderOutcome::Occupied => {
+                ops.remove(CommitSlot::Staged);
+                ops.remove(CommitSlot::Aside);
+                CommitOutcome::Changed { match_kind: TargetMatch::CreatedMeanwhile, unproven }
+            }
+            PlaceholderOutcome::Failed { err, existing_placeholder } => {
+                restore(ops, existing_placeholder, CommitOutcome::Failed(err), None, &mut unproven)
+            }
+        },
+    }
+}
+
+/// THE single crash-recovery rule for one persisted [`CommitRecord`] from the data root.
+pub fn recover_commit(ops: &dyn CommitOps, record: &CommitRecord) -> Option<RecoveryVerdict> {
+    if !record.is_well_formed() {
+        return None;
+    }
+    let Some(desired) = record.desired.as_ref() else {
+        ops.remove(CommitSlot::Staged);
+        return Some(RecoveryVerdict::NotAppliedCleaned);
+    };
+    let Ok(mut target) = ops.inspect(CommitSlot::Target, false) else {
+        return Some(RecoveryVerdict::LeftUncertain);
+    };
+    let Ok(staged) = ops.inspect(CommitSlot::Staged, false) else {
+        return Some(RecoveryVerdict::LeftUncertain);
+    };
+    let Ok(mut aside) = ops.inspect(CommitSlot::Aside, false) else {
+        return Some(RecoveryVerdict::LeftUncertain);
+    };
+
+    if matches!(target, TargetState::RegularFile { digest: None, .. }) {
+        let Ok(hashed) = ops.inspect(CommitSlot::Target, true) else {
+            return Some(RecoveryVerdict::LeftUncertain);
+        };
+        target = hashed;
+    }
+
+    if !matches!(aside, TargetState::Absent) {
+        if matches!(aside, TargetState::RegularFile { digest: None, .. }) {
+            let Ok(hashed) = ops.inspect(CommitSlot::Aside, true) else {
+                return Some(RecoveryVerdict::LeftUncertain);
+            };
+            aside = hashed;
+        }
+        let restore_verdict = if compare_target(&record.expected, &aside).is_conflict() {
+            RecoveryVerdict::ConflictRecovered
+        } else {
+            RecoveryVerdict::NotAppliedCleaned
+        };
+        if matches!(target, TargetState::Absent) || target.is_empty_regular() {
+            // Finding 1 & C: absent target OR empty placeholder + record means put `Aside` back;
+            // Finding 2: remove `Staged` first to free disk space.
+            ops.remove(CommitSlot::Staged);
+            let existing = target.is_empty_regular().then_some(target.identity());
+            return Some(match place_over_placeholder(ops, CommitSlot::Aside, existing) {
+                PlaceholderOutcome::Placed => {
+                    if ops.sync_directory().is_ok() {
+                        restore_verdict
+                    } else {
+                        RecoveryVerdict::LeftUncertain
+                    }
+                }
+                PlaceholderOutcome::Occupied => {
+                    ops.remove(CommitSlot::Aside);
+                    RecoveryVerdict::ConflictRecovered
+                }
+                PlaceholderOutcome::Failed { .. } => RecoveryVerdict::LeftUncertain,
+            });
+        }
+        let verdict = if target.digest() == Some(desired) {
+            RecoveryVerdict::AppliedCleaned
+        } else if target.digest().is_some() && target.digest() == aside.digest() {
+            restore_verdict
+        } else {
+            RecoveryVerdict::ConflictRecovered
+        };
+        ops.remove(CommitSlot::Staged);
+        ops.remove(CommitSlot::Aside);
+        return Some(verdict);
+    }
+
+    if matches!(staged, TargetState::Absent) {
+        let verdict = if target.digest() == Some(desired) {
+            RecoveryVerdict::AppliedCleaned
+        } else {
+            RecoveryVerdict::NotAppliedCleaned
+        };
+        return Some(verdict);
+    }
+
+    if target.digest() == Some(desired) {
+        let Ok((displaced, m)) = inspect_for_match(ops, CommitSlot::Staged, &record.expected) else {
+            return Some(RecoveryVerdict::LeftUncertain);
+        };
+        if !m.is_conflict() {
+            ops.remove(CommitSlot::Staged);
+            return Some(if ops.sync_directory().is_ok() {
+                RecoveryVerdict::AppliedCleaned
+            } else {
+                RecoveryVerdict::LeftUncertain
+            });
+        }
+        return Some(
+            match rollback_swap(
+                ops,
+                Some(desired.clone()),
+                target.identity(),
+                displaced.digest().cloned(),
+                displaced.identity(),
+            ) {
+                RollbackResult::Restored => {
+                    ops.remove(CommitSlot::Staged);
+                    if ops.sync_directory().is_ok() {
+                        RecoveryVerdict::ConflictRecovered
+                    } else {
+                        RecoveryVerdict::LeftUncertain
+                    }
+                }
+                RollbackResult::Superseded => {
+                    ops.remove(CommitSlot::Staged);
+                    RecoveryVerdict::ConflictRecovered
+                }
+                RollbackResult::Uncertain => RecoveryVerdict::LeftUncertain,
+            },
+        );
+    }
+    ops.remove(CommitSlot::Staged);
+    Some(RecoveryVerdict::NotAppliedCleaned)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    fn rev(s: &str) -> RevisionToken {
+        RevisionToken::of_bytes(s.as_bytes())
+    }
+
+    fn id(n: u64) -> Option<ObjectIdentity> {
+        Some(ObjectIdentity { volume: 1, object: n })
+    }
+
+    fn reg(n: u64, s: &str) -> TargetState {
+        TargetState::regular(id(n), s.len() as u64, rev(s))
+    }
+
+    type ExchangeHook = Box<dyn FnOnce(&MemOps)>;
+
+    struct MemOps {
+        target: RefCell<TargetState>,
+        staged: RefCell<TargetState>,
+        aside: RefCell<TargetState>,
+        unsupported_exchange: bool,
+        on_exchange: RefCell<Vec<ExchangeHook>>,
+        next_id: RefCell<u64>,
+        removed_log: RefCell<Vec<CommitSlot>>,
+    }
+
+    impl MemOps {
+        fn new(target: TargetState, staged: TargetState, aside: TargetState) -> Self {
+            Self {
+                target: RefCell::new(target),
+                staged: RefCell::new(staged),
+                aside: RefCell::new(aside),
+                unsupported_exchange: false,
+                on_exchange: RefCell::new(Vec::new()),
+                next_id: RefCell::new(90),
+                removed_log: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn slot(&self, s: CommitSlot) -> &RefCell<TargetState> {
+            match s {
+                CommitSlot::Target => &self.target,
+                CommitSlot::Staged => &self.staged,
+                CommitSlot::Aside => &self.aside,
+            }
+        }
+    }
+
+    impl CommitOps for MemOps {
+        fn inspect(&self, slot: CommitSlot, force_digest: bool) -> Result<TargetState, FileFailure> {
+            let state = self.slot(slot).borrow().clone();
+            if force_digest && let TargetState::RegularFile { identity, bytes, digest: None, stamp } = state {
+                return Ok(TargetState::RegularFile { identity, bytes, digest: Some(rev("big-65mb")), stamp });
+            }
+            Ok(state)
+        }
+        fn exchange(&self) -> ExchangeResult {
+            if !self.on_exchange.borrow().is_empty() {
+                let hook = self.on_exchange.borrow_mut().remove(0);
+                hook(self);
+            }
+            if self.unsupported_exchange {
+                return ExchangeResult::Unsupported;
+            }
+            if matches!(*self.target.borrow(), TargetState::Absent) {
+                return ExchangeResult::TargetMissing;
+            }
+            std::mem::swap(&mut *self.target.borrow_mut(), &mut *self.staged.borrow_mut());
+            ExchangeResult::Swapped
+        }
+        fn move_target_to_aside(&self) -> MoveAsideResult {
+            if matches!(*self.target.borrow(), TargetState::Absent) {
+                return MoveAsideResult::TargetMissing;
+            }
+            let old = std::mem::replace(&mut *self.target.borrow_mut(), TargetState::Absent);
+            *self.aside.borrow_mut() = old;
+            MoveAsideResult::Moved
+        }
+        fn hard_link_staged(&self) -> HardLinkResult {
+            if !matches!(*self.target.borrow(), TargetState::Absent) {
+                return HardLinkResult::AlreadyExists;
+            }
+            if self.unsupported_exchange {
+                return HardLinkResult::Unsupported;
+            }
+            *self.target.borrow_mut() = self.staged.borrow().clone();
+            HardLinkResult::Linked
+        }
+        fn create_empty_placeholder(&self) -> PlaceholderResult {
+            if !matches!(*self.target.borrow(), TargetState::Absent) {
+                return PlaceholderResult::AlreadyExists;
+            }
+            let mut n = self.next_id.borrow_mut();
+            *n += 1;
+            let pid = id(*n);
+            *self.target.borrow_mut() = TargetState::regular(pid, 0, rev(""));
+            PlaceholderResult::Created(pid)
+        }
+        fn rename_to_target(&self, from: CommitSlot) -> Result<(), FileFailure> {
+            let moved = std::mem::replace(&mut *self.slot(from).borrow_mut(), TargetState::Absent);
+            *self.target.borrow_mut() = moved;
+            Ok(())
+        }
+        fn remove(&self, slot: CommitSlot) {
+            self.removed_log.borrow_mut().push(slot);
+            *self.slot(slot).borrow_mut() = TargetState::Absent;
+        }
+        fn sync_directory(&self) -> Result<(), FileFailure> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn target_comparison_table_tells_every_case_apart() {
+        let exp_p = ExpectedTarget::present_digest(rev("one"), id(1));
+        let exp_s = ExpectedTarget::SeenObject { kind: ObjectKind::Symlink, version: FileVersion::Digest(rev("l1")) };
+        let cases = [
+            (&ExpectedTarget::Absent, TargetState::Absent, TargetMatch::Matches, false),
+            (&ExpectedTarget::Absent, reg(1, "new"), TargetMatch::CreatedMeanwhile, true),
+            (
+                &ExpectedTarget::Absent,
+                TargetState::OtherObject { kind: ObjectKind::Directory, version: None },
+                TargetMatch::AnotherObject(ObjectKind::Directory),
+                true,
+            ),
+            (&exp_p, TargetState::Absent, TargetMatch::Absent, true),
+            (&exp_p, reg(1, "one"), TargetMatch::Matches, false),
+            (&exp_p, reg(1, "two"), TargetMatch::OtherContent, true),
+            (&exp_p, reg(2, "one"), TargetMatch::DeletedAndRecreated { content_also_changed: false }, false),
+            (&exp_p, reg(2, "two"), TargetMatch::DeletedAndRecreated { content_also_changed: true }, true),
+            (
+                &exp_p,
+                TargetState::OtherObject { kind: ObjectKind::Symlink, version: None },
+                TargetMatch::AnotherObject(ObjectKind::Symlink),
+                true,
+            ),
+            (&exp_p, TargetState::regular_stamped(id(1), 70_000_000, rev("stamp")), TargetMatch::UnknownVersion, true),
+            (
+                &exp_s,
+                TargetState::OtherObject { kind: ObjectKind::Symlink, version: Some(FileVersion::Digest(rev("l1"))) },
+                TargetMatch::Matches,
+                false,
+            ),
+            (
+                &exp_s,
+                TargetState::OtherObject { kind: ObjectKind::Symlink, version: Some(FileVersion::Digest(rev("l2"))) },
+                TargetMatch::OtherContent,
+                true,
+            ),
+        ];
+        for (exp, obs, want, conflict) in cases {
+            let got = compare_target(exp, &obs);
+            assert_eq!((got, got.is_conflict()), (want, conflict), "{exp:?} vs {obs:?}");
+        }
+    }
+
+    #[test]
+    fn guarded_rollback_preserves_third_writer_and_handles_over_64mib_stamp() {
+        // Third writer replaces target between swap and rollback -> displaced superseded reported.
+        let ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        ops.on_exchange.borrow_mut().push(Box::new(|o| {
+            *o.target.borrow_mut() = reg(2, "theirs-1");
+        }));
+        let out = commit_target(&ops, &ExpectedTarget::present_digest(rev("one"), id(1)), &rev("mine"), id(10));
+        assert_eq!(
+            out,
+            CommitOutcome::Changed {
+                match_kind: TargetMatch::DeletedAndRecreated { content_also_changed: true },
+                unproven: Vec::new(),
+            }
+        );
+        assert_eq!(*ops.target.borrow(), reg(2, "theirs-1"));
+
+        // Finding 3: >64 MiB staged file inspected only as stamp without identity -> force_digest resolves it!
+        let ops = MemOps::new(
+            reg(1, "mine"),
+            TargetState::regular_stamped(None, 67_108_865, rev("stamp")),
+            TargetState::Absent,
+        );
+        ops.on_exchange.borrow_mut().push(Box::new(|o| {
+            *o.target.borrow_mut() = reg(2, "theirs");
+        }));
+        let out = commit_target(&ops, &ExpectedTarget::present_digest(rev("mine"), None), &rev("big-65mb"), None);
+        assert_eq!(out, CommitOutcome::Changed { match_kind: TargetMatch::OtherContent, unproven: Vec::new() });
+        assert_eq!(*ops.target.borrow(), reg(2, "theirs"));
+        assert_eq!(*ops.staged.borrow(), TargetState::Absent);
+    }
+
+    #[test]
+    fn non_exchange_placeholder_protocol_records_single_window_and_frees_staged_before_restore() {
+        let mut ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        ops.unsupported_exchange = true;
+        let out = commit_target(&ops, &ExpectedTarget::present_digest(rev("one"), id(1)), &rev("mine"), id(10));
+        assert_eq!(
+            out,
+            CommitOutcome::Saved { new_identity: id(10), unproven: vec![UnprovenWindow::NonExchangePlaceholderGap] }
+        );
+        assert_eq!(*ops.target.borrow(), reg(10, "mine"));
+        assert_eq!(*ops.aside.borrow(), TargetState::Absent);
+
+        // Concurrent writer before move-aside -> Staged removed FIRST, Aside restored over placeholder!
+        let mut ops = MemOps::new(reg(1, "one"), reg(10, "mine"), TargetState::Absent);
+        ops.unsupported_exchange = true;
+        ops.on_exchange.borrow_mut().push(Box::new(|o| {
+            *o.target.borrow_mut() = reg(2, "theirs");
+        }));
+        let out = commit_target(&ops, &ExpectedTarget::present_digest(rev("one"), id(1)), &rev("mine"), id(10));
+        assert_eq!(
+            out,
+            CommitOutcome::Changed {
+                match_kind: TargetMatch::DeletedAndRecreated { content_also_changed: true },
+                unproven: vec![UnprovenWindow::NonExchangePlaceholderGap],
+            }
+        );
+        assert_eq!(*ops.target.borrow(), reg(2, "theirs"));
+        assert_eq!(*ops.removed_log.borrow(), vec![CommitSlot::Staged]);
+    }
+
+    #[test]
+    fn repro_1_recovery_puts_aside_back_over_empty_placeholder_and_rejects_bad_names() {
+        let rec = CommitRecord {
+            id: String::from("1-deadbeef"),
+            root: CanonicalDirectory::new("/repo").unwrap(),
+            path: String::from("a.txt"),
+            kind: CommitKind::Save,
+            staged_name: String::from(".codepuppy-stage-1-deadbeef"),
+            aside_name: String::from(".codepuppy-aside-1-deadbeef"),
+            expected: ExpectedTarget::present_digest(rev("one"), None),
+            desired: Some(rev("mine")),
+        };
+        let journal = CommitJournal::new(vec![rec.clone()]);
+        assert_eq!(CommitJournal::decode(&journal.encode()), Some(journal));
+        assert!(!is_own_stage_name("../evil"));
+        assert!(!is_own_aside_name(".git/hooks/post-checkout"));
+
+        // Target is empty placeholder (0 bytes), Aside holds complete "theirs": MUST restore Aside!
+        let ops = MemOps::new(reg(99, ""), reg(10, "mine"), reg(2, "theirs"));
+        assert_eq!(recover_commit(&ops, &rec), Some(RecoveryVerdict::ConflictRecovered));
+        assert_eq!(*ops.target.borrow(), reg(2, "theirs"), "Aside must be put back over empty placeholder");
+        assert_eq!(*ops.staged.borrow(), TargetState::Absent);
+        assert_eq!(*ops.aside.borrow(), TargetState::Absent);
+    }
+}

@@ -483,7 +483,7 @@ impl EngineConnectors {
                         outcome_of(&engine.add_remote_connector(name, address, Some(folder)))
                     }
                     ResolvedTarget::Local(process) => {
-                        if self.engine.has_a_folder_taken_back_in(engine.generation()) {
+                        if self.engine.keeps_out_of_the_fence_of(engine.generation()) {
                             // It could still write there. The engine that follows is told of it.
                             SendOutcome::NotSent
                         } else {

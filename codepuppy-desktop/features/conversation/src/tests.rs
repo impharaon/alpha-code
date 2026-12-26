@@ -63,6 +63,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         summary: about.map(text),
         purpose: None,
         error: None,
+        work_model: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
@@ -144,7 +145,14 @@ fn answered() -> Vec<TimelineRowView> {
 }
 
 fn queued(id: &str, words: &str, delivery: PromptDelivery) -> QueuedPromptView {
-    QueuedPromptView { id: InboxItemId::new(id).unwrap(), text: text(words), delivery }
+    QueuedPromptView {
+        id: InboxItemId::new(id).unwrap(),
+        text: text(words),
+        delivery,
+        comments: 0,
+        tier: None,
+        is_on_its_way: false,
+    }
 }
 
 /// A turn that runs a command only after the user allows it, while more is typed and waits.
@@ -561,18 +569,19 @@ fn a_turn_says_how_long_it_and_its_steps_took() {
     assert!(behind.iter().all(|behind| words.iter().any(|words| words == behind)), "{words:?}");
 }
 
-/// A turn whose engine ended while three calls ran, after one that was done.
+/// A turn whose engine ended while three calls ran and one waited for the user, after one that was done.
 fn cut_off() -> ViewProps {
-    let call = |part: &str, name: &str, about: &str| {
-        let gone = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Unknown);
-        row(part, TimelineItemView::ToolCard(gone))
+    let gone = |part: &str, name: &str, about: &str, status| {
+        row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), status)))
     };
+    let call = |part: &str, name: &str, about: &str| gone(part, name, about, ToolStatusView::Unknown);
     let rows = vec![
         asked("msg_1", "构建一下"),
         used("read_1", "read", "/work/a.md"),
         call("read_2", "read", "/work/b.md"),
         call("read_3", "read", "/work/c.md"),
         call("make", "bash", "make"),
+        gone("deploy", "bash", "make deploy", ToolStatusView::NotRun),
     ];
     ViewProps { execution: ExecutionView::CutOff, ..chat(rows) }
 }
@@ -582,11 +591,12 @@ fn cut_off() -> ViewProps {
 fn a_call_nobody_knows_the_end_of_says_so() {
     let mut rt = runtime(&cut_off());
     let steps = "conversation/turn-msg_1:steps";
-    assert_eq!(label(&rt, steps), "已处理 4 步", "none of them failed for all that is known");
+    assert_eq!(label(&rt, steps), "已处理 5 步", "none of them failed for all that is known");
     press(&mut rt, steps);
     let line = |rt: &Runtime<Window>, line: &str| label(rt, &format!("conversation/item-{line}"));
-    let lines = ["read_1", "read_2:group", "make"].map(|part| line(&rt, part));
-    assert_eq!(lines, ["读取 a.md", "读取 2 个文件 结果未知", "运行 make 结果未知"].map(text));
+    let lines = ["read_1", "read_2:group", "make", "deploy"].map(|part| line(&rt, part));
+    let expected = ["读取 a.md", "读取 2 个文件 结果未知", "运行 make 结果未知", "运行 make deploy 未执行"];
+    assert_eq!(lines, expected.map(text));
     press(&mut rt, "conversation/item-read_2:group");
     assert_eq!(line(&rt, "read_3"), "读取 c.md 结果未知");
 }
@@ -827,6 +837,15 @@ fn a_running_turn_that_is_held_up_says_why_until_it_is_stopped() {
     let held = ViewProps { execution: ExecutionView::Running, held_up_by: why, ..chat(rows) };
     let says = |props: &ViewProps| label(&runtime(props), "conversation/turn-msg_1:steps");
     assert_eq!(says(&held), "账户服务暂时连不上，请检查网络后重试");
+    // Folding the steps (or auto-folding once answering starts) must still show why the turn waits.
+    let mut folded = runtime(&held);
+    press(&mut folded, "conversation/turn-msg_1:steps");
+    assert_eq!(label(&folded, "conversation/turn-msg_1:steps"), "账户服务暂时连不上，请检查网络后重试");
+    let answering = ViewProps {
+        timeline: vec![asked("msg_1", "查一查"), used("a", "read", "/a/b.md"), said("ans", "正在写")],
+        ..held.clone()
+    };
+    assert_eq!(says(&answering), "账户服务暂时连不上，请检查网络后重试");
     assert_eq!(says(&ViewProps { held_up_by: None, ..held.clone() }), "正在思考 第 1 步");
     assert_eq!(says(&ViewProps { execution: ExecutionView::Stopping, ..held.clone() }), "正在思考 第 1 步");
     assert_eq!(says(&ViewProps { execution: ExecutionView::Idle, ..held }), "已处理 1 步");
@@ -1833,4 +1852,53 @@ fn subagents_at_work_are_named_opened_and_stopped() {
     let mut rt = runtime(&of_a_helper);
     assert!(shows(&rt, "月度核对"));
     assert_eq!(does(&mut rt, &of_a_helper, TO_PARENT), Some(FeatureAction::OpenChat(session("ses_1"))));
+}
+
+#[test]
+fn subagent_step_shows_work_model_payer_and_instead_of_without_collapsing_distinct_models() {
+    let byok = ToolCardView {
+        work_model: Some(Box::new(SubagentModelView {
+            model: text("Claude Sonnet 4"),
+            payer: Message::StepPayerUser,
+            instead_of: None,
+        })),
+        ..card("subagent", ToolSourceView::Builtin, Some("查代码"), ToolStatusView::Done)
+    };
+    let fallback = ToolCardView {
+        work_model: Some(Box::new(SubagentModelView {
+            model: text("DeepSeek V4 Flash"),
+            payer: Message::AccountMenuPlatform,
+            instead_of: Some(text("Claude Opus 4")),
+        })),
+        ..card("subagent", ToolSourceView::Builtin, Some("写总结"), ToolStatusView::Done)
+    };
+    let rows = vec![
+        asked("msg_1", "分工处理"),
+        row("call_1", TimelineItemView::ToolCard(byok)),
+        row("call_2", TimelineItemView::ToolCard(fallback)),
+    ];
+    let props = chat(rows);
+    assert_eq!(view(&props).validate(), Ok(()));
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    let first = label(&rt, "conversation/item-call_1");
+    let second = label(&rt, "conversation/item-call_2");
+    assert!(first.contains("Claude Sonnet 4 · 自带密钥"), "{first:?}");
+    assert!(second.contains("DeepSeek V4 Flash · 平台计费 · 未用 Claude Opus 4"), "{second:?}");
+}
+
+#[test]
+fn queued_row_shows_run_tier_and_review_comments_count_without_changing_text() {
+    let mut first = queued("in_1", "顺便改下标题", PromptDelivery::Queue);
+    first.tier = Some(PermissionTier::Auto);
+    first.comments = 2;
+    let mut only_comments = queued("in_2", "", PromptDelivery::Queue);
+    only_comments.comments = 1;
+    only_comments.tier = Some(PermissionTier::Ask);
+    let props = ViewProps { execution: ExecutionView::Running, queued: vec![first, only_comments], ..chat(vec![]) };
+    assert_eq!(view(&props).validate(), Ok(()));
+    let rt = runtime(&props);
+    assert!(label(&rt, "conversation/queue#0").contains("2 条审查评论 · 按「自动」运行"));
+    assert!(label(&rt, "conversation/queue#1").contains("1 条审查评论"));
+    assert!(label(&rt, "conversation/queue#1").contains("按「请求审批」运行"));
 }

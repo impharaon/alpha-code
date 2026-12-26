@@ -668,9 +668,19 @@ fn trust_consents_connections_and_attempts_round_trip() {
         started_at: AT,
         phase: HostCodePhase::Importing,
     };
-    db.record_host_code_attempt_tx(&attempt).unwrap();
-    attempt.phase = HostCodePhase::Failed;
-    db.record_host_code_attempt_tx(&attempt).unwrap();
+    // Only what is still importing or not healthy yet is under way.
+    for (phase, is_under_way) in [
+        (HostCodePhase::Importing, true),
+        (HostCodePhase::Active, true),
+        (HostCodePhase::Healthy, false),
+        (HostCodePhase::PlannedStop, false),
+        (HostCodePhase::Failed, false),
+    ] {
+        attempt.phase = phase;
+        db.record_host_code_attempt_tx(&attempt).unwrap();
+        let under_way = if is_under_way { vec![attempt.clone()] } else { Vec::new() };
+        assert_eq!(db.host_code_attempts_under_way(), Ok(under_way));
+    }
     let phase: String = db.with_connection(|connection| {
         connection.query_row("SELECT phase FROM host_code_attempts", [], |row| row.get(0)).unwrap()
     });

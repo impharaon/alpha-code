@@ -513,7 +513,8 @@ impl DesktopHost {
             runtimes: RuntimesScope::start(runtimes),
         };
         if !is_staged {
-            core.workspace.start_with_unsaved();
+            let protected = Arc::clone(core.approvals.protected());
+            core.workspace.start_with_unsaved(&protected);
             core.load_custom_providers();
         }
         // A restored sign-in is the account's current state: every subscriber hears it before the

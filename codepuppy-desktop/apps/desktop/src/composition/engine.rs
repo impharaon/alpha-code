@@ -185,6 +185,20 @@ pub trait EngineLivePort: Send + Sync {
     fn open_directories(&self, _directories: &[CanonicalDirectory], _limit: Duration) -> DirectoryOpened {
         DirectoryOpened::NoFence
     }
+    /// Closes `directories` again in the fence of the running engine when an unsaved persistent grant or
+    /// unconfirmed open is rolled back before settling or refusing the request. Never on the UI thread.
+    fn close_directories(&self, _directories: &[CanonicalDirectory], _limit: Duration) -> DirectoryOpened {
+        DirectoryOpened::NoFence
+    }
+    /// Saves `rule` in the engine's tool policy store (`setRecord` RPC). Never on the UI thread.
+    fn set_tool_rule(
+        &self,
+        directory: Option<&CanonicalDirectory>,
+        of: codepuppy_engine::ToolRulesOf,
+        rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
+    ) -> Result<(), codepuppy_engine::ToolRulesError> {
+        self.connection().ok_or(codepuppy_engine::ToolRulesError::Starting)?.set_tool_rule(directory, of, rule)
+    }
     /// [`Self::open_directories`] for one directory.
     fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
         self.open_directories(std::slice::from_ref(directory), limit)
@@ -2027,6 +2041,30 @@ impl LazyEngine {
     ) -> DirectoryOpened {
         self.on_live_of(generation, "permissions.directory", |live| live.open_directories(directories, limit))
             .unwrap_or(DirectoryOpened::Unconfirmed)
+    }
+
+    /// Closes `directories` again in the fence of the engine of `generation`.
+    pub fn close_directories(
+        &self,
+        generation: EngineGeneration,
+        directories: &[CanonicalDirectory],
+        limit: Duration,
+    ) -> DirectoryOpened {
+        // An engine generation that is already gone no longer holds any live fence.
+        self.on_live_of(generation, "permissions.directory", |live| live.close_directories(directories, limit))
+            .unwrap_or(DirectoryOpened::Opened)
+    }
+
+    /// Saves `rule` in the engine's tool policy store.
+    pub fn save_tool_rule(
+        &self,
+        demand: EngineDemand,
+        directory: Option<&CanonicalDirectory>,
+        of: codepuppy_engine::ToolRulesOf,
+        rule: &codepuppy_permissions::tool_policy::ToolPolicyRecord,
+    ) -> Result<(), codepuppy_engine::ToolRulesError> {
+        self.with_engine_at_work(demand, |engine| engine.live.set_tool_rule(directory, of, rule))
+            .unwrap_or(Err(codepuppy_engine::ToolRulesError::Starting))
     }
 
     /// [`Self::open_directories`] for one directory.

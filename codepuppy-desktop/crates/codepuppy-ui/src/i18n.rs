@@ -2806,6 +2806,14 @@ messages! {
     ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
     ApprovalWholeSite = "approval.whole-site" { zh: "{} 含子域", en: "{} and subdomains" }
     ApprovalOneHost = "approval.one-host" { zh: "仅 {}", en: "{} only" }
+    ApprovalConnectionIdle = "approval.connection.idle" {
+        zh: "此时没有对话在运行工具，可能是连接器或语言服务在后台联网。",
+        en: "No chat is running tools right now; a connector or language service may be connecting in the background."
+    }
+    ApprovalConnectionUntilQuit = "approval.connection.until-quit" {
+        zh: "允许一次：到应用退出为止",
+        en: "Allow once: until the app quits"
+    }
     ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
     ApprovalAsk = "approval.ask" { zh: "允许这次操作吗？", en: "Allow this action?" }
     ApprovalAskConnection = "approval.ask.connection" { zh: "批准联网", en: "Approve connection" }

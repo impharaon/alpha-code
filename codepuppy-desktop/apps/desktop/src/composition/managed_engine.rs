@@ -64,6 +64,7 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
+use codepuppy_permissions::directory_fence::{directory_covers, push_uncovered_directory};
 use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
@@ -503,7 +504,14 @@ impl KnownEngine {
     /// Runs the package managers of a command of its shells, or notes how that command goes.
     fn package_manager(&self, request: &PackageManagerControl) -> PackageManagerReply {
         let writes = lock(&self.fence).clone();
-        let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref()));
+        let chat_workspace = |session_id: &str| {
+            let session = SessionId::new(session_id).ok()?;
+            let (_, connection) = self.running.get()?;
+            let directory = connection.session_directory(&session)?;
+            let project = codepuppy_engine::project_opened_by(connection, &directory).flatten();
+            Some(super::package_commands::workspace_of_chat(project.as_ref(), &directory))
+        };
+        let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref(), chat_workspace));
         answer.unwrap_or(PackageManagerReply::UNAVAILABLE)
     }
 
@@ -1367,32 +1375,139 @@ impl LiveFence {
         if !self.listed().is_some_and(|listed| wanted.iter().all(|directory| is_made(directory, &listed))) {
             return DirectoryOpened::Refused;
         }
-        let mut directories = opened.directories.clone();
+        let mut check = opened.directories.clone();
         for directory in wanted {
-            if !directories.contains(directory) {
-                directories.push(directory.clone());
+            if !check.contains(directory) {
+                check.push(directory.clone());
             }
         }
-        let Some((profile, writes)) = self.inputs.compile(&directories) else { return DirectoryOpened::Refused };
-        if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
+        let Some((_, check_writes)) = self.inputs.compile(&check) else { return DirectoryOpened::Refused };
+        if !wanted.iter().all(|directory| check_writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
-        if is_open(wanted, in_force) {
+        let mut unique = Vec::new();
+        for directory in wanted {
+            if !unique.contains(directory) {
+                unique.push(directory.clone());
+            }
+        }
+        if is_open(&unique, in_force) {
+            for directory in unique {
+                if let Some(count) = opened.counts.get_mut(&directory) {
+                    *count += 1;
+                }
+            }
             return DirectoryOpened::Opened;
+        }
+        let mut directories = opened.directories.clone();
+        let mut tracked = Vec::new();
+        for directory in &unique {
+            if is_open(std::slice::from_ref(directory), in_force) {
+                if opened.counts.contains_key(directory) {
+                    tracked.push(directory.clone());
+                }
+                continue;
+            }
+            if directories
+                .iter()
+                .any(|existing| check_writes.writable.contains(existing) && directory_covers(existing, directory))
+            {
+                continue;
+            }
+            directories
+                .retain(|existing| opened.counts.contains_key(existing) || !directory_covers(directory, existing));
+            directories.push(directory.clone());
+            tracked.push(directory.clone());
+        }
+        let mut minimal = Vec::new();
+        for directory in &directories {
+            if check_writes.writable.contains(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        let Some((profile, writes)) = self.inputs.compile(&minimal) else { return DirectoryOpened::Refused };
+        if !wanted.iter().all(|directory| writes.writable.iter().any(|root| directory_covers(root, directory))) {
+            return DirectoryOpened::Refused;
         }
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
         opened.revision = opened.revision.saturating_add(1);
         let revision = opened.revision;
         // One that is not there now is kept, and open again in the next fence that finds it.
-        let granted = directories.iter().filter(|directory| writes.writable.contains(directory)).cloned().collect();
+        let granted = minimal.into_iter().filter(|directory| writes.writable.contains(directory)).collect();
         match revise(FenceRevision { revision, profile, granted }) {
             RevisionDelivery::Applied => {
+                for directory in tracked {
+                    *opened.counts.entry(directory).or_insert(0) += 1;
+                }
                 opened.directories = directories;
+                opened.unconfirmed = false;
                 *lock(in_force) = Some(WriteFence { revision, ..writes });
                 DirectoryOpened::Opened
             }
             RevisionDelivery::Refused => DirectoryOpened::Refused,
-            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
+            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => {
+                opened.unconfirmed = true;
+                DirectoryOpened::Unconfirmed
+            }
+        }
+    }
+
+    /// Closes `unwanted` again by pushing a revised fence without them when rolling back an unsaved
+    /// persistent grant or unconfirmed open. Directories still held by an earlier grant or startup
+    /// rule remain open.
+    fn close(
+        &self,
+        unwanted: &[CanonicalDirectory],
+        in_force: &Mutex<Option<WriteFence>>,
+        revise: impl FnOnce(FenceRevision) -> RevisionDelivery,
+    ) -> DirectoryOpened {
+        let mut opened = lock(&self.opened);
+        let mut unique = Vec::new();
+        for directory in unwanted {
+            if !unique.contains(directory) {
+                unique.push(directory.clone());
+            }
+        }
+        let mut changed = false;
+        for directory in &unique {
+            if let Some(count) = opened.counts.get_mut(directory) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    opened.counts.remove(directory);
+                    opened.directories.retain(|kept| kept != directory);
+                    changed = true;
+                }
+            }
+        }
+        if !changed && !opened.unconfirmed {
+            return DirectoryOpened::Opened;
+        }
+        let Some((_, check_writes)) = self.inputs.compile(&opened.directories) else {
+            return DirectoryOpened::Refused;
+        };
+        let mut minimal = Vec::new();
+        for directory in &opened.directories {
+            if check_writes.writable.contains(directory) {
+                push_uncovered_directory(&mut minimal, directory.clone());
+            }
+        }
+        let Some((profile, writes)) = self.inputs.compile(&minimal) else {
+            return DirectoryOpened::Refused;
+        };
+        opened.revision = opened.revision.saturating_add(1);
+        let revision = opened.revision;
+        let granted = minimal.into_iter().filter(|directory| writes.writable.contains(directory)).collect();
+        match revise(FenceRevision { revision, profile, granted }) {
+            RevisionDelivery::Applied => {
+                opened.unconfirmed = false;
+                *lock(in_force) = Some(WriteFence { revision, ..writes });
+                DirectoryOpened::Opened
+            }
+            RevisionDelivery::Refused => DirectoryOpened::Refused,
+            RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => {
+                opened.unconfirmed = true;
+                DirectoryOpened::Unconfirmed
+            }
         }
     }
 
@@ -1415,11 +1530,9 @@ impl LiveFence {
 
 /// Whether the fence `in_force` has every one of `wanted` open.
 fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) -> bool {
-    let within = |directory: &CanonicalDirectory, root: &CanonicalDirectory| {
-        Path::new(directory.as_str()).starts_with(root.as_str())
+    let is_open = |fence: &WriteFence| {
+        wanted.iter().all(|directory| fence.writable.iter().any(|root| directory_covers(root, directory)))
     };
-    let is_open =
-        |fence: &WriteFence| wanted.iter().all(|directory| fence.writable.iter().any(|root| within(directory, root)));
     lock(in_force).as_ref().is_some_and(is_open)
 }
 
@@ -1428,6 +1541,8 @@ struct Opened {
     /// The last number a revision was sent under, whatever became of it.
     revision: u64,
     directories: Vec<CanonicalDirectory>,
+    counts: BTreeMap<CanonicalDirectory, usize>,
+    unconfirmed: bool,
 }
 
 /// The models an engine is started with (`codepuppy-applied-catalog.json`). Without a list of the direct
@@ -2084,6 +2199,13 @@ impl EngineLivePort for LiveConnection {
         })
     }
 
+    fn close_directories(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
+        let Some(fence) = &self.fence else { return DirectoryOpened::NoFence };
+        fence.close(directories, &self.known.fence, |revision| {
+            self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
+        })
+    }
+
     fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
         // The extension is what changes the fence of an engine that runs.
         if self.extension_active() && !is_open(std::slice::from_ref(project), &self.known.fence) {
@@ -2130,11 +2252,12 @@ impl WatchedPrompts {
         send: impl FnOnce() -> T,
         is_refused: impl FnOnce(&T) -> bool,
     ) -> T {
-        let is_first = lock(&self.known.sessions).prompted(session, tier, agent, message);
+        let (_, checkpoint) = lock(&self.known.sessions).prompted_with_checkpoint(session, tier, agent, message);
         self.known.vouch();
         let sent = send();
-        if is_first && is_refused(&sent) {
-            self.known.turn_ended(session);
+        if is_refused(&sent) {
+            lock(&self.known.sessions).rollback_prompt(checkpoint);
+            self.known.vouch();
         }
         sent
     }
@@ -2743,9 +2866,20 @@ pub(crate) mod tests {
             vec![two.clone(), four.clone()],
             vec![two.clone(), four.clone(), five.clone()],
             vec![one.clone(), two.clone(), four.clone(), five.clone(), six.clone()],
-            vec![one, two, four, five, six, three],
+            vec![one.clone(), two.clone(), four.clone(), five.clone(), six.clone(), three.clone()],
         ];
         assert_eq!(revisions[3..], [4, 5, 6, 7].into_iter().zip(after).collect::<Vec<_>>());
+
+        // Opening a sub-folder of an already-open folder neither sends a revision nor adds a duplicate grant.
+        let within_two = folder(&root, "work/two/within");
+        let seven = folder(&root, "work/seven");
+        assert_eq!(open(&[&within_two], RevisionDelivery::Refused), DirectoryOpened::Opened);
+        assert_eq!(open(&[&seven], RevisionDelivery::Applied), DirectoryOpened::Opened);
+        assert_eq!(
+            sent_so_far().last().unwrap(),
+            &(8, vec![one, two, four, five, six, three, seven]),
+            "sub-folder of open parent must not add a grant of its own"
+        );
     }
 
     /// A late word of an engine that was let go, or of one that never was, measures nothing.

@@ -7,9 +7,7 @@ use codepuppy_cloud::video_archive::MAX_CLIP_BYTES;
 use codepuppy_contracts::entities::{ElicitationRequestId, PartId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationFieldKind, ElicitationPrompt, ElicitationResolution};
-use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, file_revision, resolve_contained_file};
-use codepuppy_platform::package_managers::Work;
 use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
@@ -1114,32 +1112,7 @@ impl HostCore {
         let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
         let asked = self.shown_approval(state)?;
         let chat = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let (mut card, subject) =
-            conversation_binding::approval_view(self.conversation.snapshot(), chat, asked, &catalog);
-        if !asked.installs.is_empty() {
-            // What is allowed: which folder is written, and by whom.
-            let goes = asked.installs.iter().map(|to| {
-                let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
-                let is_new = to.work == Work::Installs;
-                catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs)
-            });
-            let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
-            card.scope_detail = lines.join("\n").trim().to_owned();
-        }
-        match &asked.facts.action {
-            ApprovalAction::ComputerUse { .. } => {
-                // It is allowed for the session at most, which the card says next to the button.
-                let [always, session] =
-                    [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
-                card.allow_always = true;
-                card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
-            }
-            ApprovalAction::NetworkTunnel { destination } => {
-                card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
-            }
-            _ => {}
-        }
-        Some((card, subject))
+        Some(conversation_binding::approval_view(self.conversation.snapshot(), chat, asked, &catalog))
     }
 
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {

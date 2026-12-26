@@ -3,13 +3,13 @@
 //! The engine keeps with every step which agent it worked with, and with every call which subagent it sent out. Both
 //! stay as they were when the chat is given another agent, and so does the tier they stand for.
 
-use codepuppy_contracts::entities::{MessageId, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_permissions::network_activity::{RunningWork, WorkKind};
 use codepuppy_permissions::unfence::WorkOrigin;
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
-use super::history::{EngineReadError, find_message, read};
+use super::history::{EngineReadError, find_message, read, read_info};
 use crate::client::EngineRequest;
 use crate::session_shapes::text;
 
@@ -45,6 +45,13 @@ fn sent_out(message: &Value, child: &str) -> bool {
 }
 
 impl EngineConnectionHandle {
+    /// The host directory `session` belongs to, as the engine's session record reports it.
+    pub fn session_directory(&self, session: &SessionId) -> Option<CanonicalDirectory> {
+        let info = read_info(self, session).ok()?;
+        let folder = info.get("location").and_then(|location| text(location, "directory"))?;
+        self.directories().to_host(folder).ok()
+    }
+
     /// What `work` goes back to; `None` unless the engine names all of it. Waits for the engine.
     pub fn origin_of(&self, work: &RunningWork) -> Option<WorkOrigin> {
         let RunningWork { kind, session, .. } = work;
@@ -79,8 +86,15 @@ impl EngineConnectionHandle {
             began = self.called(parent, chat, child, began.at).ok()?;
             is_driven &= began.by_step;
         }
+        let prompt = sessions.last().and_then(|(root, _)| {
+            find_message(self, root, "user", |msg| {
+                (created(msg)? <= began.at).then(|| MessageId::new(text(msg, "id")?).ok())?
+            })
+            .ok()
+            .flatten()
+        });
         let lineage = sessions.into_iter().map(|(session, _)| session).collect();
-        Some(WorkOrigin { lineage, agent: began.agent, is_driven })
+        Some(WorkOrigin { lineage, agent: began.agent, is_driven, prompt })
     }
 
     /// How the subagent `child` came to do what it does since `at`: the last step of `parent` until then that sent it
@@ -158,6 +172,10 @@ mod tests {
             "time": { "created": at } })
     }
 
+    fn user_prompt(id: &str, at: u64) -> Value {
+        json!({ "id": id, "type": "user", "time": { "created": at }, "content": [] })
+    }
+
     /// The messages of each session, oldest first. The chat asked until 25, was outside the fence until 45 and works
     /// by itself since; `ses_old` was sent out by the step that asked and went on for the one at 40, `ses_new` was
     /// sent out by that one, and `ses_command` was made by a command while the chat was outside.
@@ -166,11 +184,15 @@ mod tests {
         over["time"]["completed"] = json!(9);
         match session {
             "ses_chat" => vec![
+                user_prompt("msg_u0", 4),
                 over,
+                user_prompt("msg_u1", 9),
                 step("msg_ask", 10, "codepuppy-ask", &["ses_old"]),
                 switched(25, "codepuppy-ask", "codepuppy-unsandboxed"),
+                user_prompt("msg_u2", 38),
                 step("msg_out", 40, "codepuppy-unsandboxed", &["ses_new", "ses_old"]),
                 switched(45, "codepuppy-unsandboxed", "build"),
+                user_prompt("msg_u3", 48),
                 step("msg_auto", 50, "build", &[]),
             ],
             "ses_old" => vec![step("msg_left", 20, "general", &[]), step("msg_on", 42, "general", &[])],
@@ -270,6 +292,19 @@ mod tests {
         }
         let elsewhere = SessionId::new("ses_chat").unwrap();
         assert_eq!(engine.origin_of_call(&elsewhere, "/work/other", &MessageId::new("msg_ask").unwrap()), None);
+        assert_eq!(engine.session_directory(&elsewhere), Some(CanonicalDirectory::new(FOLDER).unwrap()));
+        // Both parent step and its subagent inherit the initiating user prompt ID even after `msg_u3` arrives at 48.
+        let prompt_of = |session: &str, message: &str| {
+            engine
+                .origin_of_call(&SessionId::new(session).unwrap(), FOLDER, &MessageId::new(message).unwrap())
+                .and_then(|o| o.prompt)
+                .map(|p| p.as_str().to_owned())
+        };
+        assert_eq!(prompt_of("ses_chat", "msg_ask").as_deref(), Some("msg_u1"));
+        assert_eq!(prompt_of("ses_old", "msg_left").as_deref(), Some("msg_u1"));
+        assert_eq!(prompt_of("ses_old", "msg_on").as_deref(), Some("msg_u2"));
+        assert_eq!(prompt_of("ses_deep", "msg_deep").as_deref(), Some("msg_u2"));
+        assert_eq!(prompt_of("ses_chat", "msg_auto").as_deref(), Some("msg_u3"));
     }
 
     #[test]

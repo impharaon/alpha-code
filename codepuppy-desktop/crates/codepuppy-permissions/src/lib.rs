@@ -38,6 +38,7 @@ pub mod write_locations;
 
 pub use approval_reply::{
     ApprovalReplyPort, PolicyBasis, RememberBasis, RememberPlan, can_remember, can_remember_request, remember_plan,
+    remembers_all_project_edits,
 };
 pub use public_suffix::is_public_name;
 
@@ -66,6 +67,9 @@ pub struct Snapshot {
     /// [`PermissionsService::decide_directory_write`] decides them, because only it re-stats the
     /// target's real path and `(device, inode)` before anything is released.
     pub directory_writes: BTreeSet<ApprovalRequestId>,
+    /// Directories that may still be open in the live fence after a failed persistent save or
+    /// unconfirmed fence revision whose rollback has not yet been confirmed.
+    pub open_unsettled_fences: BTreeMap<ApprovalRequestId, Vec<codepuppy_contracts::entities::CanonicalDirectory>>,
 }
 
 /// What an asked request lets the engine do once approved.
@@ -264,6 +268,7 @@ impl PermissionsService {
             Command::Withdrawn(request) => {
                 self.snapshot.pending.remove(&request);
                 self.snapshot.directory_writes.remove(&request);
+                self.snapshot.open_unsettled_fences.remove(&request);
                 Ok(None)
             }
             Command::FenceAdvanced(fence) => {
@@ -272,6 +277,7 @@ impl PermissionsService {
                     // the engine generation that might have received an unconfirmed reply is gone.
                     self.snapshot.pending.clear();
                     self.snapshot.directory_writes.clear();
+                    self.snapshot.open_unsettled_fences.clear();
                     let awaiting = std::mem::take(&mut self.snapshot.awaiting).into_keys();
                     let rejections = std::mem::take(&mut self.snapshot.awaiting_rejections).into_keys();
                     for request in awaiting.chain(rejections) {
@@ -379,6 +385,7 @@ impl PermissionsService {
         self.snapshot.awaiting.remove(request);
         self.snapshot.pending.remove(request);
         self.snapshot.directory_writes.remove(request);
+        self.snapshot.open_unsettled_fences.remove(request);
         self.snapshot.receipts.push(receipt.clone());
         // The reply is confirmed. If this record fails, the durable state stays at "awaiting" and
         // a restart settles it by replaying this same decision.
@@ -422,7 +429,7 @@ impl PermissionsService {
     /// Rejects one request with exactly one `reject` reply. When its arrival is not confirmed,
     /// the rejection is recorded as awaiting reconciliation and only the same rejection is
     /// accepted again; its replay settles the request.
-    fn reject(
+    pub(crate) fn reject(
         &mut self,
         request: &ApprovalRequestId,
         fence: &EpochFence,
@@ -464,6 +471,7 @@ impl PermissionsService {
         self.snapshot.awaiting_rejections.remove(request);
         self.snapshot.pending.remove(request);
         self.snapshot.directory_writes.remove(request);
+        self.snapshot.open_unsettled_fences.remove(request);
         ports.record_decision_state(request, &DecisionState::Cleared).ok();
         Ok(())
     }

@@ -9,7 +9,7 @@
 //! tier they began in (SPEC-safety-4tier-scheme-b BR-02, AC-03). Which step that is the engine says for every
 //! call ([`WorkOrigin`]): two steps of one chat may be at work at the same time, each in a tier of its own.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use codepuppy_contracts::entities::{MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -44,6 +44,8 @@ pub struct WorkOrigin {
     /// A step called it, and every session on the way to it. What a command or the user started themselves goes by
     /// the tier of the chat then, and never leaves the fence (AC-12).
     pub is_driven: bool,
+    /// The user prompt in the root chat (`lineage.last()`) that initiated this step (and any subagents it spawned).
+    pub prompt: Option<MessageId>,
 }
 
 /// What the user last chose for a chat that is outside the fence.
@@ -52,6 +54,17 @@ enum Choice {
     Outside,
     /// Back in the fence, with a prompt that waits for the turn that runs: this one, where its name is known.
     Back(Option<MessageId>),
+}
+
+/// Per-session state captured before sending a prompt so a definite send refusal leaves `EngineSessions` unchanged.
+#[derive(Clone, Debug)]
+pub struct PromptCheckpoint {
+    session: SessionId,
+    message: Option<MessageId>,
+    was_first: bool,
+    prev_tiers: Option<Vec<PermissionTier>>,
+    prev_outside: Option<Choice>,
+    prev_running: Option<PermissionTier>,
 }
 
 /// What the host knows of the sessions of one engine, for as long as that engine runs.
@@ -65,10 +78,111 @@ pub struct EngineSessions {
     finishing: BTreeMap<SessionId, BTreeSet<SessionId>>,
     /// The tiers the user sent prompts in to each chat, the last one at the end.
     tiers: BTreeMap<SessionId, Vec<PermissionTier>>,
+    /// Exact step tier bound to each `(chat_session, user_message_id)` submission.
+    prompts: BTreeMap<(SessionId, MessageId), PermissionTier>,
+    /// Tier of the step currently running in each chat session (preserved while later messages wait in the queue).
+    running_tier: BTreeMap<SessionId, PermissionTier>,
+    /// Queued `(message_id, tier)` entries submitted to a chat while an earlier step is still at work.
+    waiting_tiers: BTreeMap<SessionId, VecDeque<(Option<MessageId>, PermissionTier)>>,
+    /// Tiers of active subagent sessions whose parent chat already moved on to a later step.
+    finishing_tiers: BTreeMap<SessionId, BTreeMap<SessionId, PermissionTier>>,
     unattended: BTreeSet<SessionId>,
 }
 
 impl EngineSessions {
+    /// Like [`Self::prompted`], returning a [`PromptCheckpoint`] so a definite send refusal can roll back the
+    /// speculative registration for `session`.
+    pub fn prompted_with_checkpoint(
+        &mut self,
+        session: &SessionId,
+        tier: Option<PermissionTier>,
+        agent: Option<&str>,
+        message: Option<&MessageId>,
+    ) -> (bool, PromptCheckpoint) {
+        let prev_tiers = self.tiers.get(session).cloned();
+        let prev_outside = self.outside.get(session).cloned();
+        let prev_running = self.running_tier.get(session).copied();
+        let is_first = self.prompted(session, tier, agent, message);
+        (
+            is_first,
+            PromptCheckpoint {
+                session: session.clone(),
+                message: message.cloned(),
+                was_first: is_first,
+                prev_tiers,
+                prev_outside,
+                prev_running,
+            },
+        )
+    }
+
+    /// Rolls back [`Self::prompted_with_checkpoint`] when the engine definitely refused to take the prompt.
+    pub fn rollback_prompt(&mut self, checkpoint: PromptCheckpoint) {
+        let PromptCheckpoint { session, message, was_first, prev_tiers, prev_outside, prev_running } = checkpoint;
+        if let Some(msg) = &message {
+            self.prompts.remove(&(session.clone(), msg.clone()));
+        }
+        if was_first {
+            let has_waiting = self.waiting_tiers.get(&session).is_some_and(|q| !q.is_empty());
+            if !has_waiting {
+                self.at_work.remove(&session);
+                match prev_running {
+                    Some(prev) => {
+                        self.running_tier.insert(session.clone(), prev);
+                    }
+                    None => {
+                        self.running_tier.remove(&session);
+                    }
+                }
+                match prev_outside {
+                    Some(prev) => {
+                        self.outside.insert(session.clone(), prev);
+                    }
+                    None => {
+                        self.outside.remove(&session);
+                    }
+                }
+                match prev_tiers {
+                    Some(prev) => {
+                        self.tiers.insert(session, prev);
+                    }
+                    None => {
+                        self.tiers.remove(&session);
+                    }
+                }
+            } else if let Some((_, next_tier)) = self.waiting_tiers.get_mut(&session).and_then(VecDeque::pop_front) {
+                self.running_tier.insert(session, next_tier);
+            }
+        } else {
+            if let Some(queue) = self.waiting_tiers.get_mut(&session) {
+                if let Some(pos) = queue.iter().rposition(|(queued, _)| *queued == message) {
+                    queue.remove(pos);
+                }
+                if queue.is_empty() {
+                    self.waiting_tiers.remove(&session);
+                }
+            }
+            if !self.waiting_tiers.contains_key(&session) {
+                match prev_outside {
+                    Some(prev) => {
+                        self.outside.insert(session.clone(), prev);
+                    }
+                    None => {
+                        self.outside.remove(&session);
+                    }
+                }
+                match prev_tiers {
+                    Some(prev) => {
+                        self.tiers.insert(session, prev);
+                    }
+                    None => {
+                        self.tiers.remove(&session);
+                    }
+                }
+            }
+        }
+    }
+
     /// The user sends a prompt to `session`, in `tier` (from the submission, when known) and for `agent` to work on:
     /// `message`, unless the engine is the one to name it. `true` when the turn it asks for is the only one of that
     /// session by now.
@@ -91,7 +205,17 @@ impl EngineSessions {
         } else if chosen.is_empty() {
             chosen.push(PermissionTier::Ask);
         }
+        let step_tier = resolved.or_else(|| chosen.last().copied()).unwrap_or(PermissionTier::Ask);
+        if let Some(msg) = message {
+            self.prompts.insert((session.clone(), msg.clone()), step_tier);
+        }
         let is_first = self.at_work.insert(session.clone());
+        if is_first {
+            self.running_tier.insert(session.clone(), step_tier);
+            self.waiting_tiers.remove(session);
+        } else {
+            self.waiting_tiers.entry(session.clone()).or_default().push_back((message.cloned(), step_tier));
+        }
         let is_outside = resolved == Some(PermissionTier::FullUnsandboxed) || agent == Some(UNSANDBOXED_AGENT);
         if is_outside {
             self.outside.insert(session.clone(), Choice::Outside);
@@ -107,12 +231,46 @@ impl EngineSessions {
         self.at_work.insert(session.clone());
     }
 
+    fn preserve_finishing_tier(&mut self, chat: &SessionId) {
+        let Some(previous) = self.running_tier.get(chat).copied() else { return };
+        let others: Vec<_> = self.at_work.iter().filter(|session| *session != chat).cloned().collect();
+        if others.is_empty() {
+            return;
+        }
+        let map = self.finishing_tiers.entry(chat.clone()).or_default();
+        for child in others {
+            map.entry(child).or_insert(previous);
+        }
+    }
+
     /// The engine takes `message` up, which waited in `session`. The step before it is over.
     pub fn taken_up(&mut self, session: &SessionId, message: &str) {
         if let Some(Choice::Back(back)) = self.outside.get(session)
             && back.as_ref().is_none_or(|back| back.as_str() == message)
         {
             self.take_back(session);
+        }
+        let mut next_tier = None;
+        if let Some(queue) = self.waiting_tiers.get_mut(session) {
+            if let Some(pos) =
+                queue.iter().position(|(queued, _)| queued.as_ref().is_none_or(|id| id.as_str() == message))
+            {
+                for _ in 0..=pos {
+                    next_tier = queue.pop_front().map(|(_, tier)| tier);
+                }
+            }
+            if queue.is_empty() {
+                self.waiting_tiers.remove(session);
+            }
+        }
+        if let Some(tier) = next_tier {
+            self.preserve_finishing_tier(session);
+            self.running_tier.insert(session.clone(), tier);
+        } else if let Ok(msg_id) = MessageId::new(message)
+            && let Some(tier) = self.prompts.get(&(session.clone(), msg_id)).copied()
+        {
+            self.preserve_finishing_tier(session);
+            self.running_tier.insert(session.clone(), tier);
         }
     }
 
@@ -122,10 +280,20 @@ impl EngineSessions {
         if matches!(self.outside.get(session), Some(Choice::Back(_))) {
             self.take_back(session);
         }
+        if let Some(mut queue) = self.waiting_tiers.remove(session)
+            && let Some((_, tier)) = queue.pop_back()
+        {
+            self.preserve_finishing_tier(session);
+            self.running_tier.insert(session.clone(), tier);
+        }
         if !leaves_work {
             self.finishing.values_mut().for_each(|finishing| {
                 finishing.remove(session);
             });
+            self.finishing_tiers.values_mut().for_each(|finishing| {
+                finishing.remove(session);
+            });
+            self.finishing_tiers.retain(|_, finishing| !finishing.is_empty());
         }
     }
 
@@ -149,17 +317,40 @@ impl EngineSessions {
 
     /// The tier the work of `origin` is done in: that of the step it goes back to, whatever was chosen for the chat
     /// since. One that lets work go on without asking counts only where the user chose it for that chat. Any other
-    /// agent (one of an extension, of a command, a subagent, or empty) carries no tier of its own and goes by what
-    /// the chat chose last, or [`PermissionTier::Ask`] when unknown — never [`PermissionTier::Auto`].
+    /// agent (one of an extension, of a command, a subagent, or empty) carries no tier of its own and keeps the tier
+    /// of the message that started its step (inherited by its subagents), or [`PermissionTier::Ask`] when unknown —
+    /// never [`PermissionTier::Auto`].
     pub fn tier_of(&self, origin: &WorkOrigin) -> Option<PermissionTier> {
         if origin.lineage.iter().any(|session| self.unattended.contains(session)) {
             return Some(PermissionTier::Auto);
         }
         let chosen = self.chosen(&origin.lineage)?;
+        if let Some(prompt) = &origin.prompt
+            && let Some(of_prompt) = origin
+                .lineage
+                .iter()
+                .rev()
+                .find_map(|session| self.prompts.get(&(session.clone(), prompt.clone())).copied())
+        {
+            return Some(of_prompt);
+        }
         match PermissionTier::named_by_agent(&origin.agent) {
             Some(of_step @ (PermissionTier::ReadOnly | PermissionTier::Ask)) => Some(of_step),
             Some(of_step) if chosen.contains(&of_step) => Some(of_step),
-            _ => Some(chosen.last().copied().unwrap_or(PermissionTier::Ask)),
+            _ => {
+                if let Some(root) = origin.lineage.last() {
+                    if let Some(finishing) = self.finishing_tiers.get(root)
+                        && let Some(of_child) =
+                            origin.lineage.iter().find_map(|session| finishing.get(session).copied())
+                    {
+                        return Some(of_child);
+                    }
+                    if let Some(running) = self.running_tier.get(root).copied() {
+                        return Some(running);
+                    }
+                }
+                Some(chosen.last().copied().unwrap_or(PermissionTier::Ask))
+            }
         }
     }
 
@@ -338,6 +529,7 @@ mod tests {
             sessions.prompted(&chat, Some(tier), agent, None);
             let step = agent.unwrap_or("build");
             assert_eq!(sessions.tier_of(&from(step, &[&child, &chat])), Some(tier));
+            sessions.turn_ended(&chat, false);
         }
         sessions.set_unattended([chat.clone()]);
         assert_eq!(sessions.tier_of(&from(UNSANDBOXED_AGENT, &[&child, &chat])), Some(PermissionTier::Auto));
@@ -351,7 +543,7 @@ mod tests {
         use codepuppy_contracts::entities::CanonicalDirectory;
 
         let dir = CanonicalDirectory::new("/w").unwrap();
-        let running = |chat: &SessionId, agent: &str| RunningWork {
+        let running = |chat: &SessionId, agent: &str, prompt: Option<MessageId>| RunningWork {
             kind: WorkKind::Tool {
                 invocation: format!("inv_{agent}"),
                 message: message("msg_call"),
@@ -359,7 +551,7 @@ mod tests {
                 tool: "shell".into(),
             },
             session: EgressSessionRef { generation: 1, session: chat.clone(), directory: dir.clone() },
-            origin: Some(WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true }),
+            origin: Some(WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true, prompt }),
         };
 
         // 1) New chat in Auto with a picked agent (`plan`, extension `reviewer`): public egress passes without asking.
@@ -369,7 +561,7 @@ mod tests {
             sessions.prompted(&chat, Some(PermissionTier::Auto), Some(picked), Some(&message("msg_1")));
             assert_eq!(sessions.tier_of(&from(picked, &[&chat])), Some(PermissionTier::Auto), "{picked}");
             let mut work = EngineWork::default();
-            assert!(work.take(1, 1, WorkReport::All(vec![running(&chat, picked)])));
+            assert!(work.take(1, 1, WorkReport::All(vec![running(&chat, picked, Some(message("msg_1")))])));
             assert!(work.basis_by_step(&sessions).is_some(), "Auto with {picked} must not ask for public connections");
         }
 
@@ -377,9 +569,10 @@ mod tests {
         let chat = session("ses_upgrade");
         let mut sessions = EngineSessions::default();
         sessions.prompted(&chat, Some(PermissionTier::Ask), Some("codepuppy-ask"), Some(&message("msg_ask")));
+        sessions.turn_ended(&chat, false);
         sessions.prompted(&chat, Some(PermissionTier::Auto), Some("plan"), Some(&message("msg_plan")));
         let mut work = EngineWork::default();
-        assert!(work.take(1, 1, WorkReport::All(vec![running(&chat, "plan")])));
+        assert!(work.take(1, 1, WorkReport::All(vec![running(&chat, "plan", Some(message("msg_plan")))])));
         assert!(work.basis_by_step(&sessions).is_some(), "upgrading to Auto with plan must pass public connections");
 
         // 3) Without a submission tier of ours (`None`), an unknown agent or `None` defaults to Ask, never Auto.
@@ -393,14 +586,72 @@ mod tests {
                 "{agent:?}"
             );
             let mut work = EngineWork::default();
-            assert!(work.take(1, 1, WorkReport::All(vec![running(&chat, agent.unwrap_or("reviewer"))])));
+            assert!(work.take(
+                1,
+                1,
+                WorkReport::All(vec![running(&chat, agent.unwrap_or("reviewer"), Some(message("msg_unknown")))])
+            ));
             assert_eq!(work.basis_by_step(&sessions), None, "no submission tier ({agent:?}) must ask");
         }
+
+        // 4) Item 6: a running step started in Auto with a picked agent (`plan`) and its subagent keep Auto even
+        // when a later message in the same chat submits Ask before the running step has ended; and a refused send
+        // rolls back without changing the running or next tier.
+        let (chat, child) = (session("ses_running_plan"), session("ses_running_plan_child"));
+        let mut sessions = EngineSessions::default();
+        assert!(sessions.prompted(&chat, Some(PermissionTier::Auto), Some("plan"), Some(&message("msg_auto_plan"))));
+        sessions.turn_began(&chat);
+        sessions.turn_began(&child);
+        let parent_work = running(&chat, "plan", Some(message("msg_auto_plan")));
+        let child_work = RunningWork {
+            kind: WorkKind::Tool {
+                invocation: String::from("inv_child"),
+                message: message("msg_child_call"),
+                call: String::from("call_child"),
+                tool: String::from("shell"),
+            },
+            session: EgressSessionRef { generation: 1, session: child.clone(), directory: dir.clone() },
+            origin: Some(WorkOrigin {
+                lineage: vec![child.clone(), chat.clone()],
+                agent: String::from("plan"),
+                is_driven: true,
+                prompt: Some(message("msg_auto_plan")),
+            }),
+        };
+        let mut work = EngineWork::default();
+        assert!(work.take(1, 1, WorkReport::All(vec![parent_work.clone(), child_work.clone()])));
+        assert!(work.basis_by_step(&sessions).is_some());
+        // A refused prompt rolls back cleanly without polluting the chat's tiers.
+        let (_, refused_cp) = sessions.prompted_with_checkpoint(
+            &chat,
+            Some(PermissionTier::ReadOnly),
+            Some("codepuppy-readonly"),
+            Some(&message("msg_refused")),
+        );
+        sessions.rollback_prompt(refused_cp);
+        assert_eq!(sessions.tier_of(parent_work.origin.as_ref().unwrap()), Some(PermissionTier::Auto));
+        // Later message in the same chat lowers tier to Ask while the first step is still running:
+        assert!(!sessions.prompted(
+            &chat,
+            Some(PermissionTier::Ask),
+            Some("codepuppy-ask"),
+            Some(&message("msg_next_ask"))
+        ));
+        assert!(
+            work.basis_by_step(&sessions).is_some(),
+            "running Auto step with picked agent and its subagent must keep Auto when a later message queues Ask"
+        );
+        // Even after `msg_next_ask` is taken up, the lingering subagent of `msg_auto_plan` keeps Auto while the new
+        // step of `msg_next_ask` runs in Ask!
+        sessions.taken_up(&chat, "msg_next_ask");
+        assert_eq!(sessions.tier_of(child_work.origin.as_ref().unwrap()), Some(PermissionTier::Auto));
+        let next_step = running(&chat, "reviewer", Some(message("msg_next_ask")));
+        assert_eq!(sessions.tier_of(next_step.origin.as_ref().unwrap()), Some(PermissionTier::Ask));
     }
 
     fn from(step: &str, lineage: &[&SessionId]) -> WorkOrigin {
         let lineage = lineage.iter().map(|session| (*session).clone()).collect();
-        WorkOrigin { lineage, agent: step.to_owned(), is_driven: true }
+        WorkOrigin { lineage, agent: step.to_owned(), is_driven: true, prompt: None }
     }
 
     /// `steps`, `sameRoot`, `driven` and `staleChild` of the permission acceptance: the chat is outside the fence
@@ -483,21 +734,35 @@ mod tests {
         let dir = CanonicalDirectory::new("/w").unwrap();
 
         let kinds = [
-            ("extension", WorkOrigin { lineage: vec![chat.clone()], agent: "reviewer".into(), is_driven: true }),
+            (
+                "extension",
+                WorkOrigin { lineage: vec![chat.clone()], agent: "reviewer".into(), is_driven: true, prompt: None },
+            ),
             (
                 "command",
-                WorkOrigin { lineage: vec![cmd.clone(), chat.clone()], agent: "review".into(), is_driven: false },
+                WorkOrigin {
+                    lineage: vec![cmd.clone(), chat.clone()],
+                    agent: "review".into(),
+                    is_driven: false,
+                    prompt: None,
+                },
             ),
             (
                 "subagent",
-                WorkOrigin { lineage: vec![sub.clone(), chat.clone()], agent: "general".into(), is_driven: true },
+                WorkOrigin {
+                    lineage: vec![sub.clone(), chat.clone()],
+                    agent: "general".into(),
+                    is_driven: true,
+                    prompt: None,
+                },
             ),
         ];
 
         // Unknown / brand-new chat prompted with a non-tier agent (and no submission tier) must ask, never Auto.
         let mut unknown = EngineSessions::default();
         unknown.prompted(&fresh, None, Some("reviewer"), Some(&message("msg_unknown")));
-        let unknown_origin = WorkOrigin { lineage: vec![fresh.clone()], agent: "reviewer".into(), is_driven: true };
+        let unknown_origin =
+            WorkOrigin { lineage: vec![fresh.clone()], agent: "reviewer".into(), is_driven: true, prompt: None };
         assert_eq!(unknown.tier_of(&unknown_origin), Some(PermissionTier::Ask));
         assert_eq!(unknown.may_step_leave_fence("write", &unknown_origin), Err(UnfenceRefusal::Undeclared));
         assert_eq!(unknown.may_step_leave_fence("shell", &unknown_origin), Err(UnfenceRefusal::Undeclared));
@@ -511,15 +776,17 @@ mod tests {
             assert_eq!(sessions.may_step_leave_fence("shell", origin), Err(UnfenceRefusal::Undeclared), "auto/{kind}");
         }
 
-        // Step 2: Downgrade Auto -> Ask, then Step 3: Downgrade Ask -> ReadOnly.
+        // Step 2: Downgrade Auto -> Ask, then Step 3: Downgrade Ask -> ReadOnly (sequential turns).
         for (label, tier_agent, expected) in [
             ("ask", "codepuppy-ask", PermissionTier::Ask),
             ("readonly", "codepuppy-readonly", PermissionTier::ReadOnly),
         ] {
+            sessions.turn_ended(&chat, false);
             sessions.prompted(&chat, Some(expected), Some(tier_agent), Some(&message(&format!("msg_{label}"))));
             for (kind, origin) in &kinds {
                 assert_eq!(sessions.tier_of(origin), Some(expected), "{label}/{kind} before non-tier prompt");
                 // Sending a prompt that names a non-tier agent without a submission tier must not overwrite with Auto.
+                sessions.turn_ended(&chat, false);
                 sessions.prompted(&chat, None, Some(&origin.agent), Some(&message(&format!("msg_{label}_{kind}"))));
                 assert_eq!(sessions.tier_of(origin), Some(expected), "{label}/{kind} after non-tier prompt");
                 assert_eq!(

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId};
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_engine::EngineApproval;
 use codepuppy_engine::sidecar_wire::{
@@ -48,6 +48,27 @@ fn workspace_of(cwd: &Path) -> WorkspacePartition {
         .map_or(WorkspacePartition::UserGlobal, |project_id| WorkspacePartition::Project { project_id })
 }
 
+/// The project partition of a chat session: the engine's explicit project id when present, otherwise
+/// [`workspace_of`] on the chat session's own directory (never the shell command's `workdir`).
+pub(super) fn workspace_of_chat(project: Option<&ProjectId>, chat_dir: &CanonicalDirectory) -> WorkspacePartition {
+    match project {
+        Some(project_id) => WorkspacePartition::Project { project_id: project_id.clone() },
+        None => workspace_of(Path::new(chat_dir.as_str())),
+    }
+}
+
+fn command_names_all_packages(resource: &str, packages: &[String]) -> bool {
+    let tokens: Vec<_> = resource
+        .split_whitespace()
+        .map(|word| word.trim_matches(|ch| matches!(ch, '\'' | '"' | ';' | '&' | '|')))
+        .collect();
+    packages.iter().all(|pkg| {
+        tokens.iter().any(|token| {
+            *token == pkg || token.strip_prefix(pkg.as_str()).is_some_and(|rest| rest.starts_with(['@', '=']))
+        })
+    })
+}
+
 impl PackageCommands {
     pub fn new(
         managers: EnginePackageManagers,
@@ -72,20 +93,15 @@ impl PackageCommands {
     /// The user allowed `grant` for good, as its card showed it, bound directly to the project and command
     /// carried with the decision (never matched by words against another card).
     pub fn allowed_for_good(&self, grant: &AllowedInstallGrant<'_>) {
-        let workspace = match grant.project {
-            Some(project_id) => WorkspacePartition::Project { project_id: project_id.clone() },
-            None => match grant.directory {
-                Some(directory) => workspace_of(Path::new(directory.as_str())),
-                None => return,
-            },
+        let workspace = match (grant.project, grant.directory) {
+            (Some(project_id), _) => WorkspacePartition::Project { project_id: project_id.clone() },
+            (None, Some(directory)) => workspace_of_chat(None, directory),
+            (None, None) => return,
         };
         let partition = PolicyPartition { account: self.account.clone(), workspace };
         for to in grant.installs {
-            let command = grant
-                .commands
-                .iter()
-                .find(|resource| to.packages.iter().all(|pkg| resource.contains(pkg.as_str())))
-                .cloned();
+            let command =
+                grant.commands.iter().find(|resource| command_names_all_packages(resource, &to.packages)).cloned();
             if let Some((needs, also)) = self.places_of(to) {
                 let mut install = self.install(&partition, to, [needs, also].concat());
                 if let Some(command) = command {
@@ -111,9 +127,17 @@ impl PackageCommands {
     }
 
     /// Answers what the engine asks of a command of a shell, which has `writes` to write under.
-    pub fn answer(&self, request: &PackageManagerControl, writes: Option<&WriteFence>) -> PackageManagerReply {
+    /// `chat_workspace` resolves the project partition of the chat (`session_id`) that owns the tool call.
+    pub fn answer(
+        &self,
+        request: &PackageManagerControl,
+        writes: Option<&WriteFence>,
+        chat_workspace: impl Fn(&str) -> Option<WorkspacePartition>,
+    ) -> PackageManagerReply {
         match request {
-            PackageManagerControl::Folders { input } => PackageManagerReply::need(self.folders(input, writes)),
+            PackageManagerControl::Folders { input } => {
+                PackageManagerReply::need(self.folders(input, writes, chat_workspace))
+            }
             PackageManagerControl::Authorize { input } => {
                 self.authorize(input, writes).unwrap_or(PackageManagerReply::UNAVAILABLE)
             }
@@ -140,7 +164,12 @@ impl PackageCommands {
     /// The folders the commands of `asked`, which nobody sees a card for, write in and the user has not agreed to: they
     /// were shown for an earlier try or when the user allowed it for good, or are what their own settings say and the
     /// user switched the running of commands on.
-    fn folders(&self, asked: &PackageFoldersQuestion, writes: Option<&WriteFence>) -> Vec<String> {
+    fn folders(
+        &self,
+        asked: &PackageFoldersQuestion,
+        writes: Option<&WriteFence>,
+        chat_workspace: impl Fn(&str) -> Option<WorkspacePartition>,
+    ) -> Vec<String> {
         let profile = || self.fence.profile();
         let of_this_chat = |message: &String, call: &String| ToolCall {
             session: asked.session_id.clone(),
@@ -149,10 +178,15 @@ impl PackageCommands {
         };
         let before: Vec<_> = asked.again.iter().map(|call| of_this_chat(&call.message_id, &call.call_id)).collect();
         let tried = self.shown().of_the_tries(&before);
-        let for_good = asked.allowed_for_good.then(|| self.locations.read().ok()).flatten();
+        let chat_partition = chat_workspace(&asked.session_id)
+            .map(|workspace| PolicyPartition { account: self.account.clone(), workspace });
+        let for_good =
+            (asked.allowed_for_good && chat_partition.is_some()).then(|| self.locations.read().ok()).flatten();
         let writes = writes.map(WriteFence::open);
-        let partition =
-            PolicyPartition { account: self.account.clone(), workspace: workspace_of(Path::new(&asked.cwd)) };
+        let partition = chat_partition.unwrap_or_else(|| PolicyPartition {
+            account: self.account.clone(),
+            workspace: WorkspacePartition::UserGlobal,
+        });
         let (mut agreed, mut closed) = (Vec::new(), Vec::new());
         for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
             let Some((needs, also)) = self.places_of(&to) else { continue };
@@ -345,6 +379,51 @@ mod tests {
         after_revoke.take_back_install(std::slice::from_ref(&part_a), "yarn global add cp-yarn");
         assert!(!after_revoke.is_allowed_for_good(&install_a), "carried command must match on revoke");
 
+        // Item 2: approving both `foo` and `foo-cli` in Project A and revoking only `foo-cli` must leave `foo` intact.
+        let dest_pkg = |pkg: &str| Destination {
+            work: Work::Installs,
+            manager: "yarn",
+            words: vec!["yarn".into(), "global".into(), "add".into(), pkg.into()],
+            packages: vec![pkg.into()],
+            folders: vec![prefix_a.to_path_buf()],
+            programs: vec![prefix_a.to_path_buf()],
+            writes: vec![OpenPlace::Folder(prefix_a.to_string_lossy().into_owned())],
+            also: Vec::new(),
+            is_theirs: true,
+            leaves: false,
+        };
+        let (cmd_foo, cmd_foo_cli) = ([String::from("yarn global add foo")], [String::from("yarn global add foo-cli")]);
+        let (dest_foo, dest_foo_cli) = (dest_pkg("foo"), dest_pkg("foo-cli"));
+        packages.allowed_for_good(&AllowedInstallGrant {
+            project: None,
+            directory: Some(&dir_a),
+            commands: &cmd_foo,
+            installs: std::slice::from_ref(&dest_foo),
+        });
+        packages.allowed_for_good(&AllowedInstallGrant {
+            project: None,
+            directory: Some(&dir_a),
+            commands: &cmd_foo_cli,
+            installs: std::slice::from_ref(&dest_foo_cli),
+        });
+        let install_foo = AllowedInstall::new(
+            &part_a,
+            "yarn",
+            &[String::from("foo")],
+            vec![OpenPlace::Folder(prefix_a.to_string_lossy().into_owned())],
+        );
+        let install_foo_cli = AllowedInstall::new(
+            &part_a,
+            "yarn",
+            &[String::from("foo-cli")],
+            vec![OpenPlace::Folder(prefix_a.to_string_lossy().into_owned())],
+        );
+        let mut both_kept = packages.locations.read().unwrap();
+        assert!(both_kept.is_allowed_for_good(&install_foo) && both_kept.is_allowed_for_good(&install_foo_cli));
+        both_kept.take_back_install(std::slice::from_ref(&part_a), "yarn global add foo-cli");
+        assert!(!both_kept.is_allowed_for_good(&install_foo_cli), "foo-cli must be revoked");
+        assert!(both_kept.is_allowed_for_good(&install_foo), "revoking foo-cli must NOT delete foo");
+
         // A grant carrying neither project nor directory stores nothing.
         let orphan = AllowedInstallGrant {
             project: None,
@@ -361,6 +440,116 @@ mod tests {
                 vec![OpenPlace::Folder(prefix_b.to_string_lossy().into_owned())],
             )),
             "grant without project or directory must not be stored"
+        );
+    }
+
+    #[test]
+    fn install_grant_belongs_to_chat_project_never_command_workdir() {
+        use std::ffi::OsString;
+
+        let beside = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let make = "cd \"$1\" && cd \"$(mktemp -d ./cp-pkg-chat.XXXXXX)\" && mkdir -p bin home data proj_a/.hg proj_b/.hg no_repo/sub prefix_a/bin prefix_b/bin && printf '#!/bin/sh\\nexit 0\\n' > bin/cargo && chmod +x bin/cargo && printf 'eng_a' > proj_a/.hg/opencode && printf 'eng_b' > proj_b/.hg/opencode && pwd -P";
+        let base = PathBuf::from(sh(make, &beside).trim_end());
+        assert!(base.is_absolute() && base != beside);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                sh("rm -rf \"$1\"", &self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let [bin, home, data, proj_a, proj_b, no_repo, prefix_a, prefix_b] =
+            ["bin", "home", "data", "proj_a", "proj_b", "no_repo", "prefix_a", "prefix_b"].map(|n| base.join(n));
+        let sub = no_repo.join("sub");
+        let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(data).unwrap(),
+        })
+        .unwrap();
+        let vars = [
+            (OsString::from("HOME"), home.as_os_str().to_os_string()),
+            (OsString::from("PATH"), bin.as_os_str().to_os_string()),
+        ]
+        .into_iter()
+        .collect();
+        let managers = PackageManagers::default()
+            .open(PackageManagerSetup {
+                helper: PathBuf::from("/usr/bin/true"),
+                port: 0,
+                installations: Vec::new(),
+                variables: vars,
+                own_variables: Default::default(),
+                user_proxy: || None,
+                addons: Arc::new(|| None),
+            })
+            .unwrap();
+        let extensions = ExtensionRuntimeSnapshotStore::new(&layout, Arc::new(PlatformWriteHardening));
+        let ws_a = CanonicalDirectory::new(proj_a.to_string_lossy().into_owned()).unwrap();
+        let fence = Arc::new(LiveFence::for_test(layout.clone(), home, ws_a));
+        let packages = PackageCommands::new(managers, extensions, fence, (layout, AccountPartition::Anonymous));
+
+        let cmd_b = format!("cargo install --root {} cp-in-b", prefix_b.display());
+        let found_b = packages.managers.of_commands(std::slice::from_ref(&cmd_b), &proj_b, || packages.fence.profile());
+        assert_eq!(found_b.len(), 1);
+        let dir_b = CanonicalDirectory::new(proj_b.to_string_lossy().into_owned()).unwrap();
+        packages.allowed_for_good(&AllowedInstallGrant {
+            project: None,
+            directory: Some(&dir_b),
+            commands: std::slice::from_ref(&cmd_b),
+            installs: &found_b,
+        });
+
+        let dir_a = CanonicalDirectory::new(proj_a.to_string_lossy().into_owned()).unwrap();
+        let dir_no_repo = CanonicalDirectory::new(no_repo.to_string_lossy().into_owned()).unwrap();
+        let chat_workspace = |session: &str| match session {
+            "ses_a" => Some(workspace_of_chat(None, &dir_a)),
+            "ses_no_repo" => Some(workspace_of_chat(None, &dir_no_repo)),
+            _ => None,
+        };
+
+        // 1) Chat of Project A runs command with `workdir = proj_b`: must NOT inherit Project B's grant!
+        let ask_from_a_in_b: PackageFoldersQuestion = serde_json::from_value(serde_json::json!({
+            "sessionID": "ses_a",
+            "messageID": "msg_1",
+            "callID": "call_1",
+            "commands": [cmd_b],
+            "cwd": proj_b.to_string_lossy(),
+            "allowedForGood": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            packages.answer(&PackageManagerControl::Folders { input: Box::new(ask_from_a_in_b) }, None, chat_workspace),
+            PackageManagerReply::need(vec![prefix_b.to_string_lossy().into_owned()]),
+            "chat of project A working in folder of project B must never take project B's grant"
+        );
+
+        // 2) Chat of non-repository project `no_repo` approves install, then runs in subfolder `no_repo/sub`: must NOT ask again!
+        let cmd_sub = format!("cargo install --root {} cp-no-repo", prefix_a.display());
+        let found_sub =
+            packages.managers.of_commands(std::slice::from_ref(&cmd_sub), &no_repo, || packages.fence.profile());
+        packages.allowed_for_good(&AllowedInstallGrant {
+            project: None,
+            directory: Some(&dir_no_repo),
+            commands: std::slice::from_ref(&cmd_sub),
+            installs: &found_sub,
+        });
+        let ask_in_subfolder: PackageFoldersQuestion = serde_json::from_value(serde_json::json!({
+            "sessionID": "ses_no_repo",
+            "messageID": "msg_2",
+            "callID": "call_2",
+            "commands": [cmd_sub],
+            "cwd": sub.to_string_lossy(),
+            "allowedForGood": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            packages.answer(
+                &PackageManagerControl::Folders { input: Box::new(ask_in_subfolder) },
+                None,
+                chat_workspace
+            ),
+            PackageManagerReply::need(Vec::new()),
+            "non-repo chat running in a sub-folder must still match its chat's permanent grant"
         );
     }
 }

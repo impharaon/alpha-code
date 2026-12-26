@@ -133,17 +133,10 @@ impl AllowedInstall {
                 .any(|partition| self.account == partition.account.key() && self.workspace == partition.workspace.key())
     }
 
-    /// Whether revoking shell rule `resource` revokes this install grant.
+    /// Whether revoking shell rule `resource` revokes this install grant: by the exact command
+    /// identity kept at approval, never by package-name substring.
     pub fn matches_revoked_shell(&self, resource: &str) -> bool {
-        if self.command.as_deref() == Some(resource) {
-            return true;
-        }
-        let words: Vec<&str> = resource.split_whitespace().collect();
-        let manager_matches = words.first().is_some_and(|first| {
-            let base = first.rsplit('/').next().unwrap_or(first);
-            base.eq_ignore_ascii_case(&self.manager)
-        });
-        manager_matches && !self.packages.is_empty() && self.packages.iter().all(|pkg| resource.contains(pkg.as_str()))
+        self.command.as_deref() == Some(resource)
     }
 
     /// Whether nobody has to be asked about the folders of this installation, whose call comes without a card: each was

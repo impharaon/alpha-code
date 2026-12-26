@@ -1095,7 +1095,7 @@ mod tests {
             }))
             .unwrap();
             let origin = |agent: &str| {
-                Some(WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true })
+                Some(WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true, prompt: None })
             };
             let by_step = |origin: Option<WorkOrigin>| {
                 answers.unfence(admitted, &engine(), &request, || origin, || sessions.clone()).0

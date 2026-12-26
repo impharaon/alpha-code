@@ -602,8 +602,18 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // #2000 C1 review: a fenced shell call that is asked about (it runs only once the user approves) or that a saved grant answered
     // carries its global installs and add-on commands to main, which runs only those outside the fence (install-approval.ts).
     if (shell && tier !== UNSANDBOXED_AGENT) {
-      const card = { cwd, line: event.resources, installs: event.resources.filter((resource) => installsHere(resource, addons)), isSaved }
-      recordInstallApproval(shell, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [], event.effect === "ask" || again.length ? card : undefined)
+      const card = {
+        cwd,
+        line: event.resources,
+        installs: event.resources.filter((resource) => installsHere(resource, addons)),
+        isSaved,
+        ...(allowedForGood || switchedOn ? { saved: true } : {}),
+      }
+      recordInstallApproval(
+        shell,
+        event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [],
+        event.effect === "ask" || again.length || allowedForGood ? card : undefined,
+      )
     }
     // Nobody sees a card for this command, so where it installs into, updates or removes from a folder nobody agreed to yet, that folder
     // is asked about now and not after the command failed on it (BR-08, BR-09). A decline ends the turn like that of any other card.

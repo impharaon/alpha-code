@@ -99,6 +99,7 @@ const MAX_FAILURES = 3
 const LONG_WAIT_MS = 5 * 60 * 1000
 const UNAVAILABLE = "engine status unavailable — restart the app if this persists"
 const UNAVAILABLE_GAVE_UP = `engine status unavailable ${MAX_FAILURES} times — use reload now or restart the app`
+const RELOAD_FAILED = "reload failed — use reload now or restart the app"
 const RELOAD_UNCONFIRMED = "reload outcome unconfirmed — use reload now or restart the app"
 
 export function createReloadScheduler(deps: {
@@ -136,13 +137,27 @@ export function createReloadScheduler(deps: {
     ;(retry as { unref?: () => void }).unref?.()
   }
 
-  /** Whether a reload sent while `before` tokens were registered has already taken effect on every directory. */
+  /** Directories from `before` that do not yet have a new ready Location instance. */
+  function unbuiltDirectories(before: Map<string, object>): string[] {
+    const unbuilt: string[] = []
+    for (const [directory, previous] of before) {
+      const current = instances.get(directory)
+      if (current === undefined || current === previous || readyInstances.get(directory) !== current) {
+        unbuilt.push(directory)
+      }
+    }
+    return unbuilt
+  }
+
+  /**
+   * Whether a reload whose connection broke off has already taken effect on every directory.
+   * A directory that is no longer registered and has no new ready instance was NOT rebuilt.
+   */
   function reloadEffect(before: Map<string, object>): "applied" | "applying" | "unclear" {
     let sawRebuilding = false
     for (const [directory, previous] of before) {
       const current = instances.get(directory)
-      if (current === undefined) continue
-      if (current === previous) return "unclear"
+      if (current === undefined || current === previous) return "unclear"
       if (readyInstances.get(directory) !== current) sawRebuilding = true
     }
     return sawRebuilding ? "applying" : "applied"
@@ -154,15 +169,29 @@ export function createReloadScheduler(deps: {
     }
   }
 
-  function settleUnconfirmedIfApplied(): boolean {
+  function settleUnconfirmed(fromUnregister = false): boolean {
     if (!unconfirmed) return false
-    if (reloadEffect(unconfirmed.before) !== "applied") return false
-    const done = unconfirmed
-    unconfirmed = undefined
-    rememberReloaded(done.members)
-    reportAll(done.members, "reloaded", done.directories)
-    settle(done.members)
-    return true
+    const effect = reloadEffect(unconfirmed.before)
+    if (effect === "applied") {
+      const done = unconfirmed
+      unconfirmed = undefined
+      rememberReloaded(done.members)
+      reportAll(done.members, "reloaded", done.directories)
+      settle(done.members)
+      return true
+    }
+    if (fromUnregister && !unconfirmed.reportedFailed && effect !== "applying") {
+      const failedDirs = unbuiltDirectories(unconfirmed.before)
+      unconfirmed.reportedFailed = true
+      reportAll(
+        unconfirmed.members,
+        "failed",
+        failedDirs.length > 0 ? failedDirs : unconfirmed.directories,
+        RELOAD_UNCONFIRMED,
+      )
+      return true
+    }
+    return false
   }
 
   /** 进程级 active 会话数;查不到 ⇒ "unknown"。 */
@@ -270,12 +299,18 @@ export function createReloadScheduler(deps: {
     }
     const before = new Map(directories.map((dir) => [dir, instances.get(dir)!]))
     if (unconfirmed && !unconfirmed.reportedFailed) {
-      reportAll(unconfirmed.members, "failed", unconfirmed.directories, RELOAD_UNCONFIRMED)
+      const failedDirs = unbuiltDirectories(unconfirmed.before)
+      reportAll(
+        unconfirmed.members,
+        "failed",
+        failedDirs.length > 0 ? failedDirs : unconfirmed.directories,
+        RELOAD_UNCONFIRMED,
+      )
     }
     unconfirmed = undefined
+    let result: EngineResponse
     try {
-      const result = await call("POST", "/api/location/reload")
-      if (result.error) throw new Error(`HTTP ${result.error.status}`)
+      result = await call("POST", "/api/location/reload")
     } catch (error) {
       const effect = reloadEffect(before)
       if (effect === "applied") {
@@ -291,9 +326,17 @@ export function createReloadScheduler(deps: {
         deps.log(`[@codepuppy/ext] reload: response lost while Locations are rebuilding — waiting for ready without re-posting (${reasons})`)
         return
       }
+      const failedDirs = unbuiltDirectories(before)
       unconfirmed = { members, before, directories, reportedFailed: true }
       deps.error(`[@codepuppy/ext] reload: location reload outcome unconfirmed — ${error instanceof Error ? error.message : String(error)}`)
-      reportAll(members, "failed", directories, RELOAD_UNCONFIRMED)
+      reportAll(members, "failed", failedDirs.length > 0 ? failedDirs : directories, RELOAD_UNCONFIRMED)
+      return
+    }
+    if (result.error) {
+      const failedDirs = unbuiltDirectories(before)
+      deps.error(`[@codepuppy/ext] reload: engine returned HTTP ${result.error.status} (${reasons})`)
+      reportAll(members, "failed", failedDirs.length > 0 ? failedDirs : directories, RELOAD_FAILED)
+      settle(members)
       return
     }
     rememberReloaded(members)
@@ -330,11 +373,12 @@ export function createReloadScheduler(deps: {
     unregister(directory, token) {
       if (instances.get(directory) === token) instances.delete(directory)
       if (readyInstances.get(directory) === token) readyInstances.delete(directory)
+      settleUnconfirmed(true)
     },
     ready(directory, token) {
       if (instances.get(directory) !== token) return
       readyInstances.set(directory, token)
-      settleUnconfirmedIfApplied()
+      settleUnconfirmed()
       if (queue.length > 0) tick()
     },
     request(input) {
@@ -350,7 +394,7 @@ export function createReloadScheduler(deps: {
           return
         }
         if (unconfirmed?.members.some((item) => item.generation === input.generation)) {
-          settleUnconfirmedIfApplied()
+          settleUnconfirmed()
           return
         }
         if (queue.some((item) => item.generation === input.generation)) return tick()

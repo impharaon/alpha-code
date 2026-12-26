@@ -532,51 +532,148 @@ fn i45_retrying_missing_cloud_files_never_overwrites_user_edited_file() {
     host.shutdown(PATIENCE);
 }
 
-/// Finding 2 (I-45/I-46): a process kill after an artifact file landed on disk and before artifacts.json
-/// was committed must adopt the existing file on restart instead of saving a second copy under another name.
+/// Finding 2 & 7 (I-45/I-46): a real process kill (SIGKILL) right after `report.md` landed on disk
+/// and before `artifacts.json` was committed — with zero hand-editing of `pending-runs.json` or
+/// `artifacts.json` — must keep the persisted `planned` entry and adopt `report.md` on restart
+/// without re-downloading or saving a duplicate.
+#[cfg(unix)]
 #[test]
 fn i45_kill_before_manifest_commit_never_saves_same_artifact_twice_after_restart() {
-    let world = World::new("cloud-files-kill-restart");
-    let (host, mut rt) = opened_on(&world);
-    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
-    fill(&mut rt, QUESTION, "Kill recovery test");
-    start(&mut rt, START, Some(&folder));
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command, Stdio};
 
-    let second_bytes = b"second artifact";
-    done(&world, "job_acct_a_1", vec![("art_report", "report.md", REPORT), ("art_second", "second.md", second_bytes)]);
-    let second_line = "GET /v1/cloud/artifacts/art_second/content";
-    world.platform.state().next.insert(second_line.into(), vec![Fate::Lost].into());
+    const CHILD_URL: &str = "CP_TASK_KILL_PLATFORM_URL";
+    const CHILD_ROOT: &str = "CP_TASK_KILL_ROOT";
+    const CHILD_FOLDER: &str = "CP_TASK_KILL_FOLDER";
 
-    pass(&world, &mut rt, 3_100);
-    let run = folder.join(".codepuppy/runs/job_acct_a_1");
-    let artifacts = run.join("artifacts");
-    assert_eq!(std::fs::read(artifacts.join("report.md")).unwrap(), REPORT);
-    assert!(!artifacts.join("second.md").exists());
+    if let (Ok(url), Ok(root_dir), Ok(folder_dir)) =
+        (std::env::var(CHILD_URL), std::env::var(CHILD_ROOT), std::env::var(CHILD_FOLDER))
+    {
+        let root = TempRoot::borrowed(PathBuf::from(root_dir), codepuppy_contracts::layout::BuildChannel::Dev);
+        let folder = TempRoot::borrowed(PathBuf::from(folder_dir), codepuppy_contracts::layout::BuildChannel::Dev);
+        let world = World::among(
+            root,
+            folder,
+            production::CountingKeys::default(),
+            Platform { url, state: Arc::default() },
+            ToUpstream::start(),
+        );
+        let host = world.start();
+        let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+        settled(&mut rt);
+        sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+        go(&mut rt, Surface::Customization);
+        until(&mut rt, "the catalog", |rt| !cards(rt, ABILITY).is_empty());
+        let ability = cards(&rt, ABILITY).remove(0).0;
+        press(&mut rt, &open_key(&ability));
+        press(&mut rt, "customization/offer-start");
+        settled(&mut rt);
 
-    // Simulate kill right after report.md (and answer.md) landed on disk, before artifacts.json committed:
-    // shut down cleanly, remove artifacts.json, and revert any tracked file states in pending-runs.json to "planned".
-    host.shutdown(PATIENCE);
-    drop((rt, host));
-    std::fs::remove_file(run.join("artifacts.json")).unwrap();
-    let pending_path = world.root.path.join("state/cloud/pending-runs.json");
-    let mut pending: Value = serde_json::from_slice(&std::fs::read(&pending_path).unwrap()).unwrap();
-    if let Some(files) = pending["due"][0].get_mut("files").and_then(Value::as_array_mut) {
-        for file in files {
-            file["state"] = json!("planned");
+        let target = std::fs::canonicalize(&world.folder.path).unwrap();
+        fill(&mut rt, QUESTION, "Real SIGKILL recovery test");
+        start(&mut rt, START, Some(&target));
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while std::time::Instant::now() < deadline {
+            world.clock.advance_millis(3_100);
+            host_of(&rt).poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        std::fs::write(&pending_path, serde_json::to_vec_pretty(&pending).unwrap()).unwrap();
+        std::process::exit(0);
     }
 
-    // Restart and finish the due run.
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+
+    let world = World::new("cloud-files-real-kill-restart");
+    publish_catalog(&world.platform);
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    let second_bytes = b"second artifact";
+    let gate = Arc::new(StepGate::default());
+    {
+        let mut state = world.platform.state();
+        state.signing_in = String::from("acct_a");
+        state.artifact_reads = Some(Arc::clone(&gate));
+    }
+
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "i45_kill_before_manifest_commit_never_saves_same_artifact_twice_after_restart",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD_URL, &world.platform.url)
+        .env(CHILD_ROOT, &world.root.path)
+        .env(CHILD_FOLDER, &folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = KillOnDrop(child);
+
+    // Wait for the child to dispatch job_acct_a_1, then mark it completed on the platform.
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while dispatched(&world).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "child never dispatched job_acct_a_1");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    done(&world, "job_acct_a_1", vec![("art_report", "report.md", REPORT), ("art_second", "second.md", second_bytes)]);
+
+    // Wait until status.json and answer.md have landed and art_report is paused mid-download.
+    while gate.entered() < 1 {
+        assert!(std::time::Instant::now() < deadline, "child never reached art_report download gate");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let run = folder.join(".codepuppy/runs/job_acct_a_1");
+    let artifacts = run.join("artifacts");
+    // Freeze run dir so report.md lands in artifacts/ while artifacts.json commit is blocked.
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o555)).unwrap();
+    world.platform.state().artifact_reads = None;
+    gate.open();
+
+    let report_path = artifacts.join("report.md");
+    while std::fs::read(&report_path).ok().as_deref() != Some(REPORT) {
+        assert!(std::time::Instant::now() < deadline, "report.md never landed before SIGKILL");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    guard.0.kill().unwrap();
+    guard.0.wait().unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Verify authentic pre-restart state with ZERO hand-editing: pending-runs.json naturally holds
+    // art_report as "planned" (persisted before writing report.md), and artifacts.json lacks art_report.
+    let pending: Value =
+        serde_json::from_slice(&std::fs::read(world.root.path.join("state/cloud/pending-runs.json")).unwrap()).unwrap();
+    let planned_report =
+        pending["due"][0]["files"].as_array().and_then(|files| files.iter().find(|file| file["id"] == "art_report"));
+    assert_eq!(
+        planned_report.map(|file| &file["state"]),
+        Some(&json!("planned")),
+        "plan_file_delivery must have persisted art_report as planned before writing report.md: {pending}"
+    );
+    let record_before: Value = serde_json::from_slice(&std::fs::read(run.join("artifacts.json")).unwrap()).unwrap();
+    assert!(
+        record_before["artifacts"].as_array().unwrap().iter().all(|entry| entry["descriptor"]["id"] != "art_report"),
+        "artifacts.json must not yet contain art_report before restart"
+    );
+
+    // Restart fresh host, sign in as acct_a, and finish the due run.
     let host = world.start();
     let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
     settled(&mut rt);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
     pass(&world, &mut rt, 1_100);
 
     assert_eq!(
         artifact_names(&artifacts),
         ["answer.md", "report.md", "second.md"],
-        "restart after kill before manifest commit must adopt existing files, never save duplicates"
+        "restart after SIGKILL before manifest commit must adopt report.md without duplicates"
     );
     assert_eq!(std::fs::read(artifacts.join("report.md")).unwrap(), REPORT);
     assert_eq!(std::fs::read(artifacts.join("second.md")).unwrap(), second_bytes);
@@ -609,10 +706,11 @@ fn i46_account_switch_during_artifact_download_freezes_delivery_without_writing_
 
     // Trigger status poll -> job completes -> delivery starts and pauses inside artifact HTTP download.
     world.clock.advance_millis(3_100);
+    host_of(&rt).on_system_wake();
     let deadline = std::time::Instant::now() + PATIENCE;
     while gate.entered() < 1 {
         assert!(std::time::Instant::now() < deadline, "artifact download never reached platform gate");
-        refresh(&mut rt);
+        host_of(&rt).poll_background();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
@@ -650,77 +748,119 @@ fn i46_account_switch_during_artifact_download_freezes_delivery_without_writing_
     host.shutdown(PATIENCE);
 }
 
-/// Conflict reporting (I-45): when another file with different content occupies a planned artifact path,
-/// it is never overwritten and the user is told another file has that name (`WorkspaceFileCopyTaken`),
-/// not that the file was missing or failed disk permissions (`CloudTaskSaveFailed`).
+/// Finding 3 (I-45/I-46): if the user changed `report.md` before the app came back (before manifest
+/// commit), the user's file stays untouched, the cloud's version is saved beside it under a free
+/// name, the task completes as delivered, and the page shows the saved name, answer and sibling files.
+#[cfg(unix)]
 #[test]
-fn i45_conflicting_file_at_planned_path_is_left_alone_and_reported_as_conflict() {
-    let world = World::new("cloud-files-conflict");
+fn i45_user_changed_report_before_app_came_back_keeps_it_and_saves_cloud_version_beside_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::new("cloud-files-user-changed-before-back");
     let (host, mut rt) = opened_on(&world);
     let folder = std::fs::canonicalize(&world.folder.path).unwrap();
-    fill(&mut rt, QUESTION, "Conflict reporting test");
+    fill(&mut rt, QUESTION, "Changed before back");
     start(&mut rt, START, Some(&folder));
 
     let second_bytes = b"second artifact";
+    let gate = Arc::new(StepGate::default());
+    world.platform.state().artifact_reads = Some(Arc::clone(&gate));
     done(&world, "job_acct_a_1", vec![("art_report", "report.md", REPORT), ("art_second", "second.md", second_bytes)]);
-    let second_line = "GET /v1/cloud/artifacts/art_second/content";
-    world.platform.state().next.insert(second_line.into(), vec![Fate::Lost].into());
 
-    pass(&world, &mut rt, 3_100);
+    // Wait for status.json & answer.md to land and art_report to pause mid-download.
+    world.clock.advance_millis(3_100);
+    host_of(&rt).on_system_wake();
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while gate.entered() < 1 {
+        assert!(std::time::Instant::now() < deadline, "never reached art_report download gate");
+        host_of(&rt).poll_background();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let run = folder.join(".codepuppy/runs/job_acct_a_1");
     let artifacts = run.join("artifacts");
-    assert_eq!(std::fs::read(artifacts.join("report.md")).unwrap(), REPORT);
-
-    // Simulate kill before manifest commit + another file with different bytes taking the planned path.
-    host.shutdown(PATIENCE);
-    drop((rt, host));
-    std::fs::remove_file(run.join("artifacts.json")).unwrap();
-    std::fs::write(artifacts.join("report.md"), b"different file already there").unwrap();
-    let pending_path = world.root.path.join("state/cloud/pending-runs.json");
-    let mut pending: Value = serde_json::from_slice(&std::fs::read(&pending_path).unwrap()).unwrap();
-    for file in pending["due"][0]["files"].as_array_mut().unwrap() {
-        file["state"] = json!("planned");
-    }
-    std::fs::write(&pending_path, serde_json::to_vec_pretty(&pending).unwrap()).unwrap();
-
-    // Restart and finish the due run: conflicting file on disk is left alone and not duplicated.
-    let host = world.start();
-    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    // Block artifacts.json commit while allowing report.md to land in artifacts/.
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o555)).unwrap();
+    world.platform.state().artifact_reads = None;
+    gate.open();
     settled(&mut rt);
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // User edits report.md before the next retry/restart commits artifacts.json.
+    assert_eq!(std::fs::read(artifacts.join("report.md")).unwrap(), REPORT);
+    let user_bytes = b"user changed report before app came back";
+    std::fs::write(artifacts.join("report.md"), user_bytes).unwrap();
+
+    // Next retry delivers cloud's report.md beside user's file under a free name.
     pass(&world, &mut rt, 1_100);
 
     assert_eq!(
         std::fs::read(artifacts.join("report.md")).unwrap(),
-        b"different file already there",
-        "conflicting file at planned path must never be overwritten"
+        user_bytes,
+        "user's edited report.md must stay untouched"
     );
-    assert!(
-        !artifacts.join("art_report-report.md").exists(),
-        "conflicting planned artifact must not silently duplicate under another name"
+    assert_eq!(
+        std::fs::read(artifacts.join("art_report-report.md")).unwrap(),
+        REPORT,
+        "cloud's paid version must be saved beside it under a free name"
     );
+    assert_eq!(std::fs::read(artifacts.join("second.md")).unwrap(), second_bytes);
+    assert!(tells(&rt, Message::CloudTaskDone), "task must complete as delivered: {:?}", page(&rt));
+    assert!(reads(&rt, "Three things."), "answer must always be shown: {:?}", page(&rt));
+    assert!(reads(&rt, "art_report-report.md"), "page must show the saved file name: {:?}", page(&rt));
+    assert!(reads(&rt, "answer.md") && reads(&rt, "second.md"), "other files must be shown: {:?}", page(&rt));
+    assert_eq!(dispatched(&world).len(), 1, "task must never be re-dispatched");
     host.shutdown(PATIENCE);
-    drop((rt, host));
+}
 
-    // Live UI entry point: when a recorded target path becomes occupied by something unusable (e.g. a
-    // directory) before retry, the page reports the conflict as WorkspaceFileCopyTaken, not CloudTaskSaveFailed.
-    let live = World::new("cloud-files-conflict-ui");
-    let (host, mut rt) = opened_on(&live);
-    let folder = std::fs::canonicalize(&live.folder.path).unwrap();
-    fill(&mut rt, QUESTION, "Live conflict notice");
+/// Finding 4 (I-45/I-46): a missing folder write permission is surfaced as a permission error (not
+/// Conflict), stays due under the domain retry schedule without re-dispatching the task, and lets
+/// the user trigger `hurry` immediately from the task page once permissions are restored.
+#[cfg(unix)]
+#[test]
+fn i45_disk_permission_failure_reports_no_permission_stays_due_and_retries_via_page_button() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::new("cloud-files-perm-retry");
+    let (host, mut rt) = opened_on(&world);
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap().join("locked");
+    std::fs::create_dir(&folder).unwrap();
+    fill(&mut rt, QUESTION, "Permission retry test");
     start(&mut rt, START, Some(&folder));
-    done(&live, "job_acct_a_1", vec![("art_report", "report.md", REPORT), ("art_second", "second.md", second_bytes)]);
-    live.platform.state().next.insert(second_line.into(), vec![Fate::Lost].into());
-    pass(&live, &mut rt, 3_100);
-    let report = folder.join(".codepuppy/runs/job_acct_a_1/artifacts/report.md");
-    std::fs::remove_file(&report).unwrap();
-    std::fs::create_dir(&report).unwrap();
-    pass(&live, &mut rt, 1_100);
-    assert!(report.is_dir(), "conflicting directory at target path must be left alone");
+
+    // Remove write permission on the destination folder before the run completes.
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    done(&world, "job_acct_a_1", vec![("art_report", "report.md", REPORT)]);
+    pass(&world, &mut rt, 3_100);
+
     assert!(
-        tells(&rt, Message::WorkspaceFileCopyTaken),
-        "conflict must be reported as WorkspaceFileCopyTaken, got: {:?}",
+        tells(&rt, Message::WorkspaceFileNoPermission),
+        "missing write permission must be reported as WorkspaceFileNoPermission: {:?}",
         page(&rt)
     );
-    assert!(!tells(&rt, Message::CloudTaskSaveFailed), "{:?}", page(&rt));
+    assert!(
+        element(&rt, "cloud-task/0:failure-way").is_some() && tells(&rt, Message::CommonRetry),
+        "task page must offer the existing Retry button backed by hurry: {:?}",
+        page(&rt)
+    );
+    assert_eq!(dispatched(&world).len(), 1, "disk error must never re-dispatch the cloud task");
+
+    // Domain retry schedule (`SOON` = 1s) retries automatically without re-dispatching.
+    let status_before = world.platform.count("GET /v1/cloud/jobs/job_acct_a_1");
+    pass(&world, &mut rt, 1_100);
+    assert!(
+        world.platform.count("GET /v1/cloud/jobs/job_acct_a_1") > status_before,
+        "local failure must stay due for the domain retry budget"
+    );
+    assert!(tells(&rt, Message::WorkspaceFileNoPermission), "{:?}", page(&rt));
+
+    // Restore write permission and press the Retry button on the page WITHOUT advancing clock:
+    // hurry() clears the 2s backoff immediately and delivers all files.
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    press(&mut rt, "cloud-task/0:failure-way");
+    settled(&mut rt);
+
+    assert!(tells(&rt, Message::CloudTaskDone), "pressing Retry must deliver the due run: {:?}", page(&rt));
+    assert_eq!(std::fs::read(folder.join(".codepuppy/runs/job_acct_a_1/artifacts/report.md")).unwrap(), REPORT);
+    assert_eq!(dispatched(&world).len(), 1, "retrying delivery via hurry must never resend POST /v1/cloud/jobs");
     host.shutdown(PATIENCE);
 }

@@ -1,15 +1,12 @@
-//! File-system adapters of the workspace, preview and permission domains: the workspace's real-path
+//! File-system adapters of the workspace and permission domains: the workspace's real-path
 //! resolution ([`WorkspaceFsPorts`]), its bounded file tree and the files an edit reads
-//! ([`FolderFilesPort`]) and git changes ([`WorkspaceGit`]), the preview's bounded read of a granted workspace file ([`PreviewReadPort`]),
-//! the read of a file pinned to a prompt ([`read_pinned_file`]), of a file or folder the user names to
-//! import it ([`read_named_file`], [`read_folder`]) and the permission domain's re-stat of a
-//! directory-write target. All of them wait for the disk: none belongs on the thread that draws.
+//! ([`FolderFilesPort`]) and git changes ([`WorkspaceGit`]), the read of a file pinned to a prompt
+//! ([`read_pinned_file`]), of a file or folder the user names to import it ([`read_named_file`],
+//! [`read_folder`]) and the permission domain's re-stat of a directory-write target. All of them
+//! wait for the disk: none belongs on the thread that draws.
 //!
 //! Every read follows symlinks and changes nothing, and nothing outside the workspace's real
-//! directory is listed, read, staged or reverted. A preview read re-resolves the granted file
-//! when it opens it: the authorised root must still be the real directory it was, the file must
-//! still resolve to the authorised path below it, and the file opened must be the one resolved. A
-//! symlink or rename swapped in at any point after authorisation reads nothing.
+//! directory is listed, read, staged or reverted. Preview reads live in [`crate::preview_read`].
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ffi::OsStr;
@@ -24,7 +21,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure};
-use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant};
+use codepuppy_preview::PreviewReadError;
 use codepuppy_workspace::{
     CommitKind, CommitOutcome, CommitSource, ExpectedTarget, FOLDER_ENTRIES, FileCommitRequest, FileFailure,
     FileReplacePort, FileVersion, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
@@ -33,8 +30,8 @@ use codepuppy_workspace::{
 };
 
 use crate::fs_identity::{
-    ContainedFile, ContainmentError, canonical_path, directory_identity, identity_of, open_contained_file,
-    resolve_contained_file,
+    ContainedFile, ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
+    stat_revision,
 };
 use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
@@ -176,9 +173,7 @@ impl FolderFilesPort for PlatformWorkspaceFs {
 
     fn git_stamp(&self, slot: &Path, target_place: &Path) -> Option<RevisionToken> {
         let stat = std::fs::symlink_metadata(slot).ok()?;
-        let stamp =
-            format!("a file {:?} {} {:?}", identity_of(target_place, &stat).ok(), stat.len(), stat.modified().ok());
-        Some(RevisionToken::of_bytes(stamp.as_bytes()))
+        stat_revision(target_place, &stat).ok().map(RevisionToken::from_digest)
     }
 }
 
@@ -324,36 +319,6 @@ mod places;
 pub use looks::restat_within;
 pub use places::{PlacesSought, find_place, own_folder};
 
-/// Reads granted workspace files in chunks, never more than its ceiling.
-#[derive(Clone, Copy, Debug)]
-pub struct PlatformPreviewReader {
-    chunk_bytes: usize,
-    ceiling: u64,
-}
-
-impl Default for PlatformPreviewReader {
-    fn default() -> Self {
-        Self::new(DEFAULT_PREVIEW_CHUNK_BYTES)
-    }
-}
-
-impl PlatformPreviewReader {
-    /// A reader delivering `chunk_bytes` per chunk (at least one byte) up to [`MAX_PREVIEW_BYTES`].
-    pub const fn new(chunk_bytes: usize) -> Self {
-        Self { chunk_bytes: if chunk_bytes == 0 { 1 } else { chunk_bytes }, ceiling: MAX_PREVIEW_BYTES }
-    }
-
-    /// Lowers the largest file this reader opens; never above [`MAX_PREVIEW_BYTES`].
-    pub const fn with_ceiling(mut self, ceiling: u64) -> Self {
-        self.ceiling = if ceiling < MAX_PREVIEW_BYTES { ceiling } else { MAX_PREVIEW_BYTES };
-        self
-    }
-
-    pub const fn ceiling(&self) -> u64 {
-        self.ceiling
-    }
-}
-
 impl From<ContainmentError> for PreviewReadError {
     fn from(refusal: ContainmentError) -> Self {
         match refusal {
@@ -369,57 +334,6 @@ impl From<ContainmentError> for PreviewReadError {
 /// Why the operating system did not read what is there.
 fn unread(error: std::io::Error) -> PreviewReadError {
     ContainmentError::from(error).into()
-}
-
-impl PreviewReadPort for PlatformPreviewReader {
-    fn read_chunks(&self, grant: &ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadError> {
-        // Only a workspace file carries a location; any other grant names no root to read below.
-        let location = grant.location.as_ref().ok_or(PreviewReadError::NotContained)?;
-        let root = Path::new(location.root.as_str());
-        let authorised = Path::new(&location.real_path);
-        let relative = authorised.strip_prefix(root).map_err(|_| PreviewReadError::NotContained)?;
-        // The authorised root was a real path. If it now leads elsewhere, containment in that other
-        // directory proves nothing.
-        if canonical_path(root).map_err(unread)? != root {
-            return Err(PreviewReadError::NotContained);
-        }
-        let contained = resolve_contained_file(root, relative)?;
-        // A link anywhere on the path now leads to another file than the one authorised.
-        if contained.root != root || contained.file != authorised {
-            return Err(PreviewReadError::NotContained);
-        }
-        if contained.bytes > self.ceiling {
-            return Err(PreviewReadError::TooLarge);
-        }
-        let (mut file, opened) = open_contained_file(&contained)?;
-        if opened.len() > self.ceiling {
-            return Err(PreviewReadError::TooLarge);
-        }
-        let mut chunks = Vec::new();
-        let mut total: u64 = 0;
-        loop {
-            let mut chunk = vec![0u8; self.chunk_bytes];
-            let mut filled = 0;
-            while filled < chunk.len() {
-                match file.read(&mut chunk[filled..]) {
-                    Ok(0) => break,
-                    Ok(read) => filled += read,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Err(error) => return Err(unread(error)),
-                }
-            }
-            if filled == 0 {
-                return Ok(chunks);
-            }
-            total = total.saturating_add(filled as u64);
-            // The file grew past the ceiling while it was read.
-            if total > self.ceiling {
-                return Err(PreviewReadError::TooLarge);
-            }
-            chunk.truncate(filled);
-            chunks.push(chunk);
-        }
-    }
 }
 
 /// Names no tree shows: version control's own storage and what the Finder leaves behind.
@@ -632,14 +546,9 @@ const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Bytes of changed files read to know them again, over one listing. A file beyond it is known by its size and
 /// by when it was written.
 const SEEN_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum files inspected (opened/stated) during one `changes()` listing so large untracked trees never block
-/// the serial Files lane; remaining entries keep their name and what `git` reported without opening them.
+/// Maximum files opened during one `changes()` listing so large untracked trees never block the
+/// serial Files lane; remaining entries keep their `stat_revision` stamp (one `lstat`, no open).
 const SEEN_FILES: usize = 256;
-
-/// Marker token carried by a `GitChange` that was listed after the file/byte read budget ran out.
-fn unread_token(path: &str) -> RevisionToken {
-    RevisionToken::of_bytes(&[b"\0codepuppy-git-unread\0", path.as_bytes()].concat())
-}
 
 #[cfg(test)]
 thread_local! {
@@ -672,12 +581,12 @@ impl WorkspaceGit {
         let mut unread = SEEN_BYTES;
         let mut unread_files = SEEN_FILES;
         for change in found.values_mut().filter(|change| change.kind != GitChangeKind::Deleted) {
-            if unread_files == 0 || unread == 0 {
-                change.seen = Some(unread_token(&change.path));
-                continue;
-            }
-            unread_files -= 1;
-            change.seen = self.seen(&change.path, &mut unread).0;
+            change.seen = if unread_files > 0 && unread > 0 {
+                unread_files -= 1;
+                self.seen(&change.path, &mut unread).0
+            } else {
+                self.seen(&change.path, &mut 0).0
+            };
         }
         if !found.is_empty() {
             count_lines(&mut found, &compared("--numstat")?);
@@ -689,19 +598,12 @@ impl WorkspaceGit {
             if path.ends_with('/') {
                 continue;
             }
-            if unread_files == 0 || unread == 0 {
-                let change = GitChange {
-                    path: path.clone(),
-                    kind: GitChangeKind::Added,
-                    additions: 0,
-                    deletions: 0,
-                    seen: Some(unread_token(&path)),
-                };
-                found.insert(path, change);
-                continue;
-            }
-            unread_files -= 1;
-            let (seen, content) = self.seen(&path, &mut unread);
+            let (seen, content) = if unread_files > 0 && unread > 0 {
+                unread_files -= 1;
+                self.seen(&path, &mut unread)
+            } else {
+                (self.seen(&path, &mut 0).0, Vec::new())
+            };
             let content = if content.len() as u64 > budget { Vec::new() } else { content };
             budget -= content.len() as u64;
             let ends = content.iter().filter(|byte| **byte == b'\n').count();
@@ -735,10 +637,9 @@ impl WorkspaceGit {
     pub fn stage(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
-        let seen = self.resolve_seen(&path, seen)?;
-        self.change(&path, seen.as_ref(), "add")?;
+        self.change(&path, seen, "add")?;
         // Nothing is written over, but git may have read what another program saved meanwhile.
-        if self.is_as_seen(&path, seen.as_ref()) { Ok(()) } else { Err(GitError::Changed) }
+        if self.is_as_seen(&path, seen) { Ok(()) } else { Err(GitError::Changed) }
     }
 
     /// Puts back what is staged at `relative` in place of the file that was `seen` there, handing
@@ -752,7 +653,6 @@ impl WorkspaceGit {
     ) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
-        let seen = self.resolve_seen(&path, seen)?;
         let staged = self.read(&["ls-files", "-s", "-z", "--", &path])?;
         let place = self.place(&path);
         let is_folder = place.symlink_metadata().is_ok_and(|stat| stat.is_dir());
@@ -763,21 +663,11 @@ impl WorkspaceGit {
         }
         match staged.get(..7) {
             Some(mode @ (b"100644 " | b"100755 ")) if seen.is_none() || !is_folder => {
-                self.put_back(&path, seen.as_ref(), mode == b"100755 ", store, files)
+                self.put_back(&path, seen, mode == b"100755 ", store, files)
             }
             // What git keeps of a link or a repository of its own is not the content of a file.
-            _ => self.change(&path, seen.as_ref(), "checkout"),
+            _ => self.change(&path, seen, "checkout"),
         }
-    }
-
-    /// If `seen` came from a file listed past the `changes()` read budget, inspects that single file
-    /// now so staging/reverting has no new limit while still detecting concurrent edits during the action.
-    fn resolve_seen(&self, path: &str, seen: Option<&RevisionToken>) -> Result<Option<RevisionToken>, GitError> {
-        if seen == Some(&unread_token(path)) {
-            let mut unread = SEEN_BYTES;
-            return self.seen(path, &mut unread).0.map(Some).ok_or(GitError::Changed);
-        }
-        Ok(seen.cloned())
     }
 
     /// Declares the expected target state and index-byte writer, then hands execution to the single
@@ -862,8 +752,8 @@ impl WorkspaceGit {
                 version: FileVersion::Digest(token.clone()),
             };
         }
-        let stamp = format!("a file {:?} {} {:?}", identity_of(place, &stat).ok(), stat.len(), stat.modified().ok());
-        if stat.len() > SEEN_BYTES || RevisionToken::of_bytes(stamp.as_bytes()) == *token {
+        let stamp = stat_revision(place, &stat).ok().map(RevisionToken::from_digest);
+        if stat.len() > SEEN_BYTES || stamp.as_ref() == Some(token) {
             ExpectedTarget::Present { version: FileVersion::Stamp(token.clone()), identity: None }
         } else {
             ExpectedTarget::present_digest(token.clone(), None)
@@ -889,8 +779,8 @@ impl WorkspaceGit {
             // The deletion of a file is staged also when a folder has taken its place.
             return self.place(path).symlink_metadata().map_or(true, |stat| stat.is_dir());
         }
-        // It may have been listed after so many others that it was not read.
-        [SEEN_BYTES, 0].iter_mut().any(|unread| self.seen(path, unread).0.as_ref() == seen)
+        // It may have been listed beyond the file/byte open budget and stamped by stat_revision.
+        [0, SEEN_BYTES].iter_mut().any(|unread| self.seen(path, unread).0.as_ref() == seen)
     }
 
     /// What lies at `path` now, and its bytes while `unread` lasts. A link counts as what it says, as for git.
@@ -901,7 +791,9 @@ impl WorkspaceGit {
         if stat.is_dir() {
             return (Some(RevisionToken::of_bytes(b"a folder")), Vec::new());
         }
-        if let Ok(target) = place.read_link() {
+        if stat.file_type().is_symlink()
+            && let Ok(target) = place.read_link()
+        {
             let says = target.into_os_string().into_encoded_bytes();
             return (Some(RevisionToken::of_bytes(&[b"a link to ", &*says].concat())), says);
         }
@@ -913,8 +805,7 @@ impl WorkspaceGit {
                 return (Some(RevisionToken::of_bytes(&bytes)), bytes);
             }
         }
-        let stamp = format!("a file {:?} {} {:?}", identity_of(&place, &stat).ok(), stat.len(), stat.modified().ok());
-        (Some(RevisionToken::of_bytes(stamp.as_bytes())), Vec::new())
+        (stat_revision(&place, &stat).ok().map(RevisionToken::from_digest), Vec::new())
     }
 
     /// `relative` once it is sure to name something inside the workspace. The file may be missing or

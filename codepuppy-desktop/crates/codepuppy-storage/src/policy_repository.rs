@@ -270,9 +270,9 @@ mod tests {
 
     #[test]
     fn allowed_installs_do_not_overwrite_across_prefixes_and_go_when_rules_are_revoked_or_cleared() {
+        use crate::WriteLocationsStore;
         use codepuppy_permissions::free_writes::OpenPlace;
         use codepuppy_permissions::installs::AllowedInstall;
-        use crate::WriteLocationsStore;
 
         let (_root, layout, hardening) = root("policy-installs-scope");
         let policy = PolicyJsonStores::new(&layout, hardening.clone());
@@ -339,7 +339,10 @@ mod tests {
         // while project A's unrelated npm install and project B's yarn install stay.
         policy.take_back_rule(&project_a[..1], "shell", "yarn global add cp-yarn").unwrap();
         let after_revoke = locations.read().unwrap();
-        assert!(!after_revoke.is_allowed_for_good(&install_a_secret), "revoking project A rule removes project A yarn install");
+        assert!(
+            !after_revoke.is_allowed_for_good(&install_a_secret),
+            "revoking project A rule removes project A yarn install"
+        );
         assert!(after_revoke.is_allowed_for_good(&install_a_other), "unrelated install in project A stays");
         assert!(after_revoke.is_allowed_for_good(&install_b), "project B yarn install stays");
 
@@ -352,10 +355,10 @@ mod tests {
 
     #[test]
     fn failed_install_removal_reports_error_keeps_rule_and_can_be_retried() {
+        use crate::WriteLocationsStore;
         use codepuppy_contracts::layout::LayoutKey;
         use codepuppy_permissions::free_writes::OpenPlace;
         use codepuppy_permissions::installs::AllowedInstall;
-        use crate::WriteLocationsStore;
 
         let (_root, layout, hardening) = root("policy-install-remove-fail");
         let policy = PolicyJsonStores::new(&layout, hardening.clone());

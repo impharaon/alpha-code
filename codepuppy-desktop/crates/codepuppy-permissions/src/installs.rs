@@ -128,9 +128,9 @@ impl AllowedInstall {
     /// Whether this grant belongs to any of `partitions`.
     pub fn belongs_to(&self, partitions: &[PolicyPartition]) -> bool {
         !self.workspace.is_empty()
-            && partitions.iter().any(|partition| {
-                self.account == partition.account.key() && self.workspace == partition.workspace.key()
-            })
+            && partitions
+                .iter()
+                .any(|partition| self.account == partition.account.key() && self.workspace == partition.workspace.key())
     }
 
     /// Whether revoking shell rule `resource` revokes this install grant.

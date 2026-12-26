@@ -127,3 +127,27 @@ test.if(hasRealWorkspace)("impact: --task T15 --compact runs under 3s within 40 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test.if(hasRealWorkspace)("g5-methods: --compact reports every src/application file under 6000 chars with B4 scope reconciliation", () => {
+  const script = join(repoRoot, "scripts/native-architecture/g5-methods.ts")
+  const res = spawnSync(process.execPath, [script, "--compact"], { encoding: "utf8" })
+  expect(res.status).toBe(0)
+  expect(res.stdout.length).toBeLessThan(6000)
+  const parsed = JSON.parse(res.stdout)
+  expect(parsed.kind).toBe("report")
+  expect(parsed.since).toBe("29fbb46e5b")
+  expect(parsed.counts.totalFiles).toBeGreaterThanOrEqual(95)
+  expect(parsed.counts.totalHints).toBeGreaterThanOrEqual(190)
+  expect(parsed.counts.newHints).toBeGreaterThan(0)
+  expect(parsed.counts.enforcedViolations).toBe(0)
+  expect(parsed.counts.voidAnswers).toBe(0)
+  expect(parsed.counts.movedFromEnforced).toBe(0)
+  expect(parsed.scopes.registered).toBe(17)
+  expect(parsed.scopes.design).toBe(15)
+  expect(parsed.scopes.missingOwnerRow).toEqual([
+    expect.stringContaining("Sites@"),
+    expect.stringContaining("ToolRules@"),
+  ])
+  expect(parsed.scopes.missingScope).toEqual([])
+  expect(parsed.topHints.length + parsed.omitted).toBe(parsed.counts.totalHints)
+})

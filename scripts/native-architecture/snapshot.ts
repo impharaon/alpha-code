@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import {
+  DESIGN_SOURCE_REL,
   extractPlanTables,
   PLAN_SOURCE_REL,
   type PlanTablesSnapshot,
@@ -48,6 +49,8 @@ export function verifySnapshot(dir = directory) {
   assert.equal(pin.source, origin)
   assert.equal(pin.planSource, PLAN_SOURCE_REL)
   assert.match(pin.planSha256, /^[0-9a-f]{64}$/)
+  assert.equal(pin.designSource, DESIGN_SOURCE_REL)
+  assert.match(pin.designSha256, /^[0-9a-f]{64}$/)
   assert.deepEqual(Object.keys(pin.files).sort(), [...names].sort())
   for (const name of names) {
     assert.equal(digest(readFileSync(join(dir, name))), pin.files[name], "Refresh the locked snapshot instead of editing " + name)
@@ -55,6 +58,7 @@ export function verifySnapshot(dir = directory) {
   const planTables = JSON.parse(readFileSync(join(dir, planSnapshotName), "utf8")) as PlanTablesSnapshot
   validatePlanTables(planTables, pin.commit, join(dir, planSnapshotName))
   assert.equal(planTables.sourceSha256, pin.planSha256, "Refresh the locked snapshot instead of editing " + planSnapshotName)
+  assert.equal(planTables.designSha256, pin.designSha256, "Refresh the locked snapshot instead of editing " + planSnapshotName)
   return pin.commit
 }
 
@@ -67,14 +71,19 @@ if (import.meta.main) {
   }))
   const planRawBytes = execFileSync("git", ["-C", repo, "cat-file", "blob", commit + ":" + PLAN_SOURCE_REL])
   const planSha256 = digest(planRawBytes)
-  const planTables = extractPlanTables(new TextDecoder().decode(planRawBytes), commit, planSha256)
+  const designRawBytes = execFileSync("git", ["-C", repo, "cat-file", "blob", commit + ":" + DESIGN_SOURCE_REL])
+  const designSha256 = digest(designRawBytes)
+  const planTables = extractPlanTables(new TextDecoder().decode(planRawBytes), commit, planSha256, {
+    markdown: new TextDecoder().decode(designRawBytes),
+    sha256: designSha256,
+  })
   const planJsonBytes = new TextEncoder().encode(JSON.stringify(planTables, null, 2) + "\n")
   const inputs = [...assetInputs, { name: planSnapshotName, bytes: planJsonBytes }]
   const files = Object.fromEntries(inputs.map(input => [input.name, digest(input.bytes)]))
   for (const input of inputs) await Bun.write(join(directory, input.name), input.bytes)
   await Bun.write(
     lock,
-    JSON.stringify({ source: origin, planSource: PLAN_SOURCE_REL, planSha256, commit, files }, null, 2) + "\n",
+    JSON.stringify({ source: origin, planSource: PLAN_SOURCE_REL, planSha256, designSource: DESIGN_SOURCE_REL, designSha256, commit, files }, null, 2) + "\n",
   )
   console.log("Review the snapshot diff before running the gate:", verifySnapshot())
 }

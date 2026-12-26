@@ -8,7 +8,7 @@
 import assert from "node:assert/strict"
 import { posix } from "node:path"
 import type { ModuleStandards, PortTarget } from "./foundation"
-import { collectHostViolations, type HostRule } from "./g5-host"
+import { collectHostViolations, type HostCheckOptions, type HostRule } from "./g5-host"
 import { collectOwnerViolations, type OwnerRule } from "./g5-owners"
 import { collectPolicyViolations, type PolicyRule } from "./g5-policy"
 import { type checkPolicy, isDirectIoModule, lexRust, stripCfgTestTokens } from "./rules"
@@ -140,6 +140,7 @@ export function collectG5Violations(
   files: Map<string, string>,
   rules: Pick<ReturnType<typeof checkPolicy>, "layers" | "policy">,
   moduleStandards: ModuleStandards,
+  hostOptions?: HostCheckOptions,
 ): G5Violation[] {
   const violations: G5Violation[] = []
   const crates = loadCrates(files, rules.layers)
@@ -239,7 +240,7 @@ export function collectG5Violations(
       }
     }
     collectPolicyViolations(files, crates, app, resolve, { crateIdent: rustIdent(app.name), exportsOf: ident => crateIdents.get(ident), resolve }, report)
-    collectHostViolations(files, app, report)
+    collectHostViolations(files, app, report, hostOptions)
     collectOwnerViolations(files, crates, resolve, { exportsOf: ident => crateIdents.get(ident), resolve }, report)
   }
 
@@ -292,8 +293,9 @@ export function checkG5(
   files: Map<string, string>,
   rules: Pick<ReturnType<typeof checkPolicy>, "layers" | "policy">,
   moduleStandards: ModuleStandards,
+  hostOptions?: HostCheckOptions,
 ) {
-  const violations = collectG5Violations(files, rules, moduleStandards)
+  const violations = collectG5Violations(files, rules, moduleStandards, hostOptions)
   assert(violations.length === 0,
     "G5 " + violations.length + " public module API violation(s):\n" + violations.map(item => "  " + item.message).join("\n"))
   return { crates: loadCrates(files, rules.layers).size }

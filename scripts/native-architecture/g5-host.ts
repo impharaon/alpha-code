@@ -8,16 +8,32 @@
 //     `Own<Scope>` is called as `own::<Scope>().method(…)`; what `Own` has for every use case is for the module alone.
 //   host-core-method: `g5-methods.ts`.
 import { basename } from "node:path"
-import { LOOKED_THROUGH, misplaced, reachOf } from "./g5-methods"
+import {
+  enforcedScopesOf,
+  evaluateHintAnswer,
+  type HostMethod,
+  LOOKED_THROUGH,
+  misplaced,
+  reachDetailOf,
+  REVIEWED_HINTS,
+  type ReviewedHint,
+} from "./g5-methods"
 import { isTestOnlyFile, implHeader, parseItems, type RustItem, lineOf } from "./rust-items"
 import { lexRust, type RustToken, stripCfgTestTokens } from "./rules"
 
 export type HostRule = "host-core-reach" | "use-case-state" | "host-core-method"
+export type HostCheckOptions = {
+  lookedThrough?: readonly string[]
+  reviewed?: readonly ReviewedHint[]
+  /** Methods present in enforced `LOOKED_THROUGH` files at a prior revision/tree (`methodName -> relFile`). */
+  priorEnforced?: Map<string, string>
+}
 type Report = (rule: HostRule, crate: string, location: string, message: string) => void
 type Source = { file: string; tokens: RustToken[]; items: Placed[] }
 /** An item with the type whose `impl` block it is in. */
 type Placed = { item: RustItem; owner?: string; trait?: string; of?: RustItem }
-type UseCase = { state: string; window?: string; field: string; module?: string }
+export type HostUseCase = { name: string; state: string; window?: string; field: string; module?: string; line: number }
+type UseCase = HostUseCase
 
 const HOST = "DesktopHost"
 const KERNEL = "Kernel"
@@ -66,10 +82,12 @@ function fieldsOf(tokens: RustToken[], item: RustItem) {
 }
 
 /** The use cases of `use_cases! { Case(State, Window, Effect): field, carry; … }`. */
-function listed(tokens: RustToken[], body: [number, number]) {
+function listed(tokens: RustToken[], body: [number, number], raw: string) {
   const cases: UseCase[] = []
   for (let idx = body[0] + 1; idx < body[1]; idx += 1) {
     if (tokens[idx]!.kind !== "ident" || !is(tokens[idx + 1], "(")) continue
+    const name = tokens[idx]!.value
+    const line = lineOf(raw, tokens[idx]!.offset)
     let depth = 0
     const parts: string[][] = [[]]
     for (idx += 1; idx < body[1]; idx += 1) {
@@ -79,7 +97,7 @@ function listed(tokens: RustToken[], body: [number, number]) {
       if (depth === 1 && is(tok, ",")) parts.push([])
       else if (tok.kind === "ident") parts.at(-1)!.push(tok.value)
     }
-    if (is(tokens[idx + 1], ":")) cases.push({ state: parts[0]!.at(-1) ?? "", window: parts[1]?.at(-1), field: tokens[idx + 2]?.value ?? "" })
+    if (is(tokens[idx + 1], ":")) cases.push({ name, state: parts[0]!.at(-1) ?? "", window: parts[1]?.at(-1), field: tokens[idx + 2]?.value ?? "", line })
     while (idx < body[1] && !is(tokens[idx], ";")) idx += 1
   }
   return cases
@@ -120,7 +138,20 @@ function isShared(tokens: RustToken[], idx: number) {
   return is(tokens[at - 1], "&")
 }
 
-export function collectHostViolations(files: Map<string, string>, app: { name: string; dir: string }, report: Report) {
+/** Fast single-file reader of registered `use_cases!` entries (for B4 scope comparison without re-lexing all files). */
+export function readHostUseCases(files: Map<string, string>, app = { name: "codepuppy-desktop", dir: "apps/desktop" }): HostUseCase[] {
+  const file = app.dir + "/src/application/use_cases.rs"
+  const raw = files.get(file)
+  if (raw) {
+    const tokens = stripCfgTestTokens(lexRust(raw, file), file)
+    const body = callOf(tokens, "use_cases")
+    if (body) return listed(tokens, body, raw)
+  }
+  return extractHostCore(files, app).cases
+}
+
+/** Shared parser for `HostCore`, `use_cases!`, and every `HostCore` method across `app.dir/src/`. */
+export function extractHostCore(files: Map<string, string>, app: { name: string; dir: string }) {
   const within = app.dir + "/src/application"
   const sources: Source[] = [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .filter(([file]) => file.startsWith(app.dir + "/src/") && file.endsWith(".rs") && !isTestOnlyFile(file))
@@ -128,30 +159,47 @@ export function collectHostViolations(files: Map<string, string>, app: { name: s
       const tokens = stripCfgTestTokens(lexRust(raw, file), file)
       return { file, tokens, items: itemsOf(tokens, file) }
     })
-  const flag = (rule: HostRule, one: Source, index: number, message: string) =>
-    report(rule, app.name, one.file + ":" + lineOf(files.get(one.file) ?? "", one.tokens[index]?.offset), message)
-  /** `customization.rs` and what is below `customization/` are one module. */
   const moduleOf = (file: string) => (file.startsWith(within + "/") ? file.slice(within.length + 1).split("/")[0]!.replace(/\.rs$/, "") : undefined)
   const structOf = (name: string | undefined) => {
     for (const one of sources) for (const { item } of one.items) if (item.kind === "struct" && item.name === name) return { one, item }
     return undefined
   }
-
   const host = structOf(HOST)
   const cell = host?.one.tokens.findIndex((tok, idx) => idx > host.item.head && idx < host.item.end && is(tok, "RefCell")) ?? -1
   const core = cell === -1 ? undefined : host!.one.tokens.slice(cell + 1, host!.item.end).find(tok => tok.kind === "ident")?.value
   const kept = structOf(core)
   const list = sources.map(one => ({ one, body: callOf(one.tokens, "use_cases") })).find(({ body }) => body)
+  const cases = list ? listed(list.one.tokens, list.body!, files.get(list.one.file) ?? "") : []
+  for (const one of cases) {
+    const state = structOf(one.state)
+    one.module = state && moduleOf(state.one.file)
+  }
+  const methods: HostMethod[] = core
+    ? sources.flatMap(({ file, tokens, items }) => items
+        .filter(({ item, owner }) => item.kind === "fn" && owner === core).map(({ item, trait }) => ({ file, tokens, item, trait })))
+    : []
+  const fields = kept ? fieldsOf(kept.one.tokens, kept.item).map(field => field.name) : []
+  const appFiles = sources.filter(s => s.file.startsWith(within + "/")).map(s => s.file.slice(within.length + 1))
+  return { within, sources, moduleOf, structOf, host, core, kept, list, cases, methods, fields, appFiles }
+}
+
+export function collectHostViolations(
+  files: Map<string, string>,
+  app: { name: string; dir: string },
+  report: Report,
+  options: HostCheckOptions = {},
+) {
+  const { within, sources, moduleOf, structOf, host, core, kept, list, cases, methods, fields, appFiles } = extractHostCore(files, app)
+  const flag = (rule: HostRule, one: Source, index: number, message: string) =>
+    report(rule, app.name, one.file + ":" + lineOf(files.get(one.file) ?? "", one.tokens[index]?.offset), message)
+
   if (!core || !kept || !list) {
     const missing = !core ? HOST + " keeps no RefCell of its state" : !kept ? core + " is not defined" : "no use_cases! lists the use cases of the host"
     report("host-core-reach", app.name, (host?.one.file ?? within) + ":1", missing + ", so who writes what cannot be read")
     return
   }
 
-  const cases = listed(list.one.tokens, list.body!)
   for (const one of cases) {
-    const state = structOf(one.state)
-    one.module = state && moduleOf(state.one.file)
     if (!one.module) flag("use-case-state", list.one, list.body![0], "the state " + one.state + " of a use case has no module of its own")
   }
   const keepers = new Map(cases.flatMap(one => [[one.state, { one, isState: true }] as const, ...(one.window ? [[one.window, { one, isState: false }] as const] : [])]))
@@ -170,13 +218,42 @@ export function collectHostViolations(files: Map<string, string>, app: { name: s
     }
   }
 
-  const methods = sources.flatMap(({ file, tokens, items }) => items
-    .filter(({ item, owner }) => item.kind === "fn" && owner === core).map(({ item, trait }) => ({ file, tokens, item, trait })))
-  const fields = fieldsOf(kept.one.tokens, kept.item).map(field => field.name)
-  for (const { method: { file, item, trait }, touches } of reachOf(methods, fields, new Map(cases.map(one => [one.state, one.field])))) {
-    const why = trait || !LOOKED_THROUGH.includes(file.slice(within.length + 1)) ? undefined : misplaced(touches)
+  const lookedThrough = options.lookedThrough ?? LOOKED_THROUGH
+  const reviewed = options.reviewed ?? REVIEWED_HINTS
+  const priorEnforced = options.priorEnforced
+  const fullScopes = enforcedScopesOf(appFiles, cases, lookedThrough)
+  const currentEnforcedNames = new Set(
+    methods.filter(m => !m.trait && m.file.startsWith(within + "/") && lookedThrough.includes(m.file.slice(within.length + 1)) && m.item.name)
+      .map(m => m.item.name!),
+  )
+  for (const { method: { file, item, trait }, touches, touchDigest } of reachDetailOf(methods, fields, new Map(cases.map(one => [one.state, one.field])))) {
+    if (trait || !item.name || !file.startsWith(within + "/")) continue
+    const rel = file.slice(within.length + 1)
     const one = sources.find(source => source.file === file)!
-    if (why) flag("host-core-method", one, item.head, item.name + " is a method of " + core + " and " + why)
+    const why = misplaced(touches)
+    if (lookedThrough.includes(rel)) {
+      if (!why) continue
+      const ev = evaluateHintAnswer(rel, item.name, touchDigest, reviewed)
+      if (ev.status === "void") {
+        flag("host-core-method", one, item.head, `${item.name} is a method of ${core} and ${why}; reviewed answer "${ev.entry!.answer}" is void because what it touches changed`)
+      } else if (!ev.exempt) {
+        const suffix = ev.entry ? ` (reviewed as "${ev.entry.answer}")` : ""
+        flag("host-core-method", one, item.head, `${item.name} is a method of ${core} and ${why}${suffix}`)
+      }
+      continue
+    }
+    // B3: a method moved out of an enforced file into an unlisted file must be reported by name; it may not vanish.
+    const movedFrom = priorEnforced?.get(item.name)
+    if (movedFrom && !currentEnforcedNames.has(item.name)) {
+      flag("host-core-method", one, item.head, `${item.name} moved from enforced ${movedFrom} into unlisted ${rel}; it may not vanish`)
+      continue
+    }
+    if (why) {
+      const nonWindow = [...touches].filter(f => f !== "windows")
+      if (nonWindow.length === 1 && fullScopes.has(nonWindow[0]!)) {
+        flag("host-core-method", one, item.head, `${item.name} is a method of ${core} and ${why} (enforced scope ${nonWindow[0]} in unlisted ${rel}; it may not vanish)`)
+      }
+    }
   }
 
   const isUseCase = (module: string) => cases.some(one => one.module === module)

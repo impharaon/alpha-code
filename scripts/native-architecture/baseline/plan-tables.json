@@ -3,6 +3,8 @@
   "source": "docs/specs/codepuppy-native-upgrade/plan.md",
   "commit": "4a69bd12547f29b9958857a0ab2fd7f280cf0015",
   "sourceSha256": "77594ef5dddddf32d38be7f170a3b1102e3356a0ff75a9a57809f64d19a5992a",
+  "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
+  "designSha256": "1b1e673a47a8fc50a2c39cc0a1ce5f44104db5d6941ec59e87110299ad846bfd",
   "tables": {
     "tasks": [
       {
@@ -1839,6 +1841,144 @@
         ],
         "order": "汇总以上各行",
         "line": 425
+      }
+    ],
+    "designScopes": [
+      {
+        "group": "Conversation",
+        "aliases": [
+          "Conversation"
+        ],
+        "cohesion": "编辑、草稿、引用、排队、提交及结清",
+        "handoff": "`session` 的 `EditDraft` 统一追加、删除、替换。模型绑定只传意图，不接收可变会话。区分内容相等、编辑修订、消息身份和每次提交。按正文解析引用，显式附件独立保留。同一草稿只有内容与落点未变才可重用消息 ID，此时仅投递方式和档位取本次值。正文、附件、目标、用户选定的 Agent、模型或推理变体变化属于新提交。[档位派生的执行名](#412-操作身份与恢复裁决)不改变消息身份。原操作结果未明先按原 ID 对账，按步骤核验权限",
+        "line": 814
+      },
+      {
+        "group": "Workspace",
+        "aliases": [
+          "Workspace"
+        ],
+        "cohesion": "目录切换、评论、文件、预览、终端各有入口",
+        "handoff": "`workspace` 持文件身份与所见版本。读取、比较、授权写入及冲突恢复关联同一对象，平台在真正提交时核验。若核验与写入间仍有竞态，保留为未证，已复现的数据覆盖按缺陷处理，不能用披露局限代替通过。`preview` 按内容修订、窗口与请求处理授权、异步解析、取消和释放。PTY 持独立实例与租约，未送达尺寸按当前实例最新值重试",
+        "line": 815
+      },
+      {
+        "group": "Extensions",
+        "aliases": [
+          "Extensions"
+        ],
+        "cohesion": "定制中心协调安装、启停、生效与连接",
+        "handoff": "`extensions` 判准入、目录、作用域、授权及隔离，执行与持久化分离。见下方快照规则",
+        "line": 816
+      },
+      {
+        "group": "Automation",
+        "aliases": [
+          "Automation"
+        ],
+        "cohesion": "编辑、提交、页面态和任务结果",
+        "handoff": "`automation` 负责计划、领取、运行、取消和恢复。按同一修订一次分组本地与远端历史，为侧栏、计数、详情头输出摘要。只在明细需要时展开历史",
+        "line": 817
+      },
+      {
+        "group": "Models",
+        "aliases": [
+          "Models"
+        ],
+        "cohesion": "服务商表单、选择、目录刷新",
+        "handoff": "`models` 区分未设置、明确首选、等待、不可用及有依据的回退。绑定不推断可用性。选择、实际提供方、端点修订及费用依据在各入口一致",
+        "line": 818
+      },
+      {
+        "group": "Account",
+        "aliases": [
+          "Account"
+        ],
+        "cohesion": "登录、续期、退出与身份变更协调",
+        "handoff": "`account` 负责身份、用途、凭据代际与撤销。平台封装密钥，表单按地址与凭据的配对修订提交，失败保留可解释结果。见下方并发语义",
+        "line": 819
+      },
+      {
+        "group": "Cloud",
+        "aliases": [
+          "Cloud"
+        ],
+        "cohesion": "云端受理、原操作查询与产物关联",
+        "handoff": "`cloud` 决定路由语义、重试条件和任务归属。保留创建身份与产物冲突信息，切换账号不得移交旧任务。结算归平台",
+        "line": 820
+      },
+      {
+        "group": "Approvals",
+        "aliases": [
+          "Approvals"
+        ],
+        "cohesion": "待办展示、提交选择、回执衔接",
+        "handoff": "`permissions` 掌握桌面授权与收据，ext 判执行产品策略，Core 判资源权限。`platform` 分离请求解析、环境与目标事实、连接执行、凭据处理，不凭地址前缀授予权限。记住规则与日志见 §4.11",
+        "line": 821
+      },
+      {
+        "group": "Engine / Server",
+        "aliases": [
+          "Engine",
+          "Server"
+        ],
+        "cohesion": "本地、远端与 WSL 选择、启动和退出协调",
+        "handoff": "`engine` 独占 OpenCode 客户端、协议与连接，runtime 监督代际。见下方窄接口",
+        "line": 822
+      },
+      {
+        "group": "Settings",
+        "aliases": [
+          "Settings"
+        ],
+        "cohesion": "编辑副本、冲突展示和下游生效",
+        "handoff": "`settings` 做合并、版本与单写。确认实际消费者已应用后才能显示为生效。外部编辑、未聚焦与后台触发均检查有效修订",
+        "line": 823
+      },
+      {
+        "group": "Shell",
+        "aliases": [
+          "Shell"
+        ],
+        "cohesion": "布局、窗口与侧栏交互",
+        "handoff": "导航归返回栈，业务域提供只读计数。订阅范围决定刷新",
+        "line": 824
+      },
+      {
+        "group": "System",
+        "aliases": [
+          "System"
+        ],
+        "cohesion": "系统事件、唤醒、通知衔接",
+        "handoff": "平台提供事件，业务域决定有效性与去重，按原窗口或任务路由",
+        "line": 825
+      },
+      {
+        "group": "DataClear",
+        "aliases": [
+          "DataClear"
+        ],
+        "cohesion": "暂停、排空、清理及失败恢复顺序",
+        "handoff": "各域只处理自有状态，storage 操作持久化介质。失败恢复保留期间新输入，不重新启动已退出的主体",
+        "line": 826
+      },
+      {
+        "group": "Palette",
+        "aliases": [
+          "Palette"
+        ],
+        "cohesion": "搜索、排序、焦点、命令转发",
+        "handoff": "命令入口与原功能共用可用性结果，不复制审批或模型策略",
+        "line": 827
+      },
+      {
+        "group": "Runtimes",
+        "aliases": [
+          "Runtimes"
+        ],
+        "cohesion": "随包组件可用性与准备进度",
+        "handoff": "单次并发准备、失败后可重取。platform 管进程与磁盘，runtime 按租约释放。与引擎实例、授权分开",
+        "line": 828
       }
     ]
   },

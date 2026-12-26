@@ -2,6 +2,8 @@
   "source": "impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets",
   "planSource": "docs/specs/codepuppy-native-upgrade/plan.md",
   "planSha256": "77594ef5dddddf32d38be7f170a3b1102e3356a0ff75a9a57809f64d19a5992a",
+  "designSource": "docs/specs/codepuppy-native-upgrade/design.md",
+  "designSha256": "1b1e673a47a8fc50a2c39cc0a1ce5f44104db5d6941ec59e87110299ad846bfd",
   "commit": "4a69bd12547f29b9958857a0ab2fd7f280cf0015",
   "files": {
     "architecture.json": "a84751d28e20e17f864d5548d765f68b03309790f4b38f93af38854b8461b644",
@@ -18,6 +20,6 @@
     "rust-workspaces.json": "51050a62781e51a8fa98df0e06eba83066ef37b942f057d5803130064c6d01cb",
     "permission-acceptance.json": "4c9c3824b76dd808a4b4fb3d6bcb723b104defc6fbe6e30aa13b30765c3ebe64",
     "permission-evidence.schema.json": "a1d089ecc56d3433cc3e3870d14084d14eaa0ff3227ddc3381912966981b6e1c",
-    "plan-tables.json": "05470c9f3a80ffe9aca3bd108d86d18f1b6e2d094cfd60b9d99cb7fc311cfdc8"
+    "plan-tables.json": "3a8db2cc8e6e4db01727e0eb7f79e44a536e5a51f979deec060245bd33f6f6ec"
   }
 }

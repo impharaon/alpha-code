@@ -4,6 +4,15 @@
 // Never hand-edit `baseline/plan-tables.json`; refresh via `snapshot.ts` from a merged docs commit.
 
 export const PLAN_SOURCE_REL = "docs/specs/codepuppy-native-upgrade/plan.md"
+export const DESIGN_SOURCE_REL = "docs/specs/codepuppy-native-upgrade/design.md"
+
+export type DesignScopeRow = {
+  group: string
+  aliases: string[]
+  cohesion: string
+  handoff: string
+  line: number
+}
 
 export type PlanTaskRow = {
   id: string
@@ -102,6 +111,8 @@ export type PlanTablesSnapshot = {
   source: string
   commit: string
   sourceSha256: string
+  designSource?: string
+  designSha256?: string
   tables: {
     tasks: PlanTaskRow[]
     batches: PlanBatchRow[]
@@ -113,6 +124,7 @@ export type PlanTablesSnapshot = {
     cohesionPhases: PlanCohesionRow[]
     convergence: PlanConvergenceRow[]
     epMapping: PlanEpRow[]
+    designScopes?: DesignScopeRow[]
   }
   notes: PlanSharedFilesNote
 }
@@ -192,7 +204,7 @@ function extractOwnersFromTitle(title: string): string[] {
 
 type RawRow = { line: number; cells: string[] }
 
-function parseSectionTables(lines: string[], headingSubstring: string): RawRow[][] {
+function parseSectionTables(lines: string[], headingSubstring: string, sourceRel = PLAN_SOURCE_REL): RawRow[][] {
   let start = -1
   let headingLevel = 0
   for (let i = 0; i < lines.length; i += 1) {
@@ -207,8 +219,8 @@ function parseSectionTables(lines: string[], headingSubstring: string): RawRow[]
     throw new TaskQueryError(
       "incomplete-plan-source",
       `section "${headingSubstring}"`,
-      PLAN_SOURCE_REL,
-      `missing section "${headingSubstring}" in ${PLAN_SOURCE_REL}`,
+      sourceRel,
+      `missing section "${headingSubstring}" in ${sourceRel}`,
     )
   }
   const tables: RawRow[][] = []
@@ -327,7 +339,40 @@ export function classifyConvergenceTasks(col2: string, col3: string): {
   }
 }
 
-export function extractPlanTables(markdown: string, commit: string, sourceSha256: string): PlanTablesSnapshot {
+/** Mechanically extracts the host use-case table from Design §6.14 (no third hand-maintained scope list). */
+export function extractDesignScopes(designMarkdown: string): DesignScopeRow[] {
+  const lines = designMarkdown.split(/\r?\n/)
+  const tables = parseSectionTables(lines, "6.14 模块内部结构与接口分工", DESIGN_SOURCE_REL)
+  const rows = (tables[0] ?? []).slice(1)
+  if (!rows.length) {
+    throw new TaskQueryError(
+      "incomplete-plan-source",
+      "table 宿主用例与对应领域",
+      DESIGN_SOURCE_REL,
+      `missing host use-cases table in section 6.14 of ${DESIGN_SOURCE_REL}`,
+    )
+  }
+  return rows
+    .filter(r => (r.cells[0] ?? "").trim().length > 0)
+    .map(r => {
+      const group = (r.cells[0] ?? "").trim()
+      const aliases = group.split("/").map(s => s.trim()).filter(Boolean)
+      return {
+        group,
+        aliases,
+        cohesion: stripCrossRepoAdrs(r.cells[1] ?? ""),
+        handoff: stripCrossRepoAdrs(r.cells[2] ?? ""),
+        line: r.line,
+      }
+    })
+}
+
+export function extractPlanTables(
+  markdown: string,
+  commit: string,
+  sourceSha256: string,
+  design?: { markdown: string; sha256: string },
+): PlanTablesSnapshot {
   const lines = markdown.split(/\r?\n/)
 
   const taskTables = parseSectionTables(lines, "任务与依赖")
@@ -473,11 +518,14 @@ export function extractPlanTables(markdown: string, commit: string, sourceSha256
   const continuous = findLine(lines, l => l.startsWith("**产品检查与行为验收**"))
   const sharedPaths = extractBackticks(discipline.text).flatMap(expandBraceGlob)
 
+  const designScopes = design ? extractDesignScopes(design.markdown) : undefined
+
   const snapshot: PlanTablesSnapshot = {
     version: 1,
     source: PLAN_SOURCE_REL,
     commit,
     sourceSha256,
+    ...(design ? { designSource: DESIGN_SOURCE_REL, designSha256: design.sha256 } : {}),
     tables: {
       tasks,
       batches,
@@ -489,6 +537,7 @@ export function extractPlanTables(markdown: string, commit: string, sourceSha256
       cohesionPhases,
       convergence,
       epMapping,
+      ...(designScopes ? { designScopes } : {}),
     },
     notes: {
       disciplineLine: discipline.line,

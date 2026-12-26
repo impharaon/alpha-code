@@ -30,7 +30,7 @@ use std::time::Duration;
 use codepuppy_account::{EndpointKey, EndpointSet};
 use codepuppy_cloud::{
     ArtifactRef, CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, HttpMethod,
-    ReconcileFinding,
+    ReconcileFinding, SendObservation,
 };
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, CloudScheduleId, RequestId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
@@ -332,26 +332,37 @@ impl PlatformCloudTransport {
         Ok(http)
     }
 
-    /// Sends `request` once with `bearer`, reporting any integer `Retry-After` seconds on HTTP 429.
-    fn exchange_observing_retry_after(
+    /// Sends `request` once with `bearer`, reporting integer `Retry-After` seconds on HTTP 429 and
+    /// whether the transport proved the request never reached the server (`Unreachable`/`NotPermitted`).
+    fn exchange_observed(
         &self,
         request: &DirectCloudHttpRequest,
         bearer: Option<Redacted<String>>,
-    ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
+    ) -> SendObservation {
         let correlation = request.request_id().as_str();
         let http = match self.build_http(request, bearer) {
             Ok(http) => http,
-            Err(failure) => return (Err(failure), None),
+            Err(failure) => return SendObservation { answer: Err(failure), retry_after_s: None, never_sent: true },
         };
         match self.http.exchange(&http) {
-            Ok(response) => (classify(request.route(), &response, correlation), retry_after_seconds(&response)),
-            Err(TransportFailure::NotPermitted) => {
-                (Err(MutationFailure::definite(CloudFailure::ContractIncompatible)), None)
-            }
-            Err(failure) => (
-                Err(MutationFailure::Ambiguous { correlation_id: correlation.to_owned(), cause: ambiguity(failure) }),
-                None,
-            ),
+            Ok(response) => SendObservation {
+                answer: classify(request.route(), &response, correlation),
+                retry_after_s: retry_after_seconds(&response),
+                never_sent: false,
+            },
+            Err(TransportFailure::NotPermitted) => SendObservation {
+                answer: Err(MutationFailure::definite(CloudFailure::ContractIncompatible)),
+                retry_after_s: None,
+                never_sent: true,
+            },
+            Err(failure) => SendObservation {
+                answer: Err(MutationFailure::Ambiguous {
+                    correlation_id: correlation.to_owned(),
+                    cause: ambiguity(failure),
+                }),
+                retry_after_s: None,
+                never_sent: failure == TransportFailure::Unreachable,
+            },
         }
     }
 }
@@ -414,17 +425,19 @@ fn classify(
 
 impl CloudTransportPort for PlatformCloudTransport {
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-        self.send_observing_retry_after(request).0
+        self.send_observed(request).answer
     }
 
     fn send_observing_retry_after(
         &self,
         request: &DirectCloudHttpRequest,
     ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
-        self.exchange_observing_retry_after(
-            request,
-            self.credentials.bearer(request.epoch(), request.auth(), request.route()),
-        )
+        let obs = self.send_observed(request);
+        (obs.answer, obs.retry_after_s)
+    }
+
+    fn send_observed(&self, request: &DirectCloudHttpRequest) -> SendObservation {
+        self.exchange_observed(request, self.credentials.bearer(request.epoch(), request.auth(), request.route()))
     }
 
     fn host(&self) -> Option<String> {

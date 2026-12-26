@@ -520,6 +520,7 @@ mod tests {
                 account: Some((Arc::clone(&account), Arc::new(codepuppy_account::UnavailableAccountGateway))),
                 epoch: origin_epoch,
                 last_generation: std::sync::atomic::AtomicU64::new(0),
+                cancel: codepuppy_cloud::CancelSignal::default(),
             },
             storage: Arc::clone(&storage) as Arc<dyn codepuppy_cloud::CloudStoragePorts>,
             limits,

@@ -848,7 +848,7 @@ impl Question {
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
             (asked, Some((answers, admitted)), Some(engine)) => {
-                answers.answer_admitted(admitted, &engine.asking(), asked)
+                answers.answer_admitted_request(admitted, &engine.asking(), self.reply.request(), asked)
             }
             _ => None,
         };
@@ -953,6 +953,7 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::LaunchEnded { .. }
         | SidecarInbound::PinnedFileCancelled { .. }
         | SidecarInbound::DocumentCancelled { .. }
+        | SidecarInbound::CloudCallCancelled { .. }
         | SidecarInbound::OfficeTried(_)
         | SidecarInbound::CheckAdmitted { .. } => return None,
     })
@@ -998,6 +999,9 @@ impl EngineDesk {
 
     /// Nothing asks for the engine of `generation` any more, and nothing is given to it or runs for it.
     fn forget(&self, generation: EngineGeneration) {
+        if let Some(answers) = self.answers.get() {
+            answers.cancel_engine_cloud_calls(generation);
+        }
         let forgotten = lock(&self.engines).remove(&generation);
         if let Some(engine) = forgotten {
             engine.gone.store(true, Ordering::SeqCst);
@@ -1110,6 +1114,11 @@ impl SidecarHost for EngineDesk {
                     engine.launches.ended(holding, &identity);
                 }
                 (SidecarInbound::PinnedFileCancelled { request }, Some(engine)) => engine.launches.cancelled(request),
+                (SidecarInbound::CloudCallCancelled { request }, _) => {
+                    if let Some(answers) = self.answers.get() {
+                        answers.cancel_cloud_call(generation, request);
+                    }
+                }
                 (SidecarInbound::OfficeTried(receipt), Some(engine)) => {
                     if let Some(documents) = &engine.documents {
                         documents.tried(*receipt);

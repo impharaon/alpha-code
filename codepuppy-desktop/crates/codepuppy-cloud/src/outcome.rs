@@ -45,8 +45,7 @@ pub struct CloudCallFailure {
 }
 
 impl CloudCallFailure {
-    /// Classifies a definite cloud refusal (nothing ran or was charged).
-    pub fn from_refusal(id: &RequestId, refusal: &CloudFailure) -> Self {
+    fn refusal_parts(refusal: &CloudFailure) -> (&str, Option<u16>, CloudCallNext, bool) {
         let (code, status) = match refusal {
             CloudFailure::Unauthorized => ("not-authenticated", Some(401)),
             CloudFailure::PaymentRequired { .. } => ("payment-required", Some(402)),
@@ -63,12 +62,18 @@ impl CloudCallFailure {
             _ if code.starts_with("account_") => CloudCallNext::CloudAccountStatus,
             _ => CloudCallNext::None,
         };
+        (code, status, next, *refusal == CloudFailure::RateLimited)
+    }
+
+    /// Classifies a definite cloud refusal (nothing ran or was charged).
+    pub fn from_refusal(id: &RequestId, refusal: &CloudFailure) -> Self {
+        let (code, status, next, retryable) = Self::refusal_parts(refusal);
         Self {
             certainty: CallCertainty::NotRun,
             code: code.to_owned(),
             status,
             message: refusal.to_string(),
-            retryable: *refusal == CloudFailure::RateLimited,
+            retryable,
             request_id: Some(id.clone()),
             next,
         }
@@ -128,14 +133,96 @@ impl CloudCallFailure {
     }
 
     /// Classifies a domain error returned before or during a tool call.
+    ///
+    /// Every variant is named explicitly: `NotRun` is assigned ONLY to errors that are guaranteed
+    /// to occur before any network send; every post-send or ambiguous error reports `OutcomeUnknown`
+    /// with the request id whenever available (I-46).
     pub fn from_domain_error(error: &DomainError) -> Self {
         match error {
-            DomainError::StaleEpoch => Self::account_changed(None),
+            DomainError::Refused(refusal) => {
+                let (code, status, next, retryable) = Self::refusal_parts(refusal);
+                Self {
+                    certainty: CallCertainty::NotRun,
+                    code: code.to_owned(),
+                    status,
+                    message: refusal.to_string(),
+                    retryable,
+                    request_id: None,
+                    next,
+                }
+            }
             DomainError::Envelope(refusal) => Self::not_run(refusal.code(), refusal.to_string()),
             DomainError::ProjectConsentMissing => Self::not_run("project-consent-required", error.to_string()),
             DomainError::UploadConsentMissing => Self::not_run("upload-consent-required", error.to_string()),
-            DomainError::Payload(_) | DomainError::InvalidCall => Self::not_run("invalid-input", error.to_string()),
-            other => Self::not_run("cloud_failed", other.to_string()),
+            DomainError::UploadChanged => Self::not_run("upload-changed", error.to_string()),
+            DomainError::Payload(_) | DomainError::InvalidCall | DomainError::InvalidIdentifier(_) => {
+                Self::not_run("invalid-input", error.to_string())
+            }
+            DomainError::Limits(_) => Self::not_run("invalid-limits", error.to_string()),
+            DomainError::AuthModeMismatch { .. } => Self::not_run("auth-mode-mismatch", error.to_string()),
+            DomainError::CorruptState => Self::not_run("corrupt-state", error.to_string()),
+            DomainError::TicketExpired => Self::not_run("ticket-expired", error.to_string()),
+            DomainError::DuplicateRequestId(_) => Self::not_run("duplicate-request-id", error.to_string()),
+            DomainError::StaleEpoch => Self::account_changed(None),
+            DomainError::JobConflict { request_id, .. } => {
+                Self::unknown("job-conflict", error.to_string(), Some(request_id))
+            }
+            DomainError::ResultInArtifact { .. } => Self::unknown("result-in-artifact", error.to_string(), None),
+            DomainError::Unreachable => Self::unknown("unreachable", error.to_string(), None),
+            DomainError::Storage(_) => Self::unknown("storage-failed", error.to_string(), None),
+            DomainError::StorageUnconfirmed => Self::unknown("storage-unconfirmed", error.to_string(), None),
+            DomainError::ContractIncompatible => Self::contract_mismatch(None),
+            DomainError::UnknownRequest => Self::unknown("unknown-request", error.to_string(), None),
+            DomainError::UnknownJob => Self::unknown("unknown-job", error.to_string(), None),
+            DomainError::InvalidState => Self::unknown("invalid-state", error.to_string(), None),
+        }
+    }
+
+    /// An answer from the cloud did not match its contract; never classified as `NotRun`.
+    pub fn contract_mismatch(id: Option<&RequestId>) -> Self {
+        Self::unknown("contract-incompatible", String::from("the cloud answer does not match its contract"), id)
+    }
+
+    /// A failure whose execution or billing status is unknown; never retryable automatically.
+    pub fn unknown(code: &str, message: String, id: Option<&RequestId>) -> Self {
+        Self {
+            certainty: CallCertainty::OutcomeUnknown,
+            code: code.to_owned(),
+            status: None,
+            message,
+            retryable: false,
+            request_id: id.cloned(),
+            next: CloudCallNext::None,
+        }
+    }
+
+    /// The call was cancelled before anything left this machine; nothing was sent or charged.
+    pub fn cancelled_before_send() -> Self {
+        Self::not_run("cancelled", String::from("the cloud call was cancelled before it was sent"))
+    }
+
+    /// A billable synchronous call answered 2xx, but its response body could not be decoded.
+    pub fn unreadable_answer(tool: FirstPartyCloudTool, id: &RequestId) -> Self {
+        if tool.is_billable() {
+            Self {
+                certainty: CallCertainty::RanResultLost,
+                code: String::from("contract-incompatible"),
+                status: None,
+                message: String::from("the cloud ran and charged this call, but its answer could not be read"),
+                retryable: false,
+                request_id: Some(id.clone()),
+                next: CloudCallNext::None,
+            }
+        } else {
+            Self {
+                certainty: CallCertainty::NotRun,
+                code: String::from("contract-incompatible"),
+                status: None,
+                message: String::from("the cloud answer does not match its contract"),
+                retryable: false,
+                request_id: Some(id.clone()),
+                next: CloudCallNext::None,
+            }
         }
     }
 
@@ -152,13 +239,28 @@ impl CloudCallFailure {
         }
     }
 
+    /// A paid image was generated and charged, but the account changed before it could be saved here.
+    pub fn unsaved_image_account_changed(artifact_id: &str, id: &RequestId) -> Self {
+        Self {
+            certainty: CallCertainty::ChargedUnsaved,
+            code: String::from("account-changed"),
+            status: None,
+            message: format!(
+                "the image was generated and charged, but not saved here because the account changed; the cloud keeps it as {artifact_id}"
+            ),
+            retryable: false,
+            request_id: Some(id.clone()),
+            next: CloudCallNext::CodepuppyAccess,
+        }
+    }
+
     /// A paid image call answered 2xx, but the answer could not be decoded.
     pub fn unusable_image_answer(id: &RequestId) -> Self {
         Self {
-            certainty: CallCertainty::ChargedUnsaved,
+            certainty: CallCertainty::RanResultLost,
             code: String::from("contract-incompatible"),
             status: None,
-            message: String::from("the image was generated and charged, but not saved: the cloud answer does not match its contract"),
+            message: String::from("the image was generated and charged, but its answer could not be read"),
             retryable: false,
             request_id: Some(id.clone()),
             next: CloudCallNext::None,
@@ -242,5 +344,66 @@ mod tests {
             (stale.certainty, stale.code.as_str(), stale.next, stale.retryable),
             (CallCertainty::OutcomeUnknown, "account-changed", CloudCallNext::CodepuppyAccess, false)
         );
+
+        let unreadable_paid = CloudCallFailure::unreadable_answer(FirstPartyCloudTool::WebSearch, &req());
+        assert_eq!((unreadable_paid.certainty, unreadable_paid.retryable), (CallCertainty::RanResultLost, false));
+        let unreadable_free = CloudCallFailure::unreadable_answer(FirstPartyCloudTool::AccountStatus, &req());
+        assert_eq!(unreadable_free.certainty, CallCertainty::NotRun);
+
+        let paid_switched = CloudCallFailure::unsaved_image_account_changed("art_99", &req());
+        assert_eq!(
+            (paid_switched.certainty, paid_switched.code.as_str(), paid_switched.next, paid_switched.retryable),
+            (CallCertainty::ChargedUnsaved, "account-changed", CloudCallNext::CodepuppyAccess, false)
+        );
+        assert!(paid_switched.message.contains("art_99") && paid_switched.message.contains("not saved here"));
+    }
+
+    #[test]
+    fn i46_from_domain_error_never_defaults_post_send_or_ambiguous_errors_to_not_run() {
+        use codepuppy_contracts::entities::CloudJobId;
+        use codepuppy_contracts::storage::StorageFailure;
+
+        let job = CloudJobId::new("job_1").unwrap();
+        let non_not_run = [
+            DomainError::StaleEpoch,
+            DomainError::Unreachable,
+            DomainError::Storage(StorageFailure::Interrupted),
+            DomainError::StorageUnconfirmed,
+            DomainError::ContractIncompatible,
+            DomainError::ResultInArtifact { artifact_id: String::from("art_1") },
+            DomainError::UnknownRequest,
+            DomainError::UnknownJob,
+            DomainError::InvalidState,
+            DomainError::JobConflict { request_id: req(), bound: job, reported: None },
+        ];
+        for error in &non_not_run {
+            let classified = CloudCallFailure::from_domain_error(error);
+            assert_eq!(
+                classified.certainty,
+                CallCertainty::OutcomeUnknown,
+                "{error:?} must NEVER default to NotRun"
+            );
+            assert!(!classified.retryable, "{error:?} must not be retryable");
+        }
+        let conflict = CloudCallFailure::from_domain_error(&non_not_run[9]);
+        assert_eq!(conflict.request_id, Some(req()), "JobConflict must keep request_id");
+
+        let pre_send = [
+            DomainError::ProjectConsentMissing,
+            DomainError::UploadConsentMissing,
+            DomainError::UploadChanged,
+            DomainError::InvalidCall,
+            DomainError::CorruptState,
+            DomainError::DuplicateRequestId(req()),
+            DomainError::Refused(CloudFailure::PaymentRequired { code: None }),
+        ];
+        for error in &pre_send {
+            let classified = CloudCallFailure::from_domain_error(error);
+            assert_eq!(classified.certainty, CallCertainty::NotRun, "{error:?} happened before sending");
+        }
+        let payment = CloudCallFailure::from_domain_error(&DomainError::Refused(CloudFailure::PaymentRequired {
+            code: None,
+        }));
+        assert_eq!((payment.code.as_str(), payment.next), ("payment-required", CloudCallNext::CloudAccountStatus));
     }
 }

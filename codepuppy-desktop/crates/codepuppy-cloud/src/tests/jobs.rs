@@ -476,6 +476,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         order: None,
         stop_wanted: false,
         caller: None,
+        extra_callers: Vec::new(),
         attempts: 0,
     };
     let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
@@ -609,4 +610,251 @@ fn i46_scoped_vision_call_reconciles_or_reports_lost_result_without_second_paid_
     let b = reloaded.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
     assert!(matches!(b, DispatchOutcome::Answered { .. }));
     assert_eq!(h.transport.send_count(), 2);
+}
+
+#[test]
+fn i46_recorded_not_received_scoped_call_sends_again_and_does_not_count_as_paid_try() {
+    use codepuppy_contracts::primitives::Sha256Digest;
+
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let scope = Sha256Digest::hash_bytes(b"ses_1:auto-vision:1:img_not_rcvd");
+    let mut call = CloudToolCall::new(FirstPartyCloudTool::Vision, br#"{"image":"QUJD"}"#.to_vec());
+    call.caller = Some(scope);
+
+    // 1st attempt loses answer; read-only lookup confirms the server NEVER received it (0 effects).
+    h.transport.answer(ambiguous(AmbiguousCause::Timeout));
+    h.transport.find(ReconcileFinding::NotReceived);
+    let first = service.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
+    let req_id = h.transport.sent(0).request_id().clone();
+    assert_eq!(first, DispatchOutcome::NotReceived { request_id: req_id.clone() });
+    assert_eq!(
+        service.run(&req_id).unwrap().attempts,
+        0,
+        "a recorded NotReceived try never arrived and must not count as a paid attempt"
+    );
+
+    // 2nd call with same scope MUST actually send (not return NotReceived forever) under the SAME request_id.
+    h.transport.answer(Ok(CloudAnswer::Body(br#"{"text":"ok","model":"qwen","fallback_used":false}"#.to_vec())));
+    let second = service.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
+    assert_eq!(h.transport.send_count(), 2, "recorded NotReceived scoped call must be sent on retry");
+    assert_eq!(h.transport.sent(1).request_id(), &req_id, "must reuse original request_id");
+    assert!(matches!(second, DispatchOutcome::Answered { .. }), "expected Answered, got {second:?}");
+    assert!(service.runs().is_empty());
+
+    // Same for JobDispatch: a recorded NotReceived attempt resets attempts to 0 so it never consumes budget.
+    let dispatch = dispatch_call();
+    h.transport.answer(ambiguous(AmbiguousCause::Timeout));
+    h.transport.find(ReconcileFinding::NotReceived);
+    let d1 = service.dispatch(&dispatch, &fixture.planner(), &h.ctx()).unwrap();
+    let d_req = h.transport.sent(2).request_id().clone();
+    assert_eq!(d1, DispatchOutcome::NotReceived { request_id: d_req.clone() });
+    assert_eq!(service.run(&d_req).unwrap().attempts, 0, "NotReceived dispatch try must not count against budget");
+}
+
+#[test]
+fn i46_post_answer_storage_failure_preserves_answer_heals_on_recovery_and_never_repays_after_restart() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use codepuppy_contracts::entities::{AccountEpoch, RequestId};
+    use codepuppy_contracts::primitives::Sha256Digest;
+
+    use crate::jobs::CloudContext;
+    use crate::tools::DirectCloudHttpRequest;
+    use crate::video_archive::{SourceRange, VideoAnswer};
+
+    /// Storage double whose write can be armed to fail on the exact next write (after a 2xx answer).
+    struct ToggleStorage {
+        inner: Arc<super::MemoryStorage>,
+        fail_next: AtomicBool,
+    }
+    impl crate::CloudStoragePorts for ToggleStorage {
+        fn read(&self, file: CloudStateFile) -> Result<codepuppy_contracts::storage::RawReadOutcome, StorageFailure> {
+            self.inner.read(file)
+        }
+        fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(MutationFailure::definite(StorageFailure::Interrupted));
+            }
+            self.inner.write(file, bytes)
+        }
+    }
+    /// Transport wrapper that arms `fail_next` RIGHT AFTER answering 2xx so pre-commit succeeds and post-answer fails.
+    struct FailWriteAfterAnswer<'a> {
+        inner: &'a super::ScriptedTransport,
+        storage: &'a ToggleStorage,
+        arm_once: AtomicBool,
+        effects: AtomicUsize,
+    }
+    impl crate::CloudTransportPort for FailWriteAfterAnswer<'_> {
+        fn send(&self, req: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.send_observed(req).answer
+        }
+        fn send_observed(&self, req: &DirectCloudHttpRequest) -> crate::SendObservation {
+            let obs = self.inner.send_observed(req);
+            if obs.answer.is_ok() {
+                self.effects.fetch_add(1, Ordering::SeqCst);
+                if self.arm_once.swap(false, Ordering::SeqCst) {
+                    self.storage.fail_next.store(true, Ordering::SeqCst);
+                }
+            }
+            obs
+        }
+        fn reconcile_by_request_id(&self, epoch: AccountEpoch, req: &RequestId) -> ReconcileFinding {
+            self.inner.reconcile_by_request_id(epoch, req)
+        }
+    }
+
+    // 1. Synchronous paid tools (picture, reading a picture, search): answer is handed on despite failed write #2;
+    //    after restart while unsaved, disk's PreCommitted request_id reconciles read-only (0 extra POSTs);
+    //    when write works again, ledger heals to saved.
+    for (tool, body) in [
+        (FirstPartyCloudTool::ImageGenerate, br#"{"prompt":"cat"}"#.as_slice()),
+        (FirstPartyCloudTool::Vision, br#"{"image":"QUJD"}"#.as_slice()),
+        (FirstPartyCloudTool::WebSearch, br#"{"query":"rust"}"#.as_slice()),
+    ] {
+        let h = Harness::new(1);
+        let fixture = Fixture::new();
+        let storage = ToggleStorage { inner: Arc::clone(&h.storage), fail_next: AtomicBool::new(false) };
+        let transport = FailWriteAfterAnswer {
+            inner: &h.transport,
+            storage: &storage,
+            arm_once: AtomicBool::new(true),
+            effects: AtomicUsize::new(0),
+        };
+        let service = CloudJobService::load(&storage).unwrap();
+        let scope = Sha256Digest::hash_bytes(format!("scope:{tool:?}").as_bytes());
+        let mut call = CloudToolCall::new(tool, body.to_vec());
+        call.caller = Some(scope);
+        let ctx = CloudContext {
+            transport: &transport,
+            storage: &storage,
+            ids: &h.ids,
+            clock: &h.clock,
+            account: h.account.as_ref(),
+        };
+
+        h.transport.answer(Ok(CloudAnswer::Body(br#"{"ok":true}"#.to_vec())));
+        let first = service.dispatch(&call, &fixture.planner(), &ctx).unwrap();
+        assert!(matches!(first, DispatchOutcome::Answered { .. }), "{tool:?}: paid answer must never be thrown away");
+        assert!(service.runs().is_empty(), "{tool:?}: memory ledger settled");
+        assert!(service.snapshot().unsaved, "{tool:?}: marked unsaved after post-answer write failure");
+        assert_eq!((h.transport.send_count(), transport.effects.load(Ordering::SeqCst)), (1, 1));
+
+        // Simulate crash/restart BEFORE disk healed: disk still holds PreCommitted with req_1.
+        let restarted = CloudJobService::load(&storage).unwrap();
+        assert_eq!(restarted.runs().len(), 1, "{tool:?}: disk still holds pre-committed request id");
+        let kept_id = restarted.runs()[0].request_id.clone();
+        h.transport.find(ReconcileFinding::Received { job: None });
+        let after_restart = restarted.dispatch(&call, &fixture.planner(), &ctx).unwrap();
+        assert_eq!(after_restart, DispatchOutcome::ReceivedWithoutResult { request_id: kept_id });
+        assert_eq!(
+            (h.transport.send_count(), transport.effects.load(Ordering::SeqCst)),
+            (1, 1),
+            "{tool:?}: restart leads to read-only look-up, NEVER a second paid sending"
+        );
+        assert!(!restarted.snapshot().unsaved, "{tool:?}: write works again -> disk healed");
+    }
+
+    // 2. Accepted video job: post-answer write #2 fails -> Accepted job is handed on;
+    //    same call again once write works again attaches in-flight job with 0 extra POSTs AND heals disk;
+    //    crash/restart before heal -> PreCommitted reconciles read-only to job_v1 with 0 extra POSTs!
+    let h = Harness::new(1);
+    let storage = ToggleStorage { inner: Arc::clone(&h.storage), fail_next: AtomicBool::new(false) };
+    let transport = FailWriteAfterAnswer {
+        inner: &h.transport,
+        storage: &storage,
+        arm_once: AtomicBool::new(true),
+        effects: AtomicUsize::new(0),
+    };
+    let service = CloudJobService::load(&storage).unwrap();
+    let clip = b"clip.mp4";
+    let digest = Sha256Digest::hash_bytes(clip);
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), digest);
+    let limits = CheckedLimits::locked().unwrap();
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let video_call =
+        CloudToolCall::video_question("what?", None).with_cut(clip, SourceRange::new(0, 3000).unwrap()).unwrap();
+    let ctx = CloudContext {
+        transport: &transport,
+        storage: &storage,
+        ids: &h.ids,
+        clock: &h.clock,
+        account: h.account.as_ref(),
+    };
+
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_v1") }));
+    let first_video = service.ask_video(&video_call, clip, &planner, &ctx).unwrap();
+    assert_eq!(first_video, VideoAnswer::Running { job: job("job_v1") });
+    assert!(service.snapshot().unsaved);
+    assert_eq!((h.transport.send_count(), transport.effects.load(Ordering::SeqCst)), (1, 1));
+
+    // Crash/restart BEFORE disk heals -> disk still has PreCommitted -> same call looks up read-only (0 extra POSTs).
+    let restarted_video = CloudJobService::load(&storage).unwrap();
+    h.transport.find(ReconcileFinding::Received { job: Some(job("job_v1")) });
+    let after_restart = restarted_video.ask_video(&video_call, clip, &planner, &ctx).unwrap();
+    assert_eq!(after_restart, VideoAnswer::Running { job: job("job_v1") });
+    assert_eq!((h.transport.send_count(), transport.effects.load(Ordering::SeqCst)), (1, 1));
+
+    // Also on the live in-memory instance (no restart): once storage works again, same call attaches AND heals disk!
+    let again = service.ask_video(&video_call, clip, &planner, &ctx).unwrap();
+    assert_eq!(again, VideoAnswer::Running { job: job("job_v1") });
+    assert!(!service.snapshot().unsaved, "same call once write works again must heal unsaved ledger");
+    assert_eq!((h.transport.send_count(), transport.effects.load(Ordering::SeqCst)), (1, 1));
+}
+
+#[test]
+fn i46_cancelled_call_skips_reconcile_lookup_and_keeps_run_unconfirmed() {
+    use codepuppy_contracts::entities::{AccountEpoch, RequestId};
+
+    use crate::jobs::CloudContext;
+    use crate::tools::DirectCloudHttpRequest;
+
+    struct CancelAfterSend<'a> {
+        inner: &'a super::ScriptedTransport,
+        signal: crate::CancelSignal,
+    }
+    impl crate::CloudTransportPort for CancelAfterSend<'_> {
+        fn send(&self, req: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.send_observed(req).answer
+        }
+        fn send_observed(&self, req: &DirectCloudHttpRequest) -> crate::SendObservation {
+            let obs = self.inner.send_observed(req);
+            // User cancels while the sent request is in flight / lost its answer.
+            self.signal.cancel();
+            obs
+        }
+        fn is_cancelled(&self) -> bool {
+            self.signal.is_cancelled()
+        }
+        fn reconcile_by_request_id(&self, epoch: AccountEpoch, req: &RequestId) -> ReconcileFinding {
+            self.inner.reconcile_by_request_id(epoch, req)
+        }
+    }
+
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let transport = CancelAfterSend { inner: &h.transport, signal: crate::CancelSignal::new() };
+    let ctx = CloudContext {
+        transport: &transport,
+        storage: h.storage.as_ref(),
+        ids: &h.ids,
+        clock: &h.clock,
+        account: h.account.as_ref(),
+    };
+    h.transport.answer(ambiguous(AmbiguousCause::Timeout));
+    let outcome = service.dispatch(&dispatch_call(), &fixture.planner(), &ctx).unwrap();
+    let req_id = h.transport.sent(0).request_id().clone();
+    assert_eq!(outcome, DispatchOutcome::Unconfirmed { request_id: req_id.clone(), cause: AmbiguousCause::Timeout });
+    assert_eq!(h.transport.send_count(), 1);
+    assert!(h.transport.lookups.lock().unwrap().is_empty(), "cancelled call must skip lookup");
+    assert_eq!(service.runs().len(), 1, "already-sent call stays in the ledger");
+    // Direct reconcile while cancelled also skips lookup and keeps the run.
+    let rec = service.reconcile(&req_id, &ctx).unwrap();
+    assert_eq!(rec, DispatchOutcome::Unconfirmed { request_id: req_id, cause: AmbiguousCause::Timeout });
+    assert!(h.transport.lookups.lock().unwrap().is_empty());
 }

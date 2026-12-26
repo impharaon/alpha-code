@@ -727,7 +727,13 @@ describe("#1897 原生 cloud_vision(模型追问)", () => {
     await seen(offline, "ses_n5")
     const unreachable = await offline.tool().execute({ image: "1" }, ctx("ses_n5")).then(() => undefined, (error: unknown) => error)
     const [, unreachableBody] = (unreachable as { message: string }).message.split("\n")
-    expect(JSON.parse(unreachableBody!)).toEqual({ ok: false, code: "cloud-bridge-unavailable", message: "sidecar bridge closed", next: "none" })
+    expect(JSON.parse(unreachableBody!)).toEqual({
+      ok: false,
+      code: "cloud-bridge-unavailable",
+      message: "sidecar bridge closed",
+      certainty: "outcome-unknown",
+      next: "none",
+    })
   })
 })
 
@@ -820,6 +826,169 @@ describe("I-46 — automatic picture reading pays at most once per picture and t
       expect([callCount, effects]).toEqual([2, 2])
       expect(texts(afterSwitch.messages[0])[1]).toBe("〔图片 #1 first.png 未能识别:连不上云端识图服务,请检查网络〕")
       expect(texts(afterSwitch.messages[1])[1]).toBe(transcript("#2 second.png", CLOUD_TEXT))
+    }),
+  )
+
+  it.live("same picture in two turns asked concurrently shares ONE reading and binds both turns' records to it", () =>
+    Effect.gen(function* () {
+      let effects = 0
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const calls: Array<{ callID: string; messageID: string }> = []
+      const hooks = createCloudVisionHooks({
+        directory: root,
+        seesImages: async () => false,
+        isVideoFrames: async () => false,
+        bridge: {
+          cloudAccess: () => ({ state: "ready" }),
+          cloudCall: async (req) => {
+            calls.push({ callID: req.call.callID, messageID: req.call.messageID })
+            effects += 1
+            await gate
+            return { type: "codepuppy.cloud.call.reply", id: calls.length, ok: true, output: { text: CLOUD_TEXT, model: "qwen", fallback_used: false } }
+          },
+        },
+      })
+
+      // Same screenshot appears in Turn 1 AND Turn 2; model switched to non-vision so both slots run together.
+      const msg1 = Message.user([TextPart.make("turn 1"), image(screenshot, "dup-a.png")])
+      const msg2 = Message.user([TextPart.make("turn 2"), image(screenshot, "dup-b.png")])
+      const ev = { sessionID: "ses_i46_two_turns", model: GLM, system: [] as Array<{ type: "text"; text: string }>, messages: [msg1, msg2] }
+      const pending = hooks.context(ev)
+      release()
+      yield* Effect.promise(() => pending)
+      expect([calls.length, effects]).toEqual([1, 1])
+      expect(texts(ev.messages[0])[1]).toBe(transcript("#1 dup-a.png", CLOUD_TEXT))
+      expect(texts(ev.messages[1])[1]).toBe(transcript("#1 dup-b.png", CLOUD_TEXT))
+
+      // If that one shared reading loses its answer, BOTH turns' records point to it so a later wake pays 0 extra.
+      let lostEffects = 0
+      let releaseLost!: () => void
+      const lostGate = new Promise<void>((resolve) => {
+        releaseLost = resolve
+      })
+      let lostCalls = 0
+      const lostHooks = createCloudVisionHooks({
+        directory: root,
+        seesImages: async () => false,
+        isVideoFrames: async () => false,
+        bridge: {
+          cloudAccess: () => ({ state: "ready" }),
+          cloudCall: async () => {
+            lostCalls += 1
+            lostEffects += 1
+            await lostGate
+            return {
+              type: "codepuppy.cloud.call.reply",
+              id: lostCalls,
+              ok: false,
+              failure: {
+                ok: false,
+                code: "outcome-unknown",
+                message: "lost",
+                certainty: "outcome-unknown",
+                retryable: false,
+                next: "none",
+              },
+            }
+          },
+        },
+      })
+      const evLost1 = { sessionID: "ses_i46_two_turns_lost", model: GLM, system: [] as Array<{ type: "text"; text: string }>, messages: [msg1, msg2] }
+      const pLost = lostHooks.context(evLost1)
+      releaseLost()
+      yield* Effect.promise(() => pLost)
+      expect([lostCalls, lostEffects]).toEqual([1, 1])
+
+      const evLost2 = { sessionID: "ses_i46_two_turns_lost", model: GLM, system: [] as Array<{ type: "text"; text: string }>, messages: [msg1, msg2] }
+      yield* Effect.promise(() => lostHooks.context(evLost2))
+      expect([lostCalls, lostEffects]).toEqual([1, 1])
+    }),
+  )
+
+  it.live("stopping one of two turns sharing a reading keeps the shared reading running; stopping both aborts it", () =>
+    Effect.gen(function* () {
+      const { describeEntry } = yield* Effect.promise(() => import("./cloud-vision"))
+      const session = new VisionSession()
+      const entry = session.register({ base64: Buffer.from(screenshot).toString("base64"), label: "shared.png" })!
+      let sendCount = 0
+      let sharedAborted = false
+      let markSent!: () => void
+      const sent = new Promise<void>((resolve) => {
+        markSent = resolve
+      })
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const send = async (_body: unknown, signal?: AbortSignal) => {
+        sendCount += 1
+        markSent()
+        signal?.addEventListener("abort", () => {
+          sharedAborted = true
+        })
+        await gate
+        if (signal?.aborted) {
+          return {
+            ok: false as const,
+            code: "cancelled",
+            message: "aborted",
+            failure: { ok: false as const, code: "cancelled", message: "aborted", certainty: "outcome-unknown" as const, next: "none" as const },
+          }
+        }
+        return { ok: true as const, output: { text: CLOUD_TEXT, model: "qwen", fallback_used: false } }
+      }
+      const turn1 = new AbortController()
+      const turn2 = new AbortController()
+      const p1 = describeEntry(session, entry, { access: { ok: true, send }, signal: turn1.signal, accountKey: "acct_a" }, undefined, "turn1")
+      const p2 = describeEntry(session, entry, { access: { ok: true, send }, signal: turn2.signal, accountKey: "acct_a" }, undefined, "turn2")
+      yield* Effect.promise(() => sent)
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)))
+      // Stop turn 1 (the leader): turn 1 settles promptly as outcome-unknown, shared signal is NOT aborted, turn 2 succeeds!
+      turn1.abort()
+      const r1 = yield* Effect.promise(() => p1)
+      expect(r1.ok).toBe(false)
+      if (!r1.ok) expect(r1.failure?.certainty).toBe("outcome-unknown")
+      expect(sharedAborted).toBe(false)
+      release()
+      const r2 = yield* Effect.promise(() => p2)
+      expect(r2).toMatchObject({ ok: true, text: CLOUD_TEXT })
+      expect(sendCount).toBe(1)
+
+      // Separate image where BOTH sharing turns stop -> shared signal IS aborted.
+      const otherBytes = yield* Effect.promise(() => syntheticScreenshot(80, 64))
+      const entry2 = session.register({ base64: Buffer.from(otherBytes).toString("base64"), label: "both-stop.png" })!
+      let bothAborted = false
+      let markSent2!: () => void
+      const sent2 = new Promise<void>((resolve) => {
+        markSent2 = resolve
+      })
+      const send2 = async (_body: unknown, signal?: AbortSignal) =>
+        new Promise<{ ok: false; code: string; message: string; failure: { ok: false; code: string; message: string; certainty: "outcome-unknown"; next: "none" } }>((resolve) => {
+          markSent2()
+          signal?.addEventListener("abort", () => {
+            bothAborted = true
+            resolve({
+              ok: false,
+              code: "cancelled",
+              message: "aborted",
+              failure: { ok: false, code: "cancelled", message: "aborted", certainty: "outcome-unknown", next: "none" },
+            })
+          })
+        })
+      const a = new AbortController()
+      const b = new AbortController()
+      const pa = describeEntry(session, entry2, { access: { ok: true, send: send2 }, signal: a.signal, accountKey: "acct_a" }, undefined, "tA")
+      const pb = describeEntry(session, entry2, { access: { ok: true, send: send2 }, signal: b.signal, accountKey: "acct_a" }, undefined, "tB")
+      yield* Effect.promise(() => sent2)
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)))
+      a.abort()
+      expect(bothAborted).toBe(false)
+      b.abort()
+      yield* Effect.promise(() => Promise.all([pa, pb]))
+      expect(bothAborted).toBe(true)
     }),
   )
 })

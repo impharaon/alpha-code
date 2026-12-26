@@ -63,6 +63,9 @@ pub use video_archive::{
     WalletSessionGrant, WalletTicketExchange, daily_spend, decode_ledger_page, spend_sources,
 };
 
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode, CloudJobId, IdError, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{MutationFailure, Redacted};
@@ -211,11 +214,74 @@ impl AccountEpochPort for AccountEpoch {
     }
 }
 
+/// Slice length used while waiting between domain-authorized dispatch attempts so an account switch
+/// interrupts waiting promptly.
+const WAIT_SLICE: Duration = Duration::from_millis(25);
+
+/// Cooperative cancellation handle standing beside [`CloudTransportPort::wait`]: interrupts retry
+/// waits and look-ups immediately without polling sleeps.
+#[derive(Clone, Debug, Default)]
+pub struct CancelSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl CancelSignal {
+    /// Creates an uncancelled signal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals cancellation and wakes every waiter immediately.
+    pub fn cancel(&self) {
+        let (lock, cv) = &*self.0;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+    }
+
+    /// Whether this signal has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `self` and `other` point to the same underlying signal.
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Waits up to `duration`, returning `false` immediately when cancelled or `keep_going` turns `false`.
+    pub fn wait_unless(&self, duration: Duration, mut keep_going: impl FnMut() -> bool) -> bool {
+        let (lock, cv) = &*self.0;
+        let mut cancelled = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if *cancelled || !keep_going() {
+                return false;
+            }
+            let slice = remaining.min(WAIT_SLICE);
+            let (guard, waited) = cv.wait_timeout(cancelled, slice).unwrap_or_else(PoisonError::into_inner);
+            cancelled = guard;
+            if *cancelled || !keep_going() {
+                return false;
+            }
+            remaining = remaining.saturating_sub(if waited.timed_out() { slice } else { Duration::from_millis(1) });
+        }
+        !*cancelled && keep_going()
+    }
+}
+
 /// Which credential family to renew after a definite 401 refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RenewTarget {
     Route(CloudRoute),
     Artifact,
+}
+
+/// Raw facts reported by one single HTTP send attempt (no domain decision).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendObservation {
+    pub answer: Result<CloudAnswer, MutationFailure<CloudFailure>>,
+    pub retry_after_s: Option<u64>,
+    /// True when the transport proved the request never reached the server
+    /// (e.g. DNS failure or TCP connection refused before bytes were sent).
+    pub never_sent: bool,
 }
 
 /// Sends direct HTTP cloud requests. Only [`DirectCloudHttpRequest`]s cross this port.
@@ -230,6 +296,12 @@ pub trait CloudTransportPort: Send + Sync {
         request: &DirectCloudHttpRequest,
     ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
         (self.send(request), None)
+    }
+    /// Sends `request` once and reports raw transport facts (`Retry-After` on 429 and whether the
+    /// transport proved the request never reached the server).
+    fn send_observed(&self, request: &DirectCloudHttpRequest) -> SendObservation {
+        let (answer, retry_after_s) = self.send_observing_retry_after(request);
+        SendObservation { answer, retry_after_s, never_sent: false }
     }
     /// The computer the requests go to, by its name. `None` while there is none to send to.
     fn host(&self) -> Option<String> {
@@ -248,6 +320,10 @@ pub trait CloudTransportPort: Send + Sync {
     /// account changed or the operation was cancelled.
     fn wait(&self, _epoch: AccountEpoch, _duration: std::time::Duration) -> bool {
         true
+    }
+    /// Whether the caller has cancelled this cloud call.
+    fn is_cancelled(&self) -> bool {
+        false
     }
     /// Whether the cloud can say what it recorded for a request id. Without it an unknown outcome
     /// stays unknown: nothing asks for it, and only the user can find out.

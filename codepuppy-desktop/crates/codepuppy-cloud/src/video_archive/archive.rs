@@ -473,12 +473,18 @@ fn byte_len_bytes(bytes: &[u8]) -> u64 {
 }
 
 impl CloudJobService {
-    /// Uploads a completed turn of `account` once (I-46).
-    /// - Honors server `Retry-After` backoff on monotonic clock without sending early.
-    /// - Pre-commits the turn's `request_id` before sending; on lost answer, reconciles read-only
-    ///   when supported and NEVER sends a second POST as a new request.
-    /// - Reuses the original `request_id` (and idempotency key) after definite 429/401/NotReceived.
-    /// - Freezes immediately if the account changes while in flight.
+    /// Uploads a completed turn of `account` once (I-46), distinguishing three non-success cases:
+    /// - (a) Certainly not arrived (`never_sent`, 401 after renewal failed, 429, or lookup `NotReceived`):
+    ///   recorded as `NotReceived` / `RateLimited` (with per-session `Retry-After` backoff) and resent
+    ///   under the SAME `request_id` / `Idempotency-Key`.
+    /// - (b) Unclear (sent, then 5xx/timeout/connection-lost): recorded as `Unconfirmed`; reconciles
+    ///   read-only when lookup exists, otherwise resends the SAME request with the SAME `request_id`
+    ///   and `Idempotency-Key` because `POST /api/chat-archive/turns` deduplicates identical turns by
+    ///   `(user_uid, engine_session_id, engine_message_id)` and `(message_id, content_hash)`
+    ///   (`alpha-web/lib/chat-archive.ts:384,437`, `docs/contracts/chat-archive-upload.md:208-213`).
+    /// - (c) Refused (`4xx` other than `401`/`429`): `Terminal`, advances cursor and finishes.
+    ///
+    /// Backoff is tracked per session so one chat never blocks another; account changes freeze at once.
     pub fn archive_turn(
         &self,
         account: &AccountId,
@@ -497,9 +503,9 @@ impl CloudJobService {
         if !archive.should_upload(&turn.session, assistant, completed_at) {
             return Ok(ArchiveTurnOutcome::NotDue);
         }
-        // Honor any active 429 Retry-After deadline for this epoch before sending anything.
+        // Honor any active per-session 429 Retry-After deadline for this epoch without blocking other chats.
         let mono_now = ctx.clock.monotonic();
-        if let Some((wait_epoch, until)) = self.ledger().archive_wait_until
+        if let Some((wait_epoch, until)) = self.ledger().archive_wait_until.get(&turn.session).copied()
             && wait_epoch == epoch
             && until.nanos() > mono_now.nanos()
         {
@@ -513,30 +519,41 @@ impl CloudJobService {
         {
             match pending.state {
                 PendingArchiveState::Unconfirmed => {
-                    if !ctx.transport.looks_up_requests() {
-                        return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }));
-                    }
-                    let finding = ctx.transport.reconcile_by_request_id(epoch, &pending.request_id);
-                    if ctx.account.current_epoch() != epoch {
-                        return Err(DomainError::StaleEpoch);
-                    }
-                    match finding {
-                        ReconcileFinding::Received { .. } => {
-                            archive.clear_pending(&turn.session);
-                            archive.settle_upload(&turn.session, assistant, ArchiveResponseClass::Archived, ctx.storage)?;
-                            return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived));
+                    if ctx.transport.looks_up_requests() {
+                        let finding = ctx.transport.reconcile_by_request_id(epoch, &pending.request_id);
+                        if ctx.account.current_epoch() != epoch {
+                            return Err(DomainError::StaleEpoch);
                         }
-                        ReconcileFinding::NotReceived => {
-                            archive.set_pending(
-                                &turn.session,
-                                PendingArchive { state: PendingArchiveState::NotReceived, ..pending.clone() },
-                                ctx.storage,
-                            )?;
-                            pending.request_id
+                        match finding {
+                            ReconcileFinding::Received { .. } => {
+                                archive.clear_pending(&turn.session);
+                                archive.settle_upload(
+                                    &turn.session,
+                                    assistant,
+                                    ArchiveResponseClass::Archived,
+                                    ctx.storage,
+                                )?;
+                                return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived));
+                            }
+                            ReconcileFinding::NotReceived => {
+                                archive.set_pending(
+                                    &turn.session,
+                                    PendingArchive { state: PendingArchiveState::NotReceived, ..pending.clone() },
+                                    ctx.storage,
+                                )?;
+                                pending.request_id
+                            }
+                            ReconcileFinding::Unreachable { .. } => {
+                                return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater {
+                                    after_ms: None,
+                                }));
+                            }
                         }
-                        ReconcileFinding::Unreachable { .. } => {
-                            return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }));
-                        }
+                    } else {
+                        // `POST /api/chat-archive/turns` drops duplicates by `(session_id, engine_message_id)` and
+                        // `(message_id, content_hash)` (`alpha-web/lib/chat-archive.ts:384,437`): resend the SAME
+                        // request with the SAME `request_id` and `Idempotency-Key`.
+                        pending.request_id
                     }
                 }
                 PendingArchiveState::RateLimited | PendingArchiveState::NotReceived => pending.request_id,
@@ -555,15 +572,15 @@ impl CloudJobService {
             },
             ctx.storage,
         )?;
-        let (answer, retry_after_s) = self.send_once_or_renew(&request, ctx);
+        let obs = self.send_once_or_renew_observed(&request, ctx);
         if ctx.account.current_epoch() != epoch {
             return Err(DomainError::StaleEpoch);
         }
-        let class = classify_upload(&answer, retry_after_s);
+        let class = classify_upload(&obs.answer, obs.retry_after_s);
         match class {
             ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. } => {
                 archive.clear_pending(&turn.session);
-                self.ledger().archive_wait_until = None;
+                self.ledger().archive_wait_until.remove(&turn.session);
                 archive.settle_upload(&turn.session, assistant, class, ctx.storage)?;
                 Ok(ArchiveTurnOutcome::Sent(class))
             }
@@ -580,7 +597,7 @@ impl CloudJobService {
                 let until = MonotonicInstant::from_nanos(
                     ctx.clock.monotonic().nanos().saturating_add(wait_ms.saturating_mul(1_000_000)),
                 );
-                self.ledger().archive_wait_until = Some((epoch, until));
+                self.ledger().archive_wait_until.insert(turn.session.clone(), (epoch, until));
                 Ok(ArchiveTurnOutcome::Sent(class))
             }
             ArchiveResponseClass::StopUntilIdle => {
@@ -596,6 +613,20 @@ impl CloudJobService {
                 Ok(ArchiveTurnOutcome::Sent(class))
             }
             ArchiveResponseClass::RetryLater { after_ms: None } => {
+                if obs.never_sent {
+                    // Case (a): transport proved the request never reached the server.
+                    archive.set_pending(
+                        &turn.session,
+                        PendingArchive {
+                            assistant: assistant.clone(),
+                            request_id,
+                            state: PendingArchiveState::NotReceived,
+                        },
+                        ctx.storage,
+                    )?;
+                    return Ok(ArchiveTurnOutcome::Sent(class));
+                }
+                // Case (b): unclear (sent, then 5xx/timeout/connection-lost).
                 if ctx.transport.looks_up_requests() {
                     let finding = ctx.transport.reconcile_by_request_id(epoch, &request_id);
                     if ctx.account.current_epoch() != epoch {

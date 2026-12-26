@@ -41,31 +41,27 @@ export const NOT_AUTHENTICATED: CloudToolFailureV1 = {
   ok: false,
   code: "not-authenticated",
   message: "Code Puppy is not signed in, or the sign-in is still recovering.",
+  certainty: "not-run",
   next: "codepuppy_access",
 }
 
-const CHARGED_UNSAVED_MESSAGE =
-  /generated and charged, but not saved|generated image could not be saved|while the image was being generated|charged.*not saved/i
-const UNKNOWN_OUTCOME_CODES: ReadonlySet<string> = new Set([
-  "outcome-unknown",
-  "cloud-bridge-timeout",
-  "cloud-bridge-unavailable",
-  "account-changed",
-])
-
 /**
- * 第 3 层(ADR-005,`#1897`,I-46):模型读到的那一句 —— 按失败体的真实确定性说话(已收费未保存 / 已执行回执丢失 /
- * 结果未知 / 明确未执行),不虚报「云端未执行」,也不由适配器私造重试次数。
+ * 第 3 层(ADR-005,`#1897`,I-46):模型读到的那一句 —— 直接读取线缆上传来的 `CloudCallCertainty`
+ * (`not-run` / `charged-unsaved` / `ran-result-lost` / `outcome-unknown`),不再从失败文本猜确定性,
+ * 也不由适配器私造重试次数。
  * 不含「{」:时间线与生图卡从失败正文的第一个「{」读 JSON(timeline-model.ts `cloudErrorBodyOf`)。
  */
 export function cloudFailureGuidance(failure: CloudToolFailureV1): string {
-  if (CHARGED_UNSAVED_MESSAGE.test(failure.message)) {
+  const certainty = failure.certainty ?? "not-run"
+  if (certainty === "charged-unsaved") {
+    if (failure.next === "codepuppy_access")
+      return `The Code Puppy cloud already ran and charged this call (${failure.code}), but its result was not saved locally. Do not retry it unchanged: call codepuppy_access, tell the user what happened, and share the failure details.`
     return `The Code Puppy cloud already ran and charged this call (${failure.code}), but its result was not saved locally. Do not retry it unchanged: tell the user what happened and share the failure details.`
   }
-  if (failure.code === "result-lost") {
-    return `The Code Puppy cloud already ran this call (${failure.code}), but its answer was lost. Do not retry it unchanged: tell the user what happened before asking for it again.`
+  if (certainty === "ran-result-lost") {
+    return `The Code Puppy cloud already ran and charged this call (${failure.code}), but its answer was lost. Do not retry it unchanged: tell the user what happened before asking for it again.`
   }
-  if (UNKNOWN_OUTCOME_CODES.has(failure.code)) {
+  if (certainty === "outcome-unknown") {
     if (failure.next === "codepuppy_access")
       return `The outcome of this Code Puppy cloud call is unknown (${failure.code}); it may already have run or been charged under the previous account. Do not retry it unchanged: call codepuppy_access, then check with the user before sending it again.`
     return `The outcome of this Code Puppy cloud call is unknown (${failure.code}); it may already have run or been charged. Do not retry it unchanged: follow the failure message and check with the user before sending it again.`
@@ -115,6 +111,7 @@ export async function callCloud(
     ok: false,
     code: reply.reason === "timeout" ? "cloud-bridge-timeout" : "cloud-bridge-unavailable",
     message: reply.detail,
+    certainty: "outcome-unknown",
     next: "none",
   })
 }

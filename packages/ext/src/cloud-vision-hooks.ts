@@ -164,6 +164,18 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
     messageID: originTurn > 0 ? `turn-${originTurn}` : "auto-vision",
   })
   const sessions = new Map<string, VisionSession>()
+  let accountEpoch = 0
+  let wasReady = false
+  const currentAccountKey = (): string => {
+    const state = deps.bridge.cloudAccess()?.state
+    if (state === "ready") {
+      wasReady = true
+    } else if (wasReady) {
+      wasReady = false
+      accountEpoch += 1
+    }
+    return String(accountEpoch)
+  }
   const documentReads = new Map<string, Map<string, string>>()
   /**
    * 本进程里这个会话的生图工具真的写下过的文件(会话 → `sha256\0绝对路径`),由 cloud_image_generate 执行完时报来
@@ -305,12 +317,17 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
         })
         for (const hash of fromHistory) onlyGenerated.delete(hash)
         const sees = (await deps.seesImages(event.model)) === true
+        const accountKey = currentAccountKey()
         if (!sees && slots.length > 0) {
           for (const slot of slots) if (!slot.frame) await warmTranscript(session, slot.entry)
           const blocks = await Promise.all(slots.map((slot) => {
             if (slot.frame)
               return renderWrapper(VIDEO_OCR_ID, { label: safeDelimiters(`${slot.frame.reference.frameId} · ${slot.frame.reference.actualMs} ms · source ${slot.frame.reference.sourceId}`), body: safeDelimiters(slot.frame.text) })
-            const td = { access: cloudVisionAccess(deps.bridge, autoCall(event.sessionID, slot.originTurn, slot.entry.hash)), log: deps.error }
+            const td = {
+              access: cloudVisionAccess(deps.bridge, autoCall(event.sessionID, slot.originTurn, slot.entry.hash)),
+              log: deps.error,
+              accountKey,
+            }
             return transcribeEntry(session, slot.entry, td, slot.name, `auto:${slot.originTurn}`)
           }))
           await Promise.all(slots.filter((slot) => !slot.frame).map((slot) => persistTranscript(session, slot.entry)))
@@ -421,7 +438,12 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
           const frameMetadata = frame ? { [VIDEO_FRAME_KEY]: frame } : {}
           if (frame) await context.progress(frameMetadata)
           await warmTranscript(session, entry, question)
-          const outcome = await describeEntry(session, entry, { access, signal: context.signal, log: deps.error }, question)
+          const outcome = await describeEntry(
+            session,
+            entry,
+            { access, signal: context.signal, log: deps.error, accountKey: currentAccountKey() },
+            question,
+          )
           context.signal.throwIfAborted()
           for (const [file, sha256] of documentReads.get(context.sessionID) ?? [])
             if (sha256 === entry.hash)
@@ -469,5 +491,6 @@ export type CloudVisionHooks = ReturnType<typeof createCloudVisionHooks>
 function visionToolError(outcome: Extract<VisionOutcome, { ok: false }>, metadata?: Record<string, unknown>): Error {
   if (outcome.failure) return cloudToolError(outcome.failure, metadata)
   if (outcome.kind === "not-logged-in") return cloudToolError(NOT_AUTHENTICATED, metadata)
-  return cloudToolError({ ok: false, code: outcome.kind, message: outcome.detail, next: "none" }, metadata)
+  const certainty = outcome.kind === "network" || outcome.kind === "provider" ? "outcome-unknown" : "not-run"
+  return cloudToolError({ ok: false, code: outcome.kind, message: outcome.detail, certainty, next: "none" }, metadata)
 }

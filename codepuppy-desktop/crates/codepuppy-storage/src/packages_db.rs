@@ -326,11 +326,15 @@ impl RecoveryReport {
     }
 }
 
+/// What a case looks at right before the rows are committed: the secrets as they stand there.
+#[cfg(test)]
+type SeenBeforeCommit<'a> = dyn Fn(&[(String, String)]) + 'a;
+
 /// Test-only commit-boundary hooks used by crash-recovery tests to pause inside the real
 /// install path right after staging files/secrets and right after SQLite commits.
 #[cfg(test)]
 pub(super) struct CommitHooks<'a> {
-    pub before_commit: Option<&'a dyn Fn(&[(String, String)])>,
+    pub before_commit: Option<&'a SeenBeforeCommit<'a>>,
     pub after_commit: Option<&'a dyn Fn(&CommittedTx)>,
 }
 

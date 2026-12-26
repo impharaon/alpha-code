@@ -1152,6 +1152,10 @@ mod tests {
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
 
+    /// Something a case holds back until it says so.
+    type Gate = Arc<(Mutex<bool>, Condvar)>;
+    type HeldStage = Arc<Mutex<Option<(Gate, std::sync::mpsc::Receiver<()>)>>>;
+
     const HOUR: u32 = 3_600_000;
     const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -1743,7 +1747,7 @@ mod tests {
         schedule_changes: AtomicUsize,
     }
 
-    type ScheduleChangeGate = (Arc<(Mutex<bool>, Condvar)>, Mutex<std::sync::mpsc::Receiver<Result<(), CloudFailure>>>);
+    type ScheduleChangeGate = (Gate, Mutex<std::sync::mpsc::Receiver<Result<(), CloudFailure>>>);
 
     impl Default for Cloud {
         fn default() -> Self {
@@ -1777,9 +1781,7 @@ mod tests {
             *self.account_status.lock().unwrap() = balance_fen;
         }
 
-        fn hold_next_schedule_change(
-            &self,
-        ) -> (Arc<(Mutex<bool>, Condvar)>, std::sync::mpsc::Sender<Result<(), CloudFailure>>) {
+        fn hold_next_schedule_change(&self) -> (Gate, std::sync::mpsc::Sender<Result<(), CloudFailure>>) {
             let entered = Arc::new((Mutex::new(false), Condvar::new()));
             let (tx, rx) = std::sync::mpsc::channel();
             *self.schedule_change.lock().unwrap() = Some((Arc::clone(&entered), Mutex::new(rx)));
@@ -1932,7 +1934,7 @@ mod tests {
         /// It takes nothing more.
         is_full: Arc<AtomicBool>,
         cloud: Arc<[File; 2]>,
-        hold_pending_stage: Arc<Mutex<Option<(Arc<(Mutex<bool>, Condvar)>, std::sync::mpsc::Receiver<()>)>>>,
+        hold_pending_stage: HeldStage,
     }
 
     impl Disk {
@@ -1940,7 +1942,7 @@ mod tests {
             &self.cloud[usize::from(file == CloudStateFile::PendingRuns)]
         }
 
-        fn hold_next_pending_stage(&self) -> (Arc<(Mutex<bool>, Condvar)>, std::sync::mpsc::Sender<()>) {
+        fn hold_next_pending_stage(&self) -> (Gate, std::sync::mpsc::Sender<()>) {
             let entered = Arc::new((Mutex::new(false), Condvar::new()));
             let (tx, rx) = std::sync::mpsc::channel();
             *self.hold_pending_stage.lock().unwrap() = Some((Arc::clone(&entered), rx));

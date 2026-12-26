@@ -584,8 +584,7 @@ pub fn deliver_run_files(
         let read = || read_artifact(artifact);
         let spec = FileSpec { id: artifact.id(), name, descriptor };
         let bytes = FileBytes::Fetch { announced_sha256: artifact.sha256(), read: &read };
-        let step =
-            deliver_step(order, folder, spec, bytes, &mut claimed_in_run).map_or_else(|s| s, FileStep::Done);
+        let step = deliver_step(order, folder, spec, bytes, &mut claimed_in_run).map_or_else(|s| s, FileStep::Done);
         if let Some(stop) = absorb_step(step, &mut paths, &mut missing) {
             return RunDelivery { paths, missing, attempt: stop };
         }

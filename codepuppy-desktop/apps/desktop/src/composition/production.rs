@@ -1119,12 +1119,11 @@ mod tests {
                 components: Vec::new(),
                 grants: Vec::new(),
             };
-            db.finish(db.install_package_tx(&prepared, &install, at).unwrap(), at).unwrap();
             let config = PackageConfig {
                 options: BTreeMap::new(),
                 secrets: BTreeMap::from([(String::from("token"), Redacted::new(String::from("FAKE-prod-pkg")))]),
             };
-            db.finish(db.save_package_config(&pkg_key, &config, at).unwrap(), at).unwrap();
+            db.finish(db.install_package_with_config_tx(&prepared, &install, Some(&config), at).unwrap(), at).unwrap();
             let snapshot = db
                 .runtime_snapshot(&codepuppy_storage::packages_db::RuntimeSnapshotInputs {
                     plugin_data: composed.composition.layout.path(LayoutKey::Packages),

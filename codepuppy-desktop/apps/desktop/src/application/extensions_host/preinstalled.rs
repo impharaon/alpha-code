@@ -39,7 +39,7 @@ impl ExtensionsHost {
         let Some(folder) = self.services.preinstalled.clone() else { return };
         let Ok(RawReadOutcome::Bytes(seed)) = read_raw(&folder.join(MANIFEST)) else { return };
         let Ok(Seed { schema, packages }) = serde_json::from_slice(&seed) else { return };
-        if schema != SCHEMA || matches!(self.ledger, Ledger::Unavailable(_)) {
+        if schema != SCHEMA || self.store.is_unreadable() {
             return;
         }
         self.not_preinstalled.clear();

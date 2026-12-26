@@ -88,6 +88,12 @@ impl DesiredState {
     }
 }
 
+/// The content digest a committed package is identified by (its content tree, or its manifest
+/// digest for a linked package without a copied tree).
+pub fn content_of(package: &LedgerPackage) -> ContentDigest {
+    package.content.unwrap_or_else(|| ContentDigest::new(package.manifest_digest))
+}
+
 /// One component a package contributes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentRecord {

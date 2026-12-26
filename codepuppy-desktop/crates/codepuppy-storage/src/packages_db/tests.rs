@@ -1,7 +1,7 @@
 //! The ledger against a real SQLite WAL database on disk, including interrupted changes across reopen.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use codepuppy_account::{
@@ -1282,4 +1282,398 @@ fn open_package_secrets_enforces_spelling_cap_outage_and_single_batch_open() {
     let SecretOutcome::KeyStoreUnavailable { waiting, unreadable } = outcome else { panic!("expected unavailable") };
     assert_eq!(waiting.len(), 2);
     assert_eq!(unreadable.len(), 3);
+}
+
+#[test]
+fn recovery_after_update_files_written_before_commit_keeps_old_version_and_sweeps_new_trees() {
+    let (_root, layout, hardening, db) = open("db-recover-update-files");
+    let mut v1 = install("pkg.alpha", LedgerScope::Global, 10);
+    let mut plugin_v1 = component(LedgerComponentKind::HostPlugin, "plug", 11);
+    plugin_v1.policy_resources_json = Some(String::from("{}"));
+    plugin_v1.runtime = Some(ContentDigest::new(digest(201)));
+    v1.components.push(plugin_v1);
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let v1_pkg_dir = layout.path(LayoutKey::Packages).join(digest(110).to_hex());
+    let v1_rt_dir = layout.path(LayoutKey::Runtime).join(digest(201).to_hex());
+    fs::create_dir_all(&v1_pkg_dir).unwrap();
+    fs::write(v1_pkg_dir.join("manifest.json"), b"v1").unwrap();
+    fs::create_dir_all(&v1_rt_dir).unwrap();
+    fs::write(v1_rt_dir.join("index.mjs"), b"v1").unwrap();
+    db.finish(db.install_package_tx(&prepared, &v1, AT).unwrap(), AT).unwrap();
+
+    // Update starts, writes new package & runtime trees, then dies before SQLite commits.
+    let prepared_v2 = db.begin(TxOp::Update, AT).unwrap();
+    let v2_staging = prepared_v2.staging_dir().to_path_buf();
+    let v2_pkg_dir = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
+    let v2_rt_dir = layout.path(LayoutKey::Runtime).join(digest(202).to_hex());
+    fs::write(v2_staging.join("staged"), b"v2").unwrap();
+    fs::create_dir_all(&v2_pkg_dir).unwrap();
+    fs::write(v2_pkg_dir.join("manifest.json"), b"v2").unwrap();
+    fs::create_dir_all(&v2_rt_dir).unwrap();
+    fs::write(v2_rt_dir.join("index.mjs"), b"v2").unwrap();
+    let tx_v2 = prepared_v2.tx_id().clone();
+    drop(db);
+
+    let db = reopen(&layout, &hardening);
+    let report = db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(report.aborted, vec![tx_v2.clone()]);
+    assert!(report.pending.is_empty());
+    assert_eq!(tx_state(&db, &tx_v2), "aborted");
+    assert!(!v2_staging.exists() && !v2_pkg_dir.exists() && !v2_rt_dir.exists());
+    assert!(v1_pkg_dir.is_dir() && v1_rt_dir.is_dir());
+    let rows = db.installed_packages().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].generation, 1);
+}
+
+#[test]
+fn recovery_after_commit_before_old_trees_secrets_and_skills_went_sweeps_everything_old() {
+    let (_root, layout, hardening, db) = open("db-recover-before-sweep");
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let snapshot_manifest = |manifest: u8, rt: u8| {
+        let mut pkg = install("pkg.alpha", LedgerScope::Global, manifest);
+        pkg.manifest_json =
+            String::from(r#"{"id":"pkg.alpha","provider":"acme","name":"Alpha","entries":[],"secrets":[]}"#);
+        pkg.components = Vec::new();
+        let mut plugin = component(LedgerComponentKind::HostPlugin, "plug", rt);
+        plugin.policy_resources_json = Some(String::from("{}"));
+        plugin.runtime = Some(ContentDigest::new(digest(rt)));
+        pkg.components.push(plugin);
+        pkg
+    };
+    let v1 = snapshot_manifest(10, 201);
+    let v1_pkg_dir = layout.path(LayoutKey::Packages).join(digest(110).to_hex());
+    let v1_rt_dir = layout.path(LayoutKey::Runtime).join(digest(201).to_hex());
+    let old_skill_dir = layout.path(LayoutKey::EngineSkills).join("stale-pkg").join("stale-skill");
+    fs::create_dir_all(&v1_pkg_dir).unwrap();
+    fs::create_dir_all(&v1_rt_dir).unwrap();
+    fs::create_dir_all(&old_skill_dir).unwrap();
+    fs::write(old_skill_dir.join("SKILL.md"), b"stale").unwrap();
+    let p1 = db.begin(TxOp::Install, AT).unwrap();
+    let s1_cfg = config(&[], &[("token", "FAKE-s1")]);
+    db.finish(db.install_package_with_config_tx(&p1, &v1, Some(&s1_cfg), AT).unwrap(), AT).unwrap();
+    let s1_path: PathBuf = db.with_connection(|c| {
+        PathBuf::from(
+            c.query_row("SELECT credential_path FROM package_secrets WHERE secret_id = 'token'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+        )
+    });
+
+    // 1. Update commits v2 row, then process dies before publish/sweep/finish.
+    let v2 = snapshot_manifest(20, 202);
+    let v2_pkg_dir = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
+    let v2_rt_dir = layout.path(LayoutKey::Runtime).join(digest(202).to_hex());
+    fs::create_dir_all(&v2_pkg_dir).unwrap();
+    fs::create_dir_all(&v2_rt_dir).unwrap();
+    let p2 = db.begin(TxOp::Update, AT).unwrap();
+    let p2_staging = p2.staging_dir().to_path_buf();
+    let committed_v2 = db.install_package_tx(&p2, &v2, AT).unwrap();
+    let tx_v2 = committed_v2.tx_id().clone();
+    drop(committed_v2);
+    drop(db);
+
+    let db = reopen(&layout, &hardening);
+    let report = db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(report.pending.len(), 1);
+    let snap = db
+        .runtime_snapshot(&RuntimeSnapshotInputs {
+            plugin_data: layout.path(LayoutKey::Packages),
+            platform: None,
+            trust_prompt_version: 1,
+            unavailable_entries: &std::collections::HashSet::new(),
+        })
+        .unwrap();
+    db.sweep_skills(&snap);
+    for pending in report.pending {
+        db.finish(pending, AT).unwrap();
+    }
+    assert_eq!(tx_state(&db, &tx_v2), "done");
+    assert!(!v1_pkg_dir.exists() && !v1_rt_dir.exists() && !old_skill_dir.exists() && !p2_staging.exists());
+    assert!(v2_pkg_dir.is_dir() && v2_rt_dir.is_dir());
+
+    // 2. Config save commits secret2, then process dies before finish (old secret1 still on disk).
+    let committed_cfg = db.save_package_config(&alpha, &config(&[], &[("token", "FAKE-s2")]), AT).unwrap();
+    let tx_cfg = committed_cfg.tx_id().clone();
+    let cfg_staging = layout.path(LayoutKey::Staging).join(tx_cfg.as_str());
+    drop(committed_cfg);
+    drop(db);
+
+    let db = reopen(&layout, &hardening);
+    let report = db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(report.pending.len(), 1);
+    for pending in report.pending {
+        db.finish(pending, AT).unwrap();
+    }
+    assert!(!s1_path.exists() && !cfg_staging.exists());
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-s2"))]);
+
+    // 3. Uninstall commits row deletion, then process dies before sweep/finish.
+    let skill_dir = layout.path(LayoutKey::EngineSkills).join("pkg-gone").join("skill-gone");
+    fs::create_dir_all(&skill_dir).unwrap();
+    let committed_rm = db.uninstall_package_tx(&alpha, AT).unwrap();
+    drop(committed_rm);
+    drop(db);
+
+    let db = reopen(&layout, &hardening);
+    let report = db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(report.pending.len(), 1);
+    let snap = db
+        .runtime_snapshot(&RuntimeSnapshotInputs {
+            plugin_data: layout.path(LayoutKey::Packages),
+            platform: None,
+            trust_prompt_version: 1,
+            unavailable_entries: &std::collections::HashSet::new(),
+        })
+        .unwrap();
+    db.sweep_skills(&snap);
+    for pending in report.pending {
+        db.finish(pending, AT).unwrap();
+    }
+    assert!(db.installed_packages().unwrap().is_empty());
+    assert!(!v2_pkg_dir.exists() && !v2_rt_dir.exists() && !skill_dir.exists());
+    assert_eq!(credential_files(&layout), 0);
+}
+
+#[test]
+fn child_kill_between_install_and_secret_save_helper() {
+    use std::io::Write;
+    let Ok(root_dir) = std::env::var("CP_CUSTODY_KILL_ROOT") else { return };
+    let mode = std::env::var("CP_CUSTODY_KILL_MODE").unwrap_or_default();
+    let layout = codepuppy_contracts::layout::DataRootLayout {
+        channel: codepuppy_contracts::layout::BuildChannel::Dev,
+        root: codepuppy_contracts::layout::DataRoot::new(PathBuf::from(root_dir)).unwrap(),
+    };
+    let layout = crate::layout::resolve_data_layout(&layout).unwrap();
+    let hardening = Arc::new(Counting::default());
+    let db = PackagesDb::open_with_sealer(&layout, hardening, test_sealer()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let cfg = config(&[("fp", r#""v2""#)], &[("token", "FAKE-child-secret-v2")]);
+    let signal_and_wait = || {
+        let mut out = std::io::stdout();
+        writeln!(out, "READY").unwrap();
+        out.flush().unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+    };
+    match mode.as_str() {
+        "single-tx-before-commit" => {
+            let prepared = db.begin(TxOp::Install, AT).unwrap();
+            let _staged = db.stage_secrets(&prepared, &alpha, &cfg).unwrap();
+            signal_and_wait();
+        }
+        "single-tx-after-commit" => {
+            let prepared = db.begin(TxOp::Install, AT).unwrap();
+            let _committed = db
+                .install_package_with_config_tx(
+                    &prepared,
+                    &install("pkg.alpha", LedgerScope::Global, 20),
+                    Some(&cfg),
+                    AT,
+                )
+                .unwrap();
+            signal_and_wait();
+        }
+        _ => {}
+    }
+}
+
+fn spawn_and_kill_child(root: &Path, mode: &str) {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .args(["--exact", "packages_db::tests::child_kill_between_install_and_secret_save_helper", "--nocapture"])
+        .env("CP_CUSTODY_KILL_ROOT", root)
+        .env("CP_CUSTODY_KILL_MODE", mode)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "child exited before signaling READY ({mode})");
+        if line.trim() == "READY" {
+            break;
+        }
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "child must have been killed by SIGKILL ({mode})");
+}
+
+#[test]
+fn a_child_killed_during_atomic_install_with_secrets_leaves_either_both_or_neither() {
+    // 1. Fresh install killed after staging sealed secret files and before SQLite commits -> NEITHER.
+    let (root_a, layout_a, hardening_a, db_a) = open("db-child-kill-fresh-before");
+    drop(db_a);
+    spawn_and_kill_child(&root_a.0, "single-tx-before-commit");
+    let db_a = reopen(&layout_a, &hardening_a);
+    let report = db_a.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(report.aborted.len(), 1);
+    assert!(report.pending.is_empty());
+    assert!(db_a.installed_packages().unwrap().is_empty());
+    assert_eq!(credential_files(&layout_a), 0);
+    assert_eq!(saved(&db_a), (Vec::new(), Vec::new()));
+
+    // 2. Fresh install killed right after SQLite commits (before finish) -> BOTH package and secret.
+    let (root_b, layout_b, hardening_b, db_b) = open("db-child-kill-fresh-after");
+    drop(db_b);
+    spawn_and_kill_child(&root_b.0, "single-tx-after-commit");
+    let db_b = reopen(&layout_b, &hardening_b);
+    let report = db_b.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(report.pending.len(), 1);
+    for pending in report.pending {
+        db_b.finish(pending, AT).unwrap();
+    }
+    assert_eq!(db_b.installed_packages().unwrap().len(), 1);
+    assert_eq!(
+        saved(&db_b),
+        (
+            vec![(String::from("fp"), String::from(r#""v2""#))],
+            vec![(String::from("token"), String::from("FAKE-child-secret-v2"))],
+        )
+    );
+
+    // 3. Update (v1+s1 -> v2+s2) killed after staging v2 secrets and before commit -> v1 + s1 stay intact.
+    let (root_c, layout_c, hardening_c, db_c) = open("db-child-kill-update-before");
+    let p1 = db_c.begin(TxOp::Install, AT).unwrap();
+    let cfg_v1 = config(&[("fp", r#""v1""#)], &[("token", "FAKE-v1-secret")]);
+    db_c.finish(
+        db_c.install_package_with_config_tx(&p1, &install("pkg.alpha", LedgerScope::Global, 10), Some(&cfg_v1), AT)
+            .unwrap(),
+        AT,
+    )
+    .unwrap();
+    drop(db_c);
+    spawn_and_kill_child(&root_c.0, "single-tx-before-commit");
+    let db_c = reopen(&layout_c, &hardening_c);
+    let report = db_c.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(report.aborted.len(), 1);
+    assert_eq!(db_c.installed_packages().unwrap()[0].generation, 1);
+    assert_eq!(credential_files(&layout_c), 1);
+    assert_eq!(
+        saved(&db_c),
+        (
+            vec![(String::from("fp"), String::from(r#""v1""#))],
+            vec![(String::from("token"), String::from("FAKE-v1-secret"))],
+        )
+    );
+
+    // 4. Update whose secret sealing fails (key store unavailable) or conflicts keeps v1 + s1 untouched.
+    let (_root_d, layout_d, hardening_d) = root("db-update-seal-fail");
+    let sealer = TaggedSealer::new(0x7B);
+    let db_d = PackagesDb::open_with_sealer(&layout_d, hardening_d, sealer.clone()).unwrap();
+    db_d.recover_incomplete_transactions(AT).unwrap();
+    let p1 = db_d.begin(TxOp::Install, AT).unwrap();
+    db_d.finish(
+        db_d.install_package_with_config_tx(&p1, &install("pkg.alpha", LedgerScope::Global, 10), Some(&cfg_v1), AT)
+            .unwrap(),
+        AT,
+    )
+    .unwrap();
+    sealer.set_unavailable(true);
+    let p2 = db_d.begin(TxOp::Update, AT).unwrap();
+    let cfg_v2 = config(&[("fp", r#""v2""#)], &[("token", "FAKE-v2-secret")]);
+    assert_eq!(
+        db_d.install_package_with_config_tx(&p2, &install("pkg.alpha", LedgerScope::Global, 20), Some(&cfg_v2), AT),
+        Err(PackagesDbError::Storage(StorageFailure::KeyStoreUnavailable))
+    );
+    db_d.abort(&p2, AT).unwrap();
+    sealer.set_unavailable(false);
+    assert_eq!(db_d.installed_packages().unwrap()[0].generation, 1);
+    assert_eq!(credential_files(&layout_d), 1);
+    assert_eq!(
+        saved(&db_d),
+        (
+            vec![(String::from("fp"), String::from(r#""v1""#))],
+            vec![(String::from("token"), String::from("FAKE-v1-secret"))],
+        )
+    );
+}
+
+#[test]
+fn commit_package_files_writes_trees_row_and_secrets_in_one_order_and_aborts_on_error() {
+    let (_root, layout, _hardening, db) = open("db-commit-files");
+    let pkg = install("pkg.alpha", LedgerScope::Global, 10);
+    let tree_root = layout.path(LayoutKey::Packages).join(digest(110).to_hex());
+    let files = BTreeMap::from([
+        (String::from("manifest.json"), pkg.manifest_json.as_bytes().to_vec()),
+        (String::from("bin/tool"), b"#!/bin/sh\n".to_vec()),
+    ]);
+    let tree = PackageTree { root: tree_root.clone(), files: &files, programs: BTreeSet::from(["bin/tool"]) };
+    let mut marked = Vec::new();
+    let cfg = config(&[("mode", r#""fast""#)], &[("token", "FAKE-files-secret")]);
+    let committed = db
+        .commit_package_files(
+            &pkg,
+            &[tree],
+            Some(&cfg),
+            |path| {
+                marked.push(path.to_path_buf());
+                Ok(())
+            },
+            AT,
+        )
+        .unwrap();
+    assert_eq!(marked, vec![tree_root.join("bin/tool")]);
+    assert!(tree_root.join("manifest.json").is_file());
+    db.finish(committed, AT).unwrap();
+    let rows = db.installed_packages().unwrap();
+    assert_eq!(content_of(&rows[0]), ContentDigest::new(digest(110)));
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-files-secret"))]);
+
+    // A failing executable hook aborts the prepared tx and leaves prior rows & secrets intact.
+    let pkg_v2 = install("pkg.alpha", LedgerScope::Global, 20);
+    let v2_root = layout.path(LayoutKey::Packages).join(digest(120).to_hex());
+    let tree_v2 = PackageTree { root: v2_root, files: &files, programs: BTreeSet::from(["bin/tool"]) };
+    let cfg_v2 = config(&[], &[("token", "FAKE-v2-fail")]);
+    let err = db
+        .commit_package_files(
+            &pkg_v2,
+            &[tree_v2],
+            Some(&cfg_v2),
+            |_| Err(io::Error::from(ErrorKind::PermissionDenied)),
+            AT,
+        )
+        .unwrap_err();
+    assert!(matches!(err, PackageCommitError::FilesUnwritten(_)));
+    assert_eq!(db.installed_packages().unwrap()[0].generation, 1);
+    assert_eq!(saved(&db).1, vec![(String::from("token"), String::from("FAKE-files-secret"))]);
+}
+
+#[test]
+fn ledger_consents_and_marks_implement_extension_ports_durably() {
+    use codepuppy_extensions::catalog_trust::{CatalogStorePort, SignedDocument};
+    use codepuppy_extensions::skill_consent::{SkillConsentLedger, SkillKey, SkillScope};
+
+    let (_root, _layout, _hardening, db) = open("db-ports");
+    let key = SkillKey { scope: SkillScope::Global, server: String::from("docs"), uri: String::from("skill://a") };
+    let empty = LedgerConsents::new(None, AT);
+    assert_eq!(empty.consented(&key), Ok(None));
+    assert_eq!(empty.record(&key, &digest(9)), Err(PackagesDbError::InvalidInput));
+
+    let consents = LedgerConsents::new(Some(&db), AT);
+    assert_eq!(consents.consented(&key), Ok(None));
+    consents.record(&key, &digest(9)).unwrap();
+    assert_eq!(consents.consented(&key), Ok(Some(digest(9))));
+    consents.withdraw(&key).unwrap();
+    assert_eq!(consents.consented(&key), Ok(None));
+
+    let marks = LedgerMarks::new(&db, AT);
+    let trust_doc = |seq: u64| {
+        let body = format!(
+            r#"{{"schema":"codepuppy.catalog.trust.v1","sequence":{seq},"publishedAt":"2025-12-21T00:00:00.000Z","expires":"2026-12-21T00:00:00.000Z","keyId":"key-1","keys":[],"revokedTargets":[]}}"#
+        );
+        SignedDocument { body: body.into_bytes(), signature_hex: String::from("00") }
+    };
+    marks.persist_trust(&trust_doc(2)).unwrap();
+    assert_eq!(marks.refused(), None);
+    assert!(marks.persist_trust(&trust_doc(1)).is_err());
+    assert_eq!(marks.refused(), Some(PackagesDbError::ChannelRollback));
 }

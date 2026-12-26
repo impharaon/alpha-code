@@ -681,8 +681,8 @@ impl HostCore {
             next_due: None,
         };
         let project = new.project_in(self.chat_folder(window));
-        // Its runs stay with the model that new chats have now, whichever is chosen later.
-        let model = self.automation_model();
+        // 自动 stays None in the ledger and is resolved anew at every start; an explicit saved default is kept.
+        let model = saved_default(&self.settings.shared_snapshot());
         let options = TaskOptions { notify: new.notify, model, ..TaskOptions::default() };
         self.on_automation_page(window, |part| part.new_task().failure = None);
         if !self.begins(window, &Press::Make)? {

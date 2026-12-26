@@ -392,15 +392,17 @@ impl ScheduleTurn {
         self.0.watched().failed = Some(at);
     }
 
-    /// The run that is due waits for what an engine needs to know. Whether it has for so long that whoever
-    /// looks should read of it.
-    pub(crate) fn waits(&self, at: MonotonicInstant) -> bool {
+    /// The run that is due waits for prerequisites (account, balance, or models). Returns `(is_first, is_long)`:
+    /// `is_first` is true when this wait just began; `is_long` is true once it has lasted at least [`RETRY_AFTER`].
+    pub(crate) fn wait_state(&self, at: MonotonicInstant) -> (bool, bool) {
         let mut watched = self.0.watched();
-        let is_long = rested(at, Some(*watched.waits.get_or_insert(at)), RETRY_AFTER);
+        let is_first = watched.waits.is_none();
+        let since = *watched.waits.get_or_insert(at);
+        let is_long = rested(at, Some(since), RETRY_AFTER);
         if is_long {
             watched.waits = Some(at);
         }
-        is_long
+        (is_first, is_long)
     }
 
     /// It has all that and asks for its engine.
@@ -559,12 +561,9 @@ impl AutomationHost {
         }
     }
 
-    /// Attaches the host clock so `reload` and unread views always read the real timezone instead of
-    /// falling back to UTC+0.
+    /// Stores the host clock for off-thread zone reads (`restore`, `reload`, `read_zone`);
+    /// never reads the timezone on the drawing thread.
     pub(crate) fn attach_clock(&mut self, clock: Arc<dyn ClockPort>) {
-        if self.zone.is_none() {
-            self.refresh_zone(clock.as_ref());
-        }
         self.clock = Some(clock);
     }
 
@@ -594,9 +593,9 @@ impl AutomationHost {
     }
 
     /// Works out when the application has to be there, after the automations or the clock on the wall
-    /// changed.
+    /// changed. Before the ledger was read nobody knows what is due, so nothing is registered yet.
     fn plan_wakes(&mut self) {
-        let Some(zone) = self.zone.as_ref() else {
+        let Some(zone) = self.zone.as_ref().filter(|_| self.is_read) else {
             self.wakes = None;
             return;
         };
@@ -803,11 +802,10 @@ impl AutomationHost {
         let Question { staged, workspace_directory, .. } = question.clone();
         self.questions.push(UnattendedRun { staged, workspace_directory });
         let asked = self.by_hand(ids, clock, |service, ctx| {
+            let model =
+                question.model.clone().or_else(|| ctx.unattended.default_model()).ok_or(DomainError::InvalidState)?;
             let engine = ctx.unattended.confirm(&service.unattended()).ok_or(DomainError::UnattendedUnconfirmed)?;
-            let resolved = Question {
-                model: question.model.clone().or_else(|| ctx.unattended.default_model()),
-                ..question.clone()
-            };
+            let resolved = Question { model: Some(model), ..question.clone() };
             match engine.ask(&resolved) {
                 Err(MutationFailure::Definite { .. }) => Err(DomainError::InvalidState),
                 // Without an answer it is looked up.
@@ -1087,6 +1085,9 @@ impl AutomationView {
     /// Reads the clock and this copy only. After a sleep, a jump of the wall clock or when `woke`,
     /// runs are looked up and a failed start is tried again at once.
     pub(crate) fn take_turn(&self, clock: &dyn ClockPort, woke: bool) -> Option<(ScheduleTurn, ScheduleNeed)> {
+        if !self.is_read {
+            return None;
+        }
         let service = self.service.as_ref().ok()?;
         let now = clock.monotonic();
         let mut watched = self.watch.watched();
@@ -1149,10 +1150,9 @@ impl AutomationView {
         self.service.as_ref().is_ok_and(AutomationService::has_unfinished)
     }
 
-    /// The clock on the wall, as it was read last.
-    pub(crate) fn zone(&self) -> &LocalZone {
-        static UTC: LocalZone = LocalZone::fixed(0);
-        self.zone.as_ref().unwrap_or(&UTC)
+    /// The clock on the wall, as it was read last; `None` until read from a real clock.
+    pub(crate) fn zone(&self) -> Option<&LocalZone> {
+        self.zone.as_ref()
     }
 
     /// The cloud jobs unfinished runs wait for.

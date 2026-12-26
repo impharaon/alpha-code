@@ -299,9 +299,7 @@ pub trait UnattendedRunsPort: Send + Sync {
     }
     /// The model for an automation without a model of its own (`自动`), resolved by `codepuppy-models`
     /// so an engine fallback never crosses to another payer.
-    fn default_model(&self) -> Option<EngineModelRef> {
-        None
-    }
+    fn default_model(&self) -> Option<EngineModelRef>;
 }
 
 /// The automation state document. The storage adapter decides its file.

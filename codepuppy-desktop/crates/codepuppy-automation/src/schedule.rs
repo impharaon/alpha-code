@@ -120,12 +120,32 @@ impl ScheduleSpec {
 }
 
 /// The first whole minute after `after_ms` at which the clock on the wall reaches a time of `cron`.
-/// Each calendar wall time maps to one UTC instant: on fall-back, repeated wall times below the
-/// high-water mark already passed are skipped; on spring-forward, times inside the missing gap run
-/// once at the transition instant.
+///
+/// Expressions with one fixed time of day (`Cron::time().is_some()`) fire once per calendar day across
+/// DST transitions: repeated fall-back wall times below the high-water mark are skipped, and a time
+/// inside a spring-forward gap fires once at the transition instant. Every other expression follows
+/// the wall clock span by span: a repeated hour counts twice and a skipped hour is left out.
 fn next_on_the_wall(cron: &Cron, after_ms: i64, zone: &LocalZone) -> Option<i64> {
     let mut cursor = after_ms.div_euclid(MINUTE_MS).checked_add(1)?.checked_mul(MINUTE_MS)?;
     let limit = cursor.checked_add(SEARCH_LIMIT_MS)?;
+    if cron.time().is_none() {
+        while cursor < limit {
+            let (offset, until) = zone.span(cursor);
+            let end = until.map_or(limit, |until| until.min(limit));
+            if cursor < end {
+                let local_from = cursor.checked_add(offset)?;
+                let local_until = end.checked_add(offset)?;
+                if let Some(local) = cron.first_within(local_from, local_until) {
+                    return Some(local - offset);
+                }
+            }
+            let Some(next) = until.filter(|next| *next < limit) else {
+                break;
+            };
+            cursor = next;
+        }
+        return None;
+    }
     let mut span_index = zone.transition_index_from(cursor);
     let mut seen_wall = zone.seen_wall_before(span_index);
     while cursor < limit {

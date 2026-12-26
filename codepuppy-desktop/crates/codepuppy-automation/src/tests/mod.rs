@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use codepuppy_contracts::entities::{
     AccountId, AutomationId, CanonicalDirectory, MessageId, PreviewResourceRef, StagedPromptRef, TurnId,
 };
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
@@ -91,7 +92,6 @@ enum Item {
 }
 
 /// A session inbox model: admitted items, the turns they started, and every call made.
-#[derive(Default)]
 pub(crate) struct ModelEngine {
     items: Mutex<HashMap<MessageId, Item>>,
     /// What it answers every run.
@@ -121,11 +121,47 @@ pub(crate) struct ModelEngine {
     pub has_taken_back: AtomicBool,
     /// Who is signed in right now in the test environment.
     account: Mutex<Option<AccountId>>,
+    /// The resolved default model for `自动` automations.
+    default_model: Mutex<Option<EngineModelRef>>,
+}
+
+impl Default for ModelEngine {
+    fn default() -> Self {
+        Self {
+            items: Mutex::default(),
+            answer: Mutex::default(),
+            stage_script: Mutex::default(),
+            stages: Mutex::default(),
+            steers: AtomicUsize::default(),
+            cancels: AtomicUsize::default(),
+            probes: AtomicUsize::default(),
+            executions: AtomicUsize::default(),
+            unreachable_probes: AtomicUsize::default(),
+            steer_ignored: AtomicBool::default(),
+            steer_receipt_lost: AtomicBool::default(),
+            cancel_lost: AtomicBool::default(),
+            known: Mutex::default(),
+            ended: AtomicUsize::default(),
+            attended: AtomicUsize::default(),
+            unconfirmed_lists: AtomicUsize::default(),
+            ends_before_steer: Mutex::default(),
+            has_taken_back: AtomicBool::default(),
+            account: Mutex::default(),
+            default_model: Mutex::new(Some(EngineModelRef {
+                provider_id: ProviderId::new("test-byok").unwrap(),
+                model_id: ModelId::new("test-model").unwrap(),
+            })),
+        }
+    }
 }
 
 impl ModelEngine {
     pub fn set_account(&self, account: Option<AccountId>) {
         *self.account.lock().unwrap() = account;
+    }
+
+    pub fn set_default_model(&self, model: Option<EngineModelRef>) {
+        *self.default_model.lock().unwrap() = model;
     }
     pub fn script_stage(&self, script: StageScript) {
         self.stage_script.lock().unwrap().push_back(script);
@@ -219,6 +255,10 @@ impl UnattendedRunsPort for ModelEngine {
 
     fn current_account(&self) -> Option<AccountId> {
         self.account.lock().unwrap().clone()
+    }
+
+    fn default_model(&self) -> Option<EngineModelRef> {
+        self.default_model.lock().unwrap().clone()
     }
 }
 

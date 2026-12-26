@@ -685,6 +685,95 @@ fn what_an_account_asked_for_is_made_for_nobody_else_and_does_not_go_on_without_
     assert_eq!(asked_by(&world, "DELETE /v1/cloud/schedules/sch_2"), Vec::<String>::new());
     assert_eq!((kept(&world).len(), tasks(&host).len()), (2, 1), "{:?}", changes(&world));
     assert!(reads(&rt, &said(&rt, Message::AccountChanged)), "{:?}", page(&rt));
+
+    // When acct_b returns, its own new sign-in looks up the unheard schedule and takes it back,
+    // leaving zero leftover schedules in the cloud.
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    assert_eq!(
+        asked_by(&world, "DELETE /v1/cloud/schedules/sch_2"),
+        vec![String::from("acct_b")],
+        "acct_b must remove its leftover schedule with its new sign-in on return"
+    );
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", changes(&world));
+}
+
+#[test]
+fn unheard_schedule_runs_are_tidied_or_shown_when_account_returns() {
+    let world = World::new("cloud-unheard-runs");
+    let (host, mut rt) = opened_on(&world);
+    // acct_a makes one local task we will later try to move to cloud while leaving.
+    make(&mut rt, DAILY, false);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 1));
+
+    // 1. Orphan schedule from an interrupted create under acct_b fires a running job before acct_b returns.
+    account_becomes(&world, &mut rt, "acct_b");
+    press(&mut rt, NEW_KEY);
+    fill(&mut rt, TextInput::Sentence.key(), "每天 20 点检查备份");
+    press(&mut rt, PLACE_CLOUD);
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/new-create");
+    gate.wait_entered(1);
+    account_becomes(&world, &mut rt, "acct_c");
+    gate.open();
+    assert_eq!(gate.overstayed(), 0);
+    settled(&mut rt);
+    assert_eq!(kept(&world).len(), 1);
+    let orphan_schedule = kept(&world)[0]["id"].as_str().unwrap().to_owned();
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((orphan_schedule.clone(), String::from("job_orphan_1"), NOW + 60_000));
+        state.jobs.insert(String::from("job_orphan_1"), json!("running"));
+    }
+
+    // acct_b returns -> look() stops the running orphan job AND deletes the orphan schedule.
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    assert_eq!(
+        asked_by(&world, "POST /v1/cloud/jobs/job_orphan_1/cancel"),
+        vec![String::from("acct_b")],
+        "running job of an unknown/orphan schedule must be cancelled instead of dropped"
+    );
+    assert_eq!(
+        asked_by(&world, &format!("DELETE /v1/cloud/schedules/{orphan_schedule}")),
+        vec![String::from("acct_b")],
+        "orphan schedule must be deleted when its account returns"
+    );
+    assert_eq!(kept(&world).len(), 0, "{:?}", changes(&world));
+
+    // 2. Existing local task whose move-to-cloud was interrupted by account switch fires a completed job:
+    //    when acct_b returns, look() records/shows that run on the local task AND deletes the unwanted schedule.
+    press(&mut rt, &task_key(&tasks(&host)[0].id));
+    press(&mut rt, "automation/tab#2");
+    let gate = holds_changes(&world);
+    press_only(&mut rt, PLACE_CLOUD);
+    gate.wait_entered(1);
+    account_becomes(&world, &mut rt, "acct_c");
+    gate.open();
+    assert_eq!(gate.overstayed(), 0);
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world)), (1, None));
+    let moved_schedule = kept(&world)[0]["id"].as_str().unwrap().to_owned();
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((moved_schedule.clone(), String::from("job_local_1"), NOW + 120_000));
+        state.jobs.insert(
+            String::from("job_local_1"),
+            json!({
+                "kind": "research", "question": "news", "searchBackend": "native", "subQuestions": ["q"],
+                "finalAnswer": "Unheard run answer.", "citations": [],
+            }),
+        );
+    }
+
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    let cloud_runs = written(&world)["cloudRuns"].as_array().cloned().unwrap_or_default();
+    assert!(
+        cloud_runs.iter().any(|run| run["job"] == json!("job_local_1")),
+        "run fired by unheard schedule of a local task must be recorded and shown instead of dropped: {cloud_runs:?}"
+    );
+    assert_eq!(kept(&world).len(), 0, "unwanted cloud schedule for local task must be removed on return");
 }
 
 /// The cloud makes the next schedule, and for a while nobody hears of it: neither the answer nor what it has.

@@ -186,9 +186,12 @@ pub(super) struct AutomationScope {
     ending: Vec<StagedPromptRef>,
     /// What the user changes of them, one at a time for each.
     changes: Changes,
-    /// Those the cloud was asked to start for an account, without an answer: it may do so by now, and nobody knows of
-    /// that.
+    /// Those the cloud was asked to start for an account, without a confirmed outcome yet: recorded BEFORE
+    /// sending and kept across unclear ends so the originating account can look them up on return.
     unheard: Vec<(AccountId, AutomationId)>,
+    /// Cloud schedule creations currently in flight on `LaneName::Cloud`, excluded from background tidy-up
+    /// until they settle or are lost.
+    in_flight_cloud_makes: Vec<(AccountId, AutomationId)>,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -253,8 +256,8 @@ pub(super) enum AutomationEffect {
     ShowReport { window: WindowId, report: PreviewResourceRef },
     /// Show what became of a run in a window that was asked for it.
     ShowRun { window: WindowId, run: AutomationRunId },
-    /// End a schedule of the cloud that no automation has, at the desk it was made at: that of one that could
-    /// not be written, or whose account has left.
+    /// End a schedule of the cloud that no automation has, at the desk it was made at while that account is
+    /// still current.
     EndSchedule(Arc<CloudDesk>, CloudScheduleId),
     /// Put on record that what was due then got no engine, and why.
     NotStarted(UtcTimestamp, RunFailureReason),
@@ -275,8 +278,42 @@ impl AutomationScope {
             ending: Vec::new(),
             changes: Changes::default(),
             unheard: Vec::new(),
+            in_flight_cloud_makes: Vec::new(),
             ids,
             clock,
+        }
+    }
+
+    pub(super) fn note_unheard(&mut self, entry: (AccountId, AutomationId)) {
+        if !self.unheard.contains(&entry) {
+            self.unheard.push(entry);
+        }
+    }
+
+    pub(super) fn finish_cloud_make(&mut self, entry: Option<&(AccountId, AutomationId)>) {
+        if let Some(entry) = entry
+            && let Some(pos) = self.in_flight_cloud_makes.iter().position(|kept| kept == entry)
+        {
+            self.in_flight_cloud_makes.remove(pos);
+        }
+    }
+
+    pub(super) fn forget_unheard(&mut self, entry: &(AccountId, AutomationId), effects: &mut Effects) {
+        self.unheard.retain(|kept| kept != entry);
+        let (acc, id) = entry.clone();
+        let job = AutomationJob::unasked(move |host, ids, clock| {
+            host.in_ledger(ids, clock, |service, ctx| service.clear_unheard_cloud_makes(&acc, &[id], ctx))
+        });
+        effects.go_on(self.job(job, None));
+    }
+
+    fn merge_persisted_unheard(&mut self) {
+        if let Some(service) = self.view.service() {
+            for entry in service.unheard_cloud_makes() {
+                if !self.unheard.contains(entry) {
+                    self.unheard.push(entry.clone());
+                }
+            }
         }
     }
 
@@ -298,6 +335,7 @@ impl AutomationScope {
     fn read_back(&mut self) {
         let view = self.lock().view();
         self.view = view;
+        self.merge_persisted_unheard();
         self.prune_cached_reports();
     }
 
@@ -455,6 +493,7 @@ impl HostCore {
             let settle: Settle<AutomationScope> = Box::new(move |own, standing, effects| {
                 if standing.is_current() {
                     own.view = view;
+                    own.merge_persisted_unheard();
                 }
                 for window in own.windows() {
                     if let Some(run) = own.window(window).and_then(|part| part.awaited_run.take()) {
@@ -676,6 +715,27 @@ impl HostCore {
         self.submit(Job::on(LaneName::Automation, work)).is_ok()
     }
 
+    /// Whether the signed-in account's balance has been verified (signed-out needs no fetch).
+    fn account_balance_known(&self) -> bool {
+        self.account.service().is_none_or(|service| account_binding::facts(&service.snapshot()).verified)
+    }
+
+    /// Whether an unattended scheduled start depends on knowing the signed-in account's balance
+    /// before choosing between platform and own-key models.
+    fn unattended_awaits_balance(&self) -> bool {
+        if self.account_balance_known() {
+            return false;
+        }
+        let Some(service) = self.automation.view.service() else { return false };
+        let Some(zone) = self.automation.view.zone() else { return false };
+        let account = self.account.signed_in();
+        let Some(options) = service.next_starting_options(self.kernel.clock.as_ref(), zone, account.as_ref()) else {
+            return false;
+        };
+        let chosen = options.model.or_else(|| saved_default(&self.settings.shared_snapshot()));
+        chosen.is_none_or(|model| codepuppy_models::Payer::of(&model.provider_id) == codepuppy_models::Payer::Platform)
+    }
+
     /// Hands the next turn of the schedule to the background, when there is something to do.
     fn poll_schedule(&mut self, woke: bool) -> bool {
         // What is due is the business of the one process of the data root.
@@ -691,13 +751,28 @@ impl HostCore {
         }
         let (starts, at) = (need == ScheduleNeed::Start, self.kernel.clock.now_utc());
         let knows_the_account = need == ScheduleNeed::Ledger || self.start.account_known();
-        // An engine is not started signed out only because nobody looked who is signed in, and it finds the
-        // models of the user, as one that starts for a chat does. What is due stays due.
-        if !knows_the_account || (starts && !self.models.is_known()) {
-            if starts && turn.waits(self.kernel.clock.monotonic()) {
+        let awaits_balance = starts && knows_the_account && self.unattended_awaits_balance();
+        // An engine is not started signed out only because nobody looked who is signed in, nor while
+        // the signed-in account's balance is still unknown (which would prematurely spend the user's
+        // own key), and it finds the models of the user, as one that starts for a chat does.
+        if !knows_the_account || awaits_balance || (starts && !self.models.is_known()) {
+            let (is_first, is_long) =
+                if starts { turn.wait_state(self.kernel.clock.monotonic()) } else { (false, false) };
+            if is_long {
                 self.record_unstarted(at, RunFailureReason::NotStarted);
             }
-            return if knows_the_account { self.look_which_models_there_are() } else { self.look_who_is_signed_in() };
+            return if !knows_the_account {
+                self.look_who_is_signed_in()
+            } else if awaits_balance {
+                if (is_first || is_long) && !self.is_reading_account_status() {
+                    self.look_at_account();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                self.look_which_models_there_are()
+            };
         }
         if starts {
             turn.asks();
@@ -1644,7 +1719,6 @@ mod tests {
     }
 
     /// The cloud: accepts every job under the next scripted name, and says how far each one is.
-    #[derive(Default)]
     struct Cloud {
         names: Mutex<VecDeque<CloudJobId>>,
         /// `status` as the platform spells it; a job nobody moved is queued.
@@ -1653,6 +1727,23 @@ mod tests {
         asked: AtomicUsize,
         /// The jobs it was told to stop, each time.
         stopped: Mutex<Vec<CloudJobId>>,
+        /// Balance (in fen) answered for `AccountStatus`; `None` simulates unreachable.
+        account_status: Mutex<Option<i64>>,
+        /// How often `AccountStatus` was requested.
+        status_asked: AtomicUsize,
+    }
+
+    impl Default for Cloud {
+        fn default() -> Self {
+            Self {
+                names: Mutex::default(),
+                phases: Mutex::default(),
+                asked: AtomicUsize::new(0),
+                stopped: Mutex::default(),
+                account_status: Mutex::new(Some(100_000)),
+                status_asked: AtomicUsize::new(0),
+            }
+        }
     }
 
     impl Cloud {
@@ -1667,11 +1758,35 @@ mod tests {
         fn asked(&self) -> usize {
             self.asked.load(Ordering::SeqCst)
         }
+
+        fn set_account_status(&self, balance_fen: Option<i64>) {
+            *self.account_status.lock().unwrap() = balance_fen;
+        }
     }
 
     impl CloudTransportPort for Cloud {
         fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
             match request.route() {
+                CloudRoute::AccountStatus => {
+                    self.status_asked.fetch_add(1, Ordering::SeqCst);
+                    let Some(balance_fen) = *self.account_status.lock().unwrap() else {
+                        return Err(MutationFailure::Ambiguous {
+                            correlation_id: String::from("status"),
+                            cause: AmbiguousCause::Transport,
+                        });
+                    };
+                    let active = balance_fen >= 0;
+                    let body = serde_json::json!({
+                        "schema_version": 1,
+                        "account": {
+                            "suspended": false,
+                            "plan": { "status": if active { "active" } else { "none" }, "tier": if active { "member" } else { "free" } },
+                            "wallet": { "balance_fen": balance_fen, "available_fen": balance_fen },
+                            "admission": { "ok": active },
+                        }
+                    });
+                    Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+                }
                 CloudRoute::JobDispatch => {
                     Ok(CloudAnswer::Accepted { job: self.names.lock().unwrap().pop_front().expect("a scripted job") })
                 }
@@ -1695,6 +1810,10 @@ mod tests {
                     });
                     Ok(CloudAnswer::Body(body.to_string().into_bytes()))
                 }
+                CloudRoute::AccountOverview | CloudRoute::ArchiveKeywords => Err(MutationFailure::Ambiguous {
+                    correlation_id: String::from("unused"),
+                    cause: AmbiguousCause::Transport,
+                }),
                 route => panic!("nothing here asks for {route:?}"),
             }
         }
@@ -1809,6 +1928,8 @@ mod tests {
         ids: Arc<SequentialIdMint>,
         engines: Arc<Engines>,
         cloud: Arc<Cloud>,
+        platform_catalog: bool,
+        default_model: bool,
     }
 
     impl World {
@@ -1824,7 +1945,19 @@ mod tests {
                 ids: Arc::default(),
                 engines: Arc::default(),
                 cloud: Arc::default(),
+                platform_catalog: false,
+                default_model: true,
             }
+        }
+
+        fn with_platform_catalog(mut self) -> Self {
+            self.platform_catalog = true;
+            self
+        }
+
+        fn without_default_model(mut self) -> Self {
+            self.default_model = false;
+            self
         }
 
         /// This process as the one of the data root, once the desktop before has gone.
@@ -1875,8 +2008,48 @@ mod tests {
             let at_rest = FileRegistrationSource::new(&composition.layout, EngineGeneration::new(1));
             environment.registration = Some(Box::new(LazyRegistration::new(Arc::clone(&engine), Box::new(at_rest))));
             environment.engine = Some(engine.clone());
-            let config = crate::bootstrap::launch_config(self.workspace).unwrap();
+            let mut config = crate::bootstrap::launch_config(self.workspace).unwrap();
+            if self.default_model {
+                let byok_provider = ProviderId::new("deepseek-byok").unwrap();
+                config.catalog.configured_providers.push(byok_provider.clone());
+                config.catalog.local_keyed_byok_providers.push(byok_provider.clone());
+                let mut registered = self.engines.inbox.registered_models.lock().unwrap();
+                if registered.is_empty() {
+                    registered.push(EngineModelRef {
+                        provider_id: byok_provider,
+                        model_id: ModelId::new("deepseek-chat").unwrap(),
+                    });
+                }
+            }
+            if self.platform_catalog {
+                use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
+                let default_id = ModelId::new("deepseek-v4-flash").unwrap();
+                config.catalog.platform_provider_id = Some(ProviderId::new("codepuppy").unwrap());
+                config.catalog.catalog = Some(ModelCatalog {
+                    default_platform_model: Some(default_id.clone()),
+                    platform_models: vec![CatalogModel {
+                        id: default_id,
+                        name: String::from("DeepSeek V4 Flash"),
+                        variants: Vec::new(),
+                    }],
+                    byok_providers: config
+                        .catalog
+                        .catalog
+                        .take()
+                        .map(|existing| existing.byok_providers)
+                        .unwrap_or_default(),
+                });
+            }
             let host = composition.desktop_host(config, environment);
+            if self.default_model
+                && !composition.layout.path(LayoutKey::ByokKeys).exists()
+                && let Some(account) = host.account_service()
+            {
+                let _ = account.apply(codepuppy_account::Command::SetByokKey {
+                    provider: ProviderId::new("deepseek").unwrap(),
+                    api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-test-default")),
+                });
+            }
 
             let scheduled = engine.automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
             let automations =
@@ -3699,6 +3872,8 @@ mod tests {
                 summary: None,
                 was_sign_in_unreadable: false,
                 account: None,
+                from_other_clock: false,
+                by_hand: false,
             }));
         }
         *world.disk.automations.lock().unwrap() = Some(serde_json::to_vec(&document).unwrap());
@@ -4792,7 +4967,7 @@ mod tests {
         rest(&host);
         let now = world.clock.now_utc();
         assert_eq!(
-            host.core.borrow().automations().zone().offset_minutes(now),
+            host.core.borrow().automations().zone().unwrap().offset_minutes(now),
             480,
             "a damaged ledger must not leave the host zone at UTC+0"
         );
@@ -4810,7 +4985,7 @@ mod tests {
             core.automations_cleared(view);
         }
         assert_eq!(
-            host.core.borrow().automations().zone().offset_minutes(now),
+            host.core.borrow().automations().zone().unwrap().offset_minutes(now),
             -300,
             "reload must refresh the real timezone instead of keeping UTC+0 or a stale offset"
         );
@@ -4961,7 +5136,7 @@ mod tests {
             provider_id: ProviderId::new("codepuppy").unwrap(),
             model_id: ModelId::new("deepseek-v4-flash").unwrap(),
         };
-        let world = World::new("auto-payer");
+        let world = World::new("auto-payer").without_default_model();
         *world.inbox().registered_models.lock().unwrap() =
             vec![platform_model.clone(), own_model.clone(), own_second.clone()];
         let host = world.start();
@@ -5008,18 +5183,13 @@ mod tests {
             .say("{\"name\":\"检查\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"0 9 * * *\"},\"prompt\":\"检查\"}");
         answers(&world, &host, done());
 
-        // Create a plan on 自动: it must resolve to the user's own-key model, never None or Platform.
+        // Create a plan on 自动: it stays None (自动) in the ledger and resolves anew to the user's own key at run time.
         type_into(&mut rt, SENTENCE, "每天早上 9 点，整理今日笔记");
         press(&mut rt, "automation/new-create");
         drive(&host, "the task", |host| !tasks(host).is_empty());
         let task_id = tasks(&host)[0].id.clone();
         let stored_model = host.core.borrow().automations().service().unwrap().options(&task_id).model;
-        assert_eq!(
-            stored_model.as_ref().map(|m| Payer::of(&m.provider_id)),
-            Some(Payer::User),
-            "plan created on 自动 with user's own key must not leave model None or bill Platform: {stored_model:?}"
-        );
-        assert_eq!(stored_model, Some(own_model.clone()));
+        assert_eq!(stored_model, None, "plan created on 自动 must stay None in the ledger: {stored_model:?}");
 
         // Run the plan and check what reached the engine.
         press(&mut rt, "automation/run-now");
@@ -5067,5 +5237,218 @@ mod tests {
         });
         assert_eq!(host.core.borrow().automation_model(), Some(own_second));
         host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn automatic_plan_stays_none_in_ledger_and_follows_payer_changes_and_edits() {
+        use codepuppy_account::AccountStatusV1;
+        use codepuppy_models::Payer;
+
+        let own_model =
+            EngineModelRef { provider_id: ProviderId::new("lab").unwrap(), model_id: ModelId::new("lab-1").unwrap() };
+        let platform_model = EngineModelRef {
+            provider_id: ProviderId::new("codepuppy").unwrap(),
+            model_id: ModelId::new("deepseek-v4-flash").unwrap(),
+        };
+        let world = World::new("auto-stays-none").without_default_model().with_platform_catalog();
+        *world.inbox().registered_models.lock().unwrap() = vec![platform_model.clone(), own_model.clone()];
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+
+        // Sign in with verified platform credit and also configure an own key, keeping new_chat on 自动 ("").
+        somebody_is_in(&host);
+        let account = host.account_service().unwrap();
+        let status_with_credit = AccountStatusV1::decode(
+            br#"{"schema_version":1,"account":{"suspended":false,"plan":{"status":"active","tier":"member"},"wallet":{"balance_fen":100000,"available_fen":100000},"admission":{"ok":true}}}"#,
+        )
+        .unwrap();
+        account
+            .apply(codepuppy_account::Command::RecordAccountStatus {
+                expected_epoch: account.snapshot().epoch,
+                status: status_with_credit,
+            })
+            .unwrap();
+        account
+            .apply(codepuppy_account::Command::SetServiceKey {
+                service: codepuppy_account::ServiceAt {
+                    provider: own_model.provider_id.clone(),
+                    address: String::from("https://lab.example.test/v1"),
+                },
+                api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-lab-user")),
+            })
+            .unwrap();
+        host.account_changed();
+        host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
+            provider_id: own_model.provider_id.clone(),
+            display_name: String::from("Lab"),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: String::from("https://lab.example.test/v1"),
+            models: vec![CustomModelEntryV1 { id: own_model.model_id.clone(), image_input: false }],
+            enabled: true,
+            has_credential: true,
+        }))
+        .unwrap();
+        rest(&host);
+        assert_eq!(host.core.borrow().automation_model(), Some(platform_model.clone()));
+
+        // Create a plan on 自动 while credit holds: ledger MUST store model = None (自动), NOT platform_model.
+        type_into(&mut rt, SENTENCE, "每天早上 9 点，整理今日笔记");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !tasks(host).is_empty());
+        let task_id = tasks(&host)[0].id.clone();
+        assert_eq!(
+            host.core.borrow().automations().service().unwrap().options(&task_id).model,
+            None,
+            "自动 chosen by user must stay None in the ledger"
+        );
+
+        // Editing the plan keeps model = None.
+        let edit = TaskEdit { prompt: Some(String::from("整理今日笔记并列出待办")), ..TaskEdit::default() };
+        host.core.borrow_mut().automation_inline(|h, ids, clock| h.update(&task_id, edit, ids, clock)).unwrap();
+        assert_eq!(host.core.borrow().automations().service().unwrap().options(&task_id).model, None);
+
+        // First run while credit holds -> resolves to platform_model for that run only.
+        host.automation_action(window, AutomationAction::RunNow(task_id.clone())).unwrap();
+        drive(&host, "first run with credit", runs_now);
+        assert_eq!(world.inbox().models.lock().unwrap().last().cloned().flatten(), Some(platform_model));
+        let first = only_run(&host);
+        world.inbox().finish(&first, completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "first end", has_ended);
+
+        // Credit is gone (negative balance, no plan) and own key is there -> next run resolves anew to own_model!
+        let status_no_credit = AccountStatusV1::decode(
+            br#"{"schema_version":1,"account":{"suspended":false,"plan":{"status":"none","tier":"free"},"wallet":{"balance_fen":-1,"available_fen":-1},"admission":{"ok":false}}}"#,
+        )
+        .unwrap();
+        account
+            .apply(codepuppy_account::Command::RecordAccountStatus {
+                expected_epoch: account.snapshot().epoch,
+                status: status_no_credit,
+            })
+            .unwrap();
+        host.account_changed();
+        rest(&host);
+        host.automation_action(window, AutomationAction::RunNow(task_id)).unwrap();
+        drive(&host, "second run without credit", |host| runs(host).len() == 2 && runs_now(host));
+        let second_model = world.inbox().models.lock().unwrap().last().cloned().flatten();
+        assert_eq!(
+            second_model.as_ref().map(|m| Payer::of(&m.provider_id)),
+            Some(Payer::User),
+            "after credit is gone, 自动 plan must re-resolve to user's own key: {second_model:?}"
+        );
+        assert_eq!(second_model, Some(own_model));
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn unattended_start_waits_for_account_balance_before_spending_own_key() {
+        use codepuppy_models::Payer;
+
+        let own_model =
+            EngineModelRef { provider_id: ProviderId::new("lab").unwrap(), model_id: ModelId::new("lab-1").unwrap() };
+        let platform_model = EngineModelRef {
+            provider_id: ProviderId::new("codepuppy").unwrap(),
+            model_id: ModelId::new("deepseek-v4-flash").unwrap(),
+        };
+        let world = World::new("await-balance").without_default_model().with_platform_catalog();
+        let mut task = world.hourly();
+        task.catch_up = CatchUpPolicy::RunOnceOnWake;
+        world.start().upsert_automation(task).unwrap();
+        *world.inbox().registered_models.lock().unwrap() = vec![platform_model.clone(), own_model.clone()];
+        // Cloud cannot answer balance yet.
+        world.cloud.set_account_status(None);
+        let host = world.start_for_schedule();
+        // Configure user's own key and sign in WITHOUT recording account status (verified == false).
+        let account = host.account_service().unwrap();
+        account
+            .apply(codepuppy_account::Command::SetServiceKey {
+                service: codepuppy_account::ServiceAt {
+                    provider: own_model.provider_id.clone(),
+                    address: String::from("https://lab.example.test/v1"),
+                },
+                api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-lab-user")),
+            })
+            .unwrap();
+        host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
+            provider_id: own_model.provider_id.clone(),
+            display_name: String::from("Lab"),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: String::from("https://lab.example.test/v1"),
+            models: vec![CustomModelEntryV1 { id: own_model.model_id.clone(), image_input: false }],
+            enabled: true,
+            has_credential: true,
+        }))
+        .unwrap();
+        somebody_is_in(&host);
+        assert!(
+            !crate::bindings::account::facts(&account.snapshot()).verified,
+            "balance must be unverified before status arrives"
+        );
+
+        // Scheduled slot comes due while balance is unknown: must NOT start engine or spend own key!
+        world.clock.advance_millis(HOUR);
+        rest(&host);
+        assert_eq!(
+            (world.engines.starts().len(), world.inbox().counts()),
+            (0, (0, 0, 0)),
+            "unattended start must wait for balance instead of spending user's own key"
+        );
+
+        // After RETRY_AFTER with balance still unknown -> recorded as today's NotStarted, still zero engine starts.
+        world.pass(RETRY_AFTER);
+        rest(&host);
+        assert_eq!(world.engines.starts().len(), 0);
+        assert_eq!(only_run(&host).phase, RunPhase::Failed { reason: RunFailureReason::NotStarted });
+
+        // Once balance becomes known with credit, the next retry starts and uses the platform model (not own key).
+        world.cloud.set_account_status(Some(100_000));
+        world.pass(RETRY_AFTER);
+        drive(&host, "the run after balance arrives", runs_now);
+        let staged = world.inbox().models.lock().unwrap().clone();
+        assert_eq!(staged, [Some(platform_model)]);
+        assert_eq!(staged[0].as_ref().map(|m| Payer::of(&m.provider_id)), Some(Payer::Platform));
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn attach_clock_does_not_read_zone_before_restore() {
+        struct CountingClock {
+            inner: ManualClock,
+            offset_reads: AtomicUsize,
+        }
+
+        impl ClockPort for CountingClock {
+            fn now_utc(&self) -> UtcTimestamp {
+                self.inner.now_utc()
+            }
+
+            fn monotonic(&self) -> MonotonicInstant {
+                self.inner.monotonic()
+            }
+
+            fn local_offset_seconds(&self, _: UtcTimestamp) -> i32 {
+                self.offset_reads.fetch_add(1, Ordering::SeqCst);
+                480 * 60
+            }
+        }
+
+        let clock = Arc::new(CountingClock {
+            inner: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)),
+            offset_reads: AtomicUsize::new(0),
+        });
+        let ids = SequentialIdMint::default();
+        let mut host = AutomationHost::unread(Box::new(Disk::default()), None, None);
+        host.attach_clock(Arc::clone(&clock) as Arc<dyn ClockPort>);
+        assert_eq!(
+            clock.offset_reads.load(Ordering::SeqCst),
+            0,
+            "attach_clock must only store the clock and never read the zone on the drawing thread"
+        );
+        assert!(host.view().zone().is_none(), "unread host must report unknown zone honestly instead of UTC+0");
+
+        host.restore(&ids, clock.as_ref());
+        assert!(clock.offset_reads.load(Ordering::SeqCst) > 0, "restore reads the zone off the drawing thread");
+        assert_eq!(host.view().zone().unwrap().offset_minutes(clock.now_utc()), 480);
     }
 }

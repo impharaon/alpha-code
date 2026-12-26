@@ -403,9 +403,12 @@ impl RunRecord {
         matches!(self.phase, RunPhase::Failed { reason: RunFailureReason::NotStarted | RunFailureReason::NotReady })
     }
 
-    /// Whether a cloud job of this run has not ended. One in `abandoned` is not waited for.
-    fn waits_for_cloud(&self, abandoned: &BTreeSet<CloudJobId>) -> bool {
-        self.cloud_jobs.iter().any(|linked| !linked.state.is_terminal() && !abandoned.contains(&linked.job))
+    /// Whether a cloud job of this run has not ended. When the run belongs to another sign-in state
+    /// (`!is_own_account`), active cloud jobs cannot be asked right now and are never treated as abandoned.
+    fn waits_for_cloud(&self, abandoned: &BTreeSet<CloudJobId>, is_own_account: bool) -> bool {
+        self.cloud_jobs
+            .iter()
+            .any(|linked| !linked.state.is_terminal() && (!is_own_account || !abandoned.contains(&linked.job)))
     }
 
     /// The phase of a run whose turn is over and whose cloud jobs are not.
@@ -857,7 +860,7 @@ impl AutomationService {
 
     fn is_taken_at(&self, now: UtcTimestamp, monotonic: MonotonicInstant) -> bool {
         self.document.runs.iter().filter(|run| run.phase.is_sent()).any(|run| {
-            let is_at_work = !run.waits_for_cloud(&BTreeSet::new()) || self.at_work.contains_key(&run.run_id);
+            let is_at_work = !run.waits_for_cloud(&BTreeSet::new(), true) || self.at_work.contains_key(&run.run_id);
             let limit_ms = self.options(&run.automation).limit().as_millis();
             let wall_ms = u128::try_from(now.epoch_millis().saturating_sub(run.started_at.epoch_millis())).unwrap_or(0);
             let mono_ms = self
@@ -1517,7 +1520,7 @@ impl AutomationService {
             return Err(DomainError::InvalidState);
         }
         let waits = matches!(outcome, TurnOutcome::Completed { .. }) || self.is_unwanted(run);
-        let waits = waits && run.waits_for_cloud(&BTreeSet::new());
+        let waits = waits && run.waits_for_cloud(&BTreeSet::new(), true);
         let phase = if waits { run.waiting_for_cloud(None) } else { RunPhase::settled(outcome) };
         if phase.is_sent() {
             self.seen_since.entry(run_id.clone()).or_insert_with(|| ctx.clock.monotonic());
@@ -1549,7 +1552,7 @@ impl AutomationService {
     /// turn of one that only waits for its cloud jobs is over, and whatever its chat does now is not the run's.
     fn withdraw(&mut self, run_id: &AutomationRunId, as_what: RunPhase, ctx: &AutomationContext<'_>) {
         let Some(run) = self.run(run_id) else { return };
-        let (staged, waits) = (run.staged.clone(), run.waits_for_cloud(&BTreeSet::new()));
+        let (staged, waits) = (run.staged.clone(), run.waits_for_cloud(&BTreeSet::new(), true));
         let over = waits.then(|| ctx.engine.probe(&staged)).filter(StagedProbe::is_over);
         let probe = over.unwrap_or_else(|| {
             // The receipt does not decide; the probe does.
@@ -1841,9 +1844,11 @@ impl AutomationService {
             self.has_arrived(run_id);
         }
         let Some(run) = self.run(run_id) else { return };
+        let current = ctx.unattended.current_account();
+        let is_own_account = run.is_of_account(current.as_ref());
         let session_id = run.staged.session_id.clone();
         let is_unwanted = stopped == Some(RunPhase::Cancelled);
-        if is_unwanted && probe.is_over() && run.waits_for_cloud(abandoned) {
+        if is_unwanted && probe.is_over() && run.waits_for_cloud(abandoned, is_own_account) {
             let next = run.waiting_for_cloud(probe.turn().cloned());
             if run.phase != next {
                 self.set_phase(run_id, next, ctx);
@@ -1877,7 +1882,7 @@ impl AutomationService {
             }
             (StagedProbe::Running { turn }, _) => RunPhase::Running { session_id, turn_id: Some(turn) },
             (StagedProbe::Finished { turn, outcome: TurnOutcome::Completed { .. } }, _)
-                if run.waits_for_cloud(abandoned) =>
+                if run.waits_for_cloud(abandoned, is_own_account) =>
             {
                 run.waiting_for_cloud(Some(turn))
             }

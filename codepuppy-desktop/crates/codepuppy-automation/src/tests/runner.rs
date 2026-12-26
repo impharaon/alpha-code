@@ -2001,3 +2001,45 @@ fn c1_1_waiting_run_is_not_freed_by_clock_setback_and_holds_its_slot_once_starte
         "one time due = one run: waiting run Y must run once and hold its 09:00 slot"
     );
 }
+
+#[test]
+fn c2_7_domain_run_with_cloud_job_stays_undecided_when_other_account_cannot_ask_it() {
+    use codepuppy_contracts::entities::{AccountId, CloudJobId};
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
+    let job_id = CloudJobId::new("job_9").unwrap();
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_c2", CatchUpPolicy::SkipMissed));
+    let run_id = started(&service.run_now(&automation("auto_c2"), &harness.ctx()).unwrap()).0.clone();
+    let staged = service.run(&run_id).unwrap().staged.clone();
+    service
+        .record_cloud_job(
+            &staged.session_id,
+            LinkedCloudJob { job: job_id.clone(), state: CloudJobState::Running, steps: None },
+            &harness.ctx(),
+        )
+        .unwrap();
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+
+    // Even if a caller passes `abandoned = {job_9}` while signed out or signed into acct_b, the run stays undecided.
+    let abandoned = BTreeSet::from([job_id.clone()]);
+    for other in [None, Some(acct_b)] {
+        harness.engine.set_account(other);
+        service.follow(&abandoned, &harness.ctx());
+        assert!(!service.run(&run_id).unwrap().phase.is_terminal());
+    }
+
+    // Back under acct_a, once job_9 completes, follow settles the run cleanly.
+    harness.engine.set_account(Some(acct_a));
+    service
+        .record_cloud_job(
+            &staged.session_id,
+            LinkedCloudJob { job: job_id, state: CloudJobState::Completed, steps: None },
+            &harness.ctx(),
+        )
+        .unwrap();
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    assert_eq!(service.run(&run_id).unwrap().phase, RunPhase::Succeeded { report: report() });
+}

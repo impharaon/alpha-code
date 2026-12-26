@@ -15,7 +15,7 @@ use codepuppy_automation::{
     DomainError as LedgerError, DueWork, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, ScheduleDecision,
     StartFacts,
 };
-use codepuppy_cloud::JobStatus;
+use codepuppy_cloud::{CloudJobService, JobStatus};
 use codepuppy_contracts::entities::{
     AccountId, AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef,
 };
@@ -782,7 +782,9 @@ impl HostCore {
         }
         let starts = decision == ScheduleDecision::Start;
         let awaited = self.automation.view.awaited_cloud_jobs().into_iter();
-        let abandoned: BTreeSet<CloudJobId> = awaited.filter(|job| !self.cloud_job_followed(job)).collect();
+        let jobs = self.cloud.host().read();
+        let abandoned: BTreeSet<CloudJobId> =
+            awaited.filter(|job| !cloud_job_tracked(jobs.as_ref(), job, None)).collect();
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
             host.run_schedule(&owner, &abandoned, ids, clock)
         };
@@ -840,7 +842,8 @@ impl HostCore {
     /// its last job has, whether or not anybody looks. Returns whether it handed anything over.
     fn follow_awaited_jobs(&mut self) -> bool {
         let mut awaited = self.automation.view.awaited_cloud_jobs();
-        awaited.retain(|job| self.cloud_job_followed(job));
+        let (jobs, account) = (self.cloud.host().read(), self.cloud_account());
+        awaited.retain(|job| cloud_job_tracked(jobs.as_ref(), job, Some(&account)));
         if awaited.is_empty() {
             return false;
         }
@@ -875,14 +878,6 @@ impl HostCore {
         self.automation_job(job).ok();
     }
 
-    /// Whether an end of `job` can still arrive: the cloud domain tracks it for the current account,
-    /// or has not read its runs yet.
-    fn cloud_job_followed(&self, job: &CloudJobId) -> bool {
-        let Some(jobs) = self.cloud.host().read() else { return true };
-        let account = self.cloud_account();
-        jobs.runs().iter().any(|run| Some(&run.account) == account.as_ref() && run.job() == Some(job))
-    }
-
     /// The page of the automations in the window of `state` under `settings`.
     pub(super) fn automation_props(
         &self,
@@ -905,11 +900,12 @@ impl HostCore {
         word: impl Fn(&automation_binding::Shown<'_>) -> T,
     ) -> T {
         self.sync_automation_context();
+        let (jobs, account) = (self.cloud.host().read(), self.cloud_account());
         word(&automation_binding::Shown {
             view: &self.automation.view,
             part: state.parts.automation(),
             folder: state.chat.as_ref().map(|chat| &chat.directory),
-            followed: &|job| self.cloud_job_followed(job),
+            followed: &|job| cloud_job_tracked(jobs.as_ref(), job, Some(&account)),
             account: self.account.signed_in(),
             model,
             login: self.automation.login.as_ref().and_then(LoginSwitch::shown),
@@ -918,6 +914,19 @@ impl HostCore {
             locale: state.summary.locale,
         })
     }
+}
+
+/// Whether `job` is still tracked in `PendingRuns`: for `Some(current)` (can be queried right now under
+/// `current`), or for `None` (tracked for any account, so never treated as abandoned across sign-in changes).
+fn cloud_job_tracked(
+    jobs: Option<&CloudJobService>,
+    job: &CloudJobId,
+    for_account: Option<&Option<AccountId>>,
+) -> bool {
+    let Some(jobs) = jobs else { return true };
+    jobs.runs()
+        .iter()
+        .any(|run| run.job() == Some(job) && for_account.is_none_or(|current| Some(&run.account) == current.as_ref()))
 }
 
 /// What a run that `error` kept from starting is on record with.
@@ -5945,5 +5954,56 @@ mod tests {
             "without platform credit and with own key, 自动 plan page must show local own-key hint instead of quota hint"
         );
         host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn c2_7_run_with_cloud_job_stays_undecided_across_sign_out_and_account_switch() {
+        let world = World::new("c2-7-cloud-job-undecided").with_hourly();
+        let host = world.start_for_schedule();
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+
+        world.clock.advance_millis(HOUR);
+        drive(&host, "run under acct_a", runs_now);
+        let run = only_run(&host);
+        world.cloud.accepts(job("job_9"));
+        let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
+        host.cloud_dispatch(&call).unwrap();
+        world.cloud.moves(job("job_9"), "running");
+        let running = LinkedCloudJob { job: job("job_9"), state: CloudJobState::Running, steps: None };
+        host.automation_cloud_job(&run.staged.session_id, running).unwrap();
+        world.inbox().finish(&run, completed());
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert!(!only_run(&host).phase.is_terminal(), "local turn ended, cloud job_9 still running");
+
+        // Sign out, then switch to acct_b: job_9 cannot be asked right now and must stay undecided (NOT Succeeded).
+        for who in [None, Some("acct_b")] {
+            switch_account_now(&host, who);
+            world.pass(FOLLOW_EVERY);
+            rest(&host);
+            assert!(
+                !only_run(&host).phase.is_terminal(),
+                "run with active cloud job_9 must stay undecided under {who:?}, got {:?}",
+                only_run(&host).phase
+            );
+        }
+
+        let (runs_started, posts, jobs_stopped, plans_left) = (
+            world.inbox().counts().0,
+            world.inbox().stages.load(Ordering::SeqCst),
+            world.cloud.stopped.lock().unwrap().len(),
+            tasks(&host).len(),
+        );
+        assert_eq!((runs_started, posts, jobs_stopped, plans_left), (1, 1, 0, 1));
+
+        // When acct_a returns and job_9 completes, the run settles cleanly.
+        switch_account_now(&host, Some("acct_a"));
+        world.cloud.moves(job("job_9"), "completed");
+        world.pass(CLOUD_EVERY);
+        drive(&host, "job_9 completed", |host| only_run(host).cloud_jobs[0].state == CloudJobState::Completed);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "run settled", has_ended);
+        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
     }
 }

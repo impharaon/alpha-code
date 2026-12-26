@@ -30,6 +30,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::application::ClearLeftBehind;
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY};
 use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{AccountEpochSink, CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
@@ -53,9 +54,22 @@ use production::*;
 use support::*;
 
 const SUBJECT: &str = "acct_user_1";
-/// What a window shows of a clear that removed nothing, and of one that left something behind.
+/// What a window shows of a clear that removed nothing, and of one that left app data behind.
 const NOT_STARTED: HostError = HostError::OperationRefused(Message::SettingsClearNotStarted);
-const INCOMPLETE: HostError = HostError::OperationRefused(Message::SettingsClearIncomplete);
+const DATA_STAYED: HostError = HostError::ClearStayed(ClearLeftBehind {
+    data: true,
+    credentials: false,
+    connectors: false,
+    wallet: false,
+    wakes: false,
+});
+const WALLET_STAYED: HostError = HostError::ClearStayed(ClearLeftBehind {
+    data: false,
+    credentials: false,
+    connectors: false,
+    wallet: true,
+    wakes: false,
+});
 
 fn hourly_brief(outside: &Outside) -> AutomationTask {
     AutomationTask {
@@ -629,7 +643,7 @@ fn a_clear_that_left_something_behind_takes_it_the_next_time() {
     let ended = clear(&host, window);
     allow(0o700);
     assert!(matches!(ended, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{ended:?}");
-    assert_eq!(host.job_error(window), Some(INCOMPLETE));
+    assert_eq!(host.job_error(window), Some(DATA_STAYED));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 14, "what went is not shown");
     assert!(kept.join("one").exists());
 
@@ -988,7 +1002,7 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
     let kept = clear(&host, window);
     host.flush_background();
     assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
-    assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::SettingsClearWalletStays)));
+    assert_eq!(host.job_error(window), Some(WALLET_STAYED));
     assert!(pages.is_before.load(Ordering::SeqCst), "the data root was emptied first");
     assert_eq!((pages.stored.lock().unwrap().len(), is_empty(&root)), (1, true), "all that can go is gone");
 
@@ -1012,7 +1026,7 @@ fn a_clear_of_the_credentials_takes_what_the_wallet_stored_with_the_system() {
 
     let kept = clear_of(&host, window, ClearLevel::Credentials);
     assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
-    assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::SettingsClearWalletStays)));
+    assert_eq!(host.job_error(window), Some(WALLET_STAYED));
     assert_eq!(pages.stored.lock().unwrap().len(), 1);
 
     pages.refuses.store(false, Ordering::SeqCst);

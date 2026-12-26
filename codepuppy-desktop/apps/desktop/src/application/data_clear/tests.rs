@@ -218,79 +218,113 @@ fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
     clearing.begin_wipe(ticket);
     let emptied = Emptied { files_gone: true, wallets_gone: true, wakes_gone: true, domains: first_run() };
     let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone: false, emptied });
-    let stays = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearCredentialsStay);
+    let stays = HostError::ClearStayed(ClearLeftBehind { credentials: true, ..ClearLeftBehind::default() });
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
     assert!(is_told(&effects, Some(&stays)));
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
 }
 
-/// Every stayed part of a data clear is accounted for independently: a stayed credential or wallet names itself,
-/// and wakes left alongside stayed files, credentials, or wallets never claim that all data was cleared.
+/// Every stayed part of a data clear is named independently in one sentence, with no part hidden behind another
+/// and no generic "not everything" fallback.
 #[test]
 fn a_data_clear_names_what_stayed_without_hiding_one_part_behind_another() {
-    use codepuppy_ui::Message as M;
+    use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale};
 
-    let cases = [
-        // (files_gone, credentials_gone, wallets_gone, wakes_gone, expected_abort, expected_told)
-        (true, false, true, true, Some(ClearAbortReason::WipeFailed), Some(M::SettingsClearCredentialsStay)),
-        (true, true, false, true, Some(ClearAbortReason::WipeFailed), Some(M::SettingsClearWalletStays)),
-        (true, false, false, true, Some(ClearAbortReason::WipeFailed), Some(M::SettingsClearCredentialsAndWalletStay)),
-        (true, true, true, false, Some(ClearAbortReason::WakesLeft), Some(M::SettingsClearWakesLeft)),
-        // Multi-part combinations with wakes must never report WakesLeft ("数据已清除").
-        (true, true, false, false, Some(ClearAbortReason::WipeFailed), None),
-        (true, false, true, false, Some(ClearAbortReason::WipeFailed), None),
-        (false, true, true, false, Some(ClearAbortReason::WipeFailed), None),
-        (true, true, true, true, None, None),
-    ];
+    let zh = I18nCatalog::new(Locale::ZhCn);
+    let en = I18nCatalog::new(Locale::EnUs);
     let mut clearing = Clearing::new();
-    for (files_gone, credentials_gone, wallets_gone, wakes_gone, expected_abort, expected_stays) in cases {
-        let ticket = clearing.press();
-        clearing.begin_wipe(ticket);
-        let emptied = Emptied { files_gone, wallets_gone, wakes_gone, domains: first_run() };
-        let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone, emptied });
-        assert_eq!(
-            clearing.aborted(),
-            expected_abort.as_ref(),
-            "files={files_gone} cred={credentials_gone} wallets={wallets_gone} wakes={wakes_gone}"
-        );
-        if expected_abort.is_some() {
-            let told = expected_stays.map(HostError::OperationRefused);
-            assert!(
-                is_told(&effects, told.as_ref()),
-                "files={files_gone} cred={credentials_gone} wallets={wallets_gone} wakes={wakes_gone}"
-            );
-        } else {
-            assert_eq!(effects.len(), 1);
+    for files_gone in [false, true] {
+        for credentials_gone in [false, true] {
+            for wallets_gone in [false, true] {
+                for wakes_gone in [false, true] {
+                    let ticket = clearing.press();
+                    clearing.begin_wipe(ticket);
+                    let emptied = Emptied { files_gone, wallets_gone, wakes_gone, domains: first_run() };
+                    let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone, emptied });
+                    let left = ClearLeftBehind {
+                        data: !files_gone,
+                        credentials: !credentials_gone,
+                        connectors: false,
+                        wallet: !wallets_gone,
+                        wakes: !wakes_gone,
+                    };
+                    if left.is_empty() {
+                        assert_eq!(clearing.aborted(), None);
+                        assert_eq!(effects.len(), 1);
+                        continue;
+                    }
+                    let expected_abort = if !left.data && !left.credentials && !left.wallet && left.wakes {
+                        ClearAbortReason::WakesLeft
+                    } else {
+                        ClearAbortReason::WipeFailed
+                    };
+                    assert_eq!(
+                        clearing.aborted(),
+                        Some(&expected_abort),
+                        "files={files_gone} cred={credentials_gone} wallets={wallets_gone} wakes={wakes_gone}"
+                    );
+                    let told = HostError::ClearStayed(left);
+                    assert!(
+                        is_told(&effects, Some(&told)),
+                        "files={files_gone} cred={credentials_gone} wallets={wallets_gone} wakes={wakes_gone}"
+                    );
+                    let ChoiceLabel::Text(zh_words) = crate::bindings::status::failure_words(&told, &zh) else {
+                        panic!("expected named stayed parts in zh for {left:?}");
+                    };
+                    let ChoiceLabel::Text(en_words) = crate::bindings::status::failure_words(&told, &en) else {
+                        panic!("expected named stayed parts in en for {left:?}");
+                    };
+                    assert!(!zh_words.contains("剩下的内容"), "must name parts instead of generic copy: {zh_words}");
+                    assert!(!en_words.contains("Not everything"), "must name parts instead of generic copy: {en_words}");
+                    for (stayed, zh_part, en_part) in [
+                        (left.data, "应用数据", "app data"),
+                        (left.credentials, "登录凭证或密钥", "sign-ins or keys"),
+                        (left.wallet, "钱包网页的登录信息", "wallet page sign-in"),
+                        (left.wakes, "定时启动", "scheduled starts"),
+                    ] {
+                        assert_eq!(zh_words.contains(zh_part), stayed, "zh={zh_words} left={left:?}");
+                        assert_eq!(en_words.contains(en_part), stayed, "en={en_words} left={left:?}");
+                    }
+                }
+            }
         }
     }
 }
 
-/// What is left of the credentials is named, those of the connectors and of the wallet pages apart from those of the
-/// account; the packages are shown as they are now either way.
+/// What is left of the credentials is named, every stayed part listed independently (account, connectors, wallet
+/// pages); the packages are shown as they are now either way.
 #[test]
 fn a_clear_of_the_credentials_names_what_stays() {
     let mut clearing = Clearing::new();
-    use codepuppy_ui::Message as M;
-    for (account, connectors, wallets, stays) in [
-        (true, false, true, Some(M::SettingsClearConnectorsStay)),
-        (true, true, false, Some(M::SettingsClearWalletStays)),
-        (true, false, false, Some(M::SettingsClearConnectorsAndWalletStay)),
-        (false, true, true, Some(M::SettingsClearCredentialsStay)),
-        (false, false, true, Some(M::SettingsClearCredentialsStay)),
-        (false, false, false, Some(M::SettingsClearCredentialsAndWalletStay)),
-        (true, true, true, None),
-    ] {
-        let ticket = clearing.press_for(ClearLevel::Credentials);
-        let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet: true });
-        assert!(matches!(&effects[..], [ClearEffect::Wipe(_)]), "no window forgets anything it shows");
-        let forgotten = Forgotten { account, connectors, wallets, extensions: ExtensionsLook::default() };
-        let effects = clearing.settle(ticket, StepEnded::Forgotten(Box::new(forgotten)));
-        assert!(matches!(&effects[..2], [ClearEffect::ShowExtensions(_), ClearEffect::Show { domains: None, .. }]));
-        match stays.map(HostError::OperationRefused) {
-            Some(stays) => assert!(effects.len() == 3 && is_told(&effects, Some(&stays))),
-            None => assert_eq!(effects.len(), 2),
+    for account in [false, true] {
+        for connectors in [false, true] {
+            for wallets in [false, true] {
+                let ticket = clearing.press_for(ClearLevel::Credentials);
+                let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet: true });
+                assert!(matches!(&effects[..], [ClearEffect::Wipe(_)]), "no window forgets anything it shows");
+                let forgotten = Forgotten { account, connectors, wallets, extensions: ExtensionsLook::default() };
+                let effects = clearing.settle(ticket, StepEnded::Forgotten(Box::new(forgotten)));
+                assert!(matches!(
+                    &effects[..2],
+                    [ClearEffect::ShowExtensions(_), ClearEffect::Show { domains: None, .. }]
+                ));
+                let left = ClearLeftBehind {
+                    data: false,
+                    credentials: !account,
+                    connectors: !connectors,
+                    wallet: !wallets,
+                    wakes: false,
+                };
+                if left.is_empty() {
+                    assert_eq!(effects.len(), 2);
+                    assert_eq!(clearing.aborted(), None);
+                } else {
+                    let stays = HostError::ClearStayed(left);
+                    assert!(effects.len() == 3 && is_told(&effects, Some(&stays)), "left={left:?}");
+                    assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
+                }
+            }
         }
-        assert_eq!(clearing.aborted(), stays.map(|_| &ClearAbortReason::WipeFailed));
     }
 }
 

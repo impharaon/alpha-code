@@ -842,7 +842,10 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     };
     // The engine does not let go of what it keeps, or there is none to ask: the rest goes, and the window says
     // what did not.
-    let stays = Some(HostError::OperationRefused(Message::SettingsClearConnectorsStay));
+    let stays = Some(HostError::ClearStayed(codepuppy_desktop::application::ClearLeftBehind {
+        connectors: true,
+        ..Default::default()
+    }));
     let refusals: [fn(&mut EngineState); 2] = [|engine| engine.clings = true, |engine| engine.broken = true];
     for refuses in refusals {
         refuses(&mut world.engine.state());

@@ -32,7 +32,7 @@ use super::*;
 use crate::bindings::dialog::ClearQuestion;
 use crate::bindings::status::clear_error;
 use crate::windows::LeftInWindow;
-use steps::{ClearedDomains, Emptied, Forgotten, LeftBehind, Quiesce, Running};
+use steps::{ClearedDomains, Emptied, Forgotten, Quiesce, Running, clear_abort_reason};
 
 /// How long a pressed clear waits for what still writes before it gives up with nothing removed, and
 /// again for what was started while it removed.
@@ -287,7 +287,8 @@ impl DataClear {
         match ended {
             StepEnded::Quiesced { quiet } => self.quiesced(pressed, quiet, around, effects),
             StepEnded::Kept { domains, .. } if pressed.is_emptied => {
-                self.end(pressed, Err(ClearAbortReason::WipeFailed), None, domains, effects);
+                let left = ClearLeftBehind { data: true, ..ClearLeftBehind::default() };
+                self.end(pressed, Err(ClearAbortReason::WipeFailed), Some(left), domains, effects);
             }
             StepEnded::Kept { subsystem, .. } => {
                 if let Some(leave) = take(&pressed.held) {
@@ -371,13 +372,15 @@ impl DataClear {
             return;
         }
         let Emptied { files_gone, wallets_gone, wakes_gone, domains } = emptied;
-        let left = LeftBehind {
-            files: !files_gone || !alone,
-            account: !credentials_gone,
-            wallets: !wallets_gone,
+        let left = ClearLeftBehind {
+            data: !files_gone || !alone,
+            credentials: !credentials_gone,
+            connectors: false,
+            wallet: !wallets_gone,
             wakes: !wakes_gone,
         };
-        self.end(pressed, left.reason(), left.stays(), Some(domains), effects);
+        let stays = (!left.is_empty()).then_some(left);
+        self.end(pressed, clear_abort_reason(left), stays, Some(domains), effects);
     }
 
     /// Ends `pressed`, `done` or with what is left of it, and has every window show that. The window that pressed
@@ -386,14 +389,14 @@ impl DataClear {
         &mut self,
         pressed: PressedClear,
         done: Result<(), ClearAbortReason>,
-        stays: Option<Message>,
+        stays: Option<ClearLeftBehind>,
         domains: Option<Box<ClearedDomains>>,
         effects: &mut Vec<ClearEffect>,
     ) {
         let done = done.is_ok() & take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok());
         effects.push(ClearEffect::Show { domains, running: pressed.running });
         if !done {
-            effects.push(ClearEffect::Tell(pressed.window, stays.map(HostError::OperationRefused)));
+            effects.push(ClearEffect::Tell(pressed.window, stays.map(HostError::ClearStayed)));
         }
     }
 

@@ -206,16 +206,16 @@ pub(super) struct Forgotten {
 }
 
 impl Forgotten {
-    /// What a window says is still there, if anything is.
-    pub(super) const fn stays(&self) -> Option<Message> {
-        match (self.account, self.connectors, self.wallets) {
-            (true, true, true) => None,
-            (true, false, true) => Some(Message::SettingsClearConnectorsStay),
-            (true, true, false) => Some(Message::SettingsClearWalletStays),
-            (true, false, false) => Some(Message::SettingsClearConnectorsAndWalletStay),
-            (false, _, true) => Some(Message::SettingsClearCredentialsStay),
-            (false, _, false) => Some(Message::SettingsClearCredentialsAndWalletStay),
-        }
+    /// Every part of the credentials clear that stayed behind, if any.
+    pub(super) const fn stays(&self) -> Option<ClearLeftBehind> {
+        let left = ClearLeftBehind {
+            data: false,
+            credentials: !self.account,
+            connectors: !self.connectors,
+            wallet: !self.wallets,
+            wakes: false,
+        };
+        if left.is_empty() { None } else { Some(left) }
     }
 }
 
@@ -230,35 +230,14 @@ pub(super) struct ClearedDomains {
     pub(super) automation: AutomationView,
 }
 
-/// What stayed behind after an attempted data clear, one flag per independent part so no failure hides another.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct LeftBehind {
-    pub(super) files: bool,
-    pub(super) account: bool,
-    pub(super) wallets: bool,
-    pub(super) wakes: bool,
-}
-
-impl LeftBehind {
-    /// Abort reason for the clear coordinator: `WakesLeft` holds only when data, credentials and wallets all went.
-    pub(super) const fn reason(self) -> Result<(), ClearAbortReason> {
-        match (self.files, self.account, self.wallets, self.wakes) {
-            (false, false, false, false) => Ok(()),
-            (false, false, false, true) => Err(ClearAbortReason::WakesLeft),
-            _ => Err(ClearAbortReason::WipeFailed),
-        }
-    }
-
-    /// Exact copy for what stayed behind when the catalog has a dedicated message.
-    pub(super) const fn stays(self) -> Option<Message> {
-        match (self.files, self.account, self.wallets, self.wakes) {
-            (false, false, false, false) => None,
-            (false, false, false, true) => Some(Message::SettingsClearWakesLeft),
-            (false, true, false, false) => Some(Message::SettingsClearCredentialsStay),
-            (false, false, true, false) => Some(Message::SettingsClearWalletStays),
-            (false, true, true, false) => Some(Message::SettingsClearCredentialsAndWalletStay),
-            _ => None,
-        }
+/// Abort reason for the clear coordinator: `WakesLeft` holds only when data, credentials and wallets all went.
+pub(super) const fn clear_abort_reason(left: ClearLeftBehind) -> Result<(), ClearAbortReason> {
+    if left.is_empty() {
+        Ok(())
+    } else if !left.data && !left.credentials && !left.connectors && !left.wallet && left.wakes {
+        Err(ClearAbortReason::WakesLeft)
+    } else {
+        Err(ClearAbortReason::WipeFailed)
     }
 }
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_workspace::{ClearAbortReason, WipeAuthorization};
 
-use super::steps::{ClearedDomains, ClearedRoot, Emptied, LeftBehind, Running, forget_account};
+use super::steps::{ClearedDomains, ClearedRoot, Emptied, Running, clear_abort_reason, forget_account};
 use super::{
     Around, CLEAR_WITHIN, ClearDone, ClearEffect, ClearReceipt, ClearScope, ClearTicket, Left, StepEnded,
     TERMINALS_WITHIN, went,
@@ -222,13 +222,14 @@ impl HostCore {
             self.leave_data_root(true);
             self.reopen_extensions(self.extensions.source().unopened());
             let Emptied { files_gone, wallets_gone, wakes_gone, domains } = self.cleared_root().empty(&leave);
-            let left = LeftBehind {
-                files: !files_gone,
-                account: is_done.is_err(),
-                wallets: !wallets_gone,
+            let left = ClearLeftBehind {
+                data: !files_gone,
+                credentials: is_done.is_err(),
+                connectors: false,
+                wallet: !wallets_gone,
                 wakes: !wakes_gone,
             };
-            (left.reason(), Some(domains))
+            (clear_abort_reason(left), Some(domains))
         } else {
             (Err(ClearAbortReason::WipeFailed), Some(self.cleared_root().read()))
         };

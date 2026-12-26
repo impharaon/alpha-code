@@ -30,7 +30,7 @@ use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
-use crate::application::HostError;
+use crate::application::{ClearPart, HostError};
 use crate::application::approval_desk::ApprovalError;
 use crate::application::automation_host::AutomationError;
 use crate::application::extensions_host::CustomizationError;
@@ -50,6 +50,17 @@ pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
 
 /// [`window_error`] with the name it is about, when it is about one.
 pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> ChoiceLabel {
+    if let HostError::ClearStayed(stayed) = failure {
+        let parts = stayed.parts();
+        if !parts.is_empty() {
+            let sep = match catalog.locale() {
+                codepuppy_ui::Locale::ZhCn => "、",
+                codepuppy_ui::Locale::EnUs => ", ",
+            };
+            let joined = parts.into_iter().map(|part| catalog.text(clear_part(part))).collect::<Vec<_>>().join(sep);
+            return ChoiceLabel::Text(catalog.filled(Message::SettingsClearPartsStay, &joined));
+        }
+    }
     let message = window_error(failure);
     let name = if let HostError::FileRefused(file) = failure {
         &file.name
@@ -62,6 +73,16 @@ pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> Choic
         return message.into();
     };
     ChoiceLabel::Text(catalog.filled(message, name))
+}
+
+const fn clear_part(part: ClearPart) -> Message {
+    match part {
+        ClearPart::Data => Message::SettingsClearPartData,
+        ClearPart::Credentials => Message::SettingsClearPartCredentials,
+        ClearPart::Connectors => Message::SettingsClearPartConnectors,
+        ClearPart::Wallet => Message::SettingsClearPartWallet,
+        ClearPart::Wakes => Message::SettingsClearPartWakes,
+    }
 }
 
 /// Why a file does not go along with a message, in words around its name.
@@ -96,6 +117,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_settings::DomainError as SettingsError;
     match error {
         HostError::OperationRefused(message) => *message,
+        HostError::ClearStayed(_) => Message::SettingsClearPartsStay,
         HostError::FileRefused(file) => file_refused(file.why),
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline
@@ -792,5 +814,31 @@ mod tests {
         fn into_host(self) -> HostError {
             AutomationError::from(self).into()
         }
+    }
+
+    #[test]
+    fn clear_stayed_names_every_part_in_one_sentence() {
+        use crate::application::ClearLeftBehind;
+        let stayed = HostError::ClearStayed(ClearLeftBehind {
+            data: true,
+            credentials: true,
+            connectors: false,
+            wallet: true,
+            wakes: true,
+        });
+        let zh = I18nCatalog::new(codepuppy_ui::Locale::ZhCn);
+        assert_eq!(
+            failure_words(&stayed, &zh),
+            ChoiceLabel::Text(String::from(
+                "应用数据、登录凭证或密钥、钱包网页的登录信息、定时启动没有清完，还在这台电脑上，请再清一次"
+            ))
+        );
+        let en = I18nCatalog::new(codepuppy_ui::Locale::EnUs);
+        assert_eq!(
+            failure_words(&stayed, &en),
+            ChoiceLabel::Text(String::from(
+                "Still on this computer: app data, sign-ins or keys, wallet page sign-in, scheduled starts. Clear again."
+            ))
+        );
     }
 }

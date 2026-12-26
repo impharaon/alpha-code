@@ -224,6 +224,45 @@ pub enum LinkOutcome {
     SigningIn,
 }
 
+/// One independent part of what a clear removes, when it stayed on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearPart {
+    Data,
+    Credentials,
+    Connectors,
+    Wallet,
+    Wakes,
+}
+
+/// Every part that stayed behind after an attempted clear, one flag per part so none hides another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClearLeftBehind {
+    pub data: bool,
+    pub credentials: bool,
+    pub connectors: bool,
+    pub wallet: bool,
+    pub wakes: bool,
+}
+
+impl ClearLeftBehind {
+    pub const fn is_empty(self) -> bool {
+        !(self.data || self.credentials || self.connectors || self.wallet || self.wakes)
+    }
+
+    pub fn parts(self) -> Vec<ClearPart> {
+        [
+            (self.data, ClearPart::Data),
+            (self.credentials, ClearPart::Credentials),
+            (self.connectors, ClearPart::Connectors),
+            (self.wallet, ClearPart::Wallet),
+            (self.wakes, ClearPart::Wakes),
+        ]
+        .into_iter()
+        .filter_map(|(stayed, part)| stayed.then_some(part))
+        .collect()
+    }
+}
+
 /// Failure of a forwarded action. Every case leaves the domains as they were.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HostError {
@@ -245,6 +284,8 @@ pub enum HostError {
     Memory(#[from] codepuppy_workspace::MemoryError),
     #[error(transparent)]
     Clear(#[from] ClearError),
+    #[error("some cleared parts stayed on this computer: {0:?}")]
+    ClearStayed(ClearLeftBehind),
     #[error("the window has no chat workspace")]
     NoWorkspace,
     #[error(transparent)]

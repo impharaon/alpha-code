@@ -172,10 +172,12 @@ impl Played {
                 tells.send(line).ok();
             }
         });
+        let outside = Outside::new(CountingEngine::managed());
+        outside.give_own_model();
         Self {
             root: TempRoot::borrowed(options.data_root.clone().unwrap(), BuildChannel::Dev),
             options,
-            outside: Outside::new(CountingEngine::managed()),
+            outside,
             hosts: Rc::default(),
             host: Rc::default(),
             engine: RefCell::default(),
@@ -1187,6 +1189,7 @@ fn what_a_job_of_the_system_starts() {
         deep_links: Vec::new(),
     };
     let outside = Outside::new(CountingEngine::managed());
+    outside.give_own_model();
     outside.clock.advance_millis(3_600_000);
     let (inbox, clock) = (outside.engine.inbox.clone(), outside.clock.clone());
     std::thread::spawn(move || {

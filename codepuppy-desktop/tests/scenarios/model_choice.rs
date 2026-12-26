@@ -592,7 +592,24 @@ fn an_automation_keeps_the_model_that_was_the_default_as_it_was_made() {
         assert_eq!(state.served.iter().filter(|line| line.ends_with(&format!("{session}/model"))).count(), 0);
         state.chats[session.as_str()].model.clone()
     };
-    assert_eq!(runs_on(&mut rt, &by_itself), json!(null), "the engine chooses, as for every chat without one");
+    let ledger = std::fs::read_to_string(world.root.compose().automations.ledger_path()).unwrap();
+    let ledger: serde_json::Value = serde_json::from_str(&ledger).unwrap();
+    let stored_model = |id: &AutomationId| {
+        ledger["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"].as_str() == Some(id.as_str()))
+            .and_then(|task| task.get("options"))
+            .and_then(|options| options.get("model"))
+            .cloned()
+    };
+    assert_eq!(stored_model(&by_itself), None, "Ruling A2: 自动 stays None in the ledger");
+    assert_eq!(
+        runs_on(&mut rt, &by_itself),
+        json!({ "providerID": PLATFORM, "id": FLASH }),
+        "Rulings A2/A5: 自动 resolves anew to the current default at start and never hands None to the engine"
+    );
     assert_eq!(runs_on(&mut rt, &on_pro)["id"], json!(PRO));
 }
 

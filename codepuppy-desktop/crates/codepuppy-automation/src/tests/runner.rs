@@ -1943,3 +1943,103 @@ fn sent_run_is_followed_timed_out_stopped_and_reported_across_sign_in_changes() 
         assert_eq!(harness.engine.execution_count(), 1);
     }
 }
+
+#[test]
+fn c1_1_waiting_run_is_not_freed_by_clock_setback_and_holds_its_slot_once_started() {
+    // 2026-12-28 09:00 UTC+8 = 2026-12-28 01:00 UTC.
+    const DEC28_0900_CST_UTC: i64 = 1_798_419_600_000;
+    let harness = Harness::at(DEC28_0900_CST_UTC - 60_000);
+    let mut blocker = hourly("auto_x", CatchUpPolicy::SkipMissed);
+    blocker.enabled = false;
+    let mut service = service_with(&harness, blocker);
+    let daily_y = AutomationTask {
+        id: automation("auto_y"),
+        name: String::from("每日九点"),
+        prompt: String::from("整理日报"),
+        enabled: true,
+        schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
+        catch_up: CatchUpPolicy::RunOnceOnWake,
+        anchor: at(DEC28_0900_CST_UTC - 60_000),
+        next_due: None,
+    };
+    service.upsert_task(daily_y, &harness.ctx()).unwrap();
+
+    // X holds the engine while Y comes due at 09:00 and queues.
+    let x_id = started(&service.run_now(&automation("auto_x"), &harness.ctx()).unwrap()).0.clone();
+    harness.clock.advance_millis(60_000);
+    let queued_tick = service.tick(&harness.ctx()).unwrap();
+    let (y_id, y_phase) = started(&queued_tick.started[0]);
+    let y_id = y_id.clone();
+    assert_eq!(y_phase, &RunPhase::Queued);
+    assert_eq!(harness.engine.execution_count(), 1);
+
+    // Wall clock is set back 10 minutes to 08:50 and polled: waiting Y was never handed over
+    // and must NOT be released as belonging to another clock.
+    harness.clock.shift_wall_millis(-10 * 60_000);
+    service.tick(&harness.ctx()).unwrap();
+
+    // At corrected 09:00, X finishes; Y starts once and holds its 09:00 slot so no second run is created.
+    harness.clock.advance_millis(10 * 60_000);
+    let x_staged = service.run(&x_id).unwrap().staged.clone();
+    harness.engine.finish(&x_staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    service.tick(&harness.ctx()).unwrap();
+    let y_staged = service.run(&y_id).unwrap().staged.clone();
+    harness.engine.finish(&y_staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    service.tick(&harness.ctx()).unwrap();
+
+    let (runs_started, posts, jobs_stopped, plans_left) = (
+        harness.engine.execution_count(),
+        harness.engine.stage_count(),
+        harness.engine.cancels.load(Ordering::SeqCst),
+        service.tasks().count(),
+    );
+    assert_eq!(
+        (runs_started, posts, jobs_stopped, plans_left, service.history(&automation("auto_y")).len()),
+        (2, 2, 0, 2, 1),
+        "one time due = one run: waiting run Y must run once and hold its 09:00 slot"
+    );
+}
+
+#[test]
+fn c2_7_domain_run_with_cloud_job_stays_undecided_when_other_account_cannot_ask_it() {
+    use codepuppy_contracts::entities::{AccountId, CloudJobId};
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
+    let job_id = CloudJobId::new("job_9").unwrap();
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_c2", CatchUpPolicy::SkipMissed));
+    let run_id = started(&service.run_now(&automation("auto_c2"), &harness.ctx()).unwrap()).0.clone();
+    let staged = service.run(&run_id).unwrap().staged.clone();
+    service
+        .record_cloud_job(
+            &staged.session_id,
+            LinkedCloudJob { job: job_id.clone(), state: CloudJobState::Running, steps: None },
+            &harness.ctx(),
+        )
+        .unwrap();
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+
+    // Even if a caller passes `abandoned = {job_9}` while signed out or signed into acct_b, the run stays undecided.
+    let abandoned = BTreeSet::from([job_id.clone()]);
+    for other in [None, Some(acct_b)] {
+        harness.engine.set_account(other);
+        service.follow(&abandoned, &harness.ctx());
+        assert!(!service.run(&run_id).unwrap().phase.is_terminal());
+    }
+
+    // Back under acct_a, once job_9 completes, follow settles the run cleanly.
+    harness.engine.set_account(Some(acct_a));
+    service
+        .record_cloud_job(
+            &staged.session_id,
+            LinkedCloudJob { job: job_id, state: CloudJobState::Completed, steps: None },
+            &harness.ctx(),
+        )
+        .unwrap();
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    assert_eq!(service.run(&run_id).unwrap().phase, RunPhase::Succeeded { report: report() });
+}

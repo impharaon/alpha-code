@@ -397,5 +397,85 @@ fn minutes(place: Place<'_>) -> Option<(u32, Place<'_>)> {
     end.or((written > 1).then_some(after)).map(|after| (number, after))
 }
 
+const TASK_NAME_CHARS: usize = 24;
+const MODEL_NAME_CHARS: usize = 32;
+const MODEL_INSTRUCTION: &str = r#"你是一个定时任务解析器。把用户的一句话拆成 JSON(只输出 JSON,不要任何其它文字/代码块围栏):
+{"name":"<8字内任务名>","schedule":{"kind":"cron","expr":"<5字段 cron(分 时 日 月 周)>"} 或 {"kind":"interval","everyMinutes":<数字,≥1>},"prompt":"<给执行 agent 的任务指令,保留用户意图,不含时间信息>"}
+规则:能用 cron 表达就用 cron;模糊时间取合理值(如「饭点前」= 11:30);解析不出周期就输出 {"error":"<一句原因>"}。
+用户输入:"#;
+
+/// What a model parsed out of a user's natural-language schedule sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSaid {
+    pub name: String,
+    pub prompt: String,
+    pub schedule: ScheduleSpec,
+}
+
+/// Builds the prompt asking a model to parse `sentence` into a structured schedule.
+pub fn model_schedule_prompt(sentence: &str) -> String {
+    format!("{MODEL_INSTRUCTION}{sentence}")
+}
+
+/// Parses a model's JSON answer into a validated [`ModelSaid`], ignoring surrounding prose or fences.
+pub fn parse_model_schedule(answer: &str) -> Option<ModelSaid> {
+    let block = answer.get(answer.find('{')?..=answer.rfind('}')?)?;
+    let said: serde_json::Value = serde_json::from_str(block).ok()?;
+    let line = |member: &str| Some(said.get(member)?.as_str()?.trim()).filter(|text| !text.is_empty());
+    let schedule = said.get("schedule")?;
+    let schedule = match schedule.get("kind")?.as_str()? {
+        "cron" => ScheduleSpec::cron(schedule.get("expr")?.as_str()?.trim()).ok()?,
+        "interval" => {
+            let every_minutes = u32::try_from(schedule.get("everyMinutes")?.as_u64()?).ok()?;
+            ScheduleSpec::Interval { every_minutes }
+        }
+        _ => return None,
+    };
+    schedule.validate().ok()?;
+    let name = line("name")?.chars().take(MODEL_NAME_CHARS).collect();
+    Some(ModelSaid { name, prompt: line("prompt")?.to_owned(), schedule })
+}
+
+/// Updates `(heard, plan)` when the user edits the natural-language sentence of a new task.
+/// An impossible time is left open (`plan.clock = None`) so nobody chooses one for the user.
+pub fn hear_schedule_sentence(
+    previous_heard: &Option<(ScheduleSpec, Option<String>)>,
+    current_plan: &crate::Plan,
+    sentence: &str,
+) -> (Option<(ScheduleSpec, Option<String>)>, crate::Plan) {
+    let said = read_schedule(sentence);
+    let impossible = match said.time {
+        SaidTime::Impossible(words) => Some(words),
+        SaidTime::Nothing | SaidTime::Known => None,
+    };
+    let heard = said.schedule.map(|schedule| (schedule, impossible));
+    let mut plan = current_plan.clone();
+    if let Some((schedule, impossible)) = heard.as_ref().filter(|_| &heard != previous_heard) {
+        plan = crate::Plan::of(schedule);
+        plan.clock = plan.clock.filter(|_| impossible.is_none());
+    }
+    (heard, plan)
+}
+
+/// Derives `(name, prompt)` for a new task from `sentence`, any matching `model_said`, offered `templates`,
+/// and whether Chinese default naming applies.
+pub fn derive_task_text(
+    sentence: &str,
+    model_said: Option<&ModelSaid>,
+    templates: impl IntoIterator<Item = (String, String)>,
+    zh_cn: bool,
+) -> (String, String) {
+    if let Some(ModelSaid { name, prompt, .. }) = model_said {
+        return (name.clone(), prompt.clone());
+    }
+    let prompt = read_schedule(sentence).prompt;
+    let template = templates.into_iter().find(|(_, text)| text == sentence).map(|(name, _)| name);
+    let first: String = prompt.lines().next().unwrap_or_default().chars().take(TASK_NAME_CHARS).collect();
+    let first = first.trim();
+    let unnamed = || String::from(if zh_cn { "未命名任务" } else { "Untitled automation" });
+    let name = template.unwrap_or_else(|| if first.is_empty() { unnamed() } else { first.to_owned() });
+    (name, prompt)
+}
+
 #[cfg(test)]
 mod tests;

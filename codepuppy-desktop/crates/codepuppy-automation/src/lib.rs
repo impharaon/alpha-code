@@ -33,18 +33,22 @@ pub use local_time::{LocalTime, LocalZone};
 pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
 pub use reports::{MAX_CACHED_REPORT_BYTES, MAX_CACHED_REPORTS, ReportCache};
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudOwner, CloudPass,
-    CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun,
-    RunFailureReason, RunPhase, RunRecord, TaskEdit, TaskOptions, TickReport, run_id_for,
+    AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudLedgerRecord,
+    CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES,
+    OrphanRemaining, PendingCloudSchedule, RecordedCloudTask, RecoveredRun, RunFailureReason, RunPhase, RunRecord,
+    TaskEdit, TaskOptions, TickReport, run_id_for,
 };
 pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
 pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskStanding, TaskSummary};
-pub use words::{Said, SaidTime, read_schedule};
+pub use words::{
+    ModelSaid, Said, SaidTime, derive_task_text, hear_schedule_sentence, model_schedule_prompt, parse_model_schedule,
+    read_schedule,
+};
 
 use codepuppy_contracts::entities::{
     AccountId, AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
 };
-use codepuppy_contracts::models::EngineModelRef;
+use codepuppy_contracts::models::{EngineModelRef, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
@@ -176,6 +180,89 @@ pub enum EngineRefusal {
     Conflict,
     #[error("the request was invalid")]
     InvalidRequest,
+    #[error("the signed-in account changed before staging")]
+    AccountChanged,
+}
+
+/// Who pays for a model provider, as handed into the automation start rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelPayer {
+    Platform,
+    User,
+}
+
+/// Why a recorded waiting run cannot begin right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunWaitReason {
+    /// Claimed under `Option<AccountId>` (`None` = signed out), while another sign-in state is active.
+    ForAccount(Option<AccountId>),
+    /// Waiting to restore sign-in or verify the signed-in account's balance before choosing a model.
+    ForBalance,
+    /// Waiting behind an active or earlier queued run.
+    BehindAnotherRun,
+    /// Waiting for an engine carrying the latest user settings or permissions.
+    ForEngine,
+}
+
+/// What the domain's single start-admissibility rule decides at the moment of handing over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartVerdict {
+    /// The run may proceed for `account` on `model` (`None` refuses with [`RunFailureReason::EngineRefused`]).
+    Proceed { account: Option<AccountId>, model: Option<EngineModelRef> },
+    /// Paused, disabled, unknown automation, or asks for no sandbox.
+    Refused,
+    /// Stored sign-in has not been read yet.
+    AwaitAccount,
+    /// Signed-in account balance has not been verified yet while platform vs own-key choice depends on it.
+    AwaitBalance,
+    /// Engine registered models are not known yet.
+    AwaitModels,
+    /// Must wait on record for `RunWaitReason`.
+    Wait(RunWaitReason),
+}
+
+/// What one schedule poll has to do next, decided in `codepuppy-automation` from [`StartFacts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduleDecision {
+    Zone,
+    AwaitAccount { for_start: bool },
+    AwaitBalance,
+    AwaitModels,
+    Ledger,
+    LookUp,
+    Start,
+}
+
+/// Facts the host hands into `codepuppy-automation` so one rule decides every start and wait reason.
+#[derive(Clone, Debug)]
+pub struct StartFacts {
+    pub account_known: bool,
+    pub account: Option<AccountId>,
+    pub balance_known: bool,
+    pub models_known: bool,
+    pub saved_default: Option<EngineModelRef>,
+    pub default_model: Option<EngineModelRef>,
+    pub payer_of: fn(&ProviderId) -> ModelPayer,
+    pub engine_takes_runs: bool,
+}
+
+const fn user_payer(_: &ProviderId) -> ModelPayer {
+    ModelPayer::User
+}
+
+impl Default for StartFacts {
+    fn default() -> Self {
+        Self {
+            account_known: true,
+            account: None,
+            balance_known: true,
+            models_known: true,
+            saved_default: None,
+            default_model: None,
+            payer_of: user_payer,
+            engine_takes_runs: true,
+        }
+    }
 }
 
 /// The engine's agent of the automatic tier, which every run works as. The session of a run is made with
@@ -206,6 +293,33 @@ pub struct Question {
     /// The model it asks; `None` only when no model is known for the account.
     pub model: Option<EngineModelRef>,
     pub text: String,
+}
+
+impl Question {
+    /// Mints a new schedule-parsing question for `sentence`.
+    pub fn mint_for_schedule(
+        ids: &dyn IdMintPort,
+        workspace_directory: Option<CanonicalDirectory>,
+        model: Option<EngineModelRef>,
+        sentence: &str,
+    ) -> Result<Self, IdError> {
+        let staged = StagedPromptRef {
+            run_id: AutomationRunId::new(format!("ask_{}", ids.mint_request_id()?.as_str()))?,
+            session_id: ids.mint_session_id()?,
+            message_id: ids.mint_message_id()?,
+        };
+        Ok(Self { staged, workspace_directory, model, text: model_schedule_prompt(sentence) })
+    }
+}
+
+/// What became of a question asked of a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    Said(String),
+    Blocked,
+    Failed,
+    Pending,
+    Unheard,
 }
 
 /// What a read-only probe of a staged item found.
@@ -300,6 +414,15 @@ pub trait UnattendedRunsPort: Send + Sync {
     /// The model for an automation without a model of its own (`自动`), resolved by `codepuppy-models`
     /// so an engine fallback never crosses to another payer.
     fn default_model(&self) -> Option<EngineModelRef>;
+    /// Snapshot of all start-admissibility facts handed into [`AutomationService::may_start`].
+    fn start_facts(&self) -> StartFacts {
+        StartFacts {
+            account: self.current_account(),
+            default_model: self.default_model(),
+            engine_takes_runs: self.takes_runs(),
+            ..StartFacts::default()
+        }
+    }
 }
 
 /// The automation state document. The storage adapter decides its file.

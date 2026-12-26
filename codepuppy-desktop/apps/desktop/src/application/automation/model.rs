@@ -4,45 +4,18 @@
 
 use std::time::Duration;
 
-use codepuppy_automation::{Plan, Question, ScheduleSpec};
+use codepuppy_automation::{Plan, Question, parse_model_schedule};
 use codepuppy_contracts::entities::StagedPromptRef;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
-use serde_json::Value;
 
 use super::automation_host::Answer;
-use super::page::{Asked, ModelSaid, with_own};
+use super::page::{Asked, with_own};
 use super::*;
 
 /// How often a question is looked up.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How long nobody has to say how it goes before it has failed.
 const SILENT_FOR: Duration = Duration::from_secs(30);
-const NAME_CHARS: usize = 32;
-
-/// What the model is told before the sentence, as the released client does (`automation-llm.ts`).
-const INSTRUCTION: &str = r#"你是一个定时任务解析器。把用户的一句话拆成 JSON(只输出 JSON,不要任何其它文字/代码块围栏):
-{"name":"<8字内任务名>","schedule":{"kind":"cron","expr":"<5字段 cron(分 时 日 月 周)>"} 或 {"kind":"interval","everyMinutes":<数字,≥1>},"prompt":"<给执行 agent 的任务指令,保留用户意图,不含时间信息>"}
-规则:能用 cron 表达就用 cron;模糊时间取合理值(如「饭点前」= 11:30);解析不出周期就输出 {"error":"<一句原因>"}。
-用户输入:"#;
-
-/// What `answer` says, whatever stands around it; `None` for one that names no automation.
-fn read(answer: &str) -> Option<ModelSaid> {
-    let block = answer.get(answer.find('{')?..=answer.rfind('}')?)?;
-    let said: Value = serde_json::from_str(block).ok()?;
-    let line = |member: &str| Some(said.get(member)?.as_str()?.trim()).filter(|text| !text.is_empty());
-    let schedule = said.get("schedule")?;
-    let schedule = match schedule.get("kind")?.as_str()? {
-        "cron" => ScheduleSpec::cron(schedule.get("expr")?.as_str()?.trim()).ok()?,
-        "interval" => {
-            let every_minutes = u32::try_from(schedule.get("everyMinutes")?.as_u64()?).ok()?;
-            ScheduleSpec::Interval { every_minutes }
-        }
-        _ => return None,
-    };
-    schedule.validate().ok()?;
-    let name = line("name")?.chars().take(NAME_CHARS).collect();
-    Some(ModelSaid { name, prompt: line("prompt")?.to_owned(), schedule })
-}
 
 fn is_over(now: MonotonicInstant, since: MonotonicInstant, pause: Duration) -> bool {
     u128::from(now.saturating_elapsed_since(since)) >= pause.as_nanos()
@@ -68,7 +41,7 @@ impl Own<'_, AutomationScope> {
                 return;
             }
             Answer::Unheard if !is_over(now, asked.heard, SILENT_FOR) => return,
-            Answer::Said(text) => read(&text).ok_or(Message::AutomationModelSaysNothing),
+            Answer::Said(text) => parse_model_schedule(&text).ok_or(Message::AutomationModelSaysNothing),
             Answer::Blocked => Err(Message::AutomationModelBlocked),
             Answer::Failed | Answer::Unheard => Err(Message::AutomationModelUnavailable),
         };
@@ -96,13 +69,14 @@ impl HostCore {
         if failure.is_some() {
             return Ok(());
         }
-        let staged = self.mint_question().map_err(|_| HostError::RandomSource)?;
-        let question = Question {
-            staged: staged.clone(),
-            workspace_directory: new.project.or_else(|| self.chat_folder(window).cloned()),
-            model: self.automation_model(),
-            text: format!("{INSTRUCTION}{}", new.sentence),
-        };
+        let question = Question::mint_for_schedule(
+            self.kernel.ids.as_ref(),
+            new.project.or_else(|| self.chat_folder(window).cloned()),
+            self.automation_model(),
+            &new.sentence,
+        )
+        .map_err(|_| HostError::RandomSource)?;
+        let staged = question.staged.clone();
         let sentence = new.sentence;
         if !self.begins(window, &Press::Ask)? {
             return Ok(());
@@ -127,15 +101,6 @@ impl HostCore {
         let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
         let begun = self.automation_engine_job(job, ask);
         self.has_begun(window, &Press::Ask, begun)
-    }
-
-    fn mint_question(&self) -> Result<StagedPromptRef, codepuppy_contracts::entities::IdError> {
-        let ids = self.kernel.ids.as_ref();
-        Ok(StagedPromptRef {
-            run_id: AutomationRunId::new(format!("ask_{}", ids.mint_request_id()?.as_str()))?,
-            session_id: ids.mint_session_id()?,
-            message_id: ids.mint_message_id()?,
-        })
     }
 
     /// Looks up the questions a window waits for, and ends those nobody waits for any more. Returns whether it

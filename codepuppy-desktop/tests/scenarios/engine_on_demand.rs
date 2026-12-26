@@ -600,6 +600,7 @@ fn a_picker_that_waits_for_the_models_gets_them_although_the_account_changes_mea
 fn an_automation_runs_on_the_one_engine_and_one_that_does_not_start_leaves_no_run() {
     let root = TempRoot::new("c4-automation", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
+    outside.give_own_model();
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Automations);
     let id = AutomationId::new("daily").unwrap();

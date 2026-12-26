@@ -48,7 +48,9 @@ pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, Pay
 pub use native_call::InputRefusal;
 pub use outcome::{CallCertainty, CloudCallFailure, CloudCallNext};
 pub use preflight::{TaskAdmission, Verdict};
-pub use schedules::{FiredJob, KeptSchedule, PassedOver, ScheduleForm};
+pub use schedules::{
+    FiredJob, KeptSchedule, OrphanProgress, OrphanSchedule, PassedOver, ScheduleCreation, ScheduleForm,
+};
 pub use tasks::{Lacks, PreparedTask, TaskControl, TaskField, TaskForm, TaskOrder};
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,

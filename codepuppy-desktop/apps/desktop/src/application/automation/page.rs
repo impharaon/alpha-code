@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CatchUpPolicy, Plan, SaidTime, ScheduleSpec, Summary, TaskEdit, TaskOptions, TaskSummary, limits,
-    read_schedule,
+    AutomationTask, CatchUpPolicy, Plan, ScheduleSpec, Summary, TaskEdit, TaskOptions, TaskSummary, derive_task_text,
+    hear_schedule_sentence, limits,
 };
 use codepuppy_contracts::entities::{AutomationId, StagedPromptRef};
 use codepuppy_contracts::system::SystemFailure;
@@ -20,8 +20,6 @@ use crate::windows::PageTextField;
 
 /// How long a row says that it was saved.
 const SAVED_FOR: Duration = Duration::from_millis(1500);
-/// Characters of what it does a new automation is named after.
-const NAME_CHARS: usize = 24;
 
 /// A press that is on its way. The control that made it waits as long.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,13 +165,7 @@ impl TaskPage {
     }
 }
 
-/// What a model made of a sentence.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ModelSaid {
-    pub(crate) name: String,
-    pub(crate) prompt: String,
-    pub(crate) schedule: ScheduleSpec,
-}
+pub(crate) use codepuppy_automation::ModelSaid;
 
 /// The automation a window is about to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,19 +235,9 @@ impl NewTask {
     /// The sentence is `sentence` now. A time that does not exist is left open: nobody chooses one for the
     /// user.
     pub(super) fn hear(&mut self, sentence: String) {
-        // What a model makes of another sentence helps nobody.
         self.question.take_if(|_| sentence != self.sentence);
-        let said = read_schedule(&sentence);
-        let impossible = match said.time {
-            SaidTime::Impossible(words) => Some(words),
-            SaidTime::Nothing | SaidTime::Known => None,
-        };
-        let heard = said.schedule.map(|schedule| (schedule, impossible));
-        if let Some((schedule, impossible)) = heard.as_ref().filter(|_| heard != self.heard) {
-            self.plan = Plan::of(schedule);
-            self.plan.clock = self.plan.clock.filter(|_| impossible.is_none());
-        }
-        (self.heard, self.sentence, self.failure) = (heard, sentence, None);
+        let (heard, plan) = hear_schedule_sentence(&self.heard, &self.plan, &sentence);
+        (self.heard, self.plan, self.sentence, self.failure) = (heard, plan, sentence, None);
     }
 
     /// What a model made of the sentence as it is now.
@@ -266,16 +248,7 @@ impl NewTask {
     /// The name and the instructions of the automation it becomes. `templates` are those on offer, by name and
     /// sentence.
     fn task(&self, templates: impl IntoIterator<Item = (String, String)>, locale: Locale) -> (String, String) {
-        if let Some(ModelSaid { name, prompt, .. }) = self.model_said() {
-            return (name.clone(), prompt.clone());
-        }
-        let prompt = read_schedule(&self.sentence).prompt;
-        let template = templates.into_iter().find(|(_, sentence)| *sentence == self.sentence).map(|(name, _)| name);
-        let first: String = prompt.lines().next().unwrap_or_default().chars().take(NAME_CHARS).collect();
-        let first = first.trim();
-        let unnamed = || String::from(if locale == Locale::ZhCn { "未命名任务" } else { "Untitled automation" });
-        let name = template.unwrap_or_else(|| if first.is_empty() { unnamed() } else { first.to_owned() });
-        (name, prompt)
+        derive_task_text(&self.sentence, self.model_said(), templates, locale == Locale::ZhCn)
     }
 }
 

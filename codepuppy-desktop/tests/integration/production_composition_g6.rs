@@ -415,6 +415,7 @@ fn customization_install(run: &Run) -> Acquired {
 }
 
 fn automation_run(run: &Run) -> Acquired {
+    save_own_key(&run.host, "sk-own");
     let id = AutomationId::new("brief").unwrap();
     let task = AutomationTask {
         id: id.clone(),
@@ -518,8 +519,8 @@ fn a_defective_composition_is_named_by_the_capability_it_cannot_serve() {
         (
             "no RegistrationSource",
             environment(|environment| environment.registration = None),
-            // Nobody hears which models the engine has, so no message goes out on one.
-            &["models.custom", "conversation.send"],
+            // Nobody hears which models the engine has, so neither a chat nor an unattended run (Ruling A5) goes out.
+            &["models.custom", "conversation.send", "automation.run"],
         ),
         (
             "no engine activator",

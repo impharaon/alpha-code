@@ -51,8 +51,13 @@ use feature_models::FeatureAction as ModelsAction;
 use serde_json::{Map, Value, json};
 
 use crate::fixtures::{CountingSecrets, NOW_MS, signed_out_config};
-use crate::support::{PLATFORM, ScriptedTransport, StepGate, TempRoot, VIEWPORT, clock, model_key, model_ref};
+use crate::support::{BYOK, PLATFORM, ScriptedTransport, StepGate, TempRoot, VIEWPORT, clock, model_key, model_ref};
 use crate::wave2::{ModelInbox, RecordingControls};
+use codepuppy_desktop::bindings::account::environment_keys;
+
+const ACCOUNT_STATUS_FIXTURE: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
+);
 
 // ── the engine ──────────────────────────────────────────────────────────────────────────────
 
@@ -487,7 +492,12 @@ impl ScriptedHttp {
 
     /// An address that ends in `path` says `body` whenever it is asked, whatever else is scripted or held.
     pub fn always(&self, path: &'static str, body: &Value) {
-        self.always.lock().unwrap().push((path, body.to_string()));
+        let mut always = self.always.lock().unwrap();
+        if let Some((_, existing)) = always.iter_mut().find(|(kept, _)| *kept == path) {
+            *existing = body.to_string();
+        } else {
+            always.push((path, body.to_string()));
+        }
     }
 
     pub fn answer_with(&self, response: HttpResponse) {
@@ -674,6 +684,7 @@ pub struct Outside {
     pub clock: Arc<ManualClock>,
     /// The release that runs, and what it does for itself: nothing unless a test gives it.
     pub system: SystemPorts,
+    own_key: AtomicBool,
 }
 
 impl Outside {
@@ -681,7 +692,22 @@ impl Outside {
         let folder = TempRoot::new("folder", BuildChannel::Dev);
         std::fs::create_dir_all(&folder.path).unwrap();
         let (http, browser, keys) = Default::default();
-        Self { folder, engine, http, browser, keys, clock: clock(), system: SystemPorts::default() }
+        Self {
+            folder,
+            engine,
+            http,
+            browser,
+            keys,
+            clock: clock(),
+            system: SystemPorts::default(),
+            own_key: AtomicBool::new(false),
+        }
+    }
+
+    /// Gives a signed-out stand-in a usable built-in `deepseek` BYOK key and registered model.
+    pub fn give_own_model(&self) {
+        self.own_key.store(true, Ordering::SeqCst);
+        self.engine.registers(&[(BYOK, "deepseek-chat")]);
     }
 
     /// A first start in [`Self::folder`] with nobody signed in.
@@ -702,7 +728,11 @@ impl Outside {
             engine: Some(self.engine.clone()),
             egress_listener: None,
             process_endpoints: ProcessEndpointOverrides::default(),
-            environment_keys: Vec::new(),
+            environment_keys: if self.own_key.load(Ordering::SeqCst) {
+                environment_keys(|name| (name == "DEEPSEEK_API_KEY").then(|| String::from("sk-own")))
+            } else {
+                Vec::new()
+            },
             user_files: UserFiles::default(),
             system: self.system.clone(),
         }
@@ -795,16 +825,26 @@ pub fn press_send(host: &DesktopHost, window: WindowId, text: &str) {
     host.models_action(window, ModelsAction::Send).unwrap();
 }
 
+/// Gives `outside` the producer `AccountStatusV1` fixture so a signed-in stand-in knows its balance.
+pub fn give_balance(outside: &Outside) {
+    let fixture: Value = serde_json::from_str(ACCOUNT_STATUS_FIXTURE).unwrap();
+    outside.http.always("/v1/cloud/account-status", &fixture["value"]);
+}
+
 /// Signs `subject` in the way a user does: a press opens the authorize page, the operating system
 /// hands the callback link back and the token endpoint answers. Waits until the account is known.
 pub fn sign_in(host: &DesktopHost, outside: &Outside, window: WindowId, subject: &str) {
+    give_balance(outside);
     let opened = outside.browser.opened().len();
     host.account_action(window, AccountAction::SignIn(AccountEditionChoice::Intl)).unwrap();
     poll_until(host, "the authorize page", |_| outside.browser.opened().len() > opened);
     outside.http.answer(200, &token_response(subject));
     let link = callback_link(outside, "code-1");
     assert_eq!(host.ingest_deep_link(&link).unwrap(), LinkOutcome::SigningIn, "the exchange never holds up the link");
-    poll_until(host, "the sign-in", |host| published_account(host).as_deref() == Some(subject));
+    poll_until(host, "the sign-in", |host| {
+        published_account(host).as_deref() == Some(subject)
+            && codepuppy_desktop::bindings::account::facts(&host.account_snapshot().unwrap()).verified
+    });
 }
 
 /// Signs out the account that is signed in and waits until everybody heard it.

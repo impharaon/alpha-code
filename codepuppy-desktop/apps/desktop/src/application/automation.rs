@@ -11,18 +11,18 @@ use std::collections::BTreeSet;
 use std::sync::Weak;
 use std::time::Duration;
 
-use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase};
-use codepuppy_cloud::JobStatus;
-use codepuppy_contracts::entities::{
-    AccountId, AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef,
+use codepuppy_automation::{
+    DomainError as LedgerError, DueWork, LinkedCloudJob, ReportCache, RunFailureReason, RunPhase, ScheduleDecision,
+    StartFacts,
 };
+use codepuppy_cloud::{CloudJobService, JobStatus};
+use codepuppy_contracts::entities::{AccountId, AutomationId, CloudJobId, EnginePurpose, StagedPromptRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_models::ChatChoice;
 use codepuppy_session::timeline::PartPayload;
 use feature_automation::{Row, RunRef, SideView, TaskFilter};
 
-use self::automation_host::ScheduleNeed;
 use self::automation_wakes::ScheduledWakes;
 use self::changes::Changes;
 use self::cloud::CloudDesk;
@@ -186,9 +186,6 @@ pub(super) struct AutomationScope {
     ending: Vec<StagedPromptRef>,
     /// What the user changes of them, one at a time for each.
     changes: Changes,
-    /// Those the cloud was asked to start for an account, without a confirmed outcome yet: recorded BEFORE
-    /// sending and kept across unclear ends so the originating account can look them up on return.
-    unheard: Vec<(AccountId, AutomationId)>,
     /// Cloud schedule creations currently in flight on `LaneName::Cloud`, excluded from background tidy-up
     /// until they settle or are lost.
     in_flight_cloud_makes: Vec<(AccountId, AutomationId)>,
@@ -256,9 +253,6 @@ pub(super) enum AutomationEffect {
     ShowReport { window: WindowId, report: PreviewResourceRef },
     /// Show what became of a run in a window that was asked for it.
     ShowRun { window: WindowId, run: AutomationRunId },
-    /// End a schedule of the cloud that no automation has, at the desk it was made at while that account is
-    /// still current.
-    EndSchedule(Arc<CloudDesk>, CloudScheduleId),
     /// Put on record that what was due then got no engine, and why.
     NotStarted(UtcTimestamp, RunFailureReason),
     /// An engine started for an automation: read its registered models before the job runs.
@@ -277,16 +271,9 @@ impl AutomationScope {
             login: None,
             ending: Vec::new(),
             changes: Changes::default(),
-            unheard: Vec::new(),
             in_flight_cloud_makes: Vec::new(),
             ids,
             clock,
-        }
-    }
-
-    pub(super) fn note_unheard(&mut self, entry: (AccountId, AutomationId)) {
-        if !self.unheard.contains(&entry) {
-            self.unheard.push(entry);
         }
     }
 
@@ -295,25 +282,6 @@ impl AutomationScope {
             && let Some(pos) = self.in_flight_cloud_makes.iter().position(|kept| kept == entry)
         {
             self.in_flight_cloud_makes.remove(pos);
-        }
-    }
-
-    pub(super) fn forget_unheard(&mut self, entry: &(AccountId, AutomationId), effects: &mut Effects) {
-        self.unheard.retain(|kept| kept != entry);
-        let (acc, id) = entry.clone();
-        let job = AutomationJob::unasked(move |host, ids, clock| {
-            host.in_ledger(ids, clock, |service, ctx| service.clear_unheard_cloud_makes(&acc, &[id], ctx))
-        });
-        effects.go_on(self.job(job, None));
-    }
-
-    fn merge_persisted_unheard(&mut self) {
-        if let Some(service) = self.view.service() {
-            for entry in service.unheard_cloud_makes() {
-                if !self.unheard.contains(entry) {
-                    self.unheard.push(entry.clone());
-                }
-            }
         }
     }
 
@@ -335,7 +303,6 @@ impl AutomationScope {
     fn read_back(&mut self) {
         let view = self.lock().view();
         self.view = view;
-        self.merge_persisted_unheard();
         self.prune_cached_reports();
     }
 
@@ -466,7 +433,6 @@ impl HostCore {
             AutomationEffect::JobsHeard(heard) => self.cloud_jobs_heard(heard),
             AutomationEffect::ReadBack => self.automation.read_back(),
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
-            AutomationEffect::EndSchedule(desk, schedule) => self.end_schedule(desk, schedule),
             AutomationEffect::NotStarted(at, reason) => self.record_unstarted(at, reason),
             AutomationEffect::EngineReady => {
                 self.engine_registered();
@@ -493,7 +459,6 @@ impl HostCore {
             let settle: Settle<AutomationScope> = Box::new(move |own, standing, effects| {
                 if standing.is_current() {
                     own.view = view;
-                    own.merge_persisted_unheard();
                 }
                 for window in own.windows() {
                     if let Some(run) = own.window(window).and_then(|part| part.awaited_run.take()) {
@@ -593,19 +558,39 @@ impl HostCore {
         }
     }
 
-    /// Keeps the automation host informed of the current account and `自动` model resolved by `codepuppy-models`.
+    /// Hands the current start-admissibility facts into `codepuppy-automation`.
     fn sync_automation_context(&self) {
-        self.automation.view.account_is(self.account.signed_in());
-        self.automation.view.default_model_is(self.automation_model());
+        let settings = self.settings.shared_snapshot();
+        let saved = saved_default(&settings);
+        let default_model = self.resolved_automation_model(&settings);
+        let engine_takes_runs = self.server.engine().is_none_or(|engine| {
+            let demand = EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+            !engine.is_outdated_at_work(demand)
+        });
+        let facts = StartFacts {
+            account_known: self.start.account_known(),
+            account: self.account.signed_in(),
+            balance_known: self.account.service().is_none_or(|s| account_binding::facts(&s.snapshot()).verified),
+            models_known: self.models.is_known(),
+            saved_default: saved,
+            default_model,
+            engine_takes_runs,
+            ..StartFacts::default()
+        };
+        self.automation.view.sync_context(self.account.epoch(), self.account.is_sign_in_unreadable(), facts);
+    }
+
+    fn resolved_automation_model(&self, settings: &SettingsSnapshot) -> Option<EngineModelRef> {
+        let saved = saved_default(settings);
+        let models = self.models.resolved_for(&ChatChoice { saved: Some(saved), ..ChatChoice::default() });
+        models.chat_model().map(ModelKey::engine_ref)
     }
 
     /// The model `codepuppy-models` resolves for a new plan or parsing question: an explicit saved default
     /// always counts; on `自动`, asks `codepuppy-models` so an account running on the user's own key never
     /// leaves `None` for an engine fallback to bill another payer.
     pub(super) fn automation_model(&self) -> Option<EngineModelRef> {
-        let saved = saved_default(&self.settings.shared_snapshot());
-        let models = self.models.resolved_for(&ChatChoice { saved: Some(saved), ..ChatChoice::default() });
-        models.chat_model().map(ModelKey::engine_ref)
+        self.resolved_automation_model(&self.settings.shared_snapshot())
     }
 
     /// Starts a run of the automation `id` by hand.
@@ -675,8 +660,7 @@ impl HostCore {
     /// What the automations have to do by themselves. What may not begin now stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
-        self.automation.view.account_is(self.account.signed_in());
-        self.automation.view.sign_in_is_unreadable(self.account.is_sign_in_unreadable());
+        self.sync_automation_context();
         self.may_begin().is_ok()
             && (self.poll_schedule(woke)
                 | self.follow_awaited_jobs()
@@ -715,70 +699,55 @@ impl HostCore {
         self.submit(Job::on(LaneName::Automation, work)).is_ok()
     }
 
-    /// Whether the signed-in account's balance has been verified (signed-out needs no fetch).
-    fn account_balance_known(&self) -> bool {
-        self.account.service().is_none_or(|service| account_binding::facts(&service.snapshot()).verified)
-    }
-
-    /// Whether an unattended scheduled start depends on knowing the signed-in account's balance
-    /// before choosing between platform and own-key models.
-    fn unattended_awaits_balance(&self) -> bool {
-        if self.account_balance_known() {
-            return false;
-        }
-        let Some(service) = self.automation.view.service() else { return false };
-        let Some(zone) = self.automation.view.zone() else { return false };
-        let account = self.account.signed_in();
-        let Some(options) = service.next_starting_options(self.kernel.clock.as_ref(), zone, account.as_ref()) else {
-            return false;
-        };
-        let chosen = options.model.or_else(|| saved_default(&self.settings.shared_snapshot()));
-        chosen.is_none_or(|model| codepuppy_models::Payer::of(&model.provider_id) == codepuppy_models::Payer::Platform)
-    }
-
     /// Hands the next turn of the schedule to the background, when there is something to do.
     fn poll_schedule(&mut self, woke: bool) -> bool {
         // What is due is the business of the one process of the data root.
         let Some(owner) = self.kernel.root_ownership() else { return false };
-        let Some((turn, need)) = self.automation.view.take_turn(self.kernel.clock.as_ref(), woke) else { return false };
-        if need == ScheduleNeed::Zone {
-            let mut look = AutomationJob::unasked(AutomationHost::read_zone);
-            look.settled = Box::new(move |_, _, _| {
-                drop(turn);
-                None
-            });
-            return self.automation_job(look).is_ok();
-        }
-        let (starts, at) = (need == ScheduleNeed::Start, self.kernel.clock.now_utc());
-        let knows_the_account = need == ScheduleNeed::Ledger || self.start.account_known();
-        let awaits_balance = starts && knows_the_account && self.unattended_awaits_balance();
-        // An engine is not started signed out only because nobody looked who is signed in, nor while
-        // the signed-in account's balance is still unknown (which would prematurely spend the user's
-        // own key), and it finds the models of the user, as one that starts for a chat does.
-        if !knows_the_account || awaits_balance || (starts && !self.models.is_known()) {
-            let (is_first, is_long) =
-                if starts { turn.wait_state(self.kernel.clock.monotonic()) } else { (false, false) };
-            if is_long {
-                self.record_unstarted(at, RunFailureReason::NotStarted);
+        let Some((turn, decision)) = self.automation.view.take_turn(self.kernel.clock.as_ref(), woke) else {
+            return false;
+        };
+        let at = self.kernel.clock.now_utc();
+        match decision {
+            ScheduleDecision::Zone => {
+                let mut look = AutomationJob::unasked(AutomationHost::read_zone);
+                look.settled = Box::new(move |_, _, _| {
+                    drop(turn);
+                    None
+                });
+                return self.automation_job(look).is_ok();
             }
-            return if !knows_the_account {
-                self.look_who_is_signed_in()
-            } else if awaits_balance {
-                if (is_first || is_long) && !self.is_reading_account_status() {
+            ScheduleDecision::AwaitAccount { for_start } => {
+                if for_start && turn.wait_state(self.kernel.clock.monotonic()).1 {
+                    self.record_unstarted(at, RunFailureReason::NotStarted);
+                }
+                return self.look_who_is_signed_in();
+            }
+            ScheduleDecision::AwaitBalance => {
+                let (is_first, is_long) = turn.wait_state(self.kernel.clock.monotonic());
+                if is_long {
+                    self.record_unstarted(at, RunFailureReason::NotStarted);
+                }
+                return if (is_first || is_long) && !self.is_reading_account_status() {
                     self.look_at_account();
                     true
                 } else {
                     false
+                };
+            }
+            ScheduleDecision::AwaitModels => {
+                if turn.wait_state(self.kernel.clock.monotonic()).1 {
+                    self.record_unstarted(at, RunFailureReason::NotStarted);
                 }
-            } else {
-                self.look_which_models_there_are()
-            };
+                return self.look_which_models_there_are();
+            }
+            ScheduleDecision::Start => turn.asks(),
+            ScheduleDecision::Ledger | ScheduleDecision::LookUp => {}
         }
-        if starts {
-            turn.asks();
-        }
+        let starts = decision == ScheduleDecision::Start;
         let awaited = self.automation.view.awaited_cloud_jobs().into_iter();
-        let abandoned: BTreeSet<CloudJobId> = awaited.filter(|job| !self.cloud_job_followed(job)).collect();
+        let jobs = self.cloud.host().read();
+        let abandoned: BTreeSet<CloudJobId> =
+            awaited.filter(|job| !cloud_job_tracked(jobs.as_ref(), job, None)).collect();
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
             host.run_schedule(&owner, &abandoned, ids, clock)
         };
@@ -803,14 +772,18 @@ impl HostCore {
             None
         };
         let job = AutomationJob { window: None, press: None, change: Box::new(change), settled: Box::new(settled) };
-        let queued = match need {
-            ScheduleNeed::Zone | ScheduleNeed::Ledger => self.automation_job(job),
-            ScheduleNeed::LookUp => self
+        let queued = match decision {
+            ScheduleDecision::Ledger => self.automation_job(job),
+            ScheduleDecision::LookUp => self
                 .automation_engine_job(job, EngineAsk::AtWork(ActivationPolicy::OnEvent, ActivationReason::Recovery)),
-            ScheduleNeed::Start => {
+            ScheduleDecision::Start => {
                 let ask = EngineAsk::Start(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
                 self.automation_engine_job(job, ask)
             }
+            ScheduleDecision::Zone
+            | ScheduleDecision::AwaitAccount { .. }
+            | ScheduleDecision::AwaitBalance
+            | ScheduleDecision::AwaitModels => unreachable!(),
         };
         queued.is_ok()
     }
@@ -832,7 +805,8 @@ impl HostCore {
     /// its last job has, whether or not anybody looks. Returns whether it handed anything over.
     fn follow_awaited_jobs(&mut self) -> bool {
         let mut awaited = self.automation.view.awaited_cloud_jobs();
-        awaited.retain(|job| self.cloud_job_followed(job));
+        let (jobs, account) = (self.cloud.host().read(), self.cloud_account());
+        awaited.retain(|job| cloud_job_tracked(jobs.as_ref(), job, Some(&account)));
         if awaited.is_empty() {
             return false;
         }
@@ -867,23 +841,13 @@ impl HostCore {
         self.automation_job(job).ok();
     }
 
-    /// Whether an end of `job` can still arrive: the cloud domain tracks it for the current account,
-    /// or has not read its runs yet.
-    fn cloud_job_followed(&self, job: &CloudJobId) -> bool {
-        let Some(jobs) = self.cloud.host().read() else { return true };
-        let account = self.cloud_account();
-        jobs.runs().iter().any(|run| Some(&run.account) == account.as_ref() && run.job() == Some(job))
-    }
-
     /// The page of the automations in the window of `state` under `settings`.
     pub(super) fn automation_props(
         &self,
         state: &WindowState,
         settings: &SettingsSnapshot,
     ) -> feature_automation::ViewProps {
-        let saved = saved_default(settings);
-        let models = self.models.resolved_for(&ChatChoice { saved: Some(saved), ..ChatChoice::default() });
-        self.shown_automations(state, models.chat_model().map(ModelKey::engine_ref), automation_binding::props)
+        self.shown_automations(state, self.resolved_automation_model(settings), automation_binding::props)
     }
 
     /// The automations as the sidebar of `state` lists them.
@@ -898,11 +862,13 @@ impl HostCore {
         model: Option<EngineModelRef>,
         word: impl Fn(&automation_binding::Shown<'_>) -> T,
     ) -> T {
+        self.sync_automation_context();
+        let (jobs, account) = (self.cloud.host().read(), self.cloud_account());
         word(&automation_binding::Shown {
             view: &self.automation.view,
             part: state.parts.automation(),
             folder: state.chat.as_ref().map(|chat| &chat.directory),
-            followed: &|job| self.cloud_job_followed(job),
+            followed: &|job| cloud_job_tracked(jobs.as_ref(), job, Some(&account)),
             account: self.account.signed_in(),
             model,
             login: self.automation.login.as_ref().and_then(LoginSwitch::shown),
@@ -911,6 +877,19 @@ impl HostCore {
             locale: state.summary.locale,
         })
     }
+}
+
+/// Whether `job` is still tracked in `PendingRuns`: for `Some(current)` (can be queried right now under
+/// `current`), or for `None` (tracked for any account, so never treated as abandoned across sign-in changes).
+fn cloud_job_tracked(
+    jobs: Option<&CloudJobService>,
+    job: &CloudJobId,
+    for_account: Option<&Option<AccountId>>,
+) -> bool {
+    let Some(jobs) = jobs else { return true };
+    jobs.runs()
+        .iter()
+        .any(|run| run.job() == Some(job) && for_account.is_none_or(|current| Some(&run.account) == current.as_ref()))
 }
 
 /// What a run that `error` kept from starting is on record with.
@@ -1054,7 +1033,34 @@ impl DesktopHost {
     pub fn tick_automations(&self) -> Result<usize, HostError> {
         let mut core = self.core.borrow_mut();
         let Some(owner) = core.kernel.root_ownership() else { return Ok(0) };
-        Ok(core.automation_inline(|host, ids, clock| host.tick(&owner, ids, clock))?)
+        let held = if !core.models.is_known() {
+            let needs_engine =
+                core.server.engine().cloned().filter(|_| {
+                    let clock = core.kernel.clock.as_ref();
+                    let account = core.account.signed_in();
+                    core.automation.view.zone().and_then(|zone| {
+                        Some(core.automation.view.service()?.due_at_for(clock, zone, account.as_ref()))
+                    }) == Some(DueWork::Start)
+                });
+            let held = match needs_engine {
+                Some(engine) => {
+                    let demand =
+                        EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+                    let held = engine
+                        .request_blocking(LeaseOwner::Application, demand)
+                        .map_err(|_| AutomationError::EngineOffline)?;
+                    Some(EngineHold::new(engine, held))
+                }
+                None => None,
+            };
+            core.engine_registered();
+            held
+        } else {
+            None
+        };
+        let result = core.automation_inline(|host, ids, clock| host.tick(&owner, ids, clock));
+        drop(held);
+        Ok(result?)
     }
 
     /// Moves a run forward: a staged prompt is steered once the ledger says it is staged.
@@ -1732,7 +1738,12 @@ mod tests {
         account_status: Mutex<Option<i64>>,
         /// How often `AccountStatus` was requested.
         status_asked: AtomicUsize,
+        /// Optional gate + scripted outcome for `ScheduleChange` (`PATCH /v1/cloud/schedules/:id`).
+        schedule_change: Mutex<Option<ScheduleChangeGate>>,
+        schedule_changes: AtomicUsize,
     }
+
+    type ScheduleChangeGate = (Arc<(Mutex<bool>, Condvar)>, Mutex<std::sync::mpsc::Receiver<Result<(), CloudFailure>>>);
 
     impl Default for Cloud {
         fn default() -> Self {
@@ -1743,6 +1754,8 @@ mod tests {
                 stopped: Mutex::default(),
                 account_status: Mutex::new(Some(100_000)),
                 status_asked: AtomicUsize::new(0),
+                schedule_change: Mutex::default(),
+                schedule_changes: AtomicUsize::new(0),
             }
         }
     }
@@ -1762,6 +1775,15 @@ mod tests {
 
         fn set_account_status(&self, balance_fen: Option<i64>) {
             *self.account_status.lock().unwrap() = balance_fen;
+        }
+
+        fn hold_next_schedule_change(
+            &self,
+        ) -> (Arc<(Mutex<bool>, Condvar)>, std::sync::mpsc::Sender<Result<(), CloudFailure>>) {
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            *self.schedule_change.lock().unwrap() = Some((Arc::clone(&entered), Mutex::new(rx)));
+            (entered, tx)
         }
     }
 
@@ -1810,6 +1832,42 @@ mod tests {
                         "schema_version": 1, "job_id": job.as_str(), "status": "cancelling", "accepted": true,
                     });
                     Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+                }
+                CloudRoute::Schedules => {
+                    let view = serde_json::json!({
+                        "schedules": [{
+                            "id": "sch_1", "name": "云端计划", "cron": "0 9 * * *", "tz": "Asia/Shanghai",
+                            "envelope": { "schema_version": 1, "idempotency_key": "cp-cloud", "autonomy": "pipeline",
+                                          "kind": "research", "input": { "question": "检查" } },
+                            "enabled": true, "next_fire_at": 1_784_700_000_000_i64, "last_job_id": null,
+                            "consecutive_failures": 0, "disabled_reason": null, "created_at": 1, "updated_at": 1,
+                        }]
+                    });
+                    Ok(CloudAnswer::Body(view.to_string().into_bytes()))
+                }
+                CloudRoute::FiredJobs => Ok(CloudAnswer::Body(br#"{"jobs":[]}"#.to_vec())),
+                CloudRoute::ScheduleChange => {
+                    self.schedule_changes.fetch_add(1, Ordering::SeqCst);
+                    let id = request.schedule().unwrap().as_str();
+                    let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap_or_default();
+                    let enabled = body.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    let gate = self.schedule_change.lock().unwrap().take();
+                    if let Some((entered, rx)) = gate {
+                        *entered.0.lock().unwrap() = true;
+                        entered.1.notify_all();
+                        let reply = rx.lock().unwrap().recv_timeout(PATIENCE).expect("schedule change gate timed out");
+                        if let Err(failure) = reply {
+                            return Err(MutationFailure::definite(failure));
+                        }
+                    }
+                    let view = serde_json::json!({
+                        "id": id, "name": "云端计划", "cron": "0 9 * * *", "tz": "Asia/Shanghai",
+                        "envelope": { "schema_version": 1, "idempotency_key": "cp-cloud", "autonomy": "pipeline",
+                                      "kind": "research", "input": { "question": "检查" } },
+                        "enabled": enabled, "next_fire_at": 1_784_700_000_000_i64, "last_job_id": null,
+                        "consecutive_failures": 0, "disabled_reason": null, "created_at": 1, "updated_at": 1,
+                    });
+                    Ok(CloudAnswer::Body(view.to_string().into_bytes()))
                 }
                 CloudRoute::AccountOverview | CloudRoute::ArchiveKeywords => Err(MutationFailure::Ambiguous {
                     correlation_id: String::from("unused"),
@@ -1874,11 +1932,19 @@ mod tests {
         /// It takes nothing more.
         is_full: Arc<AtomicBool>,
         cloud: Arc<[File; 2]>,
+        hold_pending_stage: Arc<Mutex<Option<(Arc<(Mutex<bool>, Condvar)>, std::sync::mpsc::Receiver<()>)>>>,
     }
 
     impl Disk {
         fn cloud(&self, file: CloudStateFile) -> &File {
             &self.cloud[usize::from(file == CloudStateFile::PendingRuns)]
+        }
+
+        fn hold_next_pending_stage(&self) -> (Arc<(Mutex<bool>, Condvar)>, std::sync::mpsc::Sender<()>) {
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            *self.hold_pending_stage.lock().unwrap() = Some((Arc::clone(&entered), rx));
+            (entered, tx)
         }
     }
 
@@ -1891,7 +1957,15 @@ mod tests {
             if self.is_full.load(Ordering::SeqCst) {
                 return Err(MutationFailure::definite(StorageFailure::StorageFull));
             }
+            let is_pending_stage = std::str::from_utf8(bytes)
+                .is_ok_and(|text| text.contains("pending-stage") || text.contains("pending_stage"));
+            let gate = if is_pending_stage { self.hold_pending_stage.lock().unwrap().take() } else { None };
             *self.automations.lock().unwrap() = Some(bytes.to_vec());
+            if let Some((entered, rx)) = gate {
+                *entered.0.lock().unwrap() = true;
+                entered.1.notify_all();
+                rx.recv_timeout(PATIENCE).expect("pending_stage disk hold timed out");
+            }
             Ok(())
         }
     }
@@ -5451,5 +5525,447 @@ mod tests {
         host.restore(&ids, clock.as_ref());
         assert!(clock.offset_reads.load(Ordering::SeqCst) > 0, "restore reads the zone off the drawing thread");
         assert_eq!(host.view().zone().unwrap().offset_minutes(clock.now_utc()), 480);
+    }
+
+    fn switch_account_now(host: &DesktopHost, who: Option<&str>) {
+        let account = host.account_service().unwrap();
+        if account.snapshot().account.is_some() {
+            account.apply(codepuppy_account::Command::SignOut).unwrap();
+        }
+        if let Some(who) = who {
+            let now = host.core.borrow().kernel.clock.now_utc();
+            let mut grant = super::cloud::tests::grant(now);
+            grant.identity.account_id = AccountId::new(who).unwrap();
+            grant.identity.display_name = who.to_owned();
+            grant.identity.masked_phone_or_email = format!("{who}@example.test");
+            account.complete_sign_in(account.snapshot().epoch, grant).unwrap();
+        }
+        host.account_changed();
+    }
+
+    #[test]
+    fn c1_2_following_earlier_run_does_not_bypass_balance_wait_for_next_start() {
+        let own_model =
+            EngineModelRef { provider_id: ProviderId::new("lab").unwrap(), model_id: ModelId::new("lab-1").unwrap() };
+        let platform_model = EngineModelRef {
+            provider_id: ProviderId::new("codepuppy").unwrap(),
+            model_id: ModelId::new("deepseek-v4-flash").unwrap(),
+        };
+        let world = World::new("c1-2-follow-balance").without_default_model().with_platform_catalog();
+        let x_id = AutomationId::new("auto_x_byok").unwrap();
+        {
+            use codepuppy_automation::TaskOptions;
+            let setup = world.start();
+            let task_x = AutomationTask {
+                id: x_id.clone(),
+                name: String::from("自备任务"),
+                schedule: ScheduleSpec::Interval { every_minutes: 600 },
+                ..world.hourly()
+            };
+            let opts = TaskOptions { model: Some(own_model.clone()), ..TaskOptions::default() };
+            setup
+                .core
+                .borrow_mut()
+                .automation_inline(|h, ids, clock| {
+                    h.in_ledger(ids, clock, |service, ctx| service.upsert_task_in(task_x, None, opts, ctx))
+                })
+                .unwrap();
+            let mut task_y = world.hourly();
+            task_y.catch_up = CatchUpPolicy::RunOnceOnWake;
+            setup.upsert_automation(task_y).unwrap();
+        }
+        *world.inbox().registered_models.lock().unwrap() = vec![platform_model, own_model.clone()];
+        world.cloud.set_account_status(None);
+        let host = world.start();
+        let (window, _rt) = open(&host);
+
+        let account = host.account_service().unwrap();
+        account
+            .apply(codepuppy_account::Command::SetServiceKey {
+                service: codepuppy_account::ServiceAt {
+                    provider: own_model.provider_id.clone(),
+                    address: String::from("https://lab.example.test/v1"),
+                },
+                api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-lab-user")),
+            })
+            .unwrap();
+        host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
+            provider_id: own_model.provider_id.clone(),
+            display_name: String::from("Lab"),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: String::from("https://lab.example.test/v1"),
+            models: vec![CustomModelEntryV1 { id: own_model.model_id.clone(), image_input: false }],
+            enabled: true,
+            has_credential: true,
+        }))
+        .unwrap();
+        rest(&host);
+        switch_account_now(&host, Some("acct_a"));
+        assert!(!crate::bindings::account::facts(&account.snapshot()).verified);
+
+        // Start explicit-BYOK X; X finishes in engine inbox before ledger follows it, while 自动 Y becomes due.
+        host.automation_action(window, AutomationAction::RunNow(x_id.clone())).unwrap();
+        drive(&host, "X running", runs_now);
+        let x_run = only_run(&host);
+        world.inbox().finish(&x_run, completed());
+        world.clock.advance_millis(HOUR);
+        rest(&host);
+
+        let x_settled = runs(&host).into_iter().find(|r| r.automation == x_id).unwrap();
+        assert_eq!(x_settled.phase, RunPhase::Succeeded { report: report() }, "X must still be followed to completion");
+        let (runs_started, posts, jobs_stopped, plans_left) = (
+            world.inbox().counts().0,
+            world.inbox().stages.load(Ordering::SeqCst),
+            world.cloud.stopped.lock().unwrap().len(),
+            tasks(&host).len(),
+        );
+        assert_eq!(
+            (runs_started, posts, jobs_stopped, plans_left),
+            (1, 1, 0, 2),
+            "following X must NOT bypass balance wait and start 自动 Y on user's own key"
+        );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn c1_3_waiting_run_whose_account_switches_before_engine_lease_stays_waiting_and_sends_nothing() {
+        let world = World::new("c1-3-lease-account").with_hourly();
+        let second_id = AutomationId::new("auto_second").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        host.upsert_automation(AutomationTask {
+            id: second_id.clone(),
+            name: String::from("第二项"),
+            ..world.hourly()
+        })
+        .unwrap();
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "first run under A", runs_now);
+        let first = only_run(&host);
+        host.automation_action(window, AutomationAction::RunNow(second_id.clone())).unwrap();
+        drive(&host, "second queued under A", |host| runs(host).len() == 2);
+        assert_eq!(runs(&host).iter().find(|r| r.automation == second_id).unwrap().phase, RunPhase::Queued);
+
+        // Hold PendingStage disk write while second run is being promoted, then switch to acct_b before stage().
+        let (entered, release) = world.disk.hold_next_pending_stage();
+        world.inbox().finish(&first, completed());
+        world.pass(FOLLOW_EVERY);
+        let deadline = Instant::now() + PATIENCE;
+        while !*entered.0.lock().unwrap() {
+            assert!(Instant::now() < deadline, "PendingStage write was not reached");
+            host.poll_automation_schedule();
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        switch_account_now(&host, Some("acct_b"));
+        release.send(()).unwrap();
+        rest(&host);
+
+        let second_run = runs(&host).into_iter().find(|r| r.automation == second_id).unwrap();
+        let (runs_started, posts, jobs_stopped, plans_left) = (
+            world.inbox().counts().0,
+            world.inbox().stages.load(Ordering::SeqCst),
+            world.cloud.stopped.lock().unwrap().len(),
+            tasks(&host).len(),
+        );
+        assert_eq!(
+            (runs_started, posts, jobs_stopped, plans_left),
+            (1, 1, 0, 2),
+            "nothing may be staged into acct_b's engine for a run claimed by acct_a"
+        );
+        assert!(second_run.phase.is_waiting() && !second_run.was_accepted, "{second_run:?}");
+
+        // Once acct_a returns, its waiting run starts cleanly.
+        switch_account_now(&host, Some("acct_a"));
+        drive(&host, "second starts once acct_a returns", |host| {
+            runs(host).iter().any(|r| r.automation == second_id && matches!(r.phase, RunPhase::Running { .. }))
+        });
+        assert_eq!(world.inbox().counts().0, 2);
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn c1_4_pause_all_persists_wish_before_cloud_patch_and_rolls_back_on_refusal() {
+        use codepuppy_automation::{CloudOwner, CloudPlace};
+        use codepuppy_contracts::entities::CloudScheduleId;
+
+        let world = World::new("c1-4-pause-wish").with_hourly();
+        let y_id = AutomationId::new("auto_y").unwrap();
+        let cloud_id = AutomationId::new("auto_cloud").unwrap();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+
+        host.upsert_automation(AutomationTask { id: y_id.clone(), name: String::from("排队项"), ..world.hourly() })
+            .unwrap();
+        host.upsert_automation(AutomationTask {
+            id: cloud_id.clone(), name: String::from("云端项"), ..world.hourly()
+        })
+        .unwrap();
+        host.core
+            .borrow_mut()
+            .automation_inline(|h, ids, clock| {
+                h.in_ledger(ids, clock, |service, ctx| {
+                    service.move_task(
+                        &cloud_id,
+                        Some(CloudPlace {
+                            schedule: CloudScheduleId::new("sch_1").unwrap(),
+                            owner: CloudOwner {
+                                account: AccountId::new("acct_a").unwrap(),
+                                name: String::from("acct_a"),
+                            },
+                            enabled: true,
+                            next_due: None,
+                            stopped_by: None,
+                            was_due: false,
+                        }),
+                        ctx,
+                    )
+                })
+            })
+            .unwrap();
+
+        // X is running and Y is queued while cloud schedule sch_1 is enabled.
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "X running", runs_now);
+        let x_run = only_run(&host);
+        host.automation_action(window, AutomationAction::RunNow(y_id.clone())).unwrap();
+        drive(&host, "Y queued", |host| runs(host).len() == 2);
+
+        // 1. Pause-all while cloud PATCH is held, then refused with 429: Y must NOT start while PATCH is in flight,
+        //    and refusal must take back the pause wish and report why.
+        let (patch_entered, release_patch) = world.cloud.hold_next_schedule_change();
+        host.core.borrow_mut().pause_automations(window, true).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !*patch_entered.0.lock().unwrap() {
+            assert!(Instant::now() < deadline, "PATCH did not start");
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        world.inbox().finish(&x_run, completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "X settled while PATCH in flight", |host| {
+            runs(host).iter().any(|r| r.automation == hourly() && r.phase.is_terminal())
+        });
+        assert_eq!(
+            world.inbox().counts().0,
+            1,
+            "persisted pause wish must stop queued Y from starting while cloud PATCH is in flight"
+        );
+
+        release_patch.send(Err(CloudFailure::RateLimited)).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while host.pending_background_jobs() > 0 {
+            assert!(Instant::now() < deadline, "refused PATCH did not settle");
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!host.automation_snapshot().unwrap().paused, "refused cloud PATCH must take back the pause wish");
+        assert!(host.job_error(window).is_some(), "page must be told why pause was refused");
+
+        // 2. Second pause-all succeeds: paused is committed, waiting Y is cancelled, still 1 run started total.
+        host.core.borrow_mut().pause_automations(window, true).unwrap();
+        rest(&host);
+        let y_after = runs(&host).into_iter().find(|r| r.automation == y_id).unwrap();
+        let (runs_started, posts, jobs_stopped, plans_left) = (
+            world.inbox().counts().0,
+            world.cloud.schedule_changes.load(Ordering::SeqCst),
+            world.cloud.stopped.lock().unwrap().len(),
+            tasks(&host).len(),
+        );
+        assert!(host.automation_snapshot().unwrap().paused);
+        assert_eq!(y_after.phase, RunPhase::Cancelled);
+        assert_eq!((runs_started, posts, jobs_stopped, plans_left), (1, 2, 0, 3));
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn c1_5_page_shows_domain_wait_reason_for_account_balance_and_queue() {
+        let world = World::new("c1-5-wait-words").with_hourly();
+        let second_id = AutomationId::new("auto_wait_words").unwrap();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        host.upsert_automation(AutomationTask {
+            id: second_id.clone(),
+            name: String::from("等待原因"),
+            ..world.hourly()
+        })
+        .unwrap();
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "first running", runs_now);
+        let first = only_run(&host);
+        host.automation_action(window, AutomationAction::RunNow(second_id.clone())).unwrap();
+        drive(&host, "second queued", |host| runs(host).len() == 2);
+
+        press(&mut rt, &crate::bindings::sidebar::task_key(&second_id));
+        assert_eq!(drawn(&mut rt, "automation/run-0-result").as_deref(), Some("等前面的任务结束"));
+
+        // Switch to acct_b and let first run finish: second run now waits specifically for acct_a, not an earlier run!
+        switch_account_now(&host, Some("acct_b"));
+        world.inbox().finish(&first, completed());
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        let (runs_started, posts, jobs_stopped, plans_left) = (
+            world.inbox().counts().0,
+            world.inbox().stages.load(Ordering::SeqCst),
+            world.cloud.stopped.lock().unwrap().len(),
+            tasks(&host).len(),
+        );
+        assert_eq!((runs_started, posts, jobs_stopped, plans_left), (1, 1, 0, 2));
+        assert_eq!(
+            drawn(&mut rt, "automation/run-0-result").as_deref(),
+            Some("等待原账号重新登录后再运行"),
+            "page must show that the waiting run waits for the account that claimed it"
+        );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn c1_6_automatic_plan_page_shows_current_payer_while_ledger_keeps_none() {
+        use codepuppy_account::AccountStatusV1;
+
+        let own_model =
+            EngineModelRef { provider_id: ProviderId::new("lab").unwrap(), model_id: ModelId::new("lab-1").unwrap() };
+        let platform_model = EngineModelRef {
+            provider_id: ProviderId::new("codepuppy").unwrap(),
+            model_id: ModelId::new("deepseek-v4-flash").unwrap(),
+        };
+        let world = World::new("c1-6-auto-payer-page").without_default_model().with_platform_catalog();
+        *world.inbox().registered_models.lock().unwrap() = vec![platform_model, own_model.clone()];
+        let host = world.start();
+        let (_window, mut rt) = open(&host);
+
+        switch_account_now(&host, Some("acct_a"));
+        let account = host.account_service().unwrap();
+        let with_credit = AccountStatusV1::decode(
+            br#"{"schema_version":1,"account":{"suspended":false,"plan":{"status":"active","tier":"member"},"wallet":{"balance_fen":100000,"available_fen":100000},"admission":{"ok":true}}}"#,
+        )
+        .unwrap();
+        account
+            .apply(codepuppy_account::Command::RecordAccountStatus {
+                expected_epoch: account.snapshot().epoch,
+                status: with_credit,
+            })
+            .unwrap();
+        account
+            .apply(codepuppy_account::Command::SetServiceKey {
+                service: codepuppy_account::ServiceAt {
+                    provider: own_model.provider_id.clone(),
+                    address: String::from("https://lab.example.test/v1"),
+                },
+                api_key: codepuppy_contracts::primitives::Redacted::new(String::from("sk-lab-user")),
+            })
+            .unwrap();
+        host.account_changed();
+        host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
+            provider_id: own_model.provider_id.clone(),
+            display_name: String::from("Lab"),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: String::from("https://lab.example.test/v1"),
+            models: vec![CustomModelEntryV1 { id: own_model.model_id.clone(), image_input: false }],
+            enabled: true,
+            has_credential: true,
+        }))
+        .unwrap();
+        rest(&host);
+
+        type_into(&mut rt, SENTENCE, "每天早上 9 点，整理今日笔记");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "task created", |host| !tasks(host).is_empty());
+        let id = tasks(&host)[0].id.clone();
+        press(&mut rt, "automation/tab#2");
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some(&said(Message::AutomationLocalHintQuota))),
+            "with platform credit, 自动 plan shows platform quota payer"
+        );
+
+        // Exhaust credit while own key remains: page must now say user's own key pays, while ledger keeps None.
+        let no_credit = AccountStatusV1::decode(
+            br#"{"schema_version":1,"account":{"suspended":false,"plan":{"status":"none","tier":"free"},"wallet":{"balance_fen":-1,"available_fen":-1},"admission":{"ok":false}}}"#,
+        )
+        .unwrap();
+        account
+            .apply(codepuppy_account::Command::RecordAccountStatus {
+                expected_epoch: account.snapshot().epoch,
+                status: no_credit,
+            })
+            .unwrap();
+        host.account_changed();
+        rest(&host);
+        redraw(&mut rt);
+
+        let (runs_started, posts, jobs_stopped, plans_left) = (
+            world.inbox().counts().0,
+            world.inbox().stages.load(Ordering::SeqCst),
+            world.cloud.stopped.lock().unwrap().len(),
+            tasks(&host).len(),
+        );
+        assert_eq!((runs_started, posts, jobs_stopped, plans_left), (0, 0, 0, 1));
+        assert_eq!(host.core.borrow().automations().service().unwrap().options(&id).model, None);
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some(&said(Message::AutomationLocalHint)))
+                && !rt.elements().iter().any(|e| e.text.as_deref() == Some(&said(Message::AutomationLocalHintQuota))),
+            "without platform credit and with own key, 自动 plan page must show local own-key hint instead of quota hint"
+        );
+        host.shutdown(PATIENCE);
+    }
+
+    #[test]
+    fn c2_7_run_with_cloud_job_stays_undecided_across_sign_out_and_account_switch() {
+        let world = World::new("c2-7-cloud-job-undecided").with_hourly();
+        let host = world.start_for_schedule();
+        switch_account_now(&host, Some("acct_a"));
+        rest(&host);
+
+        world.clock.advance_millis(HOUR);
+        drive(&host, "run under acct_a", runs_now);
+        let run = only_run(&host);
+        world.cloud.accepts(job("job_9"));
+        let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
+        host.cloud_dispatch(&call).unwrap();
+        world.cloud.moves(job("job_9"), "running");
+        let running = LinkedCloudJob { job: job("job_9"), state: CloudJobState::Running, steps: None };
+        host.automation_cloud_job(&run.staged.session_id, running).unwrap();
+        world.inbox().finish(&run, completed());
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert!(!only_run(&host).phase.is_terminal(), "local turn ended, cloud job_9 still running");
+
+        // Sign out, then switch to acct_b: job_9 cannot be asked right now and must stay undecided (NOT Succeeded).
+        for who in [None, Some("acct_b")] {
+            switch_account_now(&host, who);
+            world.pass(FOLLOW_EVERY);
+            rest(&host);
+            assert!(
+                !only_run(&host).phase.is_terminal(),
+                "run with active cloud job_9 must stay undecided under {who:?}, got {:?}",
+                only_run(&host).phase
+            );
+        }
+
+        let (runs_started, posts, jobs_stopped, plans_left) = (
+            world.inbox().counts().0,
+            world.inbox().stages.load(Ordering::SeqCst),
+            world.cloud.stopped.lock().unwrap().len(),
+            tasks(&host).len(),
+        );
+        assert_eq!((runs_started, posts, jobs_stopped, plans_left), (1, 1, 0, 1));
+
+        // When acct_a returns and job_9 completes, the run settles cleanly.
+        switch_account_now(&host, Some("acct_a"));
+        world.cloud.moves(job("job_9"), "completed");
+        world.pass(CLOUD_EVERY);
+        drive(&host, "job_9 completed", |host| only_run(host).cloud_jobs[0].state == CloudJobState::Completed);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "run settled", has_ended);
+        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
     }
 }

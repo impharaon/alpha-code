@@ -1455,6 +1455,11 @@ impl LazyEngine {
         }
     }
 
+    /// The account epoch this engine supervisor currently leases engines for.
+    pub fn current_account_epoch(&self) -> AccountEpoch {
+        AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst))
+    }
+
     /// Asks for the engine and waits for it. Never on the UI thread. An engine that still has work is
     /// used as it is: the thread that waits here may be the one that would hear of the end of it.
     pub fn request_blocking(&self, owner: LeaseOwner, demand: EngineDemand) -> Result<HeldEngine, AcquireError> {
@@ -1467,6 +1472,27 @@ impl LazyEngine {
             Acquisition::Waiting(waiter) => self.registry.wait(waiter)?,
         };
         Ok(HeldEngine { key, leased })
+    }
+
+    /// [`Self::request_blocking`] bound to `expected_epoch`: refuses before or after waiting if the
+    /// active account epoch moved, releasing any newly acquired lease so nothing reaches another account's engine.
+    pub fn request_blocking_for(
+        &self,
+        owner: LeaseOwner,
+        demand: EngineDemand,
+        expected_epoch: AccountEpoch,
+    ) -> Result<HeldEngine, AcquireError> {
+        if self.current_account_epoch() != expected_epoch {
+            return Err(AcquireError::Invalidated);
+        }
+        let held = self.request_blocking(owner, demand)?;
+        if held.key.base().account_epoch != KeyPart::Known(expected_epoch)
+            || self.current_account_epoch() != expected_epoch
+        {
+            self.give_back(held);
+            return Err(AcquireError::Invalidated);
+        }
+        Ok(held)
     }
 
     /// Runs `call` on the engine `held` holds and gives it back. The engine is not reclaimed during

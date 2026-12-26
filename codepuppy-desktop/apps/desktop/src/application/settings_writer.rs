@@ -30,6 +30,7 @@ use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use super::HostError;
+use super::memory_worker::MemorySyncOutcome;
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view, set_new_chat_model};
 use crate::composition::local::MemoryContext;
 use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, TaskSubmitError, WriteGate};
@@ -65,14 +66,14 @@ pub struct WriteDone {
     pub row: Option<&'static str>,
     pub effect: SettingsEffect,
     /// Whether `memory-context/` was brought into sync with the committed or reloaded memory settings.
-    pub memory_sync: Option<Result<(), HostError>>,
+    pub memory_sync: Option<MemorySyncOutcome>,
 }
 
 /// Outcome of one job on the settings writer lane.
 #[derive(Clone, Debug)]
 struct WriteOutcome {
     effect: SettingsEffect,
-    memory_sync: Option<Result<(), HostError>>,
+    memory_sync: Option<MemorySyncOutcome>,
 }
 
 /// The window an accepted edit is of, its number and its row ([`WriteDone`]).
@@ -122,11 +123,10 @@ impl WriterState {
             SettingsEffect::Read => self.service.shared_snapshot().ui.is_some(),
             SettingsEffect::Refused(_) => false,
         };
-        let memory_sync = self
-            .context
-            .as_ref()
-            .filter(|_| carries && can_sync)
-            .map(|context| context.refresh().map_err(|failure| SettingsError::Unwritten(failure).into()));
+        let memory_sync = self.context.as_ref().filter(|_| carries && can_sync).map(|context| {
+            let (seq, res) = context.refresh_numbered();
+            MemorySyncOutcome { seq, result: res.map_err(|failure| SettingsError::Unwritten(failure).into()) }
+        });
         WriteOutcome { effect, memory_sync }
     }
 

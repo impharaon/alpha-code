@@ -15,7 +15,7 @@ use std::time::Instant;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_settings::DomainError as SettingsError;
-use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemoryScope};
+use codepuppy_workspace::{MemoryEntryId, MemoryProjection, MemoryScope};
 
 use super::HostError;
 use super::background::TICK_EVERY;
@@ -105,11 +105,18 @@ fn run(memory: &DesktopMemory, seq: u64, job: MemoryJob) -> MemoryDone {
     MemoryDone { purpose, seq, scope, saved_text, result: result.map_err(HostError::Memory) }
 }
 
+/// Numbered `memory-context/` refresh result so older unread results never overwrite newer ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemorySyncOutcome {
+    pub seq: u64,
+    pub result: Result<(), HostError>,
+}
+
 /// Finished memory jobs together with the latest outcome of refreshing what running engines read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemoryBatch {
     pub jobs: Vec<MemoryDone>,
-    pub context_sync: Option<Result<(), HostError>>,
+    pub context_sync: Option<MemorySyncOutcome>,
 }
 
 enum LaneMeta {
@@ -118,26 +125,24 @@ enum LaneMeta {
 }
 
 enum LaneResult {
-    Job { done: MemoryDone, context_sync: Option<Result<(), HostError>> },
-    ContextRefresh(Result<(), HostError>),
+    Job { done: MemoryDone, context_sync: Option<MemorySyncOutcome> },
+    ContextRefresh(Option<MemorySyncOutcome>),
 }
 
-/// [`run`], and what engines read of the memory follows it. A write they would not hear of did not
-/// work for the user: a memory that was removed would still be told. A read shows what is stored.
+/// [`run`], and what engines read of the memory follows it. Saved memory text and the refreshed
+/// engine copy (`memory-context/`) are reported separately so a saved edit is shown as saved while
+/// any `memory-context/` sync failure is surfaced on the memory injection rows.
 fn run_and_carry(
     memory: &DesktopMemory,
     context: Option<&MemoryContext>,
     seq: u64,
     job: MemoryJob,
-) -> (MemoryDone, Option<Result<(), HostError>>) {
-    let mut done = run(memory, seq, job);
-    let sync = context.map(|context| context.refresh().map_err(|failure| SettingsError::Unwritten(failure).into()));
-    if let Some(Err(HostError::Settings(SettingsError::Unwritten(failure)))) = &sync
-        && matches!(done.purpose, MemoryPurpose::Write(_))
-        && done.result.is_ok()
-    {
-        done.result = Err(MemoryError::WriteFailed(Some(failure.clone())).into());
-    }
+) -> (MemoryDone, Option<MemorySyncOutcome>) {
+    let done = run(memory, seq, job);
+    let sync = context.map(|context| {
+        let (sync_seq, res) = context.refresh_numbered();
+        MemorySyncOutcome { seq: sync_seq, result: res.map_err(|failure| SettingsError::Unwritten(failure).into()) }
+    });
     (done, sync)
 }
 
@@ -158,7 +163,7 @@ pub struct MemoryWorker {
     /// Refusals of jobs the lane did not accept.
     local: Vec<MemoryDone>,
     /// Refusal of a background context refresh the lane did not accept (e.g. `QueueFull`).
-    local_sync: Option<Result<(), HostError>>,
+    local_sync: Option<MemorySyncOutcome>,
     /// The number of the last job handed over.
     seq: u64,
 }
@@ -203,9 +208,14 @@ impl MemoryWorker {
         if !retry_due && !rested {
             return;
         }
+        let sync_context = Arc::clone(&context);
         let refresh = move || {
-            let outcome = if due { context.refresh() } else { context.refresh_if_edited() };
-            LaneResult::ContextRefresh(outcome.map_err(|failure| SettingsError::Unwritten(failure).into()))
+            let outcome =
+                if due { Some(sync_context.refresh_numbered()) } else { sync_context.refresh_if_edited_numbered() };
+            LaneResult::ContextRefresh(outcome.map(|(seq, res)| MemorySyncOutcome {
+                seq,
+                result: res.map_err(|failure| SettingsError::Unwritten(failure).into()),
+            }))
         };
         match self.lane.submit(LaneMeta::ContextRefresh, refresh) {
             Ok(()) => {
@@ -214,7 +224,8 @@ impl MemoryWorker {
             }
             Err(refused) => {
                 self.refresh_failed = true;
-                self.local_sync = Some(Err(refused.reason.into()));
+                self.local_sync =
+                    Some(MemorySyncOutcome { seq: context.next_sync_seq(), result: Err(refused.reason.into()) });
             }
         }
     }
@@ -238,35 +249,43 @@ impl MemoryWorker {
     fn settled(&mut self, ended: Vec<LaneOutcome<LaneResult, LaneMeta>>) -> MemoryBatch {
         let mut jobs = std::mem::take(&mut self.local);
         let mut context_sync = self.local_sync.take();
+        let mut keep_newest = |candidate: MemorySyncOutcome| {
+            if context_sync.as_ref().is_none_or(|existing| candidate.seq >= existing.seq) {
+                context_sync = Some(candidate);
+            }
+        };
         for outcome in ended {
             match outcome {
                 LaneOutcome::Completed { result: LaneResult::Job { done, context_sync: sync }, .. } => {
                     jobs.push(done);
                     if let Some(sync) = sync {
-                        self.refresh_failed = sync.is_err();
-                        context_sync = Some(sync);
+                        keep_newest(sync);
                     }
                 }
                 LaneOutcome::Completed { result: LaneResult::ContextRefresh(sync), .. } => {
                     self.refresh_in_flight = false;
-                    self.refresh_failed = sync.is_err();
-                    context_sync = Some(sync);
+                    if let Some(sync) = sync {
+                        keep_newest(sync);
+                    }
                 }
                 LaneOutcome::Aborted { meta: LaneMeta::Job(interrupted) } => jobs.push(interrupted),
                 LaneOutcome::Aborted { meta: LaneMeta::ContextRefresh } => {
                     self.refresh_in_flight = false;
-                    self.refresh_failed = true;
-                    context_sync = Some(Err(HostError::Interrupted));
+                    let seq = self.context.as_ref().map_or(u64::MAX, |ctx| ctx.next_sync_seq());
+                    keep_newest(MemorySyncOutcome { seq, result: Err(HostError::Interrupted) });
                 }
                 LaneOutcome::NotBegun { meta: LaneMeta::Job(done) } => {
                     jobs.push(done.not_begun(TaskSubmitError::WorkerStopped));
                 }
                 LaneOutcome::NotBegun { meta: LaneMeta::ContextRefresh } => {
                     self.refresh_in_flight = false;
-                    self.refresh_failed = true;
-                    context_sync = Some(Err(TaskSubmitError::WorkerStopped.into()));
+                    let seq = self.context.as_ref().map_or(u64::MAX, |ctx| ctx.next_sync_seq());
+                    keep_newest(MemorySyncOutcome { seq, result: Err(TaskSubmitError::WorkerStopped.into()) });
                 }
             }
+        }
+        if let Some(newest) = &context_sync {
+            self.refresh_failed = newest.result.is_err();
         }
         jobs.sort_by_key(|done| done.seq);
         MemoryBatch { jobs, context_sync }
@@ -553,14 +572,77 @@ mod tests {
         assert!(context.is_due(), "queue-full refusal must not advance followed");
         let drained = worker.drain();
         assert_eq!(
-            drained.context_sync,
+            drained.context_sync.map(|s| s.result),
             Some(Err(HostError::Busy(TaskSubmitError::QueueFull))),
             "full queue must be reported instead of swallowed"
         );
 
         tx_release.send(()).unwrap();
         let finished = worker.finish();
-        assert_eq!(finished.context_sync, Some(Ok(())));
+        assert_eq!(finished.context_sync.map(|s| s.result), Some(Ok(())));
         assert!(!context.is_due());
+    }
+
+    #[test]
+    fn completed_unread_jobs_do_not_hide_a_newer_queue_full_refusal() {
+        use std::time::Duration;
+
+        use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+        use codepuppy_settings::SettingsService;
+
+        use crate::composition::SettingsPortsBox;
+        use crate::composition::local::{DesktopWorkspaces, HostWorkspaces, LexicalWorkspaces};
+
+        let stamp = codepuppy_contracts::ports::ClockPort::monotonic(&SystemClock::new()).nanos();
+        let dir = std::env::temp_dir().join(format!("cp-mem-worker-unread-full-{stamp}"));
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(dir.clone()).unwrap() };
+        let composed = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let settings = Arc::new(SettingsService::new(SettingsPortsBox::new(Box::new(composed.settings))));
+        settings.reload().unwrap();
+        let ctx_memory = Arc::new(DesktopMemory::new(
+            MemoryPortsBox(Box::new(composed.memory)),
+            SharedClock(Arc::new(SystemClock::new())),
+        ));
+        let workspaces = Arc::new(DesktopWorkspaces::new(
+            HostWorkspaces { folders: Arc::new(LexicalWorkspaces), pty: None },
+            codepuppy_workspace::IdentityOptions::default(),
+        ));
+        let context = Arc::new(MemoryContext::new(&dir, Arc::clone(&settings), ctx_memory, workspaces));
+
+        let files = Files::default();
+        let worker_memory =
+            DesktopMemory::new(MemoryPortsBox(Box::new(files)), SharedClock(Arc::new(SystemClock::new())));
+        let mut worker = MemoryWorker::start(Arc::new(worker_memory), Arc::default());
+        worker.connect(Arc::clone(&context));
+
+        // Fill capacity with 64 fast Read jobs and wait until the worker finishes running all 64 without draining.
+        for _ in 0..QUEUE_CAPACITY {
+            worker.submit(MemoryJob {
+                purpose: MemoryPurpose::Observe(None),
+                scope: MemoryScope::UserPrivate,
+                request: MemoryRequest::Read,
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while context.is_due() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!context.is_due(), "all 64 jobs completed and refreshed context");
+
+        // Mutate settings so a newer refresh becomes due while all 64 unread outcomes still occupy capacity.
+        let seen = settings.read_ui().unwrap();
+        let mut next = seen.value.clone();
+        next.memory.max_items = 11;
+        settings.submit_ui(Some(&seen.value), &seen.revision, next).unwrap();
+        assert!(context.is_due());
+
+        worker.follow();
+        let drained = worker.drain();
+        assert_eq!(
+            drained.context_sync.map(|s| s.result),
+            Some(Err(HostError::Busy(TaskSubmitError::QueueFull))),
+            "newer QueueFull refusal must not be overwritten by older unread completions"
+        );
     }
 }

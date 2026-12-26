@@ -641,6 +641,9 @@ pub struct MemoryContext {
     made_of: Mutex<Option<ReadMemories>>,
     /// Held for a whole refresh: the last one to run reads everything after every earlier one.
     writing: Mutex<()>,
+    /// Monotonic sequence number for every refresh execution or refusal on this `MemoryContext`,
+    /// so an older unread refresh result never overwrites a newer one.
+    sync_seq: AtomicU64,
 }
 
 impl MemoryContext {
@@ -652,8 +655,14 @@ impl MemoryContext {
         workspaces: Arc<DesktopWorkspaces>,
     ) -> Self {
         let folder = root.join(MEMORY_CONTEXT_DIR);
-        let (followed, made_of, writing) = (Mutex::default(), Mutex::default(), Mutex::default());
-        Self { folder, settings, memory, workspaces, followed, made_of, writing }
+        let (followed, made_of, writing, sync_seq) =
+            (Mutex::default(), Mutex::default(), Mutex::default(), AtomicU64::new(0));
+        Self { folder, settings, memory, workspaces, followed, made_of, writing, sync_seq }
+    }
+
+    /// Next monotonic sequence number for a refresh attempt or refusal on this context.
+    pub fn next_sync_seq(&self) -> u64 {
+        self.sync_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// `None` while the settings cannot be read: what the user wants is not known, so the files stay.
@@ -674,16 +683,35 @@ impl MemoryContext {
     /// The user edits and removes those in other programs too, where nobody tells of it. Off the frame
     /// only.
     pub fn refresh_if_edited(&self) -> Result<(), MutationFailure<StorageFailure>> {
+        self.refresh_if_edited_numbered().map_or(Ok(()), |(_, res)| res)
+    }
+
+    /// Like [`Self::refresh_if_edited`], returning the execution sequence number when a refresh ran.
+    pub fn refresh_if_edited_numbered(&self) -> Option<(u64, Result<(), MutationFailure<StorageFailure>>)> {
         let made_of = self.made_of.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let as_it_was = |(scope, at): &(MemoryScope, _)| self.memory.stored_revision(scope).ok() == *at;
-        if made_of.is_some_and(|made_of| made_of.iter().all(as_it_was)) { Ok(()) } else { self.refresh() }
+        if !self.is_due() && made_of.is_some_and(|made_of| made_of.iter().all(as_it_was)) {
+            None
+        } else {
+            Some(self.refresh_numbered())
+        }
     }
 
     /// Brings the files up to date with the memory and the settings as they are now. A file that says
     /// so already is not written again, and a data root with nothing to carry gets none. One that
     /// cannot be written keeps no other from being brought up to date. Off the frame only.
     pub fn refresh(&self) -> Result<(), MutationFailure<StorageFailure>> {
+        self.refresh_numbered().1
+    }
+
+    /// Like [`Self::refresh`], returning the monotonic sequence number minted under the refresh lock.
+    pub fn refresh_numbered(&self) -> (u64, Result<(), MutationFailure<StorageFailure>>) {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = self.next_sync_seq();
+        (seq, self.refresh_locked())
+    }
+
+    fn refresh_locked(&self) -> Result<(), MutationFailure<StorageFailure>> {
         let Some(now) = self.now() else { return Ok(()) };
         // Until all of it worked the files are not known to say what is stored.
         let made_of = |of| *self.made_of.lock().unwrap_or_else(PoisonError::into_inner) = of;

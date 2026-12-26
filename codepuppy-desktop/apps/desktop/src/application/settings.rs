@@ -14,7 +14,9 @@ use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::{ComponentView, EditorChoice};
 
-use super::memory_worker::{MemoryBatch, MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
+use super::memory_worker::{
+    MemoryBatch, MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemorySyncOutcome, MemoryWorker,
+};
 use super::settings_writer::{DesktopCapabilities, SettingsEdit, SettingsWriter, WriteDone, WriteJob};
 use super::*;
 use crate::bindings::build_identity::version_view;
@@ -48,6 +50,8 @@ pub(super) struct SettingsScope {
     left_language: Option<Locale>,
     /// The editors of this computer, as they were found last.
     editors: Vec<EditorChoice>,
+    /// Highest `MemoryContext` refresh sequence number applied so far; older outcomes are ignored.
+    memory_context_seq: u64,
     /// Why running engines have not yet heard the latest memory settings (`memory-context/` refresh failed).
     memory_context_error: Option<HostError>,
     /// What a test has happen right behind each read of the settings.
@@ -242,6 +246,7 @@ impl SettingsScope {
             system_language,
             left_language: None,
             editors: Vec::new(),
+            memory_context_seq: 0,
             memory_context_error: None,
             #[cfg(test)]
             after_read: std::cell::RefCell::default(),
@@ -412,9 +417,14 @@ impl Own<'_, SettingsScope> {
         }
     }
 
-    /// Records the latest `memory-context/` refresh outcome and redraws every window if the status changed.
-    fn apply_memory_sync(&mut self, sync: Result<(), HostError>) -> bool {
-        let next = sync.err();
+    /// Records the latest `memory-context/` refresh outcome if its sequence is newest, and redraws
+    /// every window if the status changed.
+    fn apply_memory_sync(&mut self, sync: MemorySyncOutcome) -> bool {
+        if sync.seq < self.memory_context_seq {
+            return false;
+        }
+        self.memory_context_seq = sync.seq;
+        let next = sync.result.err();
         if self.memory_context_error == next {
             return false;
         }
@@ -799,6 +809,7 @@ impl HostCore {
     /// The data root was emptied: every window reads the memory again, and the capability document when it
     /// shows it.
     pub(super) fn settings_cleared(&mut self) {
+        self.settings.memory_context_seq = 0;
         self.settings.memory_context_error = None;
         self.observe_memory(None);
         if self.own::<SettingsScope>().capability_cleared() {
@@ -2053,7 +2064,10 @@ mod tests {
         host.settings_action(window, SettingsAction::SaveMemory(String::from("- of the user\n"))).unwrap();
         host.flush_background();
         let said = node(&host, window, "settings/memory-status");
-        assert!(matches!(said, Some(Node::Alert { message, .. }) if message == blocked.key()), "{said:?}");
+        assert!(
+            matches!(said, Some(Node::Notice { message, .. }) if message == codepuppy_ui::Message::SettingsMemorySynced.key()),
+            "saved memory text must be shown as saved even when engine copy sync fails: {said:?}"
+        );
 
         // Retrying from the other window re-applies the stored value (`false`), never flipping it back to `true`.
         host.settings_action(other, SettingsAction::Retry(feature_settings::MEMORY_INJECT_KEY)).unwrap();
@@ -2129,6 +2143,48 @@ mod tests {
             panic!("expected limit.json after background refresh");
         };
         assert_eq!(String::from_utf8(bytes).unwrap().trim(), r#"{"maxItems":9}"#);
+    }
+
+    #[test]
+    fn an_older_background_refresh_success_never_clears_a_newer_settings_sync_failure() {
+        let root = Root::new("older-good-newer-bad");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Memory)).unwrap();
+        host.settings_action(window, SettingsAction::SetMemoryMaxItems(7)).unwrap();
+        host.flush_background();
+
+        // Queue a memory read whose run_and_carry refresh succeeds on the memory worker, leaving its completion unread.
+        {
+            let mut core = host.core.borrow_mut();
+            core.settings.memory.submit(MemoryJob {
+                purpose: MemoryPurpose::Observe(Some(window)),
+                scope: MemoryScope::UserPrivate,
+                request: MemoryRequest::Read,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Now block memory-context/ and submit a newer memory setting change on SettingsWriter without draining MemoryWorker first.
+        let folder = root.0.layout.root().join("memory-context");
+        super::input::tests::run_tool("/bin/rm", &["-rf", "memory-context"], root.0.layout.root());
+        let ordinary = codepuppy_contracts::storage::Confidentiality::Ordinary;
+        codepuppy_storage::write_durable(&folder, b"in the way", ordinary, &crate::PlatformWriteHardening).unwrap();
+        host.settings_action(window, SettingsAction::SetMemoryMaxItems(3)).unwrap();
+        host.flush_settings();
+
+        // Now drain everything (including the older unread MemoryWorker success): the newer failure must remain!
+        host.flush_background();
+        let Some(Node::Component(codepuppy_ui::components::Component::SettingRow(row))) =
+            node(&host, window, "settings/memory-max-items:row")
+        else {
+            panic!("missing memory-max-items row");
+        };
+        assert_eq!(
+            row.status,
+            codepuppy_ui::components::SaveStatus::Error,
+            "older unread memory worker success must not clear newer settings sync failure"
+        );
     }
 
     #[test]
